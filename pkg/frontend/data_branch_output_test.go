@@ -752,7 +752,7 @@ func TestMaterializeDiffOutputAsTable_InsertFailureDropsDestination(t *testing.T
 func TestMaterializeDiffOutputAsTable_PreservesTimestampInstants(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	fs := getPu(ses.GetService()).FileService
 	t.Cleanup(func() { ses.Close(); fs.Close(ctx) })
 	loc, err := time.LoadLocation("America/New_York")

@@ -22,15 +22,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssue29208HistoricalSnapshotKeepsLineage(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
 		sys := openIssue277xxDB(t, cn0.GetServiceConfig().CN.Frontend.Port)
 		t.Cleanup(func() { sys.Close() })
 		for _, tc := range []struct {
@@ -61,26 +60,26 @@ func TestIssue29208HistoricalSnapshotKeepsLineage(t *testing.T) {
 				history := "issue29208_history_" + tc.name
 				recovered := "issue29208_recovered_" + tc.name
 				snapshot := "issue29208_only_history_" + tc.name
-				execSQLRequire(t, ctx, root, "create database "+base)
+				testutils.RequireExec(t, ctx, root, "create database "+base)
 				defer issue29208Cleanup(t, root, "drop database "+base)
-				execSQLRequire(t, ctx, root, "create database "+history)
-				execSQLRequire(t, ctx, root, "create table "+base+".source(id int primary key, v int)")
-				execSQLRequire(t, ctx, root, "insert into "+base+".source values (1,7)")
-				execSQLRequire(t, ctx, root, "data branch create table "+history+".prior from "+base+".source")
-				execSQLRequire(t, ctx, root, "update "+history+".prior set v=8 where id=1")
+				testutils.RequireExec(t, ctx, root, "create database "+history)
+				testutils.RequireExec(t, ctx, root, "create table "+base+".source(id int primary key, v int)")
+				testutils.RequireExec(t, ctx, root, "insert into "+base+".source values (1,7)")
+				testutils.RequireExec(t, ctx, root, "data branch create table "+history+".prior from "+base+".source")
+				testutils.RequireExec(t, ctx, root, "update "+history+".prior set v=8 where id=1")
 				if !tc.explicit {
 					// The snapshot will be younger than this generation, but its
 					// branch still needs the earlier edge to reach the fork.
-					execSQLRequire(t, ctx, root, "alter table "+base+".source modify column v int default 10, algorithm=copy")
+					testutils.RequireExec(t, ctx, root, "alter table "+base+".source modify column v int default 10, algorithm=copy")
 				}
 				scope := tc.scope
 				if scope == "database" {
 					scope += " " + history
 				}
-				execSQLRequire(t, ctx, root, "create snapshot "+snapshot+" for "+scope)
+				testutils.RequireExec(t, ctx, root, "create snapshot "+snapshot+" for "+scope)
 				defer issue29208Cleanup(t, root, "drop snapshot if exists "+snapshot)
-				execSQLRequire(t, ctx, root, "drop database "+history)
-				execSQLRequire(t, ctx, root, "insert into "+base+".source values (2,9)")
+				testutils.RequireExec(t, ctx, root, "drop database "+history)
+				testutils.RequireExec(t, ctx, root, "insert into "+base+".source values (2,9)")
 				issue29208Visible(t, cn0, cn1)
 
 				alter := "/* cloud_nonuser */ alter table " + base + ".source modify column v int default 11, algorithm=copy"
@@ -88,26 +87,25 @@ func TestIssue29208HistoricalSnapshotKeepsLineage(t *testing.T) {
 					txn, err := worker.BeginTx(ctx, nil)
 					require.NoError(t, err)
 					defer txn.Rollback()
-					_, err = txn.ExecContext(ctx, alter)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, txn, alter)
 					require.NoError(t, txn.Commit())
 				} else {
-					execSQLRequire(t, ctx, worker, alter)
+					testutils.RequireExec(t, ctx, worker, alter)
 				}
 				issue29208Visible(t, cn1, cn0)
 
 				// Dropping an independent snapshot runs lineage compaction while
 				// the named snapshot is the sole historical owner.
-				execSQLRequire(t, ctx, root, "create table "+base+".control(id int primary key)")
+				testutils.RequireExec(t, ctx, root, "create table "+base+".control(id int primary key)")
 				control := "issue29208_control_" + tc.name
-				execSQLRequire(t, ctx, root, "create snapshot "+control+" for table "+base+" control")
-				execSQLRequire(t, ctx, root, "drop snapshot "+control)
+				testutils.RequireExec(t, ctx, root, "create snapshot "+control+" for table "+base+" control")
+				testutils.RequireExec(t, ctx, root, "drop snapshot "+control)
 
-				execSQLRequire(t, ctx, root,
+				testutils.RequireExec(t, ctx, root,
 					"data branch create database "+recovered+" from "+history+" {snapshot='"+snapshot+"'}")
 				defer issue29208Cleanup(t, root, "drop database if exists "+recovered)
-				execSQLRequire(t, ctx, root, "data branch diff "+recovered+".prior against "+base+".source output count")
-				execSQLRequire(t, ctx, root, "data branch merge "+recovered+".prior into "+base+".source")
+				testutils.RequireExec(t, ctx, root, "data branch diff "+recovered+".prior against "+base+".source output count")
+				testutils.RequireExec(t, ctx, root, "data branch merge "+recovered+".prior into "+base+".source")
 				for _, row := range []struct{ id, value int }{{1, 8}, {2, 9}} {
 					var value int
 					require.NoError(t, root.QueryRowContext(ctx, "select v from "+base+".source where id=?", row.id).Scan(&value))
@@ -116,15 +114,15 @@ func TestIssue29208HistoricalSnapshotKeepsLineage(t *testing.T) {
 				var replacementID uint64
 				require.NoError(t, root.QueryRowContext(ctx,
 					"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='source'", base).Scan(&replacementID))
-				execSQLRequire(t, ctx, root, "drop database "+recovered)
+				testutils.RequireExec(t, ctx, root, "drop database "+recovered)
 				if tc.scope != "database" {
 					// This later cut still covers the account or cluster,
 					// but the retired branch is no longer visible in it.
 					later := snapshot + "_after_drop"
-					execSQLRequire(t, ctx, root, "create snapshot "+later+" for "+tc.scope)
+					testutils.RequireExec(t, ctx, root, "create snapshot "+later+" for "+tc.scope)
 					defer issue29208Cleanup(t, root, "drop snapshot "+later)
 				}
-				execSQLRequire(t, ctx, root, "drop snapshot "+snapshot)
+				testutils.RequireExec(t, ctx, root, "drop snapshot "+snapshot)
 				var name string
 				require.ErrorIs(t, sys.QueryRowContext(ctx,
 					"select sname from mo_catalog.mo_snapshots where sname=?", databranchutils.BranchSnapshotName(replacementID)).Scan(&name), sql.ErrNoRows)
@@ -137,12 +135,11 @@ func TestIssue29208CopyAlterMatchesTableSnapshotIdentity(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		const name = "issue29208_table_identity"
-		execSQLRequire(t, ctx, db, "create database "+name)
+		testutils.RequireExec(t, ctx, db, "create database "+name)
 		defer issue29208Cleanup(t, db, "drop database "+name)
 
 		for _, recreated := range []bool{false, true} {
@@ -154,18 +151,18 @@ func TestIssue29208CopyAlterMatchesTableSnapshotIdentity(t *testing.T) {
 				relation := name + "." + table
 				snapshot := "issue29208_identity_" + table
 				create := "create table " + relation + "(id int primary key, v int)"
-				execSQLRequire(t, ctx, db, create)
-				execSQLRequire(t, ctx, db, "insert into "+relation+" values(1,7)")
-				execSQLRequire(t, ctx, db, "create snapshot "+snapshot+" for table "+name+" "+table)
+				testutils.RequireExec(t, ctx, db, create)
+				testutils.RequireExec(t, ctx, db, "insert into "+relation+" values(1,7)")
+				testutils.RequireExec(t, ctx, db, "create snapshot "+snapshot+" for table "+name+" "+table)
 				defer issue29208Cleanup(t, db, "drop snapshot "+snapshot)
 				if recreated {
-					execSQLRequire(t, ctx, db, "drop table "+relation)
-					execSQLRequire(t, ctx, db, create)
-					execSQLRequire(t, ctx, db, "insert into "+relation+" values(1,9)")
+					testutils.RequireExec(t, ctx, db, "drop table "+relation)
+					testutils.RequireExec(t, ctx, db, create)
+					testutils.RequireExec(t, ctx, db, "insert into "+relation+" values(1,9)")
 				} else {
-					execSQLRequire(t, ctx, db, "alter table "+relation+" modify column v int default 9, algorithm=copy")
+					testutils.RequireExec(t, ctx, db, "alter table "+relation+" modify column v int default 9, algorithm=copy")
 					newTable := table + "_renamed"
-					execSQLRequire(t, ctx, db, "rename table "+relation+" to "+name+"."+newTable)
+					testutils.RequireExec(t, ctx, db, "rename table "+relation+" to "+name+"."+newTable)
 					relation = name + "." + newTable
 				}
 
@@ -197,12 +194,11 @@ func TestIssue29208CopyAlterMatchesDatabaseSnapshotIdentity(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		sys := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		t.Cleanup(func() { sys.Close() })
 		const account = "issue29208_database_owner"
-		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 		t.Cleanup(func() { issue29208Cleanup(t, sys, "drop account "+account) })
 		db := issue29208OpenTenant(t, account, cn)
 		const database = "issue29208_database_identity"
@@ -210,21 +206,21 @@ func TestIssue29208CopyAlterMatchesDatabaseSnapshotIdentity(t *testing.T) {
 		const snapshot = "issue29208_old_database"
 		const create = "create table " + relation + "(id int primary key, v int)"
 		const replace = "alter table " + relation + " drop column v, add column v int default 13, algorithm=copy"
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		defer issue29208Cleanup(t, db, "drop database if exists "+database)
-		execSQLRequire(t, ctx, db, create)
-		execSQLRequire(t, ctx, db, "insert into "+relation+" values (1,7)")
-		execSQLRequire(t, ctx, db, "create snapshot "+snapshot+" for database "+database)
+		testutils.RequireExec(t, ctx, db, create)
+		testutils.RequireExec(t, ctx, db, "insert into "+relation+" values (1,7)")
+		testutils.RequireExec(t, ctx, db, "create snapshot "+snapshot+" for database "+database)
 		defer issue29208Cleanup(t, db, "drop snapshot "+snapshot)
-		execSQLRequire(t, ctx, db, "alter table "+relation+" modify column v int default 9, algorithm=copy")
-		_, err = db.ExecContext(ctx, replace)
+		testutils.RequireExec(t, ctx, db, "alter table "+relation+" modify column v int default 9, algorithm=copy")
+		_, err := db.ExecContext(ctx, replace)
 		require.ErrorContains(t, err, "data-branch lineage cannot drop and add column 'v'")
 
-		execSQLRequire(t, ctx, db, "drop database "+database)
-		execSQLRequire(t, ctx, db, "create database "+database)
-		execSQLRequire(t, ctx, db, create)
-		execSQLRequire(t, ctx, db, "insert into "+relation+" values (1,11)")
-		execSQLRequire(t, ctx, db, replace)
+		testutils.RequireExec(t, ctx, db, "drop database "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, create)
+		testutils.RequireExec(t, ctx, db, "insert into "+relation+" values (1,11)")
+		testutils.RequireExec(t, ctx, db, replace)
 
 		var value int
 		require.NoError(t, db.QueryRowContext(ctx, "select v from "+relation+" where id=1").Scan(&value))
@@ -236,14 +232,13 @@ func TestIssue29208CopyAlterMatchesDatabaseSnapshotIdentity(t *testing.T) {
 
 func TestIssue29208CopyAlterChecksSnapshotTableMembership(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		sys := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		t.Cleanup(func() { sys.Close() })
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const account = "issue29208_snapshot_membership"
-		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 		t.Cleanup(func() { issue29208Cleanup(t, sys, "drop account "+account) })
 		tenant := issue29208OpenTenant(t, account, cn)
 
@@ -259,8 +254,8 @@ func TestIssue29208CopyAlterChecksSnapshotTableMembership(t *testing.T) {
 				late := database + ".later"
 				create := func(relation string) {
 					t.Helper()
-					execSQLRequire(t, ctx, db, "create table "+relation+"(id int primary key, v int)")
-					execSQLRequire(t, ctx, db, "insert into "+relation+" values (1,7)")
+					testutils.RequireExec(t, ctx, db, "create table "+relation+"(id int primary key, v int)")
+					testutils.RequireExec(t, ctx, db, "insert into "+relation+" values (1,7)")
 				}
 				replace := func(relation string) string {
 					return "alter table " + relation + " drop column v, add column v int default 13, algorithm=copy"
@@ -271,16 +266,16 @@ func TestIssue29208CopyAlterChecksSnapshotTableMembership(t *testing.T) {
 					require.NoError(t, db.QueryRowContext(ctx, "select v from "+relation+" where id=1").Scan(&value))
 					require.Equal(t, want, value)
 				}
-				execSQLRequire(t, ctx, db, "create database "+database)
+				testutils.RequireExec(t, ctx, db, "create database "+database)
 				defer issue29208Cleanup(t, db, "drop database if exists "+database)
 				create(original)
 				target := scope
 				if scope == "database" {
 					target += " " + database
 				}
-				execSQLRequire(t, ctx, db, "create snapshot "+snapshot+" for "+target)
+				testutils.RequireExec(t, ctx, db, "create snapshot "+snapshot+" for "+target)
 				defer issue29208Cleanup(t, db, "drop snapshot "+snapshot)
-				execSQLRequire(t, ctx, db, "alter table "+original+" modify column v int default 9, algorithm=copy")
+				testutils.RequireExec(t, ctx, db, "alter table "+original+" modify column v int default 9, algorithm=copy")
 				_, err := db.ExecContext(ctx, replace(original))
 				require.ErrorContains(t, err, "data-branch lineage cannot drop and add column 'v'")
 
@@ -288,14 +283,13 @@ func TestIssue29208CopyAlterChecksSnapshotTableMembership(t *testing.T) {
 				txn, err := db.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer txn.Rollback()
-				_, err = txn.ExecContext(ctx, "/* cloud_nonuser */ "+replace(late))
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, txn, "/* cloud_nonuser */ "+replace(late))
 				require.NoError(t, txn.Commit())
 				assertValue(late, 13)
 
-				execSQLRequire(t, ctx, db, "drop table "+original)
+				testutils.RequireExec(t, ctx, db, "drop table "+original)
 				create(original)
-				execSQLRequire(t, ctx, db, replace(original))
+				testutils.RequireExec(t, ctx, db, replace(original))
 				assertValue(original, 13)
 				assertValue(original+" {snapshot='"+snapshot+"'}", 7)
 			})

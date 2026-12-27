@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -36,7 +35,7 @@ import (
 // BuildPlan.
 func enumNumericMockContext(t *testing.T, idType, valType planpb.Type) *MockCompilerContext {
 	t.Helper()
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext().(*MockCompilerContext)
+	ctx := newTestOptimizer(t).CurrentContext().(*MockCompilerContext)
 	table := ctx.tables["single_idx_t"]
 	require.NotNil(t, table, "mock schema table single_idx_t must exist")
 	table.Cols[0].Typ = idType
@@ -421,8 +420,7 @@ func enumNumericInputBatches(t *testing.T, input *batch.Batch, exprs ...*planpb.
 // asserting the value bitmap and the NULL bitmap row by row.
 func requireBoundEnumUint16Bool(t *testing.T, proc *process.Process, batches []*batch.Batch, expr *planpb.Expr, want []enumUint16BoolRow) {
 	t.Helper()
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	defer executor.Free()
 	result, err := executor.Eval(proc, batches, nil)
 	require.NoError(t, err)
@@ -444,8 +442,7 @@ func requireBoundEnumUint16Bool(t *testing.T, proc *process.Process, batches []*
 // expression and asserts value and NULL bitmaps row by row.
 func requireBoundEnumUint16Values(t *testing.T, proc *process.Process, batches []*batch.Batch, expr *planpb.Expr, want []enumUint16ValueRow) {
 	t.Helper()
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	defer executor.Free()
 	result, err := executor.Eval(proc, batches, nil)
 	require.NoError(t, err)

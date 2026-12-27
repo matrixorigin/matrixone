@@ -37,10 +37,9 @@ func TestBindCurrentTimeFamilyPreservesLiteralFSP(t *testing.T) {
 		{"curtime", types.T_time.ToType(), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), tc.name, []*Expr{
+			expr := mustBindFunction(t, context.Background(), tc.name, []*Expr{
 				makePlan2Int64ConstExprWithType(tc.fsp),
 			})
-			require.NoError(t, err)
 			require.Equal(t, tc.fsp, int64(expr.Typ.Scale))
 			require.Equal(t, tc.defaultTyp.Oid, types.T(expr.Typ.Id))
 		})
@@ -58,8 +57,7 @@ func TestBindCurrentTimeFamilyKeepsDefaultForRuntimeFSP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			arg := &Expr{Typ: makePlan2Type(&tc.input)}
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), tc.name, []*Expr{arg})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, context.Background(), tc.name, []*Expr{arg})
 			require.Equal(t, tc.want, expr.Typ.Scale)
 		})
 	}
@@ -71,8 +69,7 @@ func TestBindCurrentTimeFamilyDefaultsToZeroFSP(t *testing.T) {
 		"current_time", "curtime",
 	} {
 		t.Run(name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, nil)
-			require.NoError(t, err)
+			expr := mustBindFunction(t, context.Background(), name, nil)
 			require.Equal(t, int32(0), expr.Typ.Scale)
 		})
 	}

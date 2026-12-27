@@ -34,8 +34,7 @@ func TestCollationMetadataStringShapeConversions(t *testing.T) {
 	} {
 		source := types.NewWithCharset(tc.oid, tc.width, 0, tc.charset)
 		source.CollationVersion = 1
-		resolved, err := GetFunctionByName(t.Context(), "upper", []types.Type{source})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, t.Context(), "upper", []types.Type{source})
 		result := resolved.GetReturnType()
 		require.Equal(t, source.Charset, result.Charset)
 		require.Equal(t, source.CollationVersion, result.CollationVersion)

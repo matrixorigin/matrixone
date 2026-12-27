@@ -21,8 +21,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -52,15 +50,13 @@ func TestIndexMaintenanceViewBindingDoesNotEvaluate(t *testing.T) {
 		"select unzip_file(concat('/unused/',cast(enable_fault_injection() as char))) from tpch.nation",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, sql)
 			defer stmt.Free()
 			require.NoError(t, BindIndexMaintenanceView(compiler, stmt.(*tree.Select)))
 			require.False(t, fault.Status(), "binding a consumed view must not evaluate its expressions")
 		})
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "enable_fault_injection", nil)
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "enable_fault_injection", nil)
 	builder := NewQueryBuilder(planpb.Query_SELECT, compiler, false, true)
 	_, _ = literalUint64ForStats(expr, builder)
 	require.False(t, fault.Status(), "bind-time statistics must not evaluate a LIMIT expression")

@@ -23,6 +23,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,13 +31,10 @@ func TestIssue28911BinaryUncompressedLengthWarnings(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		assertWarnings := func(t *testing.T, want int) {
 			t.Helper()
@@ -65,8 +63,7 @@ func TestIssue28911BinaryUncompressedLengthWarnings(t *testing.T) {
 			require.Equal(t, int64(0), got)
 			assertWarnings(t, 1)
 		})
-		stmt, err := conn.PrepareContext(ctx, "select uncompressed_length(?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, "select uncompressed_length(?)")
 		defer stmt.Close()
 		for _, tc := range []struct {
 			name     string

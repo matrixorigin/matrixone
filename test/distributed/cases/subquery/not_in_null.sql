@@ -111,6 +111,12 @@ select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 whe
 -- The list reuses the shuffle of the inner join below it.
 select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select u.id from b1m u join a1m t on u.id = t.id where u.id > 500000);
 
+-- Grouping the NOT IN list can make RIGHT ANTI reuse its buckets.
+-- With one missing partner the group for NULL rules out every outer row.
+-- Matching that partner leaves the same disjoint keys without NULL.
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000 where x.id >= 400000 group by t.k);
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id where x.id >= 400000 group by t.k);
+
 -- A runtime filter or an index join on the list of a RIGHT ANTI join must not
 -- drop its NULL key: a small, filtered outer side and a large list with one
 -- NULL key (x.id = 1 has no partner), without and with a shuffle.

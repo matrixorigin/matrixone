@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -144,7 +145,7 @@ func TestRoundFloat64ExtremeScaleOverflow(t *testing.T) {
 // Column-vector path with a const digits argument (opUnaryFixedToFixed):
 // the scalar scale -308 fix must hold for every row.
 func TestTruncateFloat64VectorExtremeScales(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{1e308, -1e308, 1e200}, nil)
@@ -159,7 +160,7 @@ func TestTruncateFloat64VectorExtremeScales(t *testing.T) {
 // Column-vector path with a per-row digits argument
 // (opBinaryFixedFixedToFixed): the fix must not depend on const folding.
 func TestRoundFloat64VectorDynamicDigitsExtremeScales(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{1e308, 1e308, 1e308}, nil)
@@ -178,7 +179,7 @@ func TestRoundFloat64VectorDynamicDigitsExtremeScales(t *testing.T) {
 // which the SQL executor surfaces as a stable client error (no panic, no
 // stack, no partial row output; BVT/SQL evidence in the issue batch).
 func TestRoundFloat64WrapperConstDigitsErrorChannel(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{1e308, 1.5e308}, nil)
@@ -197,7 +198,7 @@ func TestRoundFloat64WrapperConstDigitsErrorChannel(t *testing.T) {
 // success-then-overflow mix must abort with the same error rather than
 // emitting the partial row set.
 func TestRoundFloat64WrapperRowwiseDigitsErrorChannel(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{1e308, 1.5e308}, nil)
@@ -214,7 +215,7 @@ func TestRoundFloat64WrapperRowwiseDigitsErrorChannel(t *testing.T) {
 // A NULL input row is never evaluated: the would-be-overflow value
 // hidden by NULL must not fail the call.
 func TestRoundFloat64WrapperNullRowSkipped(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{1e308, 1.5e308}, []bool{false, true})
@@ -271,7 +272,7 @@ func TestTruncateFloat64MidGridSemantics(t *testing.T) {
 // Same mid-grid contract through the production vector wrapper with a const
 // digits argument (opUnaryFixedToFixedWithErrorCheck lane).
 func TestTruncateFloat64VectorMidGridConstDigits(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{1e24, -1e24, 1.1e24}, nil)
@@ -286,7 +287,7 @@ func TestTruncateFloat64VectorMidGridConstDigits(t *testing.T) {
 // Same mid-grid contract with a per-row (dynamic) digits column
 // (opBinaryFixedFixedToFixedWithErrorCheck lane).
 func TestTruncateFloat64VectorDynamicDigitsMidGrid(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{1e24, -1e24, 1.1e24}, nil)
@@ -437,7 +438,7 @@ func TestRoundTruncateFloat64FlMaxFiniteRescaleR22(t *testing.T) {
 // digits argument (opUnaryFixedToFixedWithErrorCheck lane), including the
 // negative mirrors and the reviewer nested repro's inner fragment.
 func TestTruncateFloat64VectorGridSnapConstDigitsR22(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(),
@@ -467,7 +468,7 @@ func TestTruncateFloat64VectorGridSnapConstDigitsR22(t *testing.T) {
 // Grid-snap + idempotence through the per-row (dynamic) digits column
 // (opBinaryFixedFixedToFixedWithErrorCheck lane).
 func TestTruncateFloat64VectorGridSnapDynamicDigitsR22(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	values := NewFunctionTestInput(types.T_float64.ToType(),
@@ -487,7 +488,7 @@ func TestTruncateFloat64VectorGridSnapDynamicDigitsR22(t *testing.T) {
 // vector wrapper (opUnaryFixedToFixedWithErrorCheck lane) must not raise
 // ER_DATA_OUT_OF_RANGE for either function or either sign.
 func TestRoundTruncateFloat64VectorFlMaxFiniteConstDigitsR22(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	digits := NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-200}, nil)
@@ -648,7 +649,7 @@ func TestRoundTruncateFloat64IdempotenceSweepR48(t *testing.T) {
 // first output vector (PR review 5673058412 asked for scalar/vector and
 // const/dynamic nested regressions).
 func TestTruncateFloat64VectorGridSnapR48(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	vals := []float64{r48x15, -r48x15, r48x14, -r48x14, r48x14hi, r48x14lo, r48x13, -r48x13}
@@ -692,7 +693,7 @@ func TestTruncateFloat64VectorGridSnapR48(t *testing.T) {
 // remapped fl(N·10^25) to the lattice value N*fl(10^25)); lattice values and
 // the one-ULP off-grid row follow the float-domain lane exactly as before.
 func TestRoundFloat64VectorGridSnapR48(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	vals := []float64{r48x15, -r48x15, r48x14, -r48x14, r48x14hi, r48x14lo, r48x13}

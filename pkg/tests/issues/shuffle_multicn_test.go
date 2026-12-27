@@ -38,14 +38,10 @@ func TestMultiCNShuffleJoinDrainsPersistedInputs(t *testing.T) {
 		const database = "shuffle_multicn_drain"
 		var connections []*sql.Conn
 		for i := 0; i < 2; i++ {
-			cn, err := cluster.GetCNService(i)
-			require.NoError(t, err)
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/",
-				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, cluster, i)
+			db := testutils.OpenCN(t, cn)
 			defer db.Close()
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 			connections = append(connections, conn)
 		}

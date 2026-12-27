@@ -55,7 +55,7 @@ func runKeyedPaths(t *testing.T, sql string, keys []int32) ([]string, error) {
 		}
 		return nil, nil
 	})
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, sql, 1)
 	require.NoError(t, err)

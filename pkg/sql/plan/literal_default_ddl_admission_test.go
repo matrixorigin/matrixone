@@ -26,9 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -40,8 +37,7 @@ import (
 // returns its column definition. Callers own the parsed statement.
 func parseDDLDefaultColumn(t testing.TB, decl string) *tree.ColumnTableDef {
 	t.Helper()
-	stmt, err := mysql.ParseOne(context.Background(), "create table t ("+decl+")", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t ("+decl+")")
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
 	colDef, ok := createTable.Defs[0].(*tree.ColumnTableDef)
@@ -343,7 +339,7 @@ func TestTableDumpVerifiesLegacyNumericWidthLiteralDefault(t *testing.T) {
 	require.Equal(t, "TestGenerateLegacyNumericWidthLiteralDefaultFixture", file.Generator)
 	require.Len(t, file.Fixtures, 2)
 
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &plan.TableDef{Name: "t"}
 
 	for name, sql := range file.Cases {
@@ -368,8 +364,7 @@ func TestTableDumpVerifiesLegacyNumericWidthLiteralDefault(t *testing.T) {
 			require.True(t, proto.Equal(snapshot, &source))
 
 			// The same SQL authored today is rejected by the new DDL admission.
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
 			_, err = BuildPlan(compiler, stmt, false, nil)
 			require.Error(t, err)
@@ -399,13 +394,9 @@ func TestTableDumpVerifiesLegacyNumericWidthLiteralDefault(t *testing.T) {
 // correction; the historical positive-width fixtures above keep their own
 // immutable payload bytes.
 func TestTableDumpVerifiesNewSignedDecimalLiteralDefault(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(5) default -1.25)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(5) default -1.25)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 
@@ -427,7 +418,7 @@ func TestTableDumpVerifiesNewSignedDecimalLiteralDefault(t *testing.T) {
 	require.Equal(t, "-1.25", col.Default.OriginString, "origin text keeps the exact signed literal, sign included")
 
 	snapshot := proto.Clone(source)
-	_, err = AnalyzeTableDumpBindings(compiler, source, source)
+	_, err := AnalyzeTableDumpBindings(compiler, source, source)
 	require.NoError(t, err, "the persisted reading of a new signed default must keep verifying: %v", err)
 	require.True(t, proto.Equal(snapshot, source), "dump verification must not mutate the persisted payload")
 
@@ -474,12 +465,8 @@ func TestTableDumpVerifiesAdmittedParenthesizedSignedDecimalExpressionDefault(t 
 
 	// The complete CREATE plan stores the same catalog state and must keep
 	// verifying through the real dump consumer unchanged.
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(1) default (-0.25))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	compiler := newTestCompiler(t, false)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(1) default (-0.25))")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 
@@ -528,12 +515,8 @@ func TestTableDumpVerifiesAdmittedParenthesizedSignedDecimalExpressionDefault(t 
 // legal witnesses against the real stored payload, the older tree's fold of
 // the same origin keeps verifying, and a tampered payload stays rejected.
 func TestTableDumpVerifiesLeadingZeroBareSignedDecimalDefault(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(5) default -000001.25)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	compiler := newTestCompiler(t, false)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(5) default -000001.25)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 	var col *plan.ColDef
@@ -548,7 +531,7 @@ func TestTableDumpVerifiesLeadingZeroBareSignedDecimalDefault(t *testing.T) {
 
 	// This tree's stored payload must verify end to end.
 	snapshot := proto.Clone(source)
-	_, err = AnalyzeTableDumpBindings(compiler, source, source)
+	_, err := AnalyzeTableDumpBindings(compiler, source, source)
 	require.NoError(t, err, "dump verification must compare both producer witnesses against the stored payload: %v", err)
 	require.True(t, proto.Equal(snapshot, source), "dump verification must not mutate the persisted payload")
 
@@ -659,12 +642,8 @@ func TestDDLUnaryPlusBareLiteralAdmission(t *testing.T) {
 	// The persisted consumer reparses the origin: the plus form must
 	// self-verify through the real table-dump analysis exactly like the
 	// minus form in TestTableDumpVerifiesNewSignedDecimalLiteralDefault.
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t (v varchar(5) default +1.25)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	compiler := newTestCompiler(t, false)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(5) default +1.25)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 	snapshot := proto.Clone(source)

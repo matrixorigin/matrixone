@@ -599,10 +599,7 @@ func Test_handleCreateCdc(t *testing.T) {
 		create  *tree.CreateCDC
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
@@ -757,10 +754,8 @@ func Test_handleCreateCdc(t *testing.T) {
 }
 
 func Test_doCreateCdc_invalidStartTs(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	pu := config.ParameterUnit{}
@@ -861,10 +856,8 @@ func setupCreateCDCTimestampTest(t *testing.T) (newCreate func(option ...string)
 // persistence contract in the frontend option-validation path: fractional
 // RFC3339 boundaries persist at full precision for both options.
 func Test_doCreateCdc_startTsEndTsFractionalPrecision(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	newCreate := setupCreateCDCTimestampTest(t)
@@ -884,10 +877,8 @@ func Test_doCreateCdc_startTsEndTsFractionalPrecision(t *testing.T) {
 // StartTs or EndTs value fails with an error that discloses the
 // session-time-zone interpretation of the unzoned format.
 func Test_doCreateCdc_startTsEndTsZoneDisclosureError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	newCreate := setupCreateCDCTimestampTest(t)
@@ -2139,10 +2130,7 @@ func Test_updateCdc_cancel(t *testing.T) {
 		st  tree.Statement
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	drop := &tree.DropCDC{
@@ -2259,10 +2247,7 @@ func Test_updateCdc_cancel_all(t *testing.T) {
 		st  tree.Statement
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
@@ -2351,10 +2336,7 @@ func Test_updateCdc_pause(t *testing.T) {
 		st  tree.Statement
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	pause := &tree.PauseCDC{
@@ -2452,10 +2434,7 @@ func Test_updateCdc_pause_all(t *testing.T) {
 		st  tree.Statement
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
@@ -2550,10 +2529,7 @@ func Test_updateCdc_restart(t *testing.T) {
 		st  tree.Statement
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	restart := &tree.RestartCDC{
@@ -2649,10 +2625,7 @@ func Test_updateCdc_resume(t *testing.T) {
 		st  tree.Statement
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	resume := &tree.ResumeCDC{
@@ -2824,7 +2797,7 @@ func Test_handleShowCdc(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	show := &tree.ShowCDC{
@@ -4721,10 +4694,7 @@ func Test_execFrontend(t *testing.T) {
 	pu := config.ParameterUnit{}
 	setPu("", &pu)
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{

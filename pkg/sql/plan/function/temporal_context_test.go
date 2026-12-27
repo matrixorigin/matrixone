@@ -33,8 +33,7 @@ func TestTemporalContextResolution(t *testing.T) {
 				if name == "and" || name == "or" || name == "xor" {
 					args = append(args, types.T_bool.ToType())
 				}
-				resolved, err := GetFunctionByName(context.Background(), name, args)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, context.Background(), name, args)
 				require.True(t, resolved.needCast)
 				require.Equal(t, types.T_bool, resolved.targetTypes[0].Oid)
 				require.Equal(t, types.T_bool, resolved.retType.Oid)
@@ -46,8 +45,7 @@ func TestTemporalContextResolution(t *testing.T) {
 				if name == "round" || name == "truncate" {
 					args = append(args, types.T_int64.ToType())
 				}
-				resolved, err := GetFunctionByName(context.Background(), name, args)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, context.Background(), name, args)
 				require.True(t, resolved.needCast)
 				require.Equal(t, types.T_float64, resolved.targetTypes[0].Oid)
 				if name == "sign" {
@@ -58,8 +56,7 @@ func TestTemporalContextResolution(t *testing.T) {
 			})
 		}
 		for _, name := range []string{"round", "truncate"} {
-			resolved, err := GetFunctionByName(context.Background(), name, []types.Type{source, types.T_bool.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), name, []types.Type{source, types.T_bool.ToType()})
 			require.Equal(t, types.T_float64, resolved.targetTypes[0].Oid)
 			require.Equal(t, types.T_int64, resolved.targetTypes[1].Oid)
 		}

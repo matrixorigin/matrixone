@@ -182,8 +182,7 @@ func TestOwnerScopedChangesHandleReroutesReplayRecovery(t *testing.T) {
 func TestLCAScanDerivesOwnerContextFromLiveCallerContext(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	ses := newSes(nil, ctrl)
-	defer ses.Close()
+	ses := newPrivilegeSession(t, nil)
 	ctx := defines.AttachAccountId(context.Background(), 200) // subscriber stmt account
 
 	type scanCall struct {

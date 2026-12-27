@@ -82,7 +82,7 @@ func routineCatalogReadResult(routines ...catalogTestRoutine) *MysqlResultSet {
 
 // readRoutinesLegacy makes the routine catalog of name in database one that
 // predates routineCatalogSQL.
-func readRoutinesLegacy(t *testing.T, background *backgroundExecTestWithHistory, compiler *TxnCompilerContext, name, database string) {
+func readRoutinesLegacy(t *testing.T, background *backgroundExecTest, compiler *TxnCompilerContext, name, database string) {
 	t.Helper()
 	background.sql2err[catalogSQLOf(t, compiler, name, database)] = moerr.NewBadFieldError(context.Background(), "active_revision", "f")
 }
@@ -203,12 +203,11 @@ func pythonCatalogTestRoutine(t *testing.T, id int64, args string) catalogTestRo
 	}
 }
 
-func newRoutineCatalogTest(t *testing.T) (*TxnCompilerContext, *backgroundExecTestWithHistory) {
+func newRoutineCatalogTest(t *testing.T) (*TxnCompilerContext, *backgroundExecTest) {
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previous := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background
@@ -228,9 +227,9 @@ func bigintArgs(n int) []*pbplan.Expr {
 	return args
 }
 
-func countExecuted(background *backgroundExecTestWithHistory, sql string) int {
+func countExecuted(background *backgroundExecTest, sql string) int {
 	n := 0
-	for _, executed := range background.executedSqls {
+	for _, executed := range background.executedSQLs {
 		if executed == sql {
 			n++
 		}
@@ -303,7 +302,7 @@ func TestRoutineCatalogResolvesAsTheSeparateReads(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, countExecuted(background, catalogSQL))
 		if !legacy {
-			require.Len(t, background.executedSqls, 3, "begin, the read and commit: %v", background.executedSqls)
+			require.Len(t, background.executedSQLs, 3, "begin, the read and commit: %v", background.executedSQLs)
 		}
 		return resolved
 	}

@@ -19,7 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/internal/rolegrant"
-	"github.com/stretchr/testify/require"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 // Two disjoint GRANTs must validate against the same committed role graph.
@@ -28,8 +28,7 @@ import (
 // The two-CN variant runs in the multicn package on its shared fixture.
 func TestConcurrentRoleGrantCannotCommitCycle(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		rolegrant.RunConcurrentCycle(t, cn, cn)
 	})
 }

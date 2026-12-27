@@ -17,12 +17,12 @@ package issues
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,13 +43,10 @@ func TestIssue31882And31913ValuesSubqueryNullAndUnionDateTime(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		t.Run("issue_31882_values_subquery_and_null", func(t *testing.T) {
@@ -90,48 +87,35 @@ func issue31882ValuesSubqueryAndNull(t *testing.T, conn *sql.Conn) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
-	_, err := conn.ExecContext(ctx, "create database if not exists "+dbName)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "create database if not exists "+dbName)
 	defer dropOwnedDatabase(t, conn, dbName)
-	_, err = conn.ExecContext(ctx, "use "+dbName)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, "drop table if exists t_values_subquery_null")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx,
-		`create table t_values_subquery_null (
+	testutils.RequireExec(t, ctx, conn, "use "+dbName)
+	testutils.RequireExec(t, ctx, conn, "drop table if exists t_values_subquery_null")
+	testutils.RequireExec(t, ctx, conn, `create table t_values_subquery_null (
 				id int primary key,
 				a int,
 				d decimal(10,2),
 				v varchar(32),
 				vc vecf32(3)
 			)`)
-	require.NoError(t, err)
 
 	// Bare NULL behind the subquery row: the NULL sits in the literal row
 	// whose first row determines the branch type.
-	_, err = conn.ExecContext(ctx,
-		`insert into t_values_subquery_null values
+	testutils.RequireExec(t, ctx, conn, `insert into t_values_subquery_null values
 				(1, (select 3), 1.10, 'a', '[1,2,3]'),
 				(2, null, null, null, null)`)
-	require.NoError(t, err)
 	// Bare NULL before the subquery row: reversed row order.
-	_, err = conn.ExecContext(ctx,
-		`insert into t_values_subquery_null values
+	testutils.RequireExec(t, ctx, conn, `insert into t_values_subquery_null values
 				(-2, null, null, null, null),
 				(-1, (select 4), 4.40, 'b', '[4,5,6]')`)
-	require.NoError(t, err)
 	// Bare NULL in the same row as another column's subquery, plus a
 	// NULL-only literal row behind a typed literal row.
-	_, err = conn.ExecContext(ctx,
-		`insert into t_values_subquery_null values
+	testutils.RequireExec(t, ctx, conn, `insert into t_values_subquery_null values
 				(3, (select 30), null, 'c', null),
 				(-3, 5, 5.50, 'd', '[7,8,9]'),
 				(-4, null, null, null, null)`)
-	require.NoError(t, err)
 	// Single-row statement: the branch projection has no UNION ALL.
-	_, err = conn.ExecContext(ctx,
-		`insert into t_values_subquery_null values (6, (select 60), 6.60, 'e', null)`)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, `insert into t_values_subquery_null values (6, (select 60), 6.60, 'e', null)`)
 
 	// Every inserted row must be stored: the supplied values round-trip
 	// and every bare NULL is stored as SQL NULL.
@@ -182,12 +166,9 @@ func issue31882ValuesSubqueryAndNull(t *testing.T, conn *sql.Conn) {
 	// Prepared execution: parameters keep working in a VALUES statement
 	// that also contains a scalar subquery, and a NULL parameter stores
 	// NULL.
-	_, err = conn.ExecContext(ctx, "drop table if exists p_values_subquery_null")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `create table p_values_subquery_null (id int primary key, a int, v varchar(8))`)
-	require.NoError(t, err)
-	stmt, err := conn.PrepareContext(ctx, `insert into p_values_subquery_null values (?, (select 41), ?)`)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "drop table if exists p_values_subquery_null")
+	testutils.RequireExec(t, ctx, conn, `create table p_values_subquery_null (id int primary key, a int, v varchar(8))`)
+	stmt := testutils.RequirePrepare(t, ctx, conn, `insert into p_values_subquery_null values (?, (select 41), ?)`)
 	defer stmt.Close()
 	_, err = stmt.ExecContext(ctx, 10, nil)
 	require.NoError(t, err)
@@ -222,12 +203,9 @@ func issue31882ValuesSubqueryAndNull(t *testing.T, conn *sql.Conn) {
 
 	// NOT NULL enforcement: a bare NULL into a NOT NULL column still
 	// errors, and the same connection keeps working afterwards.
-	_, err = conn.ExecContext(ctx, "drop table if exists nn_values_subquery_null")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `create table nn_values_subquery_null (id int primary key, a int not null, v int)`)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `insert into nn_values_subquery_null values (1, (select 1), null)`)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "drop table if exists nn_values_subquery_null")
+	testutils.RequireExec(t, ctx, conn, `create table nn_values_subquery_null (id int primary key, a int not null, v int)`)
+	testutils.RequireExec(t, ctx, conn, `insert into nn_values_subquery_null values (1, (select 1), null)`)
 	_, err = conn.ExecContext(ctx, `insert into nn_values_subquery_null values (2, null, (select 1))`)
 	require.Error(t, err, "NOT NULL must reject a bare NULL even when another column carries a subquery")
 	var mysqlErr *mysql.MySQLError
@@ -244,19 +222,14 @@ func issue31882ValuesSubqueryAndNull(t *testing.T, conn *sql.Conn) {
 
 	// REPLACE lowers through the same branch machinery and must store
 	// the NULL and the subquery result the same way.
-	_, err = conn.ExecContext(ctx, "drop table if exists r_values_subquery_null")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `create table r_values_subquery_null (id int primary key, a int)`)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `insert into r_values_subquery_null values (2, (select 2))`)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `replace into r_values_subquery_null values (2, null)`)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "drop table if exists r_values_subquery_null")
+	testutils.RequireExec(t, ctx, conn, `create table r_values_subquery_null (id int primary key, a int)`)
+	testutils.RequireExec(t, ctx, conn, `insert into r_values_subquery_null values (2, (select 2))`)
+	testutils.RequireExec(t, ctx, conn, `replace into r_values_subquery_null values (2, null)`)
 	var rA sql.NullInt64
 	require.NoError(t, conn.QueryRowContext(ctx, `select a from r_values_subquery_null where id = 2`).Scan(&rA))
 	require.False(t, rA.Valid, "REPLACE must store the NULL")
-	_, err = conn.ExecContext(ctx, `replace into r_values_subquery_null values (2, (select 22))`)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, `replace into r_values_subquery_null values (2, (select 22))`)
 	require.NoError(t, conn.QueryRowContext(ctx, `select a from r_values_subquery_null where id = 2`).Scan(&rA))
 	require.True(t, rA.Valid)
 	require.Equal(t, int64(22), rA.Int64)

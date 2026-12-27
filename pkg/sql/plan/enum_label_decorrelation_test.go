@@ -64,9 +64,8 @@ func TestEnumLabelDisplayGuardedLiftProof(t *testing.T) {
 	framed := &Expr{Typ: planpb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:11:9", Charset: types.EnumEncodingFramed},
 		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1}}}
 	for _, tag := range []int64{int64(types.EnumEncodingFramed), int64(types.EnumEncodingLegacy)} {
-		display, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastIndexToValueFun,
+		display := mustBindFunction(t, ctx, moEnumCastIndexToValueFun,
 			[]*Expr{makePlan2StringConstExprWithType(framed.Typ.Enumvalues), framed, makePlan2Int64ConstExprWithType(tag)})
-		require.NoError(t, err)
 		require.Equal(t, tag != int64(types.EnumEncodingFramed), containsVolatileFunctionImpl(display, true),
 			"the tag must name the operand's own encoding")
 	}
@@ -77,27 +76,22 @@ func TestEnumLabelDisplayGuardedLiftProof(t *testing.T) {
 		{"1,9", false},
 		{"1", true},
 	} {
-		display, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastIndexToValueFun,
+		display := mustBindFunction(t, ctx, moEnumCastIndexToValueFun,
 			[]*Expr{makePlan2StringConstExprWithType(tc.domain), column})
-		require.NoError(t, err)
 		require.True(t, containsVolatileFunction(display), "folding/pushdown admission stays conservative")
 		require.Equal(t, tc.unsafe, containsVolatileFunctionImpl(display, true), tc.domain)
 	}
 
 	setType := planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}
 	setColumn := &Expr{Typ: setType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1}}}
-	display, err := BindFuncExprImplByPlanExpr(ctx, moSetCastIndexToValueFun,
+	display := mustBindFunction(t, ctx, moSetCastIndexToValueFun,
 		[]*Expr{makePlan2StringConstExprWithType("a,b"), setColumn})
-	require.NoError(t, err)
 	require.True(t, containsVolatileFunction(display))
 	require.False(t, containsVolatileFunctionImpl(display, true))
 
-	random, err := BindFuncExprImplByPlanExpr(ctx, "rand", nil)
-	require.NoError(t, err)
-	label, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastIndexToValueFun,
+	random := mustBindFunction(t, ctx, "rand", nil)
+	label := mustBindFunction(t, ctx, moEnumCastIndexToValueFun,
 		[]*Expr{makePlan2StringConstExprWithType("1,9"), column})
-	require.NoError(t, err)
-	mixed, err := BindFuncExprImplByPlanExpr(ctx, "concat", []*Expr{label, random})
-	require.NoError(t, err)
+	mixed := mustBindFunction(t, ctx, "concat", []*Expr{label, random})
 	require.True(t, containsVolatileFunctionImpl(mixed, true), "other volatile inputs stay inadmissible")
 }

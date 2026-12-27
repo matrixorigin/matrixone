@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,14 +31,12 @@ func TestIssue26123DatabaseCopiesKeepLikeMetacharacterFKTables(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
-		execSQLRequire(t, ctx, db, "set role moadmin")
-		execSQLRequire(t, ctx, db, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
+		testutils.RequireExec(t, ctx, db, "set role moadmin")
+		testutils.RequireExec(t, ctx, db, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
 
 		copyModes := []struct {
 			name string
@@ -71,22 +70,22 @@ func TestIssue26123DatabaseCopiesKeepLikeMetacharacterFKTables(t *testing.T) {
 		}
 
 		const sourceDB = "issue_26123_source"
-		execSQLRequire(t, ctx, db, "drop database if exists `"+sourceDB+"`")
+		testutils.RequireExec(t, ctx, db, "drop database if exists `"+sourceDB+"`")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists `"+sourceDB+"`")
 		}()
-		execSQLRequire(t, ctx, db, "create database `"+sourceDB+"`")
-		execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`.`parent_t` (id int primary key)")
-		execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`.`parent_t` values (1)")
-		execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`.`a0b` (id int primary key)")
-		execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`.`a0b` values (22)")
+		testutils.RequireExec(t, ctx, db, "create database `"+sourceDB+"`")
+		testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`.`parent_t` (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`.`parent_t` values (1)")
+		testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`.`a0b` (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`.`a0b` values (22)")
 		for _, tc := range tableCases {
-			execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`."+tc.tableNameSQL+
+			testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`."+tc.tableNameSQL+
 				" (id int primary key, parent_id int, foreign key (parent_id) references `"+
 				sourceDB+"`.`parent_t`(id))")
-			execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`."+tc.tableNameSQL+" values (11, 1)")
+			testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`."+tc.tableNameSQL+" values (11, 1)")
 		}
 
 		for _, mode := range copyModes {
@@ -97,8 +96,8 @@ func TestIssue26123DatabaseCopiesKeepLikeMetacharacterFKTables(t *testing.T) {
 					defer cleanupCancel()
 					execSQLMaybe(t, cleanupCtx, db, "drop database if exists `"+targetDB+"`")
 				}()
-				execSQLRequire(t, ctx, db, "drop database if exists `"+targetDB+"`")
-				execSQLRequire(t, ctx, db, mode.copy(sourceDB, targetDB))
+				testutils.RequireExec(t, ctx, db, "drop database if exists `"+targetDB+"`")
+				testutils.RequireExec(t, ctx, db, mode.copy(sourceDB, targetDB))
 
 				for _, tc := range tableCases {
 					t.Run(tc.name, func(t *testing.T) {

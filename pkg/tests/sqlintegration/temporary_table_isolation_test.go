@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,25 +36,20 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const schema = "tmp_iso_30584"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 
-		owner, err := db.Conn(ctx)
-		require.NoError(t, err)
+		owner := testutils.RequireConn(t, ctx, db)
 		defer owner.Close()
-		attacker, err := db.Conn(ctx)
-		require.NoError(t, err)
+		attacker := testutils.RequireConn(t, ctx, db)
 		defer attacker.Close()
 
 		exec := func(t *testing.T, ctx context.Context, conn *sql.Conn, statement string, args ...any) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement, args...)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement, args...)
 		}
 		cleanup := func(t *testing.T, conn *sql.Conn, statement string) {
 			t.Helper()
@@ -125,18 +121,15 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 		cancel()
 
 		if !run("create_index_keeps_owner", func(t *testing.T, ctx context.Context) {
-			_, err := owner.ExecContext(ctx, "create index idx_v on victim_t(v)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "create index idx_v on victim_t(v)")
 			var value string
 			require.NoError(t, owner.QueryRowContext(ctx, "select v from victim_t where v='recreated'").Scan(&value))
 			require.Equal(t, "recreated", value)
-			_, err = owner.ExecContext(ctx, "drop index idx_v on victim_t")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "create unique index uk_v on victim_t(v)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "drop index idx_v on victim_t")
+			testutils.RequireExec(t, ctx, owner, "create unique index uk_v on victim_t(v)")
 			var indexPhysical string
 			require.NoError(t, owner.QueryRowContext(ctx, "select relname from mo_catalog.mo_tables where reldatabase=? and relname like '%mo_index%'", schema).Scan(&indexPhysical))
-			_, err = attacker.ExecContext(ctx, "select * from `"+schema+"`.`"+indexPhysical+"`")
+			_, err := attacker.ExecContext(ctx, "select * from `"+schema+"`.`"+indexPhysical+"`")
 			var sqlErr *mysql.MySQLError
 			require.ErrorAs(t, err, &sqlErr)
 			require.EqualValues(t, 1146, sqlErr.Number, "internal backfill must not grant another session access")
@@ -235,8 +228,7 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 			require.False(t, running, "Pause must drain and unpublish the executor")
 			exec := func(statement string) {
 				t.Helper()
-				_, err := owner.ExecContext(ctx, statement)
-				require.NoError(t, err, statement)
+				testutils.RequireExec(t, ctx, owner, statement)
 			}
 			exec("set experimental_fulltext2_index=1")
 			exec("create temporary table async_t(id int primary key, body varchar(100), fulltext ft(body) async)")
@@ -262,8 +254,7 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 				if !t.Run(sourceKind, func(t *testing.T) {
 					exec := func(t *testing.T, statement string) {
 						t.Helper()
-						_, err := owner.ExecContext(ctx, statement)
-						require.NoError(t, err, statement)
+						testutils.RequireExec(t, ctx, owner, statement)
 					}
 					qualifier := ""
 					if sourceKind == "temporary" {
@@ -289,8 +280,7 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 							if destinationKind == "temporary" {
 								qualifier = "temporary "
 							}
-							_, err := owner.ExecContext(ctx, "create "+qualifier+"table owned_clone_target clone owned_clone_source")
-							require.NoError(t, err)
+							testutils.RequireExec(t, ctx, owner, "create "+qualifier+"table owned_clone_target clone owned_clone_source")
 							defer cleanup(t, owner, "drop table owned_clone_target")
 							exec(t, "insert into owned_clone_target(v) values(12)")
 							var id, copied int
@@ -306,14 +296,10 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 					return
 				}
 			}
-			_, err := owner.ExecContext(ctx, "create table clone_source(id bigint auto_increment primary key, v int) auto_increment=10")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "insert into clone_source(v) values(1), (2)")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "create temporary table clone_target clone clone_source")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "insert into clone_target(v) values(3)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "create table clone_source(id bigint auto_increment primary key, v int) auto_increment=10")
+			testutils.RequireExec(t, ctx, owner, "insert into clone_source(v) values(1), (2)")
+			testutils.RequireExec(t, ctx, owner, "create temporary table clone_target clone clone_source")
+			testutils.RequireExec(t, ctx, owner, "insert into clone_target(v) values(3)")
 			var id int
 			require.NoError(t, owner.QueryRowContext(ctx, "select id from clone_target where v=3").Scan(&id))
 			require.Equal(t, 12, id)
@@ -351,17 +337,14 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 			defer func() {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
-				_, err := owner.ExecContext(cleanupCtx, "alter table "+publisherDB+".renamed_index rename to "+sqlquote.Ident(physicalIndex))
-				require.NoError(t, err)
+				testutils.RequireExec(t, cleanupCtx, owner, "alter table "+publisherDB+".renamed_index rename to "+sqlquote.Ident(physicalIndex))
 			}()
 			exec(t, ctx, owner, "create publication "+publication+" database "+publisherDB+" account "+account)
 
-			tenantDB, err := sql.Open("mysql", fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			tenantDB := testutils.OpenMySQL(t, fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 			defer tenantDB.Close()
 			tenantDB.SetMaxOpenConns(1)
-			subscriber, err := tenantDB.Conn(ctx)
-			require.NoError(t, err)
+			subscriber := testutils.RequireConn(t, ctx, tenantDB)
 			defer subscriber.Close()
 			execSubscriber := func(statement string) {
 				t.Helper()
@@ -428,24 +411,20 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 		}
 
 		if !run("fulltext_search_keeps_owner", func(t *testing.T, ctx context.Context) {
-			_, err := owner.ExecContext(ctx, "create temporary table search_t(id int primary key, title varchar(50), body varchar(100))")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "insert into search_t values(1, 'apple news', 'red apple'), (2, 'banana news', 'yellow banana')")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "create fulltext index ft on search_t(title, body)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "create temporary table search_t(id int primary key, title varchar(50), body varchar(100))")
+			testutils.RequireExec(t, ctx, owner, "insert into search_t values(1, 'apple news', 'red apple'), (2, 'banana news', 'yellow banana')")
+			testutils.RequireExec(t, ctx, owner, "create fulltext index ft on search_t(title, body)")
 			var id int
 			require.NoError(t, owner.QueryRowContext(ctx, "select id from search_t where match(title, body) against('apple')").Scan(&id))
 			require.Equal(t, 1, id)
 			var indexPhysical string
 			require.NoError(t, owner.QueryRowContext(ctx,
 				"select distinct i.index_table_name from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=? and t.relname like '%_search_t' and i.name='ft'", schema).Scan(&indexPhysical))
-			_, err = attacker.ExecContext(ctx, "select * from `"+schema+"`.`"+indexPhysical+"`")
+			_, err := attacker.ExecContext(ctx, "select * from `"+schema+"`.`"+indexPhysical+"`")
 			var sqlErr *mysql.MySQLError
 			require.ErrorAs(t, err, &sqlErr)
 			require.EqualValues(t, 1146, sqlErr.Number, "nested search must not grant another session access")
-			_, err = owner.ExecContext(ctx, "create temporary table search_clone clone search_t")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "create temporary table search_clone clone search_t")
 			require.NoError(t, owner.QueryRowContext(ctx, "select id from search_clone where match(title, body) against('apple')").Scan(&id))
 			require.Equal(t, 1, id)
 		}) {
@@ -455,17 +434,12 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 		if !run("clone_vector_index_keeps_owner", func(t *testing.T, ctx context.Context) {
 			var originalIVF int
 			require.NoError(t, owner.QueryRowContext(ctx, "select @@experimental_ivf_index").Scan(&originalIVF))
-			_, err := owner.ExecContext(ctx, "set experimental_ivf_index=1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "set experimental_ivf_index=1")
 			defer cleanup(t, owner, fmt.Sprintf("set experimental_ivf_index=%d", originalIVF))
-			_, err = owner.ExecContext(ctx, "create table vector_source(id int primary key, v vecf32(3))")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "insert into vector_source values(1, '[1,2,3]'), (2, '[2,2,3]')")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "create index ivf using ivfflat on vector_source(v) lists=1 op_type 'vector_l2_ops'")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "create temporary table vector_target clone vector_source")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "create table vector_source(id int primary key, v vecf32(3))")
+			testutils.RequireExec(t, ctx, owner, "insert into vector_source values(1, '[1,2,3]'), (2, '[2,2,3]')")
+			testutils.RequireExec(t, ctx, owner, "create index ivf using ivfflat on vector_source(v) lists=1 op_type 'vector_l2_ops'")
+			testutils.RequireExec(t, ctx, owner, "create temporary table vector_target clone vector_source")
 			var id int
 			require.NoError(t, owner.QueryRowContext(ctx, "select id from vector_target order by l2_distance(v, '[2,2,3]') limit 1").Scan(&id))
 			require.Equal(t, 2, id)
@@ -474,11 +448,9 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 		}
 
 		if !run("procedure_temporary_lifecycle", func(t *testing.T, ctx context.Context) {
-			_, err := owner.ExecContext(ctx, "create procedure temp_lifecycle() 'begin create temporary table proc_t(id int); insert into proc_t values(1); drop table proc_t; end'")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "call temp_lifecycle()")
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "call temp_lifecycle()")
+			testutils.RequireExec(t, ctx, owner, "create procedure temp_lifecycle() 'begin create temporary table proc_t(id int); insert into proc_t values(1); drop table proc_t; end'")
+			testutils.RequireExec(t, ctx, owner, "call temp_lifecycle()")
+			_, err := owner.ExecContext(ctx, "call temp_lifecycle()")
 			require.NoError(t, err, "procedure must release its temporary alias")
 		}) {
 			return
@@ -486,28 +458,22 @@ func TestTemporaryTablePhysicalNameIsSessionScoped(t *testing.T) {
 
 		run("drop_database_removes_temporary_catalog", func(t *testing.T, ctx context.Context) {
 			const dropped = "tmp_iso_drop"
-			_, err := owner.ExecContext(ctx, "create database "+dropped)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "create database "+dropped)
 			t.Cleanup(func() { cleanupSQLIntegration(t, cn, "drop database if exists "+dropped) })
-			_, err = owner.ExecContext(ctx, "create temporary table "+dropped+".t(id int, v int)")
-			require.NoError(t, err)
-			_, err = attacker.ExecContext(ctx, "create temporary table "+dropped+".other_session(id int)")
+			testutils.RequireExec(t, ctx, owner, "create temporary table "+dropped+".t(id int, v int)")
+			_, err := attacker.ExecContext(ctx, "create temporary table "+dropped+".other_session(id int)")
 			require.NoError(t, err)
 			var databaseID uint64
 			require.NoError(t, owner.QueryRowContext(ctx, "select dat_id from mo_catalog.mo_database where datname=?", dropped).Scan(&databaseID))
-			_, err = owner.ExecContext(ctx, "begin")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "begin")
 			defer cleanup(t, owner, "rollback")
-			_, err = owner.ExecContext(ctx, "drop database "+dropped)
-			require.NoError(t, err)
-			_, err = owner.ExecContext(ctx, "rollback")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "drop database "+dropped)
+			testutils.RequireExec(t, ctx, owner, "rollback")
 			_, err = owner.ExecContext(ctx, "insert into "+dropped+".t values(1, 2)")
 			require.NoError(t, err, "rollback must retain the temporary root")
 			_, err = attacker.ExecContext(ctx, "insert into "+dropped+".other_session values(1)")
 			require.NoError(t, err, "rollback must retain another session's temporary root")
-			_, err = owner.ExecContext(ctx, "drop database "+dropped)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, "drop database "+dropped)
 			var remaining int
 			require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase_id=?", databaseID).Scan(&remaining))
 			require.Zero(t, remaining)

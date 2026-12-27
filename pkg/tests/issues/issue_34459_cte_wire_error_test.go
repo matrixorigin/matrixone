@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,14 +35,10 @@ func TestIssue34459RecursiveCTEWireError(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
-			"dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		var originalDepth int64
@@ -57,8 +53,7 @@ func TestIssue34459RecursiveCTEWireError(t *testing.T) {
 			}
 		}()
 
-		_, err = conn.ExecContext(ctx, "set session cte_max_recursion_depth = 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set session cte_max_recursion_depth = 1")
 
 		var maxN int64
 		require.NoError(t, conn.QueryRowContext(ctx, `
@@ -71,7 +66,7 @@ func TestIssue34459RecursiveCTEWireError(t *testing.T) {
 		require.Equal(t, int64(2), maxN,
 			"one productive recursive level remains below the configured limit")
 
-		err = conn.QueryRowContext(ctx, `
+		err := conn.QueryRowContext(ctx, `
 			with recursive r(n) as (
 				select 1
 				union all

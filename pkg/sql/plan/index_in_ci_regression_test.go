@@ -24,7 +24,7 @@ import (
 )
 
 func TestSingleColumnIndexFoldedInPredicate(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, true, false)
 	filter := makeExprOptInExpr(t, ctx, 0, 1, 2, 3)
 	filter.GetF().Args[1] = MakePlan2Int64VecExprWithType(ctx.GetProcess().Mp(), 2, 3)
@@ -41,7 +41,7 @@ func TestSingleColumnIndexFoldedInPredicate(t *testing.T) {
 }
 
 func TestIndexOnlyConstructionFailureKeepsOriginalScan(t *testing.T) {
-	compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, compiler, false, true)
 	ctx := NewBindContext(builder, nil)
 	tag := builder.genNewBindTag()
@@ -78,7 +78,7 @@ func TestIndexOnlyConstructionFailureKeepsOriginalScan(t *testing.T) {
 func TestApplyIndicesReturnsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, true)
 	compiler.SetContext(ctx)
 	builder := NewQueryBuilder(planpb.Query_SELECT, compiler, false, false)
 	nodeID := builder.appendNode(&planpb.Node{NodeType: planpb.Node_VALUE_SCAN}, NewBindContext(builder, nil))

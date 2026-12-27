@@ -22,21 +22,19 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMoIndexStatsKeysSQL(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists index_stats_keys", "drop user if exists key_stats_reader")
 		exec := func(q string) { t.Helper(); _, err := conn.ExecContext(ctx, q); require.NoError(t, err, q) }
@@ -129,8 +127,7 @@ func TestMoIndexStatsKeysSQL(t *testing.T) {
 		exec("insert into binary_keys values(1,'Alpha'),(2,'alpha'),(3,'ALPHA '),(4,null)")
 		read("binary_keys", "sk", "secondary", 4, 4)
 		exec("create user key_stats_reader identified by '111'")
-		reader, err := sql.Open("mysql", fmt.Sprintf("key_stats_reader:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		reader := testutils.OpenMySQL(t, fmt.Sprintf("key_stats_reader:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		defer reader.Close()
 		var encoded string
 		q := "select metrics from mo_index_stats('index_stats_keys','t','k') as s"

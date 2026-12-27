@@ -88,7 +88,7 @@ import (
 )
 
 func TestBroadcastJoinUsesHashAfterPreparedDiagnosticProof(t *testing.T) {
-	ctx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	proc := ctx.GetProcess()
 	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -396,7 +396,7 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 				}
 				return "STRICT_TRANS_TABLES", nil
 			})
-			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			compilerCtx.SetContext(ctx)
 			stmts, err := mysql.Parse(ctx, "select ?", 1)
 			require.NoError(t, err)
@@ -473,7 +473,7 @@ func TestCompileRunPartialAnalysisPreparedReuse(t *testing.T) {
 	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 
 	const sql = "select 1"
@@ -548,7 +548,7 @@ func TestCompileRunPartialAnalysisRetryGeneration(t *testing.T) {
 			proc.Base.TxnClient, proc.Base.TxnOperator = newTier2AutocommitRCTxn(t)
 			proc.Ctx = ctx
 			proc.ReplaceTopCtx(ctx)
-			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			compilerCtx.SetContext(ctx)
 			const sql = "select 1"
 			stmts, err := mysql.Parse(ctx, sql, 1)
@@ -622,7 +622,7 @@ func TestSQLSelectLimitIsResolvedForEachExecution(t *testing.T) {
 		return "STRICT_TRANS_TABLES", nil
 	})
 
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	const sql = "select 1 union all select 2"
 	stmts, err := mysql.Parse(ctx, sql, 1)
@@ -730,7 +730,7 @@ func TestSQLSelectLimitOperatorSelection(t *testing.T) {
 				return "STRICT_TRANS_TABLES", nil
 			})
 
-			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			compilerCtx.SetContext(ctx)
 			const sql = "select 1 union all select 2"
 			stmts, err := mysql.Parse(ctx, sql, 1)
@@ -1183,7 +1183,7 @@ func TestCompileResultSinkDiscardsRetriedGenerations(t *testing.T) {
 		}
 		return "STRICT_TRANS_TABLES", nil
 	})
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, "select 1", 1)
 	require.NoError(t, err)
@@ -4338,7 +4338,7 @@ func (c *distinctPreAggregationCompilerContext) GetStatsCache() *plan2.StatsCach
 }
 
 func newDistinctPreAggregationCompilerContext(t *testing.T) *distinctPreAggregationCompilerContext {
-	base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	base.SetContext(context.Background())
 	stats := plan2.NewStatsInfo()
 	stats.TableCnt = 6_000_000

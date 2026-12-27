@@ -84,9 +84,7 @@ func TestShareCorrelatedAggregateInput(t *testing.T) {
 
 	// Each case breaks one premise; sharing would change the aggregate's
 	// groups, so lineitem must still be read for each side.
-	separate := []struct {
-		name, sql string
-	}{
+	separate := []namedSQL{
 		{"outer filters the input more", q17(" and l_shipmode = 'AIR'", "")},
 		{"subquery filters the input more", q17("", " and l_shipmode = 'AIR'")},
 		{"outer relation not unique on the key",

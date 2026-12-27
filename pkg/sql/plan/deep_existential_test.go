@@ -35,8 +35,7 @@ func TestDeepExistentialPublicPlans(t *testing.T) {
 		{"outer_gate_anti", `not exists(select 1 from nation i where exists(select 1 from nation j where j.n_nationkey=i.n_nationkey and j.n_regionkey=o.n_regionkey and o.n_nationkey=1))`, 1, 1, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select o.n_nationkey from nation o where "+tc.condition)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select o.n_nationkey from nation o where "+tc.condition)
 			q := p.GetQuery()
 			require.NotNil(t, q)
 			semi, anti, scans := 0, 0, 0
@@ -101,7 +100,7 @@ func TestDeepExistentialPublicPlans(t *testing.T) {
 
 func TestDeepExistentialAdmission(t *testing.T) {
 	deep := `exists(select 1 from nation j where j.n_nationkey=i.n_nationkey and j.n_regionkey=o.n_regionkey)`
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"projected", "select exists(select 1 from nation i where " + deep + ") from nation o"},
 		{"outer_or", "select 1 from nation o where o.n_nationkey=1 or exists(select 1 from nation i where " + deep + ")"},
 		{"middle_or", "select 1 from nation o where exists(select 1 from nation i where i.n_nationkey=1 or " + deep + ")"},
@@ -116,8 +115,7 @@ func TestDeepExistentialAdmission(t *testing.T) {
 		{"two_pending", "select 1 from nation o where exists(select 1 from nation i where " + deep + " and " + deep + ")"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			require.NotNil(t, p.GetQuery().Correlation)
 			require.NoError(t, p.GetQuery().ValidateCorrelation())
 		})
@@ -129,7 +127,7 @@ func TestDeepExistentialAdmission(t *testing.T) {
 				arms[i] = fmt.Sprintf("(j.n_regionkey=o.n_regionkey and j.n_nationkey=i.n_nationkey and j.n_nationkey=%d)", i)
 			}
 			sql := "select 1 from nation o where exists(select 1 from nation i where exists(select 1 from nation j where " + strings.Join(arms, " or ") + "))"
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, sql)
 			if n <= maxExistentialArms {
 				require.NoError(t, err)
 			} else {
@@ -186,7 +184,7 @@ func TestDeepExistentialFilterPreservesMemo(t *testing.T) {
 }
 
 func TestDeepExistentialGateProjectionSurvivesCopy(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	b := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, false), false, false)
 	ctx := NewBindContext(b, nil)
 	scan := b.appendNode(&plan.Node{NodeType: plan.Node_VALUE_SCAN, RowsetData: &plan.RowsetData{RowCount: 1}}, ctx)
 	project := b.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{scan}, BindingTags: []int32{b.genNewBindTag()}, ProjectList: []*plan.Expr{newSubqueryBoolConst(true)}}, ctx)

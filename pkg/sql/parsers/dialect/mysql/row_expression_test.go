@@ -29,19 +29,16 @@ func TestRowExpression(t *testing.T) {
 		{"nested", "select row((1 + 2), row(3, 4)) = row(3, (3, 4))", "select ((1 + 2), (3, 4)) = (3, (3, 4))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			control, err := ParseOne(t.Context(), tc.tuple, 1)
-			require.NoError(t, err)
+			control := mustParseStatement(t, t.Context(), tc.tuple)
 			defer control.Free()
-			stmt, err := ParseOne(t.Context(), tc.row, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), tc.row)
 			defer stmt.Free()
 			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.ComparisonExpr)
 			require.IsType(t, &tree.Tuple{}, expr.Left)
 			require.IsType(t, &tree.Tuple{}, expr.Right)
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Equal(t, tree.String(control, dialect.MYSQL), formatted)
-			reparsed, err := ParseOne(t.Context(), formatted, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, t.Context(), formatted)
 			defer reparsed.Free()
 			require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
 		})
@@ -61,18 +58,15 @@ func TestRowExpression(t *testing.T) {
 		"select row_number() over (order by a rows between current row and current row) from t",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), sql)
 			defer stmt.Free()
 			formatted := tree.String(stmt, dialect.MYSQL)
-			again, err := ParseOne(t.Context(), formatted, 1)
-			require.NoError(t, err)
+			again := mustParseStatement(t, t.Context(), formatted)
 			defer again.Free()
 		})
 	}
 	t.Run("quoted identifiers", func(t *testing.T) {
-		stmt, err := ParseOne(t.Context(), "select `row`, `row_number` from t", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, t.Context(), "select `row`, `row_number` from t")
 		defer stmt.Free()
 	})
 

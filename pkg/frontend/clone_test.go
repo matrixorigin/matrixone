@@ -35,6 +35,7 @@ import (
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
@@ -156,7 +157,7 @@ func TestGetOpAndToAccountIDNormalizesMissingNamedSnapshot(t *testing.T) {
 	ctx := context.Background()
 
 	resolverContext := &cloneSnapshotResolutionCompilerContext{
-		MockCompilerContext: plan2.NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t)),
 		ctx:                 ctx,
 		resolveErr:          moerr.NewInternalErrorf(ctx, "find 0 snapshot records by name(%s), expect only 1", snapshotName),
 	}
@@ -209,8 +210,6 @@ func TestGetOpAndToAccountIDPropagatesOtherSnapshotErrors(t *testing.T) {
 }
 
 func TestCloneForeignKeyChecksRestoresMigrationReplayability(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	for _, test := range []struct {
 		name       string
@@ -222,7 +221,7 @@ func TestCloneForeignKeyChecksRestoresMigrationReplayability(t *testing.T) {
 		{name: "tracked unreplayable", tracked: true, replayable: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			ses.migrationSystemVarReplayable = make(map[string]bool)
 			if test.tracked {
@@ -760,7 +759,7 @@ func (b *failingBeginBackgroundExec) Close() {
 
 func TestGetBackExecutorClosesWhenBeginFails(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
@@ -802,7 +801,7 @@ func TestGetBackExecutorUsesSessionTransactionMode(t *testing.T) {
 	}{{"begin", OPTION_BEGIN}, {"autocommit_disabled", OPTION_NOT_AUTOCOMMIT}} {
 		t.Run(mode.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			staleTxn := mock_frontend.NewMockTxnOperator(ctrl)
 			sharedTxn := mock_frontend.NewMockTxnOperator(ctrl)
@@ -825,7 +824,7 @@ func TestGetBackExecutorUsesSessionTransactionMode(t *testing.T) {
 
 func TestHandleCloneDatabaseWithSourceIfNotExistsSkipsExistingTarget(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
@@ -833,7 +832,7 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsSkipsExistingTarget(t *testing.
 		return nil
 	})
 	t.Cleanup(stub.Reset)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	er := mock_frontend.NewMockExecResult(ctrl)
 	er.EXPECT().GetRowCount().Return(uint64(1))
 	bh := mock_frontend.NewMockBackgroundExec(ctrl)
@@ -873,11 +872,11 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsPropagatesLookupErrors(t *testi
 
 	t.Run("target account context is missing", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		t.Cleanup(ses.Close)
 
 		_, err := handleCloneDatabaseWithSource(
-			newTestExecCtx(context.Background(), ctrl),
+			&ExecCtx{reqCtx: context.Background()},
 			ses,
 			mock_frontend.NewMockBackgroundExec(ctrl),
 			stmt,
@@ -888,7 +887,7 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsPropagatesLookupErrors(t *testi
 
 	t.Run("destination existence query fails", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		t.Cleanup(ses.Close)
 
 		wantErr := errors.New("destination lookup failed")
@@ -904,7 +903,7 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsPropagatesLookupErrors(t *testi
 		).Return(wantErr)
 
 		_, err := handleCloneDatabaseWithSource(
-			newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl),
+			&ExecCtx{reqCtx: defines.AttachAccountId(context.Background(), sysAccountID)},
 			ses,
 			bh,
 			stmt,
@@ -916,7 +915,7 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsPropagatesLookupErrors(t *testi
 
 func TestHandleCloneDatabaseWithSourceAuthorizesTargetBeforeIfNotExistsCheck(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	lockCalled := false
@@ -927,7 +926,7 @@ func TestHandleCloneDatabaseWithSourceAuthorizesTargetBeforeIfNotExistsCheck(t *
 	t.Cleanup(stub.Reset)
 
 	_, err := handleCloneDatabaseWithSource(
-		newTestExecCtx(defines.AttachAccountId(context.Background(), 1), ctrl),
+		&ExecCtx{reqCtx: defines.AttachAccountId(context.Background(), 1)},
 		ses,
 		mock_frontend.NewMockBackgroundExec(ctrl),
 		&tree.CloneDatabase{
@@ -983,8 +982,8 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 	}
 
 	t.Run("restores functions before procedures after creating destination", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		t.Cleanup(ses.Close)
 		bh := &renameTxnExec{backgroundExecTest: &backgroundExecTest{}, op: &accountDropTestTxn{}}
 		bh.init()
@@ -995,7 +994,7 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 		bh.sql2result[checkSQL] = newMrsForPasswordOfUser(nil)
 
 		_, err := handleCloneDatabaseWithSource(
-			newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl),
+			&ExecCtx{reqCtx: defines.AttachAccountId(context.Background(), sysAccountID)},
 			ses, bh, newStatement(), newSource(), nil,
 		)
 		require.NoError(t, err)
@@ -1011,8 +1010,8 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 	})
 
 	t.Run("propagates procedure restoration failures", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		t.Cleanup(ses.Close)
 		bh := &renameTxnExec{backgroundExecTest: &backgroundExecTest{}, op: &accountDropTestTxn{}}
 		bh.init()
@@ -1024,7 +1023,7 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 		bh.sql2err[checkSQL] = wantErr
 
 		_, err := handleCloneDatabaseWithSource(
-			newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl),
+			&ExecCtx{reqCtx: defines.AttachAccountId(context.Background(), sysAccountID)},
 			ses, bh, newStatement(), newSource(), nil,
 		)
 		require.ErrorIs(t, err, wantErr)
@@ -1039,8 +1038,8 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 	})
 
 	t.Run("rejects imported functions before target database creation", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		t.Cleanup(ses.Close)
 
 		source := newSource()
@@ -1054,7 +1053,7 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 		seedAccountUser(bh.backgroundExecTest, 0, "root")
 
 		_, err := handleCloneDatabaseWithSource(
-			newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl),
+			&ExecCtx{reqCtx: defines.AttachAccountId(context.Background(), sysAccountID)},
 			ses, bh, newStatement(), source, nil,
 		)
 		require.ErrorContains(t, err, "imported python function f_imported is not supported")
@@ -1211,8 +1210,7 @@ func TestRestartOwnedCloneDatabaseTargetLockTxnReentersLifecycle(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			bh := &backgroundExecTestWithHistory{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			wantErr := errors.New("restart failed")
 			if test.failedSQL != "" {
 				bh.sql2err[test.failedSQL] = wantErr
@@ -1224,7 +1222,7 @@ func TestRestartOwnedCloneDatabaseTargetLockTxnReentersLifecycle(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, wantErr)
 			}
-			require.Equal(t, test.wantSQLs, bh.executedSqls)
+			require.Equal(t, test.wantSQLs, bh.executedSQLs)
 		})
 	}
 }

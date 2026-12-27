@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"net"
 	"sync"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 const mysqlComStmtExecute byte = 0x17
@@ -82,8 +82,7 @@ func TestIssue28791PreparedBinaryBitwiseOperators(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		const testDialName = "mo_issue_28791_binary_protocol"
 		var binaryConn *issue28791BinaryProtocolConn
@@ -99,16 +98,13 @@ func TestIssue28791PreparedBinaryBitwiseOperators(t *testing.T) {
 			return binaryConn, nil
 		})
 		t.Cleanup(func() { mysqlDriver.DeregisterDialContext(testDialName) })
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@%s(127.0.0.1:%d)/?interpolateParams=false", testDialName, port))
-		require.NoError(t, err)
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		defer db.Close()
 
-		stmt, err := db.PrepareContext(ctx,
-			"select HEX(? & ?), HEX(? | ?), HEX(? ^ ?), HEX(~?), HEX(~?), HEX(? >> ?), HEX(? << ?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "select HEX(? & ?), HEX(? | ?), HEX(? ^ ?), HEX(~?), HEX(~?), HEX(? >> ?), HEX(? << ?)")
 		defer stmt.Close()
 
 		rows, err := stmt.QueryContext(ctx,
@@ -130,8 +126,7 @@ func TestIssue28791PreparedBinaryBitwiseOperators(t *testing.T) {
 
 		// Once both operands retain their BLOB domain, unequal byte lengths must
 		// be rejected by the bytewise overload instead of silently using integers.
-		mismatch, err := db.PrepareContext(ctx, "select HEX(? & ?)")
-		require.NoError(t, err)
+		mismatch := testutils.RequirePrepare(t, ctx, db, "select HEX(? & ?)")
 		defer mismatch.Close()
 		mismatchRows, err := mismatch.QueryContext(ctx, []byte{0x01}, []byte{0x00, 0x01})
 		if err == nil {

@@ -23,6 +23,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,18 +34,14 @@ func TestIssue23008MemberOfScalarDomains(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		value := func(query string, want int64) {
 			t.Helper()
@@ -88,11 +85,10 @@ func TestIssue23008MemberOfScalarDomains(t *testing.T) {
 		value("execute membership using @left_value, @right_value", 1)
 		// SET currently rejects native geometry user variables before MEMBER
 		// OF is reached. Do not invent a supported assignment in the fixture.
-		_, err = conn.ExecContext(ctx, "set @left_value = (select g from scalar_values where e = 'red')")
+		_, err := conn.ExecContext(ctx, "set @left_value = (select g from scalar_values where e = 'red')")
 		require.ErrorContains(t, err, "invalid argument variable type")
 		// The binary driver's PREPARE/EXECUTE path also reaches the real filter.
-		stmt, err := conn.PrepareContext(ctx, "select count(*) from scalar_values where e member of (?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, "select count(*) from scalar_values where e member of (?)")
 		defer stmt.Close()
 		var count int64
 		require.NoError(t, stmt.QueryRowContext(ctx, `["blue"]`).Scan(&count))

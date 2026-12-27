@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // The exact reviewer witnesses for the three corrected owner seams: the
@@ -138,7 +139,7 @@ func TestOrdinaryPaginationWrapExemptsOnlyExplicitExportOwner(t *testing.T) {
 // authored outer LIMIT) and excludes every other authored state: outer
 // ORDER BY / BY RANK / WITH, and a competing inner LIMIT.
 func TestRestoredLegacyInnerWindowInferenceShapeIsExact(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	mc := NewMockCompilerContext(false, proc)
 	bindDefinition := func(definition string) {
 		mc.SetContext(WithRestoredViewDefinition(context.Background(), "pg", "v", definition, "create view v as x"))
@@ -240,7 +241,7 @@ func TestBuildPlanExecutionOwnerBoundaryDiscriminator(t *testing.T) {
 	if !ok {
 		t.Fatalf("the probe statement must bind as *tree.Select")
 	}
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	if _, err := BuildPlan(ctx, rootSel, false, nil); err != nil {
 		// The routed statement root's own export composes under the neutral
 		// diagnostic route: the duplicate-pagination rejection is a

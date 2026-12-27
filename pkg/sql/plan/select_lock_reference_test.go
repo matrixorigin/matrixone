@@ -30,7 +30,7 @@ func TestCollectSelectLockReferences(t *testing.T) {
 	for _, mode := range []lockpb.LockMode{lockpb.LockMode_Exclusive, lockpb.LockMode_Shared} {
 		t.Run(mode.String(), func(t *testing.T) {
 			scan := &pb.Node{NodeType: pb.Node_TABLE_SCAN, ObjRef: &pb.ObjectRef{Obj: 1, SchemaName: "app", ObjName: "t"}, ViewPath: path, ScanSnapshot: snapshot, BindingTags: []int32{1}, TableDef: &pb.TableDef{TblId: 1, Pkey: &pb.PrimaryKeyDef{PkeyColName: "id"}, Cols: []*pb.ColDef{{Name: "id", Typ: pb.Type{Id: int32(types.T_int32)}}}}}
-			b := &QueryBuilder{qry: &pb.Query{Nodes: []*pb.Node{scan}}, compCtx: NewMockCompilerContext(true, newPlanTestProcess(t)), ctxByNode: []*BindContext{nil}}
+			b := &QueryBuilder{qry: &pb.Query{Nodes: []*pb.Node{scan}}, compCtx: newTestCompiler(t, true), ctxByNode: []*BindContext{nil}}
 			targets, err := b.collectLockTargets(0, nil, mode)
 			require.NoError(t, err)
 			require.Len(t, targets, 1)

@@ -35,23 +35,20 @@ func TestIssue29602IndexBackfillLocksStayScopedToPrivateTargets(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		open := func(index int) *sql.DB {
-			cn, err := cluster.GetCNService(index)
-			require.NoError(t, err)
-			db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, cluster, index)
+			db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		creatorDB, otherDB := open(0), open(1)
 		database := strings.ToLower(testutils.GetDatabaseName(t))
-		execSQLRequire(t, ctx, creatorDB, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, creatorDB, "create database `"+database+"`")
 		t.Cleanup(func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cleanupCancel()
-			execSQLRequire(t, cleanupCtx, creatorDB, "drop database if exists `"+database+"`")
+			testutils.RequireExec(t, cleanupCtx, creatorDB, "drop database if exists `"+database+"`")
 		})
-		creator, err := creatorDB.Conn(ctx)
-		require.NoError(t, err)
+		creator := testutils.RequireConn(t, ctx, creatorDB)
 		t.Cleanup(func() { require.NoError(t, creator.Close()) })
 		services := issue27487LockServices(cluster)
 		require.NotEmpty(t, services)
@@ -81,8 +78,8 @@ func TestIssue29602IndexBackfillLocksStayScopedToPrivateTargets(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				table := fmt.Sprintf("`%s`.`%s`", database, tc.name)
-				execSQLRequire(t, ctx, creatorDB, "create table "+table+" (id int primary key, a int, b int)")
-				execSQLRequire(t, ctx, creatorDB, "insert into "+table+" values "+tc.seed)
+				testutils.RequireExec(t, ctx, creatorDB, "create table "+table+" (id int primary key, a int, b int)")
+				testutils.RequireExec(t, ctx, creatorDB, "insert into "+table+" values "+tc.seed)
 				txn, err := creator.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer txn.Rollback()
@@ -90,8 +87,7 @@ func TestIssue29602IndexBackfillLocksStayScopedToPrivateTargets(t *testing.T) {
 				if tc.unique {
 					kind = "unique "
 				}
-				_, err = txn.ExecContext(ctx, "create "+kind+"index ix_backfill on "+table+" (a,b)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, txn, "create "+kind+"index ix_backfill on "+table+" (a,b)")
 				var hiddenName string
 				var hiddenID uint64
 				require.NoError(t, txn.QueryRowContext(ctx, `select distinct i.index_table_name, h.rel_id
@@ -138,8 +134,8 @@ where b.reldatabase = ? and b.relname = ? and i.name = 'ix_backfill'`, database,
 
 		t.Run("duplicate composite key rejects publication", func(t *testing.T) {
 			table := "`" + database + "`.`duplicate_keys`"
-			execSQLRequire(t, ctx, creatorDB, "create table "+table+" (id int primary key, a int, b int)")
-			execSQLRequire(t, ctx, creatorDB, "insert into "+table+" values (1,10,100),(2,10,100)")
+			testutils.RequireExec(t, ctx, creatorDB, "create table "+table+" (id int primary key, a int, b int)")
+			testutils.RequireExec(t, ctx, creatorDB, "insert into "+table+" values (1,10,100),(2,10,100)")
 			_, err := creator.ExecContext(ctx, "create unique index ix_backfill on "+table+" (a,b)")
 			issue289RequireMySQLError(t, err, 1062)
 			var published, rows int

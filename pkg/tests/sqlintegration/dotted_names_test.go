@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -26,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 // TestDottedNamesFindTheirColumn checks that a scan skips blocks by the right
@@ -34,10 +34,8 @@ import (
 // exclude every block and the query loses its rows.
 func TestDottedNamesFindTheirColumn(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
@@ -63,8 +61,7 @@ func TestDottedNamesFindTheirColumn(t *testing.T) {
 				"edge tables (edge as edg key (src, dst) source key (src) references vtx (id) " +
 				"destination key (dst) references vtx (id) label e properties (w))",
 		} {
-			_, err = conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		for _, table := range []string{"t", "plain", "vertex", "edge"} {
 			var flushed string

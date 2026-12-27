@@ -36,8 +36,7 @@ func TestExplainStandaloneValues(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), tt.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), tt.sql)
 
 			var inner tree.Statement
 			switch explain := stmt.(type) {

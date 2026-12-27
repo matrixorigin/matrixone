@@ -528,8 +528,7 @@ func TestMediumIntCommonResultTypeIsOrderIndependent(t *testing.T) {
 		{ordinary, medium},
 		{medium, types.T_any.ToType(), ordinary},
 	} {
-		resolved, err := GetFunctionByName(context.Background(), "coalesce", inputs)
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "coalesce", inputs)
 		require.Equal(t, types.T_int32, resolved.GetReturnType().Oid)
 		require.False(t, resolved.GetReturnType().IsMediumInt())
 		targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
@@ -590,13 +589,11 @@ func TestCaseCheckVectorResultTypes(t *testing.T) {
 			require.Equal(t, typ, result.finalType[1])
 			require.Equal(t, typ, result.finalType[2])
 
-			resolved, err = GetFunctionByName(context.Background(), "case", withNull)
-			require.NoError(t, err)
+			resolved = mustResolveFunction(t, context.Background(), "case", withNull)
 			require.Equal(t, typ, resolved.GetReturnType())
 
 			withoutElse := []types.Type{types.T_bool.ToType(), typ}
-			resolved, err = GetFunctionByName(context.Background(), "case", withoutElse)
-			require.NoError(t, err)
+			resolved = mustResolveFunction(t, context.Background(), "case", withoutElse)
 			require.Equal(t, typ, resolved.GetReturnType())
 		})
 	}
@@ -1592,8 +1589,7 @@ func TestCoalesceSignedUnsignedIntegerCommonType(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "coalesce", test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "coalesce", test.inputs)
 			require.Equal(t, types.T_decimal128, resolved.GetReturnType().Oid)
 			require.Equal(t, int32(20), resolved.GetReturnType().Width)
 			require.Zero(t, resolved.GetReturnType().Scale)
@@ -1622,8 +1618,7 @@ func TestCoalesceNarrowUnsignedBigintCommonType(t *testing.T) {
 			{unsigned.ToType(), types.T_uint16.ToType(), types.T_int64.ToType()},
 		} {
 			t.Run(fmt.Sprint(inputs), func(t *testing.T) {
-				resolved, err := GetFunctionByName(context.Background(), "coalesce", inputs)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, context.Background(), "coalesce", inputs)
 				require.Equal(t, types.T_int64, resolved.GetReturnType().Oid)
 				castTypes, shouldCast := resolved.ShouldDoImplicitTypeCast()
 				require.True(t, shouldCast)
@@ -2409,8 +2404,7 @@ func TestCoalesceBoundedStringBranchesKeepTheirDomain(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "coalesce", test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "coalesce", test.inputs)
 			require.Equal(t, test.oid, resolved.GetReturnType().Oid)
 			require.Equal(t, test.width, resolved.GetReturnType().Width)
 			require.Equal(t, test.cs, resolved.GetReturnType().Charset)
@@ -2437,8 +2431,7 @@ func TestConditionalJSONResultBranches(t *testing.T) {
 		{"late JSON after numeric", "case", []types.Type{b, v, b, n, b, null, j}, []types.T{types.T_bool, types.T_text, types.T_bool, types.T_text, types.T_bool, types.T_text, types.T_text}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := GetFunctionByName(ctx, tt.fn, tt.inputs)
-			require.NoError(t, err)
+			res := mustResolveFunction(t, ctx, tt.fn, tt.inputs)
 			require.Equal(t, types.T_text, res.GetReturnType().Oid)
 			require.Zero(t, res.GetReturnType().Width)
 			casts, ok := res.ShouldDoImplicitTypeCast()
@@ -2455,8 +2448,7 @@ func TestConditionalJSONResultBranches(t *testing.T) {
 
 	for _, fn := range []string{"case", "if"} {
 		for _, peer := range []types.Type{j, null} {
-			res, err := GetFunctionByName(ctx, fn, []types.Type{b, j, peer})
-			require.NoError(t, err)
+			res := mustResolveFunction(t, ctx, fn, []types.Type{b, j, peer})
 			require.Equal(t, types.T_json, res.GetReturnType().Oid)
 		}
 		for _, binary := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
@@ -2549,8 +2541,7 @@ func Test_CoalesceCheck_JSONCharacterResolution(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := GetFunctionByName(proc.Ctx, "coalesce", tt.inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, "coalesce", tt.inputs)
 			require.Equal(t, tt.wantReturn, result.GetReturnType().Oid)
 			if tt.wantReturn == types.T_text {
 				require.Zero(t, result.GetReturnType().Width)
@@ -2779,8 +2770,7 @@ func TestConditionalBooleanModeGates(t *testing.T) {
 	// while the pre-contract admission rejected them - the display-wrapped
 	// VARCHAR is what base silently consumed as text truth.
 	enumType := types.T_enum.ToType()
-	_, err = GetFunctionByName(mysqlCtx, "if", []types.Type{enumType, intType, intType})
-	require.NoError(t, err)
+	mustResolveFunction(t, mysqlCtx, "if", []types.Type{enumType, intType, intType})
 	_, err = GetFunctionByName(nativeCtx, "if", []types.Type{enumType, intType, intType})
 	require.Error(t, err, "the pre-contract admission rejected a raw ENUM condition")
 
@@ -2790,8 +2780,7 @@ func TestConditionalBooleanModeGates(t *testing.T) {
 	// pre-contract table rejected. The display-wrapped operand a native
 	// statement actually binds is handled below by the byte-identical legacy
 	// string path.
-	_, err = GetFunctionByName(mysqlCtx, "case", []types.Type{enumType, intType, intType})
-	require.NoError(t, err)
+	mustResolveFunction(t, mysqlCtx, "case", []types.Type{enumType, intType, intType})
 	_, err = GetFunctionByName(nativeCtx, "case", []types.Type{enumType, intType, intType})
 	require.Error(t, err, "native statement rejects a raw ENUM CASE WHEN condition like the pre-contract behavior")
 }
@@ -2860,12 +2849,10 @@ func TestConditionalTemporalTextBranchResolution(t *testing.T) {
 				t.Run(mode.name+"/"+name+"/"+temporal.Oid.String(), func(t *testing.T) {
 					ctx := WithMySQLConditionalBooleanContracts(t.Context(), mode.mysql)
 					for _, branches := range [][2]types.Type{{temporal, textType}, {textType, temporal}} {
-						resolved, err := GetFunctionByName(ctx, name, []types.Type{boolType, branches[0], branches[1]})
-						require.NoError(t, err)
+						resolved := mustResolveFunction(t, ctx, name, []types.Type{boolType, branches[0], branches[1]})
 						require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
 					}
-					temporalOnly, err := GetFunctionByName(ctx, name, []types.Type{boolType, temporal, temporal})
-					require.NoError(t, err)
+					temporalOnly := mustResolveFunction(t, ctx, name, []types.Type{boolType, temporal, temporal})
 					require.Equal(t, temporal.Oid, temporalOnly.GetReturnType().Oid)
 					require.Equal(t, temporal.Scale, temporalOnly.GetReturnType().Scale)
 				})
@@ -2888,8 +2875,7 @@ func TestConditionalTemporalTextBoundaries(t *testing.T) {
 		{"untyped null", "case", []types.Type{b, d, b, types.T_any.ToType(), txt}, types.T_text},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(t.Context(), tc.fn, tc.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, t.Context(), tc.fn, tc.inputs)
 			result := resolved.GetReturnType()
 			require.Equal(t, tc.want, result.Oid)
 			casts, ok := resolved.ShouldDoImplicitTypeCast()

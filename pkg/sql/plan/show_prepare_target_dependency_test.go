@@ -75,13 +75,12 @@ func objSummary(d *plan.ObjectRef) string {
 // builder-declared dependency a warmed prepared handle has nothing to
 // invalidate against cross-session COPY ALTER.
 func TestShowCreateTableTracksTargetDependency(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	def := mock.ctxt.tables["nation"]
 	require.NotNil(t, def)
 	def.DbId, def.TblId, def.Version = 42, 100, 7
 
-	p, err := runOneStmt(mock, t, "show create table nation")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "show create table nation")
 	target := showPrepareTargetDependency(t, p, "nation")
 	require.Equal(t, int64(42), target.GetDb())
 	require.Equal(t, int64(100), target.GetObj())
@@ -99,7 +98,7 @@ func TestShowCreateTableTracksTargetDependency(t *testing.T) {
 // The fixture has two constraints on the same parent (deduplicated), and one
 // self-reference that the child's own captured ref already covers.
 func TestShowCreateTableTracksForeignKeyParentDependency(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	nation := mock.ctxt.tables["nation"]
 	require.NotNil(t, nation)
 
@@ -120,8 +119,7 @@ func TestShowCreateTableTracksForeignKeyParentDependency(t *testing.T) {
 	mock.ctxt.tables["fk_child"] = childDef
 	mock.ctxt.objects["fk_child"] = &plan.ObjectRef{SchemaName: "db", ObjName: "fk_child", Db: 42, Schema: 42, Obj: 200}
 
-	p, err := runOneStmt(mock, t, "show create table fk_child")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "show create table fk_child")
 	target := showPrepareTargetDependency(t, p, "fk_child")
 	require.Equal(t, int64(200), target.GetObj())
 
@@ -151,15 +149,14 @@ func TestShowCreateViewTracksTargetDependency(t *testing.T) {
 		"show create table v1",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			def := mock.ctxt.tables["v1"]
 			require.NotNil(t, def)
 			def.DbId, def.TblId, def.Version = 52, 200, 9
 			def.TableType = catalog.SystemViewRel
 			def.ViewSql.View = `{"Stmt":"create view v1 as select n_name from nation","DefaultDatabase":"tpch"}`
 
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, sql)
 			target := showPrepareTargetDependency(t, p, "v1")
 			require.Equal(t, int64(52), target.GetDb())
 			require.Equal(t, int64(200), target.GetObj())
@@ -184,13 +181,12 @@ func TestShowIndexTracksTargetDependency(t *testing.T) {
 		{sql: "show index from single_idx_t where Key_name = 'PRIMARY'", table: "single_idx_t"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			def := mock.ctxt.tables[tc.table]
 			require.NotNil(t, def)
 			def.DbId, def.TblId, def.Version = 62, 300, 13
 
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			target := showPrepareTargetDependency(t, p, tc.table)
 			require.Equal(t, int64(62), target.GetDb())
 			require.Equal(t, int64(300), target.GetObj())

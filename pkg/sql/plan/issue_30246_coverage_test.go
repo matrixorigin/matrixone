@@ -35,12 +35,11 @@ func TestIssue30246ReplaceOverlapFencesInsertImage(t *testing.T) {
 	}
 	for name, fkOrder := range orders {
 		t.Run(name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			empUnderCascadeSetNullOverlap(t, mock, fkOrder)
 			addCascadeGrandchild(t, mock)
 
-			logicPlan, err := runOneStmt(mock, t, "REPLACE INTO dept VALUES (10, 'REPLACED', 1)")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "REPLACE INTO dept VALUES (10, 'REPLACED', 1)")
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 			requireQueryStepDependenciesAcyclic(t, query)
@@ -116,12 +115,11 @@ func TestIssue30246TaggedGrandchildOverlapDelete(t *testing.T) {
 	}
 	for name, fkOrder := range orders {
 		t.Run(name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			empUnderCascadeSetNullOverlap(t, mock, fkOrder)
 			addSetNullCascadeGrandchildOverlap(t, mock, fkOrder)
 
-			logicPlan, err := runOneStmt(mock, t, "DELETE FROM dept WHERE deptno = 10")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "DELETE FROM dept WHERE deptno = 10")
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 			requireQueryStepDependenciesAcyclic(t, query)

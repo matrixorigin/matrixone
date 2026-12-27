@@ -31,7 +31,6 @@ import (
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
@@ -95,10 +94,9 @@ func TestWideExplicitConstantConsumers(t *testing.T) {
 		"id<(select cast(3 as decimal(65,1)))",
 	} {
 		t.Run(predicate, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
-			query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
-			require.NoError(t, err)
+			query := mustPlan(t, mock, "select id from index_hint_t use index() where "+predicate)
 			require.NotNil(t, query.GetQuery())
 		})
 	}
@@ -107,7 +105,7 @@ func TestWideExplicitConstantConsumers(t *testing.T) {
 func TestDecimal256ConstantFoldBoundaries(t *testing.T) {
 	for _, api := range []string{"public", "rule"} {
 		t.Run(api, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
 			wide := types.New(types.T_decimal256, 65, 1)
@@ -293,10 +291,9 @@ func TestConstantFoldPreservesSerializedLiteralProvenance(t *testing.T) {
 }
 
 func TestOptimizerConstantFoldsNegativeSecToTime(t *testing.T) {
-	stmt, err := mysql.ParseOne(t.Context(), "select sec_to_time(-2378)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select sec_to_time(-2378)")
 
-	query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+	query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, query.Steps)
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -345,14 +342,13 @@ func TestConstantFoldPreservesSerialCastSemantics(t *testing.T) {
 		&planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: function.SerialFunctionName},
 		[]*planpb.Expr{planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.Literal{Value: &planpb.Literal_Bval{Bval: true}})},
 	)
-	castExpr, err := BindFuncExprImplByPlanExpr(context.Background(), "cast", []*planpb.Expr{
+	castExpr := mustBindFunction(t, context.Background(), "cast", []*planpb.Expr{
 		serialExpr,
 		{
 			Typ:  planpb.Type{Id: int32(types.T_uint64)},
 			Expr: &planpb.Expr_T{T: &planpb.TargetType{}},
 		},
 	})
-	require.NoError(t, err)
 
 	runtimeResult, runtimeFree, runtimeErr := colexec.GetReadonlyResultFromExpression(
 		proc, DeepCopyExpr(castExpr), []*batch.Batch{batch.EmptyForConstFoldBatch},
@@ -393,10 +389,7 @@ func TestReplaceFoldExprKeepsChildWhenConstantFoldFails(t *testing.T) {
 	require.NoError(t, err)
 
 	column := planpb.NewColExpr(makePlan2Type(&target), 0, 0, "d")
-	filter, err := BindFuncExprImplByPlanExpr(
-		context.Background(), "=", []*planpb.Expr{column, badCast},
-	)
-	require.NoError(t, err)
+	filter := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{column, badCast})
 
 	var executors []colexec.ExpressionExecutor
 	t.Cleanup(func() {
@@ -431,10 +424,9 @@ func TestOptimizerPreservesByteIdenticalSerializedProvenance(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			require.NotEmpty(t, query.Steps)
 			root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -468,9 +460,8 @@ func TestOptimizerPreservesSerializedListProvenance(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			literalVecExpr := findFirstLiteralVecExpr(query)
@@ -499,14 +490,10 @@ func TestOptimizerDoesNotTreatSerializedProvenanceAsFilterValue(t *testing.T) {
 		{name: "different values control", serialized: "false", wantFalse: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(
-				t.Context(),
-				"select n_name from nation where n_name = serial("+test.serialized+") and n_name = ''''",
-				1,
-			)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(),
+				"select n_name from nation where n_name = serial("+test.serialized+") and n_name = ''''")
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			seenScan := false
@@ -633,11 +620,9 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 }
 
 func TestConstantFoldPreservesExplicitCastSource(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := mysql.ParseOne(t.Context(), "select cast('x' as char)", 1)
-	require.NoError(t, err)
-	pl, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, t.Context(), "select cast('x' as char)")
+	pl := mustBuildPlan(t, ctx, stmt)
 	query := pl.GetQuery()
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]
 	require.Len(t, root.ProjectList, 1)
@@ -691,11 +676,9 @@ func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
-			pl, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, true)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
+			pl := mustBuildPlan(t, ctx, stmt)
 			query := pl.GetQuery()
 			require.NotEmpty(t, query.Steps)
 			root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -737,9 +720,8 @@ func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 }
 
 func TestConstantFoldDynamicIPFunctionLosesFunctionNode(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := mysql.ParseOne(t.Context(), "select inet_ntoa('1.6')", 1)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, t.Context(), "select inet_ntoa('1.6')")
 	defer stmt.Free()
 
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
@@ -805,8 +787,7 @@ func TestConstantFoldDefersGuardedKernelFailure(t *testing.T) {
 					require.Equal(t, [2]int64{}, [2]int64{proc.Mp().CurrNB(), proc.Mp().OnHeapCurrNB()})
 				})
 				bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-					expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
-					require.NoError(t, err)
+					expr := mustBindFunction(t, proc.Ctx, name, args)
 					return expr
 				}
 				bad := bind("round", MakePlan2Int64ConstExprWithType(5000000000000000000), MakePlan2Int64ConstExprWithType(-19))

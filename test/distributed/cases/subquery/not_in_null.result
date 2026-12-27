@@ -219,6 +219,12 @@ select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 whe
 select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select u.id from b1m u join a1m t on u.id = t.id where u.id > 500000);
 ➤ count(*)[-5,64,0]  𝄀
 100000
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000 where x.id >= 400000 group by t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id where x.id >= 400000 group by t.k);
+➤ count(*)[-5,64,0]  𝄀
+200000
 select count(*) from m200k where m200k.id > 199990 and m200k.id not in (select t.k from a1m x left join b1m t on x.id = t.id + 1);
 ➤ count(*)[-5,64,0]  𝄀
 0

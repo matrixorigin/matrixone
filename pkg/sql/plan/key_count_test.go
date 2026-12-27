@@ -86,10 +86,9 @@ func TestKeyedLookupAfterSum(t *testing.T) {
 func TestGroupedScanNullabilityAfterProjection(t *testing.T) {
 	// The scan needs ename only for filtering. Its input slot must not
 	// prove that the first projected grouping column (mgr) is non-NULL.
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	p := mustPlanSQL(t,
 		"select mgr, deptno, count(*) from constraint_test.emp "+
 			"where ename is not null and deptno is not null group by mgr, deptno")
-	require.NoError(t, err)
 	for _, n := range p.GetQuery().Nodes {
 		if n.NodeType == plan.Node_AGG && len(n.GroupBy) == 2 {
 			require.False(t, n.GroupBy[0].Typ.NotNullable)
@@ -114,8 +113,7 @@ func TestKeyedLookupAfterCount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b, root := groupedSumTestBuilder(t)
 			dim, join, agg := b.qry.Nodes[1], b.qry.Nodes[2], b.qry.Nodes[3]
-			m, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-			require.NoError(t, err)
+			m := mustBindFunction(t, b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
 			agg.AggList = []*plan.Expr{m}
 			join.Stats = &plan.Stats{Outcnt: 10000}
 			agg.Stats = &plan.Stats{Outcnt: 1, HashmapStats: &plan.HashMapStats{HashmapSize: tc.oldGroups}}
@@ -158,8 +156,7 @@ func TestKeyedLookupAfterCountGeneralRewrite(t *testing.T) {
 			fact, dim, join, agg := b.qry.Nodes[0], b.qry.Nodes[1], b.qry.Nodes[2], b.qry.Nodes[3]
 			b.syntheticNDVCols = map[[2]int32]struct{}{{fact.BindingTags[0], 0}: {}}
 			join.OnList[0].GetF().Args[0].Ndv = 5
-			m, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-			require.NoError(t, err)
+			m := mustBindFunction(t, b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
 			agg.AggList = []*plan.Expr{m}
 			join.Stats = &plan.Stats{Outcnt: 10000}
 			agg.Stats = &plan.Stats{Outcnt: 1, HashmapStats: &plan.HashMapStats{HashmapSize: tc.oldGroups}}

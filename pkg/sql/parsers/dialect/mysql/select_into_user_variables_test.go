@@ -81,8 +81,7 @@ func TestSelectIntoUserVariablesParse(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.sql, func(t *testing.T) {
-			statement, err := ParseOne(context.Background(), testCase.sql, 1)
-			require.NoError(t, err)
+			statement := mustParseStatement(t, context.Background(), testCase.sql)
 			selectStatement, ok := statement.(*tree.Select)
 			require.True(t, ok)
 			require.Nil(t, selectStatement.Ep)
@@ -191,8 +190,7 @@ func TestSelectIntoUserVariablesAllowsOwnedSourceContexts(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase, func(t *testing.T) {
-			_, err := ParseOne(context.Background(), testCase, 1)
-			require.NoError(t, err)
+			mustParseStatement(t, context.Background(), testCase)
 		})
 	}
 }

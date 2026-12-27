@@ -36,10 +36,9 @@ func TestLoadInlineFormat(t *testing.T) {
 		{"Unknown", "unknown"}, {"JSON", "json"},
 	} {
 		t.Run(fmt.Sprintf("format=%q", tc.format), func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), fmt.Sprintf(
+			stmt := mustParseStatement(t, t.Context(), fmt.Sprintf(
 				`load data inline format='%s', data='MiXeD\nPayload', jsontype='ObJeCt' into table t fields terminated by ','`,
-				tc.format), 1)
-			require.NoError(t, err)
+				tc.format))
 			defer stmt.Free()
 			load := stmt.(*tree.Load)
 			require.Equal(t, tree.INLINE, load.Param.ScanType)
