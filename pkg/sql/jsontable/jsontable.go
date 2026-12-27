@@ -166,6 +166,16 @@ func ConvertScalar(value bytejson.ByteJson, typ types.Type, loc *time.Location) 
 		if typ.Width < 1 || typ.Width > types.MaxBitLen {
 			return NullValue, OutOfRange
 		}
+		if value.Type == bytejson.TpCodeFloat64 {
+			// MySQL coerces a JSON DOUBLE to a signed integer before
+			// storing its bits. It rejects both -2^63 and the largest
+			// representable double below 2^63. Exact JSON integers,
+			// including the full unsigned range, skip these bounds.
+			f := value.GetFloat64()
+			if math.IsNaN(f) || f <= math.MinInt64 || f >= math.Nextafter(float64(math.MaxInt64), 0) {
+				return NullValue, CastOutOfRange
+			}
+		}
 		v, failure := convertUnsigned[uint64](value, math.MaxUint64)
 		if failure == OutOfRange {
 			signed, signedFailure := convertSigned[int64](value, math.MinInt64, math.MaxInt64)
