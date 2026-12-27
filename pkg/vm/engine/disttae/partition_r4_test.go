@@ -36,7 +36,10 @@ type r4PartitionService struct {
 
 func (*r4PartitionService) Enabled() bool { return true }
 func (s *r4PartitionService) GetPartitionMetadata(_ context.Context, id uint64, _ client.TxnOperator) (partition.PartitionMetadata, error) {
-	return partition.PartitionMetadata{TableID: id, Partitions: []partition.Partition{{PartitionID: 101}, {PartitionID: 102}}}, s.err
+	return partition.PartitionMetadata{TableID: id, Partitions: []partition.Partition{
+		{PartitionID: 101, PartitionTableName: "a"},
+		{PartitionID: 102, PartitionTableName: "b"},
+	}}, s.err
 }
 
 func TestPartitionDDLR4Relation(t *testing.T) {
@@ -181,4 +184,46 @@ func TestPartitionDDLR5SlotReuse(t *testing.T) {
 		require.True(t, ok)
 		require.True(t, del.combined.is)
 	})
+}
+
+func TestPartitionDDLR6CombinedRelations(t *testing.T) {
+	eng := &Engine{}
+	op, txn := newResetTxnForTest(t, eng)
+	ps := &r4PartitionService{}
+	txn.proc.Base.PartitionService = ps
+	txn.proc.Base.TxnOperator = op
+	txn.proc.Ctx = defines.AttachAccountId(t.Context(), 0)
+	db := &txnDatabase{op: op, databaseId: 10, databaseName: "db"}
+	txn.databaseOps.addCreateDatabase(genDatabaseKey(0, "db"), 1, db)
+	add := func(id uint64, name string, flags uint64) *txnTable {
+		obj := &txnTable{db: db, tableId: id, tableName: name, extraInfo: &api.SchemaExtra{FeatureFlag: flags}, eng: eng}
+		txn.tableOps.addCreateTable(genTableKey(0, name, 10, "db"), 1, obj)
+		return obj
+	}
+	parent := add(100, "t", features.Partitioned)
+	add(101, "a", features.Partition)
+	add(102, "b", features.Partition)
+
+	type combinedRelProvider interface {
+		CombinedRelations() ([]engine.Relation, bool, error)
+	}
+
+	r, err := openCreatedTable(txn.proc.Ctx, parent, txn.proc)
+	require.NoError(t, err)
+	provider, ok := r.(combinedRelProvider)
+	require.True(t, ok, "combined delegate must expose CombinedRelations")
+	children, isCombined, err := provider.CombinedRelations()
+	require.NoError(t, err)
+	require.True(t, isCombined)
+	require.Len(t, children, 2)
+	require.EqualValues(t, 101, children[0].GetTableID(txn.proc.Ctx))
+	require.EqualValues(t, 102, children[1].GetTableID(txn.proc.Ctx))
+
+	plain := &txnTableDelegate{origin: add(103, "plain", 0)}
+	plainProvider, ok := engine.Relation(plain).(combinedRelProvider)
+	require.True(t, ok)
+	none, isCombined, err := plainProvider.CombinedRelations()
+	require.NoError(t, err)
+	require.False(t, isCombined)
+	require.Nil(t, none)
 }

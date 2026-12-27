@@ -37,6 +37,18 @@ func TestPartitionDDLR5Wire(t *testing.T) {
 	runPartitionWireCases(t, "swap_auto", "swap_create", "swap_two", "swap_unique", "swap_rollback")
 }
 
+func TestPartitionDDLR6Wire(t *testing.T) {
+	runPartitionWireCases(t,
+		"drop_index_comment_rollback",
+		"drop_index_comment_commit",
+		"drop_index_rename",
+		"drop_index_create",
+		"col_extrema_p1",
+		"col_extrema_p2",
+		"fk_partitioned",
+	)
+}
+
 func runPartitionWireCases(t *testing.T, scenarios ...string) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -110,6 +122,147 @@ func runPartitionWireCases(t *testing.T, scenarios ...string) {
 					require.ErrorIs(t, c.QueryRowContext(ctx, indexName(key)).Scan(&hidden), sql.ErrNoRows)
 				}
 				switch scenario {
+				case "drop_index_comment_rollback", "drop_index_comment_commit", "drop_index_rename", "drop_index_create":
+					indexCount := func(c *sql.Conn, table, key string) int {
+						t.Helper()
+						var cnt int
+						q := fmt.Sprintf(`select count(distinct table_id) from mo_catalog.mo_indexes where name=%s and table_id in (
+							select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase=database() and relname=%s
+							union all
+							select p.partition_id from mo_catalog.mo_partition_tables p
+							join mo_catalog.mo_tables t on t.rel_id=p.primary_table_id
+							where t.account_id=0 and t.reldatabase=database() and t.relname=%s
+						)`, sqlquote.String(key), sqlquote.String(table), sqlquote.String(table))
+						require.NoError(t, c.QueryRowContext(ctx, q).Scan(&cnt))
+						return cnt
+					}
+					ddl := "create table t(id int primary key,a int,key k0(a)) partition by range(id) (partition p0 values less than (10),partition p1 values less than (20))"
+					exec(a, "create table dst(id int primary key)")
+					table := "t"
+					switch scenario {
+					case "drop_index_create":
+						exec(a, "begin", ddl, "insert into t values(1,10),(11,20)")
+					default:
+						exec(a, ddl, "insert into t values(1,10),(11,20)", "begin")
+						if scenario == "drop_index_rename" {
+							exec(a, "alter table t rename to t2")
+							table = "t2"
+						} else {
+							exec(a, "alter table t comment='changed'")
+						}
+					}
+					exec(a, "drop index k0 on "+table)
+					require.Equal(t, 0, indexCount(a, table, "k0"))
+					// Preserve combined SELECT PARTITION and INSERT SELECT reads after standalone DROP INDEX.
+					partQ := "select id from " + table + " partition(p1) order by id"
+					rows(a, partQ, 11)
+					exec(a, "insert into dst "+partQ)
+					rows(a, "select id from dst order by id", 11)
+					exec(a, "insert into "+table+" values(12,30)")
+					rows(a, partQ, 11, 12)
+					if scenario == "drop_index_comment_rollback" {
+						exec(a, "rollback")
+						require.Equal(t, 3, indexCount(b, "t", "k0"))
+						rows(b, "select id from t order by id", 1, 11)
+						rows(b, "select id from t force index(k0) where a=20 order by id", 11)
+						rows(b, "select id from dst")
+					} else {
+						exec(a, "commit")
+						exec(b, "drop index if exists k0 on "+table)
+						require.Equal(t, 0, indexCount(b, table, "k0"))
+						rows(b, "select id from "+table+" order by id", 1, 11, 12)
+						rows(b, partQ, 11, 12)
+						rows(b, "select id from dst order by id", 11)
+						exec(b, "insert into "+table+" values(2,40)")
+						rows(b, "select id from "+table+" partition(p0) order by id", 1, 2)
+					}
+				case "col_extrema_p1", "col_extrema_p2":
+					extrema := func(c *sql.Conn, table, col string, wantMin, wantMax sql.NullString) {
+						t.Helper()
+						var gotMin, gotMax sql.NullString
+						q := fmt.Sprintf("select mo_table_col_min(database(), %s, %s), mo_table_col_max(database(), %s, %s)",
+							sqlquote.String(table), sqlquote.String(col), sqlquote.String(table), sqlquote.String(col))
+						require.NoError(t, c.QueryRowContext(ctx, q).Scan(&gotMin, &gotMax), q)
+						require.Equal(t, wantMin, gotMin, q)
+						require.Equal(t, wantMax, gotMax, q)
+					}
+					partSpec := "range(id) (partition p0 values less than (100))"
+					if scenario == "col_extrema_p2" {
+						partSpec = "range(id) (partition p0 values less than (10),partition p1 values less than (100))"
+					}
+					ddl := "create table t(id int primary key,a int) partition by " + partSpec
+					// In-txn CREATE empty table must return NULL without panicking.
+					exec(a, "begin", ddl)
+					extrema(a, "t", "a", sql.NullString{}, sql.NullString{})
+					exec(a, "commit")
+					// Committed empty table + in-txn ALTER COMMENT/RENAME must return NULL.
+					extrema(b, "t", "a", sql.NullString{}, sql.NullString{})
+					exec(a, "begin", "alter table t comment='empty'")
+					extrema(a, "t", "a", sql.NullString{}, sql.NullString{})
+					exec(a, "alter table t rename to t2")
+					extrema(a, "t2", "a", sql.NullString{}, sql.NullString{})
+					exec(a, "rollback")
+					// Populate across partitions, flush every physical partition, and verify min/max.
+					exec(a, "create table dst(id int primary key)", "insert into t values(1,30),(2,10),(11,50),(12,20)")
+					var partIDs []uint64
+					func() {
+						rs, err := a.QueryContext(ctx, `select p.partition_id from mo_catalog.mo_partition_tables p
+							join mo_catalog.mo_tables t on t.rel_id=p.primary_table_id
+							where t.account_id=0 and t.reldatabase=database() and t.relname='t' order by p.partition_id`)
+						require.NoError(t, err)
+						defer rs.Close()
+						for rs.Next() {
+							var pid uint64
+							require.NoError(t, rs.Scan(&pid))
+							partIDs = append(partIDs, pid)
+						}
+						require.NoError(t, rs.Err())
+					}()
+					require.NotEmpty(t, partIDs)
+					for _, pid := range partIDs {
+						var resp string
+						require.NoError(t, a.QueryRowContext(ctx, fmt.Sprintf("select mo_ctl('dn','flush','%d')", pid)).Scan(&resp))
+					}
+					wantMin := sql.NullString{String: "10", Valid: true}
+					wantMax := sql.NullString{String: "50", Valid: true}
+					extrema(b, "t", "a", wantMin, wantMax)
+					exec(a, "begin", "alter table t comment='populated'")
+					extrema(a, "t", "a", wantMin, wantMax)
+					exec(a, "alter table t rename to t2")
+					extrema(a, "t2", "a", wantMin, wantMax)
+					exec(a, "insert into dst select id from t2 partition(p0)")
+					if scenario == "col_extrema_p1" {
+						rows(a, "select id from dst order by id", 1, 2, 11, 12)
+					} else {
+						rows(a, "select id from dst order by id", 1, 2)
+						rows(a, "select id from t2 partition(p1) order by id", 11, 12)
+					}
+					exec(a, "rollback")
+					extrema(b, "t", "a", wantMin, wantMax)
+					rows(b, "select id from dst")
+				case "fk_partitioned":
+					exec(a, "create table t(id int primary key,a int,key k0(a)) partition by "+byHash,
+						"insert into t values(1,10),(2,20)")
+					exec(a, "begin", "alter table t comment='fk'")
+					_, err := a.ExecContext(ctx, "create table c(x int primary key,constraint fk foreign key(x) references t(id))")
+					require.ErrorContains(t, err, "Foreign keys are not yet supported in conjunction with partitioning")
+					var exists int
+					require.NoError(t, a.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where account_id=0 and reldatabase=database() and relname='c'").Scan(&exists))
+					require.Equal(t, 0, exists)
+					exec(a, "rollback")
+					rows(b, "select id from t order by id", 1, 2)
+
+					exec(a, "create table c(x int primary key)", "create table p(id int primary key)")
+					_, err = a.ExecContext(ctx, "alter table c add constraint fk foreign key(x) references t(id)")
+					require.ErrorContains(t, err, "Foreign keys are not yet supported in conjunction with partitioning")
+					_, err = a.ExecContext(ctx, "alter table t add constraint fk foreign key(a) references p(id)")
+					require.ErrorContains(t, err, "Foreign keys are not yet supported in conjunction with partitioning")
+
+					exec(a, "set foreign_key_checks=0",
+						"create table c2(x int primary key,constraint fk2 foreign key(x) references future_p(id))")
+					_, err = a.ExecContext(ctx, "create table future_p(id int primary key) partition by "+byHash)
+					require.ErrorContains(t, err, "Foreign keys are not yet supported in conjunction with partitioning")
+					exec(a, "set foreign_key_checks=1")
 				case "swap_auto", "swap_create", "swap_two", "swap_unique", "swap_rollback":
 					extra, key, action := "", "k1", "add index k1(b)"
 					switch scenario {

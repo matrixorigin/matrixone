@@ -1506,7 +1506,7 @@ func buildCreateTable(
 	if stmt.PartitionOption != nil {
 		// Foreign keys are not yet supported in conjunction with partitioning
 		// see: https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-14.html
-		if len(createTable.TableDef.Fkeys) > 0 {
+		if len(createTable.TableDef.Fkeys) > 0 || len(createTable.FksReferToMe) > 0 {
 			return nil, moerr.NewErrForeignKeyOnPartitioned(ctx.GetContext())
 		}
 
@@ -4453,11 +4453,11 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 		}
 	}
 
-	// LOWER expression indexes are represented by a private stored generated
-	// column. Route their standalone DROP through the COPY alter path so the
-	// owned column is removed together with the index. Ordinary indexes retain
-	// the lightweight in-place drop path below.
-	if hasLowerIndex(tableDef, dropIndex.IndexName) {
+	// LOWER expression indexes own a private stored generated column and
+	// require the COPY alter path. Partitioned tables must replay the index
+	// drop across the parent and every physical partition via ALTER TABLE
+	// instead of calling UpdateConstraint on the combined parent relation.
+	if found && (hasLowerIndex(tableDef, dropIndex.IndexName) || isPartitionedTableDef(tableDef)) {
 		alter := &tree.AlterTable{
 			Table: stmt.TableName,
 			Options: tree.AlterTableOptions{
@@ -5552,11 +5552,18 @@ type FkData struct {
 	ForwardRefer bool
 }
 
+func isPartitionedTableDef(def *TableDef) bool {
+	return def != nil && (def.Partition != nil || features.IsPartitioned(def.FeatureFlag))
+}
+
 // getForeignKeyData prepares the foreign key data.
 // for fk refer except the self refer, it is same as the previous one.
 // but for fk self refer, it is different in not checking fk self refer instantly.
 // because it is not ready. It should be checked after the pk,uk has been ready.
 func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, def *tree.ForeignKey) (*FkData, error) {
+	if isPartitionedTableDef(tableDef) {
+		return nil, moerr.NewErrForeignKeyOnPartitioned(ctx.GetContext())
+	}
 	refer := def.Refer
 	fkData := FkData{
 		omitDeleteRule: refer.OnDelete == tree.REFERENCE_OPTION_INVALID,
@@ -5670,6 +5677,9 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 
 	if parentTableDef.IsTemporary {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "add foreign key for temporary table")
+	}
+	if isPartitionedTableDef(parentTableDef) {
+		return nil, moerr.NewErrForeignKeyOnPartitioned(ctx.GetContext())
 	}
 
 	fkData.Def.ForeignTbl = parentTableDef.TblId

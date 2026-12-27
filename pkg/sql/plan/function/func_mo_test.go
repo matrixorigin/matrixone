@@ -15,15 +15,23 @@
 package function
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -812,4 +820,214 @@ func TestFramedEnumIndexedBatch(t *testing.T) {
 	ok, info := check.Run()
 	require.True(t, ok, info)
 	require.False(t, shouldIndexEnumDomain(types.EnumMembers{"a,b,c,d,e", "f,g,h,i"}, 64))
+}
+
+type r6MockRelData struct {
+	engine.RelData
+	blocks     []objectio.BlockInfo
+	panicOnGet bool
+}
+
+func (r *r6MockRelData) DataCnt() int { return len(r.blocks) }
+func (r *r6MockRelData) GetBlockInfo(i int) objectio.BlockInfo {
+	if r.panicOnGet {
+		panic("not implemented")
+	}
+	return r.blocks[i]
+}
+
+type r6MockRelation struct {
+	engine.Relation
+	combined     bool
+	children     []engine.Relation
+	childrenErr  error
+	usePlanner   bool
+	tableDef     *plan.TableDef
+	attrs        []*engine.Attribute
+	attrsErr     error
+	relData      engine.RelData
+	rangesErr    error
+	extrema      [][2]any
+	extremaErr   error
+	panicExtrema bool
+}
+
+func (r *r6MockRelation) CombinedRelations() ([]engine.Relation, bool, error) {
+	return r.children, r.combined, r.childrenErr
+}
+
+func (r *r6MockRelation) MaxAndMinValuesUsePlannerColumns() bool {
+	return r.usePlanner
+}
+
+func (r *r6MockRelation) GetTableDef(context.Context) *plan.TableDef { return r.tableDef }
+
+func (r *r6MockRelation) TableColumns(context.Context) ([]*engine.Attribute, error) {
+	return r.attrs, r.attrsErr
+}
+
+func (r *r6MockRelation) Ranges(context.Context, engine.RangesParam) (engine.RelData, error) {
+	return r.relData, r.rangesErr
+}
+
+func (r *r6MockRelation) MaxAndMinValues(context.Context) ([][2]any, []uint8, error) {
+	if r.panicExtrema {
+		panic("not implemented")
+	}
+	return r.extrema, nil, r.extremaErr
+}
+
+func TestPartitionDDLR6ColExtrema(t *testing.T) {
+	memBlk := objectio.EmptyBlockInfo
+	persistedBlk := objectio.BlockInfo{BlockID: objectio.Blockid{1}}
+	tableDef := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			{Name: "id", OriginName: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "a", OriginName: "a", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "b", OriginName: "b", Typ: plan.Type{Id: int32(types.T_int32)}},
+		},
+	}
+	attrs := []*engine.Attribute{
+		{Name: "id", Type: types.T_int32.ToType()},
+		{Name: "a", Type: types.T_int32.ToType()},
+		{Name: "b", Type: types.T_int32.ToType()},
+	}
+
+	eval := func(t *testing.T, rel engine.Relation, fn func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error, col string) (string, bool, error) {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		eng := mock_frontend.NewMockEngine(ctrl)
+		db := mock_frontend.NewMockDatabase(ctrl)
+		txn := mock_frontend.NewMockTxnOperator(ctrl)
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		proc.Ctx = context.WithValue(defines.AttachAccountId(t.Context(), 0), defines.EngineKey{}, eng)
+		proc.Base.TxnOperator = txn
+		eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil)
+		db.EXPECT().IsSubscription(gomock.Any()).Return(false)
+		db.EXPECT().Relation(gomock.Any(), "t", nil).Return(rel, nil)
+
+		in := []*vector.Vector{
+			testutil.MakeVarcharVector([]string{"db"}, nil, proc.Mp()),
+			testutil.MakeVarcharVector([]string{"t"}, nil, proc.Mp()),
+			testutil.MakeVarcharVector([]string{col}, nil, proc.Mp()),
+		}
+		for _, v := range in {
+			defer v.Free(proc.Mp())
+		}
+		res := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+		defer res.Free()
+		require.NoError(t, res.PreExtendAndReset(1))
+		var err error
+		require.NotPanics(t, func() {
+			err = fn(in, res, proc, 1, nil)
+		})
+		if err != nil {
+			return "", false, err
+		}
+		out := res.GetResultVector()
+		if out.IsNull(0) {
+			return "", true, nil
+		}
+		return out.GetStringAt(0), false, nil
+	}
+
+	t.Run("combined_empty_p1_and_p2_return_null", func(t *testing.T) {
+		for _, parts := range []int{1, 2} {
+			children := make([]engine.Relation, parts)
+			blocks := make([]objectio.BlockInfo, parts)
+			for i := range parts {
+				children[i] = &r6MockRelation{
+					attrs:   attrs,
+					relData: &r6MockRelData{blocks: []objectio.BlockInfo{memBlk}},
+				}
+				blocks[i] = memBlk
+			}
+			parent := &r6MockRelation{
+				combined:     true,
+				children:     children,
+				attrs:        attrs,
+				relData:      &r6MockRelData{blocks: blocks, panicOnGet: true},
+				panicExtrema: true,
+			}
+			for _, fn := range []func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error{MoTableColMin, MoTableColMax} {
+				_, isNull, err := eval(t, parent, fn, "a")
+				require.NoError(t, err)
+				require.True(t, isNull)
+			}
+		}
+	})
+
+	t.Run("combined_merges_populated_and_skips_empty_or_null", func(t *testing.T) {
+		p0 := &r6MockRelation{
+			attrs:   attrs,
+			relData: &r6MockRelData{blocks: nil},
+		}
+		p1 := &r6MockRelation{
+			usePlanner: true,
+			tableDef:   tableDef,
+			relData:    &r6MockRelData{blocks: []objectio.BlockInfo{memBlk, persistedBlk}},
+			extrema:    [][2]any{{int32(1), int32(3)}, {int32(20), int32(40)}, {nil, nil}},
+		}
+		p2 := &r6MockRelation{
+			attrs:   attrs,
+			relData: &r6MockRelData{blocks: []objectio.BlockInfo{persistedBlk}},
+			extrema: [][2]any{{int32(2), int32(4)}, {int32(5), int32(35)}, {int32(7), int32(9)}},
+		}
+		parent := &r6MockRelation{
+			combined:     true,
+			children:     []engine.Relation{p0, p1, p2},
+			attrs:        attrs,
+			relData:      &r6MockRelData{blocks: []objectio.BlockInfo{memBlk, persistedBlk}, panicOnGet: true},
+			panicExtrema: true,
+		}
+
+		gotMin, isNull, err := eval(t, parent, MoTableColMin, "a")
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, "5", gotMin)
+
+		gotMax, isNull, err := eval(t, parent, MoTableColMax, "a")
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, "40", gotMax)
+
+		gotBMin, isNull, err := eval(t, parent, MoTableColMin, "b")
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, "7", gotBMin)
+
+		gotBMax, isNull, err := eval(t, parent, MoTableColMax, "b")
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, "9", gotBMax)
+
+		_, isNull, err = eval(t, parent, MoTableColMax, "missing")
+		require.NoError(t, err)
+		require.True(t, isNull)
+	})
+
+	t.Run("non_combined_and_errors", func(t *testing.T) {
+		plain := &r6MockRelation{
+			usePlanner: true,
+			tableDef:   tableDef,
+			relData:    &r6MockRelData{blocks: []objectio.BlockInfo{memBlk, persistedBlk}},
+			extrema:    [][2]any{{int32(1), int32(2)}, {int32(11), int32(22)}, {int32(3), int32(4)}},
+		}
+		got, isNull, err := eval(t, plain, MoTableColMax, "a")
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, "22", got)
+
+		injected := moerr.NewInternalErrorNoCtx("injected extrema error")
+		for _, bad := range []engine.Relation{
+			&r6MockRelation{combined: true, childrenErr: injected},
+			&r6MockRelation{combined: true, children: []engine.Relation{&r6MockRelation{attrsErr: injected}}},
+			&r6MockRelation{combined: true, children: []engine.Relation{&r6MockRelation{attrs: attrs, rangesErr: injected}}},
+			&r6MockRelation{combined: true, children: []engine.Relation{&r6MockRelation{attrs: attrs, relData: &r6MockRelData{blocks: []objectio.BlockInfo{persistedBlk}}, extremaErr: injected}}},
+		} {
+			_, _, err := eval(t, bad, MoTableColMax, "a")
+			require.ErrorIs(t, err, injected)
+		}
+	})
 }

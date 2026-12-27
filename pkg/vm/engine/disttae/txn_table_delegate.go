@@ -1181,6 +1181,14 @@ func (tbl *txnTableDelegate) MaxAndMinValuesUsePlannerColumns() bool {
 	return !tbl.combined.is && tbl.origin.MaxAndMinValuesUsePlannerColumns()
 }
 
+func (tbl *txnTableDelegate) CombinedRelations() ([]engine.Relation, bool, error) {
+	if !tbl.combined.is {
+		return nil, false, nil
+	}
+	rels, err := tbl.combined.tbl.tablesFunc()
+	return rels, true, err
+}
+
 func (tbl *txnTableDelegate) MaxAndMinValues(
 	ctx context.Context,
 ) ([][2]any, []uint8, error) {

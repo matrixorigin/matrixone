@@ -784,7 +784,6 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
-		getValueFailed := false
 		db, null1 := dbNames.GetStrValue(i)
 		table, null2 := tableNames.GetStrValue(i)
 		column, null3 := columnNames.GetStrValue(i)
@@ -836,71 +835,125 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 			if err != nil {
 				return err
 			}
-			planner := rel.GetTableDef(ctx)
-			var attrs []*engine.Attribute
-			source, ok := rel.(interface{ MaxAndMinValuesUsePlannerColumns() bool })
-			usePlanner := planner != nil && ok && source.MaxAndMinValuesUsePlannerColumns()
-			if !usePlanner {
-				attrs, err = rel.TableColumns(ctx)
-				if err != nil {
-					return err
-				}
-			}
-			ranges, err := rel.Ranges(ctx, engine.DefaultRangesParam)
+			val, scale, found, err := tableColumnExtrema(ctx, rel, columnStr, minMaxIdx)
 			if err != nil {
 				return err
 			}
-
-			if ranges.DataCnt() == 0 {
-				getValueFailed = true
-			} else if ranges.DataCnt() == 1 {
-				first := ranges.GetBlockInfo(0)
-				if first.IsMemBlk() {
-					getValueFailed = true
+			if found {
+				strval := getValueInStr(val, scale)
+				if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
+					return err
 				}
-			} else {
-				getValueFailed = true
-				// BUG： if user delete the max or min value within the same txn, the result will be wrong.
-				tValues, _, er := rel.MaxAndMinValues(ctx)
-				if er != nil {
-					return er
-				}
-
-				// BUG: if user drop the col and add it back with the same name within the same txn, the result will be wrong.
-				var columnIndex int
-				if usePlanner {
-					columnIndex = plannerExtremaColumnIndex(planner.Cols, columnStr, len(tValues))
-				} else {
-					columnIndex = -1
-					for j := range attrs[:min(len(attrs), len(tValues))] {
-						if sqlcompat.EqualFold(attrs[j].Name, columnStr) {
-							columnIndex = j
-							break
-						}
-					}
-				}
-				if columnIndex >= 0 {
-					var scale int32
-					if usePlanner {
-						scale = planner.Cols[columnIndex].Typ.Scale
-					} else {
-						scale = attrs[columnIndex].Type.Scale
-					}
-					strval := getValueInStr(tValues[columnIndex][minMaxIdx], scale)
-					if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
-						return err
-					}
-					getValueFailed = false
-				}
-			}
-			if getValueFailed {
-				if appendErr := rs.AppendMustNullForBytesResult(); appendErr != nil {
-					return appendErr
-				}
+			} else if appendErr := rs.AppendMustNullForBytesResult(); appendErr != nil {
+				return appendErr
 			}
 		}
 	}
 	return nil
+}
+
+func tableColumnExtrema(
+	ctx context.Context,
+	rel engine.Relation,
+	columnStr string,
+	minMaxIdx int,
+) (any, int32, bool, error) {
+	if combined, ok := rel.(interface {
+		CombinedRelations() ([]engine.Relation, bool, error)
+	}); ok {
+		children, isCombined, err := combined.CombinedRelations()
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if isCombined {
+			var best any
+			var bestScale int32
+			hasBest := false
+			for _, child := range children {
+				val, scale, found, err := relationColumnExtrema(ctx, child, columnStr, minMaxIdx)
+				if err != nil {
+					return nil, 0, false, err
+				}
+				if !found {
+					continue
+				}
+				if !hasBest {
+					best, bestScale, hasBest = val, scale, true
+					continue
+				}
+				cmp := types.CompareValue(val, best)
+				if (minMaxIdx == 0 && cmp < 0) || (minMaxIdx == 1 && cmp > 0) {
+					best, bestScale = val, scale
+				}
+			}
+			return best, bestScale, hasBest, nil
+		}
+	}
+	return relationColumnExtrema(ctx, rel, columnStr, minMaxIdx)
+}
+
+func relationColumnExtrema(
+	ctx context.Context,
+	rel engine.Relation,
+	columnStr string,
+	minMaxIdx int,
+) (any, int32, bool, error) {
+	planner := rel.GetTableDef(ctx)
+	var attrs []*engine.Attribute
+	source, ok := rel.(interface{ MaxAndMinValuesUsePlannerColumns() bool })
+	usePlanner := planner != nil && ok && source.MaxAndMinValuesUsePlannerColumns()
+	if !usePlanner {
+		var err error
+		attrs, err = rel.TableColumns(ctx)
+		if err != nil {
+			return nil, 0, false, err
+		}
+	}
+	ranges, err := rel.Ranges(ctx, engine.DefaultRangesParam)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if ranges.DataCnt() == 0 {
+		return nil, 0, false, nil
+	}
+	if ranges.DataCnt() == 1 {
+		first := ranges.GetBlockInfo(0)
+		if first.IsMemBlk() {
+			return nil, 0, false, nil
+		}
+	}
+	// BUG: if user delete the max or min value within the same txn, the result will be wrong.
+	tValues, _, err := rel.MaxAndMinValues(ctx)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	// BUG: if user drop the col and add it back with the same name within the same txn, the result will be wrong.
+	var columnIndex int
+	if usePlanner {
+		columnIndex = plannerExtremaColumnIndex(planner.Cols, columnStr, len(tValues))
+	} else {
+		columnIndex = -1
+		for j := range attrs[:min(len(attrs), len(tValues))] {
+			if sqlcompat.EqualFold(attrs[j].Name, columnStr) {
+				columnIndex = j
+				break
+			}
+		}
+	}
+	if columnIndex < 0 {
+		return nil, 0, false, nil
+	}
+	val := tValues[columnIndex][minMaxIdx]
+	if val == nil {
+		return nil, 0, false, nil
+	}
+	var scale int32
+	if usePlanner {
+		scale = planner.Cols[columnIndex].Typ.Scale
+	} else {
+		scale = attrs[columnIndex].Type.Scale
+	}
+	return val, scale, true, nil
 }
 
 // MaxAndMinValues omits the trailing physical row ID. Keep the planner's

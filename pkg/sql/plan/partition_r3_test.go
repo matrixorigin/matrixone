@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -99,5 +100,81 @@ func TestPartitionDDLR3ApproxCount(t *testing.T) {
 			require.Equal(t, "sum", fn.Func.ObjName)
 			require.Equal(t, "metadata_scan", b.qry.Nodes[agg.Children[0]].TableDef.TblFunc.Name)
 		}
+	}
+}
+
+func TestPartitionDDLR6DropIndexAndFK(t *testing.T) {
+	newCtx := func() *MockCompilerContext {
+		ctx := NewMockCompilerContext(false)
+		pt := DeepCopyTableDef(ctx.tables["nation"], true)
+		pt.Name = "pt"
+		pt.TblId = 9001
+		pt.FeatureFlag |= features.Partitioned
+		pt.Indexes = []*plan.IndexDef{{IndexName: "k0", TableExist: true, Parts: []string{"n_regionkey"}}}
+		ctx.tables["pt"] = pt
+		ctx.objects["pt"] = &ObjectRef{SchemaName: "tpch", ObjName: "pt"}
+
+		plain := DeepCopyTableDef(ctx.tables["nation"], true)
+		plain.Name = "plain"
+		plain.TblId = 9002
+		plain.Indexes = []*plan.IndexDef{{IndexName: "k0", TableExist: true, Parts: []string{"n_regionkey"}}}
+		ctx.tables["plain"] = plain
+		ctx.objects["plain"] = &ObjectRef{SchemaName: "tpch", ObjName: "plain"}
+		return ctx
+	}
+	parse := func(t *testing.T, sql string) tree.Statement {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err, sql)
+		t.Cleanup(stmt.Free)
+		return stmt
+	}
+
+	t.Run("drop_index_partitioned_routes_to_alter", func(t *testing.T) {
+		ctx := newCtx()
+		p, err := BuildPlan(ctx, parse(t, "drop index k0 on pt"), false)
+		require.NoError(t, err)
+		require.Equal(t, plan.DataDefinition_ALTER_TABLE, p.GetDdl().GetDdlType())
+		alter := p.GetDdl().GetAlterTable()
+		require.Equal(t, plan.AlterTable_INPLACE, alter.GetAlgorithmType())
+		require.Len(t, alter.GetActions(), 1)
+		drop := alter.GetActions()[0].GetDrop()
+		require.NotNil(t, drop)
+		require.Equal(t, plan.AlterTableDrop_INDEX, drop.GetTyp())
+		require.Equal(t, "k0", drop.GetName())
+	})
+
+	t.Run("drop_index_if_exists_missing_stays_noop", func(t *testing.T) {
+		ctx := newCtx()
+		p, err := BuildPlan(ctx, parse(t, "drop index if exists missing on pt"), false)
+		require.NoError(t, err)
+		require.Equal(t, plan.DataDefinition_DROP_INDEX, p.GetDdl().GetDdlType())
+		require.Empty(t, p.GetDdl().GetDropIndex().GetIndexName())
+
+		_, err = BuildPlan(ctx, parse(t, "drop index missing on pt"), false)
+		require.ErrorContains(t, err, "not found index")
+	})
+
+	t.Run("drop_index_non_partitioned_stays_drop_index", func(t *testing.T) {
+		ctx := newCtx()
+		p, err := BuildPlan(ctx, parse(t, "drop index k0 on plain"), false)
+		require.NoError(t, err)
+		require.Equal(t, plan.DataDefinition_DROP_INDEX, p.GetDdl().GetDdlType())
+		require.Equal(t, "k0", p.GetDdl().GetDropIndex().GetIndexName())
+	})
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"create_fk_referencing_partitioned", "create table child(x int primary key, constraint fk foreign key(x) references pt(n_nationkey))"},
+		{"alter_add_fk_referencing_partitioned", "alter table nation add constraint fk foreign key(n_regionkey) references pt(n_nationkey)"},
+		{"alter_partitioned_add_fk", "alter table pt add constraint fk foreign key(n_regionkey) references region(r_regionkey)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCtx()
+			_, err := BuildPlan(ctx, parse(t, tc.sql), false)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrForeignKeyOnPartitioned), "got %v", err)
+		})
 	}
 }
