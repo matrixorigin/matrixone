@@ -1720,7 +1720,23 @@ func (builder *QueryBuilder) appendChildFKMatch(
 			return node, ok, err
 		}
 	}
-	return builder.insertMarkJoin(child, parent, predicates, nil, false, ctx)
+	// Keep the loop predicate until the optimizer has costed the locked
+	// input. A MARK with one exact key can return UNKNOWN (including for
+	// an absent key when some parent key is NULL). Only TRUE is a witness.
+	// The separate per-component isnull tests still own MATCH SIMPLE.
+	canHash := mode == fkCheckInput && builder.qry.StmtType == plan.Query_INSERT &&
+		len(predicates) == 1 && !predicates[0].Typ.NotNullable && exactFKColumnEqualities(predicates)
+	id, mark, err := builder.insertMarkJoin(child, parent, predicates, nil, false, ctx)
+	if err != nil || !canHash {
+		return id, mark, err
+	}
+	if builder.nullableInsertFKMarks == nil {
+		builder.nullableInsertFKMarks = make(map[int32]bool)
+	}
+	builder.nullableInsertFKMarks[id] = true
+	mark.Typ.NotNullable = false
+	ok, err := builder.applyExistenceGates(mark, nil, false)
+	return id, ok, err
 }
 
 func (builder *QueryBuilder) assertParentExists(ok *Expr) (*Expr, error) {
