@@ -1702,6 +1702,26 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 			require.NoError(t, stmt.QueryRowContext(ctx, key).Scan(&got))
 			require.Equal(t, sql.NullBool{Bool: key == 1, Valid: key != 3}, got)
 		}
+		for _, tc := range []struct {
+			query string
+			want  sql.NullBool
+		}{
+			{"select (1,2)=(select 1,2)", sql.NullBool{Bool: true, Valid: true}},
+			{"select (1,2)=(select 1,3)", sql.NullBool{Valid: true}},
+			{"select (1,2)=(select 1,null)", sql.NullBool{}},
+			{"select (1,2)=(select 2,null)", sql.NullBool{Valid: true}},
+			{"select (1,2)=(select 1,2 limit 0)", sql.NullBool{}},
+			{"select (1,2)=(select 1,2 limit 1 offset 1)", sql.NullBool{}},
+		} {
+			var got sql.NullBool
+			require.NoError(t, conn.QueryRowContext(ctx, tc.query).Scan(&got), tc.query)
+			require.Equal(t, tc.want, got, tc.query)
+			prepared, err := conn.PrepareContext(ctx, tc.query)
+			require.NoError(t, err, tc.query)
+			require.NoError(t, prepared.QueryRowContext(ctx).Scan(&got), tc.query)
+			require.Equal(t, tc.want, got, tc.query)
+			require.NoError(t, prepared.Close())
+		}
 		for q, code := range map[string]uint16{
 			"select (1,'a')=(select id from t limit 1)": 1241,
 			"select (1,'a')=(select id,v from t)":       1242,

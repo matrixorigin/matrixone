@@ -757,7 +757,10 @@ func (builder *QueryBuilder) flattenSubquery(
 
 	// Strip unnecessary subqueries which have no FROM clause
 	subNode := builder.noFromSubqueryProject(subID)
-	if subNode != nil && subNode.RankOption == nil {
+	// The no-FROM scalar shortcut returns only the first projection. Keep
+	// row comparisons on the scalar join path, including LIMIT 0 and OFFSET.
+	rowComparison := subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child != nil && subquery.RowSize > 1
+	if !rowComparison && subNode != nil && subNode.RankOption == nil {
 		// A SELECT without FROM produces one row before pagination. Do not
 		// replace it with that row when LIMIT/OFFSET make the result empty.
 		empty, knownBounds := false, true
@@ -1229,7 +1232,7 @@ func (builder *QueryBuilder) flattenSubquery(
 
 		// Compare after the scalar join so an empty input yields a NULL
 		// row and multiple rows still trigger the SINGLE join error.
-		if subquery.Child != nil && subquery.RowSize > 1 {
+		if rowComparison {
 			comparison, err := builder.generateRowComparison(subquery.Op, subquery.Child, subCtx, false)
 			return nodeID, comparison, err
 		}
