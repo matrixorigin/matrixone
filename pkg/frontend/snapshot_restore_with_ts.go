@@ -176,13 +176,27 @@ func getTableInfosFromTS(ctx context.Context,
 	if ts <= 0 {
 		return tableInfos, nil
 	}
-	return fillTableCreateSQLsForRestore(
+	return fillTableCreateSQLsForRestoreWithViewCols(
 		ctx,
 		sid,
 		fmt.Sprintf("%d:%d", from, ts),
 		tableInfos,
 		func(tblInfo *tableInfo) (string, error) {
 			return getCreateTableSqlFromTS(newCtx, bh, tblInfo.dbName, tblInfo.tblName, ts, from, to)
+		},
+		func(tblInfo *tableInfo) ([]string, error) {
+			sql := buildViewVisibleColsSQL(tblInfo.dbName, tblInfo.tblName, timestamp.Timestamp{PhysicalTime: ts}, from)
+			rows, err := getStringColsListFromTS(newCtx, bh, sql, from, to, 0)
+			if err != nil {
+				return nil, err
+			}
+			cols := make([]string, 0, len(rows))
+			for _, r := range rows {
+				if len(r) > 0 {
+					cols = append(cols, r[0])
+				}
+			}
+			return cols, nil
 		},
 	)
 }

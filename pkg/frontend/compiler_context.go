@@ -344,6 +344,16 @@ func (tcc *TxnCompilerContext) GetRestoreViewStarSourceCols() ([]string, bool) {
 	return slices.Clone(execCtx.input.restoreView.starSourceCols), true
 }
 
+// GetRestoreViewStarSourceColsFromLegacyCatalog reports whether the restored
+// star source columns were sourced from legacy catalog ColDef metadata rather
+// than persisted ViewData JSON.
+func (tcc *TxnCompilerContext) GetRestoreViewStarSourceColsFromLegacyCatalog() bool {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	return execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil && execCtx.input.restoreView.starSourceColsFromLegacyCatalog
+}
+
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
 	return tcc.execCtx.ses.GetAccountId(), nil
 }

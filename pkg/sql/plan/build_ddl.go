@@ -89,11 +89,17 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	return mode
 }
 
-func restoreViewStarSourceCols(ctx CompilerContext) ([]string, bool) {
-	if provider, ok := ctx.(interface{ GetRestoreViewStarSourceCols() ([]string, bool) }); ok {
-		return provider.GetRestoreViewStarSourceCols()
+func restoreViewStarSourceCols(ctx CompilerContext) ([]string, bool, bool) {
+	provider, ok := ctx.(interface{ GetRestoreViewStarSourceCols() ([]string, bool) })
+	if !ok {
+		return nil, false, false
 	}
-	return nil, false
+	cols, isRestore := provider.GetRestoreViewStarSourceCols()
+	fromLegacy := false
+	if legacyProvider, ok := ctx.(interface{ GetRestoreViewStarSourceColsFromLegacyCatalog() bool }); ok {
+		fromLegacy = legacyProvider.GetRestoreViewStarSourceColsFromLegacyCatalog()
+	}
+	return cols, isRestore, fromLegacy
 }
 
 func parserSQLModeFromContext(ctx CompilerContext) *string {
@@ -261,11 +267,11 @@ func genViewTableDef(ctx CompilerContext, dbName, viewName, algorithm string, st
 	}
 
 	mode := restoreViewBindingMode(ctx)
-	restoreStarCols, isRestore := restoreViewStarSourceCols(ctx)
+	restoreStarCols, isRestore, fromLegacyCatalog := restoreViewStarSourceCols(ctx)
 	effectiveStmt := stmt
 	if isRestore && len(restoreStarCols) > 0 {
 		var freezeErr error
-		effectiveStmt, freezeErr = freezeViewStarSelectForRestore(ctx.GetContext(), stmt, restoreStarCols, dbName, viewName)
+		effectiveStmt, freezeErr = freezeViewStarSelectForRestore(ctx.GetContext(), stmt, restoreStarCols, dbName, viewName, ctx.GetLowerCaseTableNames())
 		if freezeErr != nil {
 			return nil, freezeErr
 		}
@@ -326,7 +332,7 @@ func genViewTableDef(ctx CompilerContext, dbName, viewName, algorithm string, st
 
 	var starSourceCols []string
 	if isRestore {
-		if len(restoreStarCols) > 0 {
+		if len(restoreStarCols) > 0 && !fromLegacyCatalog {
 			starSourceCols = slices.Clone(restoreStarCols)
 		}
 	} else if _, _, _, _, ok := unwrapSingleSourceStarSelect(stmt); ok && len(query.Headings) == len(projectList) {
@@ -548,13 +554,13 @@ func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, 
 		bindCtx.snapshot = snapshot
 	}
 	source := stmt.AsSource
-	if restoreStarCols, isRestore := restoreViewStarSourceCols(ctx); isRestore && len(restoreStarCols) > 0 {
+	if restoreStarCols, isRestore, _ := restoreViewStarSourceCols(ctx); isRestore && len(restoreStarCols) > 0 {
 		dbName := string(stmt.Name.SchemaName)
 		if dbName == "" {
 			dbName = ctx.DefaultDatabase()
 		}
 		var err error
-		source, err = freezeViewStarSelectForRestore(ctx.GetContext(), source, restoreStarCols, dbName, string(stmt.Name.ObjectName))
+		source, err = freezeViewStarSelectForRestore(ctx.GetContext(), source, restoreStarCols, dbName, string(stmt.Name.ObjectName), ctx.GetLowerCaseTableNames())
 		if err != nil {
 			return nil, err
 		}

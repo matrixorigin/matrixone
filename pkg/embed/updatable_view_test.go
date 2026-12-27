@@ -2263,5 +2263,173 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			require.Equal(t, 8, queryInt(t, "select y from r11_clone_bad_src.t where id = 1"))
 			exec(t, "use uv_db1")
 		})
+
+		t.Run("r11c_frozen_star_sp_pub_sample_boundaries", func(t *testing.T) {
+			queryPairs := func(t *testing.T, conn *sql.DB, q string) [][2]int {
+				t.Helper()
+				rows, err := conn.QueryContext(ctx, q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var out [][2]int
+				for rows.Next() {
+					var a, b int
+					require.NoError(t, rows.Scan(&a, &b), q)
+					out = append(out, [2]int{a, b})
+				}
+				require.NoError(t, rows.Err(), q)
+				return out
+			}
+			queryTriples := func(t *testing.T, conn *sql.DB, q string) [][3]int {
+				t.Helper()
+				rows, err := conn.QueryContext(ctx, q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var out [][3]int
+				for rows.Next() {
+					var a, b, c int
+					require.NoError(t, rows.Scan(&a, &b, &c), q)
+					out = append(out, [3]int{a, b, c})
+				}
+				require.NoError(t, rows.Err(), q)
+				return out
+			}
+			queryQuads := func(t *testing.T, conn *sql.DB, q string) [][4]int {
+				t.Helper()
+				rows, err := conn.QueryContext(ctx, q)
+				require.NoError(t, err, q)
+				defer rows.Close()
+				var out [][4]int
+				for rows.Next() {
+					var a, b, c, d int
+					require.NoError(t, rows.Scan(&a, &b, &c, &d), q)
+					out = append(out, [4]int{a, b, c, d})
+				}
+				require.NoError(t, rows.Err(), q)
+				return out
+			}
+
+			// B1: Stored procedure local variable or IN parameter with the same name as a base column
+			// must NOT shadow bare `*` columns rewritten by freezeStoredViewStarSelect.
+			exec(t, "create table r11c_sp_t (id int primary key, x int)")
+			exec(t, "insert into r11c_sp_t values (1, 10), (2, 20)")
+			exec(t, "create view r11c_sp_v (cid, cx) as select * from r11c_sp_t as s")
+			exec(t, "create view r11c_sp_v_plain (cid, cx) as select * from r11c_sp_t")
+			exec(t, "create view r11c_sp_vq (cid, cx) as select s.* from r11c_sp_t as s")
+			exec(t, "create table r11c_sp_copied (cid int, cx int)")
+
+			exec(t, "create procedure r11c_copy_v() 'begin declare x int default 99; declare s int default 88; insert into r11c_sp_copied select r.cid, r.cx from r11c_sp_v as r; end'")
+			exec(t, "call r11c_copy_v()")
+			require.Equal(t, [][2]int{{1, 10}, {2, 20}}, queryPairs(t, db, "select cid, cx from r11c_sp_copied order by cid"))
+
+			exec(t, "delete from r11c_sp_copied")
+			exec(t, "create procedure r11c_copy_v_plain() 'begin declare x int default 99; insert into r11c_sp_copied select r.cid, r.cx from r11c_sp_v_plain as r; end'")
+			exec(t, "call r11c_copy_v_plain()")
+			require.Equal(t, [][2]int{{1, 10}, {2, 20}}, queryPairs(t, db, "select cid, cx from r11c_sp_copied order by cid"))
+
+			exec(t, "delete from r11c_sp_copied")
+			exec(t, "create procedure r11c_copy_v_param(in x int) 'begin insert into r11c_sp_copied select r.cid, r.cx from r11c_sp_v as r; end'")
+			exec(t, "call r11c_copy_v_param(77)")
+			require.Equal(t, [][2]int{{1, 10}, {2, 20}}, queryPairs(t, db, "select cid, cx from r11c_sp_copied order by cid"))
+
+			exec(t, "delete from r11c_sp_copied")
+			exec(t, "create procedure r11c_copy_vq() 'begin declare x int default 99; insert into r11c_sp_copied select r.cid, r.cx from r11c_sp_vq as r; end'")
+			exec(t, "call r11c_copy_vq()")
+			require.Equal(t, [][2]int{{1, 10}, {2, 20}}, queryPairs(t, db, "select cid, cx from r11c_sp_copied order by cid"))
+
+			// B3: Published star views (both private-dependency DEFINER and all-public) must agree with publisher
+			// after underlying view column reorder (following published_definer_view.sql role/grant setup).
+			exec(t, "drop account if exists r11c_sub")
+			exec(t, "drop account if exists r11c_pub")
+			exec(t, "create account r11c_pub admin_name 'admin' identified by '111'")
+			exec(t, "create account r11c_sub admin_name 'admin' identified by '111'")
+
+			pubDB, err := sql.Open("mysql", fmt.Sprintf("r11c_pub#admin#accountadmin:111@tcp(127.0.0.1:%d)/", port))
+			require.NoError(t, err)
+			defer pubDB.Close()
+			pubDB.SetMaxOpenConns(1)
+
+			subDB, err := sql.Open("mysql", fmt.Sprintf("r11c_sub#admin#accountadmin:111@tcp(127.0.0.1:%d)/", port))
+			require.NoError(t, err)
+			defer subDB.Close()
+			subDB.SetMaxOpenConns(1)
+
+			defer func() {
+				cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+				defer stop()
+				_, _ = subDB.ExecContext(cleanup, "drop database if exists pv_alias_priv")
+				_, _ = subDB.ExecContext(cleanup, "drop database if exists pv_alias_all")
+				_, _ = pubDB.ExecContext(cleanup, "drop publication if exists pv_pub_priv")
+				_, _ = pubDB.ExecContext(cleanup, "drop publication if exists pv_pub_all")
+				_, _ = db.ExecContext(cleanup, "drop account if exists r11c_sub")
+				_, _ = db.ExecContext(cleanup, "drop account if exists r11c_pub")
+				_, _ = db.ExecContext(cleanup, "use uv_db1")
+			}()
+
+			execOn := func(tb testing.TB, conn *sql.DB, q string) {
+				tb.Helper()
+				_, e := conn.ExecContext(ctx, q)
+				require.NoError(tb, e, q)
+			}
+			execOn(t, pubDB, "create database pv_source")
+			execOn(t, pubDB, "create table pv_source.t (id int primary key, a int, b int)")
+			execOn(t, pubDB, "insert into pv_source.t values (1, -10, 20), (2, 20, -10)")
+			execOn(t, pubDB, "create role pv_owner")
+			execOn(t, pubDB, "create user pv_creator identified by '111' default role pv_owner")
+			execOn(t, pubDB, "grant connect on account * to pv_owner")
+			execOn(t, pubDB, "grant create view on database pv_source to pv_owner")
+			execOn(t, pubDB, "grant alter view on database pv_source to pv_owner")
+			execOn(t, pubDB, "grant select on table pv_source.t to pv_owner")
+
+			creatorDB, err := sql.Open("mysql", fmt.Sprintf("r11c_pub#pv_creator#pv_owner:111@tcp(127.0.0.1:%d)/", port))
+			require.NoError(t, err)
+			defer creatorDB.Close()
+			creatorDB.SetMaxOpenConns(1)
+
+			execOn(t, creatorDB, "use pv_source")
+			execOn(t, creatorDB, "set view_security_type = 'DEFINER'")
+			execOn(t, creatorDB, "create view v1 as select id, a, b from t")
+			execOn(t, pubDB, "grant select on view pv_source.v1 to pv_owner")
+			execOn(t, creatorDB, "create view v2 (k, p, q) as select * from v1")
+			execOn(t, creatorDB, "alter view v1 as select id, b, a from t")
+			// ALTER VIEW recreates v1 with a new object ID; re-grant SELECT on the altered view.
+			execOn(t, pubDB, "grant select on view pv_source.v1 to pv_owner")
+
+			execOn(t, pubDB, "create publication pv_pub_priv database pv_source table pv_source.v2 account r11c_sub")
+			execOn(t, pubDB, "create publication pv_pub_all database pv_source account r11c_sub")
+
+			pubRows := queryTriples(t, pubDB, "select k, p, q from pv_source.v2 where p > 0 order by k")
+			require.Equal(t, [][3]int{{2, 20, -10}}, pubRows)
+
+			execOn(t, subDB, "create database pv_alias_priv from r11c_pub publication pv_pub_priv")
+			execOn(t, subDB, "create database pv_alias_all from r11c_pub publication pv_pub_all")
+			execOn(t, subDB, "create role pv_reader")
+			execOn(t, subDB, "create user pv_client identified by '111' default role pv_reader")
+			execOn(t, subDB, "grant connect on account * to pv_reader")
+			execOn(t, subDB, "grant select on view pv_alias_priv.* to pv_reader")
+			execOn(t, subDB, "grant select on view pv_alias_all.* to pv_reader")
+
+			readerDB, err := sql.Open("mysql", fmt.Sprintf("r11c_sub#pv_client#pv_reader:111@tcp(127.0.0.1:%d)/", port))
+			require.NoError(t, err)
+			defer readerDB.Close()
+			readerDB.SetMaxOpenConns(1)
+
+			subPrivRows := queryTriples(t, readerDB, "select k, p, q from pv_alias_priv.v2 where p > 0 order by k")
+			subAllRows := queryTriples(t, subDB, "select k, p, q from pv_alias_all.v2 where p > 0 order by k")
+			require.Equal(t, pubRows, subPrivRows, "private-dep published view must agree with publisher")
+			require.Equal(t, pubRows, subAllRows, "all-public published view must agree with publisher")
+
+			// B4: Multi-column SAMPLE mixed with * works for reads (both * before and after SAMPLE)
+			// and rejects DML and WITH CHECK OPTION.
+			exec(t, "use uv_db1")
+			exec(t, "create table r11c_st (id int, x int)")
+			exec(t, "insert into r11c_st values (1, 10)")
+			exec(t, "create view r11c_sv (c1, c2, c3, c4) as select *, sample(id, x, 1 rows) from r11c_st")
+			exec(t, "create view r11c_sv_pre (c1, c2, c3, c4) as select sample(id, x, 1 rows), * from r11c_st")
+			require.Equal(t, [][4]int{{1, 10, 1, 10}}, queryQuads(t, db, "select * from r11c_sv"))
+			require.Equal(t, [][4]int{{1, 10, 1, 10}}, queryQuads(t, db, "select * from r11c_sv_pre"))
+			requireMySQLErr(t, execErr("update r11c_sv set c2 = 20"), 1288, "HY000")
+			requireMySQLErr(t, execErr("insert into r11c_sv values (2, 20, 2, 20)"), 1471, "HY000")
+			requireMySQLErr(t, execErr("create view r11c_sv_chk as select *, sample(id, x, 1 rows) from r11c_st with check option"), 1368, "HY000")
+		})
 	})
 }

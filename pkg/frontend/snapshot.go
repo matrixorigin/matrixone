@@ -1692,11 +1692,12 @@ func sortRestoreViewDependencies(
 
 type restoreViewCompilerContext struct {
 	*TxnCompilerContext
-	lowerCaseTableNames      int64
-	legacyRightJoinUsingStar bool
-	legacyIntegerCast        bool
-	legacyEpoch              bool
-	starSourceCols           []string
+	lowerCaseTableNames             int64
+	legacyRightJoinUsingStar        bool
+	legacyIntegerCast               bool
+	legacyEpoch                     bool
+	starSourceCols                  []string
+	starSourceColsFromLegacyCatalog bool
 }
 
 func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
@@ -1719,6 +1720,10 @@ func (c restoreViewCompilerContext) GetRestoreViewStarSourceCols() ([]string, bo
 	return slices.Clone(c.starSourceCols), true
 }
 
+func (c restoreViewCompilerContext) GetRestoreViewStarSourceColsFromLegacyCatalog() bool {
+	return c.starSourceColsFromLegacyCatalog
+}
+
 func collectRestoreViewDependencies(
 	ctx context.Context,
 	compCtx *TxnCompilerContext,
@@ -1737,12 +1742,13 @@ func collectRestoreViewDependencies(
 		if stmt, ok := stmts[0].(*tree.CreateView); ok {
 			settings := viewEntry.viewCreationSettings()
 			binding := restoreViewCompilerContext{
-				TxnCompilerContext:       compCtx,
-				lowerCaseTableNames:      lowerCaseTableNames,
-				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
-				legacyIntegerCast:        settings.legacyIntegerCast,
-				legacyEpoch:              settings.legacyEpoch,
-				starSourceCols:           slices.Clone(settings.starSourceCols),
+				TxnCompilerContext:              compCtx,
+				lowerCaseTableNames:             lowerCaseTableNames,
+				legacyRightJoinUsingStar:        settings.legacyRightJoinUsingStar,
+				legacyIntegerCast:               settings.legacyIntegerCast,
+				legacyEpoch:                     settings.legacyEpoch,
+				starSourceCols:                  slices.Clone(settings.starSourceCols),
+				starSourceColsFromLegacyCatalog: settings.starSourceColsFromLegacyCatalog,
 			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
@@ -2257,6 +2263,51 @@ func quoteSQLLikePattern(literalPrefix string) string {
 	return quoteSQLStringLiteral(replacer.Replace(literalPrefix) + "%")
 }
 
+func buildViewVisibleColsSQL(dbName, tblName string, ts timestamp.Timestamp, accountId uint32) string {
+	snapshotSpec := moTimestampSQL(ts)
+	return fmt.Sprintf(
+		"select %s from %s.mo_columns%s where %s = %d and %s = %s and %s = %s and %s = 0 and %s = 0 order by %s",
+		catalog.SystemColAttr_Name,
+		moCatalog,
+		snapshotSpec,
+		catalog.SystemColAttr_AccID, accountId,
+		catalog.SystemColAttr_DBName, quoteSQLStringLiteral(dbName),
+		catalog.SystemColAttr_RelName, quoteSQLStringLiteral(tblName),
+		catalog.SystemColAttr_IsHidden,
+		catalog.SystemColAttr_IsDropped,
+		catalog.SystemColAttr_Num,
+	)
+}
+
+func getViewVisibleCols(
+	ctx context.Context,
+	bh BackgroundExec,
+	snapshot *plan.Snapshot,
+	dbName, tblName string,
+) ([]string, error) {
+	newCtx := ctx
+	ts := snapshotTimestamp(snapshot)
+	if snapshot != nil && snapshot.Tenant != nil {
+		newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)
+	}
+	accountId, err := defines.GetAccountId(newCtx)
+	if err != nil {
+		return nil, err
+	}
+	sql := buildViewVisibleColsSQL(dbName, tblName, ts, accountId)
+	rows, err := getStringColsList(newCtx, bh, sql, 0)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if len(r) > 0 {
+			cols = append(cols, r[0])
+		}
+	}
+	return cols, nil
+}
+
 func getTableInfos(
 	ctx context.Context,
 	sid string,
@@ -2275,13 +2326,16 @@ func getTableInfos(
 		return nil, err
 	}
 
-	return fillTableCreateSQLsForRestore(
+	return fillTableCreateSQLsForRestoreWithViewCols(
 		ctx,
 		sid,
 		fmt.Sprint(snapshot),
 		tableInfos,
 		func(tblInfo *tableInfo) (string, error) {
 			return getCreateTableSql(ctx, bh, snapshot, tblInfo.dbName, tblInfo.tblName)
+		},
+		func(tblInfo *tableInfo) ([]string, error) {
+			return getViewVisibleCols(ctx, bh, snapshot, tblInfo.dbName, tblInfo.tblName)
 		},
 	)
 }
@@ -2293,11 +2347,33 @@ func fillTableCreateSQLsForRestore(
 	tableInfos []*tableInfo,
 	getCreateSQL func(*tableInfo) (string, error),
 ) ([]*tableInfo, error) {
+	return fillTableCreateSQLsForRestoreWithViewCols(ctx, sid, restoreSource, tableInfos, getCreateSQL, nil)
+}
+
+func fillTableCreateSQLsForRestoreWithViewCols(
+	ctx context.Context,
+	sid string,
+	restoreSource string,
+	tableInfos []*tableInfo,
+	getCreateSQL func(*tableInfo) (string, error),
+	getVisibleCols func(*tableInfo) ([]string, error),
+) ([]*tableInfo, error) {
 	restorable := make([]*tableInfo, 0, len(tableInfos))
 	for _, tblInfo := range tableInfos {
 		if tblInfo.typ == view {
 			if err := tblInfo.loadViewCreation(ctx); err != nil {
 				return nil, err
+			}
+			if getVisibleCols != nil && tblInfo.needsLegacyStarVisibleCols(ctx) {
+				visibleCols, err := getVisibleCols(tblInfo)
+				if err != nil {
+					return nil, err
+				}
+				if len(visibleCols) == 0 {
+					return nil, moerr.NewInternalErrorf(ctx, "missing stored visible columns for legacy star view %s.%s", tblInfo.dbName, tblInfo.tblName)
+				}
+				tblInfo.viewCreation.starSourceCols = visibleCols
+				tblInfo.viewCreation.starSourceColsFromLegacyCatalog = true
 			}
 			restorable = append(restorable, tblInfo)
 			continue
@@ -2329,13 +2405,32 @@ const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
 type restoreViewCreationKey struct{}
 
 type restoreViewCreationSettings struct {
-	defaultDatabase          string
-	parserSQLMode            string
-	securityType             string
-	legacyRightJoinUsingStar bool
-	legacyIntegerCast        bool
-	legacyEpoch              bool
-	starSourceCols           []string
+	defaultDatabase                 string
+	parserSQLMode                   string
+	securityType                    string
+	legacyRightJoinUsingStar        bool
+	legacyIntegerCast               bool
+	legacyEpoch                     bool
+	starSourceCols                  []string
+	starSourceColsFromLegacyCatalog bool
+}
+
+func (tblInfo *tableInfo) needsLegacyStarVisibleCols(ctx context.Context) bool {
+	if tblInfo.viewCreation != nil && len(tblInfo.viewCreation.starSourceCols) > 0 {
+		return false
+	}
+	stmts, _, err := parseViewCreateSQLForRestore(ctx, tblInfo, 1)
+	if err != nil {
+		stmts, _, err = parseViewCreateSQLForRestore(ctx, tblInfo, 0)
+		if err != nil {
+			return false
+		}
+	}
+	defer freeStatements(stmts)
+	if len(stmts) != 1 {
+		return false
+	}
+	return plan.NeedsLegacyStarSourceCols(stmts[0])
 }
 
 func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
@@ -2384,6 +2479,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 	settings.legacyIntegerCast = !data.IntegerCastDiagnostics
 	settings.legacyEpoch = !data.FreshEpochSemantics
 	settings.starSourceCols = slices.Clone(data.StarSourceCols)
+	settings.starSourceColsFromLegacyCatalog = false
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
 	// a SQL string literal, which can consume escapes before we reparse it.
 	tblInfo.createSql = data.Stmt

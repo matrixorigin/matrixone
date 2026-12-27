@@ -11211,8 +11211,8 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	}
 	defer cleanup()
 	hasQueryPublicationSource := source != viewStmt.AsSource
-	if scope == nil && obj.PubInfo == nil {
-		source, err = freezeStoredViewStarSelect(builder.GetContext(), source, viewStmt.ColNames, tableDef, viewData, schema, table)
+	if !hasQueryPublicationSource {
+		source, err = freezeStoredViewStarSelect(builder.GetContext(), source, viewStmt.ColNames, tableDef, viewData, schema, table, builder.compCtx.GetLowerCaseTableNames())
 		if err != nil {
 			return 0, err
 		}

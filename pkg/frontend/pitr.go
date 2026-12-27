@@ -1663,13 +1663,31 @@ func getTableInfoWithPitr(
 		return nil, err
 	}
 
-	return fillTableCreateSQLsForRestore(
+	return fillTableCreateSQLsForRestoreWithViewCols(
 		ctx,
 		sid,
 		pitrName,
 		tableInfos,
 		func(tblInfo *tableInfo) (string, error) {
 			return getCreateTableSqlWithTs(ctx, bh, ts, tblInfo.dbName, tblInfo.tblName)
+		},
+		func(tblInfo *tableInfo) ([]string, error) {
+			accountId, err := defines.GetAccountId(ctx)
+			if err != nil {
+				return nil, err
+			}
+			sql := buildViewVisibleColsSQL(tblInfo.dbName, tblInfo.tblName, timestamp.Timestamp{PhysicalTime: ts}, accountId)
+			rows, err := getStringColsList(ctx, bh, sql, 0)
+			if err != nil {
+				return nil, err
+			}
+			cols := make([]string, 0, len(rows))
+			for _, r := range rows {
+				if len(r) > 0 {
+					cols = append(cols, r[0])
+				}
+			}
+			return cols, nil
 		},
 	)
 }

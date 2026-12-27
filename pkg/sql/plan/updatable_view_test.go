@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -3912,28 +3914,28 @@ func TestUpdatableViewR11StarViewAdditiveBaseSchema(t *testing.T) {
 		registerStarView("r11_ord_v2", "create view r11_ord_v2 (k, p, q) as select * from r11_ord_v1", 995302, []string{"k", "p", "q"}, []string{"id", "a", "b"})
 		registerStarView("r11_ord_w", "create view r11_ord_w as select * from r11_ord_v2 where p > 0 with cascaded check option", 995303, []string{"k", "p", "q"}, []string{"k", "p", "q"})
 
-		findScanGTColPos := func(q *plan.Query) []int32 {
-			var cols []int32
-			var walk func(*plan.Expr)
-			walk = func(e *plan.Expr) {
+		findScanGTColNames := func(q *plan.Query) []string {
+			var cols []string
+			var walk func(*plan.TableDef, *plan.Expr)
+			walk = func(td *plan.TableDef, e *plan.Expr) {
 				if e == nil {
 					return
 				}
 				if fn := e.GetF(); fn != nil {
 					if fn.Func.GetObjName() == ">" && len(fn.Args) == 2 {
-						if c := fn.Args[0].GetCol(); c != nil {
-							cols = append(cols, c.ColPos)
+						if c := fn.Args[0].GetCol(); c != nil && td != nil && int(c.ColPos) >= 0 && int(c.ColPos) < len(td.Cols) {
+							cols = append(cols, td.Cols[c.ColPos].Name)
 						}
 					}
 					for _, a := range fn.Args {
-						walk(a)
+						walk(td, a)
 					}
 				}
 			}
 			for _, n := range q.Nodes {
 				if n != nil && n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil && n.TableDef.Name == "r11_ord_t" {
 					for _, f := range n.FilterList {
-						walk(f)
+						walk(n.TableDef, f)
 					}
 				}
 			}
@@ -3944,9 +3946,9 @@ func TestUpdatableViewR11StarViewAdditiveBaseSchema(t *testing.T) {
 		require.NoError(t, err)
 		pDel, err := buildMockPlanForSQL(t, ctx, "delete from r11_ord_w", false)
 		require.NoError(t, err)
-		// Column `a` is at ColPos=1 on r11_ord_t (whereas `b` is ColPos=2).
-		require.Equal(t, []int32{1}, findScanGTColPos(pSel.GetQuery()), "SELECT k FROM w must filter on column a (ColPos=1), not b")
-		require.Equal(t, []int32{1}, findScanGTColPos(pDel.GetQuery()), "DELETE FROM w must filter on column a (ColPos=1), not b")
+		// Assert actual scanned column name (not just ColPos, which optimizer column pruning can re-index).
+		require.Equal(t, []string{"a"}, findScanGTColNames(pSel.GetQuery()), "SELECT k FROM w must filter on column a, not b")
+		require.Equal(t, []string{"a"}, findScanGTColNames(pDel.GetQuery()), "DELETE FROM w must filter on column a, not b")
 	})
 
 	t.Run("additive NOT NULL column without default blocks INSERT but allows UPDATE and DELETE", func(t *testing.T) {
@@ -4051,11 +4053,419 @@ func TestUpdatableViewR11StarViewAdditiveBaseSchema(t *testing.T) {
 	})
 }
 
+type r11RootSQLMockContext struct {
+	*crossDBMockContext
+	rootSQL string
+}
+
+func (c *r11RootSQLMockContext) GetRootSql() string {
+	return c.rootSQL
+}
+
 type r11RestoreStarMockContext struct {
 	*crossDBMockContext
-	starCols []string
+	starCols          []string
+	fromLegacyCatalog bool
+	rootSQL           string
+}
+
+func (c *r11RestoreStarMockContext) GetRootSql() string {
+	return c.rootSQL
 }
 
 func (c *r11RestoreStarMockContext) GetRestoreViewStarSourceCols() ([]string, bool) {
 	return append([]string(nil), c.starCols...), true
+}
+
+func (c *r11RestoreStarMockContext) GetRestoreViewStarSourceColsFromLegacyCatalog() bool {
+	return c.fromLegacyCatalog
+}
+
+func TestUpdatableViewR11cFrozenStarBoundaries(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+	registerObj := func(name string, id uint64, td *plan.TableDef) {
+		td.DbName = db
+		ref := &plan.ObjectRef{Obj: int64(id), SchemaName: db, ObjName: name}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+	intCol := func(name string, pk, nullable bool) *plan.ColDef {
+		return &plan.ColDef{
+			Name:       name,
+			OriginName: name,
+			Typ:        plan.Type{Id: int32(types.T_int32), Width: 32, NotNullable: !nullable},
+			Primary:    pk,
+			Default:    &plan.Default{NullAbility: nullable},
+		}
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid), Width: 24, NotNullable: true},
+	}
+	registerTable := func(name string, id uint64, cols []*plan.ColDef) {
+		colIdx := make(map[string]int32, len(cols))
+		var pkNames []string
+		for i, c := range cols {
+			colIdx[c.Name] = int32(i)
+			if c.Primary {
+				pkNames = append(pkNames, c.Name)
+			}
+		}
+		td := &plan.TableDef{
+			Name:          name,
+			DbName:        db,
+			TblId:         id,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: colIdx,
+		}
+		if len(pkNames) > 0 {
+			td.Pkey = &plan.PrimaryKeyDef{
+				PkeyColName: pkNames[0],
+				Names:       pkNames,
+			}
+		}
+		registerObj(name, id, td)
+	}
+	registerStarView := func(name, ddl string, id uint64, colNames []string, starSourceCols []string) {
+		m := map[string]any{
+			"Stmt":                        ddl,
+			"DefaultDatabase":             db,
+			"right_join_using_star_order": true,
+			"integer_cast_diagnostics":    true,
+			"fresh_epoch_semantics":       true,
+		}
+		if len(starSourceCols) > 0 {
+			m["star_source_cols"] = starSourceCols
+		}
+		raw, err := json.Marshal(m)
+		require.NoError(t, err)
+		cols := make([]*plan.ColDef, 0, len(colNames))
+		colIdx := make(map[string]int32, len(colNames))
+		for i, c := range colNames {
+			cols = append(cols, intCol(c, false, true))
+			colIdx[c] = int32(i)
+		}
+		registerObj(name, id, &plan.TableDef{
+			Name:          name,
+			DbName:        db,
+			TblId:         id,
+			TableType:     catalog.SystemViewRel,
+			Cols:          cols,
+			Name2ColIndex: colIdx,
+			ViewSql:       &plan.ViewDef{View: string(raw)},
+		})
+	}
+
+	t.Run("B1 bare star rewrite qualifies source columns so SP locals cannot shadow them", func(t *testing.T) {
+		registerTable("r11c_t", 996001, []*plan.ColDef{
+			intCol("id", true, false),
+			intCol("x", false, true),
+			rowIDCol,
+		})
+		registerTable("r11c_copied", 996002, []*plan.ColDef{
+			intCol("cid", true, false),
+			intCol("cx", false, true),
+			rowIDCol,
+		})
+		registerStarView("r11c_v_alias", "create view r11c_v_alias (cid, cx) as select * from r11c_t as s", 996101, []string{"cid", "cx"}, []string{"id", "x"})
+		registerStarView("r11c_v_plain", "create view r11c_v_plain (cid, cx) as select * from r11c_t", 996102, []string{"cid", "cx"}, []string{"id", "x"})
+
+		scopes := []map[string]interface{}{{"x": int64(99), "s": int64(88)}}
+		spCtx := context.WithValue(context.WithValue(ctx.GetContext(), defines.InSp{}, true), defines.VarScopeKey{}, &scopes)
+		savedCtx := ctx.GetContext()
+		ctx.SetContext(spCtx)
+		defer ctx.SetContext(savedCtx)
+
+		hasVarRef := func(q *plan.Query) bool {
+			found := false
+			var walk func(*plan.Expr)
+			walk = func(e *plan.Expr) {
+				if e == nil || found {
+					return
+				}
+				if e.GetV() != nil {
+					found = true
+					return
+				}
+				if fn := e.GetF(); fn != nil {
+					for _, a := range fn.Args {
+						walk(a)
+					}
+				}
+			}
+			for _, n := range q.Nodes {
+				if n == nil {
+					continue
+				}
+				for _, p := range n.ProjectList {
+					walk(p)
+				}
+				for _, f := range n.FilterList {
+					walk(f)
+				}
+			}
+			return found
+		}
+
+		for _, sql := range []string{
+			"select r.cid, r.cx from r11c_v_alias as r",
+			"insert into r11c_copied select r.cid, r.cx from r11c_v_alias as r",
+			"select r.cid, r.cx from r11c_v_plain as r",
+			"insert into r11c_copied select r.cid, r.cx from r11c_v_plain as r",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			require.False(t, hasVarRef(p.GetQuery()), "SP local variable must NOT shadow expanded star column in %s", sql)
+		}
+	})
+
+	t.Run("B2 legacy catalog frozen columns preserve order on restore without fabricating JSON star_source_cols", func(t *testing.T) {
+		registerTable("r11c_b2_t", 996003, []*plan.ColDef{
+			intCol("id", true, false),
+			intCol("a", false, true),
+			intCol("b", false, true),
+			rowIDCol,
+		})
+		// v1 was altered from (id, a, b) to (id, b, a); legacy v2 had no star_source_cols in JSON,
+		// so restore forwards its catalog visible columns [id, a, b] with fromLegacyCatalog=true.
+		registerStarView("r11c_b2_v1", "create view r11c_b2_v1 as select id, b, a from r11c_b2_t", 996103, []string{"id", "b", "a"}, nil)
+		b2DDL := "create view r11c_b2_v2 as select * from r11c_b2_v1"
+		rc := &r11RestoreStarMockContext{
+			crossDBMockContext: ctx,
+			starCols:           []string{"id", "a", "b"},
+			fromLegacyCatalog:  true,
+			rootSQL:            b2DDL,
+		}
+		pCreate, err := buildMockPlanForSQL(t, rc, b2DDL, false)
+		require.NoError(t, err)
+		td := pCreate.GetDdl().GetCreateView().GetTableDef()
+		vis := visibleColsOfTableDef(td)
+		require.Len(t, vis, 3)
+		require.Equal(t, []string{"id", "a", "b"}, []string{vis[0].Name, vis[1].Name, vis[2].Name})
+		var vd map[string]any
+		require.NoError(t, json.Unmarshal([]byte(td.GetViewSql().GetView()), &vd))
+		_, hasStarJSON := vd["star_source_cols"]
+		require.False(t, hasStarJSON, "legacy catalog restore must preserve omitted star_source_cols JSON semantics")
+
+		// Register restored legacy v2 and verify positional INSERT maps col1->a, col2->b identically to source.
+		td.TblId = 996104
+		td.TableType = catalog.SystemViewRel
+		registerObj("r11c_b2_v2", 996104, td)
+		rv, err := resolveUpdatableView(ctx, db, "r11c_b2_v2", nil, "insert")
+		require.NoError(t, err)
+		require.Len(t, rv.cols, 3)
+		require.Equal(t, []string{"id", "a", "b"}, []string{rv.cols[0].baseCol, rv.cols[1].baseCol, rv.cols[2].baseCol})
+	})
+
+	t.Run("B3 published star views agree with publisher after underlying column reorder", func(t *testing.T) {
+		buildSubFilterColNames := func(t *testing.T, allPublic bool) ([]string, string) {
+			t.Helper()
+			f := newPublishedViewBindingFixture(t)
+			f.all = allPublic
+			f.named = map[string]bool{"v2": true}
+			f.defs["t"] = &TableDef{
+				Name:      "t",
+				DbId:      17,
+				DbName:    "src",
+				TblId:     143,
+				LogicalId: 243,
+				Version:   1,
+				TableType: catalog.SystemOrdinaryRel,
+				Cols:      []*ColDef{f.col("id"), f.col("a"), f.col("b")},
+			}
+			v1Raw, err := json.Marshal(ViewData{DefaultDatabase: "src", Stmt: "create view src.v1 as select id, b, a from t"})
+			require.NoError(t, err)
+			f.defs["v1"] = &TableDef{
+				Name:      "v1",
+				DbName:    "src",
+				DbId:      17,
+				TblId:     142,
+				LogicalId: 242,
+				TableType: catalog.SystemViewRel,
+				ViewSql:   &plan.ViewDef{View: string(v1Raw)},
+				Cols:      []*ColDef{f.col("id"), f.col("b"), f.col("a")},
+			}
+			v2Map := map[string]any{
+				"DefaultDatabase":  "src",
+				"Stmt":             "create view src.v2 (k, p, q) as select * from v1",
+				"star_source_cols": []string{"id", "a", "b"},
+			}
+			v2Raw, err := json.Marshal(v2Map)
+			require.NoError(t, err)
+			f.defs["v2"] = &TableDef{
+				Name:      "v2",
+				DbName:    "src",
+				DbId:      17,
+				TblId:     141,
+				LogicalId: 241,
+				TableType: catalog.SystemViewRel,
+				ViewSql:   &plan.ViewDef{View: string(v2Raw)},
+				Cols:      []*ColDef{f.col("k"), f.col("p"), f.col("q")},
+			}
+
+			p, err := f.build("select k, p, q from sub.v2 where p > 0", !allPublic)
+			require.NoError(t, err)
+			q := p.Plan.GetQuery()
+			var resolveFromNode func(nodeID, colPos int32, depth int) string
+			resolveFromNode = func(nodeID, colPos int32, depth int) string {
+				if depth > 24 || int(nodeID) < 0 || int(nodeID) >= len(q.Nodes) {
+					return ""
+				}
+				n := q.Nodes[nodeID]
+				if n == nil {
+					return ""
+				}
+				switch n.NodeType {
+				case plan.Node_TABLE_SCAN:
+					if n.TableDef != nil && int(colPos) >= 0 && int(colPos) < len(n.TableDef.Cols) {
+						return n.TableDef.Cols[colPos].Name
+					}
+					return ""
+				case plan.Node_PROJECT:
+					if int(colPos) >= 0 && int(colPos) < len(n.ProjectList) {
+						if c := n.ProjectList[colPos].GetCol(); c != nil && int(c.RelPos) >= 0 && int(c.RelPos) < len(n.Children) {
+							return resolveFromNode(n.Children[c.RelPos], c.ColPos, depth+1)
+						}
+					}
+					return ""
+				case plan.Node_SINK_SCAN:
+					if len(n.SourceStep) > 0 && int(n.SourceStep[0]) >= 0 && int(n.SourceStep[0]) < len(q.Steps) {
+						sinkID := q.Steps[n.SourceStep[0]]
+						if len(n.ProjectList) > 0 && int(colPos) >= 0 && int(colPos) < len(n.ProjectList) {
+							if c := n.ProjectList[colPos].GetCol(); c != nil {
+								return resolveFromNode(sinkID, c.ColPos, depth+1)
+							}
+						}
+						return resolveFromNode(sinkID, colPos, depth+1)
+					}
+					return ""
+				default:
+					if len(n.Children) == 1 {
+						return resolveFromNode(n.Children[0], colPos, depth+1)
+					}
+					return ""
+				}
+			}
+			root := q.Nodes[q.Steps[len(q.Steps)-1]]
+			require.NotNil(t, root)
+			cols := make([]string, 0, len(root.ProjectList))
+			for i := range root.ProjectList {
+				cols = append(cols, resolveFromNode(root.NodeId, int32(i), 0))
+			}
+			visited := make(map[int32]bool)
+			var filterCol string
+			var findFilter func(nodeID int32)
+			findFilter = func(nodeID int32) {
+				if visited[nodeID] || int(nodeID) < 0 || int(nodeID) >= len(q.Nodes) {
+					return
+				}
+				visited[nodeID] = true
+				n := q.Nodes[nodeID]
+				if n == nil {
+					return
+				}
+				for _, flt := range n.FilterList {
+					fn := flt.GetF()
+					if fn == nil || fn.Func.ObjName != ">" || len(fn.Args) != 2 {
+						continue
+					}
+					if c := fn.Args[0].GetCol(); c != nil {
+						switch n.NodeType {
+						case plan.Node_TABLE_SCAN:
+							filterCol = resolveFromNode(n.NodeId, c.ColPos, 0)
+						case plan.Node_SINK_SCAN:
+							if len(n.SourceStep) > 0 && int(n.SourceStep[0]) >= 0 && int(n.SourceStep[0]) < len(q.Steps) {
+								filterCol = resolveFromNode(q.Steps[n.SourceStep[0]], c.ColPos, 0)
+							}
+						default:
+							if int(c.RelPos) >= 0 && int(c.RelPos) < len(n.Children) {
+								filterCol = resolveFromNode(n.Children[c.RelPos], c.ColPos, 0)
+							}
+						}
+					}
+				}
+				for _, ch := range n.Children {
+					findFilter(ch)
+				}
+				if n.NodeType == plan.Node_SINK_SCAN {
+					for _, st := range n.SourceStep {
+						if int(st) >= 0 && int(st) < len(q.Steps) {
+							findFilter(q.Steps[st])
+						}
+					}
+				}
+			}
+			findFilter(root.NodeId)
+			return cols, filterCol
+		}
+
+		privCols, privFilterCol := buildSubFilterColNames(t, false)
+		require.Equal(t, []string{"id", "a", "b"}, privCols, "private-dependency published star view must project [id,a,b], not reordered [id,b,a]")
+		require.Equal(t, "a", privFilterCol, "private-dependency published star view WHERE p > 0 must filter base column a")
+		allPubCols, allPubFilterCol := buildSubFilterColNames(t, true)
+		require.Equal(t, []string{"id", "a", "b"}, allPubCols, "all-public published star view must project [id,a,b], not reordered [id,b,a]")
+		require.Equal(t, "a", allPubFilterCol, "all-public published star view WHERE p > 0 must filter base column a")
+	})
+
+	t.Run("B4 multi-column SAMPLE star views read cleanly and reject DML/CHECK OPTION", func(t *testing.T) {
+		registerTable("r11c_st", 996004, []*plan.ColDef{
+			intCol("id", true, false),
+			intCol("x", false, true),
+			rowIDCol,
+		})
+		for i, tc := range []struct {
+			name string
+			ddl  string
+		}{
+			{"r11c_sv_post", "create view r11c_sv_post (c1, c2, c3, c4) as select *, sample(id, x, 1 rows) from r11c_st"},
+			{"r11c_sv_pre", "create view r11c_sv_pre (c1, c2, c3, c4) as select sample(id, x, 1 rows), * from r11c_st"},
+		} {
+			pCreate, err := buildMockPlanForSQL(t, &r11RootSQLMockContext{crossDBMockContext: ctx, rootSQL: tc.ddl}, tc.ddl, false)
+			require.NoError(t, err, tc.name)
+			td := pCreate.GetDdl().GetCreateView().GetTableDef()
+			var vd map[string]any
+			require.NoError(t, json.Unmarshal([]byte(td.GetViewSql().GetView()), &vd))
+			_, hasStar := vd["star_source_cols"]
+			require.False(t, hasStar, "%s must not persist misleading star_source_cols for multi-column SAMPLE", tc.name)
+
+			td.TblId = uint64(996200 + i)
+			td.TableType = catalog.SystemViewRel
+			registerObj(tc.name, uint64(996200+i), td)
+			pSel, err := buildMockPlanForSQL(t, ctx, "select * from "+tc.name, false)
+			require.NoError(t, err, "%s SELECT * must succeed without 1353", tc.name)
+			require.Equal(t, []string{"c1", "c2", "c3", "c4"}, pSel.GetQuery().Headings)
+
+			_, err = buildMockPlanForSQL(t, ctx, "update "+tc.name+" set c2 = 20", false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_NON_UPDATABLE_TABLE)
+			_, err = buildMockPlanForSQL(t, ctx, "insert into "+tc.name+" values (1, 2, 3, 4)", false)
+			assertMoMySQLErrorCode(t, err, moerr.ER_NON_INSERTABLE_TABLE)
+		}
+		_, err := buildMockPlanForSQL(t, ctx, "create view r11c_sv_chk as select *, sample(id, x, 1 rows) from r11c_st with check option", false)
+		assertMoMySQLErrorCode(t, err, moerr.ER_VIEW_NONUPD_CHECK)
+	})
+
+	t.Run("defensive star_source_cols consistency rejects mismatched order and unequal duplicate stars", func(t *testing.T) {
+		registerTable("r11c_cons_t", 996005, []*plan.ColDef{
+			intCol("id", true, false),
+			intCol("x", false, true),
+			rowIDCol,
+		})
+		registerStarView("r11c_bad_order", "create view r11c_bad_order as select * from r11c_cons_t", 996301, []string{"id", "x"}, []string{"x", "id"})
+		_, err := buildMockPlanForSQL(t, ctx, "select * from r11c_bad_order", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "mismatched unrenamed star_source_cols must fail ErrBadView: %v", err)
+
+		registerStarView("r11c_bad_dup", "create view r11c_bad_dup (a, b, c, d) as select *, * from r11c_cons_t", 996302, []string{"a", "b", "c", "d"}, []string{"id", "x", "x", "id"})
+		_, err = buildMockPlanForSQL(t, ctx, "select * from r11c_bad_dup", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "inconsistent repeated star segments must fail ErrBadView: %v", err)
+	})
 }

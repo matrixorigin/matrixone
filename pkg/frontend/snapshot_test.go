@@ -847,10 +847,12 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 
 type restoreViewStarColsCaptureExec struct {
 	*backgroundExecTest
-	compiler  *TxnCompilerContext
-	hasMethod bool
-	gotCols   []string
-	isRestore bool
+	compiler          *TxnCompilerContext
+	hasMethod         bool
+	hasLegacyMethod   bool
+	gotCols           []string
+	isRestore         bool
+	fromLegacyCatalog bool
 }
 
 func (b *restoreViewStarColsCaptureExec) ExecWithSQLMode(ctx context.Context, sql, sqlMode string) error {
@@ -861,6 +863,10 @@ func (b *restoreViewStarColsCaptureExec) ExecWithSQLMode(ctx context.Context, sq
 	if p, ok := iface.(interface{ GetRestoreViewStarSourceCols() ([]string, bool) }); ok {
 		b.hasMethod = true
 		b.gotCols, b.isRestore = p.GetRestoreViewStarSourceCols()
+	}
+	if lp, ok := iface.(interface{ GetRestoreViewStarSourceColsFromLegacyCatalog() bool }); ok {
+		b.hasLegacyMethod = true
+		b.fromLegacyCatalog = lp.GetRestoreViewStarSourceColsFromLegacyCatalog()
 	}
 	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
 }
@@ -926,6 +932,121 @@ func TestViewRestoreAndClonePreserveStarSourceCols(t *testing.T) {
 		require.True(t, bh.hasMethod)
 		require.True(t, bh.isRestore)
 		require.Nil(t, bh.gotCols)
+	})
+
+	t.Run("B2 legacy unrenamed star view forwards catalog visible columns across snapshot, clone, TS restore, and PITR", func(t *testing.T) {
+		const (
+			dbName    = "src_legacy"
+			accountID = uint32(7)
+			ts        = int64(8888)
+		)
+		legacyUnrenamedRaw, err := json.Marshal(map[string]any{
+			"Stmt":            "create view src_legacy.v2 as select * from src_legacy.v1",
+			"DefaultDatabase": dbName,
+		})
+		require.NoError(t, err)
+		legacyExplicitRaw, err := json.Marshal(map[string]any{
+			"Stmt":            "create view src_legacy.v_named(c1, c2) as select * from src_legacy.t",
+			"DefaultDatabase": dbName,
+		})
+		require.NoError(t, err)
+		modernRaw, err := json.Marshal(map[string]any{
+			"Stmt":             "create view src_legacy.v_modern as select * from src_legacy.v1",
+			"DefaultDatabase":  dbName,
+			"star_source_cols": []string{"id", "a", "b"},
+		})
+		require.NoError(t, err)
+
+		listSQL := buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, accountID)
+		moColsSQL := fmt.Sprintf(
+			"select %s from %s.mo_columns {MO_TS = %d} where %s = %d and %s = '%s' and %s = '%s' and %s = 0 and %s = 0 order by %s",
+			catalog.SystemColAttr_Name, moCatalog, ts,
+			catalog.SystemColAttr_AccID, accountID,
+			catalog.SystemColAttr_DBName, dbName,
+			catalog.SystemColAttr_RelName, "v2",
+			catalog.SystemColAttr_IsHidden, catalog.SystemColAttr_IsDropped, catalog.SystemColAttr_Num,
+		)
+
+		setupBH := func(colsRows [][]interface{}) *backgroundExecTest {
+			bh := &backgroundExecTest{}
+			bh.init()
+			bh.sql2result[listSQL] = newMrsForRestoreStringRows(
+				[]string{"relname", "table_type", "relkind", "viewdef"},
+				[][]interface{}{
+					{"v2", "VIEW", catalog.SystemViewRel, string(legacyUnrenamedRaw)},
+					{"v_named", "VIEW", catalog.SystemViewRel, string(legacyExplicitRaw)},
+					{"v_modern", "VIEW", catalog.SystemViewRel, string(modernRaw)},
+				},
+			)
+			bh.sql2result[moColsSQL] = newMrsForRestoreStringRows([]string{catalog.SystemColAttr_Name}, colsRows)
+			return bh
+		}
+
+		ctx := defines.AttachAccountId(t.Context(), accountID)
+		snapshot := &plan.Snapshot{
+			Tenant: &plan.SnapshotTenant{TenantID: accountID},
+			TS:     &timestamp.Timestamp{PhysicalTime: ts},
+		}
+
+		for _, loader := range []struct {
+			name string
+			run  func(*backgroundExecTest) ([]*tableInfo, error)
+		}{
+			{"snapshot/clone getTableInfos", func(bh *backgroundExecTest) ([]*tableInfo, error) {
+				return getTableInfos(ctx, "", bh, snapshot, dbName, "")
+			}},
+			{"timestamp getTableInfosFromTS", func(bh *backgroundExecTest) ([]*tableInfo, error) {
+				return getTableInfosFromTS(ctx, "", bh, dbName, "", ts, accountID, accountID+1)
+			}},
+			{"PITR getTableInfoWithPitr", func(bh *backgroundExecTest) ([]*tableInfo, error) {
+				return getTableInfoWithPitr(ctx, "", bh, "pitr_test", ts, dbName, "")
+			}},
+		} {
+			t.Run(loader.name, func(t *testing.T) {
+				bh := setupBH([][]interface{}{{"id"}, {"a"}, {"b"}})
+				infos, err := loader.run(bh)
+				require.NoError(t, err)
+				// Only v2 (legacy unrenamed star) should query mo_columns — NOT v_named or v_modern.
+				require.Equal(t, []string{listSQL, moColsSQL}, bh.executedSQLs)
+				require.Len(t, infos, 3)
+
+				// v2: carries catalog [id, a, b] with fromLegacyCatalog=true across direct restore and CLONE rewrite.
+				capExec := &restoreViewStarColsCaptureExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext(dbName)}
+				capExec.init()
+				require.NoError(t, executeViewCreateSQLForRestore(t.Context(), capExec, infos[0]))
+				require.True(t, capExec.hasMethod)
+				require.True(t, capExec.hasLegacyMethod, "TxnCompilerContext must expose GetRestoreViewStarSourceColsFromLegacyCatalog")
+				require.True(t, capExec.isRestore)
+				require.True(t, capExec.fromLegacyCatalog)
+				require.Equal(t, []string{"id", "a", "b"}, capExec.gotCols)
+
+				srcKey := genKey(dbName, "v2")
+				dstKey := genKey("dst_legacy", "v2")
+				clonedMap, _, err := rewriteCloneViewInfos(map[string]*tableInfo{srcKey: infos[0]}, []string{srcKey}, dbName, "dst_legacy", 0)
+				require.NoError(t, err)
+				require.NoError(t, executeViewCreateSQLForRestore(t.Context(), capExec, clonedMap[dstKey]))
+				require.True(t, capExec.isRestore)
+				require.True(t, capExec.fromLegacyCatalog)
+				require.Equal(t, []string{"id", "a", "b"}, capExec.gotCols)
+
+				// v_named (legacy explicit list): must NOT fabricate star_source_cols from outer aliases.
+				require.NoError(t, executeViewCreateSQLForRestore(t.Context(), capExec, infos[1]))
+				require.True(t, capExec.isRestore)
+				require.False(t, capExec.fromLegacyCatalog)
+				require.Nil(t, capExec.gotCols)
+
+				// v_modern: carries persisted JSON star_source_cols with fromLegacyCatalog=false.
+				require.NoError(t, executeViewCreateSQLForRestore(t.Context(), capExec, infos[2]))
+				require.True(t, capExec.isRestore)
+				require.False(t, capExec.fromLegacyCatalog)
+				require.Equal(t, []string{"id", "a", "b"}, capExec.gotCols)
+
+				// Missing catalog columns for legacy unrenamed star view must fail loudly (never silently re-expand).
+				bhEmpty := setupBH(nil)
+				_, err = loader.run(bhEmpty)
+				require.ErrorContains(t, err, "missing stored visible columns for legacy star view")
+			})
+		}
 	})
 }
 

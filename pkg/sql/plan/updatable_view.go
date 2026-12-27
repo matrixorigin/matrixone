@@ -679,6 +679,9 @@ func exprHasForbiddenConstruct(e tree.Expr, allowSubquery bool) bool {
 			return node, true, nil
 		}
 		switch n := node.(type) {
+		case *tree.SampleExpr:
+			found = true
+			return node, true, nil
 		case *tree.Subquery:
 			if !allowSubquery {
 				found = true
@@ -1597,9 +1600,52 @@ func viewSelectExprIsStar(expr tree.Expr) bool {
 	return false
 }
 
+func exprHasSample(e tree.Expr) bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	_, _ = rewriteTreeExpr(e, func(node tree.Expr) (tree.Expr, bool, error) {
+		if found {
+			return node, true, nil
+		}
+		if _, ok := node.(*tree.SampleExpr); ok {
+			found = true
+			return node, true, nil
+		}
+		return node, false, nil
+	})
+	return found
+}
+
+// NeedsLegacyStarSourceCols reports whether a stored CREATE/ALTER VIEW statement
+// is a single-source star view without an explicit outer column list, which must
+// forward creation-time catalog ColDef names across clone/restore when legacy
+// ViewData JSON omits star_source_cols.
+func NeedsLegacyStarSourceCols(stmt tree.Statement) bool {
+	var colNames tree.IdentifierList
+	var asSource *tree.Select
+	switch s := stmt.(type) {
+	case *tree.CreateView:
+		colNames = s.ColNames
+		asSource = s.AsSource
+	case *tree.AlterView:
+		colNames = s.ColNames
+		asSource = s.AsSource
+	default:
+		return false
+	}
+	if len(colNames) > 0 || asSource == nil {
+		return false
+	}
+	_, _, _, _, ok := unwrapSingleSourceStarSelect(asSource)
+	return ok
+}
+
 // unwrapSingleSourceStarSelect extracts a single-source SELECT clause that
 // contains at least one * or t.* projection and no CTE, UNION, GROUP BY,
-// HAVING, window clause, JOIN, derived table, or implicit DUAL source.
+// HAVING, window clause, SAMPLE expression, JOIN, derived table, or implicit
+// DUAL source.
 func unwrapSingleSourceStarSelect(sel *tree.Select) (*tree.SelectClause, *tree.TableName, string, int, bool) {
 	cur := sel
 	var sc *tree.SelectClause
@@ -1629,6 +1675,9 @@ func unwrapSingleSourceStarSelect(sel *tree.Select) (*tree.SelectClause, *tree.T
 	}
 	starCount := 0
 	for _, se := range sc.Exprs {
+		if exprHasSample(se.Expr) {
+			return nil, nil, "", 0, false
+		}
 		if viewSelectExprIsStar(se.Expr) {
 			starCount++
 		}
@@ -1677,15 +1726,26 @@ func resolveFrozenStarSourceNames(
 		}
 		perStarCount := totalStarCols / starCount
 		outIdx := 0
+		firstStarStart := -1
 		for _, se := range selectExprs {
 			if viewSelectExprIsStar(se.Expr) {
 				if outIdx+perStarCount > len(starSourceCols) {
 					return nil, 0, false, moerr.NewBadView(ctx, db, name)
 				}
 				for i := 0; i < perStarCount; i++ {
-					if strings.TrimSpace(starSourceCols[outIdx+i]) == "" {
+					colName := starSourceCols[outIdx+i]
+					if strings.TrimSpace(colName) == "" {
 						return nil, 0, false, moerr.NewBadView(ctx, db, name)
 					}
+					if len(colNames) == 0 && len(storedCols) > 0 && !sqlcompat.EqualFold(colName, storedCols[outIdx+i].Name) {
+						return nil, 0, false, moerr.NewBadView(ctx, db, name)
+					}
+					if firstStarStart >= 0 && !sqlcompat.EqualFold(colName, starSourceCols[firstStarStart+i]) {
+						return nil, 0, false, moerr.NewBadView(ctx, db, name)
+					}
+				}
+				if firstStarStart < 0 {
+					firstStarStart = outIdx
 				}
 				outIdx += perStarCount
 			} else {
@@ -1725,11 +1785,16 @@ func rewriteFrozenStarSelectAST(
 	sourceNames []string,
 	perStarCount int,
 	db, name string,
+	lower int64,
 ) (*tree.Select, error) {
 	cloned := cloneTreeNode(sel)
-	clonedSC, _, _, _, ok := unwrapSingleSourceStarSelect(cloned)
+	clonedSC, srcTbl, srcAlias, _, ok := unwrapSingleSourceStarSelect(cloned)
 	if !ok || clonedSC == nil {
 		return sel, nil
+	}
+	bareQualifier := srcAlias
+	if bareQualifier == "" && srcTbl != nil {
+		bareQualifier = string(srcTbl.ObjectName)
 	}
 	newExprs := make(tree.SelectExprs, 0, len(sourceNames))
 	outIdx := 0
@@ -1740,9 +1805,17 @@ func rewriteFrozenStarSelectAST(
 				return nil, moerr.NewBadView(ctx, db, name)
 			}
 			for i := 0; i < perStarCount; i++ {
-				newExprs = append(newExprs, tree.SelectExpr{
-					Expr: tree.NewUnresolvedColName(sourceNames[outIdx+i]),
-				})
+				colCStr := tree.NewCStr(sourceNames[outIdx+i], 1)
+				var colExpr *tree.UnresolvedName
+				if bareQualifier != "" {
+					// Match BindContext.doUnfoldStar by qualifying bare * columns
+					// with the single-source alias/table name so stored-procedure
+					// locals or parameters cannot shadow expanded view columns.
+					colExpr = tree.NewUnresolvedName(tree.NewCStr(bareQualifier, lower), colCStr)
+				} else {
+					colExpr = tree.NewUnresolvedColName(sourceNames[outIdx+i])
+				}
+				newExprs = append(newExprs, tree.SelectExpr{Expr: colExpr})
 			}
 			outIdx += perStarCount
 		case *tree.UnresolvedName:
@@ -1778,8 +1851,8 @@ func rewriteFrozenStarSelectAST(
 }
 
 // freezeStoredViewStarSelect rewrites * / t.* on a persisted single-source star
-// view to its creation-time frozen source columns so SELECT, nested DDL, and
-// non-target JOIN references match the writable-view DML projection.
+// view to its creation-time frozen source columns so SELECT, nested DDL,
+// published-view reads, and non-target JOIN references match writable-view DML.
 func freezeStoredViewStarSelect(
 	ctx context.Context,
 	sel *tree.Select,
@@ -1787,6 +1860,7 @@ func freezeStoredViewStarSelect(
 	tableDef *plan.TableDef,
 	viewData ViewData,
 	schema, table string,
+	lower int64,
 ) (*tree.Select, error) {
 	sc, _, _, starCount, ok := unwrapSingleSourceStarSelect(sel)
 	if !ok {
@@ -1799,16 +1873,18 @@ func freezeStoredViewStarSelect(
 	if err != nil || !freeze {
 		return sel, err
 	}
-	return rewriteFrozenStarSelectAST(ctx, sel, sourceNames, perStarCount, schema, table)
+	return rewriteFrozenStarSelectAST(ctx, sel, sourceNames, perStarCount, schema, table, lower)
 }
 
 // freezeViewStarSelectForRestore applies persisted creation-time StarSourceCols
-// while replaying CREATE VIEW during snapshot restore or database clone.
+// (or legacy unrenamed view ColDef names) while replaying CREATE VIEW during
+// snapshot restore, database clone, or PITR.
 func freezeViewStarSelectForRestore(
 	ctx context.Context,
 	sel *tree.Select,
 	restoreStarCols []string,
 	db, name string,
+	lower int64,
 ) (*tree.Select, error) {
 	if len(restoreStarCols) == 0 {
 		return sel, nil
@@ -1823,7 +1899,7 @@ func freezeViewStarSelectForRestore(
 	if err != nil || !freeze {
 		return sel, err
 	}
-	return rewriteFrozenStarSelectAST(ctx, sel, sourceNames, perStarCount, db, name)
+	return rewriteFrozenStarSelectAST(ctx, sel, sourceNames, perStarCount, db, name, lower)
 }
 
 func expandViewLayerStar(
