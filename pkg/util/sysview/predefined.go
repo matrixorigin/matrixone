@@ -239,14 +239,17 @@ var (
  refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys
  UNION ALL
  SELECT 'def', t.reldatabase, i.name, 'def', t.reldatabase, t.relname, i.column_name,
- i.ordinal_position, CAST(NULL AS UNSIGNED), CAST(NULL AS CHAR(64)),
+ i.ordinal_position, CAST(NULL AS SIGNED), CAST(NULL AS CHAR(64)),
  CAST(NULL AS CHAR(64)), CAST(NULL AS CHAR(64))
  FROM mo_catalog.mo_indexes i
  JOIN mo_catalog.mo_tables t ON i.table_id = t.rel_id
  JOIN mo_catalog.mo_columns c ON c.att_relname_id = t.rel_id AND c.account_id = t.account_id
   AND c.att_database = t.reldatabase AND c.att_relname = t.relname AND c.attname = i.column_name
  WHERE t.account_id = current_account_id() AND i.type IN ('PRIMARY', 'UNIQUE')
-  AND c.att_is_hidden = 0 AND %s`, catalog.NonTemporaryTableSQLPredicate("t"))
+  AND c.att_is_hidden = 0 AND t.relname NOT LIKE '%s' AND %s
+  AND t.relname != '%s' AND t.relkind != '%s'`,
+		catalog.IndexTableNamePrefix+"%", catalog.NonTemporaryTableSQLPredicate("t"),
+		catalog.MO_ACCOUNT_LOCK, catalog.SystemPartitionRel)
 
 	InformationSchemaColumnsDDL = fmt.Sprintf("CREATE VIEW information_schema.COLUMNS AS select "+
 		"'def' as TABLE_CATALOG,"+

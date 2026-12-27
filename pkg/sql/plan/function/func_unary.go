@@ -461,9 +461,15 @@ func OrdString(val []byte) int64 {
 }
 
 func Ord(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	return opUnaryBytesToFixed[int64](ivecs, result, proc, length, func(v []byte) int64 {
-		return OrdString(v)
-	}, selectList)
+	input := ivecs[0]
+	typ := input.GetType()
+	if types.CharsetType(typ.Oid) == types.CharsetBinary || typ.Charset == types.CharsetBinary ||
+		input.GetIsBin() || input.GetPrepareParamKind() == vector.PrepareParamBinaryString {
+		return opUnaryBytesToFixed[int64](ivecs, result, proc, length, func(v []byte) int64 {
+			return int64(StringSingle(v))
+		}, selectList)
+	}
+	return opUnaryBytesToFixed[int64](ivecs, result, proc, length, OrdString, selectList)
 }
 
 var (
