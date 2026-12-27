@@ -268,8 +268,15 @@ only the bucket races.
 | Stage | Unit | Without `-race` |
 | --- | --- | --- |
 | light, HNSW, resource-heavy, serial cluster owners | package | a second `go test` over the other packages (`go_test_race_rotated`) |
-| engine, plan (prebuilt binary, sharded) | root | shards run a binary built without `-race` and skip the bucket; one more job/shard runs the bucket from the race binary |
+| engine | root | ordinary shards skip the selected roots and one race job runs them |
+| plan | root | split the compiled inventory by instrumentation, then give each shard a disjoint run filter |
 | embedded-cluster pool, issues included | root | ordinary batches skip the selected roots and the race binary runs them in one or more jobs |
+
+The plan stage divides `PLAN_RACE_SHARDS` between the two binaries in
+proportion to their runnable roots, rounding each nonempty share up.
+It partitions a share further if a filter would exceed 120 KiB. This keeps
+both a large selection and its complement below the Linux argument limit
+without changing `PLAN_RACE_PARALLEL` or repeating a global skip filter.
 
 The embedded pool keeps a small rotation in one race job. For packages
 already split by the runner, larger selections use cost-balanced jobs up to
