@@ -578,6 +578,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			ColOffset:          t.ColOffset,
 			RejectZeroTemporal: t.RejectZeroTemporal,
 			PreservedAutoCols:  t.PreservedAutoCols,
+			ValidatePartition:  t.ValidatePartition,
 		}
 	case *lockop.LockOp:
 		if t.NoWait || t.SkipLocked {
@@ -1044,6 +1045,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.ColOffset = t.ColOffset
 		arg.RejectZeroTemporal = t.GetRejectZeroTemporal()
 		arg.PreservedAutoCols = t.GetPreservedAutoCols()
+		arg.ValidatePartition = t.GetValidatePartition()
 		op = arg
 	case vm.LockOp:
 		t := opr.GetLockOp()

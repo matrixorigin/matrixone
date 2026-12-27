@@ -51,12 +51,13 @@ func (builder *QueryBuilder) checkReplaceReferences(ctx *BindContext, table *Tab
 		if err != nil {
 			return err
 		}
-		// The insert PK can be NULL even for a NOT NULL table column.
+		insert, err := builder.replaceInsertFilter(table, tag, pk)
+		if err != nil {
+			return err
+		}
 		// MATCH SIMPLE also exempts any partially NULL reference.
-		insertPK := GetColExpr(table.Cols[pk].Typ, tag, pk)
-		insertPK.Typ.NotNullable = false
-		filters := make([]*Expr, 0, len(refs)+1)
-		for _, col := range append(DeepCopyExprList(refs), insertPK) {
+		filters := []*Expr{insert}
+		for _, col := range DeepCopyExprList(refs) {
 			present, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{col})
 			if err != nil {
 				return err

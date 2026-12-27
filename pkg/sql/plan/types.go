@@ -417,6 +417,8 @@ type QueryBuilder struct {
 	// for plain INSERT/LOAD where no old rows exist.
 	irregularMaintSourceStep int32
 	irregularMaintDeleteStep int32
+	// Applies only to new entries. The same source can carry delete-only rows.
+	irregularMaintInsertFilter *plan.Expr
 	// The tagged original-PK reference survives pruning until the source SINK
 	// resolves it to its child's physical output position. SINK's own projection
 	// is metadata; the compiler dispatches the child batch unchanged.

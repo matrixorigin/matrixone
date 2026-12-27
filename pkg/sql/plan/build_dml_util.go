@@ -4599,7 +4599,7 @@ func buildPreInsertMultiTableIndexes(ctx CompilerContext, builder *QueryBuilder,
 				continue
 			}
 
-			lastNodeId = appendSinkScanNode(builder, bindCtx, sourceStep)
+			lastNodeId = builder.appendIndexInsertScan(bindCtx, sourceStep)
 			var idxRefs = make([]*ObjectRef, 3)
 			var idxTableDefs = make([]*TableDef, 3)
 			// TODO: node should hold snapshot and account info
@@ -4954,7 +4954,7 @@ func buildPreInsertMasterIndex(stmt *tree.Insert, ctx CompilerContext, builder *
 		return colVal.Name == catalog.Row_ID
 	})
 	genLastNodeIdFn := func() int32 {
-		return appendSinkScanNode(builder, bindCtx, sourceStep)
+		return builder.appendIndexInsertScan(bindCtx, sourceStep)
 	}
 	newSourceStep, err := appendPreInsertSkMasterPlan(builder, bindCtx, tableDef, idx, false, idxTableDef, genLastNodeIdFn)
 	if err != nil {
@@ -5446,7 +5446,7 @@ func buildPreInsertFullTextIndex(stmt *tree.Insert, ctx CompilerContext, builder
 		}
 	}
 
-	lastNodeId := appendSinkScanNode(builder, bindCtx, sourceStep)
+	lastNodeId := builder.appendIndexInsertScan(bindCtx, sourceStep)
 
 	pkName := tableDef.Pkey.PkeyColName
 	var pkPos int32 = -1

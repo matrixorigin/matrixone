@@ -51,6 +51,57 @@ select * from victims order by i;
 rollback;
 select * from victims order by i;
 
+-- Validate the displaced input against the current partitions. Inspect both
+-- local unique indexes so a stale key or a write to the wrong side is visible.
+create table routed(c int primary key, d int unique) partition by list(c) (partition p1 values in (1,2), partition p2 values in (3,4));
+insert into routed values (1,99);
+set @lo=(select index_table_name from mo_catalog.mo_indexes where name='d' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='%!%p1%!%routed'));
+set @hi=(select index_table_name from mo_catalog.mo_indexes where name='d' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='%!%p2%!%routed'));
+set @q=concat('select 1 as part, t.* from `',@lo,'` t union all select 2, t.* from `',@hi,'` t order by 1,2');
+prepare local_keys from @q;
+prepare claim from 'replace into routed values (?,10),(1,10)';
+set @c=9;
+execute claim using @c;
+select * from routed order by c;
+execute local_keys;
+set @c=2;
+begin;
+execute claim using @c;
+select * from routed order by c;
+execute local_keys;
+rollback;
+begin;
+replace into routed values (1,10),(2,10);
+select * from routed order by c;
+execute local_keys;
+insert into routed values (1,99);
+rollback;
+execute local_keys;
+replace into routed values (1,10),(3,10);
+select * from routed order by c;
+execute local_keys;
+replace into routed values (2,10);
+select * from routed order by c;
+execute local_keys;
+deallocate prepare local_keys;
+set @c=9;
+alter table routed add partition (partition p3 values in (9));
+execute claim using @c;
+alter table routed drop partition p3;
+execute claim using @c;
+deallocate prepare claim;
+select * from routed order by c;
+
+-- A single conflict key takes the merged scan. Its partition expression
+-- uses neither the PK nor the first input column.
+create table shifted(id int primary key, p int) partition by range(p) (partition lo values less than (10), partition hi values less than (20));
+insert into shifted values (1,1),(2,11);
+replace into shifted values (1,25),(1,12);
+select * from shifted order by id;
+replace into shifted values (1,12),(2,3);
+select * from shifted where p<10 order by id;
+select * from shifted where p>=10 order by id;
+
 -- Two secondary keys, nullable values and an explicitly ordered source.
 create table source_rows(pos int primary key, a int, b int);
 insert into source_rows values (3,2,2),(2,2,1),(1,1,1),(4,3,null),(5,4,null);

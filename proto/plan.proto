@@ -1376,6 +1376,8 @@ message PreInsertCtx {
   Expr cluster_by_expr = 6;
   bool is_old_update = 7;
   bool is_new_update = 8;
+  // Check the assigned image before conflict resolution can discard it.
+  bool validate_partition = 9;
 }
 
 // RuntimeFilterKeyEncoding records the versioned producer-side closure

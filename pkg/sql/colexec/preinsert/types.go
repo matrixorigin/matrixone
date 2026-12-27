@@ -17,6 +17,7 @@ package preinsert
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -32,6 +33,7 @@ type container struct {
 	canFreeVecIdx     map[int]bool //auto incr & expand constant vecotr.need free
 	clusterByExecutor colexec.ExpressionExecutor
 	compPkExecutor    colexec.ExpressionExecutor
+	partitions        []partition.Partition
 	// tblId is a local copy of TableDef.TblId, refreshed by
 	// refreshAutoIncrementTableID.  Storing it here avoids mutating the
 	// shared *plan.TableDef that other operators may read concurrently.
@@ -54,6 +56,7 @@ type PreInsert struct {
 	ClusterByExpr      *plan.Expr
 	ColOffset          int32
 	RejectZeroTemporal bool
+	ValidatePartition  bool
 	PreservedAutoCols  []string
 
 	vm.OperatorBase
@@ -95,6 +98,7 @@ func (preInsert *PreInsert) Release() {
 }
 
 func (preInsert *PreInsert) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	preInsert.ctr.partitions = nil
 	if preInsert.ctr.compPkExecutor != nil {
 		preInsert.ctr.compPkExecutor.ResetForNextQuery()
 	}
@@ -104,6 +108,7 @@ func (preInsert *PreInsert) Reset(proc *process.Process, pipelineFailed bool, er
 }
 
 func (preInsert *PreInsert) Free(proc *process.Process, pipelineFailed bool, err error) {
+	preInsert.ctr.partitions = nil
 	if preInsert.ctr.compPkExecutor != nil {
 		preInsert.ctr.compPkExecutor.Free()
 		preInsert.ctr.compPkExecutor = nil

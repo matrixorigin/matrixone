@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
@@ -537,6 +538,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 	oldMainRowIDPos := oldColName2Idx[tableDef.Name+"."+catalog.Row_ID]
 	oldMainPKPos := oldColName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
+	var partitionKeys []int32
+	if needsOldIndexMaintenance {
+		partitionKeys = partitionColumns(tableDef)
+	}
 	buildParentFKActions := len(tableDef.RefChildTbls) > 0
 	if buildParentFKActions {
 		enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
@@ -574,6 +579,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		appendOldCol(first)
 		appendOldCol(oldMainRowIDPos)
 		appendOldCol(oldMainPKPos)
+		for _, ordinal := range partitionKeys {
+			appendOldCol(oldColName2Idx[tableDef.Name+"."+tableDef.Cols[ordinal].Name])
+		}
 		if buildParentFKActions {
 			// Parent-side FK actions consume the actual old row selected by the
 			// REPLACE conflict joins. Preserve every base column so FKs that
@@ -664,6 +672,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			requiredOldCols := make(map[string]struct{}, 2+len(tableDef.Indexes))
 			requiredOldCols[catalog.Row_ID] = struct{}{}
 			requiredOldCols[tableDef.Pkey.PkeyColName] = struct{}{}
+			for _, ordinal := range partitionKeys {
+				requiredOldCols[tableDef.Cols[ordinal].Name] = struct{}{}
+			}
 			for i, idxDef := range tableDef.Indexes {
 				if skipUniqueIdx[i] && !needsOldIndexMaintenance {
 					continue
@@ -961,7 +972,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 				},
 			},
 		})
-		oldParentColFinalPos[tableDef.Pkey.PkeyColName] = replaceOldPkPos
+		oldParentColFinalPos[tableDef.Pkey.PkeyColName] = deleteCols[1].ColPos
 		updateCtxList = append(updateCtxList, &plan.UpdateCtx{
 			ObjRef:                objRef,
 			TableDef:              tableDef,
@@ -1089,28 +1100,37 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}
 	}
 
+	// A conflict can delete a row in a different partition. Carry its actual
+	// routing values through the same old-image projection as parent actions.
+	// Keep the DML/index prefix above intact.
+	oldColumn := func(col *ColDef) (int32, error) {
+		if pos, ok := oldParentColFinalPos[col.Name]; ok {
+			return pos, nil
+		}
+		old, ok := oldColName2Idx[tableDef.Name+"."+col.Name]
+		if !ok {
+			return 0, moerr.NewInternalErrorf(builder.GetContext(), "REPLACE cannot locate old column %s", col.Name)
+		}
+		pos := int32(len(finalProjList))
+		finalProjList = append(finalProjList, GetColExpr(fullProjList[old[1]].Typ, fullProjTag, old[1]))
+		oldParentColFinalPos[col.Name] = pos
+		return pos, nil
+	}
+	for _, ordinal := range partitionKeys {
+		pos, err := oldColumn(tableDef.Cols[ordinal])
+		if err != nil {
+			return 0, err
+		}
+		main := updateCtxList[0]
+		main.PartitionCols = append(main.PartitionCols, plan.ColRef{RelPos: finalProjTag, ColPos: pos})
+	}
 	if buildParentFKActions {
-		// Append the auxiliary old-parent image after every existing DML/index
-		// column. Native index keys rely on the legacy prefix positions above.
 		replaceOldParentPos = make([]int32, len(tableDef.Cols))
 		for i, col := range tableDef.Cols {
-			if finalPos, ok := oldParentColFinalPos[col.Name]; ok {
-				replaceOldParentPos[i] = finalPos
-				continue
+			replaceOldParentPos[i], err = oldColumn(col)
+			if err != nil {
+				return 0, err
 			}
-			oldPos, ok := oldColName2Idx[tableDef.Name+"."+col.Name]
-			if !ok {
-				return 0, moerr.NewInternalErrorf(builder.GetContext(),
-					"bind replace err, can not find old parent column %s", col.Name)
-			}
-			replaceOldParentPos[i] = int32(len(finalProjList))
-			finalProjList = append(finalProjList, &plan.Expr{
-				Typ: fullProjList[oldPos[1]].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: fullProjTag,
-					ColPos: oldPos[1],
-				}},
-			})
 		}
 	}
 
@@ -1126,6 +1146,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	// and let the main plan, the insert maintenance (new entries) and the delete
 	// maintenance (drop the old entries, keyed by the old PK) all read it.
 	if len(irregularIndexes) > 0 && replaceOldPkPos >= 0 {
+		// Maintenance reads the physical base-column prefix after remapping.
+		builder.irregularMaintInsertFilter, err = builder.replaceInsertFilter(tableDef, 0, newPkIdx)
+		if err != nil {
+			return 0, err
+		}
 		lastNodeID, err = builder.appendOnDupIrregularMaintSource(
 			bindCtx, lastNodeID, finalProjTag, replaceOldPkPos,
 			irregularIndexes, tableDef, objRef)
@@ -1226,6 +1251,14 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	}, bindCtx)
 
 	return lastNodeID, nil
+}
+
+// Mirror MULTI_UPDATE's SkipInsertOnNullPk in every new-image reader.
+// DEDUP can emit a NULL insert PK even for a NOT NULL table column.
+func (builder *QueryBuilder) replaceInsertFilter(table *TableDef, tag, pk int32) (*Expr, error) {
+	key := GetColExpr(table.Cols[pk].Typ, tag, pk)
+	key.Typ.NotNullable = false
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{key})
 }
 
 // A displaced row with a snapshot match still deletes the old row. Leave
@@ -1509,11 +1542,12 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 		NodeType: plan.Node_PRE_INSERT,
 		Children: []int32{lastNodeID},
 		PreInsertCtx: &plan.PreInsertCtx{
-			Ref:           objRef,
-			TableDef:      tableDef,
-			HasAutoCol:    hasAutoCol,
-			CompPkeyExpr:  compPkeyExpr,
-			ClusterByExpr: clusterByExpr,
+			Ref:               objRef,
+			TableDef:          tableDef,
+			HasAutoCol:        hasAutoCol,
+			ValidatePartition: features.IsPartitioned(tableDef.FeatureFlag) && !builder.odkuSourceAtMostOne(lastNodeID),
+			CompPkeyExpr:      compPkeyExpr,
+			ClusterByExpr:     clusterByExpr,
 		},
 		BindingTags: []int32{preInsertTag},
 	}, tmpCtx)

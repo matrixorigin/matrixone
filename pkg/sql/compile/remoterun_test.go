@@ -1103,8 +1103,8 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 		require.True(t, restored.(*multi_update.MultiUpdate).RejectZeroTemporal)
 	})
 
-	t.Run("PreInsert_RejectZeroTemporal", func(t *testing.T) {
-		op := &preinsert.PreInsert{RejectZeroTemporal: true, PreservedAutoCols: []string{"kept", "renamed"}}
+	t.Run("PreInsert_Policies", func(t *testing.T) {
+		op := &preinsert.PreInsert{RejectZeroTemporal: true, ValidatePartition: true, PreservedAutoCols: []string{"kept", "renamed"}}
 		_, pipeInstr, err := convertToPipelineInstruction(op, proc, ctx, 1)
 		require.NoError(t, err)
 		require.True(t, pipeInstr.PreInsert.RejectZeroTemporal)
@@ -1118,6 +1118,7 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 		restored, err := convertToVmOperator(wireInstr, ctx, nil)
 		require.NoError(t, err)
 		require.True(t, restored.(*preinsert.PreInsert).RejectZeroTemporal)
+		require.True(t, restored.(*preinsert.PreInsert).ValidatePartition)
 		require.Equal(t, op.PreservedAutoCols, restored.(*preinsert.PreInsert).PreservedAutoCols)
 	})
 

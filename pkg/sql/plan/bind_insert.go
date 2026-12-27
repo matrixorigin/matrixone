@@ -505,6 +505,20 @@ func (builder *QueryBuilder) appendOnDupIrregularMaintSource(
 		deletePkPos, plan.Type{}, irregularIndexes, tableDef, objRef, true)
 }
 
+// Restrict the shared source before any 1:N expansion. The main writer and
+// old-key readers must still see rows whose only action is a deletion.
+func (builder *QueryBuilder) appendIndexInsertScan(ctx *BindContext, step int32) int32 {
+	scan := appendSinkScanNode(builder, ctx, step)
+	if step != builder.irregularMaintSourceStep || builder.irregularMaintInsertFilter == nil {
+		return scan
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType: plan.Node_FILTER, Children: []int32{scan},
+		FilterList:  []*Expr{DeepCopyExpr(builder.irregularMaintInsertFilter)},
+		ProjectList: getProjectionByLastNode(builder, scan),
+	}, ctx)
+}
+
 // buildIrregularIndexMaintenance appends, after createQuery, the synchronous
 // maintenance sub-plans for the irregular (IVF/fulltext) indexes recorded by
 // appendIrregularMaintSource. Each sub-plan reads the materialized new-row image

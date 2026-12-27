@@ -69,6 +69,85 @@ select * from victims order by i;
 ➤ i[4,32,0]  ¦  k[4,32,0]  ¦  x[4,32,0]  ¦  v[12,-1,0]  𝄀
 7  ¦  8  ¦  90  ¦  keep  𝄀
 9  ¦  9  ¦  77  ¦  old
+create table routed(c int primary key, d int unique) partition by list(c) (partition p1 values in (1,2), partition p2 values in (3,4));
+insert into routed values (1,99);
+set @lo=(select index_table_name from mo_catalog.mo_indexes where name='d' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='%!%p1%!%routed'));
+set @hi=(select index_table_name from mo_catalog.mo_indexes where name='d' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='%!%p2%!%routed'));
+set @q=concat('select 1 as part, t.* from `',@lo,'` t union all select 2, t.* from `',@hi,'` t order by 1,2');
+prepare local_keys from @q;
+prepare claim from 'replace into routed values (?,10),(1,10)';
+set @c=9;
+execute claim using @c;
+invalid input: Table has no partition for value from column_list
+select * from routed order by c;
+➤ c[4,32,0]  ¦  d[4,32,0]  𝄀
+1  ¦  99
+execute local_keys;
+➤ part[-5,64,0]  ¦  __mo_index_idx_col[4,32,0]  ¦  __mo_index_pri_col[4,32,0]  𝄀
+1  ¦  99  ¦  1
+set @c=2;
+begin;
+execute claim using @c;
+select * from routed order by c;
+➤ c[4,32,0]  ¦  d[4,32,0]  𝄀
+1  ¦  10
+execute local_keys;
+➤ part[-5,64,0]  ¦  __mo_index_idx_col[4,32,0]  ¦  __mo_index_pri_col[4,32,0]  𝄀
+1  ¦  10  ¦  1
+rollback;
+begin;
+replace into routed values (1,10),(2,10);
+select * from routed order by c;
+➤ c[4,32,0]  ¦  d[4,32,0]  𝄀
+2  ¦  10
+execute local_keys;
+➤ part[-5,64,0]  ¦  __mo_index_idx_col[4,32,0]  ¦  __mo_index_pri_col[4,32,0]  𝄀
+1  ¦  10  ¦  2
+insert into routed values (1,99);
+rollback;
+execute local_keys;
+➤ part[-5,64,0]  ¦  __mo_index_idx_col[4,32,0]  ¦  __mo_index_pri_col[4,32,0]  𝄀
+1  ¦  99  ¦  1
+replace into routed values (1,10),(3,10);
+select * from routed order by c;
+➤ c[4,32,0]  ¦  d[4,32,0]  𝄀
+3  ¦  10
+execute local_keys;
+➤ part[-5,64,0]  ¦  __mo_index_idx_col[4,32,0]  ¦  __mo_index_pri_col[4,32,0]  𝄀
+2  ¦  10  ¦  3
+replace into routed values (2,10);
+select * from routed order by c;
+➤ c[4,32,0]  ¦  d[4,32,0]  𝄀
+2  ¦  10
+execute local_keys;
+➤ part[-5,64,0]  ¦  __mo_index_idx_col[4,32,0]  ¦  __mo_index_pri_col[4,32,0]  𝄀
+1  ¦  10  ¦  2
+deallocate prepare local_keys;
+set @c=9;
+alter table routed add partition (partition p3 values in (9));
+execute claim using @c;
+alter table routed drop partition p3;
+execute claim using @c;
+invalid input: Table has no partition for value from column_list
+deallocate prepare claim;
+select * from routed order by c;
+➤ c[4,32,0]  ¦  d[4,32,0]  𝄀
+1  ¦  10
+create table shifted(id int primary key, p int) partition by range(p) (partition lo values less than (10), partition hi values less than (20));
+insert into shifted values (1,1),(2,11);
+replace into shifted values (1,25),(1,12);
+invalid input: Table has no partition for value from column_list
+select * from shifted order by id;
+➤ id[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  11
+replace into shifted values (1,12),(2,3);
+select * from shifted where p<10 order by id;
+➤ id[4,32,0]  ¦  p[4,32,0]  𝄀
+2  ¦  3
+select * from shifted where p>=10 order by id;
+➤ id[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  12
 create table source_rows(pos int primary key, a int, b int);
 insert into source_rows values (3,2,2),(2,2,1),(1,1,1),(4,3,null),(5,4,null);
 create table secondary_keys(a int, b int, unique key ub(b), unique key ua(a));

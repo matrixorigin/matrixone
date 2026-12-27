@@ -1,7 +1,7 @@
 # One physical write for converging REPLACE and DELETE actions
 
-Revision 12 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
-The ownership change and two execution-plan fields require design review together.
+Revision 13 for 4.2.10, [#36186](https://github.com/matrixorigin/matrixone/pull/36186).
+Review the ownership change, replay modes and partition validation together.
 [#36164](https://github.com/matrixorigin/matrixone/issues/36164) and
 [#36241](https://github.com/matrixorigin/matrixone/issues/36241) cover correctness.
 [#36246](https://github.com/matrixorigin/matrixone/issues/36246) tracks cost.
@@ -77,6 +77,38 @@ Checking only the writer would allow a displaced invalid row to delete data.
    resolution. An absent client reply does not prove rollback. A retry
    rebuilds state from its own input and snapshot. Transaction commit is the
    durability boundary. No ledger survives a restart.
+
+### Partition and secondary index writes
+
+Every assigned row must belong to exactly one partition, including a row
+displaced before it finds a stored match. For a potentially multi-row REPLACE
+on a partitioned table, set `validate_partition` in PreInsertCtx (field 9) and
+pipeline.PreInsert (field 15). Resolve the predicates from the execution
+transaction in Prepare so a reused plan sees partition changes. Validate before
+arbitration using the writer's routing logic. This adds one predicate pass and
+batch-sized scratch space without copying rows. A proven singleton cannot lose
+its insert to another input, so the writer's check suffices. Ordinary INSERT
+does not request the extra pass.
+
+The shared stream can contain either or both of these actions per row.
+
+- A non-NULL stored row ID owns a deletion. Carry its original partition
+  columns through the conflict joins and route by those values, even when
+  the new row belongs to another partition.
+- A non-NULL insert PK owns an insertion. Use the assigned partition columns
+  for this action. Apply the same condition before synchronous index expansion
+  so a discarded payload cannot create postings or vector entries. Keep the
+  old-key readers on the complete stream.
+
+Local and object-storage writers share both projections. Never infer presence
+from nullable partition columns. For reads, a singleton LIST domain may bind
+as equality. Keep candidate partitions whenever the domain cannot safely be
+compared with the scan filter.
+
+Verify invalid and valid displacement in both input orders, cross-partition
+moves, key reuse, rollback and prepared execution across partition changes.
+Check stored rows and physical index entries. Include a real document with
+key zero to distinguish an absent insert from a valid zero-valued key.
 
 ## Foreign keys
 
