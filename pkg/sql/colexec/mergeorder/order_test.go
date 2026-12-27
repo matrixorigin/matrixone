@@ -30,6 +30,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	orderexec "github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -383,6 +385,310 @@ func TestMergeOrderFloatNaNLastAndPeerTieBreak(t *testing.T) {
 	arg.Free(proc, false, nil)
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+func TestMergeOrderSingleFinalRunForward(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	specs := []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8)}}
+	producer := &orderexec.Order{OrderBySpec: specs}
+	arg := &MergeOrder{OrderBySpecs: specs}
+	arg.AppendChild(producer)
+	var children []*colexec.MockOperator
+	freed := false
+	t.Cleanup(func() {
+		for _, child := range children {
+			child.Free(proc, false, nil)
+		}
+		if !freed {
+			producer.Free(proc, false, nil)
+			arg.Free(proc, false, nil)
+		}
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+
+	for _, tc := range []struct {
+		input []int8
+		want  []int8
+		reset bool
+	}{
+		{input: []int8{3, 1, 2}, want: []int8{1, 2, 3}, reset: true},
+		{input: []int8{6, 4, 5}, want: []int8{4, 5, 6}},
+	} {
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+			newValuesBatch(proc, tc.input),
+		})
+		children = append(children, child)
+		producer.Children = nil
+		producer.AppendChild(child)
+		require.NoError(t, vm.Prepare(arg, proc))
+		result, err := vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[int8](result.Batch.Vecs[0]))
+		require.True(t, arg.ctr.bufBorrowed)
+		require.Nil(t, arg.ctr.bufMP)
+		require.Same(t, arg.ctr.buf, result.Batch)
+
+		if tc.reset {
+			// Reset before the consumer's next Call exercises early teardown of
+			// a still-borrowed output and then reuse of both operators.
+			child.Free(proc, false, nil)
+			producer.Reset(proc, false, nil)
+			arg.Reset(proc, false, nil)
+			require.Nil(t, arg.ctr.buf)
+			require.False(t, arg.ctr.bufBorrowed)
+			continue
+		}
+		result, err = vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.Nil(t, result.Batch)
+	}
+	for _, child := range children {
+		child.Free(proc, false, nil)
+	}
+	producer.Free(proc, false, nil)
+	arg.Free(proc, false, nil)
+	freed = true
+}
+
+func TestAccountedMergeOrderSingleFinalRunForward(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	specs := []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8)}}
+	producer := &orderexec.Order{OrderBySpec: specs}
+	arg := newAccountedMergeOrder()
+	state := installMergeOrderTestAllocation(t, arg, proc, 64<<20)
+	require.NoError(t, producer.SetAllocationAccount(state.account))
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+		newValuesBatch(proc, []int8{3, 1, 2}),
+	})
+	producer.AppendChild(child)
+	arg.AppendChild(producer)
+	t.Cleanup(func() {
+		// Match the pipeline's child-first destruction order. Order frees the
+		// producer-owned run and its pool before MergeOrder drops the borrow.
+		child.Free(proc, false, nil)
+		producer.Free(proc, false, nil)
+		arg.Free(proc, false, nil)
+		require.NoError(t, producer.ClearAllocationAccount(state.account))
+		finalizeMergeOrderTestAllocation(t, arg, state)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+
+	require.NoError(t, vm.Prepare(arg, proc))
+	result, err := vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	require.Equal(t, []int8{1, 2, 3}, vector.MustFixedColWithTypeCheck[int8](result.Batch.Vecs[0]))
+	require.True(t, arg.ctr.bufBorrowed)
+	require.Nil(t, arg.ctr.bufMP)
+	owner, ok := state.account.OwnerUsage(mpool.AllocationOwnerOrder)
+	require.True(t, ok)
+	require.Positive(t, owner.Current)
+}
+
+type cancelOnEOFOrder struct {
+	*orderexec.Order
+	cancel   context.CancelFunc
+	sawBatch bool
+}
+
+func (order *cancelOnEOFOrder) Call(proc *process.Process) (vm.CallResult, error) {
+	result, err := order.Order.Call(proc)
+	if result.Batch != nil {
+		order.sawBatch = true
+	}
+	if err == nil && order.sawBatch && result.Batch == nil && order.cancel != nil {
+		order.cancel()
+	}
+	return result, err
+}
+
+func TestAccountedMergeOrderForwardedRunChildFirstReset(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		computed bool
+	}{
+		{name: "aliased-key"},
+		{name: "computed-key", computed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			baseCtx := proc.Ctx
+			specs := []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int64)}}
+			if tc.computed {
+				computed, err := plan2.BindFuncExprImplByPlanExpr(
+					proc.Ctx,
+					"+",
+					[]*plan.Expr{
+						newExpression(0, types.T_int64),
+						plan2.MakePlan2Int64ConstExprWithType(0),
+					},
+				)
+				require.NoError(t, err)
+				specs[0].Expr = computed
+			}
+			newInput := func(values ...int64) *batch.Batch {
+				bat := batch.NewWithSize(1)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				require.NoError(t, vector.AppendFixedList(bat.Vecs[0], values, nil, proc.Mp()))
+				bat.SetRowCount(len(values))
+				return bat
+			}
+
+			arg := &MergeOrder{OrderBySpecs: specs}
+			producer := &cancelOnEOFOrder{Order: &orderexec.Order{OrderBySpec: specs}}
+			arg.AppendChild(producer)
+			var child *colexec.MockOperator
+			var state mergeOrderTestAllocation
+			stateInstalled := false
+			producerBound := false
+			operatorsAlive := true
+			t.Cleanup(func() {
+				proc.Ctx = baseCtx
+				if child != nil {
+					child.Free(proc, true, nil)
+				}
+				if operatorsAlive {
+					producer.Free(proc, true, nil)
+					arg.Free(proc, true, nil)
+				}
+				if producerBound {
+					require.NoError(t, producer.ClearAllocationAccount(state.account))
+				}
+				if stateInstalled {
+					finalizeMergeOrderTestAllocation(t, arg, state)
+				}
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+
+			state = installMergeOrderTestAllocation(t, arg, proc, 64<<20)
+			stateInstalled = true
+			require.NoError(t, producer.SetAllocationAccount(state.account))
+			producerBound = true
+			ctx, cancel := context.WithCancel(baseCtx)
+			proc.Ctx = ctx
+			producer.cancel = cancel
+			child = colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+				newInput(3, 1, 2),
+			})
+			producer.AppendChild(child)
+			require.NoError(t, vm.Prepare(arg, proc))
+
+			result, err := vm.Exec(arg, proc)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, result.Batch)
+			require.True(t, arg.ctr.forwardedRun)
+			require.Len(t, arg.ctr.batchList, 1)
+			require.Len(t, arg.ctr.orderCols, 1)
+			require.Len(t, arg.ctr.forwardedOrderColOwned, 1)
+			require.Equal(t, tc.computed, arg.ctr.forwardedOrderColOwned[0])
+			if tc.computed {
+				require.NotSame(t, arg.ctr.batchList[0].Vecs[0], arg.ctr.orderCols[0][0])
+			} else {
+				require.Same(t, arg.ctr.batchList[0].Vecs[0], arg.ctr.orderCols[0][0])
+			}
+
+			// The producer clears bat.Vecs before MergeOrder cleanup. Ownership
+			// recorded at admission must still prevent a second alias release and
+			// must release a separately computed key exactly once.
+			child.Free(proc, true, err)
+			child = nil
+			producer.Reset(proc, true, err)
+			require.Empty(t, arg.ctr.batchList[0].Vecs)
+			arg.Reset(proc, true, err)
+			require.False(t, arg.ctr.forwardedRun)
+			require.Nil(t, arg.ctr.forwardedOrderColOwned)
+			require.Empty(t, arg.ctr.batchList)
+			require.Empty(t, arg.ctr.orderCols)
+			require.Zero(t, state.account.Snapshot().Used)
+			require.NoError(t, producer.ClearAllocationAccount(state.account))
+			producerBound = false
+			finalizeMergeOrderTestAllocation(t, arg, state)
+			stateInstalled = false
+
+			// Reuse with a fresh account proves the failed generation left no
+			// stale borrow or cleanup metadata behind.
+			proc.Ctx = baseCtx
+			producer.cancel = nil
+			producer.sawBatch = false
+			state = installMergeOrderTestAllocation(t, arg, proc, 64<<20)
+			stateInstalled = true
+			require.NoError(t, producer.SetAllocationAccount(state.account))
+			producerBound = true
+			child = colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+				newInput(6, 4, 5),
+			})
+			producer.Children = nil
+			producer.AppendChild(child)
+			require.NoError(t, vm.Prepare(arg, proc))
+			result, err = vm.Exec(arg, proc)
+			require.NoError(t, err)
+			require.Equal(t, []int64{4, 5, 6}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
+			result, err = vm.Exec(arg, proc)
+			require.NoError(t, err)
+			require.Nil(t, result.Batch)
+
+			child.Free(proc, false, nil)
+			child = nil
+			producer.Free(proc, false, nil)
+			arg.Free(proc, false, nil)
+			operatorsAlive = false
+			require.NoError(t, producer.ClearAllocationAccount(state.account))
+			producerBound = false
+			finalizeMergeOrderTestAllocation(t, arg, state)
+			stateInstalled = false
+		})
+	}
+}
+
+func TestMergeOrderCloneFallbacks(t *testing.T) {
+	t.Run("reused-input", func(t *testing.T) {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		arg := &MergeOrder{OrderBySpecs: []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8)}}}
+		input := newValuesBatch(proc, []int8{1, 2})
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}).
+			WithEndOfDataCallback(func() {
+				copy(vector.MustFixedColWithTypeCheck[int8](input.Vecs[0]), []int8{9, 9})
+			})
+		arg.AppendChild(child)
+		t.Cleanup(func() {
+			child.Free(proc, false, nil)
+			arg.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, proc.Mp().CurrNB())
+		})
+		require.NoError(t, arg.Prepare(proc))
+		result, err := vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		require.NotSame(t, input, result.Batch)
+		require.False(t, arg.ctr.bufBorrowed)
+		require.Equal(t, []int8{1, 2}, vector.MustFixedColWithTypeCheck[int8](result.Batch.Vecs[0]))
+		require.Equal(t, []int8{9, 9}, vector.MustFixedColWithTypeCheck[int8](input.Vecs[0]))
+	})
+
+	t.Run("multiple-batches", func(t *testing.T) {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		arg := &MergeOrder{OrderBySpecs: []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8)}}}
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+			newValuesBatch(proc, []int8{1, 3}),
+			newValuesBatch(proc, []int8{2}),
+		})
+		arg.AppendChild(child)
+		t.Cleanup(func() {
+			child.Free(proc, false, nil)
+			arg.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, proc.Mp().CurrNB())
+		})
+		require.NoError(t, arg.Prepare(proc))
+		require.Equal(t, []int8{1, 2, 3}, collectInt8Results(t, arg, proc, 0))
+		require.False(t, arg.ctr.bufBorrowed)
+		require.NotNil(t, arg.ctr.bufMP)
+	})
 }
 
 func TestOrderSpill(t *testing.T) {

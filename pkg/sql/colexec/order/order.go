@@ -495,6 +495,19 @@ func (order *Order) String(buf *bytes.Buffer) {
 	buf.WriteString("])")
 }
 
+// ForwardFinalBatch lets a consumer borrow the final sorted run across the
+// producer's EOF call. Order retains ownership and remains responsible for
+// cleaning the run on Reset/Free; the consumer must not mutate or clean it.
+// Non-final runs retain the ordinary next-Call lifetime and return false.
+func (order *Order) ForwardFinalBatch(bat *batch.Batch) bool {
+	ctr := &order.ctr
+	if bat == nil || ctr.state != vm.End || ctr.rbat != bat || ctr.forwardedRbat {
+		return false
+	}
+	ctr.forwardedRbat = true
+	return true
+}
+
 func (order *Order) OpType() vm.OpType {
 	return vm.Order
 }
@@ -593,7 +606,7 @@ func (order *Order) Call(proc *process.Process) (
 	analyzer := order.OpAnalyzer
 
 	ctr := &order.ctr
-	if ctr.rbat != nil {
+	if ctr.rbat != nil && !ctr.forwardedRbat {
 		ctr.rbat.Clean(ctr.runMP())
 		ctr.rbat = nil
 		if err = ctr.trimRecoveryCapacity(); err != nil {
