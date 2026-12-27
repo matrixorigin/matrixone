@@ -67,6 +67,21 @@ func newCache(capacity int64, opts ...func(*Options[int, *value])) *Cache[int, *
 	return New(o)
 }
 
+func (ix *indexShard[K, V]) residents(yield func(K, *entry[K, V]) bool) {
+	for i := range ix.buckets {
+		for _, slot := range ix.buckets[i] {
+			if slot.e != nil && !yield(slot.e.key, slot.e) {
+				return
+			}
+		}
+	}
+	for k, e := range ix.overflow {
+		if !yield(k, e) {
+			return
+		}
+	}
+}
+
 func liveBytes(c *Cache[int, *value]) int64 {
 	var indexed, queued int64
 	for i := range c.policy {
@@ -78,7 +93,7 @@ func liveBytes(c *Cache[int, *value]) int64 {
 	for i := range c.index {
 		ix := &c.index[i]
 		ix.mu.Lock()
-		for _, e := range ix.index {
+		for _, e := range ix.residents {
 			indexed += e.size
 		}
 		ix.mu.Unlock()
@@ -87,6 +102,134 @@ func liveBytes(c *Cache[int, *value]) int64 {
 		panic(fmt.Sprintf("index holds %d bytes, queues %d", indexed, queued))
 	}
 	return indexed
+}
+
+func TestIndexShardGrowth(t *testing.T) {
+	c := newIntCache(1<<20, shardInt)
+	t.Cleanup(func() { c.EvictTo(context.Background(), 0) })
+	require.False(t, c.Contains(0))
+	empty := c.index[0].bucket(0)
+	for i := range c.index {
+		require.Same(t, empty, c.index[i].bucket(0))
+	}
+
+	// Fill both buckets of one shard. The even keys will still collide
+	// after two splits, so the first overflow must survive the next split.
+	ix := c.indexOf(0)
+	keys := []int{0, 16, 32, 48, 1, 3, 5, 7, 64, 80}
+	for i, k := range keys {
+		inserted, _ := c.Set(k*IndexShards, intValue(k), 1)
+		require.True(t, inserted)
+		if i == 7 {
+			require.Len(t, ix.buckets, 2)
+			require.Empty(t, ix.overflow)
+		}
+	}
+	require.Len(t, ix.buckets, 8)
+	require.Len(t, ix.overflow, 2)
+	require.Zero(t, *empty)
+	c.Delete(0)
+	for _, k := range keys[1:] {
+		v, _, ok, err := c.Get(k*IndexShards, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		v.Release()
+		require.Equal(t, intValue(k), v)
+	}
+	c.Delete(64 * IndexShards)
+	require.False(t, c.Contains(64*IndexShards))
+	require.Len(t, ix.overflow, 1)
+	require.EqualValues(t, len(keys)-2, c.Used())
+}
+
+func TestSetRechecksAfterInterveningInsert(t *testing.T) {
+	var misuse atomic.Int32
+	first, second := newValue(1, &misuse), newValue(2, &misuse)
+	defer first.Release()
+	defer second.Release()
+
+	// Publish the same key between the outer Set's initial miss and its
+	// publication. The second Set wins and keeps the only cache reference.
+	var c *Cache[int, *value]
+	intervene := true
+	c = newCache(100, func(o *Options[int, *value]) {
+		o.Admission = func(int64) (int64, bool) {
+			if intervene {
+				intervene = false
+				inserted, _ := c.Set(1, second, 2)
+				require.True(t, inserted)
+			}
+			return 0, false
+		}
+	})
+	defer c.EvictTo(context.Background(), 0)
+	inserted, rejected := c.Set(1, first, 1)
+	require.False(t, inserted)
+	require.False(t, rejected)
+	require.EqualValues(t, 2, c.Used())
+	require.EqualValues(t, 1, first.refs.Load())
+	require.EqualValues(t, 2, second.refs.Load())
+	c.Delete(1)
+	require.EqualValues(t, 1, second.refs.Load())
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
+}
+
+func TestIndexCollisions(t *testing.T) {
+	var misuse atomic.Int32
+	c := newCache(100, func(o *Options[int, *value]) {
+		// Five identical hashes fill a bucket and overflow it. The other
+		// keys share the shard but have distinct hashes.
+		o.Hash = func(k int) uint64 { return uint64(max(0, k-4)) * IndexShards }
+		o.Group = func(k int) string { return fmt.Sprint(k % 2) }
+	})
+	t.Cleanup(func() { c.EvictTo(context.Background(), 0) })
+	var values [10]*value
+	for k := range values {
+		v := newValue(k, &misuse)
+		values[k] = v
+		inserted, _ := c.Set(k, v, 1)
+		v.Release()
+		require.True(t, inserted)
+	}
+	require.False(t, c.Contains(-1), "absent key with the same hash")
+	for k, want := range values {
+		got, _, ok, err := c.Get(k, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		got.Release()
+		require.Same(t, want, got)
+	}
+
+	// A hole in the bucket must neither hide the overflow entry nor
+	// allow a duplicate publication.
+	c.Delete(0)
+	require.True(t, values[0].freed.Load())
+	inserted, _ := c.Set(4, values[1], 1)
+	require.False(t, inserted)
+	before, ok := c.CurrentSeq(4)
+	require.True(t, ok)
+	replacement := newValue(10, &misuse)
+	replaced := c.Replace(4, replacement, 2)
+	replacement.Release()
+	require.True(t, replaced)
+	require.True(t, values[4].freed.Load())
+	after, ok := c.CurrentSeq(4)
+	require.True(t, ok)
+	require.Greater(t, after, before)
+
+	c.DeleteGroup("0")
+	require.True(t, replacement.freed.Load())
+	for k := range values {
+		require.Equal(t, k%2 == 1, c.Contains(k))
+	}
+	require.EqualValues(t, 5, c.Used())
+	require.Zero(t, c.EvictTo(context.Background(), 0))
+	require.Zero(t, liveBytes(c))
+	for _, v := range values {
+		require.Zero(t, v.refs.Load())
+	}
+	require.Zero(t, misuse.Load())
 }
 
 func TestTryGet(t *testing.T) {
@@ -102,7 +245,7 @@ func TestTryGet(t *testing.T) {
 		inserted, _ := c.Set(1, v, 10)
 		require.True(t, inserted)
 		ix := c.indexOf(hashInt(1))
-		entry := ix.index[1]
+		entry := ix.lookup(hashInt(1), 1)
 		var admitted, released int
 		admit := func(size int64) (func(), error) {
 			admitted++

@@ -219,6 +219,57 @@ func (t *trackingCacheDataAllocator) CopyToCacheData(context.Context, []byte) fs
 	return t.data
 }
 
+type countingSpecContext struct {
+	context.Context
+	lookups int
+}
+
+func (c *countingSpecContext) Value(key any) any {
+	if _, ok := key.(columnReadSpecKey); ok {
+		c.lookups++
+	}
+	return c.Context.Value(key)
+}
+
+func TestReadOneBlockLazyColumnReadSpec(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	meta := BuildMetaData(1, 2)
+	block := meta.GetBlockMeta(0)
+	block.BlockHeader().SetRows(1)
+	block.BlockHeader().SetMaxSeqnum(1)
+	block.BlockHeader().SetMetaColumnCount(2)
+	block.ColumnMeta(0).setDataType(uint8(types.T_int64))
+	block.ColumnMeta(0).setLocation(NewExtent(0, 0, 8, 8))
+	typ := types.T_int64.ToType()
+	spec := NewColumnReadSpec([]ColumnReadSpecInput{{SeqNum: 0, Type: typ}, {SeqNum: 1, Type: typ}})
+	for _, tc := range []struct {
+		name    string
+		spec    *ColumnReadSpec
+		cols    []uint16
+		lookups int
+		wantErr string
+	}{
+		{"physical", spec, []uint16{0}, 0, ""},
+		{"multiple missing without spec", nil, []uint16{0, 2, 3}, 1, ""},
+		{"gap within layout", spec, []uint16{0, 1}, 1, "missing within block layout"},
+		{"unknown column", spec, []uint16{0, 2}, 1, "absent from the read schema"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &countingSpecContext{Context: WithColumnReadSpec(t.Context(), tc.spec)}
+			v, err := ReadOneBlock(ctx, &meta, "columns", 0, tc.cols, []types.Type{typ, typ, typ}[:len(tc.cols)], mp, &scopedDescriptorFS{}, 0)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				defer ReleaseIOVector(&v)
+				require.Len(t, v.Entries, len(tc.cols))
+			}
+			require.Equal(t, tc.lookups, ctx.lookups)
+		})
+	}
+}
+
 func TestReadOneBlockWithMetaReleasesPartialReadOnError(t *testing.T) {
 	var releases atomic.Int32
 	readErr := moerr.NewInternalErrorNoCtx("read canceled after partial cache fill")
