@@ -3217,6 +3217,25 @@ func checkFulltextEngineConflict(indexInfos []*tree.FullTextIndex, existedIndexe
 	return nil
 }
 
+func (enc uniqueIndexEncoding) setKeyParams(idx *IndexDef, key *ColDef, parts []*tree.KeyPart, binaryPrefix bool) error {
+	var err error
+	idx.IndexAlgoParams, err = catalog.AddIndexPrefixLengthsToParams(idx.IndexAlgoParams, parts)
+	if err != nil {
+		return err
+	}
+	idx.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(idx.IndexAlgoParams, parts)
+	if err != nil {
+		return err
+	}
+	if binaryPrefix {
+		idx.IndexAlgoParams, err = catalog.AddBinaryPrefixBytesV1EncodingToParams(idx.IndexAlgoParams)
+		if err != nil {
+			return err
+		}
+	}
+	return enc.markUnicodeCIIndex(idx, key)
+}
+
 func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, encoding uniqueIndexEncoding, ctx CompilerContext) error {
 	for _, indexInfo := range indexInfos {
 		// Standalone CREATE UNIQUE INDEX can supply expressions without a column name.
@@ -3337,21 +3356,8 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 		} else {
 			indexDef.Comment = ""
 		}
-		indexDef.IndexAlgoParams, err = catalog.AddIndexPrefixLengthsToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
-		if err != nil {
-			return err
-		}
-		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
-		if err != nil {
-			return err
-		}
-		if binaryPrefixBytesV1 && hasBinaryPrefixKeyPart(colMap, indexInfo.KeyParts) {
-			indexDef.IndexAlgoParams, err = catalog.AddBinaryPrefixBytesV1EncodingToParams(indexDef.IndexAlgoParams)
-			if err != nil {
-				return err
-			}
-		}
-		if err := encoding.markUnicodeCIIndex(indexDef, tableDef.Cols[0]); err != nil {
+		binaryPrefix := binaryPrefixBytesV1 && hasBinaryPrefixKeyPart(colMap, indexInfo.KeyParts)
+		if err := encoding.setKeyParams(indexDef, tableDef.Cols[0], indexInfo.KeyParts, binaryPrefix); err != nil {
 			return err
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
@@ -4919,11 +4925,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			switch opt.Typ {
 			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
 				alterTableDrop.Typ = plan.AlterTableDrop_INDEX
-				if name, ok := resolveIndexName(indexes, constraintName); ok {
-					alterTableDrop.Name = name
-					name_not_found = false
-					indexes = slices.DeleteFunc(indexes, func(idx *plan.IndexDef) bool { return idx.IndexName == name })
-				}
+				var found bool
+				indexes, alterTableDrop.Name, found = dropInplaceIndex(indexes, constraintName)
+				name_not_found = !found
 			case tree.AlterTableDropForeignKey:
 				alterTableDrop.Typ = plan.AlterTableDrop_FOREIGN_KEY
 				for _, fk := range tableDef.Fkeys {
@@ -5391,7 +5395,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 		case *tree.AlterTableModifyColumnClause:
 			// defensively check again
-			ok, _ := isInplaceModifyColumn(ctx.GetContext(), opt, tableDef, stmt.Options...)
+			ok, _ := isInplaceModifyColumn(ctx.GetContext(), opt, tableDef, stmt.Options[:i]...)
 			if !ok {
 				return nil, moerr.NewInvalidInputf(
 					ctx.GetContext(),
@@ -5409,8 +5413,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			if err := ModifyColumn(ctx, alterTable, opt); err != nil {
 				return nil, err
 			}
+			target := FindColumn(alterTable.CopyTableDef.Cols, original.Name)
+			colMap[original.Name] = target
 			if len(tableDef.RefChildTbls) != 0 || len(tableDef.Fkeys) != 0 {
-				target := FindColumn(alterTable.CopyTableDef.Cols, original.Name)
 				if !alterCopyTypeValueUnchanged(original, target, false) {
 					err := checkAlterReferencedColumnChanges(ctx, tableDef, map[uint64]alterReferencedColumn{
 						original.ColId: {source: original, target: target},

@@ -1388,7 +1388,7 @@ func ResolveAlterTableAlgorithm(
 			requiresCopy = true
 		case *tree.AlterTableModifyColumnClause:
 			var ok bool
-			ok, err = isInplaceModifyColumn(ctx, option, tableDef, validAlterSpecs...)
+			ok, err = isInplaceModifyColumn(ctx, option, tableDef, validAlterSpecs[:i]...)
 			if err != nil {
 				return
 			}
@@ -1495,13 +1495,27 @@ func isInplaceModifyColumn(
 	ctx context.Context,
 	clause *tree.AlterTableModifyColumnClause,
 	tableDef *TableDef,
-	options ...tree.AlterTableOption,
+	before ...tree.AlterTableOption,
 ) (ok bool, err error) {
-	oCol := FindColumn(tableDef.Cols, clause.NewColumn.Name.ColName())
+	live, err := indexesBeforeModify(ctx, tableDef, before)
+	if err != nil {
+		return false, err
+	}
+	oCol := FindColumn(live.Cols, clause.NewColumn.Name.ColName())
 	if oCol == nil {
 		err = moerr.NewBadFieldError(
 			ctx, clause.NewColumn.Name.ColNameOrigin(), tableDef.Name)
 		return
+	}
+
+	// The builder looks up the original column by name. After another
+	// column takes that name, its surviving keys belong to a different slot.
+	if slices.ContainsFunc(before, func(option tree.AlterTableOption) bool {
+		rename, ok := option.(*tree.AlterTableRenameColumnClause)
+		return ok && SameColumnName(rename.NewColumnName.ColName(), oCol.Name) &&
+			!SameColumnName(rename.OldColumnName.ColName(), oCol.Name)
+	}) {
+		return false, nil
 	}
 
 	ok, err = positionMatched(ctx, clause.Position, tableDef, oCol)
@@ -1512,7 +1526,7 @@ func isInplaceModifyColumn(
 		return
 	}
 
-	ok, err = storageAgnosticType(ctx, clause.NewColumn, oCol, tableDef, options)
+	ok, err = storageAgnosticType(ctx, clause.NewColumn, oCol, live)
 	if err != nil {
 		return
 	}
@@ -1625,28 +1639,131 @@ func positionMatched(
 	return
 }
 
-// A UNIQUE added in the same ALTER can already have picked its key encoding
-// by the time MODIFY refreshes the table declaration.
-func uniqueKeyUsesColumn(table *TableDef, options []tree.AlterTableOption, name string) bool {
-	for _, idx := range table.Indexes {
-		if idx.GetUnique() && slices.Contains(idx.Parts, name) {
-			return true
-		}
+// inplaceIndexView is a private snapshot at the current MODIFY. The executor
+// still needs the original constraints and each ADD payload in clause order.
+type inplaceIndexView struct {
+	TableDef
+	declared map[string]string
+	fallback enumDDLDefault
+}
+
+func dropInplaceIndex(indexes []*IndexDef, name string) ([]*IndexDef, string, bool) {
+	resolved, ok := resolveIndexName(indexes, name)
+	if !ok {
+		return indexes, name, false
 	}
-	for _, opt := range options {
-		add, ok := opt.(*tree.AlterOptionAdd)
-		if !ok {
-			continue
-		}
-		if idx, ok := add.Def.(*tree.UniqueIndex); ok {
-			for _, part := range idx.KeyParts {
-				if part != nil && part.ColName != nil && part.ColName.ColName() == name {
-					return true
+	return slices.DeleteFunc(indexes, func(idx *IndexDef) bool {
+		return idx.IndexName == resolved
+	}), resolved, true
+}
+
+// Both algorithm selection and INPLACE validation see only the preceding
+// clauses. In particular an ADD captures the declaration at its own position.
+func indexesBeforeModify(ctx context.Context, table *TableDef, before []tree.AlterTableOption) (*inplaceIndexView, error) {
+	live := &inplaceIndexView{TableDef: *table}
+	live.declared, live.fallback = declaredColumnCollations(ctx, table)
+	if len(before) == 0 {
+		return live, nil
+	}
+	live.Indexes = slices.Clone(table.Indexes)
+	live.Cols = slices.Clone(table.Cols)
+	for _, option := range before {
+		switch opt := option.(type) {
+		case *tree.AlterOptionDrop:
+			if opt.Typ == tree.AlterTableDropIndex || opt.Typ == tree.AlterTableDropKey {
+				live.Indexes, _, _ = dropInplaceIndex(live.Indexes, string(opt.Name))
+			}
+		case *tree.AlterOptionRenameIndex:
+			if _, err := renameIndex(ctx, table.Name, live.Indexes, opt); err != nil {
+				return nil, err
+			}
+		case *tree.AlterOptionAdd:
+			if err := live.addIndex(ctx, opt.Def); err != nil {
+				return nil, err
+			}
+		case *tree.AlterTableModifyColumnClause:
+			col := opt.NewColumn
+			name := col.Name.ColName()
+			if live.declared == nil {
+				live.declared = make(map[string]string)
+			}
+			live.declared[name] = columnCollationAttribute(col.Attributes)
+			// Only storage-compatible MODIFY clauses reach a later INPLACE
+			// decision. Keep their width and charset selector as well.
+			for i, old := range live.Cols {
+				if SameColumnName(old.Name, name) {
+					typ, err := getTypeFromAst(ctx, col.Type)
+					if err != nil {
+						return nil, err
+					}
+					applyColumnCharset(&typ, col.Attributes)
+					updated := *old
+					updated.Typ = typ
+					live.Cols[i] = &updated
+					break
 				}
 			}
 		}
 	}
-	return false
+	return live, nil
+}
+
+func (live *inplaceIndexView) addIndex(ctx context.Context, def tree.TableDef) error {
+	// Non-unique indexes also occupy names used by subsequent unnamed ADDs.
+	names := make(map[string]bool, len(live.Indexes))
+	for _, idx := range live.Indexes {
+		names[sqlcompat.ToLower(idx.IndexName)] = true
+	}
+	idx := &IndexDef{}
+	switch spec := def.(type) {
+	case *tree.UniqueIndex:
+		for _, part := range spec.KeyParts {
+			if part == nil || part.Expr != nil || part.ColName == nil {
+				return moerr.NewNotSupported(ctx, "unique expression indexes")
+			}
+			idx.Parts = append(idx.Parts, part.ColName.ColName())
+		}
+		add := *spec
+		if add.GetIndexName() == "" {
+			setEmptyUniqueIndexName(names, &add)
+		}
+		idx.IndexName, idx.Unique = add.GetIndexName(), true
+		if len(idx.Parts) == 1 {
+			col := FindColumn(live.Cols, idx.Parts[0])
+			if col == nil {
+				return moerr.NewBadFieldError(ctx, idx.Parts[0], live.Name)
+			}
+			key := &ColDef{Typ: indexTableKeyTypeForSinglePart(col, add.KeyParts[0])}
+			encoding := uniqueIndexEncoding{columnCollations: live.declared}
+			if err := encoding.setKeyParams(idx, key, add.KeyParts, false); err != nil {
+				return err
+			}
+		}
+	case *tree.Index:
+		add := *spec
+		if add.Name == "" && len(add.KeyParts) > 0 && add.KeyParts[0] != nil && add.KeyParts[0].ColName != nil {
+			setEmptyIndexName(names, &add)
+		}
+		idx.IndexName = add.Name
+	case *tree.FullTextIndex:
+		add := *spec
+		if add.Name == "" && len(add.KeyParts) > 0 && add.KeyParts[0] != nil && add.KeyParts[0].ColName != nil {
+			setEmptyFullTextIndexName(names, &add)
+		}
+		idx.IndexName = add.Name
+	default:
+		return nil
+	}
+	live.Indexes = append(live.Indexes, idx)
+	return nil
+}
+
+func uniqueKeyUsesColumn(indexes []*IndexDef, name string) bool {
+	return slices.ContainsFunc(indexes, func(idx *IndexDef) bool {
+		return idx.GetUnique() && slices.ContainsFunc(idx.Parts, func(part string) bool {
+			return SameColumnName(part, name)
+		})
+	})
 }
 
 // return true for char and varchar with increased width
@@ -1654,8 +1771,7 @@ func storageAgnosticType(
 	ctx context.Context,
 	nCol *tree.ColumnTableDef,
 	oCol *ColDef,
-	table *TableDef,
-	options []tree.AlterTableOption,
+	live *inplaceIndexView,
 ) (ok bool, err error) {
 	oTy := oCol.Typ
 	if oTy.Id != int32(types.T_varchar) && oTy.Id != int32(types.T_char) {
@@ -1694,17 +1810,16 @@ func storageAgnosticType(
 	if oTy.Width > nTy.Width {
 		return false, nil
 	}
-	if uniqueKeyUsesColumn(table, options, oCol.Name) {
+	if uniqueKeyUsesColumn(live.Indexes, oCol.Name) {
 		// general_ci and unicode_ci share a storage selector. Only an
 		// explicit Unicode declaration opts a new key into weights, even
 		// when the table default has the same name. Preserve legacy raw
 		// keys when that declaration is unchanged.
-		declared, fallback := declaredColumnCollations(ctx, table)
-		old, target := declared[oCol.Name], columnCollationAttribute(nCol.Attributes)
+		old, target := live.declared[oCol.Name], columnCollationAttribute(nCol.Attributes)
 		const unicodeCI = "utf8mb4_unicode_ci"
 		if (old == unicodeCI) != (target == unicodeCI) ||
-			(target != unicodeCI && hasUnicodeCIIndex(table, oCol.Name)) ||
-			textColumnCollation(old, fallback, &oTy) != textColumnCollation(target, fallback, &nTy) {
+			(target != unicodeCI && hasUnicodeCIIndex(&live.TableDef, oCol.Name)) ||
+			textColumnCollation(old, live.fallback, &oTy) != textColumnCollation(target, live.fallback, &nTy) {
 			return false, nil
 		}
 	}
