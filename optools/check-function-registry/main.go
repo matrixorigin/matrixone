@@ -384,7 +384,10 @@ func (s *treeSource) resultExpr(e ast.Expr) ast.Expr {
 			return result
 		}
 	case *ast.Ident:
-		if decl := s.functions[fn.Name]; decl != nil {
+		// Only a resolver with an unnamed input can be substituted here.
+		// Keep parameter-dependent named resolvers in the dependency hash.
+		decl := s.functions[fn.Name]
+		if decl != nil && len(decl.Type.Params.List) == 1 && len(decl.Type.Params.List[0].Names) == 0 {
 			if result := singleReturn(decl.Body); result != nil {
 				return result
 			}

@@ -122,6 +122,25 @@ func TestReleaseAndPeerRegistries(t *testing.T) {
 			}
 		})
 	}
+	t.Run("transparent scalar constructor", func(t *testing.T) {
+		literal := snapshot(ids, zero+one, "[]overload{"+zero+"}")
+		compact := func(id int, arg, result string) string {
+			t.Helper()
+			body := fmt.Sprintf(`package function
+func scalar(result resolver, id int, inputs []T, fn evalFunc) overload {
+	return overload{args: inputs, retType: result, overloadId: id, eval: fn}
+}
+func fixed([]T) T { return %s }
+`, result)
+			require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
+			return snapshot(ids, zero+one, fmt.Sprintf("[]overload{scalar(fixed, %d, []T{%s}, exec)}", id, arg))
+		}
+		same := compact(0, "varchar", "varchar")
+		require.NoError(t, run([]string{"-base", literal, literal, same}))
+		require.ErrorContains(t, run([]string{"-base", same, same, compact(0, "int64", "varchar")}), "OLD (17) overload 0")
+		require.ErrorContains(t, run([]string{"-base", same, same, compact(0, "varchar", "int64")}), "OLD (17) overload 0")
+		require.ErrorContains(t, run([]string{"-base", same, same, compact(1, "varchar", "varchar")}), "position 0 has ID 1")
+	})
 	generated := func(arg, executor string) string {
 		body := fmt.Sprintf("package function\nfunc generated() []overload {return []overload{{args:[]T{%s},%s}}}\n", arg, executor)
 		require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
