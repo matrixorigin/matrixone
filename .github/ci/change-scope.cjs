@@ -82,14 +82,58 @@ function rateLimit(error) {
   return { delay: delay === undefined ? undefined : Math.max(delay, 1000), exhausted };
 }
 
-async function resolveScope({ github, context, forceFull, sleep = require('node:timers/promises').setTimeout }) {
+// Admission and scope must agree on the PR identity across all live reads.
+const commitSHA = /^[0-9a-f]{40}$/;
+
+function mainRevision(pr) {
+  if (pr.state !== 'open' || pr.base.ref !== 'main' ||
+      !pr.head.repo?.id || !pr.base.repo?.id || !pr.head.ref || !pr.user?.id ||
+      (pr.head.repo.id !== pr.base.repo.id && !pr.head.repo.owner?.id) ||
+      !commitSHA.test(pr.head.sha) || !commitSHA.test(pr.base.sha))
+    throw Error('Expected an open PR targeting main');
+  return { key: JSON.stringify([pr.base.repo.id, pr.number, pr.base.ref, pr.user.id,
+    pr.head.repo.id, pr.head.repo.owner?.id, pr.head.ref]),
+    head: pr.head.sha, base: pr.base.sha };
+}
+
+async function verifyBase(api, repo, from, to) {
+  if (!commitSHA.test(from) || !commitSHA.test(to))
+    throw new Error('Invalid PR base revision');
+  if (from === to) return to;
+  const { data } = await api.repos.compareCommitsWithBasehead({ ...repo,
+    basehead: from + '...' + to, per_page: 1 });
+  if (data.status !== 'ahead' || data.merge_base_commit?.sha !== from)
+    throw new Error('PR base changed without a verified fast-forward');
+  return to;
+}
+
+// The live PR file list follows main. A rerun must retain the event diff.
+// Compare returns at most 300 files, all on the first page.
+async function eventScope(api, repo, pr) {
+  const count = pr.changed_files;
+  if (!Number.isSafeInteger(count) || count < 1 || count >= 300) return fullPlan();
+  const { data } = await api.repos.compareCommitsWithBasehead({ ...repo,
+    basehead: pr.base.sha + '...' + pr.head.sha, per_page: 1 });
+  return data.base_commit?.sha === pr.base.sha ? classify(data.files, count) : fullPlan();
+}
+
+async function resolveScope({ github, context, forceFull, admitted = false,
+  sleep = require('node:timers/promises').setTimeout }) {
   const eventPR = context.payload.pull_request;
   if (!eventPR) throw new Error('Missing pull request');
   const baseRef = eventPR.base?.ref;
   if (typeof baseRef !== 'string' || !baseRef) throw new Error('Missing pull request base branch');
   const params = { ...context.repo, pull_number: eventPR.number };
-  const sameRevision = pr => pr.head.sha === eventPR.head.sha &&
-    pr.base.sha === eventPR.base.sha && pr.base.ref === baseRef;
+  const expected = admitted && baseRef === 'main' ? mainRevision(eventPR) : null;
+  async function checkRevision(pr, previousBase, message) {
+    if (pr.head.sha !== eventPR.head.sha || pr.base.ref !== baseRef) throw new Error(message);
+    if (!expected) {
+      if (pr.base.sha !== previousBase) throw new Error(message);
+      return;
+    }
+    if (mainRevision(pr).key !== expected.key) throw new Error(message);
+    await verifyBase(github.rest, context.repo, previousBase, pr.base.sha);
+  }
   // Share one recovery allowance across all reads inside the preflight job.
   let remainingWait = 120_000;
   async function waitForQuota(error, delay) {
@@ -111,12 +155,17 @@ async function resolveScope({ github, context, forceFull, sleep = require('node:
     }
   }
   const before = await readRevision();
-  if (!sameRevision(before)) throw new Error('PR revision changed; use the newer CI run');
+  await checkRevision(before, eventPR.base.sha, 'PR revision changed; use the newer CI run');
+  const moved = before.base.sha !== eventPR.base.sha;
   let plan = fullPlan();
-  if (!forceFull && before.changed_files > 0 && before.changed_files < fileListLimit) {
+  if (!forceFull) {
     try {
-      const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });
-      plan = classify(files, before.changed_files);
+      if (moved) {
+        plan = await eventScope(github.rest, context.repo, eventPR);
+      } else if (before.changed_files > 0 && before.changed_files < fileListLimit) {
+        const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });
+        plan = classify(files, before.changed_files);
+      }
     } catch (error) {
       // Keep the full plan. Only a proven shared quota blocks the next
       // revision read too. Do not restart a partial file-list pagination.
@@ -125,7 +174,8 @@ async function resolveScope({ github, context, forceFull, sleep = require('node:
     }
   }
   const after = await readRevision();
-  if (!sameRevision(after)) throw new Error('PR revision changed while classifying');
+  await checkRevision(after, before.base.sha, 'PR revision changed while classifying');
+  if (!moved && before.base.sha !== after.base.sha) return fullPlan();
   // The SDK PR contract is maintained on main. SDK-only release edits retain
   // full kernel CI instead of becoming a successful empty plan.
   return baseRef === 'main' ? plan : {
@@ -220,4 +270,4 @@ function immutableChanges({ cwd = process.cwd(), env = process.env, git, report 
   }
 }
 
-module.exports = { category, classify, resolveScope, verifyResults, immutableChanges };
+module.exports = { category, classify, resolveScope, mainRevision, verifyBase, verifyResults, immutableChanges };

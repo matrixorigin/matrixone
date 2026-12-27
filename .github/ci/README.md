@@ -84,3 +84,57 @@ normal mo-tester comparison on a test-owned multi-CN cluster, a same-instance
 rerun, and teardown checks. Report local and CI timings separately, including
 cache state and planning overhead; selected-package counts alone are not a
 wall-time measurement.
+
+## Fork CI on main
+
+When revision approval is enabled, opening or pushing your own writer branch
+starts MatrixOne ALL CI automatically. For an outside contribution, review
+the exact head and post one new PR comment containing only
+`/ok-to-test <full lowercase commit SHA>`. Copy the 40-character SHA from
+the commit page. This permits CI only. The contributor can keep using the
+same branch.
+
+- If someone else pushes to a writer's personal fork, review the new
+  commit and use the same approval command. GitHub must confirm the push
+  came from someone other than the owner. If that record is unavailable,
+  the owner can push a new commit to resume automatic CI. If Mergify
+  merges main after approval expires or reaches the update limit, a
+  verified merge can still establish who submitted the change. Review
+  the new head and approve that SHA. The source record alone runs no tests.
+- `External CI request` asks Mergify to deliver a label event. The
+  `ci:run-approved` label carries no authorization. Do not add it by hand.
+- `External CI admission` records the verified revision. Follow the selected
+  MatrixOne ALL CI run for tests and `CI Required` for the result.
+- A verified clean Mergify merge of main reruns the same jobs. External
+  approval lasts 24 hours from the original comment and covers up to eight
+  such updates. A contributor push, rebase, manual merge or change to the
+  original approval requires a new review and comment.
+- If two updates overlap, the newer one can wait up to two minutes for
+  the previous receipt. Only the current head can start tests. A sync
+  waiting for approval does not prevent a writer from approving that head.
+  If Mergify syncs while an approval is being recorded, CI waits for the
+  receipt for that PR and commit. An ordinary outside push with no approval
+  request or receipt skips the wait.
+- On main, separate submissions by PR and commit. Before cancelling
+  obsolete tests, check the live head even if the new run already finished.
+  Keep the selected run for the same commit and leave other PRs alone.
+  Closing a PR releases its identified main runs even after a target
+  branch change. Ambiguous runs on a shared branch are left alone.
+- On a failed handoff, check the admission summary and Mergify delivery.
+  Wait for the request label to clear and any admitted tests to finish
+  before posting a fresh approval.
+- For a writer's PR, use **Re-run failed jobs** as usual. For an approved
+  outside revision, select **Re-run all jobs** on the original run. This
+  rechecks the same approval before testing. No new comment is needed
+  while it is valid. A verified fast-forward of main keeps the original
+  event range. An incomplete diff runs full CI including the SDK.
+  Rerunning admission cannot issue a new receipt.
+
+Mergify plans to retire its [label](https://docs.mergify.com/workflow/actions/label/)
+and [update](https://docs.mergify.com/workflow/actions/update/) actions on
+31 December 2027. Before activation, CI owners should verify availability
+in the target repository and plan the migration of both triggers. Keep
+admission disabled if label delivery cannot be verified.
+
+See the [admission and rollout contract](../../docs/design/external-pr-ci.md)
+for activation requirements and recovery.

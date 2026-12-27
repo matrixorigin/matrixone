@@ -72,6 +72,94 @@ test('queued always gate is force-cancelled only after ordinary cancellation and
     ['force', 100, 120000], ['force', 101, 120000]]);
 });
 
+test('label delivery cannot replace native CI, or be replaced by an unrelated legacy run', async () => {
+  const h = harness();
+  h.runs.get(200).display_title = 'CI label 123 ' + 'a'.repeat(40);
+  await h.run();
+  assert.deepEqual(h.calls, []);
+  const legacy = harness({ candidates: [older({ display_title: 'CI label 123 ' + 'a'.repeat(40) })] });
+  await legacy.run();
+  assert.deepEqual(legacy.calls, []);
+});
+
+const originalHead = 'a'.repeat(40);
+const newHead = 'b'.repeat(40);
+const entrypoint = { path: '.github/workflows/entrypoint.yaml', repository: { id: 8 } };
+
+function mainUpdate({ target, ...options } = {}) {
+  const pr = { number: 123, state: 'open', base: { ref: 'main', repo: { id: 8 } },
+    head: { ref: 'fix/test', repo: { id: 7 }, sha: newHead } };
+  const candidate = older({ ...entrypoint, status: 'in_progress', head_sha: originalHead,
+    display_title: 'CI label 123 ' + originalHead, ...target });
+  const h = harness({ ...options, pr, candidates: [candidate] });
+  Object.assign(h.runs.get(200), entrypoint, { display_title: 'PR #123 synchronize · title', head_sha: newHead });
+  return { ...h, pr };
+}
+
+for (const phase of ['running', 'before discovery', 'before first cancellation', 'during grace']) {
+  test('the current main head retires stale label tests, successor completion timing = ' + phase, async () => {
+    const complete = runs => Object.assign(runs.get(200), { status: 'completed', conclusion: 'success' });
+    let reads = 0;
+    const h = mainUpdate({
+      get(runs, id) { if (id === 200 && ++reads === 2 && phase === 'before first cancellation') complete(runs); },
+      tick(runs) { if (phase === 'during grace') complete(runs); },
+    });
+    if (phase === 'before discovery') complete(h.runs);
+    await h.run();
+    assert.deepEqual(h.calls, [['cancel', 100, 0], ['force', 100, 120000]]);
+  });
+}
+
+test('a late sync cannot displace approved tests for the same head or a different PR', async () => {
+  for (const target of [
+    { head_sha: newHead, display_title: 'CI label 123 ' + newHead },
+    { head_sha: newHead, display_title: 'PR #123 synchronize · title' },
+    { display_title: 'CI label 124 ' + originalHead },
+    { display_title: 'PR #124 opened · other' },
+    { display_title: 'CI label 123 ' + newHead },
+    { display_title: 'CI label ignored' },
+    { display_title: 'PR 123 release branch' },
+    { repository: { id: 9 } },
+    { head_sha: undefined },
+    { path: '.github/workflows/other.yaml' },
+    { run_attempt: 2, run_started_at: '2026-09-11T08:20:00Z' },
+  ]) {
+    const h = mainUpdate({ target });
+    await h.run();
+    assert.deepEqual(h.calls, [], JSON.stringify(target));
+  }
+});
+
+test('obsolete native CI also uses the current PR revision as cancellation authority', async () => {
+  const h = mainUpdate({ target: { display_title: 'PR #123 opened · old title' },
+    tick(runs) { runs.get(100).status = 'completed'; } });
+  await h.run();
+  assert.deepEqual(h.calls, [['cancel', 100, 0]]);
+});
+
+test('the live PR and both attempts remain authoritative until escalation', async () => {
+  for (const change of [
+    h => { h.pr.number++; }, h => { h.pr.state = 'closed'; },
+    h => { h.pr.base.repo.id++; }, h => { h.pr.base.ref = '4.2-dev'; },
+    h => { h.pr.head.sha = originalHead; }, h => { h.pr.head.sha = 'c'.repeat(40); },
+    h => { h.pr.head.repo = null; }, h => { h.pr.head.repo.id++; }, h => { h.pr.head.ref = 'moved'; },
+    h => { h.runs.get(200).head_sha = originalHead; },
+    h => { h.runs.get(200).run_attempt++; }, h => { h.runs.get(100).run_attempt++; },
+  ]) {
+    const h = mainUpdate({ tick(runs, ms) { if (ms === 10000) change(h); } });
+    await h.run();
+    assert.deepEqual(h.calls, [['cancel', 100, 0]], String(change));
+  }
+  const h = mainUpdate();
+  h.pr.head.sha = originalHead;
+  await h.run();
+  assert.deepEqual(h.calls, []);
+  h.pr.head.sha = newHead;
+  h.options.github.rest.pulls.get = async () => { throw Error('PR read unavailable'); };
+  await assert.rejects(h.run(), /authority|unavailable/);
+  assert.deepEqual(h.calls, []);
+});
+
 test('normal teardown completes without escalation', async () => {
   const h = harness({ tick(runs) { runs.get(100).status = 'completed'; } });
   await h.run();
@@ -206,6 +294,51 @@ test('closing a PR cancels all active matching runs, then escalates with the sha
   await h.run();
   assert.deepEqual(h.calls, [['cancel', 100, 0], ['cancel', 101, 0],
     ['force', 100, 120000], ['force', 101, 120000]]);
+});
+
+test('a shared branch only releases the closed main PR’s identified native and label runs', async () => {
+  const main = { ...entrypoint, head_sha: originalHead, status: 'in_progress' };
+  const label = older({ ...main, display_title: 'CI label 123 ' + originalHead });
+  const native = older({ ...main, id: 101, display_title: 'PR #123 synchronize · change' });
+  const candidates = [label, native,
+    older({ ...main, id: 102, display_title: 'PR #124 opened · other PR' }),
+    older({ ...main, id: 103, display_title: 'PR 124 release' }),
+    older({ ...label, id: 104, repository: { id: 9 } }),
+    older({ ...label, id: 105, head_sha: newHead }),
+    older({ ...native, id: 106, path: '.github/workflows/other.yml' })];
+  const pr = { base: { ref: 'main', repo: { id: 8 } } };
+  const openPRs = [{ number: 124, base: { ref: '4.2-dev' } }];
+  const h = closedHarness({ candidates, pr, openPRs });
+  await h.run();
+  assert.deepEqual(h.calls, [['cancel', 100, 0], ['cancel', 101, 0],
+    ['force', 100, 120000], ['force', 101, 120000]]);
+  const reopened = closedHarness({ candidates: [label], pr, openPRs,
+    prGet(live, calls) { if (calls.length) live.state = 'open'; } });
+  await reopened.run();
+  assert.deepEqual(reopened.calls, [['cancel', 100, 0]]);
+});
+
+test('closing after a base change releases the same PR’s original main runs', async () => {
+  const pr = { base: { ref: '4.2-dev', repo: { id: 8 } } };
+  const run = { ...entrypoint, head_sha: originalHead, status: 'in_progress' };
+  const candidates = [
+    older({ ...run, display_title: 'PR #123 synchronize · change' }),
+    older({ ...run, id: 101, display_title: 'CI label 123 ' + originalHead }),
+    older({ ...run, id: 102, display_title: 'PR #124 synchronize · other' }),
+  ];
+  const h = closedHarness({ pr, candidates, cancel(runs, id) { runs.get(id).status = 'completed'; } });
+  await h.run();
+  assert.deepEqual(h.calls, [['cancel', 100, 0], ['cancel', 101, 0]]);
+});
+
+test('a branch shared during teardown still protects ambiguous runs from escalation', async () => {
+  const openPRs = [];
+  const main = older({ ...entrypoint, id: 101, head_sha: originalHead,
+    display_title: 'PR #123 opened · change' });
+  const h = closedHarness({ pr: { base: { ref: 'main', repo: { id: 8 } } }, openPRs,
+    candidates: [older(), main], tick() { openPRs[0] = { number: 124 }; } });
+  await h.run();
+  assert.deepEqual(h.calls, [['cancel', 100, 0], ['cancel', 101, 0], ['force', 101, 120000]]);
 });
 
 test('closed PR discovery excludes other identities, completed runs and post-close reruns', async () => {
