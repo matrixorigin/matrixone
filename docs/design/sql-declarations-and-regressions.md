@@ -20,6 +20,11 @@ implementation only when it has the same type, conversion, NULL, error and
 resource semantics. Keep exceptional rules next to their domain. Avoid
 reflection, dynamic lookup and per-row allocation for dispatch.
 
+The exported Go function JsonLength uses the SQL evaluator at ID 452, slot 0.
+It parses a non-NULL document before checking a nullable path. Direct callers
+now receive the SQL parser error for malformed JSON even when the path is NULL.
+SQL callers retain the same evaluation order.
+
 ## Tests
 
 A test owns the scenario, inputs and expected result. Share setup and mechanical

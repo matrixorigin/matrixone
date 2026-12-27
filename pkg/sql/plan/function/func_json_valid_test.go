@@ -85,6 +85,12 @@ func TestJsonLength(t *testing.T) {
 		checkFunction(t, proc, JsonLength, tc.expect, tc.inputs...)
 	})
 
+	// The SQL evaluator validates a non-NULL document before reading the path.
+	checkNamedFunction(t, proc, JsonLength, "invalid document with a NULL path",
+		wantFunctionError(types.T_int64.ToType()),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"{"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+	)
 }
 
 func TestJsonKeys(t *testing.T) {
