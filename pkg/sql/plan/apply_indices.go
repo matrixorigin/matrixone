@@ -515,7 +515,7 @@ func (builder *QueryBuilder) applyIndicesForFilters(nodeID int32, node *plan.Nod
 		return nodeID
 	}
 
-	useLowerIndexKeys(node, colRefCnt)
+	builder.useLowerIndexKeys(node, colRefCnt)
 	// 1. Master Index Check
 	{
 		masterIndexes := make([]*plan.IndexDef, 0)
@@ -774,7 +774,7 @@ func (builder *QueryBuilder) pushRegularIndexBackfillTop(projNode *plan.Node, co
 	}
 	var def *plan.IndexDef
 	for _, candidate := range base.TableDef.Indexes {
-		if usableRegularHintIndex(candidate) && sqlcompat.EqualFold(candidate.IndexName, index.IndexScanInfo.IndexName) {
+		if usableRegularHintIndex(candidate) && sameIndexName(candidate.IndexName, index.IndexScanInfo.IndexName) {
 			def = candidate
 			break
 		}
@@ -4761,7 +4761,7 @@ func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32, colRefCnt map
 	}
 	if indexScan.IndexScanInfo.IsIndexScan {
 		for _, idxDef := range indexes {
-			if sqlcompat.EqualFold(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
+			if sameIndexName(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
 				return accessID, nil
 			}
 		}
