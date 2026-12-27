@@ -117,3 +117,27 @@ func TestJSONTableKeywordsStayIdentifiers(t *testing.T) {
 		require.Error(t, err, sql)
 	}
 }
+
+func TestJSONTablePolicySyntaxWarningCounts(t *testing.T) {
+	ctx := context.Background()
+	const reversed = "select * from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt"
+	const correct = "select * from json_table('[]', '$[*]' columns(n int path '$' null on empty null on error)) jt"
+	parser := &MySQLParser{}
+	stmts, err := parser.ParseWithSQLMode(ctx, reversed+";"+correct+";"+reversed, 1, "")
+	require.NoError(t, err)
+	for _, stmt := range stmts {
+		stmt.Free()
+	}
+	require.Equal(t, map[int]uint64{0: 1, 2: 1}, parser.JSONTablePolicyWarnings())
+
+	stmts, err = parser.ParseWithSQLMode(ctx, correct, 1, "")
+	require.NoError(t, err)
+	stmts[0].Free()
+	require.Empty(t, parser.JSONTablePolicyWarnings())
+
+	stmts, diagnostics, err := ParseWithSQLModeAndDiagnostics(ctx, reversed+" where ?", 1, "")
+	require.NoError(t, err)
+	stmts[0].Free()
+	require.Equal(t, 1, diagnostics.ParamCount)
+	require.Equal(t, map[int]uint64{0: 1}, diagnostics.JSONTablePolicyWarnings)
+}

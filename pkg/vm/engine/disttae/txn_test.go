@@ -2739,3 +2739,69 @@ func TestR5StatementRollbackLIFO(t *testing.T) {
 	require.Nil(t, txn.statementRollback)
 	require.Equal(t, []string{"C", "B", "A"}, undone)
 }
+
+func TestTableWriteKeepsWorkspaceRowOffsetsBlockLocal(t *testing.T) {
+	txn, tbl := newDumpInsertTxnForTest(t)
+	txn.op.(*mock_frontend.MockTxnOperator).EXPECT().IsSnapOp().Return(false).Times(2)
+	tbl.extraInfo = &api.SchemaExtra{}
+	txn.writeWorkspaceThreshold = 1 << 28
+	const n = options.DefaultBlockMaxRows*2 + 3
+	values := make([]int64, n)
+	for i := range values {
+		values[i] = int64(i + 1)
+	}
+	input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, values)
+	input.Attrs = append(input.Attrs, "nullable")
+	input.Vecs = append(input.Vecs, vector.NewConstNull(types.T_varchar.ToType(), n, txn.proc.Mp()))
+	defer func() {
+		for _, e := range txn.writes {
+			e.bat.Clean(txn.proc.Mp())
+		}
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, tbl.Write(ctx, input), context.Canceled)
+	require.Empty(t, txn.writes)
+	err := tbl.Write(t.Context(), input)
+	input.Clean(txn.proc.Mp())
+	require.NoError(t, err)
+	require.Len(t, txn.writes, 3)
+	require.Equal(t, n, txn.pkCount)
+	var prev types.Blockid
+	base := 0
+	for _, e := range txn.writes {
+		require.True(t, e.autoIncrEpochKnown)
+		require.True(t, e.pkCheckReady)
+		require.Equal(t, 1, e.pkCheckPos)
+		b := e.bat
+		require.Equal(t, min(n-base, options.DefaultBlockMaxRows), b.RowCount())
+		rows := vector.MustFixedColNoTypeCheck[types.Rowid](b.Vecs[0])
+		block := *rows[0].BorrowBlockID()
+		require.NotEqual(t, prev, block)
+		prev = block
+		require.Equal(t, values[base:base+b.RowCount()], vector.MustFixedColNoTypeCheck[int64](b.Vecs[1]))
+		for i := range rows {
+			require.Equal(t, block, *rows[i].BorrowBlockID())
+			require.Equal(t, i, int(rows[i].GetRowOffset()))
+			require.True(t, b.Vecs[2].GetNulls().Contains(uint64(i)))
+		}
+		base += b.RowCount()
+	}
+}
+
+func TestTableWriteDoesNotPublishPartialBlocks(t *testing.T) {
+	txn, tbl := newDumpInsertTxnForTest(t)
+	txn.op.(*mock_frontend.MockTxnOperator).EXPECT().IsSnapOp().Return(false)
+	tbl.extraInfo = &api.SchemaExtra{}
+	// Exactly one block ID remains. Building the second block must fail
+	// without making any rows visible or retaining the temporary copies.
+	txn.currentRowId.SetObjOffset(math.MaxUint16)
+	txn.currentRowId.SetBlkOffset(math.MaxUint16 - 1)
+	input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, make([]int64, options.DefaultBlockMaxRows+1))
+	defer input.Clean(txn.proc.Mp())
+	before := txn.proc.Mp().CurrNB()
+	require.ErrorContains(t, tbl.Write(t.Context(), input), "rowId object offset overflow")
+	require.Empty(t, txn.writes)
+	require.Zero(t, txn.pkCount)
+	require.Equal(t, before, txn.proc.Mp().CurrNB())
+}

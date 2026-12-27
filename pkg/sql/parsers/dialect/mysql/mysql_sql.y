@@ -732,7 +732,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <pickKeys> pick_keys_clause
 %type <diffOutputOpt> diff_output_opt
 
-%type <select> select_stmt select_no_parens perform_select replace_table_source
+%type <select> select_stmt select_no_parens select_into_vars_stmt perform_select replace_table_source
 %type <selectStatement> simple_select select_with_parens simple_select_clause table_query_subquery table_query_expr table_query_term table_query_primary values_query_subquery values_query_expr values_query_term values_query_primary
 %type <selectExprs> select_expression_list returning_clause_opt
 %type <selectExpr> select_expression
@@ -1179,21 +1179,9 @@ normal_stmt:
     {
         $$ = $1
     }
-|   SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt window_clause_opt order_by_opt limit_opt
+|   select_into_vars_stmt
     {
-        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
-        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
-            yylex.Error("ALL and DISTINCT cannot be combined")
-            goto ret1
-        }
-        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
-            yylex.(*Lexer).calcFoundRowsCount++
-        }
-        clause := &tree.SelectClause{
-            Distinct: distinct,
-            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Windows: $10, Option: $2,
-        }
-        $$ = &tree.Select{Select: clause, OrderBy: $11, Limit: $12}
+        $$ = $1
     }
 |   kill_stmt
 |   backup_stmt
@@ -3547,6 +3535,10 @@ prepareable_stmt:
 |   do_stmt
 |   perform_stmt
 |   select_stmt
+    {
+        $$ = $1
+    }
+|   select_into_vars_stmt
     {
         $$ = $1
     }
@@ -6735,6 +6727,24 @@ force_quote_list:
         $$ = append($1, $3.Compare())
     }
 
+select_into_vars_stmt:
+    SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt window_clause_opt order_by_opt limit_opt
+    {
+        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+            yylex.Error("ALL and DISTINCT cannot be combined")
+            goto ret1
+        }
+        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+            yylex.(*Lexer).calcFoundRowsCount++
+        }
+        clause := &tree.SelectClause{
+            Distinct: distinct,
+            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Windows: $10, Option: $2,
+        }
+        $$ = &tree.Select{Select: clause, OrderBy: $11, Limit: $12}
+    }
+
 select_stmt:
     select_no_parens
 |   select_with_parens
@@ -7952,7 +7962,7 @@ json_table_policies:
     }
 |   json_table_response ON JSON_TABLE_ERROR json_table_on_empty
     {
-        $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}
+        $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}; if $4 != nil { yylex.(*Lexer).recordJSONTablePolicyWarning() }
     }
 
 json_table_on_empty:
@@ -16295,7 +16305,8 @@ func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
     }
     normalized := strings.ToLower(name)
     switch normalized {
-    case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8_bin":
+    case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8_bin",
+        "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
         switch operand := expr.(type) {
         case *tree.UnresolvedName:
             operand.ExplicitCollation = normalized
@@ -16311,8 +16322,6 @@ func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
             group.ExplicitCollation = normalized
             return group
         }
-    case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
-        // These collations have a separate path for character literals.
     default:
         return operandExpr
     }

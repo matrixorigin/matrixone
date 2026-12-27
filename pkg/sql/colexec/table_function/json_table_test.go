@@ -240,6 +240,26 @@ func TestJSONTableEmptyAndErrorPolicies(t *testing.T) {
 	require.Equal(t, uint16(moerr.ER_INVALID_JSON_TEXT_IN_PARAM), codeOf(err))
 }
 
+func TestJSONTableBitDoublePolicies(t *testing.T) {
+	col := jtColumn("v", jsontable.KindPath, types.New(types.T_bit, 64, 0), "$")
+	const doc = `[1e19,10000000000000000000,9e18]`
+	col.OnError = jsontable.Response{Action: jsontable.ActionNull}
+	rows, err := runJSONTable(t, doc, "$[*]", []jsontable.Column{col}, []string{"v"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"NULL", "10000000000000000000", "9000000000000000000"}, rows)
+
+	col.OnError = jsontable.Response{Action: jsontable.ActionDefault, Default: "7"}
+	rows, err = runJSONTable(t, doc, "$[*]", []jsontable.Column{col}, []string{"v"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"7", "10000000000000000000", "9000000000000000000"}, rows)
+
+	col.OnError = jsontable.Response{Action: jsontable.ActionError}
+	_, err = runJSONTable(t, doc, "$[*]", []jsontable.Column{col}, []string{"v"})
+	var moErr *moerr.Error
+	require.ErrorAs(t, err, &moErr)
+	require.Equal(t, uint16(moerr.ER_NUMERIC_JSON_VALUE_OUT_OF_RANGE), moErr.MySQLCode())
+}
+
 func TestJSONTableRowPaths(t *testing.T) {
 	intType := types.T_int32.ToType()
 	columns := []jsontable.Column{jtColumn("a", jsontable.KindPath, intType, "$.a")}

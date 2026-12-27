@@ -17,6 +17,9 @@ fixed probe used for ascending rank. The planner must also be able to bind the
 scalar equality again against the same source table. The default and explicit
 float32 encodings both preserve the original VECF32 entries. Historical
 scans, lossy encodings, and additional predicates use their existing paths.
+Explicit PRE can also use this plan when the IVF index stores INCLUDE
+columns. The scalar index still supplies membership, and the source fetch
+supplies projected payloads. The INCLUDE mode keeps its own plan.
 After the covered search, a row fetch can use the scalar equality without
 reading the vector again to evaluate the L2 bound.
 

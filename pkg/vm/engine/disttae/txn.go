@@ -454,7 +454,65 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 	return txn.appendBatchLocked(e)
 }
 
-// appendBatchLocked is the common workspace publication boundary.
+// writeMultiBlockInsert borrows the input. Workspace scans and in-memory
+// deletes use a rowid's block-local offset as an index into its entry. Keep
+// each block in its own batch, including for large ORDER BY ... LIMIT updates.
+func (txn *Transaction) writeMultiBlockInsert(ctx context.Context, e Entry) error {
+	if ctx == nil {
+		return moerr.NewInvalidInputNoCtx("disttae workspace write context is nil")
+	}
+	e, err := txn.prepareWriteEntry(ctx, e)
+	if err != nil {
+		return err
+	}
+	src, mp := e.bat, txn.proc.Mp()
+	const limit = options.DefaultBlockMaxRows
+	parts := make([]*batch.Batch, 0, (src.RowCount()+limit-1)/limit)
+	defer func() {
+		for _, b := range parts {
+			b.Clean(mp)
+		}
+	}()
+	for start := 0; start < src.RowCount(); start += limit {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		b := batch.NewWithSize(len(src.Vecs))
+		parts = append(parts, b)
+		b.Attrs = slices.Clone(src.Attrs)
+		for j, col := range src.Vecs {
+			b.Vecs[j] = vector.NewVec(*col.GetType())
+		}
+		if err := b.UnionWindow(src, start, min(limit, src.RowCount()-start), mp); err != nil {
+			return err
+		}
+	}
+
+	// Prepare every block before publishing any part of this write.
+	txn.Lock()
+	defer txn.Unlock()
+	for _, b := range parts {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		ids, err := txn.batchAllocNewRowIds(b.RowCount())
+		if err != nil {
+			return err
+		}
+		b.InsertVector(0, objectio.PhysicalAddr_Attr, ids)
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	for _, b := range parts {
+		e.bat = b
+		txn.publishWriteEntryLocked(e)
+	}
+	parts = nil // ownership transferred to the workspace
+	return nil
+}
+
+// appendBatchLocked publishes a single prepared workspace entry.
 func (txn *Transaction) appendBatchLocked(e Entry) (genRowidVec *vector.Vector, err error) {
 	typ, bat := e.typ, e.bat
 	databaseName, tableName := e.databaseName, e.tableName

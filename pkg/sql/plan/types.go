@@ -563,9 +563,13 @@ const (
 type BindContext struct {
 	// Working projections retain their declared scale for consumers that
 	// materialize a value, including text conversion and client output.
-	division           divisionContext
-	quotients          projectedQuotients
-	decimalOrderKeys   map[*Expr]*Expr
+	division         divisionContext
+	quotients        projectedQuotients
+	decimalOrderKeys map[*Expr]*Expr
+	// The two CI collations share a physical type. Keep explicit choices
+	// (including general_ci overriding Unicode) and set output identities
+	// local to the query binder.
+	unicodeCIOverrides map[*Expr]bool
 	materializedWindow bool
 	insertAlias        *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
@@ -953,6 +957,8 @@ type Binding struct {
 	// updatable-view CHECK OPTION bindings) whose nodeId is -1 or whose projected
 	// slot indices do not match TableDef.Cols positions.
 	colSourceTable *TableDef
+	// Planner-only Unicode comparison flags, aligned with cols when present.
+	unicodeCI []bool
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)

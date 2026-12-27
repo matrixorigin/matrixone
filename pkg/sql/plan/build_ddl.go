@@ -1723,6 +1723,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Keep CREATE's historical acceptance of other charset declarations.
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&cType, def.Attributes)
+			if inherited := stmt.InheritedTableDefault; inherited != nil && inherited.LegacyTextColumns[def.Name.ColName()] &&
+				columnCollationAttribute(def.Attributes) == "utf8mb4_unicode_ci" {
+				cType.EnumEncoding = types.EnumCollationLegacy
+			}
 			isGen := false
 			for _, attr := range def.Attributes {
 				switch attr.(type) {
@@ -2388,11 +2392,13 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 	// build index table
 	if len(uniqueIndexInfos) != 0 {
-		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, stmt.InheritedLegacyBinaryPrefixIndexes, ctx)
-		if err == nil {
-			err = markUnicodeCIIndexes(stmt, createTable)
+		collations, _ := createColumnCollations(stmt)
+		encoding := uniqueIndexEncoding{
+			columnCollations:   collations,
+			legacyBinaryPrefix: stmt.InheritedLegacyBinaryPrefixIndexes,
+			rawUnique:          stmt.InheritedRawUniqueIndexes,
 		}
-		if err != nil {
+		if err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, encoding, ctx); err != nil {
 			return err
 		}
 	}
@@ -3132,7 +3138,7 @@ func checkFulltextEngineConflict(indexInfos []*tree.FullTextIndex, existedIndexe
 	return nil
 }
 
-func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, legacyBinaryPrefix map[string]bool, ctx CompilerContext) error {
+func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, encoding uniqueIndexEncoding, ctx CompilerContext) error {
 	for _, indexInfo := range indexInfos {
 		// Standalone CREATE UNIQUE INDEX can supply expressions without a column name.
 		for _, part := range indexInfo.KeyParts {
@@ -3141,7 +3147,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			}
 		}
 		indexName := indexInfo.GetIndexName()
-		binaryPrefixBytesV1 := !legacyBinaryPrefix[sqlcompat.ToLower(indexName)]
+		binaryPrefixBytesV1 := !encoding.legacyBinaryPrefix[sqlcompat.ToLower(indexName)]
 		indexDef := &plan.IndexDef{}
 		indexDef.Unique = true
 		indexDef.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
@@ -3265,6 +3271,9 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			if err != nil {
 				return err
 			}
+		}
+		if err := encoding.markUnicodeCIIndex(indexDef, tableDef.Cols[0]); err != nil {
+			return err
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)
@@ -4402,7 +4411,8 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 
 	indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
 	if uIdx != nil {
-		if err := buildUniqueIndexTable(indexInfo, []*tree.UniqueIndex{uIdx}, colMap, oriPriKeyName, nil, ctx); err != nil {
+		collations, _ := declaredColumnCollations(ctx.GetContext(), tableDef)
+		if err := buildUniqueIndexTable(indexInfo, []*tree.UniqueIndex{uIdx}, colMap, oriPriKeyName, uniqueIndexEncoding{columnCollations: collations}, ctx); err != nil {
 			return nil, err
 		}
 		createIndex.TableExist = true
@@ -4965,7 +4975,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					[]*tree.UniqueIndex{def},
 					colMap,
 					oriPriKeyName,
-					nil,
+					uniqueIndexEncoding{columnCollations: columnCollations},
 					ctx,
 				); err != nil {
 					return nil, err

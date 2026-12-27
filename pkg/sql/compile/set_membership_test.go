@@ -197,3 +197,33 @@ func TestCompileSetMembershipOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestSetEqualityKeysKeepBoundUnicodeAndExistingSlots(t *testing.T) {
+	c := &Compile{proc: testutil.NewProcess(t)}
+	text := plan.Type{Id: int32(types.T_varchar), EnumEncoding: types.EnumCollationGeneralCI}
+	u, g := plan2.GetColExpr(text, 0, 0), plan2.GetColExpr(text, 0, 1)
+	raw := plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 2)
+	weight, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "_unicode_ci_key", []*plan.Expr{u})
+	require.NoError(t, err)
+	in := []*plan.Expr{u, g, raw}
+	node := &plan.Node{GroupBy: []*plan.Expr{weight, g, raw}}
+	out, keys, err := c.setEqualityKeys(in, node)
+	require.NoError(t, err)
+	require.Equal(t, []int32{2, 3, 4}, keys)
+	require.Equal(t, in, out[:3])
+	require.Equal(t, "_unicode_ci_key", out[3].GetF().Func.ObjName)
+	require.Equal(t, "_enum_general_ci_key", out[4].GetF().Func.ObjName)
+
+	// A preselected shadow slot replaces the corresponding display value.
+	node.GroupByHashKey = []int32{0, 2}
+	out, keys, err = c.setEqualityKeys(in, node)
+	require.NoError(t, err)
+	require.Equal(t, []int32{2, 3}, keys)
+	require.Equal(t, "_unicode_ci_key", out[3].GetF().Func.ObjName)
+	require.NotSame(t, weight, out[3])
+	node.GroupByHashKey = []int32{0, 3}
+	_, _, err = c.setEqualityKeys(in, node)
+	require.ErrorContains(t, err, "invalid set-operation equality key")
+	_, _, err = c.setEqualityKeys(in[:2], node)
+	require.ErrorContains(t, err, "invalid set-operation group width")
+}

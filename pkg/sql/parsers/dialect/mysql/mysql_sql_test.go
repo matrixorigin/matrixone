@@ -5976,6 +5976,18 @@ func TestSelectIntoUserVariables(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPrepareSelectIntoUserVariables(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "prepare capture from select total into @amount from bills where id = ?", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	prepare := stmt.(*tree.PrepareStmt)
+	require.NotNil(t, prepare.Parameters)
+	require.Equal(t, 1, prepare.Parameters.Count)
+	vars := prepare.Stmt.(*tree.Select).IntoVariables()
+	require.Len(t, vars, 1)
+	require.Equal(t, "amount", vars[0].Name)
+}
+
 func TestProjectionAssignmentRoundTrip(t *testing.T) {
 	stmt, err := ParseOne(t.Context(), "select @v := 1 + 2", 1)
 	require.NoError(t, err)
@@ -5999,6 +6011,24 @@ func TestLiteralCollateRoundTrip(t *testing.T) {
 		require.Equal(t, name, firstSelectExpr(t, stmt).(*tree.NumVal).ExplicitCollation)
 		require.Contains(t, tree.String(stmt, dialect.MYSQL), " collate "+name)
 		stmt.Free()
+	}
+}
+
+func TestInheritedResultCollateRoundTrip(t *testing.T) {
+	for _, expr := range []string{"(lower(v))", "case when i = 1 then v else lower(v) end"} {
+		t.Run(expr, func(t *testing.T) {
+			const name = "utf8mb4_bin"
+			format := func(query string) string {
+				t.Helper()
+				stmt, err := ParseOne(t.Context(), query, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				return tree.String(stmt, dialect.MYSQL)
+			}
+			query := format("select " + expr + " collate " + name)
+			require.Equal(t, 1, strings.Count(query, " collate "+name), query)
+			require.Equal(t, query, format(query))
+		})
 	}
 }
 
@@ -6203,6 +6233,16 @@ func TestNamedWindowR2FormatReparseQuotedNames(t *testing.T) {
 		roundTrip(t, "select row_number() over "+q+" window "+q+" as ()")
 		roundTrip(t, "select row_number() over ("+q+") from t window "+q+" as ()")
 		roundTrip(t, "select row_number() over ("+q+" order by a) from t window "+q+" as ()")
+	}
+}
+
+func TestColumnCollateRoundTrip(t *testing.T) {
+	for _, sql := range []string{"select t.k collate utf8mb4_bin", "select (t.k) collate utf8mb4_bin"} {
+		stmt, err := ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		formatted := tree.String(stmt, dialect.MYSQL)
+		stmt.Free()
+		require.Contains(t, formatted, "t.k collate utf8mb4_bin")
 	}
 }
 
