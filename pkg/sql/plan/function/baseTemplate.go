@@ -1225,14 +1225,14 @@ func hasEvaluableRows(rsNull *nulls.Nulls, length int) bool {
 }
 
 func specialTemplateForDivFunction[
-	T constraints.Float, T2 constraints.Float | int64](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
-	divFn func(v1, v2 T) (T2, error)) error {
+	L, R constraints.Float, Out constraints.Float | int64](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
+	divFn func(v1 L, v2 R) (Out, error)) error {
 	result.UseOptFunctionParamFrame(2)
-	rs := vector.MustFunctionResult[T2](result)
-	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-	p2 := vector.OptGetParamFromWrapper[T](rs, 1, parameters[1])
+	rs := vector.MustFunctionResult[Out](result)
+	p1 := vector.OptGetParamFromWrapper[L](rs, 0, parameters[0])
+	p2 := vector.OptGetParamFromWrapper[R](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
-	rss := vector.MustFixedColNoTypeCheck[T2](rsVec)
+	rss := vector.MustFixedColNoTypeCheck[Out](rsVec)
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
