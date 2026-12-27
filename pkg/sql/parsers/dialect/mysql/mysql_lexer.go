@@ -241,12 +241,21 @@ const (
 	lateralStmtWhileCond
 )
 
+type lateralMergePhase uint8
+
+const (
+	lateralMergeNone lateralMergePhase = iota
+	lateralMergeBeforeAction
+	lateralMergeAction
+)
+
 type lateralFrameState struct {
 	clause         lateralClauseState
 	stmtState      lateralStmtState
+	mergePhase     lateralMergePhase
+	delim          byte
 	caseExprDepth  int
 	allowReturning bool
-	inMerge        bool
 }
 
 type selectLockModifier uint8
@@ -512,26 +521,31 @@ func (l *Lexer) resetLateralFrame(stmtState lateralStmtState) {
 	l.lateralFrame = lateralFrameState{
 		clause:    lateralClauseExpr,
 		stmtState: stmtState,
+		delim:     l.lateralFrame.delim,
 	}
 }
 
-// advanceLateralContext maintains a per-parenthesis frame state tracking
+// advanceLateralContext maintains a per-parenthesis/brace frame state tracking
 // table-reference vs expression clauses, statement boundaries (including
 // semicolon-free compound branches), SQL CASE expression nesting, and
 // RETURNING-capable DML eligibility so LATERAL and non-reserved RETURNING
-// stay accurate across nested subqueries, CTE DML statements, and compound blocks.
+// stay accurate across nested subqueries, table snapshot braces, CTE DML
+// statements, and compound blocks.
 func (l *Lexer) advanceLateralContext(typ int) {
 	f := &l.lateralFrame
 	switch typ {
-	case ';', 0:
-		l.resetLateralFrame(lateralStmtStart)
+	case 0:
+		l.lateralFrame = lateralFrameState{}
 		l.lateralStack = l.lateralStack[:0]
 		return
-	case '(':
+	case ';':
+		l.resetLateralFrame(lateralStmtStart)
+		return
+	case '(', '{':
 		nextClause := lateralClauseExpr
 		if l.lateralTablePos() {
 			nextClause = lateralClauseTableRef
-		} else {
+		} else if typ == '(' {
 			switch l.lastToken {
 			case SUBSTRING, SUBSTR, MID, TRIM, EXTRACT:
 				nextClause = lateralClauseFuncFrom
@@ -545,13 +559,22 @@ func (l *Lexer) advanceLateralContext(typ int) {
 			outer.stmtState = lateralStmtBody
 		}
 		l.lateralStack = append(l.lateralStack, outer)
+		nextStmt := lateralStmtStart
+		if typ == '{' {
+			nextStmt = lateralStmtBody
+		}
 		*f = lateralFrameState{
 			clause:    nextClause,
-			stmtState: lateralStmtStart,
+			stmtState: nextStmt,
+			delim:     byte(typ),
 		}
 		return
-	case ')':
-		if n := len(l.lateralStack); n > 0 {
+	case ')', '}':
+		open := byte('(')
+		if typ == '}' {
+			open = '{'
+		}
+		if n := len(l.lateralStack); n > 0 && f.delim == open {
 			*f = l.lateralStack[n-1]
 			l.lateralStack = l.lateralStack[:n-1]
 		}
@@ -584,7 +607,7 @@ func (l *Lexer) advanceLateralContext(typ int) {
 		}
 	case DO:
 		if f.caseExprDepth == 0 {
-			if f.stmtState == lateralStmtWhileCond {
+			if f.stmtState == lateralStmtWhileCond && l.lastToken != WHILE && !l.exprExpectsOperand() {
 				l.resetLateralFrame(lateralStmtStart)
 				return
 			}
@@ -615,12 +638,22 @@ func (l *Lexer) advanceLateralContext(typ int) {
 			}
 		}
 	case WHEN:
-		if f.caseExprDepth == 0 && !f.inMerge {
+		if f.caseExprDepth == 0 {
+			if f.mergePhase != lateralMergeNone {
+				f.mergePhase = lateralMergeBeforeAction
+				f.clause = lateralClauseExpr
+				return
+			}
 			l.resetLateralFrame(lateralStmtBody)
 			return
 		}
 	case THEN:
-		if f.caseExprDepth == 0 && !f.inMerge {
+		if f.caseExprDepth == 0 {
+			if f.mergePhase != lateralMergeNone {
+				f.mergePhase = lateralMergeAction
+				f.clause = lateralClauseExpr
+				return
+			}
 			l.resetLateralFrame(lateralStmtStart)
 			return
 		}
@@ -635,7 +668,7 @@ func (l *Lexer) advanceLateralContext(typ int) {
 	case INTO:
 		if f.stmtState == lateralStmtMergePending && l.lastToken == MERGE && !l.nextTokenIs(OUTFILE) {
 			f.allowReturning = true
-			f.inMerge = true
+			f.mergePhase = lateralMergeBeforeAction
 			f.stmtState = lateralStmtBody
 		}
 	case DELETE:
@@ -718,7 +751,7 @@ func (l *Lexer) advanceReturningContext() {
 		f.clause = lateralClauseTableRef
 		return
 	}
-	if !f.allowReturning {
+	if !f.allowReturning || f.mergePhase == lateralMergeBeforeAction {
 		return
 	}
 	switch f.clause {
@@ -727,21 +760,22 @@ func (l *Lexer) advanceReturningContext() {
 			f.clause = lateralClauseExpr
 		}
 	case lateralClauseJoinOn:
-		if !l.joinOnExpectsOperand() {
+		if !l.exprExpectsOperand() {
 			f.clause = lateralClauseExpr
+		}
+	case lateralClauseExpr:
+		if f.mergePhase == lateralMergeAction && l.lastToken != SET && l.lastToken != ',' && !l.exprExpectsOperand() {
+			f.mergePhase = lateralMergeNone
 		}
 	}
 }
 
-// joinOnExpectsOperand reports whether the previous token in an ON expression
-// still expects an expression operand, so an immediately following unquoted
-// RETURNING is an identifier rather than the start of a DML RETURNING clause.
-func (l *Lexer) joinOnExpectsOperand() bool {
-	if l.previousToken == '{' {
-		return true
-	}
+// exprExpectsOperand reports whether the previous token in an expression still
+// expects an operand, so a following non-reserved RETURNING or DO token is an
+// identifier rather than a DML RETURNING or WHILE ... DO clause terminator.
+func (l *Lexer) exprExpectsOperand() bool {
 	switch l.lastToken {
-	case '.', '{', ON, '=', '<', '>', NE, LE, GE, NULL_SAFE_EQUAL,
+	case '.', ON, '=', '<', '>', NE, LE, GE, NULL_SAFE_EQUAL,
 		AND, OR, XOR, NOT, '!', '+', '-', '*', '/', '%', '&', '|', '^', '~',
 		SHIFT_LEFT, SHIFT_RIGHT, ARROW, LONG_ARROW, PIPE_CONCAT,
 		DIV, MOD, BETWEEN, CASE, WHEN, THEN, ELSE,

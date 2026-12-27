@@ -1,11 +1,11 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 10, 2026-12-27.
+Issues #25376 and #23099. Revision 11, 2026-12-27.
 Status: Approved by gemini_brain (Supervisor) on 2026-12-27 for 4.2-dev PR delivery.
 
 The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464,
-ca4d1010df, c91d50b79d, 12ee42ae75, 98727e603c, 19881fb9b5, 753d809541 and
-3f61a4ef34. The
+ca4d1010df, c91d50b79d, 12ee42ae75, 98727e603c, 19881fb9b5, 753d809541,
+3f61a4ef34 and 20412213b8. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -219,6 +219,28 @@ left join lateral (
   (`WITH c AS (MERGE/INSERT/REPLACE/DELETE/UPDATE ... RETURNING ...)`) arm
   `RETURNING` cleanly inside their own parenthesis frame without leaking into
   surrounding or nested `SELECT` queries.
+
+## Revision 11 decisions
+
+* Close four frame-boundary invariants in `mysql_lexer.go`:
+  1. Require `l.lastToken != WHILE && !l.exprExpectsOperand()` before `DO`
+     terminates `lateralStmtWhileCond`, so non-reserved `do` identifiers inside
+     `WHILE` conditions (`WHILE do = 1 DO`, `WHILE do DO`, `WHILE 0 = do DO`,
+     `WHILE p.do DO`, `WHILE NOT do DO`) never prematurely leave the condition.
+  2. Track `MERGE` header/condition vs action phase (`lateralMergePhase`) so
+     `returning` identifiers in `MERGE INTO returning USING s AS returning ...`
+     and `UPDATE SET returning = 1, returning = 2` never exit `MERGE`, while a
+     confirmed `MERGE ... RETURNING` clause clears `mergePhase` so a subsequent
+     semicolon-free outer `CASE WHEN` branch resets cleanly (still preserving
+     SQL `CASE ... END` expressions inside `RETURNING`).
+  3. Push/pop `{ ... }` frames on `lateralStack` with explicit delimiter
+     matching (`delim: '('` vs `'{'`) so table snapshot expressions like
+     `p {timestamp = 1 + returning}` and ODBC `{ d returning }` stay isolated
+     from outer DML `RETURNING` while `{ oj lateral (...) }` preserves
+     `TableRef` and restores outer `TableRef`/`allowReturning` on `}`.
+  4. Split `';'` from EOF (`0`) so semicolons inside parenthesized compound
+     blocks (e.g., `WITH c AS (BEGIN SELECT 1; END)`) reset only the innermost
+     frame (preserving `delim`) without clearing enclosing DML frames.
 
 ## Cost and limits
 

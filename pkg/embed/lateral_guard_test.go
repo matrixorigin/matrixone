@@ -238,6 +238,34 @@ func TestLateralGuardMySQL(t *testing.T) {
 			require.Equal(t, []string{"7"}, got)
 		})
 
+		t.Run("procedure_while_do_ident_case_merge_returning", func(t *testing.T) {
+			exec("create procedure r10_while_do() 'begin declare do int default 0; while do = 1 do case 1 when 1 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); end case; end while; select 7; end'")
+			got, err := query(t, "call r10_while_do()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
+		t.Run("procedure_case_merge_returning_then_when_no_semi", func(t *testing.T) {
+			exec("create procedure r10_merge_ret_when() 'begin case 1 when 1 then select 7; when 2 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1 when 3 then select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x end case; end'")
+			got, err := query(t, "call r10_merge_ret_when()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
+		t.Run("procedure_cte_insert_snapshot_lateral", func(t *testing.T) {
+			exec("create procedure r10_cte_snap() 'begin if 0 then with c as (insert into r select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x returning 1) select 1; end if; select 7; end'")
+			got, err := query(t, "call r10_cte_snap()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
+		t.Run("procedure_insert_cte_block_semi_returning", func(t *testing.T) {
+			exec("create procedure r10_cte_block_semi() 'begin if 0 then insert into r with c as (begin select 1; end) select p.k from p join q on p.k = q.k returning 1, lateral((select 7)); end if; select 7; end'")
+			got, err := query(t, "call r10_cte_block_semi()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
 		t.Run("like_0900_prepared_param", func(t *testing.T) {
 			exec("prepare lat_like from 'select q.id, x.m1 from qc q join lateral (select q.v like ? m1) x on true where q.id = 1'")
 			defer exec("deallocate prepare lat_like")
