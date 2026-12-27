@@ -19,6 +19,7 @@ import (
 	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 )
 
 func init() {
@@ -687,6 +688,8 @@ func (node *AlterTable) reset() {
 			switch opt := option.(type) {
 			case *AlterOptionTableName:
 				opt.Free()
+			case *AlterOptionRenameIndex:
+				// Value fields only, no pooled children.
 			case *AlterOptionAlterIndex:
 				opt.Free()
 			case *AlterOptionAlterReIndex:
@@ -866,6 +869,17 @@ type alterOptionImpl struct {
 
 func (a *alterOptionImpl) Free() {
 	panic("should implement by child")
+}
+
+type AlterOptionRenameIndex struct {
+	OldName, NewName string
+}
+
+func (node *AlterOptionRenameIndex) Format(ctx *FmtCtx) {
+	ctx.WriteString("rename index ")
+	ctx.WriteString(sqlquote.Ident(node.OldName))
+	ctx.WriteString(" to ")
+	ctx.WriteString(sqlquote.Ident(node.NewName))
 }
 
 type AlterOptionAlterIndex struct {
