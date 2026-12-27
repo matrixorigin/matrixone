@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -279,37 +280,257 @@ func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject
 	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name), nil
 }
 
-func effectiveLikeTableColumnCollation(ctx context.Context, expr *Expr, bindCtx *BindContext, builder *QueryBuilder) (uint32, bool) {
-	if expr == nil || expr.Typ.EnumEncoding != types.EnumCollationLegacy ||
-		expr.Typ.CollationCoercibilitySet || hasExplicitUTF8MB4Bin(&expr.Typ) ||
-		!supportsColumnCharset(&expr.Typ) {
+func effectiveLikeExprCollation(
+	ctx context.Context,
+	expr *Expr,
+	bindCtx *BindContext,
+	builder *QueryBuilder,
+) (stringCollation, bool) {
+	if expr == nil || builder == nil || builder.qry == nil {
+		return stringCollation{}, false
+	}
+	resolved, _, enriched := resolveLikeExprCollation(ctx, expr, bindCtx, builder, nil)
+	return resolved, enriched
+}
+
+func resolveLikeTableCollation(ctx context.Context, table *TableDef, colPos int32) (uint32, bool) {
+	if table == nil || colPos < 0 || int(colPos) >= len(table.Cols) {
 		return 0, false
 	}
-	col := expr.GetCol()
-	if col == nil || bindCtx == nil || builder == nil || builder.qry == nil {
+	col := table.Cols[colPos]
+	if !supportsColumnCharset(&col.Typ) || hasExplicitUTF8MB4Bin(&col.Typ) {
 		return 0, false
 	}
-	binding := bindCtx.bindingByTag[col.RelPos]
-	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
-		return 0, false
-	}
-	table := builder.qry.Nodes[binding.nodeId].TableDef
-	if table == nil || col.ColPos < 0 || int(col.ColPos) >= len(table.Cols) {
-		return 0, false
-	}
-	colName := table.Cols[col.ColPos].Name
 	declared, tableDefault := declaredColumnCollations(ctx, table)
-	switch effectiveColumnCollation(declared, tableDefault, colName) {
+	switch effectiveColumnCollation(declared, tableDefault, col.Name) {
 	case "utf8mb4_0900_ai_ci":
 		return uca0900AICollation, true
 	case "utf8mb4_0900_as_cs":
 		return uca0900ASCSCollation, true
 	case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
-		if hasRawTextKey(table, colName) {
+		if hasRawTextKey(table, col.Name) {
 			return 0, false
 		}
 		return unicodeCILiteralCollation, true
 	default:
 		return 0, false
 	}
+}
+
+func resolveLikeBindingNodeID(relPos int32, bindCtx *BindContext, builder *QueryBuilder) (int32, bool) {
+	for c := bindCtx; c != nil; c = c.parent {
+		if binding := c.bindingByTag[relPos]; binding != nil &&
+			binding.nodeId >= 0 && int(binding.nodeId) < len(builder.qry.Nodes) {
+			return binding.nodeId, true
+		}
+	}
+	if id, ok := builder.tag2NodeID[relPos]; ok && id >= 0 && int(id) < len(builder.qry.Nodes) {
+		return id, true
+	}
+	return 0, false
+}
+
+func likeNodeBindCtx(builder *QueryBuilder, nodeID int32) *BindContext {
+	if builder == nil || nodeID < 0 || int(nodeID) >= len(builder.ctxByNode) {
+		return nil
+	}
+	return builder.ctxByNode[nodeID]
+}
+
+func resolveLikeNodeOutputCollation(
+	ctx context.Context,
+	nodeID, relPos, colPos int32,
+	base stringCollation,
+	builder *QueryBuilder,
+	visited map[[2]int32]bool,
+) (stringCollation, bool, bool) {
+	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) || colPos < 0 {
+		return base, true, false
+	}
+	node := builder.qry.Nodes[nodeID]
+	if node == nil {
+		return base, true, false
+	}
+	adopt := func(src *Expr, srcCtx *BindContext) (stringCollation, bool, bool) {
+		cand, ok, changed := resolveLikeExprCollation(ctx, src, srcCtx, builder, visited)
+		if !ok {
+			return base, true, false
+		}
+		if changed {
+			if cand.hasConflict() || (cand.identity == types.EnumCollationLegacy && cand.rank > base.rank) {
+				return cand, true, true
+			}
+			return stringCollation{identity: cand.identity, rank: base.rank}, true, true
+		}
+		if src.GetV() == nil && cand.identity == types.EnumCollationLegacy && cand.rank > base.rank {
+			return cand, true, true
+		}
+		return base, true, false
+	}
+
+	switch node.NodeType {
+	case plan.Node_TABLE_SCAN:
+		if id, ok := resolveLikeTableCollation(ctx, node.TableDef, colPos); ok {
+			return stringCollation{identity: id, rank: base.rank}, true, true
+		}
+		return base, true, false
+	case plan.Node_PROJECT:
+		if int(colPos) < len(node.ProjectList) {
+			return adopt(node.ProjectList[colPos], likeNodeBindCtx(builder, nodeID))
+		}
+	case plan.Node_AGG:
+		if len(node.BindingTags) >= 1 && node.BindingTags[0] == relPos && int(colPos) < len(node.GroupBy) {
+			return adopt(node.GroupBy[colPos], likeNodeBindCtx(builder, nodeID))
+		}
+		if len(node.BindingTags) >= 2 && node.BindingTags[1] == relPos && int(colPos) < len(node.AggList) {
+			return adopt(node.AggList[colPos], likeNodeBindCtx(builder, nodeID))
+		}
+	case plan.Node_WINDOW:
+		if int(colPos) < len(node.WinSpecList) {
+			if w := node.WinSpecList[colPos].GetW(); w != nil && w.WindowFunc != nil {
+				return adopt(w.WindowFunc, likeNodeBindCtx(builder, nodeID))
+			}
+		}
+	case plan.Node_SINK_SCAN:
+		if len(node.SourceStep) > 0 {
+			step := node.SourceStep[0]
+			if step >= 0 && int(step) < len(builder.qry.Steps) {
+				sinkID := builder.qry.Steps[step]
+				if sinkID >= 0 && int(sinkID) < len(builder.qry.Nodes) {
+					if sink := builder.qry.Nodes[sinkID]; sink != nil && len(sink.Children) == 1 {
+						childID := sink.Children[0]
+						childTag := int32(-1)
+						if childID >= 0 && int(childID) < len(builder.qry.Nodes) && len(builder.qry.Nodes[childID].BindingTags) > 0 {
+							childTag = builder.qry.Nodes[childID].BindingTags[0]
+						}
+						return resolveLikeNodeOutputCollation(ctx, childID, childTag, colPos, base, builder, visited)
+					}
+				}
+			}
+		}
+	case plan.Node_UNION, plan.Node_UNION_ALL,
+		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
+		plan.Node_MINUS, plan.Node_MINUS_ALL:
+		var acc stringCollationAccumulator
+		anyEnriched := false
+		for _, childID := range node.Children {
+			childTag := int32(-1)
+			if childID >= 0 && int(childID) < len(builder.qry.Nodes) && len(builder.qry.Nodes[childID].BindingTags) > 0 {
+				childTag = builder.qry.Nodes[childID].BindingTags[0]
+			}
+			cand, ok, changed := resolveLikeNodeOutputCollation(ctx, childID, childTag, colPos, base, builder, visited)
+			if ok {
+				acc.add(cand)
+				anyEnriched = anyEnriched || changed
+			}
+		}
+		if anyEnriched && acc.hasAny {
+			res := acc.result()
+			if res.hasConflict() || res.identity != base.identity || res.rank != base.rank {
+				return res, true, true
+			}
+		}
+		return base, true, false
+	default:
+		if node.TableDef != nil {
+			if id, ok := resolveLikeTableCollation(ctx, node.TableDef, colPos); ok {
+				return stringCollation{identity: id, rank: base.rank}, true, true
+			}
+		}
+		if subCtx := likeNodeBindCtx(builder, nodeID); subCtx != nil && int(colPos) < len(subCtx.projects) {
+			return adopt(subCtx.projects[colPos], subCtx)
+		}
+	}
+	return base, true, false
+}
+
+func resolveLikeExprCollation(
+	ctx context.Context,
+	expr *Expr,
+	bindCtx *BindContext,
+	builder *QueryBuilder,
+	visited map[[2]int32]bool,
+) (stringCollation, bool, bool) {
+	base, ok := expressionStringCollation(expr)
+	if !ok {
+		return stringCollation{}, false, false
+	}
+	if isNullLiteralExpr(expr) || base.rank == 0 || base.rank == 1 ||
+		base.identity != types.EnumCollationLegacy || hasExplicitUTF8MB4Bin(&expr.Typ) {
+		return base, true, false
+	}
+
+	if col := expr.GetCol(); col != nil {
+		return resolveLikeColOrCorr(ctx, col.RelPos, col.ColPos, base, bindCtx, builder, visited)
+	}
+	if corr := expr.GetCorr(); corr != nil {
+		return resolveLikeColOrCorr(ctx, corr.RelPos, corr.ColPos, base, bindCtx, builder, visited)
+	}
+	if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 {
+		if subCtx := likeNodeBindCtx(builder, sub.NodeId); subCtx != nil && len(subCtx.projects) == 1 {
+			cand, ok, changed := resolveLikeExprCollation(ctx, subCtx.projects[0], subCtx, builder, visited)
+			if ok && changed {
+				return cand, true, true
+			}
+		}
+		return base, true, false
+	}
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		fnName := strings.ToLower(fn.Func.ObjName)
+		if fnName == "cast" && !fn.SyntaxExplicitCast && len(fn.Args) == 2 && types.T(expr.Typ.Id).IsMySQLString() {
+			if isNullLiteralExpr(fn.Args[0]) {
+				return stringCollation{rank: 6}, true, true
+			}
+			if isCharacterPlanOID(types.T(fn.Args[0].Typ.Id)) {
+				return resolveLikeExprCollation(ctx, fn.Args[0], bindCtx, builder, visited)
+			}
+		}
+		indexes := stringResultValueIndexes(fnName, len(fn.Args))
+		if len(indexes) == 0 {
+			return base, true, false
+		}
+		var acc stringCollationAccumulator
+		anyEnriched := false
+		for _, idx := range indexes {
+			if idx < 0 || idx >= len(fn.Args) {
+				continue
+			}
+			cand, ok, changed := resolveLikeExprCollation(ctx, fn.Args[idx], bindCtx, builder, visited)
+			if ok {
+				acc.add(cand)
+				anyEnriched = anyEnriched || changed
+			}
+		}
+		if anyEnriched && acc.hasAny {
+			res := acc.result()
+			if res.hasConflict() || res.identity != base.identity || res.rank != base.rank {
+				return res, true, true
+			}
+		}
+	}
+	return base, true, false
+}
+
+func resolveLikeColOrCorr(
+	ctx context.Context,
+	relPos, colPos int32,
+	base stringCollation,
+	bindCtx *BindContext,
+	builder *QueryBuilder,
+	visited map[[2]int32]bool,
+) (stringCollation, bool, bool) {
+	nodeID, ok := resolveLikeBindingNodeID(relPos, bindCtx, builder)
+	if !ok {
+		return base, true, false
+	}
+	if visited == nil {
+		visited = make(map[[2]int32]bool)
+	}
+	key := [2]int32{relPos, colPos}
+	if visited[key] {
+		return base, true, false
+	}
+	visited[key] = true
+	defer delete(visited, key)
+	return resolveLikeNodeOutputCollation(ctx, nodeID, relPos, colPos, base, builder, visited)
 }

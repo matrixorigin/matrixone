@@ -2235,6 +2235,78 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 							require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM r22_set_a INTERSECT SELECT c FROM r22_set_b) t"))
 							require.Equal(t, 1, queryInt("SELECT COUNT(*) FROM (SELECT c FROM r22_set_a EXCEPT SELECT c FROM r22_set_b) t"))
 						})
+
+						// R23-H1: inherited 0900 LIKE provenance across derived tables, CTEs, and collation-preserving functions.
+						t.Run("R23_inherited_like_provenance_wire", func(t *testing.T) {
+							exec("CREATE TABLE r23_like (" +
+								"id INT PRIMARY KEY, " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+								"p VARCHAR(12), " +
+								"b VARCHAR(12) COLLATE utf8mb4_bin" +
+								") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("INSERT INTO r23_like VALUES (1, 'A', 'a', 'a'), (2, 'a', 'a', 'a')")
+
+							// Direct controls
+							require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE p ORDER BY id"))
+							require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM r23_like WHERE p LIKE v ORDER BY id"))
+							require.Empty(t, queryIntList("SELECT id FROM r23_like WHERE v NOT LIKE p ESCAPE '!' ORDER BY id"))
+
+							// Derived table (both operand orders + NOT LIKE ESCAPE + nested)
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id"))
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE d.p LIKE t.v ORDER BY t.id"))
+							require.Empty(t, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v NOT LIKE d.p ESCAPE '!' ORDER BY t.id"))
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM (SELECT id, p FROM r23_like) d1) d2 ON t.id = d2.id WHERE t.v LIKE d2.p ORDER BY t.id"))
+
+							// CTE (both operand orders + NOT LIKE ESCAPE)
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE t.v LIKE c.p ORDER BY t.id"))
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE c.p LIKE t.v ORDER BY t.id"))
+							require.Empty(t, queryIntList(
+								"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE t.v NOT LIKE c.p ESCAPE '!' ORDER BY t.id"))
+
+							// Computed string functions (both operand orders + NOT LIKE ESCAPE + over derived)
+							require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE CONCAT(p, '') ORDER BY id"))
+							require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM r23_like WHERE CONCAT(p, '') LIKE v ORDER BY id"))
+							require.Empty(t, queryIntList("SELECT id FROM r23_like WHERE v NOT LIKE CONCAT(p, '') ESCAPE '!' ORDER BY id"))
+							require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE LOWER(p) ORDER BY id"))
+							require.Equal(t, []int{1, 2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE COALESCE(NULL, p) ORDER BY id"))
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE CONCAT(d.p, '') ORDER BY t.id"))
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"SELECT t.id FROM r23_like t CROSS JOIN (SELECT 'a' AS s) d WHERE t.v LIKE d.s ORDER BY t.id"))
+
+							// True-bin controls (direct, derived, CTE, computed, reversed, explicit COLLATE override)
+							require.Equal(t, []int{2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE b ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, b FROM r23_like) d ON t.id = d.id WHERE t.v LIKE d.b ORDER BY t.id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, b FROM r23_like) d ON t.id = d.id WHERE d.b LIKE t.v ORDER BY t.id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE t.v LIKE c.b ORDER BY t.id"))
+							require.Equal(t, []int{2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE CONCAT(b, '') ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList("SELECT id FROM r23_like WHERE CONCAT(b, '') LIKE v ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE LEFT(CONCAT(p, b), 1) ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList("SELECT id FROM r23_like WHERE v LIKE COALESCE(NULL, b) ORDER BY id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE (d.p COLLATE utf8mb4_bin) ORDER BY t.id"))
+
+							// Inherited utf8mb4_0900_as_cs keeps accent/case-sensitive LIKE across derived/computed patterns.
+							exec("CREATE TABLE r23_like_ascs (" +
+								"id INT PRIMARY KEY, " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_as_cs, " +
+								"p VARCHAR(12)" +
+								") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs")
+							exec("INSERT INTO r23_like_ascs VALUES (1, 'A', 'a'), (2, 'a', 'a'), (3, 'á', 'a')")
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT t.id FROM r23_like_ascs t JOIN (SELECT id, p FROM r23_like_ascs) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"SELECT id FROM r23_like_ascs WHERE v LIKE CONCAT(p, '') ORDER BY id"))
+						})
 					})
 				})
 			})

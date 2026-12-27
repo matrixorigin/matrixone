@@ -1567,12 +1567,12 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		}
 		var enriched []*Expr
 		for i, op := range operands {
-			if id, ok := effectiveLikeTableColumnCollation(ctx, op, bindCtx, builder); ok {
+			if col, ok := effectiveLikeExprCollation(ctx, op, bindCtx, builder); ok {
 				if enriched == nil {
 					enriched = append([]*Expr(nil), operands...)
 				}
 				copied := *op
-				copied.Typ.EnumEncoding = id
+				col.apply(&copied.Typ)
 				enriched[i] = &copied
 			}
 		}

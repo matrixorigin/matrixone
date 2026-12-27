@@ -4594,3 +4594,245 @@ func TestR22DualReviewClosures(t *testing.T) {
 		}
 	})
 }
+
+func TestR23InheritedLikeProvenance(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	registerDDL := func(tableName, ddl string, tblID uint64) *planpb.TableDef {
+		t.Helper()
+		p, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := p.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		td.DbId = 70
+		td.TableType = catalog.SystemOrdinaryRel
+		td.Name2ColIndex = make(map[string]int32, len(td.Cols))
+		for i, col := range td.Cols {
+			if col.Primary {
+				col.Typ.NotNullable = true
+			}
+			td.Name2ColIndex[col.Name] = int32(i)
+		}
+		mock.ctxt.objects[tableName] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: tableName}
+		mock.ctxt.tables[tableName] = td
+		return td
+	}
+
+	likeMatchersInPlan := func(p *planpb.Plan) []string {
+		var found []string
+		seen := make(map[string]bool)
+		add := func(m string) {
+			if !seen[m] {
+				seen[m] = true
+				found = append(found, m)
+			}
+		}
+		var walk func(*planpb.Expr)
+		walk = func(e *planpb.Expr) {
+			if e == nil {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.Func != nil {
+					switch fn.Func.ObjName {
+					case "like", "_uca0900_ai_ci_like":
+						add(fn.Func.ObjName)
+					case "_unicode_ci_like":
+						if len(fn.Args) == 4 && fn.Args[3].GetLit() != nil && fn.Args[3].GetLit().GetBval() {
+							add("_unicode_ci_like:as_cs")
+						} else {
+							add("_unicode_ci_like:uni")
+						}
+					}
+				}
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+			if list := e.GetList(); list != nil {
+				for _, item := range list.List {
+					walk(item)
+				}
+			}
+		}
+		for _, n := range p.GetQuery().GetNodes() {
+			for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.OnList} {
+				for _, e := range list {
+					walk(e)
+				}
+			}
+		}
+		return found
+	}
+
+	r23TD := registerDDL("r23_like",
+		"CREATE TABLE r23_like ("+
+			"id INT PRIMARY KEY, "+
+			"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, "+
+			"p VARCHAR(12), "+
+			"b VARCHAR(12) COLLATE utf8mb4_bin, "+
+			"u VARCHAR(12) COLLATE utf8mb4_unicode_ci"+
+			") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+		9231)
+
+	registerDDL("r23_like_ascs",
+		"CREATE TABLE r23_like_ascs ("+
+			"id INT PRIMARY KEY, "+
+			"v VARCHAR(12) COLLATE utf8mb4_0900_as_cs, "+
+			"p VARCHAR(12), "+
+			"b VARCHAR(12) COLLATE utf8mb4_bin"+
+			") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs",
+		9232)
+
+	registerDDL("r23_like_uni",
+		"CREATE TABLE r23_like_uni ("+
+			"pk VARCHAR(12) PRIMARY KEY, "+
+			"v VARCHAR(12) COLLATE utf8mb4_unicode_ci, "+
+			"p VARCHAR(12), "+
+			"b VARCHAR(12) COLLATE utf8mb4_bin"+
+			") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+		9233)
+
+	t.Run("derived_cte_computed_0900_ai_ci", func(t *testing.T) {
+		for _, sql := range []string{
+			// Direct baseline controls
+			"SELECT id FROM r23_like WHERE v LIKE p ORDER BY id",
+			"SELECT id FROM r23_like WHERE p LIKE v ORDER BY id",
+			"SELECT id FROM r23_like WHERE v NOT LIKE p ESCAPE '!' ORDER BY id",
+			// Derived tables (both operand orders, nested, DISTINCT, AGG, WINDOW, UNION ALL)
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE d.p LIKE t.v ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v NOT LIKE d.p ESCAPE '!' ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM (SELECT id, p FROM r23_like) d1) d2 ON t.id = d2.id WHERE t.v LIKE d2.p ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT DISTINCT id, p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, MAX(p) AS p FROM r23_like GROUP BY id) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT p FROM r23_like GROUP BY p) d ON t.v LIKE d.p ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, FIRST_VALUE(p) OVER (ORDER BY id) AS p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN ((SELECT id, p FROM r23_like) UNION ALL (SELECT id, p FROM r23_like)) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id",
+			// CTE (both operand orders + NOT LIKE ESCAPE)
+			"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE t.v LIKE c.p ORDER BY t.id",
+			"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE c.p LIKE t.v ORDER BY t.id",
+			"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE t.v NOT LIKE c.p ESCAPE '!' ORDER BY t.id",
+			// Scalar subquery
+			"SELECT t.id FROM r23_like t WHERE t.v LIKE (SELECT p FROM r23_like r2 WHERE r2.id = t.id) ORDER BY t.id",
+			// Computed string functions (both operand orders + NOT LIKE ESCAPE + over derived)
+			"SELECT id FROM r23_like WHERE v LIKE CONCAT(p, '') ORDER BY id",
+			"SELECT id FROM r23_like WHERE CONCAT(p, '') LIKE v ORDER BY id",
+			"SELECT id FROM r23_like WHERE v NOT LIKE CONCAT(p, '') ESCAPE '!' ORDER BY id",
+			"SELECT id FROM r23_like WHERE v LIKE LOWER(p) ORDER BY id",
+			"SELECT id FROM r23_like WHERE v LIKE COALESCE(NULL, p) ORDER BY id",
+			"SELECT id FROM r23_like WHERE v LIKE IFNULL(NULL, p) ORDER BY id",
+			"SELECT id FROM r23_like WHERE v LIKE IF(1, p, NULL) ORDER BY id",
+			"SELECT id FROM r23_like WHERE CONCAT(p, '') LIKE 'a' ORDER BY id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE CONCAT(d.p, '') ORDER BY t.id",
+			// Derived plain literal (single & nested) does not fabricate binary precedence
+			"SELECT t.id FROM r23_like t CROSS JOIN (SELECT 'a' AS s) d WHERE t.v LIKE d.s ORDER BY t.id",
+			"SELECT t.id FROM r23_like t CROSS JOIN (SELECT s FROM (SELECT 'a' AS s) d1) d2 WHERE t.v LIKE d2.s ORDER BY t.id",
+			// Explicit UCA override beats derived binary column
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, b FROM r23_like) d ON t.id = d.id WHERE t.v LIKE (d.b COLLATE utf8mb4_0900_ai_ci) ORDER BY t.id",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, []string{"_uca0900_ai_ci_like"}, likeMatchersInPlan(p), sql)
+		}
+	})
+
+	t.Run("true_bin_and_conflict_controls", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT id FROM r23_like WHERE v LIKE b ORDER BY id",
+			"SELECT id FROM r23_like WHERE p LIKE b ORDER BY id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, b FROM r23_like) d ON t.id = d.id WHERE t.v LIKE d.b ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, b FROM r23_like) d ON t.id = d.id WHERE d.b LIKE t.v ORDER BY t.id",
+			"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE t.v LIKE c.b ORDER BY t.id",
+			"WITH c AS (SELECT id, p, b FROM r23_like) SELECT t.id FROM r23_like t JOIN c ON t.id = c.id WHERE c.b LIKE t.v ORDER BY t.id",
+			"SELECT id FROM r23_like WHERE v LIKE CONCAT(b, '') ORDER BY id",
+			"SELECT id FROM r23_like WHERE CONCAT(b, '') LIKE v ORDER BY id",
+			"SELECT id FROM r23_like WHERE v LIKE CONCAT(p, b) ORDER BY id",
+			"SELECT id FROM r23_like WHERE v LIKE COALESCE(NULL, b) ORDER BY id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, 'a' COLLATE utf8mb4_bin AS b FROM r23_like) d ON t.id = d.id WHERE t.v LIKE d.b ORDER BY t.id",
+			"SELECT t.id FROM r23_like t JOIN (SELECT id, p FROM r23_like) d ON t.id = d.id WHERE t.v LIKE (d.p COLLATE utf8mb4_bin) ORDER BY t.id",
+			"SELECT id FROM r23_like WHERE v LIKE (CONCAT(p, '') COLLATE utf8mb4_bin) ORDER BY id",
+			"SELECT t.id FROM r23_like t JOIN ((SELECT id, p FROM r23_like) UNION ALL (SELECT id, b FROM r23_like)) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, []string{"like"}, likeMatchersInPlan(p), sql)
+		}
+
+		// Incompatible implicit UCA mix inside CONCAT raises 1267.
+		_, err := buildSingleStmt(mock, t, "SELECT id FROM r23_like WHERE v LIKE CONCAT(p, u)")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Illegal mix of collations")
+	})
+
+	t.Run("as_cs_and_unicode_ci_table_defaults_and_raw_key", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT t.id FROM r23_like_ascs t JOIN (SELECT id, p FROM r23_like_ascs) d ON t.id = d.id WHERE t.v LIKE d.p ORDER BY t.id",
+			"SELECT id FROM r23_like_ascs WHERE v LIKE CONCAT(p, '') ORDER BY id",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, []string{"_unicode_ci_like:as_cs"}, likeMatchersInPlan(p), sql)
+		}
+
+		for _, sql := range []string{
+			"SELECT t.pk FROM r23_like_uni t JOIN (SELECT pk, p FROM r23_like_uni) d ON t.pk = d.pk WHERE t.v LIKE d.p",
+			"SELECT pk FROM r23_like_uni WHERE v LIKE CONCAT(p, '')",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, []string{"_unicode_ci_like:uni"}, likeMatchersInPlan(p), sql)
+		}
+
+		// Raw-key PK on utf8mb4_unicode_ci table stays raw (hasRawTextKey protection).
+		pRaw, err := buildSingleStmt(mock, t, "SELECT pk FROM r23_like_uni WHERE v LIKE pk")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pRaw)
+		require.Equal(t, []string{"like"}, likeMatchersInPlan(pRaw))
+	})
+
+	t.Run("sink_scan_and_cycle_guard_unit", func(t *testing.T) {
+		builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, false)
+		colTyp := planpb.Type{Id: int32(types.T_varchar), Width: 12}
+		builder.qry.Nodes = []*planpb.Node{
+			{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, TableDef: r23TD, BindingTags: []int32{10}},
+			{NodeId: 1, NodeType: planpb.Node_PROJECT, Children: []int32{0}, BindingTags: []int32{11}, ProjectList: []*planpb.Expr{
+				{Typ: colTyp, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 10, ColPos: 2}}},
+			}},
+			{NodeId: 2, NodeType: planpb.Node_SINK, Children: []int32{1}},
+			{NodeId: 3, NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0}, BindingTags: []int32{12}},
+			{NodeId: 4, NodeType: planpb.Node_PROJECT, BindingTags: []int32{13}, ProjectList: []*planpb.Expr{
+				{Typ: colTyp, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 13, ColPos: 0}}},
+			}},
+		}
+		builder.qry.Steps = []int32{2}
+		builder.tag2NodeID = map[int32]int32{10: 0, 11: 1, 12: 3, 13: 4}
+
+		subjectV := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 12, EnumEncoding: uca0900AICollation},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 10, ColPos: 1}},
+		}
+
+		// SINK_SCAN resolves inherited utf8mb4_0900_ai_ci through SINK -> PROJECT -> TABLE_SCAN.
+		sinkRef := &planpb.Expr{Typ: colTyp, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 12, ColPos: 0}}}
+		outSink, err := rewriteEnumTextComparison(t.Context(), "like", []*planpb.Expr{subjectV, sinkRef}, nil, builder)
+		require.NoError(t, err)
+		require.Equal(t, uca0900AICollation, outSink[0].Typ.EnumEncoding)
+
+		// Correlated ref resolves identically through tag2NodeID.
+		corrRef := &planpb.Expr{Typ: colTyp, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 2}}}
+		outCorr, err := rewriteEnumTextComparison(t.Context(), "like", []*planpb.Expr{subjectV, corrRef}, nil, builder)
+		require.NoError(t, err)
+		require.Equal(t, uca0900AICollation, outCorr[0].Typ.EnumEncoding)
+
+		// Self-referential cycle terminates cleanly without panicking or fabricating UCA.
+		cycleRef := &planpb.Expr{Typ: colTyp, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 13, ColPos: 0}}}
+		outCycle, err := rewriteEnumTextComparison(t.Context(), "like", []*planpb.Expr{subjectV, cycleRef}, nil, builder)
+		require.NoError(t, err)
+		require.Equal(t, uint32(0), outCycle[0].Typ.EnumEncoding)
+	})
+}
