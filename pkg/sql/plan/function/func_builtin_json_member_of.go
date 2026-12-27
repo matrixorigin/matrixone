@@ -92,7 +92,7 @@ func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapp
 			if binaryDoc {
 				return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
 			}
-			return moerr.NewInvalidTypeForJSON(proc.Ctx, 2, "member of")
+			return moerr.NewInvalidTypeForJSONParam(proc.Ctx, 2, "member of")
 		}
 		doc, null, err := right.documentAt(row, proc, 2, "member of")
 		if err != nil {

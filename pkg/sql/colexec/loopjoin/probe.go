@@ -17,6 +17,7 @@ package loopjoin
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -401,6 +402,18 @@ func (ctr *container) probe(
 		ctr.joinBat, ctr.cfs = colexec.NewJoinBatch(inbat, proc.Mp())
 	}
 
+	startRow := ctr.probeIdx
+	var marks []markProbeSlot
+	if ap.JoinType == plan.Node_MARK {
+		marks, err = ctr.indexMarkProbe(ap, proc, mpbat)
+		if err != nil {
+			return err
+		}
+		if marks != nil {
+			defer mpool.FreeSlice(proc.Mp(), marks)
+		}
+	}
+
 	rowCountIncrease := 0
 	for i := ctr.probeIdx; i < inbat.RowCount(); i++ {
 		if err, canceled := vm.CancelCheck(proc); canceled {
@@ -413,10 +426,25 @@ func (ctr *container) probe(
 
 		switch ap.JoinType {
 		case plan.Node_MARK:
-			matches, _, _, hasNull, scanErr := ctr.scanProbeMatches(
-				ap, proc, inbat, i, mpbat, 1)
-			if scanErr != nil {
-				return scanErr
+			var matched, unknown bool
+			if marks != nil {
+				offset := i - startRow
+				// marks has an extra slot for one-based group IDs.
+				// Yield even if a few bytes remain. Scanning the next
+				// row would cache its result and prevent indexing the
+				// next window.
+				if offset == len(marks)-1 {
+					ctr.yieldProbe(result, rowCountIncrease, i, 0, 0, false)
+					return nil
+				}
+				matched = marks[marks[offset].group].found
+			} else {
+				matches, _, _, hasNull, scanErr := ctr.scanProbeMatches(
+					ap, proc, inbat, i, mpbat, 1)
+				if scanErr != nil {
+					return scanErr
+				}
+				matched, unknown = matches > 0, matches == 0 && hasNull
 			}
 			rowBytes := ctr.unmatchedRowBytes(ap, inbat, i)
 			if !ctr.canAppendRow(rowCountIncrease, ctr.resBat.Size(), rowBytes) {
@@ -424,7 +452,7 @@ func (ctr *container) probe(
 				return nil
 			}
 			if err = ctr.appendMarkRow(
-				ap, proc, inbat, i, matches > 0, matches == 0 && hasNull); err != nil {
+				ap, proc, inbat, i, matched, unknown); err != nil {
 				return err
 			}
 			rowCountIncrease++

@@ -99,9 +99,23 @@ func (builder *QueryBuilder) buildJSONTable(tbl *tree.TableFunction, ctx *BindCo
 				if typ, err = getTypeFromAst(builder.GetContext(), column.Type); err != nil {
 					return nil, err
 				}
-				if types.T(typ.Id) == types.T_bool {
+				switch types.T(typ.Id) {
+				case types.T_bool:
 					// MySQL BOOL is TINYINT(1): JSON_TABLE stores numbers in it.
 					typ = plan.Type{Id: int32(types.T_int8), Width: 1, Scale: -1}
+				case types.T_bit:
+					// The grammar uses zero for an omitted width and
+					// DefaultDisplayWidth for an explicit BIT(0).
+					switch {
+					case typ.Width == 0:
+						typ.Width = 1
+					case typ.Width == tree.DefaultDisplayWidth:
+						return nil, moerr.NewJSONTableError(builder.GetContext(), moerr.ER_INVALID_FIELD_SIZE,
+							fmt.Sprintf("Invalid size for column '%s'.", column.Name))
+					case typ.Width < 0 || typ.Width > types.MaxBitLen:
+						return nil, moerr.NewJSONTableError(builder.GetContext(), moerr.ER_TOO_BIG_DISPLAYWIDTH,
+							fmt.Sprintf("Display width out of range for column '%s' (max = %d)", column.Name, types.MaxBitLen))
+					}
 				}
 				if !jsontable.SupportedType(types.T(typ.Id)) {
 					return nil, moerr.NewNotSupportedf(builder.GetContext(), "JSON_TABLE column type %s", types.T(typ.Id).String())

@@ -210,19 +210,21 @@ views
 desc key_column_usage;
 Field    Type    Null    Key    Default    Extra    Comment
 constraint_catalog    VARCHAR(3)    NO        null        
-constraint_schema    VARCHAR(5000)    NO        null        
+constraint_schema    VARCHAR(5000)    YES        null        
 constraint_name    VARCHAR(5000)    NO        null        
 table_catalog    VARCHAR(3)    NO        null        
-table_schema    VARCHAR(5000)    NO        null        
-table_name    VARCHAR(5000)    NO        null        
+table_schema    VARCHAR(5000)    YES        null        
+table_name    VARCHAR(5000)    YES        null        
 column_name    VARCHAR(256)    NO        null        
 ordinal_position    BIGINT(0)    NO        null        
-position_in_unique_constraint    BIGINT(0)    NO        null        
-referenced_table_schema    VARCHAR(5000)    NO        null        
-referenced_table_name    VARCHAR(5000)    NO        null        
-referenced_column_name    VARCHAR(256)    NO        null        
-select table_name, column_name from key_column_usage limit 2;
+position_in_unique_constraint    BIGINT(0)    YES        null        
+referenced_table_schema    VARCHAR(5000)    YES        null        
+referenced_table_name    VARCHAR(5000)    YES        null        
+referenced_column_name    VARCHAR(256)    YES        null        
+select table_name, column_name from key_column_usage where table_schema = 'mo_catalog' and table_name = 'mo_account' order by ordinal_position,column_name,constraint_name limit 2;
 table_name    column_name
+mo_account    account_id
+mo_account    account_name
 desc columns;
 Field    Type    Null    Key    Default    Extra    Comment
 table_catalog    VARCHAR(3)    NO        null        
