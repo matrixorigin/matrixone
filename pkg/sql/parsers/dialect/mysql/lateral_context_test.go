@@ -1080,5 +1080,259 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 				})
 			}
 		})
+
+		t.Run("typecast_set_preserves_join_on_and_oj_lateral", func(t *testing.T) {
+			assertLateralDerivedSelect := func(t *testing.T, tables tree.TableExprs) {
+				t.Helper()
+				var find func(tree.TableExpr) *tree.AliasedTableExpr
+				find = func(expr tree.TableExpr) *tree.AliasedTableExpr {
+					switch n := expr.(type) {
+					case *tree.AliasedTableExpr:
+						if n.Lateral {
+							return n
+						}
+						return find(n.Expr)
+					case *tree.JoinTableExpr:
+						if a := find(n.Left); a != nil {
+							return a
+						}
+						return find(n.Right)
+					case *tree.ParenTableExpr:
+						return find(n.Expr)
+					}
+					return nil
+				}
+				var found *tree.AliasedTableExpr
+				for _, tbl := range tables {
+					if a := find(tbl); a != nil {
+						found = a
+						break
+					}
+				}
+				require.NotNil(t, found, "expected AliasedTableExpr with Lateral=true")
+				innerExpr := found.Expr
+				for p, ok := innerExpr.(*tree.ParenTableExpr); ok; p, ok = innerExpr.(*tree.ParenTableExpr) {
+					innerExpr = p.Expr
+				}
+				_, isTableFunc := innerExpr.(*tree.TableFunction)
+				require.False(t, isTableFunc, "expected derived table, not *tree.TableFunction")
+				_, isSel := innerExpr.(*tree.Select)
+				require.True(t, isSel, "expected *tree.Select inside Lateral, got %T", innerExpr)
+			}
+
+			for _, tc := range []struct {
+				name string
+				sql  string
+			}{
+				{
+					name: "oj_using_single_paren",
+					sql:  "select 1 from p join q on null::set('a') is null, {oj r join s using(k)}, lateral (select 7) x",
+				},
+				{
+					name: "oj_using_double_paren",
+					sql:  "select 1 from p join q on null::set('a') is null, {oj r join s using(k)}, lateral ((select 7)) x",
+				},
+				{
+					name: "oj_left_join_using_single_paren",
+					sql:  "select 1 from p join q on null::set('a') is null, {oj r left join s using(k)}, lateral (select 7) x",
+				},
+				{
+					name: "oj_left_join_using_double_paren",
+					sql:  "select 1 from p join q on null::set('a') is null, {oj r left join s using(k)}, lateral ((select 7)) x",
+				},
+				{
+					name: "self_contained_oj_single_paren",
+					sql:  "select x.z from (select 1 as u) p join (select 2 as v) q on null::set('a') is null, {oj (select 1 as k) r left join (select 1 as k) s using(k)}, lateral (select p.u as z) x",
+				},
+				{
+					name: "self_contained_oj_double_paren",
+					sql:  "select x.z from (select 1 as u) p join (select 2 as v) q on null::set('a') is null, {oj (select 1 as k) r left join (select 1 as k) s using(k)}, lateral ((select p.u as z)) x",
+				},
+				{
+					name: "direct_comma_lateral_single_paren",
+					sql:  "select 1 from p join q on null::set('a') is null, lateral (select 7) x",
+				},
+				{
+					name: "direct_comma_lateral_double_paren",
+					sql:  "select 1 from p join q on null::set('a') is null, lateral ((select 7)) x",
+				},
+				{
+					name: "direct_join_lateral_single_paren",
+					sql:  "select 1 from p join q on null::set('a') is null join lateral (select 7) x on true",
+				},
+				{
+					name: "direct_join_lateral_double_paren",
+					sql:  "select 1 from p join q on null::set('a') is null join lateral ((select 7)) x on true",
+				},
+				{
+					name: "inside_oj_lateral",
+					sql:  "select 1 from p join q on null::set('a') is null, {oj lateral (select 7) x}",
+				},
+				{
+					name: "sibling_typecast_binary_oj_lateral",
+					sql:  "select 1 from p join q on null::binary is null, {oj r join s using(k)}, lateral ((select 7)) x",
+				},
+				{
+					name: "sibling_typecast_enum_oj_lateral",
+					sql:  "select 1 from p join q on null::enum('a') is null, {oj r join s using(k)}, lateral ((select 7)) x",
+				},
+				{
+					name: "sibling_typecast_json_oj_lateral",
+					sql:  "select 1 from p join q on null::json is null, {oj r join s using(k)}, lateral ((select 7)) x",
+				},
+				{
+					name: "sibling_qualified_returning_do_oj_lateral",
+					sql:  "select 1 from p join q on p.returning = q.do, {oj r join s using(k)}, lateral ((select 7)) x",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					stmt, err := ParseOne(t.Context(), tc.sql, 1)
+					require.NoError(t, err, tc.sql)
+					defer stmt.Free()
+					sel, ok := stmt.(*tree.Select)
+					require.True(t, ok)
+					assertLateralDerivedSelect(t, sel.Select.(*tree.SelectClause).From.Tables)
+				})
+			}
+
+			t.Run("insert_select_typecast_set_oj_lateral_and_returning_udf", func(t *testing.T) {
+				const sql = "insert into dst select 1 from p join q on null::set('a') is null, {oj r left join s using(k)}, lateral ((select 7)) x returning 1, lateral((select 7))"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				ins := stmt.(*tree.Insert)
+				assertLateralDerivedSelect(t, ins.Rows.Select.(*tree.SelectClause).From.Tables)
+				require.Len(t, ins.Returning, 2)
+				fn, ok := ins.Returning[1].Expr.(*tree.FuncExpr)
+				require.True(t, ok)
+				require.Equal(t, "lateral", fn.FuncName.Compare())
+			})
+
+			t.Run("procedure_if_0_typecast_set_oj_lateral", func(t *testing.T) {
+				const sql = "begin if 0 then select 1 from p join q on null::set('a') is null, {oj r join s using(k)}, lateral (select 7) x; end if; select 7; end"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				cs := stmt.(*tree.CompoundStmt)
+				ifStmt := cs.Stmts[0].(*tree.IfStmt)
+				sel := ifStmt.Body[0].(*tree.Select)
+				assertLateralDerivedSelect(t, sel.Select.(*tree.SelectClause).From.Tables)
+			})
+
+			t.Run("while_typecast_set_do_merge_returning", func(t *testing.T) {
+				const sql = "begin while null::set('a') is null do case 1 when 1 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); end case; end while; select 7; end"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				cs := stmt.(*tree.CompoundStmt)
+				require.Equal(t, 1, checkMergeReturningFunc(t, cs.Stmts))
+			})
+
+			t.Run("dml_assignment_set_controls_preserve_legacy_lateral_udf", func(t *testing.T) {
+				t.Run("update_set", func(t *testing.T) {
+					stmt, err := ParseOne(t.Context(), "update p set k = 1, v = lateral((select 7))", 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					upd := stmt.(*tree.Update)
+					fn, ok := upd.Exprs[1].Expr.(*tree.FuncExpr)
+					require.True(t, ok)
+					require.Equal(t, "lateral", fn.FuncName.Compare())
+				})
+
+				t.Run("update_join_typecast_set_then_assign_set", func(t *testing.T) {
+					const sql = "update p join q on null::set('a') is null, lateral ((select 7 as z)) x set p.k = x.z, p.v = lateral((select 7))"
+					stmt, err := ParseOne(t.Context(), sql, 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					upd := stmt.(*tree.Update)
+					assertLateralDerivedSelect(t, upd.Tables)
+					fn, ok := upd.Exprs[1].Expr.(*tree.FuncExpr)
+					require.True(t, ok)
+					require.Equal(t, "lateral", fn.FuncName.Compare())
+				})
+
+				t.Run("update_set_from", func(t *testing.T) {
+					stmt, err := ParseOne(t.Context(), "update p set k = 1, v = lateral((select 7)) from q", 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					upd := stmt.(*tree.Update)
+					fn, ok := upd.Exprs[1].Expr.(*tree.FuncExpr)
+					require.True(t, ok)
+					require.Equal(t, "lateral", fn.FuncName.Compare())
+				})
+
+				t.Run("insert_odku", func(t *testing.T) {
+					stmt, err := ParseOne(t.Context(), "insert into p values (1, 2) on duplicate key update k = 1, v = lateral((select 7))", 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					ins := stmt.(*tree.Insert)
+					fn, ok := ins.OnDuplicateUpdate[1].Expr.(*tree.FuncExpr)
+					require.True(t, ok)
+					require.Equal(t, "lateral", fn.FuncName.Compare())
+				})
+
+				t.Run("insert_set", func(t *testing.T) {
+					stmt, err := ParseOne(t.Context(), "insert into p set k = 1, v = lateral((select 7))", 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					ins := stmt.(*tree.Insert)
+					vc := ins.Rows.Select.(*tree.ValuesClause)
+					fn, ok := vc.Rows[0][1].(*tree.FuncExpr)
+					require.True(t, ok)
+					require.Equal(t, "lateral", fn.FuncName.Compare())
+				})
+
+				t.Run("replace_set", func(t *testing.T) {
+					stmt, err := ParseOne(t.Context(), "replace into p set k = 1, v = lateral((select 7))", 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					rep := stmt.(*tree.Replace)
+					vc := rep.Rows.Select.(*tree.ValuesClause)
+					fn, ok := vc.Rows[0][1].(*tree.FuncExpr)
+					require.True(t, ok)
+					require.Equal(t, "lateral", fn.FuncName.Compare())
+				})
+			})
+		})
+
+		t.Run("merge_phase_state_transitions", func(t *testing.T) {
+			lexReturningPhases := func(sql string) []lateralMergePhase {
+				l := NewLexer(dialect.MYSQL, sql, 1)
+				var lval yySymType
+				var phases []lateralMergePhase
+				for {
+					tok := l.Lex(&lval)
+					if tok == 0 {
+						break
+					}
+					if tok == RETURNING {
+						phases = append(phases, l.lateralFrame.mergePhase)
+					}
+				}
+				return phases
+			}
+
+			got := lexReturningPhases(
+				"merge into returning using s as returning on returning.k = s.k " +
+					"when matched and returning.k = 1 then update set returning = 1, returning = 2 " +
+					"when not matched then insert (k) values (s.k) returning 1",
+			)
+			require.Equal(t, []lateralMergePhase{
+				lateralMergeBeforeAction, // target table name
+				lateralMergeBeforeAction, // source alias after AS
+				lateralMergeBeforeAction, // ON predicate ident
+				lateralMergeBeforeAction, // WHEN ... AND predicate ident
+				lateralMergeAction,       // first UPDATE SET lhs col
+				lateralMergeAction,       // comma UPDATE SET lhs col
+				lateralMergeNone,         // real DML RETURNING clause
+			}, got)
+
+			require.Equal(t, []lateralMergePhase{lateralMergeNone}, lexReturningPhases(
+				"merge into t using s on t.k = s.k when matched then update set t.k = s.k returning 1",
+			))
+			require.Equal(t, []lateralMergePhase{lateralMergeNone}, lexReturningPhases(
+				"merge into t using s on t.k = s.k when matched then delete returning 1",
+			))
+		})
 	})
 }

@@ -242,6 +242,18 @@ left join lateral (
      blocks (e.g., `WITH c AS (BEGIN SELECT 1; END)`) reset only the innermost
      frame (preserving `delim`) without clearing enclosing DML frames.
 
+## Revision 12 decisions
+
+* Guard `case SET:` in `advanceLateralContext` with `l.lastToken != TYPECAST`
+  so PostgreSQL-style `::SET(...)` casts inside `JOIN ON` expressions (e.g.,
+  `NULL::SET('a') IS NULL, {OJ r JOIN s USING(k)}, LATERAL (SELECT 7) x`)
+  preserve `lateralClauseJoinOn` instead of resetting to `lateralClauseExpr`
+  while assignment `SET` clauses (`UPDATE ... SET`, `INSERT ... SET`,
+  `REPLACE ... SET`, `MERGE ... UPDATE SET`) continue to enter expression mode.
+* Merge `upstream/4.2-dev` (`ce7464f024`) cleanly with double-`goyacc` parser
+  regeneration (`0/0` conflicts, byte-identical SHA-256) preserving `#36329`
+  `SHOW` metadata / `user_lock_option` and `#36186` `REPLACE`/FK rules.
+
 ## Cost and limits
 
 Each domain contains at most as many tuples as its left input. A range

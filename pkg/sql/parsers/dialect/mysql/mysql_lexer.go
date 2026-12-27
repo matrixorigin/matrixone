@@ -732,7 +732,11 @@ func (l *Lexer) advanceLateralContext(typ int) {
 		f.clause = lateralClauseExpr
 	case RETURNING:
 		l.advanceReturningContext()
-	case SELECT, WITH, WHERE, HAVING, LIMIT, SET, INTO, INTO_USER_VARIABLE,
+	case SET:
+		if l.lastToken != TYPECAST {
+			f.clause = lateralClauseExpr
+		}
+	case SELECT, WITH, WHERE, HAVING, LIMIT, INTO, INTO_USER_VARIABLE,
 		WINDOW, UNION, INTERSECT, EXCEPT, MINUS:
 		f.clause = lateralClauseExpr
 	default:

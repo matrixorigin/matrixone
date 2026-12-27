@@ -266,6 +266,31 @@ func TestLateralGuardMySQL(t *testing.T) {
 			require.Equal(t, []string{"7"}, got)
 		})
 
+		t.Run("typecast_set_oj_lateral_single_paren", func(t *testing.T) {
+			got, err := query(t, "select x.z from (select 1 as u) p join (select 2 as v) q on null::set('a') is null, {oj (select 1 as k) r left join (select 1 as k) s using(k)}, lateral (select p.u as z) x")
+			require.NoError(t, err)
+			require.Equal(t, []string{"1"}, got)
+		})
+
+		t.Run("typecast_set_oj_lateral_double_paren", func(t *testing.T) {
+			got, err := query(t, "select x.z from (select 1 as u) p join (select 2 as v) q on null::set('a') is null, {oj (select 1 as k) r left join (select 1 as k) s using(k)}, lateral ((select p.u as z)) x")
+			require.NoError(t, err)
+			require.Equal(t, []string{"1"}, got)
+		})
+
+		t.Run("typecast_binary_json_oj_lateral", func(t *testing.T) {
+			got, err := query(t, "select x.z from (select 1 as u) p join (select 2 as v) q on null::binary is null and null::json is null, {oj (select 1 as k) r left join (select 1 as k) s using(k)}, lateral ((select p.u as z)) x")
+			require.NoError(t, err)
+			require.Equal(t, []string{"1"}, got)
+		})
+
+		t.Run("procedure_typecast_set_oj_lateral", func(t *testing.T) {
+			exec("create procedure r12_set_oj() 'begin if 0 then select 1 from p join q on null::set(''a'') is null, {oj r join s using(k)}, lateral (select 7) x; end if; select 7; end'")
+			got, err := query(t, "call r12_set_oj()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
 		t.Run("like_0900_prepared_param", func(t *testing.T) {
 			exec("prepare lat_like from 'select q.id, x.m1 from qc q join lateral (select q.v like ? m1) x on true where q.id = 1'")
 			defer exec("deallocate prepare lat_like")
