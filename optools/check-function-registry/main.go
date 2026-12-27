@@ -232,7 +232,7 @@ func loadRegistry(ref string) (registry, error) {
 			if err != nil {
 				return registry{}, fmt.Errorf("%s: %w", ref, err)
 			}
-			// Runtime assignment is ordered. The last JSON_LENGTH entry wins.
+			// Historical trees can contain shadowed entries. Match their last assignment.
 			r.calls[fn] = calls
 		}
 	}
@@ -381,6 +381,17 @@ func (s *treeSource) resultExpr(e ast.Expr) ast.Expr {
 	switch fn := e.(type) {
 	case *ast.FuncLit:
 		if result := singleReturn(fn.Body); result != nil {
+			// A direct forwarding closure adds no binding rule. Hash the
+			// resolver itself, including its body and dependencies.
+			call, ok := result.(*ast.CallExpr)
+			if ok && len(call.Args) == 1 && !call.Ellipsis.IsValid() && len(fn.Type.Params.List) == 1 {
+				names := fn.Type.Params.List[0].Names
+				target, ok := call.Fun.(*ast.Ident)
+				input, isID := call.Args[0].(*ast.Ident)
+				if ok && isID && len(names) == 1 && input.Name == names[0].Name && s.functions[target.Name] != nil {
+					return s.resultExpr(target)
+				}
+			}
 			return result
 		}
 	case *ast.Ident:

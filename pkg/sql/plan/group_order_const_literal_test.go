@@ -316,7 +316,7 @@ func TestGroupByConstantLiteralKeepsRealGrouping(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			logical, err := runOneStmt(optimizer, t, tc.sql)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
@@ -407,7 +407,7 @@ func TestOrderByConstantLiteralBindsAsSortKey(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			logical, err := runOneStmt(optimizer, t, tc.sql)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)

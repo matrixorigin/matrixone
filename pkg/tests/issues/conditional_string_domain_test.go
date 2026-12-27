@@ -39,31 +39,26 @@ func TestConditionalStringDomain(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		_, err = conn.ExecContext(ctx, fmt.Sprintf("create database `%s`", dbName))
+		_, err := conn.ExecContext(ctx, fmt.Sprintf("create database `%s`", dbName))
 		require.NoError(t, err)
 		defer func() {
-			_, cleanupErr := conn.ExecContext(ctx, fmt.Sprintf("drop database if exists `%s`", dbName))
-			require.NoError(t, cleanupErr)
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
 		for _, stmt := range []string{
 			fmt.Sprintf("use `%s`", dbName),
 			"create table sd(id int, txt varchar(16), bin varbinary(16))",
 			"insert into sd values (1, '你a', null), (2, null, X'e4bda061'), (3, '你a', X'e4bda061')",
 		} {
-			_, err = conn.ExecContext(ctx, stmt)
-			require.NoError(t, err, stmt)
+			testutils.RequireExec(t, ctx, conn, stmt)
 		}
 
 		for _, tc := range []struct{ sql, want string }{
@@ -82,8 +77,8 @@ func TestConditionalStringDomain(t *testing.T) {
 		}
 
 		t.Run("temporal text fallbacks", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table dates(id int, d date, dt datetime, tm time, s mediumtext)")
-			mustExec(t, ctx, conn, "insert into dates values (1, null, null, null, repeat('x', 66560)), (2, '2024-05-01', '2024-05-01 10:00:00', '10:00:00', null)")
+			testutils.RequireExec(t, ctx, conn, "create table dates(id int, d date, dt datetime, tm time, s mediumtext)")
+			testutils.RequireExec(t, ctx, conn, "insert into dates values (1, null, null, null, repeat('x', 66560)), (2, '2024-05-01', '2024-05-01 10:00:00', '10:00:00', null)")
 			rows, err := conn.QueryContext(ctx, `select ifnull(d, 'N/A'), ifnull(dt, ''), ifnull(tm, 'none'),
 				if(d is null, 'N/A', d), case when d is not null then d else 'N/A' end
 				from dates order by id`)
@@ -110,7 +105,7 @@ func TestConditionalStringDomain(t *testing.T) {
 			requireNoWarnings(t, ctx, conn)
 			require.Equal(t, "1", queryRowsAsText(t, ctx, conn, "select count(*) from dates where ifnull(d, '') = ''"))
 			requireNoWarnings(t, ctx, conn)
-			mustExec(t, ctx, conn, "create table copied as select ifnull(d,s) as val, if(tm is null,s,tm) as picked from dates where id=1")
+			testutils.RequireExec(t, ctx, conn, "create table copied as select ifnull(d,s) as val, if(tm is null,s,tm) as picked from dates where id=1")
 			require.Equal(t, "66560,66560", queryRowsAsText(t, ctx, conn, "select length(val), length(picked) from copied"))
 		})
 	})

@@ -17,7 +17,6 @@ package sqlintegration
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,6 +26,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
 )
@@ -35,19 +35,15 @@ func TestExternalScanAnalyzeOutputRows(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists external_scan_analyze")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		explain := func(t *testing.T, q string) string {
 			t.Helper()
@@ -94,7 +90,7 @@ func TestExternalScanAnalyzeOutputRows(t *testing.T) {
 		exec(t, "create table dst(id int,s varchar(20))")
 		var parquetData bytes.Buffer
 		writer := parquet.NewGenericWriter[sourceRow](&parquetData)
-		_, err = writer.Write(want)
+		_, err := writer.Write(want)
 		require.NoError(t, err)
 		require.NoError(t, writer.Close())
 		dir := t.TempDir()

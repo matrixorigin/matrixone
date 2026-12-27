@@ -57,7 +57,7 @@ import (
 
 func TestDataBranchDeletePrivateOwnerForcesPessimisticRC(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
@@ -90,7 +90,7 @@ func TestDataBranchDeletePrivateOwnerForcesPessimisticRC(t *testing.T) {
 
 func TestExplicitCloneInstallsLifecycleValidationOnlyAfterSuccess(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)

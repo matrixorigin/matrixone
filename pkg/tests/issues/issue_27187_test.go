@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue27187JSONExtractBooleanComparison(t *testing.T) {
@@ -32,11 +33,9 @@ func TestIssue27187JSONExtractBooleanComparison(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const dbName = "issue_27187_json_bool"
@@ -46,9 +45,9 @@ func TestIssue27187JSONExtractBooleanComparison(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db, "create table "+dbName+`.t(id int primary key, j json)`)
-		execSQLRequire(t, ctx, db, "insert into "+dbName+`.t values
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db, "create table "+dbName+`.t(id int primary key, j json)`)
+		testutils.RequireExec(t, ctx, db, "insert into "+dbName+`.t values
 			(1, '{"enabled":true}'),
 			(2, '{"enabled":false}'),
 			(3, '{}'),

@@ -22,7 +22,7 @@ import (
 )
 
 func BenchmarkScalarExistingRoutes(b *testing.B) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"ordinary", `SELECT N_NATIONKEY FROM NATION WHERE N_REGIONKEY=1`},
 		{"equality", `SELECT (SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY) FROM NATION o`},
 		{"range", `SELECT (SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY) FROM NATION o`},
@@ -31,7 +31,7 @@ func BenchmarkScalarExistingRoutes(b *testing.B) {
 		{"inline_cte", `WITH q AS (SELECT * FROM NATION) SELECT (SELECT MAX(i.N_NATIONKEY) FROM q i WHERE i.N_REGIONKEY<=o.N_REGIONKEY) FROM q o`},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(b))
+			ctx := newTestCompiler(b, true)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {

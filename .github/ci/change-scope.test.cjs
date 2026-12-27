@@ -124,6 +124,79 @@ test('API failure falls back to full and both sides of pagination check the revi
   }
 });
 
+function movedMain({ baseRef = 'main', admitted = true } = {}) {
+  const fixture = client({ baseRef, files: [modified('README.md')] });
+  const { pr, github } = fixture;
+  pr.state = 'open';
+  pr.user = { id: 7 };
+  pr.base = { ref: baseRef, sha: 'a'.repeat(40), repo: { id: 1 } };
+  pr.head = { ref: 'topic', sha: 'b'.repeat(40), repo: { id: 2, owner: pr.user } };
+  const next = structuredClone(pr);
+  next.base.sha = 'c'.repeat(40);
+  const comparison = { base_commit: { sha: pr.base.sha }, files: [modified('pkg/a_test.go')] };
+  const progress = { status: 'ahead', merge_base_commit: { sha: pr.base.sha } };
+  github.rest.pulls.get = () => ({ data: next });
+  github.rest.repos = { compareCommitsWithBasehead: ({ basehead, per_page }) => {
+    assert.equal(per_page, 1);
+    if (basehead === pr.base.sha + '...' + next.base.sha) return { data: progress };
+    if (basehead === next.base.sha + '...' + pr.base.sha) return { data: { status: 'behind' } };
+    assert.equal(basehead, pr.base.sha + '...' + pr.head.sha);
+    return { data: comparison };
+  } };
+  return { ...fixture, admitted, comparison, progress, next };
+}
+
+test('an admitted rerun compares the event commits when main advances', async () => {
+  const f = movedMain();
+  let reads = 0;
+  f.github.paginate = () => { reads++; return [modified('README.md')]; };
+  assert.deepEqual(await resolveScope(f), { scope: 'ut', sdk_required: false });
+  assert.equal(reads, 0);
+  for (const options of [{ admitted: false }, { baseRef: '4.2-dev' }])
+    await assert.rejects(resolveScope(movedMain(options)), /revision changed/);
+});
+
+test('incomplete frozen comparisons and drift during pagination retain full CI with SDK', async () => {
+  for (const change of [
+    f => { f.comparison.files = []; },
+    f => { f.comparison.base_commit.sha = f.next.base.sha; },
+    f => { delete f.pr.changed_files; },
+    f => { f.comparison.files = Array.from({ length: 300 }, (_, i) => modified(i + '.md')); f.pr.changed_files = 300; },
+    f => { f.forceFull = true; },
+    f => {
+      const get = f.github.rest.pulls.get;
+      f.github.rest.pulls.get = () => { f.github.rest.pulls.get = get; return { data: f.pr }; };
+    },
+  ]) {
+    const f = movedMain();
+    change(f);
+    assert.deepEqual(await resolveScope(f), { scope: 'full', sdk_required: true });
+  }
+});
+
+test('a proven advance cannot substitute for a matching PR or a stable head', async () => {
+  for (const change of [
+    f => { f.progress.status = 'diverged'; },
+    f => { f.progress.merge_base_commit.sha = f.next.base.sha; },
+    f => { f.next.base.ref = 'release'; },
+    f => { f.next.head.sha = 'd'.repeat(40); },
+    f => { f.next.number++; },
+    f => { f.next.head.ref = 'other'; },
+    f => { f.next.state = 'closed'; },
+    f => { f.next.head.repo.id++; },
+    f => { f.next.head.repo.owner.id++; },
+    f => { f.github.rest.repos.compareCommitsWithBasehead = () => { throw Error('comparison unavailable'); }; },
+    f => {
+      const get = f.github.rest.pulls.get;
+      f.github.rest.pulls.get = () => { f.github.rest.pulls.get = () => ({ data: f.pr }); return get(); };
+    },
+  ]) {
+    const f = movedMain();
+    change(f);
+    await assert.rejects(resolveScope(f), /changed|unavailable|open PR/);
+  }
+});
+
 test('scope planning recovers a confirmed throttle and still checks the live revision', async () => {
   const rateLimit = Object.assign(new Error('API rate limit exceeded for installation'), {
     status: 403, response: { headers: { 'retry-after': '60' } },
@@ -238,7 +311,7 @@ function results() {
     'matrixone-ut-coverage', 'matrixone-compose-ci', 'matrixone-standalone-ci',
     'matrixone-coverage-merge'].map(job => [job, { result: 'success' }]));
   needs.preflight = { result: 'success', outputs: {
-    pr_valid: 'true', sdk_required: 'false', compose_group: '0', launch_group: '1', generation: '123-1',
+    pr_valid: 'true', allowed_attempt: 'any', sdk_required: 'false', compose_group: '0', launch_group: '1', generation: '123-1',
   } };
   needs['matrixone-ut-coverage'].outputs = { coverage_ready: 'true' };
   return needs;
@@ -251,6 +324,12 @@ function workflowJobs(filename) {
 }
 
 const entrypointJobs = () => workflowJobs('entrypoint.yaml');
+
+test('PR size labels use the job token so they do not trigger another CI run', () => {
+  const job = entrypointJobs()['matrixone-utils-ci'];
+  assert.match(job, /^    permissions:\n      pull-requests: write$/m);
+  assert.match(job, /^    secrets:\n      TOKEN_ACTION: \$\{\{ secrets\.GITHUB_TOKEN \}\}$/m);
+});
 
 test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs', () => {
   const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
@@ -265,7 +344,7 @@ test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs',
   ]) {
     const context = {
       github: { event_name: 'pull_request_target', ref: 'refs/heads/main', base_ref: base },
-      needs: { preflight: { outputs: { scope, pr_valid: valid } } },
+      needs: { preflight: { outputs: { scope, pr_valid: valid, allowed_attempt: 'any' } } },
     };
     assert.equal(runInNewContext(condition, context), dispatched, `${base} / ${scope} / valid=${valid}`);
     if (dispatched) assert.equal(runInNewContext(releaseOptIn, context), release, base);
@@ -302,7 +381,7 @@ test('Coverage workers and the final collector use the dispatcher revision', () 
 
 test('actual preflight applies main-only SDK policy to routing and the required check', async () => {
   const block = entrypointJobs().preflight;
-  const script = block.match(/          script: \|\n([\s\S]*?)(?=      - id: plan)/)[1]
+  const script = block.split('        id: scope\n')[1].match(/          script: \|\n([\s\S]*?)(?=      - id: plan)/)[1]
     .split('\n').map(line => line.slice(12)).join('\n');
   const sdkCondition = entrypointJobs()['python-sdk'].match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
   for (const [paths, expected, options = {}] of [
@@ -482,7 +561,7 @@ test('preflight runs classification only for valid modern PRs and plans only BVT
     for (const base of ['main', '4.2-dev', '3.0-dev']) {
       for (const valid of ['true', 'false', '']) {
         const modernValid = valid === 'true' && base !== '3.0-dev';
-        assert.equal(selected(checkout, scope, valid, base), modernValid);
+        assert.equal(selected(checkout, scope, valid, base), base !== '3.0-dev');
         assert.equal(selected(scopeStep, scope, valid, base), modernValid);
         assert.equal(selected(plan, scope, valid, base), modernValid && ['bvt', 'full'].includes(scope));
       }
@@ -501,15 +580,21 @@ test('preflight runs classification only for valid modern PRs and plans only BVT
   }
 });
 
-test('trusted control jobs share the configurable runner while PR diff and test jobs stay separate', () => {
+test('only active admission moves preflight off the configured control runner', () => {
   const blocks = entrypointJobs();
   const controller = readFileSync(join(__dirname, '../workflows/ci-cancellation.yml'), 'utf8');
   for (const block of [blocks.preflight, blocks['ci-required'], controller]) {
     const expression = block.match(/^    runs-on: \$\{\{ (.*) \}\}$/m)[1];
     for (const label of ['', undefined, 'ci-control-linux']) {
-      assert.equal(runInNewContext(expression, { vars: { CI_CONTROL_RUNNER_LABEL: label } }), label || 'ubuntu-latest');
+      for (const [base, selection] of [['main', ''], ['main', '8'], ['4.2-dev', '8']]) {
+        const active = block === blocks.preflight && base === 'main' && selection === '8';
+        assert.equal(runInNewContext(expression, {
+          vars: { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: selection },
+          github: { base_ref: base, repository_id: '8' },
+        }), active ? 'ubuntu-latest' : label || 'ubuntu-latest');
+      }
     }
-    assert.match(block, /timeout-minutes: [56]/);
+    assert.match(block, block === blocks.preflight ? /timeout-minutes: 10/ : /timeout-minutes: [56]/);
   }
   assert.equal(Object.keys(blocks).filter(job => /^(?:preflight|check-pr-valid|change-scope|bvt-group-plan)$/.test(job)).length, 1);
   assert.doesNotMatch(blocks['docs-check'], /CI_CONTROL_RUNNER_LABEL/);
@@ -534,19 +619,51 @@ test('entrypoint routes each scope through one required check', () => {
     needs.preflight.outputs.scope = scope;
     needs.preflight.outputs.sdk_required = String(sdkRequired);
     needs['matrixone-shared-build'] = { result: 'success' };
-    const selected = routed.filter(job => {
-      const expression = blocks[job].match(/^    if: \$\{\{ (.*) \}\}$/m)[1]
-        .replace(/needs\.([\w-]+)/g, "needs['$1']");
-      return runInNewContext(expression, {
-        needs, github: { base_ref: 'main' }, cancelled: () => false,
-        contains: (values, value) => values.includes(value), fromJSON: JSON.parse,
+    // GitHub retains successful job outputs across a failed-only retry.
+    // Evaluate the actual gate on every scope, including the two BVT jobs.
+    for (const [revision, firstAttempt, current, fresh] of [
+      ['', '1', '2', true], ['writer:sha', '1', '2', true],
+      ['external:sha', '1', '1', true], ['external:sha', '1', '2', false],
+      ['external:sha', '2', '2', true],
+    ]) {
+      const selector = blocks.preflight.match(/^      allowed_attempt: \$\{\{ (.*) \}\}$/m)[1];
+      needs.preflight.outputs.allowed_attempt = runInNewContext(selector, {
+        github: { run_attempt: firstAttempt }, steps: { admit: { outputs: { revision } } },
+        startsWith: (s, prefix) => s.startsWith(prefix),
       });
-    });
-    assert.deepEqual(selected, wanted, scope);
+      const selected = routed.filter(job => {
+        const expression = blocks[job].match(/^    if: \$\{\{ (.*) \}\}$/m)[1]
+          .replace(/needs\.([\w-]+)/g, "needs['$1']");
+        return runInNewContext(expression, {
+          needs, github: { base_ref: 'main', run_attempt: current }, cancelled: () => false,
+          contains: (values, value) => values.includes(value), fromJSON: JSON.parse,
+        });
+      });
+      assert.deepEqual(selected, fresh ? wanted : [], [scope, revision, firstAttempt, current].join('/'));
+    }
   }
   const gates = blocks['ci-required'];
   assert.match(gates, /if: \$\{\{ always\(\)/);
-  assert.match(gates, /^    name: CI Required$/m);
+  const name = gates.match(/^    name: \$\{\{ (.*) \}\}$/m)[1];
+  const publish = gates.match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
+  for (const [base, action, enabled, admission, required] of [
+    ['main', 'opened', false, '', true],
+    ['main', 'synchronize', true, 'writer:sha', true],
+    ['main', 'synchronize', true, 'external:sha', true],
+    ['main', 'synchronize', true, '', false],
+    ['main', 'labeled', true, 'external:sha', true],
+    ['main', 'labeled', true, '', false],
+    ['main', 'labeled', false, '', false],
+    ['4.2-dev', 'opened', true, '', true],
+    ['4.2-dev', 'labeled', true, '', false],
+    ['3.0-dev', 'labeled', true, '', false],
+  ]) {
+    const options = { always: () => true, needs: { preflight: { outputs: { admission } } },
+      github: { event: { action }, base_ref: base, repository_id: '8' },
+      vars: { FORK_CI_REPOSITORY: enabled ? '8' : '' } };
+    assert.equal(runInNewContext(name, options), required ? 'CI Required' : 'CI admission');
+    assert.equal(runInNewContext(publish, options), required);
+  }
   assert.doesNotMatch(gates, /^    strategy:/m);
   const gateNeeds = gates.match(/^    needs: \[(.*)\]$/m)[1].split(', ');
   assert.deepEqual(gateNeeds.slice().sort(), Object.keys(results()).sort());
@@ -573,6 +690,21 @@ test('entrypoint routes each scope through one required check', () => {
     assert.match(provenanceBlock, /echo "- PR base SHA: \$\{PR_BASE_SHA\}"/);
     assert.match(provenanceBlock, /echo "- PR head SHA: \$\{PR_HEAD_SHA\}"/);
   }
+});
+
+test('a failed-only external retry cannot reuse successful tests to publish CI Required', async () => {
+  const gate = entrypointJobs()['ci-required'];
+  const script = gate.split('          script: |\n')[1].split('\n\n')[0];
+  const needs = results();
+  Object.assign(needs.preflight.outputs, { admission: 'external:sha', allowed_attempt: '1' });
+  const env = { JOB_RESULTS: JSON.stringify(needs), SCOPE: 'full', GITHUB_RUN_ATTEMPT: '2' };
+  await assert.rejects(runInNewContext('(async () => {\n' + script + '\n})()', {
+    process: { env },
+    require: path => {
+      assert.equal(path, './.github/ci/change-scope.cjs');
+      return { verifyResults };
+    },
+  }), /Re-run all jobs/);
 });
 
 test('provenance remains available when helper loading or checkout fails', () => {
@@ -713,7 +845,7 @@ test('SDK routing rejects invalid preflight, cancellations and legacy branches',
     [{}, false, '3.0-dev', false],
     [{ outputs: { pr_valid: 'true', sdk_required: 'false' } }, false, 'main', false],
   ]) {
-    const preflight = { result: 'success', outputs: { pr_valid: 'true', sdk_required: 'true' }, ...overrides };
+    const preflight = { result: 'success', outputs: { pr_valid: 'true', sdk_required: 'true', allowed_attempt: 'any' }, ...overrides };
     assert.equal(runInNewContext(expression, {
       needs: { preflight }, github: { base_ref: base }, cancelled: () => cancelled,
     }), expected);
@@ -796,7 +928,8 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
   assert.ok(group.startsWith('python-sdk/'));
   assert.ok(group.includes('github.event.pull_request.head.repo.full_name || github.repository'));
   assert.ok(group.includes('github.event.pull_request.head.ref || github.ref'));
-  assert.notEqual(group, readFileSync(join(__dirname, '../workflows/entrypoint.yaml'), 'utf8').match(/^  group: (.*)$/m)[1]);
+  const entry = readFileSync(join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  assert.doesNotMatch(entry.match(/^concurrency:\n([\s\S]*?)\n  cancel-in-progress:/m)[1], /python-sdk\//);
   assert.match(readFileSync(join(__dirname, '../workflows/ci-scope-check.yml'), 'utf8'), /'\.github\/workflows\/python-sdk.yml'/);
 });
 

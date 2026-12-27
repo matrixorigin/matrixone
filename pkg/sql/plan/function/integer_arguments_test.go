@@ -426,8 +426,7 @@ func TestStringIntegerArgumentConsumers(t *testing.T) {
 				}
 			}
 			original := append([]types.Type(nil), inputs...)
-			result, err := GetFunctionByName(context.Background(), name, inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, context.Background(), name, inputs)
 			_, executionID := DecodeOverloadID(result.GetEncodedOverloadID())
 			require.True(t, f.bindsOverload(int(executionID)))
 			casts, needed := result.ShouldDoImplicitTypeCast()

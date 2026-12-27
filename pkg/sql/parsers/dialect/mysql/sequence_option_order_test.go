@@ -40,8 +40,7 @@ func TestCreateSequenceOptionOrder(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), c.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), c.sql)
 			require.Equal(t, c.want, tree.String(stmt, 0))
 		})
 	}

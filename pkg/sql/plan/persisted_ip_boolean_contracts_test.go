@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,12 +97,11 @@ func TestBooleanConditionContractDetectionOnBoundExpressions(t *testing.T) {
 		"iffCheck preserves the ENUM condition in-domain instead of scheduling a cast")
 
 	jsonColumn := GetColExpr(planpb.Type{Id: int32(types.T_json)}, 0, 0)
-	bindJSONCase, err := BindFuncExprImplByPlanExpr(context.Background(), "case", []*planpb.Expr{
+	bindJSONCase := mustBindFunction(t, context.Background(), "case", []*planpb.Expr{
 		jsonColumn,
 		MakePlan2Int64ConstExprWithType(1),
 		MakePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 
 	for _, tc := range []struct {
 		name string
@@ -127,12 +127,11 @@ func TestBooleanConditionContractDetectionOnBoundExpressions(t *testing.T) {
 	// over integer conditions is a boolean-condition contract.
 	plainBoolCast := castToBoolForTest(GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0))
 	intCond := GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0)
-	numericIf, err := BindFuncExprImplByPlanExpr(context.Background(), "if", []*planpb.Expr{
+	numericIf := mustBindFunction(t, context.Background(), "if", []*planpb.Expr{
 		intCond,
 		MakePlan2Int64ConstExprWithType(1),
 		MakePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 	for _, tc := range []struct {
 		name string
 		expr *planpb.Expr
@@ -166,22 +165,20 @@ func TestSetStorageConditionsExemptFromBooleanContracts(t *testing.T) {
 	// generated-column binder binds for a SET('a','b') column.
 	setIF := func() *planpb.Expr {
 		cond := GetColExpr(planpb.Type{Id: int32(28), Enumvalues: "'a','b'"}, 0, 0)
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), "if", []*planpb.Expr{
+		bound := mustBindFunction(t, context.Background(), "if", []*planpb.Expr{
 			cond,
 			MakePlan2Int64ConstExprWithType(1),
 			MakePlan2Int64ConstExprWithType(0),
 		})
-		require.NoError(t, err)
 		return bound
 	}
 	setCASE := func() *planpb.Expr {
 		cond := GetColExpr(planpb.Type{Id: int32(28), Enumvalues: "'a','b'"}, 0, 0)
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), "case", []*planpb.Expr{
+		bound := mustBindFunction(t, context.Background(), "case", []*planpb.Expr{
 			cond,
 			MakePlan2Int64ConstExprWithType(1),
 			MakePlan2Int64ConstExprWithType(0),
 		})
-		require.NoError(t, err)
 		return bound
 	}
 
@@ -208,8 +205,8 @@ func TestSetStorageConditionsExemptFromBooleanContracts(t *testing.T) {
 
 	// The consumption gate stays open in both session modes for a SET-only
 	// catalog definition - the r8 parity contract for existing catalogs.
-	mysqlProc := newPlanTestProcess(t)
-	nativeProc := newPlanTestProcess(t)
+	mysqlProc := testutil.NewPlanProcess(t)
+	nativeProc := testutil.NewPlanProcess(t)
 	nativeProc.GetSessionInfo().MatrixOneNativeMode = true
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), mysqlProc, tableDefOwner(setIF(), setStorageBoolCastExpr())))
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), nativeProc, tableDefOwner(setIF(), setStorageBoolCastExpr())))

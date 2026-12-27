@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,24 +41,21 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 		// Bound shared setup separately from the scenario groups below.
 		ctx, cancel := context.WithTimeout(t.Context(), issue29572GroupBudget)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		require.False(t, cn.GetServiceConfig().CN.Frontend.SkipCheckUser)
 		open := func(t *testing.T, user string) *sql.DB {
 			t.Helper()
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		sys := open(t, "dump")
 		const account = "issue_29572"
-		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 		t.Cleanup(func() {
 			cleanup, stop := context.WithTimeout(context.Background(), issue29572CleanupBudget)
 			defer stop()
-			_, err := sys.ExecContext(cleanup, "drop account if exists "+account)
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanup, sys, "drop account if exists "+account)
 		})
 		admin := open(t, account+"#admin#accountadmin")
 		for _, q := range []string{
@@ -71,7 +69,7 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 			"grant connect on account * to reader", "grant all on table app.allowed to reader",
 			"grant insert on table app.dest to reader", "grant create table on database app to reader",
 		} {
-			execSQLRequire(t, ctx, admin, q)
+			testutils.RequireExec(t, ctx, admin, q)
 		}
 		denied := func(t *testing.T, err error) {
 			t.Helper()
@@ -87,11 +85,9 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 			for _, mode := range []string{"off", "on"} {
 				t.Run("cache="+mode, func(t *testing.T) {
 					db := open(t, account+"#observer#reader")
-					conn, err := db.Conn(ctx)
-					require.NoError(t, err)
+					conn := testutils.RequireConn(t, ctx, db)
 					t.Cleanup(func() { require.NoError(t, conn.Close()) })
-					_, err = conn.ExecContext(ctx, "set enable_privilege_cache="+mode)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set enable_privilege_cache="+mode)
 					read := func(query string, want int) {
 						t.Helper()
 						var value int
@@ -99,26 +95,23 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 						require.Equal(t, want, value, query)
 					}
 					for _, v := range []string{"v_const", "v_chain", "v_table", "`v_const@ts=42`", "`v_table@ts=42`"} {
-						execSQLRequire(t, ctx, admin, "grant select on view app."+v+" to reader")
+						testutils.RequireExec(t, ctx, admin, "grant select on view app."+v+" to reader")
 					}
 					read("select id from app.v_const", 42)
 					read("select id from app.v_chain", 42)
 					read("select id from app.v_table", 42)
 					read("select id from app.`v_const@ts=42`", 99)
 					read("select id from app.`v_table@ts=42`", 42)
-					binary, err := conn.PrepareContext(ctx, "select id from app.v_chain where id=?")
-					require.NoError(t, err)
+					binary := testutils.RequirePrepare(t, ctx, conn, "select id from app.v_chain where id=?")
 					t.Cleanup(func() { require.NoError(t, binary.Close()) })
-					_, err = conn.ExecContext(ctx, "prepare view_text from 'select id from app.v_chain where id=?'")
-					require.NoError(t, err)
-					_, err = conn.ExecContext(ctx, "set @view_id=42")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "prepare view_text from 'select id from app.v_chain where id=?'")
+					testutils.RequireExec(t, ctx, conn, "set @view_id=42")
 					read("execute view_text using @view_id", 42)
 					var value int
 					require.NoError(t, binary.QueryRowContext(ctx, 42).Scan(&value))
 					require.Equal(t, 42, value)
 					for _, v := range []string{"v_const", "v_chain", "v_table", "`v_const@ts=42`", "`v_table@ts=42`"} {
-						execSQLRequire(t, ctx, admin, "revoke select on view app."+v+" from reader")
+						testutils.RequireExec(t, ctx, admin, "revoke select on view app."+v+" from reader")
 					}
 					var grants int
 					require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_role_privs where role_name='reader' and obj_type='view'").Scan(&grants))
@@ -134,7 +127,7 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 						denied(t, conn.QueryRowContext(ctx, query).Scan(&value))
 					}
 					denied(t, binary.QueryRowContext(ctx, 42).Scan(&value))
-					_, err = conn.ExecContext(ctx, "insert into app.dest select id from app.v_const")
+					_, err := conn.ExecContext(ctx, "insert into app.dest select id from app.v_const")
 					denied(t, err)
 					_, err = conn.ExecContext(ctx, "create table app.blocked as select id from app.v_const")
 					denied(t, err)
@@ -147,21 +140,20 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 					read("select count(*) from information_schema.tables where false", 0)
 					// Only the outer DEFINER view is granted: inner authorization uses its
 					// definer, not the caller. The same cached prepared handles remain usable.
-					execSQLRequire(t, ctx, admin, "grant select on view app.v_chain to reader")
+					testutils.RequireExec(t, ctx, admin, "grant select on view app.v_chain to reader")
 					read("select id from app.v_chain", 42)
 					read("execute view_text using @view_id", 42)
 					require.NoError(t, binary.QueryRowContext(ctx, 42).Scan(&value))
 					require.Equal(t, 42, value)
-					execSQLRequire(t, ctx, admin, "grant select on view app.v_invoker to reader")
+					testutils.RequireExec(t, ctx, admin, "grant select on view app.v_invoker to reader")
 					denied(t, conn.QueryRowContext(ctx, "select id from app.v_invoker").Scan(&value))
-					execSQLRequire(t, ctx, admin, "grant select on view app.v_const to reader")
+					testutils.RequireExec(t, ctx, admin, "grant select on view app.v_const to reader")
 					read("select id from app.v_invoker", 42)
 					denied(t, conn.QueryRowContext(ctx, "select id from app.`v_const@ts=42`").Scan(&value))
 					for _, v := range []string{"v_chain", "v_invoker", "v_const"} {
-						execSQLRequire(t, ctx, admin, "revoke select on view app."+v+" from reader")
+						testutils.RequireExec(t, ctx, admin, "revoke select on view app."+v+" from reader")
 					}
-					_, err = conn.ExecContext(ctx, "deallocate prepare view_text")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "deallocate prepare view_text")
 				})
 			}
 		})
@@ -170,13 +162,11 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 			defer cancel()
 			// A live wrapper must retain each nested reference's historical security
 			// definition. Reuse the account/data and vary only the leaf scan shape.
-			adminConn, err := admin.Conn(ctx)
-			require.NoError(t, err)
+			adminConn := testutils.RequireConn(t, ctx, admin)
 			t.Cleanup(func() { require.NoError(t, adminConn.Close()) })
 			execAdmin := func(t *testing.T, query string) {
 				t.Helper()
-				_, err := adminConn.ExecContext(ctx, query)
-				require.NoError(t, err, query)
+				testutils.RequireExec(t, ctx, adminConn, query)
 			}
 			execAdmin(t, "use app")
 			for _, shape := range []string{"const", "table"} {
@@ -192,8 +182,7 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 			t.Cleanup(func() {
 				cleanup, stop := context.WithTimeout(context.Background(), issue29572CleanupBudget)
 				defer stop()
-				_, err := admin.ExecContext(cleanup, "drop snapshot if exists issue29572_nested")
-				require.NoError(t, err)
+				testutils.RequireExec(t, cleanup, admin, "drop snapshot if exists issue29572_nested")
 			})
 			for _, shape := range []string{"const", "table"} {
 				execAdmin(t, "set view_security_type='DEFINER'")
@@ -211,11 +200,9 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 			for _, cache := range []string{"off", "on"} {
 				t.Run("cache="+cache, func(t *testing.T) {
 					db := open(t, account+"#observer#reader")
-					conn, err := db.Conn(ctx)
-					require.NoError(t, err)
+					conn := testutils.RequireConn(t, ctx, db)
 					t.Cleanup(func() { require.NoError(t, conn.Close()) })
-					_, err = conn.ExecContext(ctx, "set enable_privilege_cache="+cache)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set enable_privilege_cache="+cache)
 					read := func(query string, want int) {
 						t.Helper()
 						var value int
@@ -250,15 +237,12 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 					require.Zero(t, value)
 					require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='app' and relname='blocked_snapshot'").Scan(&value))
 					require.Zero(t, value)
-					binary, err := conn.PrepareContext(ctx, "select id from app.wrap_const_def where id=?")
-					require.NoError(t, err)
+					binary := testutils.RequirePrepare(t, ctx, conn, "select id from app.wrap_const_def where id=?")
 					t.Cleanup(func() { require.NoError(t, binary.Close()) })
 					require.NoError(t, binary.QueryRowContext(ctx, 42).Scan(&value))
 					require.Equal(t, 42, value)
-					_, err = conn.ExecContext(ctx, "prepare history_text from 'select id from app.wrap_const_def where id=?'")
-					require.NoError(t, err)
-					_, err = conn.ExecContext(ctx, "set @history_id=42")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "prepare history_text from 'select id from app.wrap_const_def where id=?'")
+					testutils.RequireExec(t, ctx, conn, "set @history_id=42")
 					read("execute history_text using @history_id", 42)
 					execAdmin(t, "revoke select on view app.hist_const_def from reader")
 					denied(t, binary.QueryRowContext(ctx, 42).Scan(&value))
@@ -267,8 +251,7 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 					require.NoError(t, binary.QueryRowContext(ctx, 42).Scan(&value))
 					require.Equal(t, 42, value)
 					read("execute history_text using @history_id", 42)
-					_, err = conn.ExecContext(ctx, "deallocate prepare history_text")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "deallocate prepare history_text")
 				})
 			}
 		})
@@ -278,15 +261,13 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 			// Cross-account DEFINER identity must follow the publisher, while the
 			// root VIEW grant belongs to the subscriber. Reuse this authenticated
 			// cluster and reader to contrast constant and scanned views.
-			src, err := sys.Conn(ctx)
-			require.NoError(t, err)
+			src := testutils.RequireConn(t, ctx, sys)
 			t.Cleanup(func() { require.NoError(t, src.Close()) })
 			t.Cleanup(func() {
 				cleanup, stop := context.WithTimeout(context.Background(), issue29572CleanupBudget)
 				defer stop()
 				for _, q := range []string{"drop publication if exists issue29572_pub", "drop snapshot if exists issue29572_clone", "drop database if exists issue29572_src"} {
-					_, err := sys.ExecContext(cleanup, q)
-					require.NoError(t, err)
+					testutils.RequireExec(t, cleanup, sys, q)
 				}
 			})
 			for _, q := range []string{
@@ -303,32 +284,30 @@ func TestIssue29572LogicalViewAuthorization(t *testing.T) {
 			var invalidOwners int
 			require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='cloned' and (owner<>2 or creator<>2)").Scan(&invalidOwners))
 			require.Zero(t, invalidOwners, "clone creations must belong to the target administrator")
-			execSQLRequire(t, ctx, admin, "create database subscribed from sys publication issue29572_pub")
-			execSQLRequire(t, ctx, admin, "grant all on table subscribed.* to reader")
+			testutils.RequireExec(t, ctx, admin, "create database subscribed from sys publication issue29572_pub")
+			testutils.RequireExec(t, ctx, admin, "grant all on table subscribed.* to reader")
 			for _, mode := range []string{"off", "on"} {
 				t.Run("cache="+mode, func(t *testing.T) {
 					db := open(t, account+"#observer#reader")
-					conn, err := db.Conn(ctx)
-					require.NoError(t, err)
+					conn := testutils.RequireConn(t, ctx, db)
 					t.Cleanup(func() { require.NoError(t, conn.Close()) })
-					_, err = conn.ExecContext(ctx, "set enable_privilege_cache="+mode)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set enable_privilege_cache="+mode)
 					for _, view := range []string{"constant", "scanned"} {
 						var value int
 						denied(t, conn.QueryRowContext(ctx, "select id from subscribed."+view).Scan(&value))
 					}
-					execSQLRequire(t, ctx, admin, "grant select on view subscribed.* to reader")
+					testutils.RequireExec(t, ctx, admin, "grant select on view subscribed.* to reader")
 					for _, view := range []string{"constant", "scanned"} {
 						var value int
 						require.NoError(t, conn.QueryRowContext(ctx, "select id from subscribed."+view).Scan(&value))
 						require.Equal(t, 42, value)
 					}
-					execSQLRequire(t, ctx, admin, "revoke select on view subscribed.* from reader")
+					testutils.RequireExec(t, ctx, admin, "revoke select on view subscribed.* from reader")
 					var value int
 					denied(t, conn.QueryRowContext(ctx, "select id from subscribed.scanned").Scan(&value))
 				})
 			}
-			_, err = src.ExecContext(ctx, "drop publication issue29572_pub")
+			_, err := src.ExecContext(ctx, "drop publication issue29572_pub")
 			require.NoError(t, err)
 			_, err = src.ExecContext(ctx, "drop database issue29572_src")
 			require.NoError(t, err)

@@ -3413,61 +3413,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		)
 
 	case plan.Node_PROJECT, plan.Node_MATERIAL:
-		projectTag := node.BindingTags[0]
-		groupingSetCount, groupingSetExpand := DecodeGroupingSetExpandOption(node.ExtraOptions)
-
-		var neededProj []int32
-
-		for i, expr := range node.ProjectList {
-			globalRef := [2]int32{projectTag, int32(i)}
-			// A grouping-set expansion PROJECT has positional execution metadata:
-			// its penultimate column marks synthetic empty-input rows and is
-			// consumed directly by Group rather than by a plan expression. Keep
-			// the complete row image so column pruning cannot remove or relocate
-			// that marker (or the trailing set id).
-			if !groupingSetExpand && colRefCnt[globalRef] == 0 {
-				continue
-			}
-
-			neededProj = append(neededProj, int32(i))
-			increaseRefCnt(expr, 1, colRefCnt)
-		}
-
-		if len(neededProj) == 0 {
-			increaseRefCnt(node.ProjectList[0], 1, colRefCnt)
-			neededProj = append(neededProj, 0)
-		}
-
-		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
-		if err != nil {
+		if err := builder.remapProjectInputs(&remapInfo); err != nil {
 			return nil, err
 		}
-
-		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
-		var newProjList []*plan.Expr
-		remapInfo.tip = "neededProj"
-		for idx, needed := range neededProj {
-			expr := node.ProjectList[needed]
-			increaseRefCnt(expr, -1, colRefCnt)
-			remapInfo.srcExprIdx = idx
-			err := builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo)
-			if err != nil {
-				return nil, err
-			}
-
-			refreshExprNullabilityFromInputs(expr, childProjList)
-			if groupingSetExpand {
-				expr.Typ = groupingSetExpandOutputType(
-					expr.Typ, node.GroupingFlag, groupingSetCount, needed)
-			}
-
-			globalRef := [2]int32{projectTag, needed}
-			remapping.addColRef(globalRef)
-
-			newProjList = append(newProjList, expr)
-		}
-
-		node.ProjectList = newProjList
 
 	case plan.Node_DISTINCT:
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
@@ -3820,66 +3768,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 	case plan.Node_PRE_INSERT:
 		if node.PreInsertCtx.IsNewUpdate && len(node.BindingTags) == 1 && len(node.ProjectList) > 0 {
-			outputTag := node.BindingTags[0]
-			selectorPositions := [3]int32{-1, -1, -1}
-			if node.PreInsertCtx.HasTargetSelector {
-				selectorPositions = [3]int32{
-					node.PreInsertCtx.TargetRowNumberCol,
-					node.PreInsertCtx.TargetActiveCol,
-					node.PreInsertCtx.TargetRowIdCol,
-				}
-				for _, pos := range selectorPositions {
-					if pos < 0 || int(pos) >= len(node.ProjectList) {
-						return nil, moerr.NewInternalError(builder.GetContext(), "invalid PRE_INSERT target selector")
-					}
-				}
-			}
-
-			// UPDATE PRE_INSERT uses ColOffset to mutate the target table's columns
-			// in place. Preserve the complete positional projection across a chain
-			// of AUTO_INCREMENT targets so pruning cannot move another target (or
-			// row_id) into that fixed slice.
-			neededOutputs := make([]int32, 0, len(node.ProjectList))
-			for pos, expr := range node.ProjectList {
-				neededOutputs = append(neededOutputs, int32(pos))
-				increaseRefCnt(expr, 1, colRefCnt)
-			}
-
-			childRemapping, err := builder.remapAllColRefs(
-				node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
-			if err != nil {
+			if err := builder.remapProjectInputs(&remapInfo); err != nil {
 				return nil, err
-			}
-			childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
-			newProjectList := make([]*plan.Expr, 0, len(neededOutputs))
-			selectorOutputPos := [3]int32{-1, -1, -1}
-			remapInfo.tip = "PreInsertUpdateProjection"
-			for outputPos, needed := range neededOutputs {
-				expr := node.ProjectList[needed]
-				increaseRefCnt(expr, -1, colRefCnt)
-				remapInfo.srcExprIdx = int(needed)
-				if err = builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo); err != nil {
-					return nil, err
-				}
-				refreshExprNullabilityFromInputs(expr, childProjList)
-				remapping.addColRef([2]int32{outputTag, needed})
-				newProjectList = append(newProjectList, expr)
-				for selectorIdx, selectorPos := range selectorPositions {
-					if needed == selectorPos {
-						selectorOutputPos[selectorIdx] = int32(outputPos)
-					}
-				}
-			}
-			node.ProjectList = newProjectList
-			if node.PreInsertCtx.HasTargetSelector {
-				for _, pos := range selectorOutputPos {
-					if pos < 0 {
-						return nil, moerr.NewInternalError(builder.GetContext(), "PRE_INSERT target selector was pruned")
-					}
-				}
-				node.PreInsertCtx.TargetRowNumberCol = selectorOutputPos[0]
-				node.PreInsertCtx.TargetActiveCol = selectorOutputPos[1]
-				node.PreInsertCtx.TargetRowIdCol = selectorOutputPos[2]
 			}
 			break
 		}
@@ -4048,14 +3938,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if node.PreInsertUkCtx.OdkuTargetArbitration {
 			targetOutputPos = int32(len(node.ProjectList) - 1)
 		}
-		neededOutputs := make([]int32, 0, len(node.ProjectList))
-		for i, expr := range node.ProjectList {
-			if colRefCnt[[2]int32{outputTag, int32(i)}] == 0 {
-				continue
-			}
-			neededOutputs = append(neededOutputs, int32(i))
-			increaseRefCnt(expr, 1, colRefCnt)
-		}
+		remapInfo.retainProjection(false)
 
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
@@ -4120,37 +4003,26 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			node.PreInsertUkCtx.AutoIncrementGeneratedColumn = pos[1]
 		}
 
-		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
-		newProjectList := make([]*plan.Expr, 0, len(neededOutputs))
 		remapInfo.tip = "PreInsertUkCtx"
-		autoOutput := node.PreInsertUkCtx.AutoIncrementOutputColumn
-		if node.PreInsertUkCtx.AutoIncrementReorder {
-			node.PreInsertUkCtx.AutoIncrementOutputColumn = -1
+		if err = builder.remapRetainedProjection(&remapInfo, childRemapping); err != nil {
+			return nil, err
 		}
-		for i, output := range neededOutputs {
-			if node.PreInsertUkCtx.AutoIncrementReorder && output == autoOutput {
-				node.PreInsertUkCtx.AutoIncrementOutputColumn = int32(i)
+		ctx := node.PreInsertUkCtx
+		if ctx.AutoIncrementReorder {
+			pos, ok := remapping.globalToLocal[[2]int32{outputTag, ctx.AutoIncrementOutputColumn}]
+			if !ok {
+				return nil, moerr.NewInternalError(builder.GetContext(), "INSERT IGNORE auto-increment output was pruned")
 			}
-			expr := node.ProjectList[output]
-			increaseRefCnt(expr, -1, colRefCnt)
-			remapInfo.srcExprIdx = i
-			if err = builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo); err != nil {
-				return nil, err
-			}
-			refreshExprNullabilityFromInputs(expr, childProjList)
-			remapping.addColRef([2]int32{outputTag, output})
-			newProjectList = append(newProjectList, expr)
+			ctx.AutoIncrementOutputColumn = pos[1]
 		}
-		node.ProjectList = newProjectList
-		if node.PreInsertUkCtx.AutoIncrementReorder && node.PreInsertUkCtx.AutoIncrementOutputColumn < 0 {
-			return nil, moerr.NewInternalError(builder.GetContext(), "INSERT IGNORE auto-increment output was pruned")
-		}
-		node.PreInsertUkCtx.OutputColumns = int32(len(newProjectList))
-		if node.PreInsertUkCtx.OdkuTargetArbitration {
-			if len(neededOutputs) == 0 || neededOutputs[len(neededOutputs)-1] != targetOutputPos {
+		ctx.OutputColumns = int32(len(node.ProjectList))
+		if ctx.OdkuTargetArbitration {
+			// The final output is the resolved target identity, outside the
+			// incoming row consumed by the arbiter.
+			if _, ok := remapping.globalToLocal[[2]int32{outputTag, targetOutputPos}]; !ok {
 				return nil, moerr.NewInternalError(builder.GetContext(), "ODKU target output was pruned")
 			}
-			node.PreInsertUkCtx.OutputColumns--
+			ctx.OutputColumns--
 		}
 
 	default:

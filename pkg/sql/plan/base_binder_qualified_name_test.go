@@ -109,7 +109,7 @@ func TestQualifiedTableBindingRemapAndErrors(t *testing.T) {
 	// Ordinary view contexts can carry an empty saved default database. The
 	// existing rewrite fallback must expose the effective session namespace
 	// even when this table has no matching rewrite rule.
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	for _, defaultDatabase := range []string{"tpch", ""} {
 		builder := NewQueryBuilder(pb.Query_SELECT, opt.CurrentContext(), false, false)
 		ctx := NewBindContext(builder, nil)

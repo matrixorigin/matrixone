@@ -62,28 +62,24 @@ func TestExportLifecyclePublicSQL(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(2)
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		name := strings.ToLower(testutils.GetDatabaseName(t))
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", name))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", name))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
-			_, err := db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", name))
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, db, fmt.Sprintf("drop database if exists `%s`", name))
 		}()
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", name))
-		mustExec(t, ctx, conn, "create table t(id int primary key, note varchar(16))")
-		mustExec(t, ctx, conn, "insert into t values (1,'a'),(2,'b')")
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", name))
+		testutils.RequireExec(t, ctx, conn, "create table t(id int primary key, note varchar(16))")
+		testutils.RequireExec(t, ctx, conn, "insert into t values (1,'a'),(2,'b')")
 		path := filepath.Join(t.TempDir(), "dump.csv")
-		mustExec(t, ctx, conn, fmt.Sprintf("select id,note from t order by id into outfile '%s' fields terminated by ',' enclosed by '' lines terminated by '\\n' header 'false'", path))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("select id,note from t order by id into outfile '%s' fields terminated by ',' enclosed by '' lines terminated by '\\n' header 'false'", path))
 		file, err := os.Open(path)
 		require.NoError(t, err)
 		defer file.Close()
@@ -103,8 +99,8 @@ func TestExportLifecyclePublicSQL(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t").Scan(&count))
 		require.Equal(t, 2, count)
 
-		mustExec(t, ctx, conn, "create table explain_base(id int primary key, note varchar(16))")
-		mustExec(t, ctx, conn, "insert into explain_base values (1,'a'),(2,'b'),(3,'c')")
+		testutils.RequireExec(t, ctx, conn, "create table explain_base(id int primary key, note varchar(16))")
+		testutils.RequireExec(t, ctx, conn, "insert into explain_base values (1,'a'),(2,'b'),(3,'c')")
 		for round := 0; round < 2; round++ {
 			roundDir := t.TempDir()
 			plainPath := filepath.Join(roundDir, "plain.csv")
@@ -122,7 +118,7 @@ func TestExportLifecyclePublicSQL(t *testing.T) {
 			require.NotEmpty(t, plainLines)
 			require.NoFileExists(t, plainPath)
 
-			mustExec(t, ctx, conn, fmt.Sprintf("select id,note into outfile '%s' from explain_base where id<=3 order by id", directPath))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("select id,note into outfile '%s' from explain_base where id<=3 order by id", directPath))
 			wantBytes, wantRows := readExportLifecycleCSV(t, directPath)
 			require.Equal(t, [][]string{{"id", "note"}, {"1", "a"}, {"2", "b"}, {"3", "c"}}, wantRows)
 			checkAnalyze := func(lines []string, path string) {
@@ -143,13 +139,12 @@ func TestExportLifecyclePublicSQL(t *testing.T) {
 
 			prepareName := fmt.Sprintf("explain_outfile_%d", round)
 			prepareSQL := strings.ReplaceAll(analyzeSQL(textPreparePath), "'", "''")
-			mustExec(t, ctx, conn, fmt.Sprintf("prepare %s from '%s'", prepareName, prepareSQL))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("prepare %s from '%s'", prepareName, prepareSQL))
 			func() {
 				defer func() {
 					cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cleanupCancel()
-					_, err := conn.ExecContext(cleanupCtx, "deallocate prepare "+prepareName)
-					require.NoError(t, err)
+					testutils.RequireExec(t, cleanupCtx, conn, "deallocate prepare "+prepareName)
 				}()
 				checkAnalyze(queryExportLifecyclePlan(t, func() (*sql.Rows, error) {
 					return conn.QueryContext(ctx, "execute "+prepareName)
@@ -157,8 +152,7 @@ func TestExportLifecyclePublicSQL(t *testing.T) {
 			}()
 
 			func() {
-				stmt, err := conn.PrepareContext(ctx, analyzeSQL(binaryPreparePath))
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, analyzeSQL(binaryPreparePath))
 				defer stmt.Close()
 				checkAnalyze(queryExportLifecyclePlan(t, func() (*sql.Rows, error) {
 					return stmt.QueryContext(ctx)

@@ -36,7 +36,7 @@ func uniqueNullDefaultDrive(
 ) ([]bool, []*planpb.Node) {
 	t.Helper()
 	tableDef := dependentBuildTable(t, ddl)
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_INSERT, ctx, false, true)
 	bindCtx := NewBindContext(builder, nil)
 	child := builder.appendNode(&planpb.Node{NodeType: planpb.Node_VALUE_SCAN}, bindCtx)
@@ -138,7 +138,7 @@ func TestInsertIgnoreUniqueMaintenanceSurvivesFilledNullDefault(t *testing.T) {
 // never-NULL column. A skip that trusts the raw NULL default silently drops
 // both, storing duplicates with no index entries and no conflict error.
 func TestInsertIgnoreFilledNullDefaultKeepsUniqueArbitrationAndIndexWorks(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ddl := "create table uniq_null_default(id int primary key, u bigint not null default (abs(null)), unique key uk(u))"
 	table := dependentBuildTable(t, ddl)
 	// The modern INSERT admission check admits targets by durable relkind,
@@ -185,9 +185,7 @@ func TestInsertIgnoreFilledNullDefaultKeepsUniqueArbitrationAndIndexWorks(t *tes
 	mock.ctxt.legacyObjectOwners[table.Name] = qualifiedName
 	mock.ctxt.id2name[tableID] = qualifiedName
 
-	p, err := runOneStmt(mock, t,
-		"insert ignore into constraint_test.uniq_null_default(id) values (1),(2)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "insert ignore into constraint_test.uniq_null_default(id) values (1),(2)")
 	q := p.GetQuery()
 	assertEverySinkStepHasConsumer(t, q)
 

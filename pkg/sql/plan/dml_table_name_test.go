@@ -20,7 +20,6 @@ import (
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -39,8 +38,7 @@ func TestDeleteSourceAliases(t *testing.T) {
 		{"delete x from nation x join nation2 x on 1=1", map[string]deleteSource{"x": {"", "nation2", true}}},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			before := tree.String(stmt, dialect.MYSQL)
 			require.Equal(t, tc.want, CollectDeleteSourceAliases(stmt.(*tree.Delete).TableRefs))
@@ -65,8 +63,7 @@ func TestDeleteTargetIdentity(t *testing.T) {
 		{"delete ignored.region,n from nation as region join nation2 n on region.n_nationkey=n.n_nationkey", planpb.Node_DELETE, []string{"nation", "nation2"}},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			var targets []string
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.NodeType != tc.kind {

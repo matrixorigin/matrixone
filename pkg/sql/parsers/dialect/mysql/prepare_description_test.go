@@ -34,13 +34,11 @@ func TestPrepareTableDescription(t *testing.T) {
 		} {
 			t.Run(keyword+"/"+tc.name, func(t *testing.T) {
 				query := keyword + " " + tc.target
-				direct, err := ParseOne(t.Context(), query, 1)
-				require.NoError(t, err)
+				direct := mustParseStatement(t, t.Context(), query)
 				defer direct.Free()
 				require.IsType(t, &tree.ShowColumns{}, direct)
 
-				stmt, err := ParseOne(t.Context(), "prepare description_stmt from "+query, 1)
-				require.NoError(t, err)
+				stmt := mustParseStatement(t, t.Context(), "prepare description_stmt from "+query)
 				defer stmt.Free()
 				require.IsType(t, &tree.PrepareStmt{}, stmt)
 				prepared := stmt.(*tree.PrepareStmt)
@@ -67,8 +65,7 @@ func TestPrepareDescriptionAcceptanceBoundary(t *testing.T) {
 		"select 1", "show columns from app.src", "show full columns from app.v", "explain select 1",
 	} {
 		t.Run(query, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "prepare description_stmt from "+query, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "prepare description_stmt from "+query)
 			defer stmt.Free()
 			require.IsType(t, &tree.PrepareStmt{}, stmt)
 			stmt.(*tree.PrepareStmt).Stmt.Free()

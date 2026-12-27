@@ -53,7 +53,7 @@ func TestSingleSQLQuery(t *testing.T) {
 
 	sql := "update emp, (select deptno from dept) as tx set emp.sal = 3333 where tx.deptno = emp.empno"
 
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := runOneStmt(mock, t, sql)
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -62,24 +62,20 @@ func TestSingleSQLQuery(t *testing.T) {
 }
 
 func TestRegularIndexDMLRejectsStalePrefixMetadata(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{name: "insert", sql: "insert into constraint_test.dept values (1, 'SALES', 'NY')"},
-		{name: "update", sql: "update constraint_test.dept set dname = 'SALES' where deptno = 1"},
-		{name: "delete", sql: "delete from constraint_test.dept where deptno = 1"},
-		{name: "replace", sql: "replace into constraint_test.dept values (1, 'SALES', 'NY')"},
+	tests := []namedSQL{
+		{"insert", "insert into constraint_test.dept values (1, 'SALES', 'NY')"},
+		{"update", "update constraint_test.dept set dname = 'SALES' where deptno = 1"},
+		{"delete", "delete from constraint_test.dept where deptno = 1"},
+		{"replace", "replace into constraint_test.dept values (1, 'SALES', 'NY')"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name+"/valid", func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			mustPlanSQL(t, test.sql)
 		})
 
 		t.Run(test.name+"/stale", func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			tableDef := mock.ctxt.tables["dept"]
 			require.NotNil(t, tableDef)
 			require.NotEmpty(t, tableDef.Indexes)
@@ -94,7 +90,7 @@ func TestRegularIndexDMLRejectsStalePrefixMetadata(t *testing.T) {
 
 // Single column unique index
 func TestSingleTableDeleteSQL(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"DELETE FROM emp where sal > 2000",
@@ -113,7 +109,7 @@ func TestSingleTableDeleteSQL(t *testing.T) {
 
 // Composite unique index
 func TestCompositeUniqueIndexTableInsertSQL(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"insert into dept values(), (), ()",
@@ -128,7 +124,7 @@ func TestCompositeUniqueIndexTableInsertSQL(t *testing.T) {
 }
 
 func TestAppendDedupAndMultiUpdateNodesForBindInsert_CompositeUniqueLockKeyMaterialized(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "insert into constraint_test.emp values (1, 'SMITH', 'CLERK', 7788, '2024-01-01', 3000, 0, 10)"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -171,7 +167,7 @@ func TestAppendDedupAndMultiUpdateNodesForBindInsert_CompositeUniqueLockKeyMater
 }
 
 func TestAppendDedupAndMultiUpdateNodesForBindInsert_SingleUniqueMissingCol(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "insert into constraint_test.dept values (10, 'RESEARCH', 'NEW YORK')"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -204,7 +200,7 @@ func TestAppendDedupAndMultiUpdateNodesForBindInsert_SingleUniqueMissingCol(t *t
 }
 
 func TestAppendDedupAndMultiUpdateNodesForBindInsert_CompositeUniqueMissingPartInProjection(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "insert into constraint_test.emp values (1, 'SMITH', 'CLERK', 7788, '2024-01-01', 3000, 0, 10)"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -245,7 +241,7 @@ func TestAppendDedupAndMultiUpdateNodesForBindInsert_CompositeUniqueMissingPartI
 }
 
 func TestAppendDedupAndMultiUpdateNodesForBindInsert_CompositeUniqueMissingPartInLockMaterialization(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "insert into constraint_test.emp values (1, 'SMITH', 'CLERK', 7788, '2024-01-01', 3000, 0, 10)"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -284,7 +280,7 @@ func TestAppendDedupAndMultiUpdateNodesForBindInsert_CompositeUniqueMissingPartI
 }
 
 func TestAppendDedupAndMultiUpdateNodesForBindInsert_SecondaryIndexMissingPart(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "insert into constraint_test.dept values (10, 'RESEARCH', 'NEW YORK')"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -317,7 +313,7 @@ func TestAppendDedupAndMultiUpdateNodesForBindInsert_SecondaryIndexMissingPart(t
 }
 
 func TestCompositeUniqueIndexTableDeleteSQL(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"delete from employees where sal > 2000",
@@ -337,7 +333,7 @@ func TestCompositeUniqueIndexTableDeleteSQL(t *testing.T) {
 
 // Single column unique index
 func TestMultiTableDeleteSQL(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		"delete emp,dept from emp ,dept where emp.deptno = dept.deptno and emp.deptno = 10",
 		"delete emp,dept from emp ,dept where emp.deptno = dept.deptno and sal > 2000",
@@ -356,7 +352,7 @@ func TestMultiTableDeleteSQL(t *testing.T) {
 
 // Delete without index table
 func TestWithoutIndexTableDeleteSQL(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"delete from nation",
@@ -371,7 +367,7 @@ func TestWithoutIndexTableDeleteSQL(t *testing.T) {
 }
 
 func TestSingleTableUpdate(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"update dept set dname = 'XXX' where deptno = 10",
@@ -388,7 +384,7 @@ func TestSingleTableUpdate(t *testing.T) {
 }
 
 func TestSingleTableWithAliasUpdate(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"update emp t1 set t1.sal = t1.sal + 500, t1.comm = 1200 where t1.deptno = 10",
@@ -408,7 +404,7 @@ func TestSingleTableWithAliasUpdate(t *testing.T) {
 }
 
 func TestMultiTableUpdate(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		//1.-----------------
@@ -447,7 +443,7 @@ func TestMultiTableUpdate(t *testing.T) {
 // with both an AUTO_INCREMENT PK and a unique secondary index uses independent
 // equality lookup branches instead of an OR join over the base table.
 func TestBindReplaceWithUniqueSecondaryIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "replace into constraint_test.dept(dname, loc) values ('SALES', 'CHICAGO')"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -492,7 +488,7 @@ func TestBindReplaceWithUniqueSecondaryIndex(t *testing.T) {
 // composite unique secondary index the planner probes the serialized hidden
 // index key through the same equality-only conflict lookup path.
 func TestBindReplaceWithCompositeUniqueIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "replace into constraint_test.dept_composite_uk(dname, loc) values ('SALES', 'CHICAGO')"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -525,7 +521,7 @@ func TestBindReplaceWithCompositeUniqueIndex(t *testing.T) {
 }
 
 func TestBindReplaceSkipsUniqueIndexForStaticNull(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sql := "replace into constraint_test.fake_pk_t(a, b) values (null, 'nullable')"
 
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), sql, 1)
@@ -588,7 +584,7 @@ func TestBindReplaceSkipsCompositeUniqueIndexForAnyStaticNull(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 
 			stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), tt.sql, 1)
 			require.NoError(t, err)
@@ -633,7 +629,7 @@ func TestBindReplaceSkipsCompositeUniqueIndexForAnyStaticNull(t *testing.T) {
 }
 
 func TestUnicodeIndexDiagnosticExpressions(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, true)
 	typ := types.T_varchar.ToType().PlanType()
 	typ.Charset = uint32(collation.UTF8MB4UnicodeCIIdentity)

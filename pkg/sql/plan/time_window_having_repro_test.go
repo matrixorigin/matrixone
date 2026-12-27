@@ -42,7 +42,7 @@ func TestTimeWindowHavingRepeatedAggregateStaysAfterFill(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.objects["tw_repeated_having"] = &plan.ObjectRef{DbName: "test", ObjName: "tw_repeated_having", Obj: 42}
 			mock.ctxt.tables["tw_repeated_having"] = &plan.TableDef{
 				Name: "tw_repeated_having",
@@ -53,8 +53,7 @@ func TestTimeWindowHavingRepeatedAggregateStaysAfterFill(t *testing.T) {
 				},
 			}
 
-			queryPlan, err := runOneStmt(mock, t, "select series_id, _wstart\nfrom tw_repeated_having\ngroup by series_id\nhaving "+tc.having+"\ninterval(ts, 1, minute) gapfill(partition) fill(linear)\norder by series_id, _wstart")
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, "select series_id, _wstart\nfrom tw_repeated_having\ngroup by series_id\nhaving "+tc.having+"\ninterval(ts, 1, minute) gapfill(partition) fill(linear)\norder by series_id, _wstart")
 
 			var aggNode, timeWindowNode, fillNode, havingFilter *plan.Node
 			for _, node := range queryPlan.GetQuery().Nodes {
@@ -110,7 +109,7 @@ func TestTimeWindowHavingNestedAggregateRejected(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.objects["tw_repeated_having"] = &plan.ObjectRef{DbName: "test", ObjName: "tw_repeated_having", Obj: 42}
 			mock.ctxt.tables["tw_repeated_having"] = &plan.TableDef{
 				Name: "tw_repeated_having",

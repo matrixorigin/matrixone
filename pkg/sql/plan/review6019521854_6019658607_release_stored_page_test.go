@@ -42,7 +42,7 @@ func TestReleaseStoredPageGeneration(t *testing.T) {
 		{"current-generation recorded definition applies the enclosing page", func() *int64 { v := int64(1); return &v }()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, true)
 			t.Cleanup(compiler.GetProcess().Free)
 			data, err := json.Marshal(ViewData{Stmt: viewBody, DefaultDatabase: "db", SecurityType: "DEFINER", CTEScopeProtocol: tc.generation})
 			require.NoError(t, err)
@@ -53,8 +53,7 @@ func TestReleaseStoredPageGeneration(t *testing.T) {
 			}
 			compiler.objects["v_page"] = &ObjectRef{SchemaName: "db", ObjName: "v_page", Obj: int64(701)}
 			optimizer := &MockOptimizer{ctxt: *compiler}
-			logicPlan, err := runOneStmt(optimizer, t, fmt.Sprintf("select a from v_page order by a"))
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, optimizer, fmt.Sprintf("select a from v_page order by a"))
 			t.Logf("nodes: %s", logicPlan.GetQuery().String())
 			var stage *planpb.Node
 			for _, node := range logicPlan.GetQuery().Nodes {

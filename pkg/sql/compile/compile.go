@@ -7419,37 +7419,16 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 		probeScopes, buildScopes = rightscopes, leftscopes
 		probeIsLogicalLeft = false
 	}
-	reuse := !asofBuildLeft &&
-		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
-	if nullAwareStaysPlainOnReuse(node, reuse, false) {
-		node = plainNullAwareJoin(node)
-	}
-	// Every bucket of a local shuffle has its consumer on this CN. Counting
-	// the query workers again would add buckets that no consumer owns when
-	// the caller pinned the join to the coordinator.
-	bucketNum := int(node.Stats.Dop)
+	layout := c.planJoinShuffle(node, probeIsLogicalLeft, probeScopes, nil)
 	for i := range probeScopes {
 		probeScopes[i].PreScopes = append(probeScopes[i].PreScopes, buildScopes[i])
-		if !reuse {
-			shuffleOpForProbe := constructShuffleOperatorForJoin(
-				int32(bucketNum), node, probeIsLogicalLeft)
-			if asofBuildLeft && len(node.RuntimeFilterProbeList) > 0 {
-				// Shuffle HashBuild publishes PASS as its build-completion signal.
-				// After swapping the physical sides, move that wait to the logical
-				// right (physical probe); waiting on the logical-left build stream
-				// would create a self-dependency.
-				shuffleOpForProbe.RuntimeFilterSpec =
-					plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
-			}
+		if !layout.reuseProbe {
+			shuffleOpForProbe := layout.input(node, true)
 			shuffleOpForProbe.SetAnalyzeControl(c.anal.curNodeIdx, false)
 			probeScopes[i].setRootOperator(shuffleOpForProbe)
 		}
 
-		shuffleOpForBuild := constructShuffleOperatorForJoin(
-			int32(bucketNum), node, !probeIsLogicalLeft)
-		if asofBuildLeft {
-			shuffleOpForBuild.RuntimeFilterSpec = nil
-		}
+		shuffleOpForBuild := layout.input(node, false)
 		shuffleOpForBuild.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScopes[i].setRootOperator(shuffleOpForBuild)
 	}
@@ -7480,25 +7459,6 @@ func constructShuffleJoinOP(
 ) {
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, sharedPool, false)
-}
-
-// nullAwareStaysPlainOnReuse reports whether a null-aware RIGHT ANTI join
-// whose list reuses the shuffle of the join below runs as main's plain ANTI
-// join, with main's reuse and main's answer. A reused shuffle cannot tell
-// the other buckets that the list has a NULL key (in bucket 0 only), and
-// across CNs nothing carries "the list has a row" for it.
-func nullAwareStaysPlainOnReuse(node *plan.Node, reuse, remote bool) bool {
-	return reuse && isNullAwareAnti(node) && node.IsRightJoin &&
-		(node.NullAwareList || node.NullAwareOuter && remote)
-}
-
-// plainNullAwareJoin returns a copy of node without the null-aware facts,
-// for building operators; the plan itself, which a prepared statement may
-// run again on another layout, keeps them.
-func plainNullAwareJoin(node *plan.Node) *plan.Node {
-	plain := *node
-	plain.NullAwareOuter, plain.NullAwareList = false, false
-	return &plain
 }
 
 // scopesRunInThisProcess reports whether every scope runs on this CN.
@@ -7598,7 +7558,7 @@ func (c *Compile) compileDistributedShuffleJoin(
 		probeScopes, buildScopes = rights, lefts
 		probeIsLogicalLeft = false
 	}
-	shuffleJoins, node := c.newShuffleJoinScopeListAtSides(
+	shuffleJoins := c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, stageNodes, attachRemoteSources, probeIsLogicalLeft)
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
@@ -10855,44 +10815,24 @@ func (c *Compile) newShuffleJoinScopeListAt(
 	cnlist engine.Nodes,
 	attachRemoteSources bool,
 ) []*Scope {
-	scopes, _ := c.newShuffleJoinScopeListAtSides(
+	return c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, cnlist, attachRemoteSources, true)
-	return scopes
 }
 
-// Return the effective node as well as the scopes. Reusing a shuffle can
-// change the NULL handling required by both the join and its hash build.
 func (c *Compile) newShuffleJoinScopeListAtSides(
 	probeScopes, buildScopes []*Scope,
 	node *plan.Node,
 	cnlist engine.Nodes,
 	attachRemoteSources bool,
 	probeIsLogicalLeft bool,
-) ([]*Scope, *plan.Node) {
+) []*Scope {
 	if len(cnlist) == 0 {
 		cnlist = c.shuffleStageNodes(probeScopes)
 	}
-	if len(cnlist) <= 1 {
-		node.Stats.HashmapStats.ShuffleTypeForMultiCN = plan.ShuffleTypeForMultiCN_Simple
-	}
-
+	layout := c.planJoinShuffle(node, probeIsLogicalLeft, probeScopes, cnlist)
 	dop := int(node.Stats.Dop)
-	bucketNum := len(cnlist) * dop
-	reuse := probeIsLogicalLeft &&
-		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse &&
-		canReuseDistributedShuffleJoin(probeScopes, cnlist, dop)
-	// Multi-CN DEDUP normalizes the probe scopes below by merging them, so the
-	// per-bucket layout cannot be reused by the distributed join.
-	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
-		reuse = false
-	}
-	// A bucket on another CN cannot share "the list has a row" through one
-	// hashjoin.ListFacts; the list's shuffle then sends it as a mark.
-	nullAwareRemote := !(len(cnlist) == 1 && sameExecutionAddr(cnlist[0].Addr, c.addr))
-	if nullAwareStaysPlainOnReuse(node, reuse, nullAwareRemote) {
-		node = plainNullAwareJoin(node)
-	}
-	if !reuse {
+	bucketNum := int(layout.buckets)
+	if !layout.reuseProbe {
 		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
 	}
 	buildScopes = c.mergeShuffleJoinInput(node, buildScopes)
@@ -10912,7 +10852,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	lenLeft := len(probeScopes)
 	lenRight := len(buildScopes)
 
-	if !reuse {
+	if !layout.reuseProbe {
 		for _, cn := range cnlist {
 			probes := make([]*Scope, dop)
 			builds := make([]*Scope, dop)
@@ -10953,18 +10893,10 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	}
 
 	currentFirstFlag := c.anal.isFirst
-	if !reuse {
+	if !layout.reuseProbe {
 		for i := range probeScopes {
-			shuffleProbeOp := constructShuffleOperatorForJoin(
-				int32(bucketNum), node, probeIsLogicalLeft)
-			if !probeIsLogicalLeft && len(node.RuntimeFilterProbeList) > 0 {
-				shuffleProbeOp.RuntimeFilterSpec =
-					plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
-			}
+			shuffleProbeOp := layout.input(node, true)
 			shuffleProbeOp.DrainAllBuckets = true
-			shuffleProbeOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
-				isNullAwareListShuffle(node, probeIsLogicalLeft)
-			//shuffleProbeOp.SetIdx(c.anal.curNodeIdx)
 			shuffleProbeOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			probeScopes[i].setRootOperator(shuffleProbeOp)
 
@@ -10972,7 +10904,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 				probeScopes[i] = c.newMergeScopeByCN([]*Scope{probeScopes[i]}, probeScopes[i].NodeInfo)
 			}
 
-			dispatchArg := constructDispatch(i, shuffleProbes, probeScopes[i], node, true)
+			dispatchArg := constructShuffleDispatch(i, shuffleProbes, probeScopes[i], layout.routing, true)
 			dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 			probeScopes[i].setRootOperator(dispatchArg)
 			probeScopes[i].IsEnd = true
@@ -10983,15 +10915,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 
 	c.anal.isFirst = currentFirstFlag
 	for i := range buildScopes {
-		shuffleBuildOp := constructShuffleOperatorForJoin(
-			int32(bucketNum), node, !probeIsLogicalLeft)
-		if !probeIsLogicalLeft {
-			shuffleBuildOp.RuntimeFilterSpec = nil
-		}
+		shuffleBuildOp := layout.input(node, false)
 		shuffleBuildOp.DrainAllBuckets = true
-		shuffleBuildOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
-			isNullAwareListShuffle(node, !probeIsLogicalLeft)
-		//shuffleBuildOp.SetIdx(c.anal.curNodeIdx)
 		shuffleBuildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		buildScopes[i].setRootOperator(shuffleBuildOp)
 
@@ -10999,7 +10924,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 			buildScopes[i] = c.newMergeScopeByCN([]*Scope{buildScopes[i]}, buildScopes[i].NodeInfo)
 		}
 
-		dispatchArg := constructDispatch(i, shuffleBuilds, buildScopes[i], node, false)
+		dispatchArg := constructShuffleDispatch(i, shuffleBuilds, buildScopes[i], layout.routing, false)
 		dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScopes[i].setRootOperator(dispatchArg)
 		buildScopes[i].IsEnd = true
@@ -11008,9 +10933,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	}
 	// Each shuffle at a source counts its stream as the node's input. A reused
 	// probe partition has no such shuffle, so its consumer, the join, counts it.
-	c.anal.isFirst = reuse && currentFirstFlag
+	c.anal.isFirst = layout.reuseProbe && currentFirstFlag
 	c.hasMergeOp = true
-	if !reuse {
+	if !layout.reuseProbe {
 		for i := range shuffleProbes {
 			mergeOp := merge.NewArgument()
 			mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
@@ -11018,7 +10943,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 		}
 	}
 
-	return shuffleProbes, node
+	return shuffleProbes
 }
 
 // attachShuffleDispatchSource prefers a receiver bucket on the source CN. A

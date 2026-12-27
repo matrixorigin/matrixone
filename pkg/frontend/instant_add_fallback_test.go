@@ -160,7 +160,7 @@ func setupTwoCNFallbackSession(
 	origin lockservice.LockService,
 ) (*Session, func()) {
 	t.Helper()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.SetFromRealUser(true)
 	ses.SetDatabaseName("testdb")
 
@@ -908,7 +908,7 @@ func TestInstantAddCopyFallbackDeferredAndFailedUnlockNeverStartT2(t *testing.T)
 	} {
 		t.Run(tc.name+" never starts T2", func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.SetFromRealUser(true)
 			defer ses.Close()
 
@@ -982,7 +982,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 	t.Run("unavailable workspace blocks replay but still rolls back", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ctx := defines.AttachAccountId(t.Context(), sysAccountID)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		eng := mock_frontend.NewMockEngine(ctrl)
 		eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
@@ -990,7 +990,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 		op := newFallbackStatusTxnOp(1, lockservice.BoundedUnlockInlineReleased)
 		op.workspace = nil
 		ses.txnHandler.txnOp, ses.txnHandler.txnCtx = op, ctx
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses, ec.stmt, ec.suppressFallbackRollbackAccounting = ses, &tree.AlterTable{}, true
 		err := finishTxnFunc(ses, plan2.ErrInstantAddCopyFallback, ec)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
@@ -1000,7 +1000,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 
 	t.Run("single attempt cap stops when T2 also returns sentinel", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 
@@ -1074,7 +1074,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 
 	t.Run("explicit BEGIN transaction never restarts T2 and preserves active txn", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 
@@ -1139,8 +1139,8 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 	})
 
 	t.Run("ordinary statements and non-eligible shapes pay zero overhead and keep txnUnlockWait=0", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 		ses.SetDatabaseName("testdb")
@@ -1250,7 +1250,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 
 	t.Run("StatementInfo stays open across T1 fallback and ends once on T2 success", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 
@@ -1352,8 +1352,8 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 }
 
 func TestForceCopyAddColumnPropagationInPlanningHelpers(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetFromRealUser(true)
 	defer ses.Close()
 
@@ -1422,7 +1422,7 @@ func TestForceCopyAddColumnPropagationInPlanningHelpers(t *testing.T) {
 
 	t.Run("multi-statement COM_QUERY rebuilds only the fallback ALTER statement", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 		ses.ruleCache = map[string]string{}

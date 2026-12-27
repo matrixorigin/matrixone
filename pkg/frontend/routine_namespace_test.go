@@ -169,12 +169,11 @@ func TestRoutineCatalogDatabaseUsesSnapshotTenant(t *testing.T) {
 	snapshot := &planpb.Snapshot{Tenant: &planpb.SnapshotTenant{TenantID: 7}}
 	require.Equal(t, uint32(7), routineCatalogAccountID(0, snapshot))
 	require.Equal(t, uint32(9), routineCatalogAccountID(9, nil))
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result["select dat_id from mo_catalog.mo_database where datname = 'source_db' and account_id = 7;"] = singleInt64Result("dat_id", 88)
 	ctx := defines.AttachAccountId(context.Background(), 7)
 	id, err := routineCatalogDatabaseID(ctx, bh, "source_db", routineCatalogAccountID(0, snapshot), snapshot)
 	require.NoError(t, err)
 	require.Equal(t, uint64(88), id)
-	require.Contains(t, bh.executedSqls[0], "account_id = 7")
+	require.Contains(t, bh.executedSQLs[0], "account_id = 7")
 }

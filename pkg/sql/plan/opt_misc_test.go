@@ -567,7 +567,7 @@ func TestAggregateDependsOnInputOrder(t *testing.T) {
 }
 
 func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		`WITH ranked AS (
@@ -591,8 +591,7 @@ func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
 	}
 
 	for _, sql := range sqls {
-		_, err := buildSingleStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustBuildAndCopy(t, mock, sql)
 	}
 }
 

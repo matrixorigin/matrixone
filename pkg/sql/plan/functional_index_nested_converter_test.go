@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -48,8 +46,7 @@ func TestFunctionalIndexDefaultPathKeepsLegacyConverterContract(t *testing.T) {
 
 	bindNoOptIn := func(t *testing.T, sql string) *planpb.Expr {
 		t.Helper()
-		stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, proc.Ctx, sql)
 		defer stmt.Free()
 		ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 		binder := NewGeneratedColBinder(proc.Ctx, names, colTypes)

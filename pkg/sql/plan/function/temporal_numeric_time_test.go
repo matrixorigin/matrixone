@@ -56,8 +56,7 @@ func TestTimeDoubleComparisonCoercion(t *testing.T) {
 
 			for _, operator := range []string{"=", "<=>", "!=", ">", ">=", "<", "<="} {
 				t.Run(operator, func(t *testing.T) {
-					get, err := GetFunctionByName(context.Background(), operator, []types.Type{tc.left, tc.right})
-					require.NoError(t, err)
+					get := mustResolveFunction(t, context.Background(), operator, []types.Type{tc.left, tc.right})
 					targets, shouldCast := get.ShouldDoImplicitTypeCast()
 					require.True(t, shouldCast)
 					require.Len(t, targets, 2)

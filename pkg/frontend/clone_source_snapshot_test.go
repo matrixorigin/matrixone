@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -77,7 +78,7 @@ func requireCatalogSnapshotSQL(t *testing.T, sql string, want timestamp.Timestam
 		func() {
 			defer statement.Free()
 			compiler := &cloneHintCompilerContext{
-				MockCompilerContext: sqlplan.NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t)),
 			}
 			resolved, err := sqlplan.NewQueryBuilder(plan.Query_INSERT, compiler, false, true).ResolveTsHint(statement.(*tree.CloneTable).SrcTable.AtTsExpr)
 			require.NoError(t, err, sql)
@@ -259,7 +260,7 @@ func TestCloneSourceSnapshotRoundTrip(t *testing.T) {
 				return
 			}
 			compiler := &cloneHintCompilerContext{
-				MockCompilerContext: sqlplan.NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t)),
 				snapshot:            &plan.Snapshot{TS: &restoreTS, Tenant: &plan.SnapshotTenant{TenantID: 17}},
 			}
 			resolved, err := sqlplan.NewQueryBuilder(plan.Query_INSERT, compiler, false, true).ResolveTsHint(hint)

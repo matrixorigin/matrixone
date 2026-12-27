@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,7 +33,7 @@ import (
 // non-symmetric multi-byte case must not become the little-endian minimal
 // 0201.
 func TestExplicitCastBitToBinaryDeclaredWidthBytes(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 
 	bit64 := types.New(types.T_bit, 64, 0)
 	zeros8 := strings.Repeat("\x00", 8)

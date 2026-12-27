@@ -3682,8 +3682,7 @@ func TestCastJsonToNumeric(t *testing.T) {
 func TestCastJsonToBool(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	require.True(t, IfTypeCastSupported(types.T_json, types.T_bool))
-	_, err := GetFunctionByName(context.Background(), "cast", []types.Type{types.T_json.ToType(), types.T_bool.ToType()})
-	require.NoError(t, err)
+	mustResolveFunction(t, context.Background(), "cast", []types.Type{types.T_json.ToType(), types.T_bool.ToType()})
 
 	run := func(t *testing.T, name string, jsonTexts []string, nulls []bool,
 		expected []bool, expectedNulls []bool, wantErr bool) {
@@ -3770,15 +3769,13 @@ func TestCastJsonToJson(t *testing.T) {
 func TestCastJsonToJsonOverloadResolution(t *testing.T) {
 	require.True(t, IfTypeCastSupported(types.T_json, types.T_json))
 
-	_, err := GetFunctionByName(context.Background(), "cast", []types.Type{types.T_json.ToType(), types.T_json.ToType()})
-	require.NoError(t, err)
+	mustResolveFunction(t, context.Background(), "cast", []types.Type{types.T_json.ToType(), types.T_json.ToType()})
 }
 
 func TestCastJsonToBlobOverloadResolution(t *testing.T) {
 	require.True(t, IfTypeCastSupported(types.T_json, types.T_blob))
 
-	_, err := GetFunctionByName(context.Background(), "cast", []types.Type{types.T_json.ToType(), types.T_blob.ToType()})
-	require.NoError(t, err)
+	mustResolveFunction(t, context.Background(), "cast", []types.Type{types.T_json.ToType(), types.T_blob.ToType()})
 }
 
 func TestCastToJSONSupportedTypes(t *testing.T) {

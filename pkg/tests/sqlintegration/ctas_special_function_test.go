@@ -16,12 +16,11 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,22 +28,16 @@ func TestCTASSpecialFunctionSyntax(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 
 		const schema = "ctas_special_function_29330"
-		_, err = db.ExecContext(ctx, "drop database if exists "+schema)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+schema)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
-		_, err = db.ExecContext(ctx, "create database "+schema)
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "create table "+schema+".s(a varchar(8), b varchar(32))")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "insert into "+schema+".s values ('ab', 'ababXabab')")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create database "+schema)
+		testutils.RequireExec(t, ctx, db, "create table "+schema+".s(a varchar(8), b varchar(32))")
+		testutils.RequireExec(t, ctx, db, "insert into "+schema+".s values ('ab', 'ababXabab')")
 
 		for _, tc := range []struct {
 			name  string
@@ -60,8 +53,7 @@ func TestCTASSpecialFunctionSyntax(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				table := schema + "." + tc.table
-				_, err := db.ExecContext(ctx, "create table "+table+" as select "+tc.expr+" as v from "+schema+".s")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "create table "+table+" as select "+tc.expr+" as v from "+schema+".s")
 				var actual any
 				switch tc.want.(type) {
 				case string:

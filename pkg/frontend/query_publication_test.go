@@ -265,8 +265,8 @@ func TestQueryPublicationHistoricalSourceAvailability(t *testing.T) {
 }
 
 func TestEmptyTablePublicationReadsHistoricalPublisherIdentity(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newSes(nil, ctrl)
+
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = &TenantInfo{Tenant: "reader", TenantID: 7}
 	ctx := defines.AttachAccountId(t.Context(), 7)
 	data, authority := &backgroundExecTest{}, &backgroundExecTest{}
@@ -312,7 +312,7 @@ func TestEmptyTablePublicationReadsHistoricalPublisherIdentity(t *testing.T) {
 
 func TestQueryPublicationStatementUsesBoundSubscriber(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
-	ses := newSes(nil, gomock.NewController(t))
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = &TenantInfo{Tenant: sysAccountName, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID}
 	data, authority := &backgroundExecTest{}, &backgroundExecTest{}
 	data.init()

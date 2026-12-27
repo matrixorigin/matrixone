@@ -660,8 +660,8 @@ func TestViewMetadataTablesAreRebuiltDuringRestore(t *testing.T) {
 }
 
 func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	t.Run("capability disabled", func(t *testing.T) {
@@ -702,8 +702,8 @@ func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *te
 }
 
 func TestPrepareViewMetadataMutationCatalogCompatibilityAndFailures(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	statements := compile.ViewMetadataRequireRevalidationSQL()
 
@@ -730,8 +730,8 @@ func TestPrepareViewMetadataMutationCatalogCompatibilityAndFailures(t *testing.T
 }
 
 func TestPublicationInvalidationPersistsMarkerWhenCapabilityIsClosed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	bh := newBackgroundExecTest()
 	require.NoError(t, invalidatePublicationViewMetadata(context.Background(), bh, ses.GetService(),
@@ -743,8 +743,8 @@ func TestPublicationInvalidationPersistsMarkerWhenCapabilityIsClosed(t *testing.
 }
 
 func TestReconcileAccountViewMetadataUsesSystemContext(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	bh := newBackgroundExecTest()
 	require.NoError(t, reconcileAccountViewMetadataEnabled(context.Background(), bh, 42))
@@ -1345,9 +1345,8 @@ func TestMarkedAccountRestorePreflightsBeforeDestructiveWorkBelowCapability(t *t
 
 func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion74)
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	const (
@@ -1724,8 +1723,8 @@ func TestRestoreTablesWithFkRejectsReferencedTable(t *testing.T) {
 }
 
 func TestRestoreTableRejectsReferencedTableBeforeMutation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	bh := newBackgroundExecTest()
@@ -2282,10 +2281,8 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 
 func Test_fkTablesTopoSortWithTS(t *testing.T) {
 	convey.Convey("fkTablesTopoSortWithTS ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2323,10 +2320,8 @@ func Test_fkTablesTopoSortWithTS(t *testing.T) {
 
 func Test_getFkDepsWithTS(t *testing.T) {
 	convey.Convey("getFkDepsWithTS ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2393,10 +2388,8 @@ func Test_getFkDepsWithTS(t *testing.T) {
 
 func Test_restoreAccountUsingClusterSnapshotToNew(t *testing.T) {
 	convey.Convey("restoreAccountUsingClusterSnapshotToNew ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2428,14 +2421,11 @@ func Test_restoreAccountUsingClusterSnapshotToNew(t *testing.T) {
 
 func Test_dropExistsAccount_InRestoreTransaction(t *testing.T) {
 	convey.Convey("dropExistsAccount should not create new transaction during restore", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTestWithHistory{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -2565,10 +2555,8 @@ func newMrsEmpty() *MysqlResultSet {
 
 func Test_handleGetSnapshotTs(t *testing.T) {
 	convey.Convey("handleGetSnapshotTs success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2630,10 +2618,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs snapshot not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2688,10 +2674,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs publication permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2743,10 +2727,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2797,10 +2779,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 
 func Test_handleGetDatabases(t *testing.T) {
 	convey.Convey("handleGetDatabases success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2865,10 +2845,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases snapshot not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2923,10 +2901,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2978,10 +2954,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases empty database list", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3046,10 +3020,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3100,8 +3072,6 @@ func Test_handleGetDatabases(t *testing.T) {
 
 func Test_getAccountFromPublication(t *testing.T) {
 	convey.Convey("getAccountFromPublication success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3126,8 +3096,6 @@ func Test_getAccountFromPublication(t *testing.T) {
 	})
 
 	convey.Convey("getAccountFromPublication publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3149,8 +3117,6 @@ func Test_getAccountFromPublication(t *testing.T) {
 	})
 
 	convey.Convey("getAccountFromPublication permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3175,8 +3141,6 @@ func Test_getAccountFromPublication(t *testing.T) {
 	})
 
 	convey.Convey("getAccountFromPublication with 'all' in account_list", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3264,10 +3228,8 @@ func newMrsForMoIndexes(records [][]interface{}) *MysqlResultSet {
 // Test_handleGetMoIndexes_GoodPath tests the good path of handleGetMoIndexes
 func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 	convey.Convey("handleGetMoIndexes good path - with snapshot", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3336,10 +3298,8 @@ func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 	})
 
 	convey.Convey("handleGetMoIndexes good path - without snapshot (use current timestamp)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3407,7 +3367,7 @@ func Test_handleInternalGetDdl_GoodPath(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3534,9 +3494,9 @@ func newDdlBatchForTest(mp *mpool.MPool, records [][]interface{}) *batch.Batch {
 // identifiers must survive the SQL literal boundary and still produce the
 // dependency order consumed by the restore path (issue #26144).
 func TestRestoreSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
-	ctrl := gomock.NewController(t)
+
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	bh := newBackgroundExecTest()
 	beginErr := errors.New("begin failed")
@@ -3557,9 +3517,9 @@ func TestRestoreSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
 }
 
 func TestDropSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
-	ctrl := gomock.NewController(t)
+
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:      sysAccountName,
@@ -3597,10 +3557,8 @@ func TestValidateAccountLifecycleTxnRejectsOptimistic(t *testing.T) {
 }
 
 func TestDataBranchAuditFkDepsEscapesQuotedNames(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)

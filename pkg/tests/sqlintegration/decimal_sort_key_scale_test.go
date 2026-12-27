@@ -17,12 +17,12 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,10 +34,8 @@ func TestDecimalSortKeyLiteralScale(t *testing.T) {
 }
 
 func runDecimalSortKeyLiteralScale(t *testing.T, cluster embed.Cluster) {
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
+	db := testutils.OpenCN(t, cn)
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
@@ -148,8 +146,7 @@ func runDecimalSortKeyLiteralScale(t *testing.T, cluster embed.Cluster) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "20301")
 
-	stmt, err := conn.PrepareContext(ctx, "select id from t where p<? order by id")
-	require.NoError(t, err)
+	stmt := testutils.RequirePrepare(t, ctx, conn, "select id from t where p<? order by id")
 	defer stmt.Close()
 	for _, tc := range []struct {
 		bound any
@@ -167,8 +164,7 @@ func runDecimalSortKeyLiteralScale(t *testing.T, cluster embed.Cluster) {
 		require.NoError(t, rows.Err())
 	}
 
-	inStmt, err := conn.PrepareContext(ctx, "select id from t where p in (?,?) order by id")
-	require.NoError(t, err)
+	inStmt := testutils.RequirePrepare(t, ctx, conn, "select id from t where p in (?,?) order by id")
 	defer inStmt.Close()
 	inRows, err := inStmt.QueryContext(ctx, 0.5, 0.50005)
 	require.NoError(t, err)
@@ -184,8 +180,7 @@ func runDecimalSortKeyLiteralScale(t *testing.T, cluster embed.Cluster) {
 
 	tx, err := conn.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	_, err = tx.ExecContext(ctx, "insert into t values(0.25,9)")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, tx, "insert into t values(0.25,9)")
 	rows, err := tx.QueryContext(ctx, "select id from t where p<1 order by id")
 	require.NoError(t, err)
 	defer rows.Close()

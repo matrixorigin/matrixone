@@ -16,12 +16,12 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,11 +30,9 @@ func TestIssue26640CrossAccountRestoreRebindsPrivileges(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		sysDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer sysDB.Close()
 
 		const (
@@ -53,40 +51,38 @@ func TestIssue26640CrossAccountRestoreRebindsPrivileges(t *testing.T) {
 		cleanup()
 		defer cleanup()
 
-		execSQLRequire(t, ctx, sysDB,
+		testutils.RequireExec(t, ctx, sysDB,
 			"create account `"+sourceAccount+"` admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, sysDB,
+		testutils.RequireExec(t, ctx, sysDB,
 			"create account `"+targetAccount+"` admin_name 'admin' identified by '111'")
 
-		sourceDB, err := sql.Open("mysql", fmt.Sprintf(
+		sourceDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", sourceAccount, port,
 		))
-		require.NoError(t, err)
 		defer sourceDB.Close()
-		execSQLRequire(t, ctx, sourceDB, "create database `"+databaseName+"`")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB, "create database `"+databaseName+"`")
+		testutils.RequireExec(t, ctx, sourceDB,
 			"create table `"+databaseName+"`.orders (id int primary key, note varchar(32))")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB,
 			"insert into `"+databaseName+"`.orders values (1, 'snapshotted')")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB,
 			"create view `"+databaseName+"`.order_view as select id, note from `"+databaseName+"`.orders")
-		execSQLRequire(t, ctx, sourceDB, "create role snapshot_reader")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB, "create role snapshot_reader")
+		testutils.RequireExec(t, ctx, sourceDB,
 			"create user source_reader identified by '111' default role snapshot_reader")
-		execSQLRequire(t, ctx, sourceDB, "grant connect on account * to snapshot_reader")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB, "grant connect on account * to snapshot_reader")
+		testutils.RequireExec(t, ctx, sourceDB,
 			"grant select on table `"+databaseName+"`.orders to snapshot_reader")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB,
 			"grant select on view `"+databaseName+"`.order_view to snapshot_reader")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB,
 			"grant insert on table `"+databaseName+"`.* to snapshot_reader")
-		execSQLRequire(t, ctx, sourceDB,
+		testutils.RequireExec(t, ctx, sourceDB,
 			"grant create table on database `"+databaseName+"` to snapshot_reader")
-		execSQLRequire(t, ctx, sourceDB, "grant snapshot_reader to source_reader")
-		sourceReaderDB, err := sql.Open("mysql", fmt.Sprintf(
+		testutils.RequireExec(t, ctx, sourceDB, "grant snapshot_reader to source_reader")
+		sourceReaderDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#source_reader#snapshot_reader:111@tcp(127.0.0.1:%d)/", sourceAccount, port,
 		))
-		require.NoError(t, err)
 		defer sourceReaderDB.Close()
 		var count int
 		require.NoError(t, sourceReaderDB.QueryRowContext(ctx,
@@ -99,15 +95,14 @@ func TestIssue26640CrossAccountRestoreRebindsPrivileges(t *testing.T) {
 			databaseName,
 		).Scan(&sourceLogicalID))
 
-		execSQLRequire(t, ctx, sysDB,
+		testutils.RequireExec(t, ctx, sysDB,
 			"create snapshot "+snapshotName+" for account `"+sourceAccount+"`")
-		execSQLRequire(t, ctx, sysDB,
+		testutils.RequireExec(t, ctx, sysDB,
 			"restore account `"+sourceAccount+"`{snapshot='"+snapshotName+"'} to account `"+targetAccount+"`")
 
-		targetAdminDB, err := sql.Open("mysql", fmt.Sprintf(
+		targetAdminDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", targetAccount, port,
 		))
-		require.NoError(t, err)
 		defer targetAdminDB.Close()
 		var targetPhysicalID, targetLogicalID, restoredPrivilegeID uint64
 		require.NoError(t, targetAdminDB.QueryRowContext(ctx,
@@ -136,8 +131,8 @@ func TestIssue26640CrossAccountRestoreRebindsPrivileges(t *testing.T) {
 		// TRUNCATE replaces the physical table incarnation while preserving its
 		// authorization identity. A restored grant must therefore bind to the
 		// logical ID, not merely to the target's current physical ID.
-		execSQLRequire(t, ctx, targetAdminDB, "truncate table `"+databaseName+"`.orders")
-		execSQLRequire(t, ctx, targetAdminDB,
+		testutils.RequireExec(t, ctx, targetAdminDB, "truncate table `"+databaseName+"`.orders")
+		testutils.RequireExec(t, ctx, targetAdminDB,
 			"insert into `"+databaseName+"`.orders values (1, 'after truncate')")
 		var truncatedPhysicalID, truncatedLogicalID uint64
 		require.NoError(t, targetAdminDB.QueryRowContext(ctx,
@@ -147,10 +142,9 @@ func TestIssue26640CrossAccountRestoreRebindsPrivileges(t *testing.T) {
 		require.NotEqual(t, targetPhysicalID, truncatedPhysicalID)
 		require.Equal(t, targetLogicalID, truncatedLogicalID)
 
-		readerDB, err := sql.Open("mysql", fmt.Sprintf(
+		readerDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#source_reader#snapshot_reader:111@tcp(127.0.0.1:%d)/", targetAccount, port,
 		))
-		require.NoError(t, err)
 		defer readerDB.Close()
 		var role string
 		require.NoError(t, readerDB.QueryRowContext(ctx, "select current_role()").Scan(&role))
@@ -158,9 +152,9 @@ func TestIssue26640CrossAccountRestoreRebindsPrivileges(t *testing.T) {
 		require.NoError(t, readerDB.QueryRowContext(ctx,
 			"select count(*) from `"+databaseName+"`.orders").Scan(&count))
 		require.Equal(t, 1, count)
-		execSQLRequire(t, ctx, readerDB,
+		testutils.RequireExec(t, ctx, readerDB,
 			"insert into `"+databaseName+"`.orders values (2, 'database wildcard grant')")
-		execSQLRequire(t, ctx, readerDB,
+		testutils.RequireExec(t, ctx, readerDB,
 			"create table `"+databaseName+"`.created_by_restored_role (id int)")
 	})
 }
@@ -170,11 +164,9 @@ func TestIssue26640AccountPITRUsesCatalogRestoreHandlers(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		sysDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer sysDB.Close()
 
 		const (
@@ -183,7 +175,7 @@ func TestIssue26640AccountPITRUsesCatalogRestoreHandlers(t *testing.T) {
 			databaseName = "issue_26640_pitr_db"
 		)
 		execSQLMaybe(t, ctx, sysDB, "drop account if exists `"+accountName+"`")
-		execSQLRequire(t, ctx, sysDB,
+		testutils.RequireExec(t, ctx, sysDB,
 			"create account `"+accountName+"` admin_name 'admin' identified by '111'")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -191,29 +183,28 @@ func TestIssue26640AccountPITRUsesCatalogRestoreHandlers(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, sysDB, "drop account if exists `"+accountName+"`")
 		}()
 
-		adminDB, err := sql.Open("mysql", fmt.Sprintf(
+		adminDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port,
 		))
-		require.NoError(t, err)
 		defer adminDB.Close()
-		execSQLRequire(t, ctx, adminDB, "create pitr "+pitrName+" for account range 1 'h'")
+		testutils.RequireExec(t, ctx, adminDB, "create pitr "+pitrName+" for account range 1 'h'")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, adminDB, "drop pitr if exists "+pitrName)
 		}()
 
-		execSQLRequire(t, ctx, adminDB, "create database `"+databaseName+"`")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "create database `"+databaseName+"`")
+		testutils.RequireExec(t, ctx, adminDB,
 			"create table `"+databaseName+"`.orders (id int primary key)")
-		execSQLRequire(t, ctx, adminDB, "insert into `"+databaseName+"`.orders values (1)")
-		execSQLRequire(t, ctx, adminDB, "create role pitr_reader")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "insert into `"+databaseName+"`.orders values (1)")
+		testutils.RequireExec(t, ctx, adminDB, "create role pitr_reader")
+		testutils.RequireExec(t, ctx, adminDB,
 			"create user pitr_user identified by '111' default role pitr_reader")
-		execSQLRequire(t, ctx, adminDB, "grant connect on account * to pitr_reader")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to pitr_reader")
+		testutils.RequireExec(t, ctx, adminDB,
 			"grant select on table `"+databaseName+"`.orders to pitr_reader")
-		execSQLRequire(t, ctx, adminDB, "grant pitr_reader to pitr_user")
+		testutils.RequireExec(t, ctx, adminDB, "grant pitr_reader to pitr_user")
 
 		// PITR timestamps have second precision. Waiting through one server-side
 		// second makes the chosen timestamp strictly newer than all setup commits;
@@ -228,9 +219,9 @@ func TestIssue26640AccountPITRUsesCatalogRestoreHandlers(t *testing.T) {
 		require.NoError(t, adminDB.QueryRowContext(ctx,
 			"select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s')").Scan(&restoreAt))
 
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"revoke select on table `"+databaseName+"`.orders from pitr_reader")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"restore from pitr "+pitrName+" '"+restoreAt+"'")
 
 		var restoredLogicalID, restoredPrivilegeID uint64
@@ -244,10 +235,9 @@ func TestIssue26640AccountPITRUsesCatalogRestoreHandlers(t *testing.T) {
 		).Scan(&restoredPrivilegeID))
 		require.Equal(t, restoredLogicalID, restoredPrivilegeID)
 
-		readerDB, err := sql.Open("mysql", fmt.Sprintf(
+		readerDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#pitr_user#pitr_reader:111@tcp(127.0.0.1:%d)/", accountName, port,
 		))
-		require.NoError(t, err)
 		defer readerDB.Close()
 		var count int
 		require.NoError(t, readerDB.QueryRowContext(ctx,

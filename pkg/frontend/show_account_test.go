@@ -24,7 +24,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -253,8 +252,6 @@ func TestBuildShowAccountsSQL(t *testing.T) {
 }
 
 func Test_updateStorageSize(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	proc := testutil.NewProc(t)
 
@@ -267,8 +264,7 @@ func Test_updateStorageSize(t *testing.T) {
 }
 
 func Test_updateCount(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+
 	proc := testutil.NewProc(t)
 
 	ori := int64(0x12)
@@ -294,8 +290,7 @@ func TestRequestStorageUsageWithNoTN(t *testing.T) {
 		emptyCluster.Close()
 	})
 
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	response, tried, err := requestStorageUsage(context.Background(), ses, nil)

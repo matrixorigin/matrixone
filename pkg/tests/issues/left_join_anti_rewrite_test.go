@@ -25,6 +25,7 @@ import (
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,11 +34,9 @@ func TestOuterAndAntiJoinRewritesPreserveSQLResults(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const database = "left_join_anti_marker"
@@ -47,14 +46,14 @@ func TestOuterAndAntiJoinRewritesPreserveSQLResults(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+database)
-		execSQLRequire(t, ctx, db, "use "+database)
-		execSQLRequire(t, ctx, db, "create table left_rows (id int primary key)")
-		execSQLRequire(t, ctx, db, "create table right_rows (id int primary key)")
-		execSQLRequire(t, ctx, db, "insert into left_rows values (1)")
+		testutils.RequireExec(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "use "+database)
+		testutils.RequireExec(t, ctx, db, "create table left_rows (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table right_rows (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "insert into left_rows values (1)")
 
 		var count int
-		err = db.QueryRowContext(ctx, `select count(*)
+		err := db.QueryRowContext(ctx, `select count(*)
 			from left_rows l left join right_rows r on l.id = r.id
 			where coalesce(r.id, 0) is null`).Scan(&count)
 		require.NoError(t, err)
@@ -72,10 +71,10 @@ func TestOuterAndAntiJoinRewritesPreserveSQLResults(t *testing.T) {
 		// Positive LEFT-to-ANTI path.  The right marker is declared NOT NULL,
 		// while duplicate right matches and a NULL left key exercise bag and
 		// three-valued semantics.
-		execSQLRequire(t, ctx, db, "create table anti_left (id int)")
-		execSQLRequire(t, ctx, db, "create table anti_right (id int not null, payload varchar(10))")
-		execSQLRequire(t, ctx, db, "insert into anti_left values (null), (1), (2), (3)")
-		execSQLRequire(t, ctx, db, "insert into anti_right values (1, 'x'), (1, null), (4, 'unused')")
+		testutils.RequireExec(t, ctx, db, "create table anti_left (id int)")
+		testutils.RequireExec(t, ctx, db, "create table anti_right (id int not null, payload varchar(10))")
+		testutils.RequireExec(t, ctx, db, "insert into anti_left values (null), (1), (2), (3)")
+		testutils.RequireExec(t, ctx, db, "insert into anti_right values (1, 'x'), (1, null), (4, 'unused')")
 		antiRows := querySingleStringColumn(t, ctx, db, `
 			select if(l.id is null, 'NULL', cast(l.id as char))
 			from anti_left l left join anti_right r on l.id = r.id
@@ -86,12 +85,12 @@ func TestOuterAndAntiJoinRewritesPreserveSQLResults(t *testing.T) {
 		// Preserved-side association: the unique inner input filters the
 		// preserved side before the LEFT join.  The explicitly associated query
 		// is an independent relational oracle for the optimized spelling.
-		execSQLRequire(t, ctx, db, "create table preserved_left (id int, note varchar(10))")
-		execSQLRequire(t, ctx, db, "create table preserved_many (aid int, payload varchar(10))")
-		execSQLRequire(t, ctx, db, "create table preserved_unique (id int primary key)")
-		execSQLRequire(t, ctx, db, "insert into preserved_left values (null, 'null-key'), (1, 'one'), (2, 'two'), (3, 'three')")
-		execSQLRequire(t, ctx, db, "insert into preserved_many values (1, 'b1'), (1, null), (4, 'unused')")
-		execSQLRequire(t, ctx, db, "insert into preserved_unique values (1), (2), (4)")
+		testutils.RequireExec(t, ctx, db, "create table preserved_left (id int, note varchar(10))")
+		testutils.RequireExec(t, ctx, db, "create table preserved_many (aid int, payload varchar(10))")
+		testutils.RequireExec(t, ctx, db, "create table preserved_unique (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "insert into preserved_left values (null, 'null-key'), (1, 'one'), (2, 'two'), (3, 'three')")
+		testutils.RequireExec(t, ctx, db, "insert into preserved_many values (1, 'b1'), (1, null), (4, 'unused')")
+		testutils.RequireExec(t, ctx, db, "insert into preserved_unique values (1), (2), (4)")
 		const preservedSelect = `select concat(cast(l.id as char), ':', ifnull(b.payload, 'NULL'))
 			from preserved_left l
 			left join preserved_many b on l.id = b.aid
@@ -107,12 +106,12 @@ func TestOuterAndAntiJoinRewritesPreserveSQLResults(t *testing.T) {
 
 		// Nullable-side association: the upper equality rejects NULL-extended
 		// rows, so joining the nullable and third inputs first is equivalent.
-		execSQLRequire(t, ctx, db, "create table nullable_left (id int)")
-		execSQLRequire(t, ctx, db, "create table nullable_many (aid int, ck int, payload varchar(10))")
-		execSQLRequire(t, ctx, db, "create table nullable_other (ck int, payload varchar(10))")
-		execSQLRequire(t, ctx, db, "insert into nullable_left values (null), (1), (2), (3)")
-		execSQLRequire(t, ctx, db, "insert into nullable_many values (1, 10, 'b1'), (1, 10, null), (2, null, 'b2'), (4, 10, 'unused')")
-		execSQLRequire(t, ctx, db, "insert into nullable_other values (10, 'c1'), (10, null), (null, 'cn')")
+		testutils.RequireExec(t, ctx, db, "create table nullable_left (id int)")
+		testutils.RequireExec(t, ctx, db, "create table nullable_many (aid int, ck int, payload varchar(10))")
+		testutils.RequireExec(t, ctx, db, "create table nullable_other (ck int, payload varchar(10))")
+		testutils.RequireExec(t, ctx, db, "insert into nullable_left values (null), (1), (2), (3)")
+		testutils.RequireExec(t, ctx, db, "insert into nullable_many values (1, 10, 'b1'), (1, 10, null), (2, null, 'b2'), (4, 10, 'unused')")
+		testutils.RequireExec(t, ctx, db, "insert into nullable_other values (10, 'c1'), (10, null), (null, 'cn')")
 		const nullableSelect = `select concat(cast(l.id as char), ':', ifnull(b.payload, 'NULL'), ':', ifnull(c.payload, 'NULL'))
 			from nullable_left l
 			left join nullable_many b on l.id = b.aid

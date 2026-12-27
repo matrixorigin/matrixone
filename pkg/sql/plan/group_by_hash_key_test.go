@@ -232,12 +232,7 @@ func TestDetermineGroupByHashKeys(t *testing.T) {
 }
 
 func TestBuildPlanUsesPrimaryKeyAsPhysicalGroupKey(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select empno, ename, sum(sal) from constraint_test.emp group by empno, ename",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select empno, ename, sum(sal) from constraint_test.emp group by empno, ename")
 
 	found := false
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -261,7 +256,7 @@ func TestBuildPlanKeepsAllPhysicalGroupKeysForIncompatiblePrimaryKey(t *testing.
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 			require.NotNil(t, table)
 			require.NotNil(t, table.Pkey)
@@ -277,12 +272,7 @@ func TestBuildPlanKeepsAllPhysicalGroupKeysForIncompatiblePrimaryKey(t *testing.
 			primaryKeyColumn.Typ = test.typ
 			table.Pkey.CompPkeyCol = primaryKeyColumn
 
-			logicPlan, err := runOneStmt(
-				optimizer,
-				t,
-				"select empno, ename, sum(sal) from constraint_test.emp group by empno, ename",
-			)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, optimizer, "select empno, ename, sum(sal) from constraint_test.emp group by empno, ename")
 
 			found := false
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -542,15 +532,10 @@ func TestAggPullupRequiresTypeMetadataToMatchReferencedColumns(t *testing.T) {
 func TestBuildPlanAnnotatesDistinctRewriteAggregate(t *testing.T) {
 	for _, aggregate := range []string{"count", "sum", "avg"} {
 		t.Run(aggregate, func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				NewMockOptimizer(false, newPlanTestProcess(t)),
-				t,
-				fmt.Sprintf(
-					"select empno, ename, %s(distinct deptno) from constraint_test.emp group by empno, ename",
-					aggregate,
-				),
-			)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, fmt.Sprintf(
+				"select empno, ename, %s(distinct deptno) from constraint_test.emp group by empno, ename",
+				aggregate,
+			))
 
 			var outer, inner *pbplan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -576,14 +561,9 @@ func TestBuildPlanAnnotatesDistinctRewriteAggregate(t *testing.T) {
 }
 
 func TestBuildPlanKeepsMixedCountDistinctParallelMergeable(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select e.deptno, max(d.deptno), count(distinct d.loc) "+
-			"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
-			"group by e.deptno",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select e.deptno, max(d.deptno), count(distinct d.loc) "+
+		"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
+		"group by e.deptno")
 
 	var mixedAgg *pbplan.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -605,14 +585,9 @@ func TestBuildPlanKeepsMixedCountDistinctParallelMergeable(t *testing.T) {
 }
 
 func TestBuildPlanAnnotatesJoinDistinctRewriteAggregate(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select e.empno, e.ename, count(distinct d.loc) "+
-			"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
-			"group by e.empno, e.ename",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select e.empno, e.ename, count(distinct d.loc) "+
+		"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
+		"group by e.empno, e.ename")
 
 	var inner *pbplan.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -626,15 +601,10 @@ func TestBuildPlanAnnotatesJoinDistinctRewriteAggregate(t *testing.T) {
 }
 
 func TestBuildPlanAnnotatesJoinPromotedCharDistinctRewriteAggregate(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select e.empno, e.ename, count(distinct "+
-			"coalesce(cast(d.dname as char(8)), cast(d.loc as varchar(8)))) "+
-			"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
-			"group by e.empno, e.ename",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select e.empno, e.ename, count(distinct "+
+		"coalesce(cast(d.dname as char(8)), cast(d.loc as varchar(8)))) "+
+		"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
+		"group by e.empno, e.ename")
 
 	var inner *pbplan.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -655,8 +625,7 @@ func TestGroupKeyFixedByFilter(t *testing.T) {
 	}{
 		{"deptno = 10", []int32{1}}, {"deptno > 10", nil},
 	} {
-		q, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select deptno, mgr, sum(sal) from constraint_test.emp where "+c.filter+" group by deptno, mgr")
-		require.NoError(t, err)
+		q := mustPlanSQL(t, "select deptno, mgr, sum(sal) from constraint_test.emp where "+c.filter+" group by deptno, mgr")
 		var group *pbplan.Node
 		for _, n := range q.GetQuery().Nodes {
 			if n.NodeType == pbplan.Node_AGG && len(n.GroupBy) == 2 {

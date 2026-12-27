@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -78,7 +79,7 @@ func TestResultSortZeroLimitSkipsRecursiveProducers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewMockCompile(t)
 			t.Cleanup(c.proc.Free)
-			optimizer := plan2.NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			stmts, err := mysql.Parse(c.proc.Ctx, cte+tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()

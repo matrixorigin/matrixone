@@ -1,0 +1,94 @@
+name: External CI admission
+run-name: CI admission PR ${{ github.event.pull_request.number || github.event.issue.number }}
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened, synchronize]
+    branches: [main]
+
+permissions: {}
+
+# A command and a push for the same PR head share a lock through the receipt
+# job. A different head must be able to finish while its successor waits.
+concurrency:
+  group: >-
+    ${{ github.event.pull_request &&
+        format('external-admission-{0}-/ok-to-test {1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
+        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/ok-to-test ') &&
+         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+         format('external-admission-{0}-{1}', github.event.issue.number, github.event.comment.body)) ||
+        format('ignored-{0}', github.run_id) }}
+  queue: max
+
+jobs:
+  decide:
+    if: >-
+      vars.FORK_CI_REPOSITORY == github.repository_id &&
+      github.run_attempt == 1 &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/ok-to-test ') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+       (github.event_name == 'pull_request_target' &&
+        (github.event.sender.id == 37929162 ||
+         (github.event.sender.type == 'User' &&
+          (github.event.pull_request.head.repo.id == github.repository_id ||
+           (github.event.sender.id == github.event.pull_request.user.id &&
+            github.event.sender.id == github.event.pull_request.head.repo.owner.id))))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+      checks: write
+    outputs:
+      receipt: ${{ steps.admit.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/ci
+          persist-credentials: false
+      - name: Bound the proof filesystem
+        if: github.event_name == 'pull_request_target' && github.event.sender.id == 37929162
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/proof.XXXXXXXX")
+          sudo mount -t tmpfs -o "size=2G,nosuid,nodev,noexec,uid=$(id -u),mode=0700" tmpfs "$scratch"
+          echo "CI_PROOF_TMP=$scratch" >> "$GITHUB_ENV"
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        id: admit
+        env:
+          FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
+        with:
+          script: |
+            const { controller } = require('./.github/ci/external-ci.cjs');
+            await controller({ github, context, core });
+      - name: Explain how to recover
+        if: failure()
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### External CI admission failed
+          Inspect the failed step. On a writer branch, submit a fresh writer commit
+          if a previous submission cannot be verified. For an external PR, follow
+          the recovery steps below.
+          For missing evidence, expiry or a changed head, review the current
+          commit and post a new comment with `/ok-to-test <full commit SHA>`.
+          For API or history errors, wait for GitHub to recover or ask a CI
+          maintainer. Do not rerun this workflow.
+          EOF
+      - name: Release proof filesystem
+        if: always() && github.event_name == 'pull_request_target' && env.CI_PROOF_TMP != ''
+        run: |
+          sudo umount "$CI_PROOF_TMP"
+          rmdir "$CI_PROOF_TMP"
+  receipt:
+    needs: decide
+    if: needs.decide.outputs.receipt != ''
+    name: Admission receipt ${{ needs.decide.outputs.receipt }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo 'Admission recorded. No PR code executed in this workflow.'

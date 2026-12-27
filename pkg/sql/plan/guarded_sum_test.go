@@ -24,7 +24,7 @@ import (
 )
 
 func TestGuardedSumUnionDomain(t *testing.T) {
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	// The subtotal and the nullable CASE must have the same result type.
 	for _, col := range mock.tables["orders"].Cols {
 		if col.Name == "o_totalprice" {
@@ -82,8 +82,7 @@ func TestSharedConditionalMeasure(t *testing.T) {
 				dim.Stats.Outcnt = 1
 			}
 			bind := func(s string, args ...*plan.Expr) *plan.Expr {
-				x, e := BindFuncExprImplByPlanExpr(b.GetContext(), s, args)
-				require.NoError(t, e)
+				x := mustBindFunction(t, b.GetContext(), s, args)
 				return x
 			}
 			agg.AggList = nil

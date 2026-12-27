@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +37,7 @@ import (
 // aggregation that reads a table scan. lineitem has the key (l_orderkey,
 // l_linenumber), orders has one key column.
 func aggOverScan(t *testing.T, sql string) (agg, scan *plan.Node) {
-	ctx := plan2.NewMockOptimizer(true, newPlanTestProcess(t)).CurrentContext()
+	ctx := plan2.NewMockOptimizer(testutil.NewPlanProcess(t)).CurrentContext()
 	statements, err := mysql.Parse(context.Background(), sql, 1)
 	require.NoError(t, err)
 	defer statements[0].Free()

@@ -22,10 +22,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,8 +60,7 @@ func TestBinaryCollatePreservesByteDomain(t *testing.T) {
 				return
 			}
 			for _, name := range []string{"bit_and", "bit_or", "bit_xor"} {
-				aggregate, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*Expr{bound})
-				require.NoError(t, err)
+				aggregate := mustBindFunction(t, context.Background(), name, []*Expr{bound})
 				expected := bound.Typ
 				expected.NotNullable = true
 				require.Equal(t, expected, aggregate.Typ)
@@ -84,8 +83,7 @@ func TestBitwiseAggregateCollationProvenance(t *testing.T) {
 					arg.Typ.CollationCoercibilitySet = true
 					arg.Typ.CollationCoercibility = 0
 					expected := arg.Typ
-					result, err := BindFuncExprImplByPlanExpr(ctx, name, []*Expr{arg})
-					require.NoError(t, err)
+					result := mustBindFunction(t, ctx, name, []*Expr{arg})
 					require.Equal(t, expected, arg.Typ)
 					expected.NotNullable = true
 					require.Equal(t, expected, result.Typ)
@@ -106,8 +104,7 @@ func TestBitwiseAggregateCollationProvenance(t *testing.T) {
 			text := makePlan2StringConstExprWithType("3")
 			text.Typ.CollationCoercibilitySet = true
 			text.Typ.CollationCoercibility = 4
-			result, err := BindFuncExprImplByPlanExpr(ctx, name, []*Expr{text})
-			require.NoError(t, err)
+			result := mustBindFunction(t, ctx, name, []*Expr{text})
 			require.Equal(t, int32(types.T_uint64), result.Typ.Id)
 			require.False(t, result.Typ.CollationCoercibilitySet)
 			for _, args := range [][]*Expr{nil, {text, text}} {
@@ -119,7 +116,7 @@ func TestBitwiseAggregateCollationProvenance(t *testing.T) {
 }
 
 func TestExplicitCollationConflicts(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	left := "_utf8mb4'a' collate utf8mb4_bin"
 	right := "_utf8mb4'b' collate utf8mb4_general_ci"
 	for _, sql := range []string{
@@ -182,10 +179,9 @@ func TestExpressionCollationAdmission(t *testing.T) {
 }
 
 func TestExpressionCollationAssignmentAdmission(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	build := func(sql string) (*Plan, error) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(compiler, stmt, false, nil)
 	}
@@ -225,11 +221,10 @@ func TestExpressionCollationAssignmentAdmission(t *testing.T) {
 }
 
 func TestExpressionCollationUTF8CharsetAdmission(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	build := func(sql string) (*Plan, error) {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(compiler, stmt, false, nil)
 	}
@@ -299,8 +294,7 @@ func TestExpressionCollationAssignmentHintRestored(t *testing.T) {
 		binder := NewDefaultBinder(t.Context(), nil, nil, typ, nil)
 		binder.suppressDefaultValueBindType = original
 		bind := func(input string) (*Expr, error) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select "+input)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			return binder.BindExpr(ast, 0, false)
@@ -379,11 +373,10 @@ func TestExpressionCollationComparisonCanonicalization(t *testing.T) {
 }
 
 func TestExpressionCollationPreparedParameterConstraint(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select (?) collate utf8mb4_unicode_ci = ?", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select (?) collate utf8mb4_unicode_ci = ?")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, sourceType := range []types.Type{types.T_text.ToType(), types.T_varbinary.ToType(), types.T_any.ToType()} {
 		ctx := withPreparedSourceBindings(t.Context(), []PreparedSourceBinding{
 			{Position: 0, Type: sourceType}, {Position: 1, Type: types.T_text.ToType()},
@@ -405,8 +398,7 @@ func TestExpressionCollationPreparedParameterConstraint(t *testing.T) {
 		filled, err := FillValuesOfParamsInPlan(ctx, reusable, values)
 		require.NoError(t, err)
 		require.True(t, proto.Equal(original, reusable))
-		executor, err := colexec.NewExpressionExecutor(proc, filled.GetQuery().Nodes[0].ProjectList[0])
-		require.NoError(t, err)
+		executor := mustNewExecutor(t, proc, filled.GetQuery().Nodes[0].ProjectList[0])
 		func() {
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
@@ -428,8 +420,7 @@ func TestExpressionCollationDerivedMetadata(t *testing.T) {
 		"select lower('a')",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil).BindExpr(ast, 0, false)
@@ -439,14 +430,13 @@ func TestExpressionCollationDerivedMetadata(t *testing.T) {
 			require.Zero(t, bound.Typ.CollationVersion)
 		})
 	}
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	for _, sql := range []string{
 		"select 'Á' collate utf8mb4_unicode_ci as v union all select 'a'",
 		"values row('Á' collate utf8mb4_unicode_ci), row('a')",
 		"select ? collate utf8mb4_unicode_ci = ?",
 	} {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		built, err := BuildPlan(ctx, stmt, true, nil)
 		stmt.Free()
 		require.NoError(t, err)
@@ -473,7 +463,7 @@ func TestExpressionCollationDerivedMetadata(t *testing.T) {
 }
 
 func TestExpressionCollationSubqueryProvenance(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	native := types.NewWithCharset(types.T_varchar, 20, 0, types.CharsetUTF8MB4UnicodeCI)
 	native.CollationVersion = 1
 	compiler.tables["collation_scalar"] = &TableDef{Name: "collation_scalar", Cols: []*ColDef{
@@ -490,8 +480,7 @@ func TestExpressionCollationSubqueryProvenance(t *testing.T) {
 		{"select (select cast('a' collate utf8mb4_unicode_ci as char(20)))", 2},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			builder := NewQueryBuilder(pb.Query_SELECT, compiler, false, true)
 			ctx := NewBindContext(builder, nil)
@@ -504,8 +493,7 @@ func TestExpressionCollationSubqueryProvenance(t *testing.T) {
 			require.True(t, sub.Typ.CollationCoercibilitySet)
 			require.Equal(t, tc.rank, sub.Typ.CollationCoercibility)
 			if tc.rank == 2 && sub.Typ.CollationVersion == 1 {
-				bound, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{sub, makePlan2StringConstExprWithType("a")})
-				require.NoError(t, err)
+				bound := mustBindFunction(t, t.Context(), "=", []*Expr{sub, makePlan2StringConstExprWithType("a")})
 				for _, arg := range bound.GetF().Args {
 					require.Equal(t, uint32(types.CharsetUTF8MB4UnicodeCI), arg.Typ.Charset)
 					require.Equal(t, uint32(1), arg.Typ.CollationVersion)
@@ -520,8 +508,7 @@ func TestExpressionCollationPromotionProvenance(t *testing.T) {
 		for _, right := range []string{"b", "bb"} {
 			sql := "select " + name + "('a' collate utf8mb4_bin,'" + right + "')"
 			t.Run(sql, func(t *testing.T) {
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), sql)
 				defer stmt.Free()
 				ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 				bound, err := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil).BindExpr(ast, 0, false)
@@ -550,19 +537,16 @@ func TestExpressionCollationWindowTraversal(t *testing.T) {
 	require.True(t, hasWindowFrameParam(items[1].Expr))
 	require.False(t, hasWindowFrameParam(items[0].Expr))
 
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select sum(n_nationkey) as s, rank() over (order by sum(n_nationkey)) collate utf8mb4_unicode_ci as r "+
-			"from nation group by n_regionkey with rollup", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "select sum(n_nationkey) as s, rank() over (order by sum(n_nationkey)) collate utf8mb4_unicode_ci as r "+
+		"from nation group by n_regionkey with rollup")
 	defer stmt.Free()
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
-	built, err := BuildPlan(optimizer.CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	optimizer := newTestOptimizer(t)
+	built := mustBuildPlan(t, optimizer.CurrentContext(), stmt)
 	require.Equal(t, 1, countReachableNodeType(built.GetQuery(), pb.Node_WINDOW))
 }
 
 func TestExpressionCollationSemantics(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, tc := range []struct {
 		input string
 		want  string
@@ -754,8 +738,7 @@ func TestExpressionCollationSemantics(t *testing.T) {
 		{"cast('ALICE' as binary) in ('Alice')", "false"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+tc.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select "+tc.input)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil).BindExpr(ast, 0, false)
@@ -766,8 +749,7 @@ func TestExpressionCollationSemantics(t *testing.T) {
 			// folding. Both forms must produce the same independent SQL oracle.
 			for _, expression := range []*Expr{bound, folded} {
 				func() {
-					executor, err := colexec.NewExpressionExecutor(proc, expression)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, expression)
 					defer executor.Free()
 					value, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					require.NoError(t, err)
@@ -825,7 +807,7 @@ func TestRegexpBinaryIntroducerKeepsCharsetMismatch(t *testing.T) {
 // whichever operand they happen to read. Every other function keeps its
 // legacy operand identities for exactly this operand mix.
 func TestPatternConsumersDeliverSelectedCollation(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	generalType := types.NewWithCharset(types.T_varchar, 30, 0, types.CharsetUTF8)
 	binType := types.NewWithCharset(types.T_varchar, 30, 0, types.CharsetUTF8MB4Bin)
 	newCol := func(typ types.Type, pos int32) *Expr {
@@ -842,14 +824,12 @@ func TestPatternConsumersDeliverSelectedCollation(t *testing.T) {
 		{"regexp bin subject", "reg_match", []*Expr{newCol(binType, 1), newCol(generalType, 0)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(t.Context(), tc.fn, tc.args)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, t.Context(), tc.fn, tc.args)
 			for _, arg := range bound.GetF().Args {
 				require.Equal(t, uint32(types.CharsetUTF8MB4Bin), arg.Typ.Charset,
 					"the selected _bin collation must be delivered to %s", tc.fn)
 			}
-			executor, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, bound)
 			defer executor.Free()
 			bat := batch.NewWithSize(2)
 			defer bat.Clean(proc.Mp())
@@ -876,14 +856,12 @@ func TestPatternConsumersDeliverSelectedCollation(t *testing.T) {
 		{"find_in_set ci needle", []*Expr{newCol(generalType, 0), newCol(binType, 1)}, "A", "a,b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(t.Context(), "find_in_set", tc.args)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, t.Context(), "find_in_set", tc.args)
 			for _, arg := range bound.GetF().Args {
 				require.Equal(t, uint32(types.CharsetUTF8MB4Bin), arg.Typ.Charset,
 					"the selected _bin collation must be delivered to find_in_set")
 			}
-			executor, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, bound)
 			defer executor.Free()
 			bat := batch.NewWithSize(2)
 			defer bat.Clean(proc.Mp())
@@ -911,10 +889,8 @@ func TestPatternConsumersDeliverSelectedCollation(t *testing.T) {
 		{"equal bin left", []*Expr{newCol(binType, 1), newCol(generalType, 0)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(t.Context(), "=", tc.args)
-			require.NoError(t, err)
-			executor, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, t.Context(), "=", tc.args)
+			executor := mustNewExecutor(t, proc, bound)
 			defer executor.Free()
 			bat := batch.NewWithSize(2)
 			defer bat.Clean(proc.Mp())
@@ -946,12 +922,11 @@ func TestPatternConsumersDeliverSelectedCollation(t *testing.T) {
 // an unfolded CAST, exercised below) keeps the byte-wise routing instead of
 // losing its domain to a VARCHAR conversion cast.
 func TestPatternBinaryColumnCastTieRestored(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	build := func(sql string) (*Plan, error) {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(compiler, stmt, false, nil)
 	}
@@ -1022,8 +997,7 @@ func TestPatternBinaryColumnCastTieRestored(t *testing.T) {
 	col := &Expr{Typ: uciType.PlanType(), Expr: &pb.Expr_Col{Col: &pb.ColRef{ColPos: 0}}}
 	bindConstant := func(expr string) *Expr {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+expr, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "select "+expr)
 		defer stmt.Free()
 		ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 		bound, err := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil).BindExpr(ast, 0, false)
@@ -1053,10 +1027,8 @@ func TestPatternBinaryColumnCastTieRestored(t *testing.T) {
 		{"ilike folds on the binary domain", "ilike", []*Expr{col, bindConstant("cast('alice%' as binary)")}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(t.Context(), tc.fn, tc.args)
-			require.NoError(t, err)
-			executor, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, t.Context(), tc.fn, tc.args)
+			executor := mustNewExecutor(t, proc, bound)
 			defer executor.Free()
 			bat := newBatch("Alice")
 			defer bat.Clean(proc.Mp())
@@ -1079,10 +1051,8 @@ func TestPatternBinaryColumnCastTieRestored(t *testing.T) {
 		{"find_in_set exact-case control", []*Expr{col, bindConstant("cast('Alice,bob' as binary)")}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(t.Context(), "find_in_set", tc.args)
-			require.NoError(t, err)
-			executor, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, t.Context(), "find_in_set", tc.args)
+			executor := mustNewExecutor(t, proc, bound)
 			defer executor.Free()
 			bat := newBatch("Alice")
 			defer bat.Clean(proc.Mp())
@@ -1130,8 +1100,7 @@ func TestExpressionCollationResolution(t *testing.T) {
 		Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: 0, ColPos: 0}}}
 	literal := makePlan2StringConstExprWithType("a")
 	originalColumn, originalLiteral := DeepCopyExpr(column), DeepCopyExpr(literal)
-	bound, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{column, literal})
-	require.NoError(t, err)
+	bound := mustBindFunction(t, ctx, "=", []*Expr{column, literal})
 	require.True(t, proto.Equal(originalColumn, column))
 	require.True(t, proto.Equal(originalLiteral, literal))
 	for _, arg := range bound.GetF().Args {
@@ -1140,8 +1109,7 @@ func TestExpressionCollationResolution(t *testing.T) {
 	}
 	require.NotNil(t, bound.GetF().Args[0].GetCol(), "unchanged native columns stay visible to safe indexed access")
 	oldSubquery := &Expr{Typ: column.Typ, Expr: &pb.Expr_Sub{Sub: &pb.SubqueryRef{Typ: pb.SubqueryRef_SCALAR}}}
-	bound, err = BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{oldSubquery, literal})
-	require.NoError(t, err)
+	bound = mustBindFunction(t, ctx, "=", []*Expr{oldSubquery, literal})
 	for _, arg := range bound.GetF().Args {
 		require.Equal(t, uint32(types.CharsetUTF8MB4UnicodeCI), arg.Typ.Charset)
 		require.Equal(t, uint32(1), arg.Typ.CollationVersion)
@@ -1186,16 +1154,14 @@ func TestImplicitSameCharsetTextBinWinsAcrossCollationRevisions(t *testing.T) {
 }
 
 func TestExpressionCollationVectorAndReuse(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, nullable := range []bool{false, true} {
 		t.Run(map[bool]string{false: "values", true: "null"}[nullable], func(t *testing.T) {
 			typ := types.NewWithCharset(types.T_varchar, 20, 0, types.CharsetUTF8MB4UnicodeCI)
 			typ.CollationVersion = 1
 			col := &Expr{Typ: typ.PlanType(), Expr: &pb.Expr_Col{Col: &pb.ColRef{ColPos: 0}}}
-			expr, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{col, makePlan2StringConstExprWithType("a")})
-			require.NoError(t, err)
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			expr := mustBindFunction(t, t.Context(), "=", []*Expr{col, makePlan2StringConstExprWithType("a")})
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			bat := batch.NewWithSize(1)
 			defer bat.Clean(proc.Mp())

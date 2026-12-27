@@ -22,8 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	executortest "github.com/matrixorigin/matrixone/pkg/util/executor/test"
@@ -47,21 +45,18 @@ func TestTableColumnLimitPartitionCopyStorage(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%d_%s_fail_%v", tc.source, tc.names[0], tc.failSecond), func(t *testing.T) {
 			mock := columnLimitFixture(t, tc.source)
-			p, err := buildSingleStmt(mock, t, "ALTER TABLE wide "+tc.action)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "ALTER TABLE wide "+tc.action)
 			alter := p.GetDdl().GetAlterTable()
 			db := mock.ctxt.DefaultDatabase()
 			caller := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
 			parent, err := WithAlterTableDDLReplay(caller, db, alter.TableDef, alter.CopyTableDef)
 			require.NoError(t, err)
 			mock.ctxt.SetContext(parent)
-			p, err = buildSingleStmt(mock, t, alter.CreateTmpTableSql)
-			require.NoError(t, err)
+			p = mustBuildAndCopy(t, mock, alter.CreateTmpTableSql)
 			def := p.GetDdl().GetCreateTable().TableDef
 			def.DbName = db
 			def.TblId = 90001
-			stmt, err := parsers.ParseOne(parent, dialect.MYSQL, alter.CreateTmpTableSql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, parent, alter.CreateTmpTableSql)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
 			metadata := partition.PartitionMetadata{TableID: def.TblId, TableName: def.Name, DatabaseName: db, Method: partition.PartitionMethod_Hash}

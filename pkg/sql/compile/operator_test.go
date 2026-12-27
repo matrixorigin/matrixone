@@ -788,7 +788,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 		{name: "discrete descending", fn: plan2.NamePercentileDisc, desc: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			direction := ""
 			if tc.desc {
 				direction = " desc"
@@ -831,7 +831,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 }
 
 func TestConstructAggregateConfigApproxPercentileNormalizesStaticCast(t *testing.T) {
-	ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	stmt, err := parsers.ParseOne(
 		context.Background(), dialect.MYSQL,
 		"select approx_percentile(0.5) within group (order by n_nationkey) from nation", 1)
@@ -2130,31 +2130,6 @@ func TestNullAwareHashJoinFieldsSurviveDupAndRemote(t *testing.T) {
 	dj := decoded.(*hashjoin.HashJoin)
 	require.True(t, dj.NullAwareOuter && dj.NullAwareList)
 	dj.Release()
-}
-
-// A null-aware RIGHT ANTI join on a reused shuffle keeps main's plain join
-// when its list key is unproven, or its outer key is unproven and a bucket
-// runs on another CN; the plan node itself keeps the facts.
-func TestNullAwareStaysPlainOnReuse(t *testing.T) {
-	node := &plan.Node{JoinType: plan.Node_ANTI, IsRightJoin: true}
-	for _, tc := range []struct {
-		outer, list, reuse, remote, plain bool
-	}{
-		{false, true, true, false, true},
-		{true, false, true, true, true},
-		{true, false, true, false, false},
-		{true, true, false, true, false},
-		{false, false, true, true, false},
-	} {
-		node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
-		require.Equal(t, tc.plain, nullAwareStaysPlainOnReuse(node, tc.reuse, tc.remote), "%+v", tc)
-	}
-	node.NullAwareOuter, node.NullAwareList = true, true
-	plain := plainNullAwareJoin(node)
-	require.False(t, plain.NullAwareOuter || plain.NullAwareList)
-	require.True(t, node.NullAwareOuter && node.NullAwareList)
-	node.IsRightJoin = false
-	require.False(t, nullAwareStaysPlainOnReuse(node, true, true), "a left ANTI join builds its list")
 }
 
 // The dedup join checks an assignment by the labels of its target, an ENUM or SET.

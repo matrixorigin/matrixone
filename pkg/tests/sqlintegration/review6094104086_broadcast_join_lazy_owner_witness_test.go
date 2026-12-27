@@ -16,13 +16,13 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,33 +38,26 @@ func TestReview6094BroadcastJoinLazyBranchOwnerWitness(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rootCtx, rootCancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rootCancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		setupDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		setupDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer setupDB.Close()
-		_, err = setupDB.ExecContext(rootCtx, "create database if not exists r6094_join_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create database if not exists r6094_join_db")
 		// Bounded, error-surfacing cleanup is registered right after the
 		// database exists, so a later hang or stall cannot leave teardown
 		// waiting on an unbounded statement. Setup runs on the pooled
 		// database handle: no session-leased connection can outlive a
 		// require-based early exit without its explicit Close.
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6094_join_db")
-		_, err = setupDB.ExecContext(rootCtx, "create table r6094_join_db.k (v int)")
-		require.NoError(t, err)
-		_, err = setupDB.ExecContext(rootCtx, "insert into r6094_join_db.k values (1), (3)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create table r6094_join_db.k (v int)")
+		testutils.RequireExec(t, rootCtx, setupDB, "insert into r6094_join_db.k values (1), (3)")
 
 		lazySource := "(with q as (select 1 as a union all select 2 as a) (select a from q limit 5) limit 3) p"
 
 		probe := func(t *testing.T, name, stmt string, deadline time.Duration, want []int) {
 			t.Helper()
-			pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6094_join_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6094_join_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			started := time.Now()
 			pctx, pcancel := context.WithTimeout(rootCtx, deadline)
@@ -104,11 +97,9 @@ func TestReview6094BroadcastJoinLazyBranchOwnerWitness(t *testing.T) {
 			// row, the left-unmatched page row and the build-side-unmatched
 			// row must all survive with the build admitted as an ordinary
 			// sibling outside the lazy branch scheduler.
-			pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6094_join_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6094_join_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			started := time.Now()
 			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)

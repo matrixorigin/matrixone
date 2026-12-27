@@ -47,7 +47,7 @@ func TestIssue28928ConcurrentCreateIndexNameIsUnique(t *testing.T) {
 		database := testutils.GetDatabaseName(t)
 		execSQLMaybe(t, ctx, db0, "drop database if exists `"+database+"`")
 		defer execSQLMaybe(t, context.Background(), db0, "drop database if exists `"+database+"`")
-		execSQLRequire(t, ctx, db0, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, db0, "create database `"+database+"`")
 
 		for _, testCase := range []struct {
 			name       string
@@ -59,13 +59,12 @@ func TestIssue28928ConcurrentCreateIndexNameIsUnique(t *testing.T) {
 		} {
 			t.Run(testCase.name, func(t *testing.T) {
 				table := fmt.Sprintf("`%s`.`%s`", database, testCase.table)
-				execSQLRequire(t, ctx, db0, "create table "+table+" (id int primary key, v int, w int)")
-				execSQLRequire(t, ctx, db0, "insert into "+table+" values (1, 10, 100), (2, 20, 200)")
+				testutils.RequireExec(t, ctx, db0, "create table "+table+" (id int primary key, v int, w int)")
+				testutils.RequireExec(t, ctx, db0, "insert into "+table+" values (1, 10, 100), (2, 20, 200)")
 				issue289WaitForTable(t, ctx, db1, table, 2)
 
 				waitForPlans, release := issue289InstallPlanBarrier(t, ctx, issue289CreateIndexPlanCompiled, 2)
-				conn0, err := db0.Conn(ctx)
-				require.NoError(t, err)
+				conn0 := testutils.RequireConn(t, ctx, db0)
 				defer conn0.Close()
 				conn1, err := db1.Conn(ctx)
 				require.NoError(t, err)
@@ -117,12 +116,12 @@ func TestIssue28928ConcurrentCreateIndexNameIsUnique(t *testing.T) {
 					"select count(*) from "+table+" force index(ix_race) where id = 1").Scan(&rows))
 				require.Equal(t, 1, rows)
 
-				execSQLRequire(t, ctx, observer, "drop index ix_race on "+table)
+				testutils.RequireExec(t, ctx, observer, "drop index ix_race on "+table)
 				err = observer.QueryRowContext(ctx,
 					"select count(*) from "+table+" force index(ix_race) where id = 1").Scan(&rows)
 				issue289RequireMySQLError(t, err, 1176)
-				execSQLRequire(t, ctx, observer, "create index ix_race on "+table+" (v)")
-				execSQLRequire(t, ctx, observer, "drop index ix_race on "+table)
+				testutils.RequireExec(t, ctx, observer, "create index ix_race on "+table+" (v)")
+				testutils.RequireExec(t, ctx, observer, "drop index ix_race on "+table)
 			})
 		}
 	})
@@ -141,12 +140,12 @@ func TestIssue28931StaleUpdatePlanCannotBypassNewIndex(t *testing.T) {
 		database := testutils.GetDatabaseName(t)
 		execSQLMaybe(t, ctx, writerDB, "drop database if exists `"+database+"`")
 		defer execSQLMaybe(t, context.Background(), writerDB, "drop database if exists `"+database+"`")
-		execSQLRequire(t, ctx, writerDB, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, writerDB, "create database `"+database+"`")
 
 		t.Run("regular index includes the update", func(t *testing.T) {
 			table := "`" + database + "`.`regular_update`"
-			execSQLRequire(t, ctx, writerDB, "create table "+table+" (id int primary key, payload varchar(40) not null)")
-			execSQLRequire(t, ctx, writerDB, "insert into "+table+" values (1, 'before'), (2, 'control')")
+			testutils.RequireExec(t, ctx, writerDB, "create table "+table+" (id int primary key, payload varchar(40) not null)")
+			testutils.RequireExec(t, ctx, writerDB, "insert into "+table+" values (1, 'before'), (2, 'control')")
 			issue289WaitForTable(t, ctx, ddlDB, table, 2)
 
 			waitForPlan, release := issue289InstallPlanBarrier(t, ctx, issue289CreateIndexPlanCompiled, 1)
@@ -156,16 +155,14 @@ func TestIssue28931StaleUpdatePlanCannotBypassNewIndex(t *testing.T) {
 				ddlDone <- err
 			}()
 			waitForPlan()
-			execSQLRequire(t, ctx, writerDB, "update "+table+" set payload = 'changed' where id = 1")
+			testutils.RequireExec(t, ctx, writerDB, "update "+table+" set payload = 'changed' where id = 1")
 			release()
 			require.NoError(t, <-ddlDone)
 
 			// CREATE INDEX returned on the ddl CN. Wait until the writer CN has
 			// applied that commit before issuing index-hinted queries there.
-			writerCN, err := cluster.GetCNService(0)
-			require.NoError(t, err)
-			ddlCN, err := cluster.GetCNService(1)
-			require.NoError(t, err)
+			writerCN := testutils.RequireCN(t, cluster, 0)
+			ddlCN := testutils.RequireCN(t, cluster, 1)
 			commitTS := ddlCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
 			require.False(t, commitTS.IsEmpty())
 			testutils.WaitLogtailApplied(t, commitTS, writerCN)
@@ -185,8 +182,8 @@ func TestIssue28931StaleUpdatePlanCannotBypassNewIndex(t *testing.T) {
 
 		t.Run("unique index rejects the stale conflicting update", func(t *testing.T) {
 			table := "`" + database + "`.`unique_update`"
-			execSQLRequire(t, ctx, writerDB, "create table "+table+" (id int primary key, a int not null)")
-			execSQLRequire(t, ctx, writerDB, "insert into "+table+" values (1, 1), (2, 2)")
+			testutils.RequireExec(t, ctx, writerDB, "create table "+table+" (id int primary key, a int not null)")
+			testutils.RequireExec(t, ctx, writerDB, "insert into "+table+" values (1, 1), (2, 2)")
 			issue289WaitForTable(t, ctx, ddlDB, table, 2)
 
 			waitForPlan, release := issue289InstallPlanBarrier(t, ctx, issue289CreateIndexPlanCompiled, 1)
@@ -196,7 +193,7 @@ func TestIssue28931StaleUpdatePlanCannotBypassNewIndex(t *testing.T) {
 				ddlDone <- err
 			}()
 			waitForPlan()
-			execSQLRequire(t, ctx, writerDB, "update "+table+" set a = 1 where id = 2")
+			testutils.RequireExec(t, ctx, writerDB, "update "+table+" set a = 1 where id = 2")
 			release()
 			issue289RequireMySQLError(t, <-ddlDone, 1062)
 
@@ -226,14 +223,10 @@ func withIssue289Faults(t *testing.T) {
 
 func issue289OpenCNs(t *testing.T, cluster embed.Cluster) (*sql.DB, *sql.DB) {
 	t.Helper()
-	cn0, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	cn1, err := cluster.GetCNService(1)
-	require.NoError(t, err)
-	db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
-	db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	cn0 := testutils.RequireCN(t, cluster, 0)
+	cn1 := testutils.RequireCN(t, cluster, 1)
+	db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
+	db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 	db0.SetMaxOpenConns(4)
 	db1.SetMaxOpenConns(4)
 	return db0, db1

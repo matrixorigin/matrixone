@@ -48,7 +48,7 @@ func optimizeTPCHWithStats(t *testing.T, sql string, ndv map[string]float64, wid
 		"l_commitdate":  {date(1992, 1, 31), date(1998, 10, 31)},
 		"l_receiptdate": {date(1992, 1, 3), date(1998, 12, 31)},
 	}
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	cache := NewStatsCache()
 	for name, count := range rows {
 		table := mock.tables[name]

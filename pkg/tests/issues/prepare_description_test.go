@@ -28,30 +28,28 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestBinaryPreparedTableDescription(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		address := fmt.Sprintf("127.0.0.1:%d", cn.GetServiceConfig().CN.Frontend.Port)
-		adminDB, err := sql.Open("mysql", "dump:111@tcp("+address+")/?interpolateParams=false")
-		require.NoError(t, err)
+		adminDB := testutils.OpenMySQL(t, "dump:111@tcp("+address+")/?interpolateParams=false")
 		defer adminDB.Close()
-		admin, err := adminDB.Conn(ctx)
-		require.NoError(t, err)
+		admin := testutils.RequireConn(t, ctx, adminDB)
 		defer admin.Close()
 		const database = "binary_prepared_description"
-		mustExec(t, ctx, admin, "create database "+database)
+		testutils.RequireExec(t, ctx, admin, "create database "+database)
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
-			mustExec(t, cleanup, admin, "drop database "+database)
+			testutils.RequireExec(t, cleanup, admin, "drop database "+database)
 		}()
-		mustExec(t, ctx, admin, "create table "+database+".src (x int)")
-		mustExec(t, ctx, admin, "create view "+database+".v as select x from "+database+".src")
+		testutils.RequireExec(t, ctx, admin, "create table "+database+".src (x int)")
+		testutils.RequireExec(t, ctx, admin, "create view "+database+".v as select x from "+database+".src")
 
 		// Reuse the existing wire capture, without modifying packets. Only the
 		// pinned reader uses this dialer; DDL is issued on a separate connection.
@@ -65,11 +63,9 @@ func TestBinaryPreparedTableDescription(t *testing.T) {
 			return trace, nil
 		})
 		defer mysqlDriver.DeregisterDialContext("description")
-		db, err := sql.Open("mysql", "dump:111@description("+address+")/?interpolateParams=false")
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, "dump:111@description("+address+")/?interpolateParams=false")
 		defer db.Close()
-		reader, err := db.Conn(ctx)
-		require.NoError(t, err)
+		reader := testutils.RequireConn(t, ctx, db)
 		defer reader.Close()
 		require.NotNil(t, trace)
 
@@ -84,15 +80,14 @@ func TestBinaryPreparedTableDescription(t *testing.T) {
 						checkDescriptionRows(t, rows, typ, full)
 					}
 					checkText(query, "int", false)
-					mustExec(t, ctx, reader, "prepare description_control from '"+query+"'")
-					defer mustExec(t, ctx, reader, "deallocate prepare description_control")
+					testutils.RequireExec(t, ctx, reader, "prepare description_control from '"+query+"'")
+					defer testutils.RequireExec(t, ctx, reader, "deallocate prepare description_control")
 					checkText("execute description_control", "int", false)
 					checkText("show columns from "+database+"."+object, "int", false)
 					checkText("show full columns from "+database+"."+object, "int", true)
 
 					descriptionPackets(t, trace) // discard handshake and text controls
-					stmt, err := reader.PrepareContext(ctx, query)
-					require.NoError(t, err, query)
+					stmt := testutils.RequirePrepare(t, ctx, reader, query)
 					defer stmt.Close()
 					packets := descriptionPackets(t, trace)
 					require.NotEmpty(t, packets)
@@ -116,8 +111,8 @@ func TestBinaryPreparedTableDescription(t *testing.T) {
 					checkBinary("int")
 					// A second connection changes the source without changing the
 					// reader's local DDL generation. Both table and View must refresh.
-					mustExec(t, ctx, admin, "alter table "+database+".src modify column x varchar(8)")
-					defer mustExec(t, ctx, admin, "alter table "+database+".src modify column x int")
+					testutils.RequireExec(t, ctx, admin, "alter table "+database+".src modify column x varchar(8)")
+					defer testutils.RequireExec(t, ctx, admin, "alter table "+database+".src modify column x int")
 					checkText(query, "varchar(8)", false)
 					checkBinary("varchar(8)")
 				})
@@ -131,8 +126,7 @@ func TestBinaryPreparedTableDescription(t *testing.T) {
 			"show full columns from " + database + ".v",
 		} {
 			t.Run(query, func(t *testing.T) {
-				stmt, err := reader.PrepareContext(ctx, query)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, reader, query)
 				defer stmt.Close()
 				rows, err := stmt.QueryContext(ctx)
 				require.NoError(t, err)
@@ -155,14 +149,13 @@ func TestBinaryPreparedTableDescription(t *testing.T) {
 					}
 					checkText(query, "int")
 					// SQL-string prepare parity (the pattern lives inside a string).
-					mustExec(t, ctx, reader, "prepare description_quoted from 'desc "+database+"."+object+" ''x%'''")
-					defer mustExec(t, ctx, reader, "deallocate prepare description_quoted")
+					testutils.RequireExec(t, ctx, reader, "prepare description_quoted from 'desc "+database+"."+object+" ''x%'''")
+					defer testutils.RequireExec(t, ctx, reader, "deallocate prepare description_quoted")
 					checkText("execute description_quoted", "int")
 
 					// Native COM_STMT_PREPARE of the quoted form.
 					descriptionPackets(t, trace) // discard text controls
-					stmt, err := reader.PrepareContext(ctx, query)
-					require.NoError(t, err, query)
+					stmt := testutils.RequirePrepare(t, ctx, reader, query)
 					defer stmt.Close()
 					packets := descriptionPackets(t, trace)
 					require.NotEmpty(t, packets)
@@ -185,8 +178,7 @@ func TestBinaryPreparedTableDescription(t *testing.T) {
 
 					// A pattern matching no column prepares and executes to an
 					// empty binary result set with the same seven columns.
-					emptyStmt, err := reader.PrepareContext(ctx, "desc "+database+"."+object+" 'zz%'")
-					require.NoError(t, err)
+					emptyStmt := testutils.RequirePrepare(t, ctx, reader, "desc "+database+"."+object+" 'zz%'")
 					defer emptyStmt.Close()
 					descriptionPackets(t, trace)
 					emptyRows, err := emptyStmt.QueryContext(ctx)
@@ -240,17 +232,15 @@ func TestBinaryPreparedTableDescription(t *testing.T) {
 
 		t.Run("permission rejection", func(t *testing.T) {
 			const username = "binary_description_reader"
-			mustExec(t, ctx, admin, "create user "+username+" identified by '111'")
+			testutils.RequireExec(t, ctx, admin, "create user "+username+" identified by '111'")
 			defer func() {
 				cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 				defer stop()
-				mustExec(t, cleanup, admin, "drop user "+username)
+				testutils.RequireExec(t, cleanup, admin, "drop user "+username)
 			}()
-			restrictedDB, err := sql.Open("mysql", username+":111@tcp("+address+")/?interpolateParams=false")
-			require.NoError(t, err)
+			restrictedDB := testutils.OpenMySQL(t, username+":111@tcp("+address+")/?interpolateParams=false")
 			defer restrictedDB.Close()
-			restricted, err := restrictedDB.Conn(ctx)
-			require.NoError(t, err)
+			restricted := testutils.RequireConn(t, ctx, restrictedDB)
 			defer restricted.Close()
 			for _, object := range []string{"src", "v"} {
 				func() {

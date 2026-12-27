@@ -27,7 +27,7 @@ func TestShowCreateMaterializedViewUsesPersistedDefinition(t *testing.T) {
 		"show create view mv_show",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			def, definition := testMaterializedViewTable(t, "mv_show")
 			finalizeTestMaterializedView(t, def, 200)
 			mock.ctxt.tables[def.Name] = def

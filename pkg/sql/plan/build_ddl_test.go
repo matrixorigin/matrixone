@@ -222,7 +222,7 @@ func TestBuildRenameTableIgnoresTemporaryAliases(t *testing.T) {
 		{name: "destination error", pairs: "rn_src to rn_dst", permanent: []string{"rn_src"}, failName: "rn_dst"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := &renameNamespaceCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), temporary: make(map[string]*TableDef), failName: tc.failName, failure: lookupErr}
+			ctx := &renameNamespaceCompilerContext{MockCompilerContext: newTestCompiler(t, false), temporary: make(map[string]*TableDef), failName: tc.failName, failure: lookupErr}
 			for i, name := range tc.permanent {
 				def := DeepCopyTableDef(ctx.tables["nation"], true)
 				def.Name, def.TblId = name, uint64(11+i)
@@ -235,8 +235,7 @@ func TestBuildRenameTableIgnoresTemporaryAliases(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, uint64(99), def.TblId)
 			}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "rename table "+tc.pairs, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "rename table "+tc.pairs)
 			defer stmt.Free()
 			p, err := BuildPlan(ctx, stmt, false, nil)
 			if tc.failName != "" {
@@ -261,7 +260,7 @@ func TestBuildRenameTableIgnoresTemporaryAliases(t *testing.T) {
 }
 
 func TestViewBindingContextsRejectDDLResolution(t *testing.T) {
-	base := NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := newTestCompiler(t, false)
 	for _, ctx := range []CompilerContext{
 		&viewSchemaCompiler{CompilerContext: base, ctx: base.GetContext()},
 		&viewDescriptionDependencyContext{CompilerContext: base},
@@ -275,16 +274,10 @@ func TestViewBindingContextsRejectDDLResolution(t *testing.T) {
 }
 
 func TestBuildRenameTableUsesPriorDestinationAsNextSource(t *testing.T) {
-	stmt, err := parsers.ParseOne(
-		t.Context(),
-		dialect.MYSQL,
-		"rename table t1 to t2, t2 to t3",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "rename table t1 to t2, t2 to t3")
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	delete(ctx.tables, "t2")
 	delete(ctx.tables, "t3")
 	delete(ctx.objects, "t2")
@@ -293,8 +286,7 @@ func TestBuildRenameTableUsesPriorDestinationAsNextSource(t *testing.T) {
 	ctx.tables["t1"].Name = "t1"
 	ctx.objects["t1"] = &ObjectRef{SchemaName: "tpch", ObjName: "t1"}
 
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 
 	renames := p.GetDdl().GetRenameTable().GetAlterTables()
 	require.Len(t, renames, 2)
@@ -328,8 +320,7 @@ func TestBuildTableRenameIdentifierLength(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name+" accepts 64 characters", func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, testCase.sql(validName))
-			require.NoError(t, err)
+			mustPlanSQL(t, testCase.sql(validName))
 		})
 
 		invalidNames := []struct {
@@ -356,7 +347,7 @@ func TestBuildTableRenameIdentifierLength(t *testing.T) {
 
 		for _, invalidName := range invalidNames {
 			t.Run(testCase.name+" rejects "+invalidName.name, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				_, err := runOneStmt(mock, t, testCase.sql(invalidName.make(mock)))
 				require.Error(t, err)
 				moErr, ok := err.(*moerr.Error)
@@ -424,11 +415,10 @@ func TestBuildRejectsCrossDatabaseTableRename(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, testCase.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), testCase.sql)
 			defer stmt.Free()
 
-			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			if testCase.wantErrCode != 0 {
 				require.True(t, moerr.IsMoErrCode(err, testCase.wantErrCode), err)
 				if testCase.wantErrCode == moerr.ErrNotSupported {
@@ -443,7 +433,7 @@ func TestBuildRejectsCrossDatabaseTableRename(t *testing.T) {
 }
 
 func TestBuildCreateTableJSONDefaultUsesRequestContext(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	previous, cancelPrevious := context.WithCancel(t.Context())
 	cancelPrevious()
 	proc.Ctx = previous
@@ -456,9 +446,7 @@ func TestBuildCreateTableJSONDefaultUsesRequestContext(t *testing.T) {
 			compiler.SetContext(current)
 			build := func() (*Plan, error) {
 				t.Helper()
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-					`create table t (v `+typ+` default (json_length(json_extract('{"n":[1]}', '$.n'))))`, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), `create table t (v `+typ+` default (json_length(json_extract('{"n":[1]}', '$.n'))))`)
 				defer stmt.Free()
 				return BuildPlan(compiler, stmt, false, nil)
 			}
@@ -547,12 +535,10 @@ func TestBuildCreateTablePreservesTextCharset(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 
-			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 			cols := tableDef.GetCols()
 			require.NotEmpty(t, cols)
@@ -572,14 +558,14 @@ func TestBuildCreateTableRejectsUnsupportedCollations(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.ErrorContains(t, err, "unsupported collation")
 		})
 	}
 }
 
 func TestBuildCreateTableAcceptsMySQL8DefaultCollationCompatibilityAlias(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `
+	stmt := mustParseStmt(t, t.Context(), `
 		create table t_charset_mix (
 			id bigint not null auto_increment,
 			c_utf8mb4_ci varchar(100) character set utf8mb4 collate utf8mb4_0900_ai_ci null,
@@ -589,13 +575,11 @@ func TestBuildCreateTableAcceptsMySQL8DefaultCollationCompatibilityAlias(t *test
 			c_utf8mb3 varchar(100) character set utf8mb3 collate utf8mb3_general_ci null,
 			c_binary varbinary(100) null,
 			primary key (id)
-		) engine=InnoDB default charset=utf8mb4`, 1)
-	require.NoError(t, err)
+		) engine=InnoDB default charset=utf8mb4`)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, false)
+	p := mustBuildPlan(t, ctx, stmt)
 	tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, uint32(types.CharsetUTF8), tableDef.DefaultCharset)
 	require.Equal(t, uint32(types.CharsetUTF8), FindColumn(tableDef.Cols, "c_utf8mb4_ci").Typ.Charset)
@@ -621,12 +605,9 @@ func TestBuildCreateTableAcceptsNativeUnicodeCollations(t *testing.T) {
 		{name: "utf8mb4", collation: "utf8mb4_unicode_ci", wantCharset: uint32(types.CharsetUTF8MB4UnicodeCI)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table t(v varchar(8)) collate "+tc.collation, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(v varchar(8)) collate "+tc.collation)
 			defer stmt.Free()
-			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, tc.wantCharset, tableDef.DefaultCharset)
 			require.Equal(t, tc.wantCharset, tableDef.Cols[0].Typ.Charset)
@@ -635,18 +616,16 @@ func TestBuildCreateTableAcceptsNativeUnicodeCollations(t *testing.T) {
 }
 
 func TestBuildCreateTableNativeUnicodeUniqueUsesVersionedKeyFormat(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `
+	stmt := mustParseStmt(t, t.Context(), `
 		create table t_native_unique (
 			v varchar(8) collate utf8mb4_unicode_ci unique,
 			n int,
 			unique key uq_vn (v, n)
-		)`, 1)
-	require.NoError(t, err)
+		)`)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, false)
+	p := mustBuildPlan(t, ctx, stmt)
 	tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, uint32(collation.KeyFormatV1), tableDef.KeyFormat)
 	require.Len(t, tableDef.Indexes, 2)
@@ -732,12 +711,10 @@ func TestBuildCreateTableNativeUnicodeUniqueAllowsRegularSecondaryIndexes(t *tes
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 
-			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			createTable := p.GetDdl().GetCreateTable()
 			tableDef := createTable.GetTableDef()
 			require.Equal(t, uint32(collation.KeyFormatV1), tableDef.KeyFormat)
@@ -839,12 +816,10 @@ func TestBuildRegularSecondaryIndexPreservesFullPKSuffixForPrefixedPK(t *testing
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 
-			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			createTable := p.GetDdl().GetCreateTable()
 			tableDef := createTable.GetTableDef()
 			require.Equal(t, tc.wantKeyFormat, tableDef.KeyFormat)
@@ -909,7 +884,7 @@ func TestBuildCreateTableNativeUnicodeUniqueKeepsOtherIndexKindsGuarded(t *testi
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
@@ -925,7 +900,7 @@ func TestBuildCreateTableNativeUnicodeUniqueRejectsTypedExternalTables(t *testin
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.ErrorContains(t, err, "cannot create index on external table")
 		})
 	}
@@ -937,7 +912,7 @@ func TestBuildCreateTableNativeUnicodeUniqueRequiresAuthoringProtocol(t *testing
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	old, present := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
 	defer func() {
@@ -976,13 +951,11 @@ func TestBuildCreateTableAcceptsUTF32CompatibilityAliases(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, false)
+			p := mustBuildPlan(t, ctx, stmt)
 			tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, tc.wantTable, tableDef.DefaultCharset)
 			require.Equal(t, tc.wantTable, tableDef.Cols[0].Typ.Charset)
@@ -1000,40 +973,31 @@ func TestUnsupportedLegacyCollationExplainsDumpReplacement(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.ErrorContains(t, err,
 		"replace it with 'utf8mb4_general_ci' when restoring legacy MatrixOne DDL")
 }
 
 func TestCreateTableInheritsEffectiveServerCollation(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (interface{}, error) {
 		if name == "collation_server" && isSystem && !isGlobal {
 			return "utf8mb4_bin", nil
 		}
 		return nil, nil
 	}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(v varchar(8))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(mock, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), mock, "create table t(v varchar(8))")
 	tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, uint32(types.CharsetUTF8MB4Bin), tableDef.DefaultCharset)
 	require.Equal(t, uint32(types.CharsetUTF8MB4Bin), tableDef.Cols[0].Typ.Charset)
 }
 
 func TestBuildCreateTableCharacterSetBinaryConvertsStringTypes(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(c char(4) character set binary, "+
-			"v varchar(8) character set binary, x text character set binary)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(c char(4) character set binary, "+
+		"v varchar(8) character set binary, x text character set binary)")
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 3)
 	require.Equal(t, int32(types.T_binary), cols[0].Typ.Id)
@@ -1045,13 +1009,10 @@ func TestBuildCreateTableCharacterSetBinaryConvertsStringTypes(t *testing.T) {
 }
 
 func TestBuildCreateTableBinaryDefaultConvertsUnqualifiedStringType(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(v varchar(8)) character set binary", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(v varchar(8)) character set binary")
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, uint32(types.CharsetBinary), tableDef.DefaultCharset)
 	require.Equal(t, int32(types.T_varbinary), tableDef.Cols[0].Typ.Id)
@@ -1067,7 +1028,7 @@ func TestBuildCreateTableRejectsIncompatibleCharsetAndCollation(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.ErrorContains(t, err, "is not valid for CHARACTER SET")
 		})
 	}
@@ -1084,8 +1045,7 @@ func TestBuildCreateTableAcceptsUTF8MB3Aliases(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, newTestCompiler(t, false), stmt)
 		})
 	}
 }
@@ -1107,7 +1067,7 @@ func TestBuildCreateTableRejectsDisabledCharsetDomains(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			require.ErrorContains(t, err, "unsupported")
 		})
 	}
@@ -1118,7 +1078,7 @@ func TestBuildDropTemporaryTableOnlyTargetsTemporaryTable(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	_, err = BuildPlan(ctx, stmt, false, nil)
 	// Contract (meow-31451): DROP TEMPORARY TABLE against an existing
 	// permanent-only table is a missing-object DROP and must surface MySQL
@@ -1127,29 +1087,24 @@ func TestBuildDropTemporaryTableOnlyTargetsTemporaryTable(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrDropNonExistsTable))
 
 	ctx.tables["nation"].IsTemporary = true
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	require.True(t, p.GetDdl().GetDropTable().GetTableDef().GetIsTemporary())
 	require.Empty(t, p.GetDdl().GetDropTable().GetUpdateFkSqls())
 }
 
 func TestBuildDropTemporaryTableIfExistsDoesNotTargetPermanentTable(t *testing.T) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "drop temporary table if exists nation", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "drop temporary table if exists nation")
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	require.Nil(t, p.GetDdl().GetDropTable().GetTableDef())
 }
 
 func TestBuildDropViewIfExistsDoesNotTargetBaseTable(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "drop view if exists nation", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "drop view if exists nation")
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	drop := p.GetDdl().GetDropTable()
 	require.Empty(t, drop.GetTable())
 	require.True(t, drop.GetIsView())
@@ -1160,18 +1115,17 @@ func TestBuildDropViewRejectsBaseTableWithoutIfExists(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), err)
 }
 
 func TestBuildTruncateTemporaryTable(t *testing.T) {
 	for _, prepare := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prepare=%t", prepare), func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "truncate table nation", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "truncate table nation")
 			defer stmt.Free()
 
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.tables["nation"].IsTemporary = true
 
 			p, err := BuildPlan(ctx, stmt, prepare, nil)
@@ -1185,11 +1139,10 @@ func TestBuildTruncateTemporaryTable(t *testing.T) {
 }
 
 func TestBuildTruncateTableSkipsSelfReferenceMarker(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "truncate table tree", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "truncate table tree")
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["tree"] = &TableDef{
 		Name:         "tree",
 		TblId:        42,
@@ -1202,13 +1155,12 @@ func TestBuildTruncateTableSkipsSelfReferenceMarker(t *testing.T) {
 	}
 	ctx.objects["tree"] = &ObjectRef{SchemaName: "tpch", ObjName: "tree"}
 
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	require.Equal(t, []uint64{99}, p.GetDdl().GetTruncateTable().GetForeignTbl())
 }
 
 func TestBuildTruncateMongoDBExternalTableRejectsReadOnlyDML(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["mongo_events"] = &ObjectRef{
 		SchemaName: "tpch",
 		ObjName:    "mongo_events",
@@ -1234,8 +1186,7 @@ func TestBuildTruncateMongoDBExternalTableRejectsReadOnlyDML(t *testing.T) {
 
 	for _, prepare := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prepare=%t", prepare), func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "truncate table mongo_events", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "truncate table mongo_events")
 			defer stmt.Free()
 
 			p, err := BuildPlan(ctx, stmt, prepare, nil)
@@ -1247,28 +1198,25 @@ func TestBuildTruncateMongoDBExternalTableRejectsReadOnlyDML(t *testing.T) {
 }
 
 func TestBuildTruncateNonMongoExternalTableKeepsExistingBehavior(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "truncate table external_events", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "truncate table external_events")
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["external_events"] = &ObjectRef{SchemaName: "tpch", ObjName: "external_events"}
 	ctx.tables["external_events"] = &TableDef{
 		Name:      "external_events",
 		TableType: catalog.SystemExternalRel,
 	}
 
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	require.NotNil(t, p.GetDdl().GetTruncateTable())
 }
 
 func TestBuildTruncateMalformedMongoDBExternalTableReturnsCatalogError(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "truncate table mongo_events", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "truncate table mongo_events")
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["mongo_events"] = &ObjectRef{SchemaName: "tpch", ObjName: "mongo_events"}
 	ctx.tables["mongo_events"] = &TableDef{
 		Name:        "mongo_events",
@@ -1283,23 +1231,16 @@ func TestBuildTruncateMalformedMongoDBExternalTableReturnsCatalogError(t *testin
 }
 
 func TestBuildAlterRenameColumnCarriesRewrittenChecks(t *testing.T) {
-	stmt, err := parsers.ParseOne(
-		t.Context(),
-		dialect.MYSQL,
-		"alter table nation rename column n_nationkey to nation_id",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "alter table nation rename column n_nationkey to nation_id")
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["nation"].Checks = []*plan.CheckDef{{
 		Name:      "ck_nationkey",
 		OriginSql: "`n_nationkey` >= 0",
 	}}
 
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	alter := p.GetDdl().GetAlterTable()
 	require.Equal(t, plan.AlterTable_INPLACE, alter.GetAlgorithmType())
 	require.Equal(t, "`nation_id` >= 0", alter.GetCopyTableDef().GetChecks()[0].GetOriginSql())
@@ -1333,23 +1274,16 @@ func TestBuildAlterRenameColumnRewritesComplexChecks(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(
-				t.Context(),
-				dialect.MYSQL,
-				"alter table nation rename column n_nationkey to nation_id",
-				1,
-			)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "alter table nation rename column n_nationkey to nation_id")
 			defer stmt.Free()
 
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.tables["nation"].Checks = []*plan.CheckDef{{
 				Name:      "ck_case",
 				OriginSql: tc.check,
 			}}
 
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			checks := p.GetDdl().GetAlterTable().GetCopyTableDef().GetChecks()
 			require.Len(t, checks, 1)
 			require.Equal(t, tc.want, checks[0].GetOriginSql())
@@ -1360,13 +1294,7 @@ func TestBuildAlterRenameColumnRewritesComplexChecks(t *testing.T) {
 func TestBuildAlterRenameColumnRecoversLegacyChecks(t *testing.T) {
 	parseRename := func(t *testing.T) tree.Statement {
 		t.Helper()
-		stmt, err := parsers.ParseOne(
-			t.Context(),
-			dialect.MYSQL,
-			"alter table nation rename column n_nationkey to nation_id",
-			1,
-		)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "alter table nation rename column n_nationkey to nation_id")
 		return stmt
 	}
 
@@ -1387,17 +1315,15 @@ func TestBuildAlterRenameColumnRecoversLegacyChecks(t *testing.T) {
 		},
 	} {
 		t.Run("unambiguous legacy check is recovered and rewritten "+tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.tables["nation"].Checks = nil
 			ctx.tables["nation"].Createsql = "create table nation(" +
 				"n_nationkey int, constraint ck_nationkey check (n_nationkey >= 0))"
 
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			alter := p.GetDdl().GetAlterTable()
 			require.Equal(t, tc.algorithm, alter.GetAlgorithmType())
 			require.Len(t, alter.GetCopyTableDef().GetChecks(), 1)
@@ -1411,7 +1337,7 @@ func TestBuildAlterRenameColumnRecoversLegacyChecks(t *testing.T) {
 		stmt := parseRename(t)
 		defer stmt.Free()
 
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		ctx.tables["nation"].Checks = nil
 		ctx.tables["nation"].Createsql = "create table nation(" +
 			"n_nationkey int, constraint ck_nationkey check (n_nationkey >= 0))"
@@ -1434,16 +1360,10 @@ func TestBuildAlterRenameColumnRecoversLegacyChecks(t *testing.T) {
 	})
 
 	t.Run("legacy check copy remains compatible at protocol version 14", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(
-			t.Context(),
-			dialect.MYSQL,
-			"alter table nation rename column n_nationkey to nation_id, algorithm=copy",
-			1,
-		)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "alter table nation rename column n_nationkey to nation_id, algorithm=copy")
 		defer stmt.Free()
 
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		ctx.tables["nation"].Checks = nil
 		ctx.tables["nation"].Createsql = "create table nation(" +
 			"n_nationkey int, constraint ck_nationkey check (n_nationkey >= 0))"
@@ -1460,8 +1380,7 @@ func TestBuildAlterRenameColumnRecoversLegacyChecks(t *testing.T) {
 		}()
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion14)
 
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, ctx, stmt)
 		alter := p.GetDdl().GetAlterTable()
 		require.Equal(t, plan.AlterTable_COPY, alter.GetAlgorithmType())
 		require.Equal(t, "`nation_id` >= 0", alter.GetCopyTableDef().GetChecks()[0].GetOriginSql())
@@ -1472,7 +1391,7 @@ func TestBuildAlterRenameColumnRecoversLegacyChecks(t *testing.T) {
 		stmt := parseRename(t)
 		defer stmt.Free()
 
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		ctx.tables["nation"].Checks = nil
 		ctx.tables["nation"].Createsql = `create table nation(
 			n_nationkey int, n_name varchar(25), check (n_name = 'a\nb'))`
@@ -1482,24 +1401,17 @@ func TestBuildAlterRenameColumnRecoversLegacyChecks(t *testing.T) {
 	})
 
 	t.Run("multiple renames ignore CHECK text outside constraints", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(
-			t.Context(),
-			dialect.MYSQL,
-			"alter table nation rename column n_nationkey to nation_id, "+
-				"rename column n_name to nation_name",
-			1,
-		)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "alter table nation rename column n_nationkey to nation_id, "+
+			"rename column n_name to nation_name")
 		defer stmt.Free()
 
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		ctx.tables["nation"].Checks = nil
 		ctx.tables["nation"].Createsql = "create table fk_foreign_key_checks4.nation(" +
 			"n_nationkey int primary key, n_name varchar(25), " +
 			"n_regionkey int, n_comment varchar(152))"
 
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, ctx, stmt)
 		copyDef := p.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.NotNil(t, FindColumn(copyDef.Cols, "nation_id"))
 		require.NotNil(t, FindColumn(copyDef.Cols, "nation_name"))
@@ -1584,16 +1496,14 @@ func TestBuildCreateViewPersistsParserDerivedInformationSchemaMetadata(t *testin
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
 			defer stmt.Free()
 
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             test.sql,
 			}
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 			var data ViewData
 			require.NoError(t, json.Unmarshal([]byte(built.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &data))
 			require.NotEmpty(t, data.Definition)
@@ -1615,15 +1525,13 @@ func TestBuildCreateViewPersistsParserDerivedInformationSchemaMetadata(t *testin
 
 			if test.replay {
 				replaySQL := "CREATE VIEW replayed AS " + data.Definition
-				replayStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, replaySQL, 1)
-				require.NoError(t, err)
+				replayStmt := mustParseStmt(t, t.Context(), replaySQL)
 				defer replayStmt.Free()
 				replayCtx := &rootSQLCompilerContext{
-					MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+					MockCompilerContext: newTestCompiler(t, false),
 					rootSQL:             replaySQL,
 				}
-				replayed, err := BuildPlan(replayCtx, replayStmt, false, nil)
-				require.NoError(t, err)
+				replayed := mustBuildPlan(t, replayCtx, replayStmt)
 				replayCols := replayed.GetDdl().GetCreateView().GetTableDef().GetCols()
 				require.Len(t, replayCols, len(test.replayCols))
 				for i, name := range test.replayCols {
@@ -1651,12 +1559,11 @@ func TestBuildCreateViewDefinitionReplaysStringValuesAcrossSQLModes(t *testing.T
 			defer stmt.Free()
 
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             rootSQL,
 			}
 			ctx.SetSqlModeOverride(mode)
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 
 			var data ViewData
 			require.NoError(t, json.Unmarshal([]byte(
@@ -1688,15 +1595,11 @@ func TestBuildCreateViewDefinitionReplaysStringValuesAcrossSQLModes(t *testing.T
 func TestBuildCreateViewDefinitionReplaysExpressionHeading(t *testing.T) {
 	const rootSQL = "CREATE VIEW v AS SELECT n_nationkey + 1 FROM nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 
 	tableDef := built.GetDdl().GetCreateView().GetTableDef()
 	require.Len(t, tableDef.GetCols(), 1)
@@ -1707,15 +1610,13 @@ func TestBuildCreateViewDefinitionReplaysExpressionHeading(t *testing.T) {
 	require.Contains(t, data.Definition, "as `n_nationkey + 1`")
 
 	replaySQL := "CREATE VIEW replayed AS " + data.Definition
-	replayStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, replaySQL, 1)
-	require.NoError(t, err)
+	replayStmt := mustParseStmt(t, t.Context(), replaySQL)
 	defer replayStmt.Free()
 	replayCtx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             replaySQL,
 	}
-	replayed, err := BuildPlan(replayCtx, replayStmt, false, nil)
-	require.NoError(t, err)
+	replayed := mustBuildPlan(t, replayCtx, replayStmt)
 	replayCols := replayed.GetDdl().GetCreateView().GetTableDef().GetCols()
 	require.Len(t, replayCols, 1)
 	require.Equal(t, tableDef.GetCols()[0].Name, replayCols[0].Name)
@@ -1724,15 +1625,11 @@ func TestBuildCreateViewDefinitionReplaysExpressionHeading(t *testing.T) {
 func TestBuildCreateViewDefinitionReplaysUnaliasedBinaryHeading(t *testing.T) {
 	const rootSQL = "CREATE VIEW v AS SELECT _binary 'ab'"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 
 	tableDef := built.GetDdl().GetCreateView().GetTableDef()
 	require.Len(t, tableDef.GetCols(), 1)
@@ -1744,15 +1641,13 @@ func TestBuildCreateViewDefinitionReplaysUnaliasedBinaryHeading(t *testing.T) {
 	require.Contains(t, data.Definition, "as ")
 
 	replaySQL := "CREATE VIEW replayed AS " + data.Definition
-	replayStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, replaySQL, 1)
-	require.NoError(t, err)
+	replayStmt := mustParseStmt(t, t.Context(), replaySQL)
 	defer replayStmt.Free()
 	replayCtx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             replaySQL,
 	}
-	replayed, err := BuildPlan(replayCtx, replayStmt, false, nil)
-	require.NoError(t, err)
+	replayed := mustBuildPlan(t, replayCtx, replayStmt)
 	replayCols := replayed.GetDdl().GetCreateView().GetTableDef().GetCols()
 	require.Len(t, replayCols, 1)
 	require.Equal(t, tableDef.GetCols()[0].Name, replayCols[0].Name)
@@ -1775,12 +1670,11 @@ func TestBuildCreateViewDefinitionReplaysEmptyBinaryAcrossSQLModes(t *testing.T)
 			defer stmt.Free()
 
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             rootSQL,
 			}
 			ctx.SetSqlModeOverride(mode)
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 
 			var data ViewData
 			require.NoError(t, json.Unmarshal([]byte(
@@ -1995,7 +1889,7 @@ func TestBuildCreateOrReplaceViewRejectsRecursiveDefinition(t *testing.T) {
 				lowerCaseMode = *test.lowerCaseMode
 			}
 			mock := NewMockCompilerContext(false, nil)
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			if !test.withoutTxn {
 				proc.Base.TxnOperator = viewReplacementTxnOperator{snapshotTS: currentTxnSnapshot}
 			}
@@ -2044,10 +1938,9 @@ func TestBuildCreateOrReplaceViewRejectsRecursiveDefinition(t *testing.T) {
 
 func TestBuildCreateTableCheckConstraints(t *testing.T) {
 	build := func(sql string, prepare bool) (*plan.TableDef, error) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
-		p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, prepare, nil)
+		p, err := BuildPlan(newTestCompiler(t, false), stmt, prepare, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -2176,7 +2069,7 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 	})
 
 	t.Run("mixed version cluster rejects check ddl", func(t *testing.T) {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		proc := ctx.GetProcess()
 		rt := moruntime.ServiceRuntime(proc.GetService())
 		old, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -2213,16 +2106,14 @@ func TestBuildCreateTableAutoIncrementOffset(t *testing.T) {
 		{name: "nonzero overrides session offset", sql: "create table t(id int auto_increment) auto_increment = 100", wantOffset: 99},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 
 			ctx := &autoIncrementOffsetCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				offset:              10,
 			}
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			require.Equal(t, tc.wantOffset, p.GetDdl().GetCreateTable().GetTableDef().GetAutoIncrOffset())
 		})
 	}
@@ -2308,20 +2199,20 @@ func TestIsMaterializedViewStateTableDefUsesCatalogOwner(t *testing.T) {
 }
 
 func TestCreateTableRejectsMaterializedViewStateReservedTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t, "create table tpch.__mo_mv_state_0123456789abcdef (a bigint)")
 	require.ErrorContains(t, err, "reserved for materialized view state")
 }
 
 func TestCreateMaterializedViewRejectsMaterializedViewStateReservedTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t,
 		"create materialized view tpch.__mo_mv_state_0123456789abcdef as select n_nationkey from tpch.nation")
 	require.ErrorContains(t, err, "reserved for materialized view state")
 }
 
 func TestDropMaterializedViewStateAllowsInternalDatabaseCleanup(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	name := "__mo_mv_state_0123456789abcdef"
 	mock.ctxt.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: 424241}
 	mock.ctxt.tables[name] = &plan.TableDef{
@@ -2339,7 +2230,7 @@ func TestDropMaterializedViewStateAllowsInternalDatabaseCleanup(t *testing.T) {
 }
 
 func TestInsertRejectsMaterializedViewStateReservedTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	name := "__mo_mv_state_0123456789abcdef"
 	mock.ctxt.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: 424242}
 	mock.ctxt.tables[name] = &plan.TableDef{
@@ -2356,7 +2247,7 @@ func TestInsertRejectsMaterializedViewStateReservedTarget(t *testing.T) {
 }
 
 func TestInsertRejectsMaterializedViewTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	name := "mv_events"
 	mock.ctxt.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: 424243}
 	mock.ctxt.tables[name] = &plan.TableDef{
@@ -2369,7 +2260,7 @@ func TestInsertRejectsMaterializedViewTarget(t *testing.T) {
 }
 
 func TestValidateMaterializedViewSources(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	mv, d := testMaterializedViewTable(t, "mv")
 	d.Sources[0].Name = "missing_orders"
 	encoded, err := mvdefinition.Encode(d)
@@ -2384,7 +2275,7 @@ func TestValidateMaterializedViewSources(t *testing.T) {
 }
 
 func TestValidateMaterializedViewSourceTableRejectsUnsupportedRelations(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.tables["missing_orders"] = &plan.TableDef{Name: "missing_orders", DbName: "tpch", TableType: catalog.SystemOrdinaryRel}
 	ctx.tables["external_orders"] = &plan.TableDef{Name: "external_orders", DbName: "tpch", TableType: catalog.SystemExternalRel}
 	ctx.tables["view_orders"] = &plan.TableDef{Name: "view_orders", DbName: "tpch", TableType: catalog.SystemViewRel}
@@ -2470,7 +2361,7 @@ func TestMaterializedViewRefreshSQLPreservesBinaryHex(t *testing.T) {
 }
 
 func TestMaterializedViewPublicDDLReplaysBinaryHex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -2558,7 +2449,7 @@ func TestMaterializedViewPublicDDLReplaysAcrossSQLModes(t *testing.T) {
 		{name: "no_backslash_escapes", mode: "NO_BACKSLASH_ESCAPES", want: `A\B`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, def := range mock.ctxt.tables {
 				def.DbName = "tpch"
 				def.DbId = 1
@@ -2611,7 +2502,7 @@ func TestBuildMaterializedViewRefreshModes(t *testing.T) {
 		t.Fatalf("unexpected property %s", key)
 		return ""
 	}
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for name, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -2692,7 +2583,7 @@ func TestBuildMaterializedViewRefreshModes(t *testing.T) {
 }
 
 func TestRestoredMaterializedViewUsesCreationDatabaseForSources(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	for _, source := range []struct {
 		database string
 		id       uint64
@@ -2729,7 +2620,7 @@ func TestRestoredMaterializedViewUsesCreationDatabaseForSources(t *testing.T) {
 }
 
 func TestMaterializedViewRejectsCaseSensitiveSourceMode(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"create materialized view mv refresh complete on demand as select n_nationkey from nation", 0)
 	require.NoError(t, err)
@@ -2739,7 +2630,7 @@ func TestMaterializedViewRejectsCaseSensitiveSourceMode(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshUsesStableBindingRules(t *testing.T) {
-	compiler := NewMockOptimizer(true, newPlanTestProcess(t))
+	compiler := newTestOptimizer(t)
 	for _, def := range compiler.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -2812,7 +2703,7 @@ func TestMaterializedViewAdmissionTracksAllInputs(t *testing.T) {
 }
 
 func TestMaterializedViewBoundTemporalExpressions(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -2979,7 +2870,7 @@ func TestMaterializedViewDistinctEquivalentLiteralsReplay(t *testing.T) {
 		{name: "distinct_value", second: "_binary 0x42"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, def := range mock.ctxt.tables {
 				def.DbName = "tpch"
 				def.DbId = 1
@@ -3025,7 +2916,7 @@ func TestMaterializedViewGroupedEquivalentLiteralsReplay(t *testing.T) {
 		{name: "reordered", query: "select n_nationkey k, _binary 'A' x, _binary 0x41 y, count(*) n from nation group by _binary 0x41, n_nationkey, _binary 'A'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, def := range mock.ctxt.tables {
 				def.DbName = "tpch"
 				def.DbId = 1
@@ -3050,7 +2941,7 @@ func TestMaterializedViewGroupedEquivalentLiteralsReplay(t *testing.T) {
 		})
 	}
 	// A different binary value is not a group expression for the projection.
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -3092,7 +2983,7 @@ func TestMaterializedViewUnionEquivalentLiteralsReplay(t *testing.T) {
 			branch("_binary 0x43", "n_nationkey, _binary 'A', _binary 0x43")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, def := range mock.ctxt.tables {
 				def.DbName = "tpch"
 				def.DbId = 1
@@ -3155,7 +3046,7 @@ func TestMaterializedViewIncrementalPreservesBinaryGroupLiterals(t *testing.T) {
 }
 
 func TestMaterializedViewIncrementalRejectsPositionalGroupAndEmptyInput(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -3334,7 +3225,7 @@ func TestMaterializedViewIncrementalChecksSourceCollation(t *testing.T) {
 	}
 	for _, tc := range queries {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, def := range mock.ctxt.tables {
 				def.DbName = "tpch"
 				def.DbId = 1
@@ -3391,7 +3282,7 @@ func TestMaterializedViewIncrementalChecksSourceCollation(t *testing.T) {
 func TestMaterializedViewIncrementalRejectsFloatingDistinctInput(t *testing.T) {
 	for _, kind := range []types.T{types.T_float64, types.T_float16} {
 		t.Run(kind.String(), func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, def := range mock.ctxt.tables {
 				def.DbName = "tpch"
 				def.DbId = 1
@@ -3423,7 +3314,7 @@ func TestMaterializedViewIncrementalRejectsFloatingDistinctInput(t *testing.T) {
 }
 
 func TestMaterializedViewIncrementalRejectsEnumSource(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -3456,7 +3347,7 @@ func TestMaterializedViewIncrementalRejectsEnumSource(t *testing.T) {
 }
 
 func TestMaterializedViewIncrementalRejectsPartitionedSource(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -3475,7 +3366,7 @@ func TestMaterializedViewIncrementalRejectsPartitionedSource(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshRejectsSessionOnlyBooleanSum(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -3489,7 +3380,7 @@ func TestMaterializedViewRefreshRejectsSessionOnlyBooleanSum(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshRejectsUnsignedSubtractionModeMismatch(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
 		def.DbName = "tpch"
 		def.DbId = 1
@@ -3852,7 +3743,7 @@ func TestMaterializedViewIncrementalPlannerHelpers(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshCanWriteHiddenState(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := &mock.ctxt
 	def, d := testMaterializedViewTable(t, "mv_state")
 	def.Cols = []*ColDef{
@@ -3888,15 +3779,10 @@ func TestMaterializedViewRefreshCanWriteHiddenState(t *testing.T) {
 func TestGenViewTableDefCapturesRootSQLOnce(t *testing.T) {
 	const rootSQL = "create view v as select 1"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	require.Equal(t, 1, ctx.calls)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
@@ -3919,15 +3805,10 @@ func TestGenViewTableDefCapturesRootSQLOnce(t *testing.T) {
 func TestGenViewTableDefPersistsExpandedStarSelectList(t *testing.T) {
 	const rootSQL = "create view v_star as select * from nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 	require.Len(t, tableDef.GetCols(), 4)
@@ -3952,32 +3833,22 @@ func TestGenViewTableDefPersistsExpandedStarSelectList(t *testing.T) {
 		Default:    &plan.Default{NullAbility: true},
 	})
 
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from v_star", 1)
-	require.NoError(t, err)
-	defer selectStmt.Free()
-	selectPlan, err := BuildPlan(ctx, selectStmt, false, nil)
-	require.NoError(t, err)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_star")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 
-	missingStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select n_extra from v_star", 1)
-	require.NoError(t, err)
+	missingStmt := mustParseStmt(t, context.Background(), "select n_extra from v_star")
 	defer missingStmt.Free()
-	_, err = BuildPlan(ctx, missingStmt, false, nil)
+	_, err := BuildPlan(ctx, missingStmt, false, nil)
 	require.ErrorContains(t, err, "column n_extra does not exist")
 }
 
 func TestGenViewTableDefPersistsExpandedStarInsideUnpivot(t *testing.T) {
 	const rootSQL = "create view v_unpivot as select u.k, u.v from (select * from nation) s unpivot (v for k in (n_nationkey, n_regionkey)) u"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 	tableDef := built.GetDdl().GetCreateView().GetTableDef()
 	var viewData ViewData
 	require.NoError(t, json.Unmarshal([]byte(tableDef.GetViewSql().GetView()), &viewData))
@@ -3993,7 +3864,7 @@ func TestGenViewTableDefPersistsExpandedStarInsideUnpivot(t *testing.T) {
 func TestGenViewTableDefPersistsExpandedStarForMultiStatementRootSQL(t *testing.T) {
 	const rootSQL = "create view v_star_multi as select * from nation; select 1"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
 	statements, err := parsers.Parse(context.Background(), dialect.MYSQL, rootSQL, 1)
@@ -4005,8 +3876,7 @@ func TestGenViewTableDefPersistsExpandedStarForMultiStatementRootSQL(t *testing.
 		}
 	}()
 
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4020,7 +3890,7 @@ func TestGenViewTableDefPersistsExpandedStarForMultiStatementRootSQL(t *testing.
 func TestGenViewTableDefExpandedStarFromDerivedAggregateCanRebind(t *testing.T) {
 	const rootSQL = "create view v_star_agg as select * from (select id,min(ti) from (select * from t1) t1 group by id) sub"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
 	ctx.tables["t1"] = &plan.TableDef{
@@ -4032,12 +3902,7 @@ func TestGenViewTableDefExpandedStarFromDerivedAggregateCanRebind(t *testing.T) 
 		},
 	}
 	ctx.objects["t1"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "t1"}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 	require.Equal(t, []string{"id", "min(ti)"}, []string{tableDef.GetCols()[0].Name, tableDef.GetCols()[1].Name})
@@ -4049,35 +3914,24 @@ func TestGenViewTableDefExpandedStarFromDerivedAggregateCanRebind(t *testing.T) 
 	require.Contains(t, viewData.Stmt, "as `min(ti)`")
 	require.Equal(t, viewData.Stmt, tableDefCreateSQL(tableDef))
 
-	stableStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, viewData.Stmt, 1)
-	require.NoError(t, err)
+	stableStmt := mustParseStmt(t, context.Background(), viewData.Stmt)
 	defer stableStmt.Free()
-	_, err = BuildPlan(ctx, stableStmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, ctx, stableStmt)
 
 	ctx.tables["v_star_agg"] = DeepCopyTableDef(tableDef, true)
 	ctx.objects["v_star_agg"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "v_star_agg"}
 
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from v_star_agg", 1)
-	require.NoError(t, err)
-	defer selectStmt.Free()
-	selectPlan, err := BuildPlan(ctx, selectStmt, false, nil)
-	require.NoError(t, err)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_star_agg")
 	require.Equal(t, []string{"id", "min(ti)"}, selectPlan.GetQuery().GetHeadings())
 }
 
 func TestGenViewTableDefDoesNotRewriteCountStar(t *testing.T) {
 	const rootSQL = "create view v_count as select count(*) from nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4090,15 +3944,10 @@ func TestGenViewTableDefDoesNotRewriteCountStar(t *testing.T) {
 func TestGenViewTableDefFreezesSampleStar(t *testing.T) {
 	const rootSQL = "create view v_sample as select sample(*, 100 percent) from nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4116,26 +3965,17 @@ func TestGenViewTableDefFreezesSampleStar(t *testing.T) {
 		Typ:        plan.Type{Id: int32(types.T_int32)},
 		Default:    &plan.Default{NullAbility: true},
 	})
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from v_sample", 1)
-	require.NoError(t, err)
-	defer selectStmt.Free()
-	selectPlan, err := BuildPlan(ctx, selectStmt, false, nil)
-	require.NoError(t, err)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_sample")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 }
 
 func TestGenViewTableDefExpandsOuterStarWithNestedSample(t *testing.T) {
 	const rootSQL = "create view v_outer_sample as select * from nation where exists (select sample(*, 100 percent) from region)"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4155,27 +3995,18 @@ func TestGenViewTableDefExpandsOuterStarWithNestedSample(t *testing.T) {
 		Typ:        plan.Type{Id: int32(types.T_int32)},
 		Default:    &plan.Default{NullAbility: true},
 	})
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from v_outer_sample", 1)
-	require.NoError(t, err)
-	defer selectStmt.Free()
-	selectPlan, err := BuildPlan(ctx, selectStmt, false, nil)
-	require.NoError(t, err)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_outer_sample")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 }
 
 func TestGenViewTableDefRewritesSubqueryInsideSampleColumns(t *testing.T) {
 	const rootSQL = "create view v_sample_subquery as select sample((select * from one_col union all select 1), 1 rows) from nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
 	addOneColViewStarTestTable(ctx.MockCompilerContext)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4188,25 +4019,18 @@ func TestGenViewTableDefRewritesSubqueryInsideSampleColumns(t *testing.T) {
 	ctx.tables["v_sample_subquery"] = DeepCopyTableDef(tableDef, true)
 	ctx.objects["v_sample_subquery"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "v_sample_subquery"}
 	appendOneColExtraColumn(ctx.MockCompilerContext)
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from v_sample_subquery", 1)
-	require.NoError(t, err)
+	selectStmt := mustParseStmt(t, context.Background(), "select * from v_sample_subquery")
 	defer selectStmt.Free()
-	_, err = BuildPlan(ctx, selectStmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, ctx, selectStmt)
 }
 
 func TestGenViewTableDefExpandsMixedStarAndSample(t *testing.T) {
 	const rootSQL = "create view v_mixed_sample as select *, sample(*, 100 percent) from nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4218,11 +4042,9 @@ func TestGenViewTableDefExpandsMixedStarAndSample(t *testing.T) {
 	require.Contains(t, viewData.Stmt, "`nation`.`n_nationkey`")
 	require.Equal(t, viewData.Stmt, tableDefCreateSQL(tableDef))
 
-	stableStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, viewData.Stmt, 1)
-	require.NoError(t, err)
+	stableStmt := mustParseStmt(t, context.Background(), viewData.Stmt)
 	defer stableStmt.Free()
-	_, err = BuildPlan(ctx, stableStmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, ctx, stableStmt)
 }
 
 func TestGenViewTableDefExpandsGroupingSetStars(t *testing.T) {
@@ -4239,16 +4061,11 @@ func TestGenViewTableDefExpandsGroupingSetStars(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             tt.stmt,
 			}
 			addOneColViewStarTestTable(ctx.MockCompilerContext)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tt.stmt, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, context.Background(), ctx, tt.stmt)
 			tableDef := p.GetDdl().GetCreateView().GetTableDef()
 			require.NotNil(t, tableDef)
 
@@ -4261,11 +4078,9 @@ func TestGenViewTableDefExpandsGroupingSetStars(t *testing.T) {
 			ctx.tables[tt.viewName] = DeepCopyTableDef(tableDef, true)
 			ctx.objects[tt.viewName] = &plan.ObjectRef{SchemaName: "tpch", ObjName: tt.viewName}
 			appendOneColExtraColumn(ctx.MockCompilerContext)
-			selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from "+tt.viewName, 1)
-			require.NoError(t, err)
+			selectStmt := mustParseStmt(t, context.Background(), "select * from "+tt.viewName)
 			defer selectStmt.Free()
-			_, err = BuildPlan(ctx, selectStmt, false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, ctx, selectStmt)
 		})
 	}
 }
@@ -4273,15 +4088,10 @@ func TestGenViewTableDefExpandsGroupingSetStars(t *testing.T) {
 func TestGenViewTableDefPersistsExpandedUnionStars(t *testing.T) {
 	const rootSQL = "create view v_union as select * from nation union all select * from nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4293,7 +4103,7 @@ func TestGenViewTableDefPersistsExpandedUnionStars(t *testing.T) {
 }
 
 func TestNormalSelectDoesNotCaptureExpandedStarList(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from nation", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -4442,15 +4252,10 @@ func TestStableViewStarHelpersRewriteNestedTableExpressions(t *testing.T) {
 func TestGenViewTableDefPersistsExpandedCTEStars(t *testing.T) {
 	const rootSQL = "create view v_cte as with recursive c(n_nationkey,n_name,n_regionkey,n_comment) as (select * from nation union all select n_nationkey,n_name,n_regionkey,n_comment from c where false) select * from c"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 	var viewData ViewData
@@ -4459,11 +4264,9 @@ func TestGenViewTableDefPersistsExpandedCTEStars(t *testing.T) {
 	require.Contains(t, viewData.Stmt, "`nation`.`n_nationkey`")
 	require.Contains(t, viewData.Stmt, "with recursive `c`")
 
-	stableStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, viewData.Stmt, 1)
-	require.NoError(t, err)
+	stableStmt := mustParseStmt(t, context.Background(), viewData.Stmt)
 	defer stableStmt.Free()
-	_, err = BuildPlan(ctx, stableStmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, ctx, stableStmt)
 
 	ctx.tables["v_cte"] = DeepCopyTableDef(tableDef, true)
 	ctx.objects["v_cte"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "v_cte"}
@@ -4474,11 +4277,7 @@ func TestGenViewTableDefPersistsExpandedCTEStars(t *testing.T) {
 		Default:    &plan.Default{NullAbility: true},
 	})
 
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from v_cte", 1)
-	require.NoError(t, err)
-	defer selectStmt.Free()
-	selectPlan, err := BuildPlan(ctx, selectStmt, false, nil)
-	require.NoError(t, err)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_cte")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 }
 
@@ -4536,16 +4335,11 @@ func TestGenViewTableDefPersistsExpandedExpressionSubqueryStars(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             tt.rootSQL,
 			}
 			addOneColViewStarTestTable(ctx.MockCompilerContext)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tt.rootSQL, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, context.Background(), ctx, tt.rootSQL)
 			tableDef := p.GetDdl().GetCreateView().GetTableDef()
 			require.NotNil(t, tableDef)
 
@@ -4555,21 +4349,15 @@ func TestGenViewTableDefPersistsExpandedExpressionSubqueryStars(t *testing.T) {
 			require.Contains(t, viewData.Stmt, tt.stableCol)
 			require.Equal(t, viewData.Stmt, tableDefCreateSQL(tableDef))
 
-			stableStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, viewData.Stmt, 1)
-			require.NoError(t, err)
+			stableStmt := mustParseStmt(t, context.Background(), viewData.Stmt)
 			defer stableStmt.Free()
-			_, err = BuildPlan(ctx, stableStmt, false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, ctx, stableStmt)
 
 			ctx.tables[tt.viewName] = DeepCopyTableDef(tableDef, true)
 			ctx.objects[tt.viewName] = &plan.ObjectRef{SchemaName: "tpch", ObjName: tt.viewName}
 			appendOneColExtraColumn(ctx.MockCompilerContext)
 
-			selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from "+tt.viewName, 1)
-			require.NoError(t, err)
-			defer selectStmt.Free()
-			selectPlan, err := BuildPlan(ctx, selectStmt, false, nil)
-			require.NoError(t, err)
+			selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from "+tt.viewName)
 			require.Equal(t, tt.headings, selectPlan.GetQuery().GetHeadings())
 		})
 	}
@@ -4578,7 +4366,7 @@ func TestGenViewTableDefPersistsExpandedExpressionSubqueryStars(t *testing.T) {
 func TestBuildAlterViewPersistsExpandedJoinOnSubqueryStars(t *testing.T) {
 	const alterSQL = "alter view v_join_star as select n.n_nationkey from nation n join region r on n.n_regionkey = r.r_regionkey and n.n_nationkey in (select * from one_col)"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             alterSQL,
 	}
 	addOneColViewStarTestTable(ctx.MockCompilerContext)
@@ -4592,12 +4380,7 @@ func TestBuildAlterViewPersistsExpandedJoinOnSubqueryStars(t *testing.T) {
 	}
 	ctx.objects["v_join_star"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "v_join_star"}
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, alterSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, alterSQL)
 	tableDef := p.GetDdl().GetAlterView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -4607,26 +4390,19 @@ func TestBuildAlterViewPersistsExpandedJoinOnSubqueryStars(t *testing.T) {
 	require.Contains(t, viewData.Stmt, "`one_col`.`id`")
 	require.Equal(t, viewData.Stmt, tableDefCreateSQL(tableDef))
 
-	stableStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, viewData.Stmt, 1)
-	require.NoError(t, err)
+	stableStmt := mustParseStmt(t, context.Background(), viewData.Stmt)
 	defer stableStmt.Free()
-	_, err = BuildPlan(ctx, stableStmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, ctx, stableStmt)
 
 	ctx.tables["v_join_star"] = DeepCopyTableDef(tableDef, true)
 	appendOneColExtraColumn(ctx.MockCompilerContext)
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from v_join_star", 1)
-	require.NoError(t, err)
-	defer selectStmt.Free()
-	selectPlan, err := BuildPlan(ctx, selectStmt, false, nil)
-	require.NoError(t, err)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_join_star")
 	require.Equal(t, []string{"n_nationkey"}, selectPlan.GetQuery().GetHeadings())
 }
 
 func TestStableViewSQLWithExpandedStarsRewritesAlterExpressionSubquery(t *testing.T) {
 	const alterSQL = "alter view v_nested_scalar as select (select * from one_col) as x"
-	parsed, err := parsers.ParseOne(context.Background(), dialect.MYSQL, alterSQL, 1)
-	require.NoError(t, err)
+	parsed := mustParseStmt(t, context.Background(), alterSQL)
 	defer parsed.Free()
 	alterView := parsed.(*tree.AlterView)
 	rootClause := alterView.AsSource.Select.(*tree.SelectClause)
@@ -4636,7 +4412,7 @@ func TestStableViewSQLWithExpandedStarsRewritesAlterExpressionSubquery(t *testin
 		subqueryClause: {{Expr: tree.NewUnresolvedColName("id")}},
 	}
 
-	got, rewritten := stableViewSQLWithExpandedStars(NewMockCompilerContext(false, newPlanTestProcess(t)), alterView.AsSource, alterSQL, expanded)
+	got, rewritten := stableViewSQLWithExpandedStars(newTestCompiler(t, false), alterView.AsSource, alterSQL, expanded)
 	require.True(t, rewritten)
 	require.Contains(t, got, "create view")
 	require.NotContains(t, got, "*")
@@ -4679,8 +4455,7 @@ func TestStableViewStarHelpersRewriteCTEUnionAndRecursiveBranches(t *testing.T) 
 
 func TestStableViewSQLWithExpandedStarsRejectsUnsupportedInputs(t *testing.T) {
 	const viewSQL = "create view v_star as select * from nation"
-	parsed, err := parsers.ParseOne(context.Background(), dialect.MYSQL, viewSQL, 1)
-	require.NoError(t, err)
+	parsed := mustParseStmt(t, context.Background(), viewSQL)
 	defer parsed.Free()
 	createView := parsed.(*tree.CreateView)
 	stmt := createView.AsSource
@@ -4688,7 +4463,7 @@ func TestStableViewSQLWithExpandedStarsRejectsUnsupportedInputs(t *testing.T) {
 	expanded := map[*tree.SelectClause]tree.SelectExprs{
 		clause: {{Expr: tree.NewUnresolvedColName("stable_col")}},
 	}
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 
 	got, rewritten := stableViewSQLWithExpandedStars(ctx, stmt, "", expanded)
 	require.Equal(t, "", got)
@@ -4725,8 +4500,7 @@ func TestStableViewSQLWithExpandedStarsRejectsUnsupportedInputs(t *testing.T) {
 	require.False(t, rewritten)
 
 	alterSQL := "alter view v_star as select * from nation"
-	alterStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, alterSQL, 1)
-	require.NoError(t, err)
+	alterStmt := mustParseStmt(t, context.Background(), alterSQL)
 	defer alterStmt.Free()
 	alterView := alterStmt.(*tree.AlterView)
 	alterSource := alterView.AsSource
@@ -4745,12 +4519,8 @@ func TestBuildCreateViewExplicitColumnList(t *testing.T) {
 		for _, prefix := range []string{"create view v (k,v) as ", "create table dependent_ctas as "} {
 			func() {
 				sql := prefix + selectSQL
-				ctx := &rootSQLCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), rootSQL: sql}
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-				require.NoError(t, err)
-				defer stmt.Free()
-				p, err := BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, err)
+				ctx := &rootSQLCompilerContext{MockCompilerContext: newTestCompiler(t, false), rootSQL: sql}
+				p := mustPlanWithContext(t, t.Context(), ctx, sql)
 				var cols []*plan.ColDef
 				if view := p.GetDdl().GetCreateView(); view != nil {
 					cols = view.TableDef.Cols
@@ -4772,15 +4542,10 @@ func TestBuildCreateViewExplicitColumnList(t *testing.T) {
 	t.Run("applies explicit names", func(t *testing.T) {
 		const rootSQL = "create view v (`alias#one`, alias_two) as select 1, 2"
 		ctx := &rootSQLCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             rootSQL,
 		}
-		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 		cols := p.GetDdl().GetCreateView().GetTableDef().GetCols()
 		require.Len(t, cols, 2)
 		require.Equal(t, "alias#one", cols[0].GetName())
@@ -4792,7 +4557,7 @@ func TestBuildCreateViewExplicitColumnList(t *testing.T) {
 	t.Run("rejects cardinality mismatch", func(t *testing.T) {
 		const rootSQL = "create view v (only_one) as select 1, 2"
 		ctx := &rootSQLCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             rootSQL,
 		}
 		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
@@ -4833,7 +4598,7 @@ func TestBuildCreateViewConsumesOutputColumnDefaultProvenance(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			rootSQL := "create view v " + test.viewColumns + " as " + test.selectSQL
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             rootSQL,
 			}
 			sourceCol := ctx.tables["nation"].Cols[0]
@@ -4844,11 +4609,7 @@ func TestBuildCreateViewConsumesOutputColumnDefaultProvenance(t *testing.T) {
 				OriginString: "7",
 			}
 
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			viewPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			viewPlan := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 			cols := viewPlan.GetDdl().GetCreateView().GetTableDef().GetCols()
 			require.Len(t, cols, 1)
 			def := cols[0].GetDefault()
@@ -4877,16 +4638,12 @@ func TestBuildCreateViewDefaultProvenanceAcrossBoundaries(t *testing.T) {
 	buildView := func(t *testing.T, ctx *MockCompilerContext, sql string) *plan.TableDef {
 		t.Helper()
 		rootCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		p, err := BuildPlan(rootCtx, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustPlanWithContext(t, t.Context(), rootCtx, sql)
 		return p.GetDdl().GetCreateView().GetTableDef()
 	}
 
 	t.Run("view of view", func(t *testing.T) {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		ctx.tables["nation"].Cols[0].Typ.NotNullable = true
 		ctx.tables["nation"].Cols[0].Default = newDefault(7)
 		v1 := DeepCopyTableDef(buildView(t, ctx,
@@ -4904,22 +4661,18 @@ func TestBuildCreateViewDefaultProvenanceAcrossBoundaries(t *testing.T) {
 	})
 
 	t.Run("create or replace", func(t *testing.T) {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		ctx.tables["nation"].Cols[0].Typ.NotNullable = true
 		ctx.tables["nation"].Cols[0].Default = newDefault(7)
 		const rootSQL = "create or replace view v_replace as select n_nationkey as qty from nation"
 		rootCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: rootSQL}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		p, err := BuildPlan(rootCtx, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustPlanWithContext(t, t.Context(), rootCtx, rootSQL)
 		require.True(t, p.GetDdl().GetCreateView().GetReplace())
 		require.Equal(t, "7", p.GetDdl().GetCreateView().GetTableDef().GetCols()[0].GetDefault().GetOriginString())
 	})
 
 	t.Run("multi table exact bound source", func(t *testing.T) {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		left := ctx.tables["nation"].Cols[0]
 		left.Typ.NotNullable = true
 		left.Default = newDefault(7)
@@ -4949,27 +4702,21 @@ func TestBuildCreateViewDefaultProvenanceAcrossBoundaries(t *testing.T) {
 		leftJoinDef.TableType = catalog.SystemViewRel
 		ctx.tables[leftJoinDef.Name] = leftJoinDef
 		ctx.objects[leftJoinDef.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: leftJoinDef.Name}
-		ctasStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table copied_left_join as select * from v_left_join", 1)
-		require.NoError(t, err)
-		defer ctasStmt.Free()
-		ctasPlan, err := BuildPlan(ctx, ctasStmt, false, nil)
-		require.NoError(t, err)
+		ctasPlan := mustPlanWithContext(t, t.Context(), ctx, "create table copied_left_join as select * from v_left_join")
 		require.True(t, ctasPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault().GetNullAbility())
 
 		ambiguousSQL := "create view v_ambiguous as select n_nationkey from nation l join nation2 r " +
 			"on l.n_nationkey = r.n_nationkey"
 		rootCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: ambiguousSQL}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ambiguousSQL, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), ambiguousSQL)
 		defer stmt.Free()
-		_, err = BuildPlan(rootCtx, stmt, false, nil)
+		_, err := BuildPlan(rootCtx, stmt, false, nil)
 		require.Error(t, err)
 	})
 }
 
 func TestBuildCreateViewPreservesDefaultKinds(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["nation"].Cols = append(ctx.tables["nation"].Cols,
 		&plan.ColDef{
 			Name: "nullable_default_null",
@@ -5001,11 +4748,7 @@ func TestBuildCreateViewPreservesDefaultKinds(t *testing.T) {
 	)
 	const rootSQL = "create view v_defaults as select nullable_default_null, str_default, expr_default from nation"
 	rootCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: rootSQL}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(rootCtx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), rootCtx, rootSQL)
 	cols := p.GetDdl().GetCreateView().GetTableDef().GetCols()
 	require.Len(t, cols, 3)
 	require.True(t, cols[0].GetDefault().GetNullAbility())
@@ -5021,7 +4764,7 @@ func TestBuildCreateViewPreservesDefaultKinds(t *testing.T) {
 
 func TestGroupingExtensionsExposeNullableKeysInViewAndCTAS(t *testing.T) {
 	newContext := func(rootSQL string) *rootSQLCompilerContext {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		for _, name := range []string{"n_nationkey", "n_regionkey"} {
 			col := ctx.tables["nation"].Cols[ctx.tables["nation"].Name2ColIndex[name]]
 			col.Typ.NotNullable = true
@@ -5063,12 +4806,10 @@ func TestGroupingExtensionsExposeNullableKeysInViewAndCTAS(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rootSQL := "create view grouping_extension_view as select n_nationkey, n_regionkey, count(*) as cnt from nation group by " + test.groupBy
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), rootSQL)
 			defer stmt.Free()
 
-			viewPlan, err := BuildPlan(newContext(rootSQL), stmt, false, nil)
-			require.NoError(t, err)
+			viewPlan := mustBuildPlan(t, newContext(rootSQL), stmt)
 			viewCols := viewPlan.GetDdl().GetCreateView().GetTableDef().GetCols()
 			require.Len(t, viewCols, 3)
 			for i, wantNullable := range test.nullable {
@@ -5095,12 +4836,10 @@ func TestGroupingExtensionsExposeNullableKeysInViewAndCTAS(t *testing.T) {
 	} {
 		t.Run("CTAS "+test.name, func(t *testing.T) {
 			ctasSQL := "create table grouping_extension_ctas as select n_nationkey, n_regionkey, count(*) as cnt from nation group by " + test.groupBy
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ctasSQL, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), ctasSQL)
 			defer stmt.Free()
 
-			ctasPlan, err := BuildPlan(newContext(ctasSQL), stmt, false, nil)
-			require.NoError(t, err)
+			ctasPlan := mustBuildPlan(t, newContext(ctasSQL), stmt)
 			ctasCols := ctasPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.GreaterOrEqual(t, len(ctasCols), 3)
 			for i, wantNullable := range test.nullable {
@@ -5143,14 +4882,13 @@ func TestGroupingExtensionQueryOutputKeysAreNullable(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			ctx := opt.CurrentContext().(*MockCompilerContext)
 			for _, name := range []string{"n_nationkey", "n_regionkey"} {
 				ctx.tables["nation"].Cols[ctx.tables["nation"].Name2ColIndex[name]].Typ.NotNullable = true
 			}
 
-			queryPlan, err := runOneStmt(opt, t, "select n_nationkey, n_regionkey, count(*) as cnt from nation group by "+test.groupBy)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, opt, "select n_nationkey, n_regionkey, count(*) as cnt from nation group by "+test.groupBy)
 			query := queryPlan.GetQuery()
 			rootNode := query.Nodes[query.Steps[len(query.Steps)-1]]
 			for i, wantNotNullable := range test.notNullable {
@@ -5163,16 +4901,11 @@ func TestGroupingExtensionQueryOutputKeysAreNullable(t *testing.T) {
 func TestOctNotNullSourceCTAS(t *testing.T) {
 	for _, typ := range []types.T{types.T_varchar, types.T_varbinary, types.T_int64} {
 		t.Run(typ.String(), func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			source := ctx.tables["nation"].Cols[0]
 			source.Typ = plan.Type{Id: int32(typ), Width: 10, NotNullable: true}
 			source.Default = &plan.Default{NullAbility: false}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table oct_copy as select oct(n_nationkey) as o from nation", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, t.Context(), ctx, "create table oct_copy as select oct(n_nationkey) as o from nation")
 			col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 			require.Equal(t, int32(types.T_varchar), col.Typ.Id)
 			require.Equal(t, typ != types.T_int64, col.GetDefault().GetNullAbility())
@@ -5194,14 +4927,13 @@ func TestTypedDateConversionCTASAllowsSynthesizedNull(t *testing.T) {
 			{"year(l_shipdate)", false},
 		} {
 			t.Run(sourceType.String()+"/"+expression.sql, func(t *testing.T) {
-				opt := NewMockOptimizer(false, newPlanTestProcess(t))
+				opt := newTestOptimizer(t)
 				ctx := opt.CurrentContext().(*MockCompilerContext)
 				source := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 				source.Typ.Id = int32(sourceType)
 				source.Typ.NotNullable = true
 				source.Default = &plan.Default{NullAbility: false}
-				p, err := buildSingleStmt(opt, t, "create table typed_date_copy as select "+expression.sql+" as d from lineitem")
-				require.NoError(t, err)
+				p := mustBuildAndCopy(t, opt, "create table typed_date_copy as select "+expression.sql+" as d from lineitem")
 				col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 				require.Equal(t, expression.wantNull, !col.Typ.NotNullable)
 				require.Equal(t, expression.wantNull, col.GetDefault().GetNullAbility())
@@ -5213,17 +4945,12 @@ func TestTypedDateConversionCTASAllowsSynthesizedNull(t *testing.T) {
 func TestTemporalTextExtractionCTASAllowsSynthesizedNull(t *testing.T) {
 	for _, expression := range []string{"extract(year from n_name)", "year(n_name)", "month(n_name)", "quarter(n_name)", "from_days(n_nationkey)"} {
 		t.Run(expression, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			for _, source := range ctx.tables["nation"].Cols {
 				source.Typ.NotNullable = true
 				source.Default = &plan.Default{NullAbility: false}
 			}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table temporal_copy as select "+expression+" as v from nation", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, t.Context(), ctx, "create table temporal_copy as select "+expression+" as v from nation")
 			col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 			require.False(t, col.Typ.NotNullable)
 			require.True(t, col.GetDefault().GetNullAbility())
@@ -5232,7 +4959,7 @@ func TestTemporalTextExtractionCTASAllowsSynthesizedNull(t *testing.T) {
 }
 
 func TestBuildCTASFromViewUsesIndependentExecutableDefault(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	sourceCol := ctx.tables["nation"].Cols[0]
 	sourceCol.Typ.NotNullable = true
 	sourceCol.Default = &plan.Default{
@@ -5309,8 +5036,7 @@ func TestBuildCTASFromViewUsesIndependentExecutableDefault(t *testing.T) {
 	const createViewSQL = "create view v_source_t as " +
 		"select n_nationkey as qty, str_col, amount, priority, flags, nullable_col, expr_col, nullable_expr from nation"
 	createCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createViewSQL}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createViewSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), createViewSQL)
 	viewPlan, err := BuildPlan(createCtx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -5332,12 +5058,7 @@ func TestBuildCTASFromViewUsesIndependentExecutableDefault(t *testing.T) {
 		{name: "view through cte", selectSQL: "with d as (select qty, str_col, amount, priority, flags, nullable_col, expr_col, nullable_expr from v_source_t) select * from d"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table copied as "+test.selectSQL, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			ctasPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			ctasPlan := mustPlanWithContext(t, t.Context(), ctx, "create table copied as "+test.selectSQL)
 			cols := ctasPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.GreaterOrEqual(t, len(cols), 8)
 			for i, wantOrigin := range []string{"0", "''", "0.00", "'low'", "''", ""} {
@@ -5433,7 +5154,7 @@ func TestCTASViewDefaultPolicyMatrix(t *testing.T) {
 }
 
 func TestBuildNullableLOBCTASDefaultFromOrigin(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	for _, oid := range []types.T{types.T_text, types.T_blob} {
 		defaultDef, err := buildCTASDefaultFromOrigin(
 			ctx, plan.Type{Id: int32(oid)}, true, "('seed')", "col")
@@ -5469,7 +5190,7 @@ func TestBuildCreateViewPreservesMySQLSpecialColumnTypes(t *testing.T) {
 	const rootSQL = "create view v (renamed_priority, renamed_flags, renamed_name) as " +
 		"select priority, flags, n_name from nation"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
 	addMySQLSpecialTypeColumns(ctx.MockCompilerContext)
@@ -5485,12 +5206,7 @@ func TestBuildCreateViewPreservesMySQLSpecialColumnTypes(t *testing.T) {
 		OriginString: "'red'",
 	}
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 	cols := p.GetDdl().GetCreateView().GetTableDef().GetCols()
 	require.Len(t, cols, 3)
 	priorityType := cols[0].GetTyp()
@@ -5538,16 +5254,11 @@ func TestBuildCreateViewTracksMySQLSpecialColumnTypeProvenance(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			rootSQL := "create view v as " + test.selectSQL
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             rootSQL,
 			}
 			addMySQLSpecialTypeColumns(ctx.MockCompilerContext)
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-
-			viewPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			viewPlan := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 			cols := viewPlan.GetDdl().GetCreateView().GetTableDef().GetCols()
 			require.Len(t, cols, 2)
 			if test.wantSpecialType {
@@ -5566,12 +5277,10 @@ func TestBuildCTASTemporalFractionalPrecision(t *testing.T) {
 		addtime(cast('2024-02-29 23:59:59.123456' as datetime(6)), '00:00:00.000001') as added,
 		subtime(cast('2024-02-29 23:59:59.123456' as datetime(6)), '00:00:00.000001') as subtracted,
 		convert_tz('2024-02-29 23:59:59.123456', '+00:00', '+05:30') as converted`
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 3)
 	for _, col := range cols[:3] {
@@ -5587,12 +5296,10 @@ func TestBuildCTASConvertTZDottedDatePrecision(t *testing.T) {
 		convert_tz('2024.01.15 12:34:56', '+00:00', '+00:00') as dotted_datetime,
 		convert_tz('2024.01.15 12:34:56.123', '+00:00', '+00:00') as dotted_fraction,
 		convert_tz('20240115123456.123456', '+00:00', '+00:00') as compact_fraction`
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 4)
 	for i, want := range []int32{0, 0, 3, 6} {
@@ -5604,14 +5311,9 @@ func TestBuildCTASConvertTZDottedDatePrecision(t *testing.T) {
 
 func TestBuildCTASPreservesMySQLSpecialColumnTypes(t *testing.T) {
 	const sql = "create table copied as select priority, flags, n_name from nation"
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	addMySQLSpecialTypeColumns(ctx)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), ctx, sql)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 3)
 	require.True(t, isEnumPlanType(&cols[0].Typ))
@@ -5631,12 +5333,10 @@ func TestBuildCTASPreservesLosslessBinaryResultDomains(t *testing.T) {
 		repeat(X'61', 70000) repeated,
 		concat(cast(X'61' as binary(65535)), X'62') concatenated,
 		replace(cast(repeat('a', 40000) as text), 'a', 'bb') expanded_text`
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 6)
 
@@ -5664,12 +5364,10 @@ func TestBuildCTASNarrowsKnownExpandingStringResults(t *testing.T) {
 		reverse('123' + space(1) + '456') chained_text,
 		repeat(coalesce(X'F09F9880', X'61'), 2) binary_charset_repeated,
 		lpad(coalesce(X'F09F9880', X'61'), 2, X'62') binary_charset_padded`
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 11)
 	for _, index := range []int{0, 1, 2, 3, 4} {
@@ -5696,19 +5394,14 @@ func TestBuildCTASPreservesJsonUnquoteTextBounds(t *testing.T) {
 		json_unquote(json_doc) as json_text_value,
 		json_unquote('"literal"') as literal_value
 		from nation`
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["nation"].Cols = append(ctx.tables["nation"].Cols,
 		&plan.ColDef{Name: "json_text", Typ: plan.Type{Id: int32(types.T_text), Charset: uint32(types.CharsetUTF8)}},
 		&plan.ColDef{Name: "json_mediumtext", Typ: plan.Type{Id: int32(types.T_text), Width: types.MaxMediumTextLen, Charset: uint32(types.CharsetUTF8)}},
 		&plan.ColDef{Name: "json_longtext", Typ: plan.Type{Id: int32(types.T_text), Width: types.MaxLongTextLen, Charset: uint32(types.CharsetUTF8MB4Bin)}},
 		&plan.ColDef{Name: "json_doc", Typ: plan.Type{Id: int32(types.T_json)}},
 	)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), ctx, sql)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 5)
 	for i, width := range []int32{0, types.MaxMediumTextLen, types.MaxLongTextLen} {
@@ -5727,12 +5420,10 @@ func TestBuildCTASPreservesFormattedScalarBounds(t *testing.T) {
 		convert(cast(-0.99 as decimal(2,2)) using binary) decimal_binary,
 		concat(cast(1 as signed), cast(2 as signed)) concatenated,
 		quote(cast(1 as signed)) quoted`
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
 
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 3)
 	require.Equal(t, int32(types.T_varbinary), cols[0].Typ.Id)
@@ -5745,11 +5436,10 @@ func TestBuildCTASPreservesFormattedScalarBounds(t *testing.T) {
 
 func TestViewRebindPreservesMySQLSpecialColumnSemantics(t *testing.T) {
 	const createViewSQL = "create view v_enum_set as select priority, flags, n_name from nation"
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	addMySQLSpecialTypeColumns(ctx)
 	createCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createViewSQL}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createViewSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), createViewSQL)
 	createPlan, err := BuildPlan(createCtx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -5761,9 +5451,7 @@ func TestViewRebindPreservesMySQLSpecialColumnSemantics(t *testing.T) {
 	ctx.tables["v_enum_set"] = viewDef
 	ctx.objects["v_enum_set"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "v_enum_set"}
 
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select priority from v_enum_set order by priority", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "select priority from v_enum_set order by priority")
 	selectPlan, err := BuildPlan(ctx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -5787,9 +5475,7 @@ func TestViewRebindPreservesMySQLSpecialColumnSemantics(t *testing.T) {
 	resultType := resultNode.GetProjectList()[0].GetTyp()
 	require.Equal(t, int32(types.T_varchar), resultType.GetId())
 
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select flags from v_enum_set", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "select flags from v_enum_set")
 	rawSetPlan, err := BuildPlan(ctx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -5811,9 +5497,7 @@ func TestViewRebindPreservesMySQLSpecialColumnSemantics(t *testing.T) {
 	}
 	require.True(t, setDisplayFound)
 
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table copied_from_view as select priority, flags, n_name from v_enum_set", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "create table copied_from_view as select priority, flags, n_name from v_enum_set")
 	ctasPlan, err := BuildPlan(ctx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -5830,9 +5514,7 @@ func TestViewRebindPreservesMySQLSpecialColumnSemantics(t *testing.T) {
 	ctasDef.DbName = "tpch"
 	ctx.tables[ctasDef.Name] = ctasDef
 	ctx.objects[ctasDef.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: ctasDef.Name}
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		ctasPlan.GetDdl().GetCreateTable().GetCreateAsSelectSql(), 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), ctasPlan.GetDdl().GetCreateTable().GetCreateAsSelectSql())
 	insertPlan, err := BuildPlan(ctx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -5846,10 +5528,8 @@ func TestViewRebindPreservesMySQLSpecialColumnSemantics(t *testing.T) {
 		}
 	}
 
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"insert into copied_from_view (priority, flags, n_name) "+
-			"select priority, concat(flags, ',green'), n_name from v_enum_set", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "insert into copied_from_view (priority, flags, n_name) "+
+		"select priority, concat(flags, ',green'), n_name from v_enum_set")
 	nestedPlan, err := BuildPlan(ctx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -5884,11 +5564,10 @@ func TestViewRebindPreservesTransparentMySQLSpecialColumnTypes(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			createViewSQL := "create view v as " + test.selectSQL
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			addMySQLSpecialTypeColumns(ctx)
 			createCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createViewSQL}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createViewSQL, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), createViewSQL)
 			createPlan, err := BuildPlan(createCtx, stmt, false, nil)
 			stmt.Free()
 			require.NoError(t, err)
@@ -5900,9 +5579,7 @@ func TestViewRebindPreservesTransparentMySQLSpecialColumnTypes(t *testing.T) {
 			ctx.tables[viewDef.Name] = viewDef
 			ctx.objects[viewDef.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: viewDef.Name}
 
-			stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table copied as select priority, flags from v", 1)
-			require.NoError(t, err)
+			stmt = mustParseStmt(t, t.Context(), "create table copied as select priority, flags from v")
 			ctasPlan, err := BuildPlan(ctx, stmt, false, nil)
 			stmt.Free()
 			require.NoError(t, err)
@@ -5922,9 +5599,7 @@ func TestViewRebindPreservesTransparentMySQLSpecialColumnTypes(t *testing.T) {
 					}
 				}
 
-				stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-					"select cast(flags as unsigned) from v", 1)
-				require.NoError(t, err)
+				stmt = mustParseStmt(t, t.Context(), "select cast(flags as unsigned) from v")
 				castPlan, err := BuildPlan(ctx, stmt, false, nil)
 				stmt.Free()
 				require.NoError(t, err)
@@ -5958,11 +5633,10 @@ func TestViewSpecialTypeBoundaryCanonicalizesSemanticResults(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			createViewSQL := "create view v_semantic_set as " + test.selectSQL
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			addMySQLSpecialTypeColumns(ctx)
 			createCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createViewSQL}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createViewSQL, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), createViewSQL)
 			createPlan, err := BuildPlan(createCtx, stmt, false, nil)
 			stmt.Free()
 			require.NoError(t, err)
@@ -5974,8 +5648,7 @@ func TestViewSpecialTypeBoundaryCanonicalizesSemanticResults(t *testing.T) {
 			ctx.tables[viewDef.Name] = viewDef
 			ctx.objects[viewDef.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: viewDef.Name}
 
-			stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL, "select flags from v_semantic_set", 1)
-			require.NoError(t, err)
+			stmt = mustParseStmt(t, t.Context(), "select flags from v_semantic_set")
 			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
 			stmt.Free()
 			require.NoError(t, err)
@@ -6014,7 +5687,7 @@ func TestViewSpecialTypeBoundaryCanonicalizesSemanticResults(t *testing.T) {
 }
 
 func TestOutputColumnProvenanceCarriesSourceAndClearsSemanticBoundaries(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	addMySQLSpecialTypeColumns(ctx)
 	ctx.tables["nation"].Cols[0].Default = &plan.Default{
 		Expr:         makePlan2Int32ConstExprWithType(7),
@@ -6063,7 +5736,7 @@ func TestOutputColumnProvenanceCarriesSourceAndClearsSemanticBoundaries(t *testi
 }
 
 func TestBuildCTASConsumesOutputColumnProvenance(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	sourceDefault := &plan.Default{
 		Expr:         makePlan2Int32ConstExprWithType(7),
 		OriginString: "7",
@@ -6087,11 +5760,7 @@ func TestBuildCTASConsumesOutputColumnProvenance(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			sql := "create table copied as " + test.selectSQL
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, t.Context(), ctx, sql)
 			cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.NotEmpty(t, cols)
 			require.Equal(t, test.wantDefault, cols[0].GetDefault().GetOriginString())
@@ -6106,7 +5775,7 @@ func TestBuildCTASConsumesOutputColumnProvenance(t *testing.T) {
 }
 
 func TestOutputColumnProvenanceSnapshotsCatalogMetadataOnce(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	addMySQLSpecialTypeColumns(ctx)
 	priorityCol := ctx.tables["nation"].Cols[len(ctx.tables["nation"].Cols)-2]
 	priorityCol.Default = &plan.Default{
@@ -6174,7 +5843,7 @@ func TestBuildCreateViewRejectsTemporaryTable(t *testing.T) {
 
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.tables["nation"].IsTemporary = true
 
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
@@ -6193,15 +5862,10 @@ func TestBuildCreateViewRejectsTemporaryTable(t *testing.T) {
 func TestBuildTemporaryTableMarksCatalogRelkind(t *testing.T) {
 	const rootSQL = "create temporary table temp_marked (id int, unique key uk_id (id))"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	createTable := p.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
 	require.NotEmpty(t, createTable.IndexTables)
@@ -6217,15 +5881,10 @@ func TestBuildTemporaryTableMarksCatalogRelkind(t *testing.T) {
 func TestBuildCreateTablePreservesSingleStatementSQL(t *testing.T) {
 	const rootSQL = "/* before */ CREATE TABLE /* table */ t_check (id INT, CONSTRAINT chk_id CHECK (id > 0));"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	require.Equal(t, rootSQL, tableDefCreateSQL(p.GetDdl().GetCreateTable().GetTableDef()))
 }
 
@@ -6247,7 +5906,7 @@ func TestBuildCreateTableRejectsCaseInsensitiveDuplicateColumns(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 			if tc.duplicate {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrDupFieldName), err)
 			} else {
@@ -6260,7 +5919,7 @@ func TestBuildCreateTableRejectsCaseInsensitiveDuplicateColumns(t *testing.T) {
 func TestBuildCreateTableLikePersistsExpandedSQL(t *testing.T) {
 	const rootSQL = "CREATE TABLE legacy_clone LIKE legacy_source"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
 	ctx.tables["legacy_source"] = &plan.TableDef{
@@ -6277,11 +5936,7 @@ func TestBuildCreateTableLikePersistsExpandedSQL(t *testing.T) {
 	}
 	ctx.objects["legacy_source"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "legacy_source"}
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 	persisted := tableDefCreateSQL(built.GetDdl().GetCreateTable().GetTableDef())
 	require.NotContains(t, strings.ToUpper(persisted), " LIKE ")
 	require.Contains(t, strings.ToUpper(persisted), "TINYTEXT")
@@ -6291,7 +5946,7 @@ func TestBuildCreateTableLikeRestoresSubscriptionBeforePlanningTarget(t *testing
 	for _, prepared := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prepared=%t", prepared), func(t *testing.T) {
 			const rootSQL = "CREATE TABLE localdb.clone LIKE subdb.source"
-			base := NewMockCompilerContext(false, newPlanTestProcess(t))
+			base := newTestCompiler(t, false)
 			base.dbs["localdb"] = true
 			base.dbs["subdb"] = true
 			base.tables["source"] = &plan.TableDef{
@@ -6317,8 +5972,7 @@ func TestBuildCreateTableLikeRestoresSubscriptionBeforePlanningTarget(t *testing
 				},
 			}
 
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), rootSQL)
 			defer stmt.Free()
 			built, err := BuildPlan(ctx, stmt, prepared, nil)
 			require.NoError(t, err)
@@ -6330,7 +5984,7 @@ func TestBuildCreateTableLikeRestoresSubscriptionBeforePlanningTarget(t *testing
 
 func TestBuildCreateTableLikeQualifiesSameDatabaseForeignKey(t *testing.T) {
 	const rootSQL = "CREATE TABLE like_fk_src.child_copy LIKE like_fk_src.child"
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.dbs["like_fk_src"] = true
 
 	parent := &plan.TableDef{
@@ -6377,8 +6031,7 @@ func TestBuildCreateTableLikeQualifiesSameDatabaseForeignKey(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 	createTable := built.GetDdl().GetCreateTable()
 	require.Equal(t, "like_fk_src", createTable.Database)
 	require.Equal(t, []string{"like_fk_src"}, createTable.FkDbs)
@@ -6395,7 +6048,7 @@ func TestBuildCreateTableLikeSubscriptionForeignKeysUseSourceOnlyContext(t *test
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			const rootSQL = "CREATE TABLE localdb.child_copy LIKE subdb.child"
-			base := NewMockCompilerContext(false, newPlanTestProcess(t))
+			base := newTestCompiler(t, false)
 			base.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 				if name == "foreign_key_checks" {
 					return int64(0), nil
@@ -6447,11 +6100,7 @@ func TestBuildCreateTableLikeSubscriptionForeignKeysUseSourceOnlyContext(t *test
 				publisherByID: map[uint64]*TableDef{101: parent},
 			}
 
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 			require.Equal(t, "localdb", built.GetDdl().GetCreateTable().GetDatabase())
 			require.Nil(t, ctx.GetQueryingSubscription())
 		})
@@ -6459,7 +6108,7 @@ func TestBuildCreateTableLikeSubscriptionForeignKeysUseSourceOnlyContext(t *test
 }
 
 func TestConstructCreateTableSQLSubscriptionCloneMapsPublisherForeignKeyToTarget(t *testing.T) {
-	base := NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := newTestCompiler(t, false)
 	base.dbs["clone_fk_chain"] = true
 	parent := &plan.TableDef{
 		Name: "parent", DbName: "publisherdb", TblId: 101,
@@ -6509,12 +6158,9 @@ func TestConstructCreateTableSQLSubscriptionCloneMapsPublisherForeignKeyToTarget
 }
 
 func TestBuildCreateTableLikeAndCloneReconcileLegacyIndexVisibility(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "like", sql: "CREATE TABLE visibility_like LIKE legacy_visibility_source"},
-		{name: "clone", sql: "CREATE TABLE visibility_clone CLONE legacy_visibility_source"},
+	for _, tc := range []namedSQL{
+		{"like", "CREATE TABLE visibility_like LIKE legacy_visibility_source"},
+		{"clone", "CREATE TABLE visibility_clone CLONE legacy_visibility_source"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := NewMockCompilerContext(false, nil)
@@ -6576,11 +6222,7 @@ func TestBuildCreateTableLikeAndCloneReconcileLegacyIndexVisibility(t *testing.T
 				}),
 			)
 
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, tc.sql)
 			require.Equal(t, 1, visibilityQueries)
 
 			createPlan := built
@@ -6636,14 +6278,10 @@ func TestRunSqlWithSnapshotUsesSourceTenant(t *testing.T) {
 }
 
 func TestBuildCreateTableLikeAndCloneRejectsSequenceSource(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	const sequenceSQL = "CREATE SEQUENCE seq1 INCREMENT 2 START WITH 11 NO CYCLE"
 
-	sequenceStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sequenceSQL, 1)
-	require.NoError(t, err)
-	defer sequenceStmt.Free()
-	sequencePlan, err := BuildPlan(ctx, sequenceStmt, false, nil)
-	require.NoError(t, err)
+	sequencePlan := mustPlanWithContext(t, t.Context(), ctx, sequenceSQL)
 
 	sequenceDef := DeepCopyTableDef(
 		sequencePlan.GetDdl().GetCreateSequence().GetTableDef(),
@@ -6678,15 +6316,10 @@ func TestBuildCreateTableLikeAndCloneRejectsSequenceSource(t *testing.T) {
 func TestBuildPartitionedTablePersistsCanonicalSingleStatementSQL(t *testing.T) {
 	const rootSQL = "/* before */ CREATE TABLE partitioned_t (category VARCHAR(20)) PARTITION BY LIST COLUMNS (category) (PARTITION p0 VALUES IN ('A'));"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	createTable := p.GetDdl().GetCreateTable()
 	require.Equal(t, createTable.GetRawSQL(), tableDefCreateSQL(createTable.GetTableDef()))
 	require.NotEqual(t, rootSQL, createTable.GetRawSQL())
@@ -6727,13 +6360,12 @@ func TestBuildCreateTablePersistsStatementCanonicalSQL(t *testing.T) {
 			}()
 
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             test.rootSQL,
 			}
 			for i, statement := range statements {
 				createStmt := statement.(*tree.CreateTable)
-				p, err := BuildPlan(ctx, createStmt, false, nil)
-				require.NoError(t, err)
+				p := mustBuildPlan(t, ctx, createStmt)
 				tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 				require.Equal(t, test.wantTmp[i], tableDef.GetTableType() == catalog.SystemTemporaryTable)
 				require.False(t, tableDef.GetIsTemporary())
@@ -6769,17 +6401,12 @@ func TestBuildTemporaryTableIndexDDLKeepsIndexRelkind(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			catalog.MarkTableDefTemporary(ctx.tables["nation"])
 			// Resolve supplies this contextual bit for an existing temporary
 			// table; the durable-marker helper intentionally does not.
 			ctx.tables["nation"].IsTemporary = true
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, context.Background(), ctx, test.sql)
 			indexTables := test.indexTables(p)
 			require.NotEmpty(t, indexTables)
 			for _, tableDef := range indexTables {
@@ -7061,7 +6688,7 @@ func TestBuildLockTables(t *testing.T) {
 }
 
 func TestBuildCreateTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		`CREATE TABLE t3(
 					col1 INT NOT NULL,
@@ -7169,7 +6796,7 @@ func TestBuildCreateTable(t *testing.T) {
 }
 
 func TestBuildCreateTableIdentifierLength(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	validName := "表" + strings.Repeat("a", MaxIdentifierLength-1)
 	plan, err := runOneStmt(mock, t, fmt.Sprintf("create table `%s` (id int)", validName))
 	require.NoError(t, err)
@@ -7188,18 +6815,17 @@ func TestBuildCreateTableIdentifierLength(t *testing.T) {
 		require.Equal(t, fmt.Sprintf("Identifier name '%s' is too long", invalidName), moErr.Error())
 	}
 
-	internalMock := NewMockOptimizer(false, newPlanTestProcess(t))
+	internalMock := newTestOptimizer(t)
 	internalMock.ctxt.SetContext(context.WithValue(
 		internalMock.ctxt.GetContext(),
 		defines.InternalExecutorKey{},
 		true,
 	))
 	internalName := "表" + strings.Repeat("i", MaxIdentifierLength)
-	plan, err = runOneStmt(internalMock, t, fmt.Sprintf("create table `%s` (id int)", internalName))
-	require.NoError(t, err)
+	plan = mustPlan(t, internalMock, fmt.Sprintf("create table `%s` (id int)", internalName))
 	require.Equal(t, internalName, plan.GetDdl().GetCreateTable().GetTableDef().GetName())
 
-	tempMock := NewMockOptimizer(false, newPlanTestProcess(t))
+	tempMock := newTestOptimizer(t)
 	tempCtx := &rootSQLCompilerContext{
 		MockCompilerContext: &tempMock.ctxt,
 		rootSQL:             "delete from temp_table",
@@ -7210,16 +6836,9 @@ func TestBuildCreateTableIdentifierLength(t *testing.T) {
 		strings.Repeat("t", MaxIdentifierLength),
 	)
 	createTempSQL := fmt.Sprintf("create table `%s` (id int)", physicalTempName)
-	stmt, err := parsers.ParseOne(
-		context.Background(),
-		dialect.MYSQL,
-		createTempSQL,
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), createTempSQL)
 	defer stmt.Free()
-	plan, err = BuildPlan(tempCtx, stmt, false, nil)
-	require.NoError(t, err)
+	plan = mustBuildPlan(t, tempCtx, stmt)
 	require.Equal(t, physicalTempName, plan.GetDdl().GetCreateTable().GetTableDef().GetName())
 
 	tempCtx.rootSQL = createTempSQL
@@ -7233,9 +6852,7 @@ func TestBuildCreateTableIdentifierLength(t *testing.T) {
 	tempCtx.rootSQL = "delete from temp_table"
 	invalidTempName := defines.GenTempTableName(tempCtx.GetProcess().GetSessionInfo().SessionId,
 		"database", strings.Repeat("t", MaxIdentifierLength)+"\xe3g")
-	invalidTempStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		fmt.Sprintf("create table `%s` (id int)", invalidTempName), 1)
-	require.NoError(t, err)
+	invalidTempStmt := mustParseStmt(t, context.Background(), fmt.Sprintf("create table `%s` (id int)", invalidTempName))
 	defer invalidTempStmt.Free()
 	_, err = BuildPlan(tempCtx, invalidTempStmt, false, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
@@ -7255,15 +6872,13 @@ func TestBuildCreateSequenceIdentifier(t *testing.T) {
 		{"literal replacement character", "seq_�"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				fmt.Sprintf("create sequence `%s` start 30", tc.identifier))
-			require.NoError(t, err)
+			p := mustPlanSQL(t, fmt.Sprintf("create sequence `%s` start 30", tc.identifier))
 			require.Equal(t, tc.identifier, p.GetDdl().GetCreateSequence().GetTableDef().GetName())
 		})
 	}
 	for _, name := range []string{"seq_\xe3g", "\x80", "\xe3\x81", "\xc0\xaf", "\xed\xa0\x80", "\xff", strings.Repeat("s", 189) + "\xe3g"} {
 		t.Run(fmt.Sprintf("malformed %q", name), func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			p, err := runOneStmt(newTestOptimizer(t), t,
 				fmt.Sprintf("create sequence `%s`", name))
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 			require.Nil(t, p)
@@ -7355,15 +6970,14 @@ func TestBuildCatalogIdentifierLength(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name+" accepts 64 characters", func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, testCase.sql(validName))
-			require.NoError(t, err)
+			mustPlanSQL(t, testCase.sql(validName))
 		})
 		t.Run(testCase.name+" rejects malformed UTF-8", func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, testCase.sql("t_\xe3g"))
+			_, err := runOneStmt(newTestOptimizer(t), t, testCase.sql("t_\xe3g"))
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 		})
 		t.Run(testCase.name+" rejects 65 characters", func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, testCase.sql(invalidName))
+			_, err := runOneStmt(newTestOptimizer(t), t, testCase.sql(invalidName))
 			require.Error(t, err)
 			moErr, ok := err.(*moerr.Error)
 			require.True(t, ok, "unexpected error type %T: %v", err, err)
@@ -7373,7 +6987,7 @@ func TestBuildCatalogIdentifierLength(t *testing.T) {
 	}
 
 	buildAlterView := func(t *testing.T, name string) error {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["v"] = &plan.TableDef{
 			Name:    "v",
 			ViewSql: &plan.ViewDef{View: `{"Stmt":"create view v as select 1","DefaultDatabase":"tpch"}`},
@@ -7407,9 +7021,7 @@ func TestBuildCreateTableAcceptsTextBlobDisplayLength(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			plan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"create table display_length (value "+test.typeSQL+")")
-			require.NoError(t, err)
+			plan := mustPlanSQL(t, "create table display_length (value "+test.typeSQL+")")
 
 			tableDef := plan.GetDdl().GetCreateTable().GetTableDef()
 			var valueCol *ColDef
@@ -7425,9 +7037,7 @@ func TestBuildCreateTableAcceptsTextBlobDisplayLength(t *testing.T) {
 	}
 
 	t.Run("text int32 max with primary key", func(t *testing.T) {
-		plan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-			"CREATE TABLE text_length(id INT PRIMARY KEY,body TEXT(2147483647))")
-		require.NoError(t, err)
+		plan := mustPlanSQL(t, "CREATE TABLE text_length(id INT PRIMARY KEY,body TEXT(2147483647))")
 
 		tableDef := plan.GetDdl().GetCreateTable().GetTableDef()
 		bodyCol := FindColumn(tableDef.Cols, "body")
@@ -7439,7 +7049,7 @@ func TestBuildCreateTableAcceptsTextBlobDisplayLength(t *testing.T) {
 }
 
 func TestBuildCreateTableError(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqlerrs := []string{
 		`CREATE TABLE t1 (
 			col1 INT NOT NULL,
@@ -7502,13 +7112,11 @@ func TestBuildCreateTableError(t *testing.T) {
 }
 
 func TestBuildCreateTableSupportsMediumInt(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"CREATE TABLE t (m MEDIUMINT, mu MEDIUMINT UNSIGNED, i INT(24))")
-	require.NoError(t, err)
+	mustPlanSQL(t, "CREATE TABLE t (m MEDIUMINT, mu MEDIUMINT UNSIGNED, i INT(24))")
 }
 
 func TestBuildAlterTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"ALTER TABLE emp ADD UNIQUE idx1 (empno, ename);",
@@ -7532,12 +7140,10 @@ func TestAlterCopyChangePrimaryKeyAndAddIndex(t *testing.T) {
 		{name: "unique", clause: "add unique key idx_region(n_regionkey)", unique: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			// A catalog-loaded single-column primary key has no composite column.
 			mock.ctxt.tables["nation"].Pkey.CompPkeyCol = nil
-			logicPlan, err := runOneStmt(mock, t,
-				"alter table nation algorithm=copy, change column n_nationkey renamed_key int, "+tc.clause)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "alter table nation algorithm=copy, change column n_nationkey renamed_key int, "+tc.clause)
 			copyDef := logicPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 			require.Equal(t, []string{"renamed_key"}, copyDef.GetPkey().GetNames())
 			require.Equal(t, "renamed_key", copyDef.GetPkey().GetPkeyColName())
@@ -7553,16 +7159,14 @@ func TestAlterCopyChangePrimaryKeyAndAddIndex(t *testing.T) {
 }
 
 func TestAlterCopyChangePrimaryKeyToEquivalentName(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tables["nation"]
 	table.Pkey.CompPkeyCol = nil
 	table.Cols[0].Name = "sort_id"
 	table.Cols[0].OriginName = "sort_id"
 	table.Pkey.Names = []string{"sort_id"}
 	table.Pkey.PkeyColName = "sort_id"
-	alter, err := runOneStmt(mock, t,
-		"alter table nation algorithm=copy, change column sort_id `ſort_id` int, add index idx_region(n_regionkey)")
-	require.NoError(t, err)
+	alter := mustPlan(t, mock, "alter table nation algorithm=copy, change column sort_id `ſort_id` int, add index idx_region(n_regionkey)")
 	copyDef := alter.GetDdl().GetAlterTable().GetCopyTableDef()
 	require.Equal(t, []string{"ſort_id"}, copyDef.GetPkey().GetNames())
 	require.Equal(t, "ſort_id", copyDef.GetPkey().GetPkeyColName())
@@ -7570,7 +7174,7 @@ func TestAlterCopyChangePrimaryKeyToEquivalentName(t *testing.T) {
 }
 
 func TestBuildCreateIndexOnExternalTableError(t *testing.T) {
-	mock := NewEmptyMockOptimizer(newPlanTestProcess(t))
+	mock := NewEmptyMockOptimizer(testutil.NewPlanProcess(t))
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.objects["ext_idx"] = &plan.ObjectRef{
 		SchemaName: "tpch",
@@ -7602,7 +7206,7 @@ func TestBuildCreateIndexOnExternalTableError(t *testing.T) {
 }
 
 func TestBuildAlterTableRejectsMongoDBExternalTable(t *testing.T) {
-	mock := NewEmptyMockOptimizer(newPlanTestProcess(t))
+	mock := NewEmptyMockOptimizer(testutil.NewPlanProcess(t))
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.objects["mongo_ext"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "mongo_ext"}
 	ctx.tables["mongo_ext"] = &plan.TableDef{
@@ -7636,7 +7240,7 @@ func TestBuildAlterTableRejectsMongoDBExternalTable(t *testing.T) {
 }
 
 func TestBuildMongoDBExternalTableRejectsCheckConstraints(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
@@ -7661,7 +7265,7 @@ func TestBuildMongoDBExternalTableRejectsCheckConstraints(t *testing.T) {
 }
 
 func TestBuildMongoDBExternalTableRejectsGeneratedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
@@ -7679,7 +7283,7 @@ func TestBuildMongoDBExternalTableRejectsGeneratedColumns(t *testing.T) {
 }
 
 func TestBuildMongoDBExternalTableRejectsOnUpdate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
@@ -7697,7 +7301,7 @@ func TestBuildMongoDBExternalTableRejectsOnUpdate(t *testing.T) {
 }
 
 func TestBuildMongoDBExternalTableRejectsForeignKeys(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
@@ -7717,7 +7321,7 @@ func TestBuildMongoDBExternalTableRejectsForeignKeys(t *testing.T) {
 }
 
 func TestBuildMongoDBExternalTableRejectsAutoIncrementBeforeCatalogDDL(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
@@ -7734,19 +7338,18 @@ func TestBuildMongoDBExternalTableRejectsAutoIncrementBeforeCatalogDDL(t *testin
 }
 
 func TestBuildMongoDBExternalTablePreservesNotNullMapping(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
 	}))
 
-	logicPlan, err := runOneStmt(mock, t, `
+	logicPlan := mustPlan(t, mock, `
 		CREATE EXTERNAL TABLE tpch.mongo_not_null (
 			v BIGINT NOT NULL MONGODB_PATH 'payload.value' MONGODB_CONVERT 'try_null'
 		) ENGINE=MONGODB WITH (
 			"connection"='source', "database"='telemetry', "collection"='samples'
 		)`)
-	require.NoError(t, err)
 	tableDef := logicPlan.GetDdl().GetCreateTable().GetTableDef()
 	require.NotEmpty(t, tableDef.Cols)
 	require.True(t, features.IsMongoDBExternal(tableDef.FeatureFlag))
@@ -7771,18 +7374,15 @@ func TestBuildMongoDBExternalTablePreservesNotNullMapping(t *testing.T) {
 }
 
 func TestBuildMongoDBExternalTableRejectsSetColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
 	}))
 
-	for _, members := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "nonempty", sql: "'a','b'"},
-		{name: "single_empty", sql: "''"},
+	for _, members := range []namedSQL{
+		{"nonempty", "'a','b'"},
+		{"single_empty", "''"},
 	} {
 		for _, nullability := range []struct {
 			name string
@@ -7811,26 +7411,25 @@ func TestBuildMongoDBExternalTableRejectsSetColumns(t *testing.T) {
 }
 
 func TestBuildMongoDBExternalTableAcceptsUnsignedBigInt(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().(*MockCompilerContext)
 	ctx.SetContext(context.WithValue(context.Background(), config.ParameterUnitKey, &config.ParameterUnit{
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
 	}))
 
-	logicPlan, err := runOneStmt(mock, t, `
+	logicPlan := mustPlan(t, mock, `
 		CREATE EXTERNAL TABLE tpch.mongo_unsigned (
 			v BIGINT UNSIGNED MONGODB_PATH 'device_id'
 		) ENGINE=MONGODB WITH (
 			"connection"='source', "database"='telemetry', "collection"='samples',
 			"schema_mode"='explicit', "conversion_mode"='strict', "max_parallelism"='1'
 		)`)
-	require.NoError(t, err)
 	require.NotNil(t, logicPlan)
 	require.Equal(t, int32(types.T_uint64), logicPlan.GetDdl().GetCreateTable().GetTableDef().Cols[0].Typ.Id)
 }
 
 func TestBuildCreateExternalTableInlineIndexError(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		"CREATE EXTERNAL TABLE ext_inline_col_key (id INT KEY) INFILE {'filepath'='data.txt', 'format'='csv'};",
 		"CREATE EXTERNAL TABLE ext_inline_col_unique (id INT UNIQUE) INFILE {'filepath'='data.txt', 'format'='csv'};",
@@ -7847,7 +7446,7 @@ func TestBuildCreateExternalTableInlineIndexError(t *testing.T) {
 }
 
 func TestBuildAlterTableError(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// should pass
 	sqls := []string{
 		"ALTER TABLE emp ADD UNIQUE idx1 ((empno+1) DESC, ename);",
@@ -7858,7 +7457,7 @@ func TestBuildAlterTableError(t *testing.T) {
 }
 
 func TestBuildIndexAllowsEnumAndTextBlobPrefix(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		"CREATE TABLE enum_idx_ok1 (id VARCHAR(191) PRIMARY KEY, role ENUM('a','b','c'), INDEX idx_role(role));",
 		"CREATE TABLE enum_idx_ok2 (id VARCHAR(191) PRIMARY KEY, role ENUM('a','b','c'), UNIQUE INDEX uq_role(role));",
@@ -7871,7 +7470,7 @@ func TestBuildIndexAllowsEnumAndTextBlobPrefix(t *testing.T) {
 }
 
 func TestBuildIndexRejectsTextBlobPlainIndex(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqlerrs := []string{
 		"CREATE TABLE text_plain_err1 (id INT PRIMARY KEY, t TEXT, INDEX idx_t(t));",
 		"CREATE TABLE text_plain_err2 (id INT PRIMARY KEY, t TEXT, UNIQUE INDEX uq_t(t));",
@@ -7883,10 +7482,9 @@ func TestBuildIndexRejectsTextBlobPlainIndex(t *testing.T) {
 }
 
 func TestBuildSecondaryIndexPersistsDeclaredKeyPartOrder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, "CREATE TABLE index_order (id INT PRIMARY KEY, a VARCHAR(12), b INT, c INT, "+
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "CREATE TABLE index_order (id INT PRIMARY KEY, a VARCHAR(12), b INT, c INT, "+
 		"INDEX ordered (a(4) DESC, b ASC, c), UNIQUE INDEX ordered_unique (b ASC, c DESC), INDEX default_order (b))")
-	require.NoError(t, err)
 	indexes := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()
 	require.Len(t, indexes, 3)
 	expected := map[string]string{"ordered": "DAA", "ordered_unique": "AD", "default_order": ""}
@@ -7905,7 +7503,7 @@ func TestBuildSecondaryIndexPersistsDeclaredKeyPartOrder(t *testing.T) {
 }
 
 func TestBuildRegularSecondaryIndexPersistsPrefixLengths(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name   string
 		sql    string
@@ -7928,8 +7526,7 @@ func TestBuildRegularSecondaryIndexPersistsPrefixLengths(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, tt.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tt.sql)
 
 			createTable := logicPlan.GetDdl().GetCreateTable()
 			require.NotNil(t, createTable)
@@ -7943,7 +7540,7 @@ func TestBuildRegularSecondaryIndexPersistsPrefixLengths(t *testing.T) {
 }
 
 func TestBuildIndexPersistsVisibility(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name    string
 		sql     string
@@ -7978,8 +7575,7 @@ func TestBuildIndexPersistsVisibility(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			indexes := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()
 			require.NotEmpty(t, indexes)
 			for _, indexDef := range indexes {
@@ -7993,7 +7589,7 @@ func TestBuildIndexPersistsVisibility(t *testing.T) {
 }
 
 func TestBuildPrefixIndexV2ProtocolGate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	original, hadOriginal := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -8014,15 +7610,13 @@ func TestBuildPrefixIndexV2ProtocolGate(t *testing.T) {
 	require.ErrorContains(t, err, "protocol version 13")
 
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion13)
-	logicPlan, err := runOneStmt(mock, t,
-		"CREATE TABLE prefix_v2_ok (id INT PRIMARY KEY, `head:line` VARCHAR(32), INDEX idx_name(`head:line`(4)))")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "CREATE TABLE prefix_v2_ok (id INT PRIMARY KEY, `head:line` VARCHAR(32), INDEX idx_name(`head:line`(4)))")
 	indexDef := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()[0]
 	require.Equal(t, map[string]int{"head:line": 4}, catalog.IndexPrefixLengthsFromParams(indexDef.IndexAlgoParams))
 }
 
 func TestMediumIntCatalogAuthoringProtocolFence(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	oldVersion, hadVersion := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -8046,8 +7640,7 @@ func TestMediumIntCatalogAuthoringProtocolFence(t *testing.T) {
 	require.ErrorContains(t, err, "protocol version 110")
 
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion110)
-	_, err = runOneStmt(mock, t, "CREATE TABLE mediumint_protocol_fence (m MEDIUMINT)")
-	require.NoError(t, err)
+	mustPlan(t, mock, "CREATE TABLE mediumint_protocol_fence (m MEDIUMINT)")
 
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion109)
 	_, err = runOneStmt(mock, t, "ALTER TABLE nation ADD COLUMN mu MEDIUMINT UNSIGNED")
@@ -8059,7 +7652,7 @@ func TestMediumIntCatalogAuthoringProtocolFence(t *testing.T) {
 func TestInlineVectorIndexDuplicateColumn(t *testing.T) {
 	for _, def := range []string{"hnsw(v)", "ivfflat(v)", "cagra(v)", "ivfpq(v) lists = 2"} {
 		t.Run(def, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			sql := fmt.Sprintf("create table t (id bigint primary key, v vecf32(8), k int, key ix using %s, key ik(k), key iy using %s)", def, def)
 			_, err := runOneStmt(mock, t, sql)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
@@ -8069,9 +7662,7 @@ func TestInlineVectorIndexDuplicateColumn(t *testing.T) {
 }
 
 func TestBuildCompositeIndexMarksEncodedKeyBinary(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"create table composite_key_charset (id int primary key, a varchar(10), b varchar(10), index idx_ab(a, b))")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "create table composite_key_charset (id int primary key, a varchar(10), b varchar(10), index idx_ab(a, b))")
 
 	createTable := logicPlan.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
@@ -8082,7 +7673,7 @@ func TestBuildCompositeIndexMarksEncodedKeyBinary(t *testing.T) {
 }
 
 func TestBuildVectorIndexAllowsIvfFlatOnly(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		"CREATE TABLE vec_idx_ok1 (id INT PRIMARY KEY, embedding VECF32(3), KEY idx_emb USING ivfflat (embedding) lists = 2 op_type 'vector_l2_ops');",
 		"CREATE TABLE vec_idx_ok2 (id INT PRIMARY KEY, embedding VECF64(3), KEY idx_emb USING ivfflat (embedding) lists = 2 op_type 'vector_l2_ops');",
@@ -8097,7 +7688,7 @@ func TestBuildVectorIndexAllowsIvfFlatOnly(t *testing.T) {
 }
 
 func TestBuildIndexAllowsRTreeGeometry(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		"CREATE TABLE geo_spatial_ok (id INT PRIMARY KEY, g POINT NOT NULL, KEY idx_g USING RTREE (g));",
 		"CREATE TABLE geo_spatial_nullable_ok (id INT PRIMARY KEY, g POINT, KEY idx_g USING RTREE (g));",
@@ -8106,7 +7697,7 @@ func TestBuildIndexAllowsRTreeGeometry(t *testing.T) {
 }
 
 func TestGeometryDDLGuardsSQLPaths(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqlerrs := []string{
 		"CREATE TABLE geo_default_err (g GEOMETRY DEFAULT 'POINT(1 1)');",
@@ -8120,7 +7711,7 @@ func TestGeometryDDLGuardsSQLPaths(t *testing.T) {
 }
 
 func TestGeometryColumnValidationSQLPaths(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		"CREATE TABLE geo_point_ok (g POINT);",
@@ -8131,7 +7722,7 @@ func TestGeometryColumnValidationSQLPaths(t *testing.T) {
 
 func TestCreateSingleTable(t *testing.T) {
 	sql := "create cluster table a (a int);"
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := buildSingleStmt(mock, t, sql)
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -8140,14 +7731,13 @@ func TestCreateSingleTable(t *testing.T) {
 }
 
 func TestBuildClusterTableInternalReplayRestoresAccountIDDefault(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := buildSingleStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustBuildAndCopy(t, mock, `
 		create cluster table cluster_replay (
 			id int not null,
 			payload varchar(20),
 			primary key (id, account_id)
 		)`)
-	require.NoError(t, err)
 
 	createTable := logicPlan.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
@@ -8162,18 +7752,17 @@ func TestBuildClusterTableInternalReplayRestoresAccountIDDefault(t *testing.T) {
 
 	// SHOW CREATE exposes the physical account_id column, so only internal
 	// replay may accept the generated DDL.
-	_, err = runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, createSQL)
+	_, err = runOneStmt(newTestOptimizer(t), t, createSQL)
 	require.ErrorContains(t, err,
 		"the attribute account_id in the cluster table can not be defined directly by the user")
 
-	internalMock := NewMockOptimizer(false, newPlanTestProcess(t))
+	internalMock := newTestOptimizer(t)
 	internalMock.ctxt.SetContext(context.WithValue(
 		internalMock.ctxt.GetContext(),
 		defines.InternalExecutorKey{},
 		true,
 	))
-	replayedPlan, err := runOneStmt(internalMock, t, createSQL)
-	require.NoError(t, err)
+	replayedPlan := mustPlan(t, internalMock, createSQL)
 
 	accountID := FindColumn(
 		replayedPlan.GetDdl().GetCreateTable().GetTableDef().GetCols(),
@@ -8188,13 +7777,13 @@ func TestBuildClusterTableInternalReplayRestoresAccountIDDefault(t *testing.T) {
 }
 
 func TestCreateTableAsSelect(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{"CREATE TABLE t1 (a int, b char(5)); CREATE TABLE t2 (c float) as select b, a from t1"}
 	runTestShouldPass(mock, t, sqls, false, false)
 }
 
 func TestCTASTargetOnlyDefaultsUseTargetInsertPath(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	logicPlan, err := buildSingleStmt(mock, t, `
 		create table ctas_target_only (
 			a int default 1,
@@ -8209,15 +7798,13 @@ func TestCTASTargetOnlyDefaultsUseTargetInsertPath(t *testing.T) {
 		"insert into `tpch`.`ctas_target_only` (`c`) select `__mo_ctas_source`.`c`")
 	require.NotContains(t, createAsSelect, "a + 1",
 		"target-only defaults must be evaluated by INSERT after the table exists")
-	_, err = parsers.ParseOne(context.Background(), dialect.MYSQL, createAsSelect, 1)
-	require.NoError(t, err)
+	mustParseStmt(t, context.Background(), createAsSelect)
 
-	logicPlan, err = buildSingleStmt(mock, t, `
+	logicPlan = mustBuildAndCopy(t, mock, `
 		create table ctas_target_only_volatile (
 			a double default (rand()),
 			b double default (a)
 		) as select 7 as c`)
-	require.NoError(t, err)
 	createAsSelect = logicPlan.GetDdl().GetCreateTable().GetCreateAsSelectSql()
 	require.Contains(t, createAsSelect,
 		"insert into `tpch`.`ctas_target_only_volatile` (`c`) select `__mo_ctas_source`.`c`")
@@ -8226,11 +7813,9 @@ func TestCTASTargetOnlyDefaultsUseTargetInsertPath(t *testing.T) {
 }
 
 func TestCTASDoesNotProjectDestinationGeneratedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := buildSingleStmt(mock, t,
-		"create table ctas_generated (a int, b int, g int generated always as (a + b) stored, index ix_g(g)) "+
-			"as select n_nationkey as a, n_regionkey as b from nation")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustBuildAndCopy(t, mock, "create table ctas_generated (a int, b int, g int generated always as (a + b) stored, index ix_g(g)) "+
+		"as select n_nationkey as a, n_regionkey as b from nation")
 
 	createTable := logicPlan.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
@@ -8243,8 +7828,7 @@ func TestCTASDoesNotProjectDestinationGeneratedColumns(t *testing.T) {
 	// The internal INSERT has an implicit target column list. Generated
 	// columns are omitted from that list, so its source projection must contain
 	// exactly the two user-selected columns and no placeholder for g.
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, generated, 1)
-	require.NoError(t, err, generated)
+	stmt := mustParseStmt(t, context.Background(), generated)
 	t.Cleanup(stmt.Free)
 	insertStmt, ok := stmt.(*tree.Insert)
 	require.True(t, ok, "generated CTAS SQL must be an INSERT, got %T", stmt)
@@ -8256,8 +7840,8 @@ func TestCTASDoesNotProjectDestinationGeneratedColumns(t *testing.T) {
 }
 
 func TestBuildCTASAggregateNullabilityAndDefaults(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := buildSingleStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustBuildAndCopy(t, mock, `
 		create table aggregate_metadata as
 		select count(n_name) as cnt,
 			bit_and(n_nationkey) as band,
@@ -8266,7 +7850,6 @@ func TestBuildCTASAggregateNullabilityAndDefaults(t *testing.T) {
 			min(n_nationkey) as minimum,
 			max(n_nationkey) as maximum
 		from nation`)
-	require.NoError(t, err)
 
 	var visible []*plan.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -8300,13 +7883,12 @@ func TestBuildCTASAggregateNullabilityAndDefaults(t *testing.T) {
 }
 
 func TestBuildCTASHLLAggregatesHaveNoExecutableDefault(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := buildSingleStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustBuildAndCopy(t, mock, `
 		create table hll_metadata as
 		select hll_add_agg(n_nationkey) as added,
 			hll_merge_agg(cast(n_name as varbinary)) as merged
 		from nation`)
-	require.NoError(t, err)
 
 	var visible []*plan.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -8326,23 +7908,13 @@ func TestBuildCTASHLLAggregatesHaveNoExecutableDefault(t *testing.T) {
 }
 
 func TestBuildCTASDoesNotCopyAutoIncrement(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := &mock.ctxt
 	sourceCol := ctx.tables["nation"].Cols[0]
 	sourceCol.Typ.AutoIncr = true
 	sourceCol.Default = nil
 
-	stmt, err := parsers.ParseOne(
-		t.Context(),
-		dialect.MYSQL,
-		"create table copied as select n_nationkey as id, n_name as payload from nation",
-		1,
-	)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), ctx, "create table copied as select n_nationkey as id, n_name as payload from nation")
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	var visible []*plan.ColDef
 	for _, col := range cols {
@@ -8373,27 +7945,16 @@ func TestBuildCTASDoesNotCopyAutoIncrement(t *testing.T) {
 	ctx.objects[tableDef.Name] = &ObjectRef{SchemaName: "tpch", ObjName: tableDef.Name, Obj: int64(tableDef.TblId)}
 	ctx.tables[tableDef.Name] = tableDef
 	ctx.id2name[tableDef.TblId] = tableDef.Name
-	_, err = runOneStmt(mock, t, "insert into copied(payload) values ('omitted-id')")
-	require.NoError(t, err)
+	mustPlan(t, mock, "insert into copied(payload) values ('omitted-id')")
 }
 
 func TestBuildCTASExplicitTargetDefaultOverridesAutoIncrementTypeDefault(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	sourceCol := ctx.tables["nation"].Cols[0]
 	sourceCol.Typ.AutoIncr = true
 	sourceCol.Default = nil
 
-	stmt, err := parsers.ParseOne(
-		t.Context(),
-		dialect.MYSQL,
-		"create table copied_explicit (id int not null default 42, payload varchar(25)) as select n_nationkey as id, n_name as payload from nation",
-		1,
-	)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), ctx, "create table copied_explicit (id int not null default 42, payload varchar(25)) as select n_nationkey as id, n_name as payload from nation")
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	var idCol *plan.ColDef
 	for _, col := range cols {
@@ -8455,12 +8016,11 @@ func TestCreateTableAsSelectPropagatesNullExtension(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			require.True(t, mock.ctxt.tables["nation"].Cols[0].Typ.NotNullable)
 			require.True(t, mock.ctxt.tables["region"].Cols[0].Typ.NotNullable)
 
-			logicPlan, err := buildSingleStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, mock, test.sql)
 			var visibleCols []*plan.ColDef
 			for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
 				if !col.Hidden {
@@ -8482,9 +8042,8 @@ func TestDynamicStringIntervalCanProduceNullInCTASAndView(t *testing.T) {
 		"from nation"
 
 	t.Run("CTAS", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
-		logicPlan, err := buildSingleStmt(mock, t, "create table ctas_interval as "+selectSQL)
-		require.NoError(t, err)
+		mock := newTestOptimizer(t)
+		logicPlan := mustBuildAndCopy(t, mock, "create table ctas_interval as "+selectSQL)
 
 		for _, column := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()[:2] {
 			require.True(t, column.GetDefault().GetNullAbility(),
@@ -8493,13 +8052,8 @@ func TestDynamicStringIntervalCanProduceNullInCTASAndView(t *testing.T) {
 	})
 
 	t.Run("view", func(t *testing.T) {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create view interval_view as "+selectSQL, 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-
-		logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		ctx := newTestCompiler(t, false)
+		logicPlan := mustPlanWithContext(t, t.Context(), ctx, "create view interval_view as "+selectSQL)
 
 		for _, column := range logicPlan.GetDdl().GetCreateView().GetTableDef().GetCols()[:2] {
 			require.True(t, column.GetDefault().GetNullAbility(),
@@ -8509,15 +8063,9 @@ func TestDynamicStringIntervalCanProduceNullInCTASAndView(t *testing.T) {
 }
 
 func TestCreateTableAsSelectPreservesSpecialTypeNullability(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	addMySQLSpecialTypeColumns(ctx)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table copied as select n.priority from nation n right join region r on n.n_regionkey = r.r_regionkey", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), ctx, "create table copied as select n.priority from nation n right join region r on n.n_regionkey = r.r_regionkey")
 	col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 	require.True(t, isEnumPlanType(&col.Typ))
 	require.Equal(t, "low,medium,high", col.Typ.GetEnumvalues())
@@ -8541,10 +8089,9 @@ func TestCreateTableAsSelectWithTemporalFractionalSeconds(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			sql := "create table ctas_" + test.name + " as select cast('" + test.literal + "' as " + test.castType + ") as " + test.columnName
-			plan, err := buildSingleStmt(mock, t, sql)
-			require.NoError(t, err)
+			plan := mustBuildAndCopy(t, mock, sql)
 
 			createTable := plan.GetDdl().GetCreateTable()
 			require.NotEmpty(t, createTable.TableDef.Cols)
@@ -8560,8 +8107,7 @@ func TestCreateTableAsSelectWithTemporalFractionalSeconds(t *testing.T) {
 			createAsSelect := createTable.GetCreateAsSelectSql()
 			require.Contains(t, createAsSelect, " as "+test.castType+")")
 			require.NotContains(t, createAsSelect, test.castType[:len(test.castType)-1]+",")
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, createAsSelect, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), createAsSelect)
 			stmt.Free()
 		})
 	}
@@ -8580,10 +8126,8 @@ func TestCreateTableAsSelectWithTimestampPairPrecision(t *testing.T) {
 		{name: "typed values fsp six", expression: "timestamp(cast('2024-01-15' as date), cast('12:30:00.123456' as time(6)))", wantFSP: 6},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			logicPlan, err := buildSingleStmt(mock, t,
-				"create table timestamp_pair_ctas as select "+test.expression+" as pair_value")
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustBuildAndCopy(t, mock, "create table timestamp_pair_ctas as select "+test.expression+" as pair_value")
 
 			column := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 			require.Equal(t, int32(types.T_datetime), column.Typ.Id)
@@ -8606,10 +8150,8 @@ func TestCreateTableAsSelectWithTimeFunctionPrecision(t *testing.T) {
 		{name: "integer", expression: "time(123)", wantFSP: 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			logicPlan, err := buildSingleStmt(mock, t,
-				"create table time_ctas as select "+test.expression+" as time_value")
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustBuildAndCopy(t, mock, "create table time_ctas as select "+test.expression+" as time_value")
 			column := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 			require.Equal(t, int32(types.T_time), column.Typ.Id)
 			require.Equal(t, test.wantFSP, column.Typ.Width)
@@ -8619,14 +8161,12 @@ func TestCreateTableAsSelectWithTimeFunctionPrecision(t *testing.T) {
 }
 
 func TestCreateTableAsSelectPreservesTimeWindowMicrosecondBoundaryScale(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mockTimeWindowScaleTable(t, mock, types.T_datetime.ToTypeWithScale(0))
 
-	logicPlan, err := buildSingleStmt(mock, t,
-		"create table hf_scale_materialized as "+
-			"select _wstart, _wend, count(*) as row_count "+
-			"from tw_scale interval(ts, 1, microsecond)")
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, "create table hf_scale_materialized as "+
+		"select _wstart, _wend, count(*) as row_count "+
+		"from tw_scale interval(ts, 1, microsecond)")
 
 	createTable := logicPlan.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
@@ -8653,13 +8193,12 @@ func TestCreateTableAsSelectTimeWindowBoundaryType(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			sql := "create table tw_rollup as " +
 				"select _wstart as ws, _wend as we, count(*) as c " +
 				"from (select 1 as k, cast('2026-01-01 00:00:01.123456' as " + test.castType + ") as event_ts) src " +
 				"group by k interval(event_ts, 1, minute)"
-			plan, err := buildSingleStmt(mock, t, sql)
-			require.NoError(t, err)
+			plan := mustBuildAndCopy(t, mock, sql)
 
 			cols := plan.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.GreaterOrEqual(t, len(cols), 3)
@@ -8673,18 +8212,16 @@ func TestCreateTableAsSelectTimeWindowBoundaryType(t *testing.T) {
 }
 
 func TestCreateTableAsSelectKeepsNonTemporalLiteralNotNull(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	plan, err := buildSingleStmt(mock, t, "create table ctas_literal as select 1 as n")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	plan := mustBuildAndCopy(t, mock, "create table ctas_literal as select 1 as n")
 
 	column := plan.GetDdl().GetCreateTable().TableDef.Cols[0]
 	require.False(t, column.Default.NullAbility)
 }
 
 func TestCreateTableAsSelectTemporalInsertKeepsTargetScale(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	ctas, err := buildSingleStmt(mock, t, "create table ctas_datetime6 as select cast('2025-05-06 07:08:09.123456' as datetime(6)) as dt")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	ctas := mustBuildAndCopy(t, mock, "create table ctas_datetime6 as select cast('2025-05-06 07:08:09.123456' as datetime(6)) as dt")
 
 	createTable := ctas.GetDdl().GetCreateTable()
 	tableDef := createTable.GetTableDef()
@@ -8693,8 +8230,7 @@ func TestCreateTableAsSelectTemporalInsertKeepsTargetScale(t *testing.T) {
 	mock.ctxt.tables[tableDef.Name] = tableDef
 	mock.ctxt.id2name[tableDef.TblId] = tableDef.Name
 
-	insertPlan, err := runOneStmt(mock, t, createTable.GetCreateAsSelectSql())
-	require.NoError(t, err)
+	insertPlan := mustPlan(t, mock, createTable.GetCreateAsSelectSql())
 
 	var found bool
 	for _, node := range insertPlan.GetQuery().GetNodes() {
@@ -8709,7 +8245,7 @@ func TestCreateTableAsSelectTemporalInsertKeepsTargetScale(t *testing.T) {
 }
 
 func TestPrepareCreateTableAsSelectWithParams(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	prepared, err := runOneStmt(mock, t, "prepare stmt_ctas from 'create table ctas_p as select ? as a, ? as b'")
 	require.NoError(t, err)
@@ -8718,15 +8254,13 @@ func TestPrepareCreateTableAsSelectWithParams(t *testing.T) {
 	require.NotNil(t, prepare.GetPlan().GetDdl().GetQuery())
 	require.Empty(t, GetResultColumnsFromPlan(prepare.GetPlan()))
 
-	prepared, err = runOneStmt(mock, t, "prepare stmt_ctas_where from 'create table ctas_where as select N_NAME from NATION where N_REGIONKEY = ?'")
-	require.NoError(t, err)
+	prepared = mustPlan(t, mock, "prepare stmt_ctas_where from 'create table ctas_where as select N_NAME from NATION where N_REGIONKEY = ?'")
 	prepare = prepared.GetDcl().GetPrepare()
 	require.Len(t, prepare.GetParamTypes(), 1)
 	require.NotEmpty(t, prepare.GetSchemas())
 	require.False(t, prepare.GetPlan().GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault().GetNullAbility())
 
-	prepared, err = runOneStmt(mock, t, "prepare stmt_ctas_join from 'create table ctas_join as select n.N_NATIONKEY, r.R_REGIONKEY from NATION n left join REGION r on n.N_REGIONKEY = r.R_REGIONKEY where n.N_NATIONKEY = ?'")
-	require.NoError(t, err)
+	prepared = mustPlan(t, mock, "prepare stmt_ctas_join from 'create table ctas_join as select n.N_NATIONKEY, r.R_REGIONKEY from NATION n left join REGION r on n.N_REGIONKEY = r.R_REGIONKEY where n.N_NATIONKEY = ?'")
 	prepare = prepared.GetDcl().GetPrepare()
 	createTable := prepare.GetPlan().GetDdl().GetCreateTable()
 	require.NotNil(t, prepare.GetPlan().GetDdl().GetQuery())
@@ -8738,7 +8272,7 @@ func TestPrepareCreateTableAsSelectWithParams(t *testing.T) {
 }
 
 func TestCreateTableAsSelectQuotesIdentifiers(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name string
 		sql  string
@@ -8763,8 +8297,7 @@ func TestCreateTableAsSelectQuotesIdentifiers(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := buildSingleStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, mock, test.sql)
 
 			createTable := logicPlan.GetDdl().GetCreateTable()
 			require.NotNil(t, createTable)
@@ -8774,13 +8307,8 @@ func TestCreateTableAsSelectQuotesIdentifiers(t *testing.T) {
 }
 
 func TestCreateTableAsSelectPreservesGroupConcatOrderBy(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := buildSingleStmt(
-		mock,
-		t,
-		"create table ctas_group_concat as select N_REGIONKEY, group_concat(N_NAME order by N_NAME) as names from NATION group by N_REGIONKEY",
-	)
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustBuildAndCopy(t, mock, "create table ctas_group_concat as select N_REGIONKEY, group_concat(N_NAME order by N_NAME) as names from NATION group by N_REGIONKEY")
 
 	createTable := logicPlan.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
@@ -8862,12 +8390,11 @@ func TestCreateTableAsSelectPreservesIntervalSyntax(t *testing.T) {
 }
 
 func TestCreateTableAsSelectPreservesUnixTimePrecision(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := buildSingleStmt(mock, t, `create table ctas_unix_precision as select
+	mock := newTestOptimizer(t)
+	logicPlan := mustBuildAndCopy(t, mock, `create table ctas_unix_precision as select
 		from_unixtime(cast(1.123 as decimal(10,3))) d3,
 		from_unixtime(cast(1.123456789 as decimal(12,9))) d9,
 		from_unixtime(cast(1.25 as double)) f`)
-	require.NoError(t, err)
 	cols := logicPlan.GetDdl().GetCreateTable().TableDef.Cols
 	for i, scale := range []int32{3, 6, 6} {
 		require.Equal(t, scale, cols[i].Typ.Scale)
@@ -8876,14 +8403,13 @@ func TestCreateTableAsSelectPreservesUnixTimePrecision(t *testing.T) {
 }
 
 func TestCreateTableAsSelectUsesTemporalASTSyntax(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := buildSingleStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustBuildAndCopy(t, mock, `
 		create table ctas_temporal_syntax as
 		select
 			timestampadd(microsecond, 1, cast('2024-01-02 03:04:05.123456' as datetime(6))) as added,
 			extract(microsecond from timestampadd(second, 1, cast('2024-01-02 03:04:05.123456' as datetime(6)))) as extracted,
 			'extract(hour from quoted)' as quoted_data`)
-	require.NoError(t, err)
 
 	createTable := logicPlan.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
@@ -8896,11 +8422,9 @@ func TestCreateTableAsSelectUsesTemporalASTSyntax(t *testing.T) {
 	require.NotContains(t, insertSQL, "extract(microsecond,")
 	require.NotContains(t, insertSQL, `'microsecond'`)
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, insertSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), insertSQL)
 	formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
-	_, err = parsers.ParseOne(context.Background(), dialect.MYSQL, formatted, 1)
-	require.NoError(t, err)
+	mustParseStmt(t, context.Background(), formatted)
 }
 
 func TestParseDuration(t *testing.T) {
@@ -8956,7 +8480,7 @@ func Test_buildTableDefs(t *testing.T) {
 		SubscriptionOption: nil,
 	}
 
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+	ctx := newTestOptimizer(t).CurrentContext()
 
 	createTable := &plan.CreateTable{
 		Database: "db",
@@ -9123,7 +8647,7 @@ func TestBuildCreatePitr(t *testing.T) {
 }
 
 func TestConstructAddedPartitionDefsErrors(t *testing.T) {
-	ctx := NewEmptyCompilerContext(newPlanTestProcess(t))
+	ctx := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	ctx.SetContext(context.Background())
 
 	makeTableDef := func() *plan.TableDef {
@@ -9245,7 +8769,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 
 func TestPartitionCreateSQLIsModeIndependentForAddPartition(t *testing.T) {
 	ctx := &sqlModeMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		sqlMode:             "ANSI_QUOTES,NO_BACKSLASH_ESCAPES",
 	}
 	const createSQL = `create table "partition_mode" ("category" varchar(20)) partition by list columns ("category") (partition "select" values in ('A\\B')) cluster by ("category")`
@@ -9253,8 +8777,7 @@ func TestPartitionCreateSQLIsModeIndependentForAddPartition(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	createTablePlan := p.GetDdl().GetCreateTable()
 	tableDef := createTablePlan.GetTableDef()
 	require.NotNil(t, tableDef)
@@ -9314,11 +8837,9 @@ func TestCompoundAlterSelfFkActionCarriesFinalBinding(t *testing.T) {
 	}
 
 	t.Run("add then drop within one compound ALTER", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		newSelfTarget(mock)
-		logicPlan, err := runOneStmt(mock, t,
-			"alter table self_target add constraint zfk_compound foreign key(pid) references self_target(id), drop index uq_first")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "alter table self_target add constraint zfk_compound foreign key(pid) references self_target(id), drop index uq_first")
 		alter := logicPlan.GetDdl().GetAlterTable()
 
 		rebound := false
@@ -9348,11 +8869,9 @@ func TestCompoundAlterSelfFkActionCarriesFinalBinding(t *testing.T) {
 	})
 
 	t.Run("reversed order binds the survivor naturally", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		newSelfTarget(mock)
-		logicPlan, err := runOneStmt(mock, t,
-			"alter table self_target drop index uq_first, add constraint zfk_compound foreign key(pid) references self_target(id)")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "alter table self_target drop index uq_first, add constraint zfk_compound foreign key(pid) references self_target(id)")
 		alter := logicPlan.GetDdl().GetAlterTable()
 
 		var addFk *plan.AlterTableAddFk
@@ -9369,7 +8888,7 @@ func TestCompoundAlterSelfFkActionCarriesFinalBinding(t *testing.T) {
 }
 
 func TestCheckFkColsAreValidRecordsReferencedKey(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.SetContext(context.Background())
 	intType := plan.Type{Id: int32(types.T_int32)}
 	parent := &TableDef{
@@ -9422,7 +8941,7 @@ func TestCheckFkColsAreValidRecordsReferencedKey(t *testing.T) {
 }
 
 func TestCreateExistingTableDoesNotRebuildReverseForeignKeys(t *testing.T) {
-	mock := NewMockOptimizer(false, nil)
+	mock := NewMockOptimizer(nil)
 	proc := testutil.NewProcess(t)
 	proc.ReplaceTopCtx(defines.AttachAccountId(context.Background(), catalog.System_Account))
 	mock.ctxt.GetProcessFunc = func() *process.Process { return proc }
@@ -9442,8 +8961,7 @@ func TestCreateExistingTableDoesNotRebuildReverseForeignKeys(t *testing.T) {
 		"create table nation (replacement_only int)",
 		"create table if not exists nation (replacement_only int)",
 	} {
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sql)
 		require.Empty(t, logicPlan.GetDdl().GetCreateTable().GetFksReferToMe())
 	}
 	require.False(t, queriedReverseForeignKeys)
@@ -9461,7 +8979,7 @@ func TestDropSelectedForeignKeyIndexIsRejected(t *testing.T) {
 				"alter table test_idx drop index idx1",
 			} {
 				t.Run(sql, func(t *testing.T) {
-					mock := NewMockOptimizer(true, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					parent := mock.ctxt.tables["test_idx"]
 					parent.TblId = 100
 					parent.Pkey = nil
@@ -9501,8 +9019,7 @@ func TestDropSelectedForeignKeyIndexIsRejected(t *testing.T) {
 						require.Contains(t, fkSqls[0], "fk_child_parent")
 					}
 
-					plan, err = runOneStmt(mock, t, "drop index idx_unrelated on test_idx")
-					require.NoError(t, err)
+					plan = mustPlan(t, mock, "drop index idx_unrelated on test_idx")
 					require.Equal(t, "idx_unrelated", plan.GetDdl().GetDropIndex().GetIndexName())
 
 					_, err = runOneStmt(mock, t, "drop index idx_alternative on test_idx")
@@ -9519,7 +9036,7 @@ func TestDropSelectedForeignKeyIndexIsRejected(t *testing.T) {
 }
 
 func TestAlterCanDropSelfForeignKeyAndItsSelectedIndexTogether(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["test_idx"]
 	tableDef.TblId = 100
 	tableDef.Pkey = nil
@@ -9534,14 +9051,12 @@ func TestAlterCanDropSelfForeignKeyAndItsSelectedIndexTogether(t *testing.T) {
 		ReferencedIndexName: "idx1",
 	}}
 
-	logicPlan, err := runOneStmt(mock, t,
-		"alter table test_idx drop foreign key fk_self, drop index idx1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "alter table test_idx drop foreign key fk_self, drop index idx1")
 	require.Len(t, logicPlan.GetDdl().GetAlterTable().GetActions(), 2)
 }
 
 func TestAlterDropBoundIndexRebindsToSameStatementReplacement(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["test_idx"]
 	parent.TblId = 100
 	parent.Pkey = nil
@@ -9563,9 +9078,7 @@ func TestAlterDropBoundIndexRebindsToSameStatementReplacement(t *testing.T) {
 	mock.ctxt.objects[child.Name] = &ObjectRef{SchemaName: "tpch", ObjName: child.Name}
 	mock.ctxt.id2name[child.TblId] = child.Name
 
-	logicPlan, err := runOneStmt(mock, t,
-		"alter table test_idx drop index idx1, add unique index uk_new(n_nationkey)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "alter table test_idx drop index idx1, add unique index uk_new(n_nationkey)")
 	fkSqls := logicPlan.GetDdl().GetAlterTable().GetUpdateFkSqls()
 	require.Len(t, fkSqls, 1)
 	require.Contains(t, fkSqls[0], "referenced_index_name")
@@ -9579,7 +9092,7 @@ func TestDropForeignKeyBoundIndexWithoutAlternativeIsRejected(t *testing.T) {
 		"alter table test_idx drop index idx1",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			parent := mock.ctxt.tables["test_idx"]
 			parent.TblId = 100
 			parent.Pkey = nil
@@ -9611,7 +9124,7 @@ func TestDropForeignKeyBoundIndexWithoutAlternativeIsRejected(t *testing.T) {
 
 func TestDropForeignKeyIndexRepairsStaleClaimMetadata(t *testing.T) {
 	t.Run("stale claim without survivor keeps the rejection", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		parent := mock.ctxt.tables["test_idx"]
 		parent.TblId = 100
 		parent.Pkey = nil
@@ -9639,7 +9152,7 @@ func TestDropForeignKeyIndexRepairsStaleClaimMetadata(t *testing.T) {
 	})
 
 	t.Run("stale claim rebinds to a covering survivor", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		parent := mock.ctxt.tables["test_idx"]
 		parent.TblId = 100
 		parent.Pkey = nil
@@ -9662,8 +9175,7 @@ func TestDropForeignKeyIndexRepairsStaleClaimMetadata(t *testing.T) {
 		mock.ctxt.objects[child.Name] = &ObjectRef{SchemaName: "tpch", ObjName: child.Name}
 		mock.ctxt.id2name[child.TblId] = child.Name
 
-		logicPlan, err := runOneStmt(mock, t, "alter table test_idx drop index idx_drop_me")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "alter table test_idx drop index idx_drop_me")
 		fkSqls := logicPlan.GetDdl().GetAlterTable().GetUpdateFkSqls()
 		require.Len(t, fkSqls, 1)
 		require.Contains(t, fkSqls[0], "referenced_index_name")
@@ -9673,7 +9185,7 @@ func TestDropForeignKeyIndexRepairsStaleClaimMetadata(t *testing.T) {
 }
 
 func TestAlterCompoundDropsLeaveNoCoveringSurvivorIsRejected(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["test_idx"]
 	parent.TblId = 100
 	parent.Pkey = nil
@@ -9704,7 +9216,7 @@ func TestAlterCompoundDropsLeaveNoCoveringSurvivorIsRejected(t *testing.T) {
 }
 
 func TestDropSelfReferencingBoundIndexRebinds(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["test_idx"]
 	tableDef.TblId = 100
 	tableDef.Pkey = nil
@@ -9720,8 +9232,7 @@ func TestDropSelfReferencingBoundIndexRebinds(t *testing.T) {
 		ReferencedIndexName: "idx1",
 	}}
 
-	logicPlan, err := runOneStmt(mock, t, "alter table test_idx drop index idx1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "alter table test_idx drop index idx1")
 	fkSqls := logicPlan.GetDdl().GetAlterTable().GetUpdateFkSqls()
 	require.Len(t, fkSqls, 1)
 	require.Contains(t, fkSqls[0], "referenced_index_name")
@@ -9738,7 +9249,7 @@ func TestDropSelfReferencingBoundIndexRebinds(t *testing.T) {
 }
 
 func TestDropBoundIndexRebindsEveryBoundChild(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	parent := mock.ctxt.tables["test_idx"]
 	parent.TblId = 100
 	parent.Pkey = nil
@@ -9767,8 +9278,7 @@ func TestDropBoundIndexRebindsEveryBoundChild(t *testing.T) {
 		mock.ctxt.id2name[child.TblId] = child.Name
 	}
 
-	logicPlan, err := runOneStmt(mock, t, "alter table test_idx drop index idx1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "alter table test_idx drop index idx1")
 	fkSqls := logicPlan.GetDdl().GetAlterTable().GetUpdateFkSqls()
 	require.Len(t, fkSqls, 2)
 	for i, childFk := range []string{"fk_child_one", "fk_child_two"} {
@@ -9780,7 +9290,7 @@ func TestDropBoundIndexRebindsEveryBoundChild(t *testing.T) {
 
 func TestDropReferencedPrimaryKeyIsRejected(t *testing.T) {
 	for _, referencedIndexName := range []string{"PRIMARY", ""} {
-		mock := NewMockOptimizer(true, nil)
+		mock := NewMockOptimizer(nil)
 		parent := mock.ctxt.tables["test_idx"]
 		parent.TblId = 100
 		parent.RefChildTbls = []uint64{200}
@@ -9833,7 +9343,7 @@ func TestDropReferencedPrimaryKeyIsRejected(t *testing.T) {
 	}
 
 	t.Run("no covering survivor keeps the rejection", func(t *testing.T) {
-		mock := NewMockOptimizer(true, nil)
+		mock := NewMockOptimizer(nil)
 		parent := mock.ctxt.tables["test_idx"]
 		parent.TblId = 100
 		parent.RefChildTbls = []uint64{200}
@@ -9877,7 +9387,7 @@ func TestDropReferencedPrimaryKeyIsRejected(t *testing.T) {
 }
 
 func TestCreateForeignKeyUsesLegacyCatalogBeforeTenantUpgrade(t *testing.T) {
-	mock := NewMockOptimizer(false, nil)
+	mock := NewMockOptimizer(nil)
 	legacyColumnNames := []string{
 		"constraint_name", "constraint_id", "db_name", "db_id", "table_name", "table_id",
 		"column_name", "column_id", "refer_db_name", "refer_db_id", "refer_table_name",
@@ -9904,9 +9414,7 @@ func TestCreateForeignKeyUsesLegacyCatalogBeforeTenantUpgrade(t *testing.T) {
 		}),
 	)
 
-	logicPlan, err := runOneStmt(mock, t,
-		"create table fk_before_upgrade (parent_id int, constraint fk_before_upgrade_parent foreign key (parent_id) references nation(n_nationkey))")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "create table fk_before_upgrade (parent_id int, constraint fk_before_upgrade_parent foreign key (parent_id) references nation(n_nationkey))")
 	createTable := logicPlan.GetDdl().GetCreateTable()
 	require.Len(t, createTable.UpdateFkSqls, 1)
 	require.NotContains(t, createTable.UpdateFkSqls[0], "referenced_index_name")
@@ -9917,7 +9425,7 @@ func TestCreateForeignKeyUsesLegacyCatalogBeforeTenantUpgrade(t *testing.T) {
 }
 
 func TestForwardForeignKeyCatalogLifecycle(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.SetContext(context.Background())
 	ctx.tables[catalog.MOForeignKeys] = &TableDef{
 		Name: catalog.MOForeignKeys,
@@ -9938,9 +9446,7 @@ func TestForwardForeignKeyCatalogLifecycle(t *testing.T) {
 		Name: "child",
 		Cols: []*plan.ColDef{{ColId: 1, Name: "parent_id", Typ: intType}},
 	}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create table child (parent_id int, constraint fk_child_parent foreign key (parent_id) references parent (id))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table child (parent_id int, constraint fk_child_parent foreign key (parent_id) references parent (id))")
 	defer stmt.Free()
 	var foreignKey *tree.ForeignKey
 	for _, def := range stmt.(*tree.CreateTable).Defs {
@@ -10054,7 +9560,7 @@ func TestValidateIdentifierEncoding(t *testing.T) {
 	for _, name := range []string{"", "表", "replacement_�"} {
 		require.NoError(t, validateIdentifier(context.Background(), name))
 	}
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetContext(context.WithValue(mock.ctxt.GetContext(), defines.InternalExecutorKey{}, true))
 	for _, statement := range []string{"create table t_\xe3g (id int)", "create table `t_\xe3g` (id int)", "rename table nation to `t_\xe3g`", "alter table nation rename to `t_\xe3g`"} {
 		_, err := runOneStmt(mock, t, statement)
@@ -10127,7 +9633,7 @@ func TestBuildCreateViewMetadataReplay(t *testing.T) {
 				stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, sqlText, 1, mode)
 				require.NoError(t, err)
 				defer stmt.Free()
-				ctx := &rootSQLCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), rootSQL: sqlText}
+				ctx := &rootSQLCompilerContext{MockCompilerContext: newTestCompiler(t, false), rootSQL: sqlText}
 				ctx.SetSqlModeOverride(mode)
 				built, err := BuildPlan(ctx, stmt, false, nil)
 				require.NoError(t, err, sqlText)
@@ -10154,22 +9660,20 @@ func TestBuildCreateViewMetadataReplay(t *testing.T) {
 func TestSessionDatabaseNullability(t *testing.T) {
 	for _, database := range []string{"", "tpch"} {
 		t.Run("database="+database, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.Base.SessionInfo.Database = database
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			const selectSQL = "select database() as d, schema() as s, " +
 				"concat('db=', database()) as c, ifnull(database(), 'none') as i, " +
 				"coalesce(schema(), 'none') as f, coalesce(schema(), null) as n"
 			wantNullable := []bool{true, true, true, false, false, true}
-			query, err := buildSingleStmt(mock, t, selectSQL)
-			require.NoError(t, err)
+			query := mustBuildAndCopy(t, mock, selectSQL)
 			columns := GetResultColumnsFromPlan(query)
 			require.Len(t, columns, len(wantNullable))
 			for i, nullable := range wantNullable {
 				require.Equal(t, !nullable, columns[i].Typ.NotNullable, columns[i].Name)
 			}
-			ctas, err := buildSingleStmt(mock, t, "create table tpch.ctas_session_database as "+selectSQL)
-			require.NoError(t, err)
+			ctas := mustBuildAndCopy(t, mock, "create table tpch.ctas_session_database as "+selectSQL)
 			columns = ctas.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			for i, nullable := range wantNullable {
 				require.Equal(t, nullable, columns[i].GetDefault().GetNullAbility(), columns[i].Name)
@@ -10183,7 +9687,7 @@ func TestSessionDatabaseNullability(t *testing.T) {
 // numeric attribute mask into the CTAS target; a computed expression is a
 // semantic boundary and yields an unattributed target.
 func TestBuildCTASUnsignedDecimalAttributeProvenance(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	origProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -10216,13 +9720,7 @@ func TestBuildCTASUnsignedDecimalAttributeProvenance(t *testing.T) {
 		},
 	)
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table copied as select ud_amount, uz_count, ud_amount + 0 as computed_amount, n_name from nation", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), ctx, "create table copied as select ud_amount, uz_count, ud_amount + 0 as computed_amount, n_name from nation")
 	cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 4)
 	require.Equal(t, "ud_amount", cols[0].Name)
@@ -10246,7 +9744,7 @@ func TestBuildCTASUnsignedDecimalAttributeProvenance(t *testing.T) {
 // a negative literal insertion into the union-shaped destination binds no
 // admission, proving the stored table behaves signed.
 func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	origProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -10274,8 +9772,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 
 	buildCTASCols := func(t *testing.T, sql string) []*plan.ColDef {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		built, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err, sql)
@@ -10289,7 +9786,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 	}
 
 	unionShapes := map[string]*plan.Type{}
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"union all", "create table dst_uall as select ud_amount from nation union all select ud_amount from nation"},
 		{"union distinct", "create table dst_u as select ud_amount from nation union select ud_amount from nation"},
 		{"union all aliased", "create table dst_ualias as select ud_amount as amount from nation union all select ud_amount from nation"},
@@ -10331,12 +9828,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 		)
 		ctx.objects["dst_uall"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "dst_uall"}
 
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert into dst_uall(a) values (-1.5)", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into dst_uall(a) values (-1.5)")
 		require.Empty(t,
 			collectAssignmentFunctionExprs(built, admissionNames...),
 			"a set-operation CTAS result is plain signed decimal; negative insertion composes no admission: %s",
@@ -10354,12 +9846,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 				Default: &plan.Default{NullAbility: true}},
 		)
 		ctx.objects["dst_att"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "dst_att"}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert into dst_att(a) values (-1.5)", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into dst_att(a) values (-1.5)")
 		require.NotEmpty(t,
 			collectAssignmentFunctionExprs(built, unsignedDecimalAdmissionName),
 			"the comparison control proves the negative-insertion assertion above is discriminating")
@@ -10371,7 +9858,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 // executor-side checker that requires key uniqueness.
 func TestLegacyFkDoesNotProtectSecondaryIndexDrops(t *testing.T) {
 	t.Run("secondary index stays droppable", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		parent := mock.ctxt.tables["test_idx"]
 		parent.TblId = 100
 		parent.RefChildTbls = []uint64{200}
@@ -10391,13 +9878,12 @@ func TestLegacyFkDoesNotProtectSecondaryIndexDrops(t *testing.T) {
 		mock.ctxt.tables[child.Name] = child
 		mock.ctxt.objects[child.Name] = &ObjectRef{SchemaName: "tpch", ObjName: child.Name}
 		mock.ctxt.id2name[child.TblId] = child.Name
-		logic, err := runOneStmt(mock, t, "drop index idx_sec on test_idx")
-		require.NoError(t, err)
+		logic := mustPlan(t, mock, "drop index idx_sec on test_idx")
 		require.NotNil(t, logic.GetDdl().GetDropIndex())
 	})
 
 	t.Run("covering unique keeps protection", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		parent := mock.ctxt.tables["test_idx"]
 		parent.TblId = 100
 		parent.RefChildTbls = []uint64{200}
@@ -10429,7 +9915,7 @@ func TestLegacyFkDoesNotProtectSecondaryIndexDrops(t *testing.T) {
 func TestStaleClaimRequiresRealCoveringKey(t *testing.T) {
 	caseFn := func(claim string, parentSetup func(*TableDef)) func(t *testing.T) {
 		return func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			parent := mock.ctxt.tables["test_idx"]
 			parent.TblId = 100
 			parent.RefChildTbls = []uint64{200}
@@ -10479,7 +9965,7 @@ func TestStaleClaimRequiresRealCoveringKey(t *testing.T) {
 // full COPY flow needs end-to-end services, so the readdressing itself is
 // pinned here at the planner boundary.
 func TestDropPrimaryKeySelfReferenceRebindAddressesOriginalTable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	copyDef := &TableDef{
 		Name:         "test_idx_copy_TEST",
 		DbName:       "tpch",
@@ -10526,7 +10012,7 @@ func TestDropPrimaryKeySelfReferenceRebindAddressesOriginalTable(t *testing.T) {
 func TestAlterDropPrimaryKeyRebindsToSameStatementUnique(t *testing.T) {
 	newCase := func(sql string, expectReject bool, wantKey string) func(t *testing.T) {
 		return func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			parent := mock.ctxt.tables["test_idx"]
 			parent.TblId = 100
 			parent.RefChildTbls = []uint64{200}
@@ -10566,8 +10052,7 @@ func TestAlterDropPrimaryKeyRebindsToSameStatementUnique(t *testing.T) {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrDropIndexNeededInForeignKey), err.Error())
 				return
 			}
-			logicPlan, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, sql)
 			fkSqls := logicPlan.GetDdl().GetAlterTable().GetUpdateFkSqls()
 			require.Len(t, fkSqls, 1)
 			require.Contains(t, fkSqls[0], wantKey)
@@ -10580,7 +10065,7 @@ func TestAlterDropPrimaryKeyRebindsToSameStatementUnique(t *testing.T) {
 }
 
 func TestInlineVectorIndexWithoutOptionsUsesParamsFromTree(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, algo := range []string{"ivfflat", "hnsw", "cagra", "ivfpq"} {
 		t.Run(algo, func(t *testing.T) {
 			p, ok := indexplugin.Get(algo)
@@ -10609,7 +10094,7 @@ func TestInlineVectorIndexWithoutOptionsUsesParamsFromTree(t *testing.T) {
 
 func TestTimestampHintTimeZones(t *testing.T) {
 	mock := NewMockCompilerContext(false, nil)
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("session", 8*3600)
 	mock.GetProcessFunc = func() *process.Process { return proc }
 	ctx := &viewReplacementCompilerContext{

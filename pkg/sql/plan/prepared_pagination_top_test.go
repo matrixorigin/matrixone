@@ -25,15 +25,11 @@ import (
 
 func TestPreparedPaginationTopInputSafe(t *testing.T) {
 	col := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
-	predicate, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{col, MakePlan2Int64ConstExprWithType(0)})
-	require.NoError(t, err)
-	div, err := BindFuncExprImplByPlanExpr(context.Background(), "div", []*planpb.Expr{MakePlan2Int64ConstExprWithType(1), col})
-	require.NoError(t, err)
-	unsafePredicate, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{div, MakePlan2Int64ConstExprWithType(0)})
-	require.NoError(t, err)
+	predicate := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{col, MakePlan2Int64ConstExprWithType(0)})
+	div := mustBindFunction(t, context.Background(), "div", []*planpb.Expr{MakePlan2Int64ConstExprWithType(1), col})
+	unsafePredicate := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{div, MakePlan2Int64ConstExprWithType(0)})
 	param := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-	paramPredicate, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{col, param})
-	require.NoError(t, err)
+	paramPredicate := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{col, param})
 
 	newQuery := func() (*planpb.Query, *planpb.Node) {
 		scan := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, TableDef: &planpb.TableDef{}, ProjectList: []*planpb.Expr{col}, FilterList: []*planpb.Expr{predicate}}
