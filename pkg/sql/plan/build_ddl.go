@@ -763,9 +763,12 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	}
 	for _, ni := range ct.GetTableDef().Indexes {
 		for _, si := range src.Indexes {
-			if si.IndexName != ni.IndexName || si.IndexAlgoTableType != ni.IndexAlgoTableType {
+			if !sameIndexName(si.IndexName, ni.IndexName) || si.IndexAlgoTableType != ni.IndexAlgoTableType {
 				continue
 			}
+			// CREATE folds parsed index identifiers. LIKE and CLONE must
+			// retain the spelling published by a case-only rename.
+			ni.IndexName = si.IndexName
 			sv, err := catalog.IndexParamsSessionVars(si.IndexAlgoParams)
 			if err != nil {
 				return err
@@ -1225,6 +1228,13 @@ func buildCreateTable(
 
 	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
+	}
+	if inherited := stmt.InheritedTableDefault; inherited != nil && len(inherited.IndexNames) != 0 {
+		for _, idx := range createTable.TableDef.Indexes {
+			if name, ok := inherited.IndexNames[sqlcompat.ToLower(idx.IndexName)]; ok {
+				idx.IndexName = name
+			}
+		}
 	}
 
 	v, ok := getAutoIncrementOffsetFromVariables(ctx)
@@ -2727,7 +2737,7 @@ func replayBoundSchemaExpr(ctx context.Context, bound *plan.Expr, source, target
 		if col.Hidden || col.Name == catalog.Row_ID {
 			continue
 		}
-		if dest == len(target) || !sqlcompat.EqualFold(col.Name, target[dest].Name) {
+		if dest == len(target) || !SameColumnName(col.Name, target[dest].Name) {
 			return nil, moerr.NewInternalError(ctx, "schema reconstruction changed the column order")
 		}
 		positions[i] = int32(dest)
@@ -4273,7 +4283,7 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 	// check index
 	indexName := string(stmt.Name)
 	for _, def := range tableDef.Indexes {
-		if def.IndexName == indexName {
+		if sameIndexName(def.IndexName, indexName) {
 			return nil, moerr.NewDuplicateKey(ctx.GetContext(), indexName)
 		}
 	}
@@ -4434,16 +4444,8 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 	}
 
 	// check index
-	dropIndex.IndexName = string(stmt.Name)
-	found := false
-
-	for _, indexdef := range tableDef.Indexes {
-		if dropIndex.IndexName == indexdef.IndexName {
-			found = true
-			break
-		}
-	}
-
+	var found bool
+	dropIndex.IndexName, found = resolveIndexName(tableDef.Indexes, string(stmt.Name))
 	if !found {
 		if stmt.IfExists {
 			// An empty index name represents the no-op path for DROP INDEX IF EXISTS.
@@ -4461,7 +4463,7 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 		alter := &tree.AlterTable{
 			Table: stmt.TableName,
 			Options: tree.AlterTableOptions{
-				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: stmt.Name},
+				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: tree.Identifier(dropIndex.IndexName)},
 			},
 		}
 		return buildAlterTable(alter, ctx)
@@ -4739,12 +4741,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 	var refreshCreateSQL bool
 	var detectSqls []string
 	var updateSqls []string
-	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
-	secondaryIndexInfos := make([]*tree.Index, 0)
-	// Index definitions added earlier in this ALTER are visible to duplicate-name
-	// and FULLTEXT/FULLTEXT2 conflict checks, but stay out of tableDef.Indexes
-	// until their hidden tables are actually created by the executor.
-	var addedIdxDefs []*plan.IndexDef
+	// Each clause sees all preceding changes, including pending ADDs. Keep
+	// the original table and individual ADD payloads immutable for execution.
+	indexes := slices.Clone(tableDef.Indexes)
 	for i, option := range stmt.Options {
 		switch opt := option.(type) {
 		case *tree.AlterOptionDrop:
@@ -4763,12 +4762,10 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			switch opt.Typ {
 			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
 				alterTableDrop.Typ = plan.AlterTableDrop_INDEX
-				// check index
-				for _, indexdef := range tableDef.Indexes {
-					if constraintName == indexdef.IndexName {
-						name_not_found = false
-						break
-					}
+				if name, ok := resolveIndexName(indexes, constraintName); ok {
+					alterTableDrop.Name = name
+					name_not_found = false
+					indexes = slices.DeleteFunc(indexes, func(idx *plan.IndexDef) bool { return idx.IndexName == name })
 				}
 			case tree.AlterTableDropForeignKey:
 				alterTableDrop.Typ = plan.AlterTableDrop_FOREIGN_KEY
@@ -4894,7 +4891,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				indexName := def.GetIndexName()
 				constrNames := map[string]bool{}
 				// Check not empty constraint name whether is duplicated.
-				for _, idx := range tableDef.Indexes {
+				for _, idx := range indexes {
 					nameLower := sqlcompat.ToLower(idx.IndexName)
 					constrNames[nameLower] = true
 				}
@@ -4924,6 +4921,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					return nil, err
 				}
 
+				indexes = append(indexes, indexInfo.TableDef.Indexes...)
 				alterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: &plan.AlterTable_Action_AddIndex{
 						AddIndex: &plan.AlterTableAddIndex{
@@ -4949,12 +4947,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				indexName := def.Name
 				constrNames := map[string]bool{}
 				// Check not empty constraint name whether is duplicated.
-				for _, idx := range tableDef.Indexes {
+				for _, idx := range indexes {
 					nameLower := sqlcompat.ToLower(idx.IndexName)
 					constrNames[nameLower] = true
-				}
-				for _, idx := range addedIdxDefs {
-					constrNames[sqlcompat.ToLower(idx.IndexName)] = true
 				}
 
 				if err := checkDuplicateConstraint(
@@ -4973,22 +4968,18 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 				oriPriKeyName := getTablePriKeyName(tableDef.Pkey)
 				indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
-				existed := tableDef.Indexes
-				if len(addedIdxDefs) > 0 {
-					existed = append(append([]*plan.IndexDef{}, tableDef.Indexes...), addedIdxDefs...)
-				}
 				if err := buildFullTextIndexTable(
 					indexInfo,
 					[]*tree.FullTextIndex{def},
 					colMap,
-					existed,
+					indexes,
 					oriPriKeyName,
 					ctx,
 				); err != nil {
 					return nil, err
 				}
-				addedIdxDefs = append(addedIdxDefs, indexInfo.TableDef.Indexes...)
 
+				indexes = append(indexes, indexInfo.TableDef.Indexes...)
 				alterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: &plan.AlterTable_Action_AddIndex{
 						AddIndex: &plan.AlterTableAddIndex{
@@ -5015,7 +5006,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 				constrNames := map[string]bool{}
 				// Check not empty constraint name whether is duplicated.
-				for _, idx := range tableDef.Indexes {
+				for _, idx := range indexes {
 					nameLower := sqlcompat.ToLower(idx.IndexName)
 					constrNames[nameLower] = true
 				}
@@ -5041,7 +5032,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					indexInfo,
 					[]*tree.Index{def},
 					colMap,
-					tableDef.Indexes,
+					indexes,
 					oriPriKeyName,
 					nil,
 					ctx,
@@ -5049,6 +5040,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					return nil, err
 				}
 
+				indexes = append(indexes, indexInfo.TableDef.Indexes...)
 				alterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: &plan.AlterTable_Action_AddIndex{
 						AddIndex: &plan.AlterTableAddIndex{
@@ -5068,21 +5060,22 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				)
 			}
 
-		case *tree.AlterOptionAlterIndex:
-			alterTableIndex := new(plan.AlterTableAlterIndex)
-			constraintName := string(opt.Name)
-			alterTableIndex.IndexName = constraintName
-			alterTableIndex.Visible = opt.Visibility == tree.VISIBLE_TYPE_VISIBLE
-
-			name_not_found := true
-			// check index
-			for _, indexdef := range tableDef.Indexes {
-				if constraintName == indexdef.IndexName {
-					name_not_found = false
-					break
+		case *tree.AlterOptionRenameIndex:
+			rename, err := renameIndex(ctx.GetContext(), tableName, indexes, opt)
+			if err != nil {
+				return nil, err
+			}
+			if rename.OldName != rename.NewName {
+				alterTable.Actions[i] = &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_RenameIndex{RenameIndex: rename},
 				}
 			}
-			if name_not_found {
+		case *tree.AlterOptionAlterIndex:
+			alterTableIndex := new(plan.AlterTableAlterIndex)
+			constraintName, found := resolveIndexName(indexes, string(opt.Name))
+			alterTableIndex.IndexName = constraintName
+			alterTableIndex.Visible = opt.Visibility == tree.VISIBLE_TYPE_VISIBLE
+			if !found {
 				return nil, moerr.NewInternalErrorf(
 					ctx.GetContext(),
 					"Can't ALTER '%s'; check that column/key exists",
@@ -5097,7 +5090,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 		case *tree.AlterOptionAlterReIndex:
 			alterTableReIndex := new(plan.AlterTableAlterReIndex)
-			constraintName := string(opt.Name)
+			constraintName, found := resolveIndexName(indexes, string(opt.Name))
 			alterTableReIndex.IndexName = constraintName
 			// ForceSync (sync vs async rebuild) is the only build-time flag the
 			// plan node carries. The shared index_option_list grammar already
@@ -5107,16 +5100,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			// reading the options straight off the parse tree.
 			alterTableReIndex.ForceSync = opt.ForceSync
 			alterTableReIndex.Merge = opt.Merge
-
-			name_not_found := true
-			// check index
-			for _, indexdef := range tableDef.Indexes {
-				if constraintName == indexdef.IndexName {
-					name_not_found = false
-					break
-				}
-			}
-			if name_not_found {
+			if !found {
 				return nil, moerr.NewInternalErrorf(
 					ctx.GetContext(),
 					"Can't REINDEX '%s'; check that column/key exists",
@@ -5131,7 +5115,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 		case *tree.AlterOptionAlterAutoUpdate:
 			alterTableAutoUpdate := new(plan.AlterTableAlterAutoUpdate)
-			constraintName := string(opt.Name)
+			constraintName, found := resolveIndexName(indexes, string(opt.Name))
 			alterTableAutoUpdate.IndexName = constraintName
 
 			switch opt.KeyType {
@@ -5158,16 +5142,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					opt.KeyType.ToString(),
 				)
 			}
-
-			name_not_found := true
-			// check index
-			for _, indexdef := range tableDef.Indexes {
-				if constraintName == indexdef.IndexName {
-					name_not_found = false
-					break
-				}
-			}
-			if name_not_found {
+			if !found {
 				return nil, moerr.NewInternalErrorf(
 					ctx.GetContext(),
 					"Can't REINDEX '%s'; check that column/key exists",
@@ -5305,7 +5280,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				alterTable.CopyTableDef.Cols,
 				opt.OldColumnName.ColName(),
 			)
-			if col == nil {
+			if col == nil || col.Hidden {
 				return nil, moerr.NewBadFieldError(
 					ctx.GetContext(),
 					opt.OldColumnName.ColNameOrigin(),
@@ -5424,15 +5399,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 				formatTreeNode(stmt.PartitionOption),
 			)
 		}
-	}
-
-	// check Constraint Name (include index/ unique)
-	if err := checkConstraintNames(
-		uniqueIndexInfos,
-		secondaryIndexInfos,
-		ctx.GetContext(),
-	); err != nil {
-		return nil, err
 	}
 
 	// Hints have no executable action. A nil element in the repeated
