@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 )
 
 // CDCStatementBuilder constructs SQL statements for CDC sink operations.
@@ -144,7 +145,7 @@ func NewCDCStatementBuilder(
 		if col.Name == "" {
 			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("column %d has an empty name", i))
 		}
-		if isRowIDCol(col) {
+		if changebatch.IsRowID(col) {
 			continue
 		}
 		srcBatchIdx := batchIdx
@@ -781,6 +782,10 @@ type batchRowIterator struct {
 }
 
 func newBatchRowIterator(bat *batch.Batch, srcIdx []int) *batchRowIterator {
+	// A snapshot always requires an explicit mapping, even when it is empty.
+	if srcIdx == nil {
+		srcIdx = []int{}
+	}
 	return &batchRowIterator{bat: bat, offset: -1, srcIdx: srcIdx}
 }
 
@@ -790,7 +795,7 @@ func (iter *batchRowIterator) Next() bool {
 }
 
 func (iter *batchRowIterator) Row(ctx context.Context, row []any) error {
-	return extractProjectedRowFromEveryVector(ctx, iter.bat, iter.offset, row, iter.srcIdx)
+	return changebatch.ReadRow(ctx, iter.bat, iter.offset, row, iter.srcIdx)
 }
 
 func (iter *batchRowIterator) Close() {}
