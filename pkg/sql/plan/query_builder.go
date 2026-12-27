@@ -2566,9 +2566,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 
 		child := builder.qry.Nodes[node.Children[0]]
-		if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) > 0 {
-			// Refine physical grouping only after publishing the logical output
-			// types. Scan filters address the input slots, before projection.
+		// A key-only group can be replaced by a projection during compilation.
+		// Keep its key type identical to the scan output, including nullability.
+		if len(node.AggList) > 0 && child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) > 0 {
+			// Scan filters address the input slots, before projection.
 			for _, key := range node.GroupBy {
 				col := key.GetCol()
 				if col == nil || key.Typ.NotNullable || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(childProjList) {
