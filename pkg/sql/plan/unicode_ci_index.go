@@ -52,8 +52,8 @@ func (enc uniqueIndexEncoding) markUnicodeCIIndex(idx *IndexDef, key *ColDef) er
 }
 
 // AlterCopyRawUniqueIndexes preserves the physical representation of surviving
-// raw VARCHAR keys. Match the hidden table and column identity, since a name
-// can be reused by DROP/ADD in the same ALTER.
+// raw VARCHAR keys. RENAME changes the logical name and DROP/ADD can reuse
+// it. Match the hidden table and column identity, then record the target name.
 func AlterCopyRawUniqueIndexes(ctx context.Context, source, target *TableDef) map[string]bool {
 	var raw map[string]bool
 	var collations map[string]string
@@ -71,7 +71,7 @@ func AlterCopyRawUniqueIndexes(ctx context.Context, source, target *TableDef) ma
 			continue
 		}
 		for _, idx := range target.GetIndexes() {
-			if idx.IndexTableName != old.IndexTableName || idx.IndexName != old.IndexName ||
+			if idx.IndexTableName != old.IndexTableName ||
 				!idx.Unique || len(idx.Parts) != 1 || idx.IndexAlgoParams != "" {
 				continue
 			}

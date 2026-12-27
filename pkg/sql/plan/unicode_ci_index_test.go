@@ -94,11 +94,14 @@ func TestUnicodeCIIndexShowReplay(t *testing.T) {
 func TestUnicodeCIIndexCopyReplay(t *testing.T) {
 	const ddl = "create table ci_copy (id int primary key, k varchar(40) collate utf8mb4_unicode_ci, unique key uk(k))"
 	for _, tc := range []struct {
-		name string
-		key  types.T
+		name   string
+		key    types.T
+		rename string
 	}{
-		{"legacy", types.T_varchar},
-		{"weighted", types.T_varbinary},
+		{"legacy", types.T_varchar, ""},
+		{"weighted", types.T_varbinary, ""},
+		{"renamed legacy", types.T_varchar, ", rename key uk to uk2"},
+		{"renamed weighted", types.T_varbinary, ", rename key uk to uk2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true)
@@ -109,10 +112,14 @@ func TestUnicodeCIIndexCopyReplay(t *testing.T) {
 				src.TableDef.Indexes[0].IndexAlgoParams = ""
 				src.IndexTables[0].Cols[0].Typ = src.TableDef.Cols[1].Typ
 			}
-			built, err := runOneStmt(mock, t, "alter table ci_copy add column note int default 7, algorithm=copy")
+			built, err := runOneStmt(mock, t, "alter table ci_copy add column note int default 7"+tc.rename+", algorithm=copy")
 			require.NoError(t, err)
 			alter := built.GetDdl().GetAlterTable()
-			require.True(t, alter.Options.SkipIndexesCopy["uk"])
+			if tc.rename == "" {
+				require.True(t, alter.Options.SkipIndexesCopy["uk"])
+			} else {
+				require.Equal(t, "uk2", alter.CopyTableDef.Indexes[0].IndexName)
+			}
 			stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -127,6 +134,7 @@ func TestUnicodeCIIndexCopyReplay(t *testing.T) {
 			require.Equal(t, tc.key == types.T_varchar, hasRawTextKey(dst.TableDef, "k"))
 
 			// A replacement key with the same logical name must be planned as new.
+			alter.CopyTableDef.Indexes[0].IndexName = "uk"
 			alter.CopyTableDef.Indexes[0].IndexTableName = "replacement"
 			require.Empty(t, AlterCopyRawUniqueIndexes(t.Context(), alter.TableDef, alter.CopyTableDef))
 		})
