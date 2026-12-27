@@ -736,6 +736,7 @@ func (c *Controller) AssembleDB(ctx context.Context) (err error) {
 		db.Opts.Fs,
 		db.Wal,
 		db.BGCheckpointRunner,
+		gc2.WithMinActiveSnapshot(db.Opts.MinActiveSnapshot),
 		gc2.WithCanGCCacheSize(db.Opts.GCCfg.CacheSize),
 		gc2.WithMaxMergeCheckpointCount(db.Opts.GCCfg.GCMergeCount),
 		gc2.WithMaxScanCheckpointCount(db.Opts.GCCfg.GCScanCount),

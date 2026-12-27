@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionprune"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -55,6 +56,18 @@ func (preInsert *PreInsert) Prepare(proc *process.Process) (err error) {
 
 	if preInsert.ctr.canFreeVecIdx == nil {
 		preInsert.ctr.canFreeVecIdx = make(map[int]bool)
+	}
+	if preInsert.ValidatePartition {
+		// ADD/DROP PARTITION can change membership after the plan was bound.
+		// Read the same transaction-scoped predicates as the partition writer.
+		meta, err := proc.GetPartitionService().GetPartitionMetadata(proc.Ctx, preInsert.TableDef.TblId, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		if len(meta.Partitions) == 0 {
+			return moerr.NewInternalErrorf(proc.Ctx, "missing partition metadata for table %d", preInsert.TableDef.TblId)
+		}
+		preInsert.ctr.partitions = meta.Partitions
 	}
 	if preInsert.CompPkeyExpr != nil && preInsert.ctr.compPkExecutor == nil {
 		preInsert.ctr.compPkExecutor, err = colexec.NewExpressionExecutor(proc, preInsert.CompPkeyExpr)
@@ -278,6 +291,11 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 
 	if err = preInsert.constructHiddenColBuf(proc, bat, first); err != nil {
 		return result, err
+	}
+	if preInsert.ValidatePartition {
+		if err = partitionprune.Validate(proc, preInsert.ctr.buf, preInsert.ctr.partitions); err != nil {
+			return result, err
+		}
 	}
 
 	result.Batch = preInsert.ctr.buf

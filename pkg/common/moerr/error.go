@@ -1553,6 +1553,34 @@ func NewNotLeaseHolder(ctx context.Context, holderId uint64) *Error {
 	return newError(ctx, ErrNotLeaseHolder, holderId)
 }
 
+// NewShowCreateNotFound preserves the invalid-input classification while
+// returning the specific MySQL diagnostic for an absent routine or account.
+func NewShowCreateNotFound(ctx context.Context, code uint16, object string) *Error {
+	var kind string
+	switch code {
+	case ER_SP_DOES_NOT_EXIST:
+		kind = "PROCEDURE"
+	case ER_CANNOT_USER:
+		kind = "SHOW CREATE USER"
+	default:
+		return NewInvalidArg(ctx, "SHOW CREATE error code", code)
+	}
+	return newShowCreateDiagnostic(ctx, code, kind, object)
+}
+
+// NewShowCreateUserDenied reports denial before testing for account existence.
+func NewShowCreateUserDenied(ctx context.Context, user, host string) *Error {
+	return newShowCreateDiagnostic(ctx, ER_DBACCESS_DENIED_ERROR, user, host, "mysql")
+}
+
+func newShowCreateDiagnostic(ctx context.Context, code uint16, args ...any) *Error {
+	item := MysqlErrorMsgRefer[code]
+	msg := fmt.Sprintf(item.ErrorMsgOrFormat, args...)
+	err := NewInvalidInput(ctx, msg)
+	err.mysqlCode, err.sqlState, err.message = code, item.SqlStates[0], msg
+	return err
+}
+
 func NewNoSuchTable(ctx context.Context, db, tbl string) *Error {
 	noReportCtx := errutil.ContextWithNoReport(ctx, true)
 	return newError(noReportCtx, ErrNoSuchTable, db, tbl)

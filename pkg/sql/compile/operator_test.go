@@ -337,13 +337,15 @@ func TestDupOperatorMultiUpdateCountDeleteAffectRows(t *testing.T) {
 	}
 }
 
-func TestDupOperatorPreInsertRejectZeroTemporal(t *testing.T) {
+func TestDupOperatorPreInsertPolicies(t *testing.T) {
 	op := preinsert.NewArgument()
 	op.RejectZeroTemporal = true
+	op.ValidatePartition = true
 	op.PreservedAutoCols = []string{"a", "c"}
 	result := dupOperator(op, 0, 1)
 	require.NotNil(t, result)
 	require.True(t, result.(*preinsert.PreInsert).RejectZeroTemporal)
+	require.True(t, result.(*preinsert.PreInsert).ValidatePartition)
 	require.Equal(t, op.PreservedAutoCols, result.(*preinsert.PreInsert).PreservedAutoCols)
 }
 

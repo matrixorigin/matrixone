@@ -58,6 +58,8 @@ func applyRemapDbByStatement(ctx context.Context, stmts []tree.Statement, remaps
 
 func remapDbInStmt(stmt tree.Statement, remap map[string]string) {
 	switch s := stmt.(type) {
+	case *tree.ShowCreateProcedure:
+		remapObjectName(s.Name, remap)
 	case *tree.Select:
 		remapDbInSelect(s, remap)
 	case *tree.ParenSelect:

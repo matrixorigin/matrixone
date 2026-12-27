@@ -150,14 +150,15 @@ func DeepCopyPreInsertCtx(ctx *plan.PreInsertCtx) *plan.PreInsertCtx {
 		return nil
 	}
 	newCtx := &plan.PreInsertCtx{
-		Ref:           DeepCopyObjectRef(ctx.Ref),
-		TableDef:      DeepCopyTableDef(ctx.TableDef, true),
-		HasAutoCol:    ctx.HasAutoCol,
-		ColOffset:     ctx.ColOffset,
-		CompPkeyExpr:  DeepCopyExpr(ctx.CompPkeyExpr),
-		ClusterByExpr: DeepCopyExpr(ctx.ClusterByExpr),
-		IsOldUpdate:   ctx.IsOldUpdate,
-		IsNewUpdate:   ctx.IsNewUpdate,
+		Ref:               DeepCopyObjectRef(ctx.Ref),
+		TableDef:          DeepCopyTableDef(ctx.TableDef, true),
+		HasAutoCol:        ctx.HasAutoCol,
+		ColOffset:         ctx.ColOffset,
+		CompPkeyExpr:      DeepCopyExpr(ctx.CompPkeyExpr),
+		ClusterByExpr:     DeepCopyExpr(ctx.ClusterByExpr),
+		IsOldUpdate:       ctx.IsOldUpdate,
+		IsNewUpdate:       ctx.IsNewUpdate,
+		ValidatePartition: ctx.ValidatePartition,
 	}
 
 	return newCtx
@@ -184,7 +185,7 @@ func DeepCopyUpdateUniqueCtx(ctx *plan.UpdateUniqueCtx) *plan.UpdateUniqueCtx {
 	if ctx == nil {
 		return nil
 	}
-	return &plan.UpdateUniqueCtx{RowId: ctx.RowId, Active: ctx.Active, Keys: slices.Clone(ctx.Keys), Values: slices.Clone(ctx.Values), Checks: slices.Clone(ctx.Checks)}
+	return &plan.UpdateUniqueCtx{RowId: ctx.RowId, Active: ctx.Active, KeepLast: ctx.KeepLast, MatchStart: ctx.MatchStart, Keys: slices.Clone(ctx.Keys), Values: slices.Clone(ctx.Values), Checks: slices.Clone(ctx.Checks)}
 }
 
 func DeepCopyUpdateCountCtx(ctx *plan.UpdateCountCtx) *plan.UpdateCountCtx {

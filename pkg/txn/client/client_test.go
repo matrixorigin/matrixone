@@ -317,7 +317,7 @@ func TestNewWithSnapshotWaitsForLocalLogtail(t *testing.T) {
 				newTestTxnSender(),
 				WithTimestampWaiter(tt.waiter),
 			)
-			op, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
+			op, release, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
 				Txn: txn.TxnMeta{
 					ID:         []byte("remote-txn"),
 					SnapshotTS: tt.snapshotTS,
@@ -331,6 +331,11 @@ func TestNewWithSnapshotWaitsForLocalLogtail(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, op)
 			}
+			if err == nil {
+				require.Equal(t, tt.snapshotTS, c.MinTimestamp())
+				release()
+			}
+			require.True(t, c.MinTimestamp().IsEmpty())
 			require.Equal(t, tt.wantCalls, tt.waiter.called)
 			if tt.wantCalls > 0 {
 				require.Equal(t, tt.snapshotTS.Prev(), tt.waiter.got)
@@ -346,7 +351,7 @@ func TestNewWithSnapshotWithoutTimestampWaiter(t *testing.T) {
 	runtime.SetupServiceBasedRuntime("", rt)
 
 	c := NewTxnClient("", newTestTxnSender())
-	op, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
+	op, release, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
 		Txn: txn.TxnMeta{
 			ID:         []byte("remote-txn"),
 			SnapshotTS: timestamp.Timestamp{PhysicalTime: 100},
@@ -354,6 +359,14 @@ func TestNewWithSnapshotWithoutTimestampWaiter(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, op)
+	ts := op.SnapshotTS()
+	_, other, err := c.NewWithSnapshot(t.Context(), txn.CNTxnSnapshot{Txn: op.Txn()})
+	require.NoError(t, err)
+	release()
+	release()
+	require.Equal(t, ts, c.MinTimestamp())
+	other()
+	require.True(t, c.MinTimestamp().IsEmpty())
 }
 
 func TestNewWithSnapshotPropagatesContextCancellation(t *testing.T) {
@@ -366,7 +379,7 @@ func TestNewWithSnapshotPropagatesContextCancellation(t *testing.T) {
 	c := NewTxnClient("", newTestTxnSender(), WithTimestampWaiter(waiter))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	op, err := c.NewWithSnapshot(ctx, txn.CNTxnSnapshot{
+	op, _, err := c.NewWithSnapshot(ctx, txn.CNTxnSnapshot{
 		Txn: txn.TxnMeta{
 			ID:         []byte("remote-txn"),
 			SnapshotTS: timestamp.Timestamp{PhysicalTime: 100},
@@ -375,6 +388,7 @@ func TestNewWithSnapshotPropagatesContextCancellation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, op)
 	require.Equal(t, 1, waiter.called)
+	require.True(t, c.MinTimestamp().IsEmpty())
 }
 
 func TestNewWithSnapshotRejectsSuccessSelectedBeforeClientClose(t *testing.T) {
@@ -398,7 +412,7 @@ func TestNewWithSnapshotRejectsSuccessSelectedBeforeClientClose(t *testing.T) {
 	}()
 	resultC := make(chan txnCreateResult, 1)
 	go func() {
-		op, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
+		op, _, err := c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{
 			Txn: txn.TxnMeta{
 				ID:         []byte("remote-txn"),
 				SnapshotTS: timestamp.Timestamp{PhysicalTime: 100},
@@ -506,8 +520,10 @@ func TestWaitActiveQueueClearsRemovedSlots(t *testing.T) {
 	require.Nil(t, c.mu.waitActiveTxns[:cap(c.mu.waitActiveTxns)][1])
 }
 
-func TestClaimWaitActiveOpsSkipsCanceledAndPreservesFIFO(t *testing.T) {
-	client := &txnClient{}
+func TestPromoteWaitersSkipsCanceledAndPreservesFIFO(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	client := &txnClient{maxActiveTxn: 2}
+	client.adjust()
 	newWaiting := func(id string) *txnOperator {
 		op := &txnOperator{}
 		op.reset.txnID = []byte(id)
@@ -523,19 +539,28 @@ func TestClaimWaitActiveOpsSkipsCanceledAndPreservesFIFO(t *testing.T) {
 	require.ErrorIs(t, secondCanceled.reset.waiter.abort(context.Canceled), context.Canceled)
 
 	client.mu.Lock()
-	client.mu.waitActiveTxns = make([]*txnOperator, 5, 8)
-	copy(client.mu.waitActiveTxns, []*txnOperator{
-		firstCanceled, first, secondCanceled, second, third,
-	})
-	claimed := client.claimWaitActiveOpsLocked(2)
-	client.mu.Unlock()
+	defer client.mu.Unlock()
+	queue := []*txnOperator{firstCanceled, first, secondCanceled, second, third}
+	client.mu.waitActiveTxns = queue
+	client.mu.users = 2
 
-	require.Equal(t, []*txnOperator{first, second}, claimed)
+	client.releaseUserTxnLocked()
+	require.Equal(t, 2, client.mu.users)
+	require.Equal(t, []*txnOperator{secondCanceled, second, third}, client.mu.waitActiveTxns)
+	active, ok := client.getActiveTxn("first")
+	require.True(t, ok)
+	require.Same(t, first, active)
+
+	client.releaseUserTxnLocked()
+	require.Equal(t, 2, client.mu.users)
 	require.Equal(t, []*txnOperator{third}, client.mu.waitActiveTxns)
-	require.Nil(t, client.mu.waitActiveTxns[:cap(client.mu.waitActiveTxns)][1])
-	require.Nil(t, client.mu.waitActiveTxns[:cap(client.mu.waitActiveTxns)][2])
-	require.Nil(t, client.mu.waitActiveTxns[:cap(client.mu.waitActiveTxns)][3])
-	require.Nil(t, client.mu.waitActiveTxns[:cap(client.mu.waitActiveTxns)][4])
+	active, ok = client.getActiveTxn("second")
+	require.True(t, ok)
+	require.Same(t, second, active)
+	require.Equal(t, int64(2), client.atomic.activeTxnCount.Load())
+	for _, op := range queue[:4] {
+		require.Nil(t, op)
+	}
 }
 
 func TestNewTxnAndReset(t *testing.T) {
@@ -2045,48 +2070,54 @@ func TestCloseCancelsWaitLogTailAppliedAt(t *testing.T) {
 	)
 }
 
+// queueUserTxn returns once the snapshot has been assigned and New is
+// waiting for a slot. The caller owns cancellation and the result.
+func queueUserTxn(
+	t *testing.T, ctx context.Context, c TxnClient, at timestamp.Timestamp, isolation txn.TxnIsolation,
+) <-chan txnCreateResult {
+	t.Helper()
+	queued := make(chan struct{})
+	result := make(chan txnCreateResult, 1)
+	go func() {
+		op, err := c.New(ctx, at, WithUserTxn(), WithTxnIsolation(isolation),
+			WithWaitActiveHandle(func() { close(queued) }))
+		result <- txnCreateResult{op: op, err: err}
+	}()
+	select {
+	case <-queued:
+	case early := <-result:
+		t.Fatalf("New returned before waiting for a slot: %v", early.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return result
+}
+
 func TestCanceledMaxActiveWaitRemovesQueueEntry(t *testing.T) {
-	RunTxnTests(
-		func(tc TxnClient, _ rpc.TxnSender) {
-			_, err := tc.New(context.Background(), timestamp.Timestamp{}, WithUserTxn())
-			require.NoError(t, err)
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		holder, err := c.New(ctx, timestamp.Timestamp{PhysicalTime: 10}, WithUserTxn())
+		require.NoError(t, err)
+		defer holder.Rollback(ctx)
 
-			client := tc.(*txnClient)
-			op := newTxnOperator(
-				client.sid,
-				client.clock,
-				client.sender,
-				client.newTxnMeta(),
-				client.getTxnOptions([]TxnOption{WithUserTxn()})...)
-			waitCtx, cancel := context.WithCancel(context.Background())
-			errC := make(chan error, 1)
-			go func() {
-				_, err := client.doCreateTxn(waitCtx, op, timestamp.Timestamp{})
-				errC <- err
-			}()
+		at := timestamp.Timestamp{PhysicalTime: 20}
+		waitCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		result := queueUserTxn(t, waitCtx, c, at, txn.TxnIsolation_SI)
+		require.NoError(t, holder.UpdateSnapshot(ctx, at.Next()))
+		require.Equal(t, at.Next(), c.MinTimestamp())
 
-			require.Eventually(t, func() bool {
-				client.mu.RLock()
-				defer client.mu.RUnlock()
-				return len(client.mu.waitActiveTxns) == 1
-			}, time.Second, time.Millisecond)
-			cancel()
-
-			select {
-			case err = <-errC:
-			case <-time.After(time.Second):
-				t.Fatal("canceled max-active New did not return")
-			}
-			require.ErrorIs(t, err, context.Canceled)
-
-			require.Eventually(t, func() bool {
-				client.mu.RLock()
-				defer client.mu.RUnlock()
-				return len(client.mu.waitActiveTxns) == 0
-			}, time.Second, time.Millisecond)
-		},
-		WithMaxActiveTxn(1),
-	)
+		stop()
+		select {
+		case created := <-result:
+			require.ErrorIs(t, created.err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.Empty(t, c.GetState().WaitActiveTxns)
+		require.Equal(t, holder.SnapshotTS(), c.MinTimestamp())
+	}, WithMaxActiveTxn(1), WithTimestampWaiter(immediateTimestampWaiter{}), WithEnableSacrificingFreshness())
 }
 
 func TestCanceledMaxActivePromotionReleasesOwnership(t *testing.T) {
@@ -2579,7 +2610,7 @@ func TestClosedClientRejectsNewAndSnapshot(t *testing.T) {
 
 	_, err := c.New(context.Background(), timestamp.Timestamp{})
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrClientClosed))
-	_, err = c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{})
+	_, _, err = c.NewWithSnapshot(context.Background(), txn.CNTxnSnapshot{})
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrClientClosed))
 }
 
@@ -2836,4 +2867,152 @@ func TestReadSnapshotCloseCancelsVisibilityWait(t *testing.T) {
 			}, WithTimestampWaiter(waiter), WithEnableSacrificingFreshness())
 		})
 	}
+}
+
+func TestMinTimestampSkipsUnassignedReaders(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	c := &txnClient{}
+	c.adjust()
+	// Shards are scanned in order. Put an unassigned operator after both
+	// admitted readers, so a zero timestamp cannot mask the minimum.
+	for i, ts := range []int64{20, 10, 0} {
+		op := &txnOperator{}
+		op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: ts})
+		c.activeTxns[i].txns["reader"] = op
+	}
+	require.Equal(t, timestamp.Timestamp{PhysicalTime: 10}, c.MinTimestamp())
+	for i := range 2 {
+		delete(c.activeTxns[i].txns, "reader")
+	}
+	require.True(t, c.MinTimestamp().IsEmpty())
+}
+
+func TestMinTimestampDuringSnapshotUpdate(t *testing.T) {
+	waiter := &selectedSuccessTimestampWaiter{
+		entered: make(chan struct{}), notify: make(chan struct{}),
+		selected: make(chan struct{}), release: make(chan struct{}),
+	}
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		initial := timestamp.Timestamp{PhysicalTime: 20, LogicalTime: 7}
+		op, err := c.New(ctx, timestamp.Timestamp{}, WithSkipPushClientReady(), WithSnapshotTS(initial))
+		require.NoError(t, err)
+		release := sync.OnceFunc(func() { close(waiter.release) })
+		defer release()
+		next := initial.Next()
+		updated := make(chan error, 1)
+		go func() { updated <- op.UpdateSnapshot(ctx, next) }()
+		waiter.NotifyLatestCommitTS(next)
+		select {
+		case <-waiter.selected:
+		case <-ctx.Done():
+			t.Fatal("snapshot update did not reach the waiter")
+		}
+		// The waiter holds the operator lock. Polling must return the old
+		// snapshot until UpdateSnapshot installs the new one.
+		minimum := make(chan timestamp.Timestamp, 1)
+		go func() { minimum <- c.MinTimestamp() }()
+		select {
+		case ts := <-minimum:
+			require.Equal(t, initial, ts)
+		case <-ctx.Done():
+			t.Fatal("GC waited for logtail application")
+		}
+		release()
+		require.NoError(t, <-updated)
+		require.Equal(t, next, c.MinTimestamp())
+		require.NoError(t, op.Rollback(ctx))
+		require.True(t, c.MinTimestamp().IsEmpty())
+	}, WithTimestampWaiter(waiter))
+}
+
+func TestQueuedSnapshotFirstRead(t *testing.T) {
+	for _, isolation := range []txn.TxnIsolation{txn.TxnIsolation_SI, txn.TxnIsolation_RC} {
+		t.Run(isolation.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			waiter := NewTimestampWaiter(runtime.DefaultRuntime().Logger())
+			defer waiter.Close()
+			RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+				start := timestamp.Timestamp{PhysicalTime: 10}
+				waiter.NotifyLatestCommitTS(start)
+				holder, err := c.New(ctx, start, WithUserTxn(), WithTxnIsolation(txn.TxnIsolation_RC))
+				require.NoError(t, err)
+				releaseSlot := sync.OnceFunc(func() { require.NoError(t, holder.Rollback(ctx)) })
+				defer releaseSlot()
+
+				at := timestamp.Timestamp{PhysicalTime: 20}
+				waiter.NotifyLatestCommitTS(at)
+				result := queueUserTxn(t, ctx, c, at, isolation)
+
+				// An RC statement releases the only older snapshot. GC may only
+				// fence the checkpoint if no reader still needs it.
+				latest := timestamp.Timestamp{PhysicalTime: 40}
+				waiter.NotifyLatestCommitTS(latest)
+				require.NoError(t, holder.UpdateSnapshot(ctx, latest))
+				checkpoint := timestamp.Timestamp{PhysicalTime: 30}
+				minimum := c.MinTimestamp()
+				if minimum.IsEmpty() || minimum.Greater(checkpoint) {
+					c.FenceRemoteSnapshots(checkpoint)
+				}
+				releaseSlot()
+				var op TxnOperator
+				select {
+				case created := <-result:
+					require.NoError(t, created.err)
+					op = created.op
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				defer op.Rollback(ctx)
+				require.Equal(t, at.Next(), op.SnapshotTS())
+				require.Equal(t, at.Next(), c.MinTimestamp())
+
+				// RC refreshes at statement start. SI retains its admission snapshot.
+				want := at.Next()
+				if isolation == txn.TxnIsolation_RC {
+					require.NoError(t, op.UpdateSnapshot(ctx, timestamp.Timestamp{}))
+					want = latest.Next()
+				}
+				snapshot, err := op.Snapshot()
+				require.NoError(t, err)
+				remote, release, err := c.NewWithSnapshot(ctx, snapshot)
+				require.NoError(t, err)
+				defer release()
+				res, err := remote.Read(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+				require.NoError(t, err)
+				defer res.Release()
+				require.Len(t, res.Responses, 1)
+				require.Equal(t, want, res.Responses[0].Txn.SnapshotTS)
+				require.Equal(t, at.Next(), minimum)
+			}, WithMaxActiveTxn(1), WithTimestampWaiter(waiter), WithEnableSacrificingFreshness())
+		})
+	}
+}
+
+func TestGCRemoteCutoffSerializesMirrorAdmission(t *testing.T) {
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ts := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 1}
+		snap := txn.CNTxnSnapshot{Txn: txn.TxnMeta{ID: []byte("remote"), SnapshotTS: ts}}
+		// The caller must retain its pin even though the clock moves forward.
+		_, done, err := c.NewWithSnapshot(t.Context(), snap)
+		require.NoError(t, err)
+		require.Equal(t, ts, c.FenceRemoteSnapshots(ts))
+		require.Equal(t, ts, c.FenceRemoteSnapshots(ts.Prev()))
+		require.Equal(t, ts, c.MinTimestamp())
+		// A delayed fragment of the same transaction cannot open a table.
+		_, release, err := c.NewWithSnapshot(t.Context(), snap)
+		require.ErrorContains(t, err, "GC admission cutoff")
+		require.Nil(t, release)
+		require.Equal(t, ts, c.MinTimestamp())
+		done()
+		require.True(t, c.MinTimestamp().IsEmpty())
+		snap.Txn.SnapshotTS = ts.Next()
+		_, release, err = c.NewWithSnapshot(t.Context(), snap)
+		require.NoError(t, err)
+		require.Equal(t, ts.Next(), c.MinTimestamp())
+		release()
+		require.True(t, c.MinTimestamp().IsEmpty())
+	}, WithTimestampWaiter(&snapshotTimestampWaiter{}))
 }
