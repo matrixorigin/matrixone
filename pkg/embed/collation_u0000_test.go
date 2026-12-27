@@ -2535,6 +2535,112 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 
 							exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
 						})
+
+						// R26 dual-review wire closures: multi-layer weak binary projection (H1),
+						// user variable & PREPARE scalar param coercibility (Neon H1 + Astra H2),
+						// b-on-left nested set-op 1267 symmetry (H3), and scalar binary tiebreaker (H4).
+						t.Run("R26_dual_review_like_wire", func(t *testing.T) {
+							queryIntTuple := func(q string, n int) []int {
+								t.Helper()
+								rows, qErr := conn.QueryContext(ctx, q)
+								require.NoError(t, qErr, q)
+								defer rows.Close()
+								require.True(t, rows.Next(), q)
+								vals := make([]int, n)
+								ptrs := make([]any, n)
+								for i := range vals {
+									ptrs[i] = &vals[i]
+								}
+								require.NoError(t, rows.Scan(ptrs...), q)
+								require.False(t, rows.Next(), q)
+								require.NoError(t, rows.Err(), q)
+								return vals
+							}
+
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+							exec("CREATE TABLE r26_ai (" +
+								"id INT PRIMARY KEY, " +
+								"p VARCHAR(12), " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+								"b VARCHAR(12) COLLATE utf8mb4_bin, " +
+								"u VARCHAR(12) COLLATE utf8mb4_unicode_ci" +
+								") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("INSERT INTO r26_ai VALUES (1, 'A', 'A', 'a', 'a')")
+
+							// 1. Astra R26-H1: Weak binary CONCAT(0x61,'') stays weak across multi-layer projections.
+							require.Equal(t, []int{1, 1, 1, 1, 0, 0}, queryIntTuple(
+								"SELECT v LIKE CONCAT(0x61, ''), "+
+									"v LIKE (SELECT CONCAT(0x61, '')), "+
+									"v LIKE (SELECT x FROM (SELECT CONCAT(0x61, '') AS x) d), "+
+									"(SELECT x FROM (SELECT CONCAT(0x61, '') AS x) d) LIKE v, "+
+									"v LIKE (SELECT x FROM (SELECT b AS x FROM r26_ai WHERE id = 1) d), "+
+									"v LIKE (SELECT x FROM (SELECT CAST(0x61 AS BINARY) AS x) d) "+
+									"FROM r26_ai", 6))
+							for _, invalidQ := range []string{
+								"SELECT v LIKE (SELECT x FROM (SELECT CONCAT(0xff, '') AS x) d) FROM r26_ai",
+								"SELECT v LIKE (SELECT x FROM (SELECT 0xff AS x) d) FROM r26_ai",
+							} {
+								utf8NestedErr := queryExpectErr(t, invalidQ)
+								require.Contains(t, utf8NestedErr.Error(), "Cannot convert string", invalidQ)
+							}
+
+							// 2. Neon R26-H1 + Astra R26-H2: Plain coercible user var, utf8mb4_bin user var, PREPARE general_ci var conflict, & scalar ? params.
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("SET @r26_s = 'a'")
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+							require.Equal(t, []int{1, 1, 1, 1}, queryIntTuple(
+								"SELECT v LIKE (SELECT @r26_s), (SELECT @r26_s) LIKE v, CONCAT(v, (SELECT @r26_s)) LIKE 'aa', p LIKE (SELECT @r26_s) FROM r26_ai", 4))
+							exec("SET @r26_bin_s = 'a'")
+							require.Equal(t, []int{0, 0, 0}, queryIntTuple(
+								"SELECT v LIKE (SELECT @r26_bin_s), (SELECT @r26_bin_s) LIKE v, CONCAT(v, (SELECT @r26_bin_s)) LIKE 'aa' FROM r26_ai", 3))
+
+							exec("SET @r26_gen = 'A' COLLATE utf8mb4_general_ci")
+							directUVErr := queryExpectErr(t, "SELECT v LIKE (SELECT @r26_gen) FROM r26_ai")
+							require.Contains(t, directUVErr.Error(), "Illegal mix of collations")
+							_, prepUVErr := conn.ExecContext(ctx, "PREPARE r26_uv FROM 'SELECT v LIKE (SELECT @r26_gen) FROM r26_ai'")
+							require.Error(t, prepUVErr)
+							require.Contains(t, prepUVErr.Error(), "Illegal mix of collations")
+
+							exec("PREPARE r26_p FROM 'SELECT CONCAT(v, ?) LIKE ''aa'', CONCAT(v, (SELECT ?)) LIKE ''aa'' FROM r26_ai'")
+							require.Equal(t, []int{1, 1}, queryIntTuple("EXECUTE r26_p USING @r26_s, @r26_s", 2))
+							exec("DEALLOCATE PREPARE r26_p")
+
+							// 3. Astra R26-H3: b on the left preserves inner nested set-op 1267 conflict.
+							for _, q := range []string{
+								"SELECT d.s FROM r26_ai a CROSS JOIN (SELECT b AS s FROM r26_ai UNION ALL SELECT i.s FROM (SELECT p AS s FROM r26_ai UNION ALL SELECT LOWER(u) FROM r26_ai) i) d WHERE a.v LIKE d.s",
+								"SELECT d.s FROM r26_ai a CROSS JOIN (SELECT b AS s FROM r26_ai UNION ALL (SELECT p AS s FROM r26_ai UNION ALL SELECT LOWER(u) FROM r26_ai)) d WHERE a.v LIKE d.s",
+							} {
+								bLeftErr := queryExpectErr(t, q)
+								require.Contains(t, bLeftErr.Error(), "Illegal mix of collations", q)
+							}
+							require.Equal(t, []string{"A"}, queryStringList(t,
+								"SELECT d.s FROM r26_ai a CROSS JOIN (SELECT b AS s FROM r26_ai UNION ALL SELECT p FROM r26_ai UNION ALL SELECT LOWER(u) FROM r26_ai) d WHERE a.v LIKE d.s"))
+
+							// 4. Astra R26-H4: Single-level CONCAT & flat UNION with scalar binary tiebreaker succeed; nested CONCAT keeps 1267.
+							require.Equal(t, []int{0, 0, 0}, queryIntTuple(
+								"SELECT CONCAT(v, u, b) LIKE 'aaa', CONCAT(v, u, (SELECT b FROM r26_ai WHERE id = 1)) LIKE 'aaa', 'aaa' LIKE CONCAT(v, u, (SELECT b FROM r26_ai WHERE id = 1)) FROM r26_ai", 3))
+							require.Equal(t, 0, queryInt(
+								"SELECT d.x LIKE 'aaa' FROM (SELECT CONCAT(v, u, (SELECT b FROM r26_ai WHERE id = 1)) AS x FROM r26_ai) d"))
+							require.ElementsMatch(t, []int{0, 1, 1}, func() []int {
+								rows, qErr := conn.QueryContext(ctx,
+									"SELECT d.s LIKE 'a' FROM (SELECT v AS s FROM r26_ai UNION ALL SELECT LOWER(u) FROM r26_ai UNION ALL SELECT (SELECT b FROM r26_ai WHERE id = 1)) d")
+								require.NoError(t, qErr)
+								defer rows.Close()
+								var out []int
+								for rows.Next() {
+									var m int
+									require.NoError(t, rows.Scan(&m))
+									out = append(out, m)
+								}
+								require.NoError(t, rows.Err())
+								return out
+							}())
+							nestedConcErr := queryExpectErr(t,
+								"SELECT CONCAT(CONCAT(v, u), (SELECT b FROM r26_ai WHERE id = 1)) LIKE 'aaa' FROM r26_ai")
+							require.Contains(t, nestedConcErr.Error(), "Illegal mix of collations")
+
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+						})
 					})
 				})
 			})

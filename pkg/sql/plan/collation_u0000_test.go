@@ -17,6 +17,7 @@ package plan
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -5553,5 +5554,377 @@ func TestR25DualReviewLikeClosures(t *testing.T) {
 		assertNoPlannerOnlyCollationInPlan(t, pVal)
 		require.Equal(t, []string{"_uca0900_ai_ci_like"}, rootProjectLikeMatchers(pVal))
 		require.GreaterOrEqual(t, countPlanFuncOccurrences(pVal, "cast"), 1, "expected UTF-8 validation cast on weaker binary scalar subquery")
+	})
+}
+
+type mockUserVarValueCompilerCtx struct {
+	*mockUserVarCompilerCtx
+}
+
+func (m *mockUserVarValueCompilerCtx) ResolveUserVariableValueType(name string) (types.Type, vector.PrepareParamKind, uint8, bool, bool, error) {
+	kind, identity, tracked, err := m.ResolveUserVariableType(name)
+	if err != nil {
+		return types.T_any.ToType(), vector.PrepareParamNone, 0, tracked, false, err
+	}
+	return types.T_varchar.ToType(), kind, identity, tracked, false, nil
+}
+
+func TestR26DualReviewLikeClosures(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	registerDDL := func(tableName, ddl string, tblID uint64) *planpb.TableDef {
+		t.Helper()
+		p, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := p.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		td.DbId = 70
+		td.TableType = catalog.SystemOrdinaryRel
+		td.Name2ColIndex = make(map[string]int32, len(td.Cols))
+		for i, col := range td.Cols {
+			if col.Primary {
+				col.Typ.NotNullable = true
+			}
+			td.Name2ColIndex[col.Name] = int32(i)
+		}
+		mock.ctxt.objects[tableName] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: tableName}
+		mock.ctxt.tables[tableName] = td
+		return td
+	}
+
+	likeMatcherInExpr := func(e *planpb.Expr) string {
+		var found string
+		var walk func(*planpb.Expr)
+		walk = func(cur *planpb.Expr) {
+			if cur == nil || found != "" {
+				return
+			}
+			if fn := cur.GetF(); fn != nil {
+				if fn.Func != nil {
+					switch fn.Func.ObjName {
+					case "like", "_uca0900_ai_ci_like":
+						found = fn.Func.ObjName
+						return
+					case "_unicode_ci_like":
+						if len(fn.Args) == 4 && fn.Args[3].GetLit() != nil && fn.Args[3].GetLit().GetBval() {
+							found = "_unicode_ci_like:as_cs"
+						} else {
+							found = "_unicode_ci_like:uni"
+						}
+						return
+					}
+				}
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+		}
+		walk(e)
+		return found
+	}
+
+	rootProjectLikeMatchers := func(p *planpb.Plan) []string {
+		qry := p.GetQuery()
+		if qry == nil {
+			qry = p.GetDcl().GetPrepare().GetPlan().GetQuery()
+		}
+		require.NotNil(t, qry)
+		require.NotEmpty(t, qry.Steps)
+		root := qry.Nodes[qry.Steps[len(qry.Steps)-1]]
+		var out []string
+		for _, proj := range root.ProjectList {
+			out = append(out, likeMatcherInExpr(proj))
+		}
+		return out
+	}
+
+	allLikeMatchers := func(p *planpb.Plan) []string {
+		qry := p.GetQuery()
+		if qry == nil {
+			qry = p.GetDcl().GetPrepare().GetPlan().GetQuery()
+		}
+		var found []string
+		seen := make(map[string]bool)
+		add := func(m string) {
+			if m != "" && !seen[m] {
+				seen[m] = true
+				found = append(found, m)
+			}
+		}
+		for _, n := range qry.GetNodes() {
+			for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.OnList} {
+				for _, e := range list {
+					add(likeMatcherInExpr(e))
+				}
+			}
+			for _, ob := range n.OrderBy {
+				add(likeMatcherInExpr(ob.GetExpr()))
+			}
+		}
+		return found
+	}
+
+	registerDDL("r25_ai",
+		"CREATE TABLE r25_ai ("+
+			"id INT PRIMARY KEY, "+
+			"p VARCHAR(12), "+
+			"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, "+
+			"b VARCHAR(12) COLLATE utf8mb4_bin, "+
+			"u VARCHAR(12) COLLATE utf8mb4_unicode_ci"+
+			") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+		9261)
+
+	// 1. Astra R26-H1: Weak binary constant stays weak across multi-layer projections & derived tables.
+	t.Run("Astra_R26_H1_weak_binary_across_projections", func(t *testing.T) {
+		pWeak, err := buildSingleStmt(mock, t,
+			"SELECT v LIKE CONCAT(0x61, ''), "+
+				"v LIKE (SELECT CONCAT(0x61, '')), "+
+				"v LIKE (SELECT x FROM (SELECT CONCAT(0x61, '') AS x) d), "+
+				"(SELECT x FROM (SELECT CONCAT(0x61, '') AS x) d) LIKE v, "+
+				"v LIKE (SELECT y FROM (SELECT x AS y FROM (SELECT CONCAT(0x61, '') AS x) d1) d2) "+
+				"FROM r25_ai")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pWeak)
+		require.Equal(t,
+			[]string{"_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like"},
+			rootProjectLikeMatchers(pWeak))
+
+		// Invalid UTF-8 across multi-layer projection retains UTF-8 validation cast with a binary-OID input on pattern arg.
+		for _, sql := range []string{
+			"SELECT v LIKE (SELECT x FROM (SELECT CONCAT(0xff, '') AS x) d) FROM r25_ai",
+			"SELECT v LIKE (SELECT x FROM (SELECT 0xff AS x) d) FROM r25_ai",
+		} {
+			pVal, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, pVal)
+			require.Equal(t, []string{"_uca0900_ai_ci_like"}, rootProjectLikeMatchers(pVal), sql)
+			root := pVal.GetQuery().Nodes[pVal.GetQuery().Steps[len(pVal.GetQuery().Steps)-1]]
+			likeFn := root.ProjectList[0].GetF()
+			require.NotNil(t, likeFn, sql)
+			require.Equal(t, "_uca0900_ai_ci_like", likeFn.Func.ObjName, sql)
+			patCast := likeFn.Args[1].GetF()
+			require.NotNil(t, patCast, "expected validating cast on LIKE pattern in %s", sql)
+			require.Equal(t, "cast", patCast.Func.ObjName, sql)
+			require.Equal(t, uint32(types.CharsetUTF8), patCast.Args[1].Typ.EnumEncoding, sql)
+			innerOID := types.T(patCast.Args[0].Typ.Id)
+			require.True(t, innerOID == types.T_blob || innerOID == types.T_varbinary || innerOID == types.T_binary,
+				"expected binary-OID input to UTF-8 cast in %s, got %v", sql, innerOID)
+		}
+
+		// Strong binary controls stay binary across projections.
+		pStrong, err := buildSingleStmt(mock, t,
+			"SELECT v LIKE (SELECT x FROM (SELECT b AS x FROM r25_ai WHERE id = 1) d), "+
+				"v LIKE (SELECT x FROM (SELECT CAST(0x61 AS BINARY) AS x) d) FROM r25_ai")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pStrong)
+		require.Equal(t, []string{"like", "like"}, rootProjectLikeMatchers(pStrong))
+	})
+
+	// 2. Neon R26-H1 + Astra R26-H2: User variable & unknown ? parameter coercibility in direct & PREPARE scalar queries.
+	t.Run("Neon_R26_H1_Astra_R26_H2_user_var_and_param_coercibility", func(t *testing.T) {
+		uvCtx := &mockUserVarValueCompilerCtx{
+			mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+				CompilerContext: mock.CurrentContext(),
+				vars: map[string]struct {
+					kind     vector.PrepareParamKind
+					identity uint8
+				}{
+					"r22_gen": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+					"r26_s":   {kind: vector.PrepareParamNone, identity: 0},
+				},
+			},
+		}
+		buildUV := func(sql string) (*planpb.Plan, error) {
+			stmts, pErr := parsers.Parse(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, pErr, sql)
+			defer stmts[0].Free()
+			return BuildPlan(uvCtx, stmts[0], false)
+		}
+
+		// Plain string user variable @r26_s keeps coercibility 4 across scalar subquery & CONCAT.
+		pPlainVar, err := buildUV(
+			"SELECT v LIKE (SELECT @r26_s), (SELECT @r26_s) LIKE v, CONCAT(v, (SELECT @r26_s)) LIKE 'aa', p LIKE (SELECT @r26_s) FROM r25_ai")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pPlainVar)
+		require.Equal(t,
+			[]string{"_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like"},
+			rootProjectLikeMatchers(pPlainVar))
+
+		// Both direct and PREPARE scalar consumption of @r22_gen (general_ci) against v (0900_ai_ci) raise 1267.
+		for _, sql := range []string{
+			"SELECT v LIKE (SELECT @r22_gen) FROM r25_ai",
+			"PREPARE r26_uv FROM 'SELECT v LIKE (SELECT @r22_gen) FROM r25_ai'",
+			"PREPARE r26_uv2 FROM 'SELECT v LIKE (SELECT x FROM (SELECT @r22_gen AS x) d) FROM r25_ai'",
+			"PREPARE r26_uv_rev FROM 'SELECT (SELECT @r22_gen) LIKE v FROM r25_ai'",
+		} {
+			_, uvErr := buildUV(sql)
+			require.Error(t, uvErr, sql)
+			require.Contains(t, uvErr.Error(), "Illegal mix of collations", sql)
+		}
+
+		// Explicit COLLATE on PREPARE scalar variable still overrides cleanly.
+		pPrepOv, err := buildUV("PREPARE r26_uv_ov FROM 'SELECT v LIKE ((SELECT @r22_gen) COLLATE utf8mb4_0900_ai_ci) FROM r25_ai'")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pPrepOv)
+		require.Equal(t, []string{"_uca0900_ai_ci_like"}, rootProjectLikeMatchers(pPrepOv))
+
+		// Unknown ? parameters stay unknown across transparent scalar/derived projections.
+		pParam, err := buildUV(
+			"PREPARE r26_p FROM 'SELECT CONCAT(v, ?) LIKE ''aa'', CONCAT(v, (SELECT ?)) LIKE ''aa'', ''aa'' LIKE CONCAT(v, (SELECT ?)), CONCAT(v, (SELECT x FROM (SELECT ? AS x) d)) LIKE ''aa'' FROM r25_ai'")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pParam)
+		require.Equal(t,
+			[]string{"_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like"},
+			rootProjectLikeMatchers(pParam))
+	})
+
+	// 3. Astra R26-H3: Nested set-op conflict is preserved symmetrically even when b (Scale=1) is on the left.
+	t.Run("Astra_R26_H3_nested_set_op_b_on_left_preserves_inner_1267", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT b AS s FROM r25_ai UNION ALL SELECT i.s FROM (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) i) d WHERE a.v LIKE d.s",
+			"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT i.s FROM (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) i UNION ALL SELECT b FROM r25_ai) d WHERE a.v LIKE d.s",
+			"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT b AS s FROM r25_ai UNION ALL (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai)) d WHERE a.v LIKE d.s",
+			"SELECT d.s FROM r25_ai a CROSS JOIN ((SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) UNION ALL SELECT b FROM r25_ai) d WHERE a.v LIKE d.s",
+			"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT b AS s FROM r25_ai INTERSECT SELECT i.s FROM (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) i) d WHERE a.v LIKE d.s",
+			"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT b AS s FROM r25_ai EXCEPT SELECT i.s FROM (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) i) d WHERE a.v LIKE d.s",
+		} {
+			_, err := buildSingleStmt(mock, t, sql)
+			require.Error(t, err, sql)
+			require.Contains(t, err.Error(), "Illegal mix of collations", sql)
+		}
+
+		// Flat 3-branch set-op with b on the left still lets b break the same-level tie.
+		pFlat, err := buildSingleStmt(mock, t,
+			"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT b AS s FROM r25_ai UNION ALL SELECT p FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) d WHERE a.v LIKE d.s")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pFlat)
+		require.Equal(t, []string{"like"}, allLikeMatchers(pFlat))
+
+		// Explicit rank-0 COLLATE on outer d.s still overrides.
+		pExp, err := buildSingleStmt(mock, t,
+			"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT b AS s FROM r25_ai UNION ALL SELECT i.s FROM (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) i) d WHERE a.v LIKE (d.s COLLATE utf8mb4_0900_ai_ci)")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pExp)
+		require.Equal(t, []string{"_uca0900_ai_ci_like"}, allLikeMatchers(pExp))
+	})
+
+	// 4. Astra R26-H4: Single-level functions & flat set-ops resolve scalar binary tiebreakers before synthesizing 1267.
+	t.Run("Astra_R26_H4_deferred_conflict_with_scalar_binary_tiebreaker", func(t *testing.T) {
+		pConc, err := buildSingleStmt(mock, t,
+			"SELECT CONCAT(v, u, b) LIKE 'aaa', "+
+				"CONCAT(v, u, (SELECT b FROM r25_ai WHERE id = 1)) LIKE 'aaa', "+
+				"'aaa' LIKE CONCAT(v, u, (SELECT b FROM r25_ai WHERE id = 1)), "+
+				"CONCAT((SELECT b FROM r25_ai WHERE id = 1), v, u) LIKE 'aaa', "+
+				"COALESCE(v, u, (SELECT b FROM r25_ai WHERE id = 1)) LIKE 'a', "+
+				"CASE WHEN id = 1 THEN v WHEN id = 2 THEN u ELSE (SELECT b FROM r25_ai WHERE id = 1) END LIKE 'a' "+
+				"FROM r25_ai")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pConc)
+		require.Equal(t, []string{"like", "like", "like", "like", "like", "like"}, rootProjectLikeMatchers(pConc))
+
+		// Derived projection wrapping deferred CONCAT(v, u, (SELECT b ...)) and CONCAT((SELECT b ...), '') preserves strong binary rank 2.
+		pDerH4, err := buildSingleStmt(mock, t,
+			"SELECT d.x LIKE 'aaa' FROM (SELECT CONCAT(v, u, (SELECT b FROM r25_ai WHERE id = 1)) AS x FROM r25_ai) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pDerH4)
+		require.Equal(t, []string{"like"}, rootProjectLikeMatchers(pDerH4))
+
+		pDerBin, err := buildSingleStmt(mock, t,
+			"SELECT v LIKE d.x FROM r25_ai CROSS JOIN (SELECT CONCAT((SELECT b FROM r25_ai WHERE id = 1), '') AS x) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pDerBin)
+		require.Equal(t, []string{"like"}, rootProjectLikeMatchers(pDerBin))
+
+		// Flat 3-branch UNION ALL with scalar binary tiebreaker in every position.
+		for _, sql := range []string{
+			"SELECT d.s LIKE 'a' FROM (SELECT v AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai UNION ALL SELECT (SELECT b FROM r25_ai WHERE id = 1)) d",
+			"SELECT d.s LIKE 'a' FROM (SELECT (SELECT b FROM r25_ai WHERE id = 1) AS s UNION ALL SELECT v FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) d",
+			"SELECT d.s LIKE 'a' FROM (SELECT v AS s FROM r25_ai UNION ALL SELECT (SELECT b FROM r25_ai WHERE id = 1) UNION ALL SELECT LOWER(u) FROM r25_ai) d",
+		} {
+			pU, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, pU)
+			require.Equal(t, []string{"like"}, rootProjectLikeMatchers(pU), sql)
+		}
+
+		// Real conflicts without a same-level binary tiebreaker (and real nested CONCAT conflicts) still raise 1267.
+		for _, sql := range []string{
+			"SELECT CONCAT(v, u) LIKE 'aa' FROM r25_ai",
+			"SELECT CONCAT(CONCAT(v, u), (SELECT b FROM r25_ai WHERE id = 1)) LIKE 'aaa' FROM r25_ai",
+			"SELECT d.s LIKE 'a' FROM (SELECT v AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) d",
+		} {
+			_, err := buildSingleStmt(mock, t, sql)
+			require.Error(t, err, sql)
+			require.Contains(t, err.Error(), "Illegal mix of collations", sql)
+		}
+	})
+
+	// 5. Astra R26-M1: Wide set-op across two 256-column tables must cache parsed table DDL per table (O(tables), not O(W^2)).
+	t.Run("Astra_R26_M1_wide_set_op_cached_ddl", func(t *testing.T) {
+		buildWideDDL := func(name string, width int) string {
+			var sb strings.Builder
+			sb.WriteString("CREATE TABLE ")
+			sb.WriteString(name)
+			sb.WriteString(" (id INT PRIMARY KEY")
+			for i := 1; i <= width; i++ {
+				fmt.Fprintf(&sb, ", c%d VARCHAR(12)", i)
+			}
+			sb.WriteString(") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+			return sb.String()
+		}
+		registerDDL("r26_w1", buildWideDDL("r26_w1", 256), 9262)
+		registerDDL("r26_w2", buildWideDDL("r26_w2", 256), 9263)
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		pWide, err := buildSingleStmt(mock, t, "SELECT * FROM r26_w1 UNION ALL SELECT * FROM r26_w2")
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pWide)
+		allocBytes := after.TotalAlloc - before.TotalAlloc
+		require.Less(t, allocBytes, uint64(32<<20),
+			"256-column 2-table UNION ALL allocated %d bytes (expected per-table DDL cache, not 512 reparses)", allocBytes)
+	})
+
+	// 6. Astra R26-L1: Defensive nil Args[1] and self-referential Node_PROJECT cycle guards on malformed plans.
+	t.Run("Astra_R26_L1_malformed_plan_guards", func(t *testing.T) {
+		b := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, false)
+		colTyp := planpb.Type{Id: int32(types.T_varchar), Width: 12}
+		ucaTyp := planpb.Type{Id: int32(types.T_varchar), Width: 12, EnumEncoding: uca0900AICollation}
+		selfCol := &planpb.Expr{Typ: ucaTyp, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 55, ColPos: 0}}}
+		b.qry.Nodes = []*planpb.Node{
+			{NodeId: 0, NodeType: planpb.Node_PROJECT, BindingTags: []int32{55}, ProjectList: []*planpb.Expr{selfCol}},
+		}
+		b.tag2NodeID = map[int32]int32{55: 0}
+
+		// Implicit cast with nil Args[1] must not panic.
+		t.Run("nil_cast_arg1", func(t *testing.T) {
+			nilArg1Cast := &planpb.Expr{
+				Typ: colTyp,
+				Expr: &planpb.Expr_F{F: &planpb.Function{
+					Func: &planpb.ObjectRef{ObjName: "cast"},
+					Args: []*planpb.Expr{{Typ: colTyp, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "a"}}}}, nil},
+				}},
+			}
+			subj := &planpb.Expr{Typ: ucaTyp, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 99, ColPos: 0}}}
+			require.NotPanics(t, func() {
+				_, rwErr := rewriteEnumTextComparison(t.Context(), "like", []*planpb.Expr{subj, nilArg1Cast}, nil, b)
+				require.NoError(t, rwErr)
+			})
+		})
+
+		// Self-referential Node_PROJECT cycle on non-legacy ColRef must terminate promptly without looping.
+		t.Run("self_project_cycle", func(t *testing.T) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = rewriteEnumTextComparison(t.Context(), "like", []*planpb.Expr{selfCol, makePlan2StringConstExprWithType("a")}, nil, b)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("self-referential Node_PROJECT cycle in sourceUserVariable did not terminate")
+			}
+		})
 	})
 }

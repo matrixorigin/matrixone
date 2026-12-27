@@ -349,6 +349,7 @@ type QueryBuilder struct {
 	enumDomains         map[enumDomainKey]*enumDomainInfo
 	lastEnumDomain      *enumDomainInfo
 	setOpLikeCollations map[[2]int32]likeWalkResult
+	likeTableDeclCache  map[*TableDef]likeTableDeclCache
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32

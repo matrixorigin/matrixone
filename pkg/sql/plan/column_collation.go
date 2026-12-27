@@ -301,12 +301,11 @@ type likeTableDeclCache struct {
 }
 
 type likeCollationWalk struct {
-	ctx       context.Context
-	builder   *QueryBuilder
-	inStack   map[likeNodeSlotKey]bool
-	slotMemo  map[likeNodeSlotKey]likeWalkResult
-	tableDecl map[*TableDef]likeTableDeclCache
-	hitCycle  bool
+	ctx      context.Context
+	builder  *QueryBuilder
+	inStack  map[likeNodeSlotKey]bool
+	slotMemo map[likeNodeSlotKey]likeWalkResult
+	hitCycle bool
 }
 
 func (builder *QueryBuilder) resolveSetOpLikeCollation(subCtxList []*BindContext, colIdx int) likeWalkResult {
@@ -400,14 +399,14 @@ func (w *likeCollationWalk) resolveTableCollation(table *TableDef, colPos int32)
 	if col.Typ.EnumEncoding != types.EnumCollationLegacy {
 		return col.Typ.EnumEncoding, true
 	}
-	if w.tableDecl == nil {
-		w.tableDecl = make(map[*TableDef]likeTableDeclCache)
+	if w.builder.likeTableDeclCache == nil {
+		w.builder.likeTableDeclCache = make(map[*TableDef]likeTableDeclCache)
 	}
-	entry, cached := w.tableDecl[table]
+	entry, cached := w.builder.likeTableDeclCache[table]
 	if !cached {
 		declared, tableDefault := declaredColumnCollations(w.ctx, table)
 		entry = likeTableDeclCache{declared: declared, tableDefault: tableDefault}
-		w.tableDecl[table] = entry
+		w.builder.likeTableDeclCache[table] = entry
 	}
 	switch effectiveColumnCollation(entry.declared, entry.tableDefault, col.Name) {
 	case "utf8mb4_0900_ai_ci":
@@ -454,21 +453,32 @@ func (w *likeCollationWalk) nodeDefaultTag(nodeID int32) int32 {
 	return -1
 }
 
+func adoptWalkResult(res likeWalkResult) likeWalkResult {
+	if !res.ok {
+		return likeWalkResult{}
+	}
+	if res.col.hasConflict() {
+		return likeWalkResult{col: res.col, ok: true}
+	}
+	if res.weak && res.col.rank > 2 {
+		return likeWalkResult{col: res.col, ok: true, weak: true}
+	}
+	return likeWalkResult{col: stringCollation{identity: res.col.identity, rank: 2}, ok: true}
+}
+
 func (w *likeCollationWalk) adopt(src *Expr, srcCtx *BindContext, base stringCollation) likeWalkResult {
 	if src == nil {
 		return likeWalkResult{col: base, ok: true}
 	}
 	res := w.resolveExpr(src, srcCtx)
 	if !res.ok {
+		if src.GetP() != nil || src.GetV() != nil ||
+			types.T(src.Typ.Id).IsMySQLString() || types.T(src.Typ.Id) == types.T_any {
+			return likeWalkResult{}
+		}
 		return likeWalkResult{col: base, ok: true}
 	}
-	if res.col.hasConflict() {
-		return likeWalkResult{col: res.col, ok: true}
-	}
-	if res.weak && src.GetV() == nil && res.col.rank > base.rank {
-		return likeWalkResult{col: res.col, ok: true, weak: true}
-	}
-	return likeWalkResult{col: stringCollation{identity: res.col.identity, rank: base.rank}, ok: true}
+	return adoptWalkResult(res)
 }
 
 func (w *likeCollationWalk) resolveNodeOutput(
@@ -538,13 +548,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		return likeWalkResult{col: base, ok: true}
 	case plan.Node_PROJECT:
 		if cached, ok := w.builder.setOpLikeCollations[[2]int32{nodeID, colPos}]; ok {
-			if cached.col.hasConflict() {
-				return cached
-			}
-			if cached.weak && cached.col.rank > base.rank {
-				return cached
-			}
-			return likeWalkResult{col: stringCollation{identity: cached.col.identity, rank: base.rank}, ok: true}
+			return adoptWalkResult(cached)
 		}
 		if int(colPos) < len(node.ProjectList) {
 			return w.adopt(node.ProjectList[colPos], likeNodeBindCtx(w.builder, nodeID), base)
@@ -620,13 +624,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
 		plan.Node_MINUS, plan.Node_MINUS_ALL:
 		if cached, ok := w.builder.setOpLikeCollations[[2]int32{nodeID, colPos}]; ok {
-			if cached.col.hasConflict() {
-				return cached
-			}
-			if cached.weak && cached.col.rank > base.rank {
-				return cached
-			}
-			return likeWalkResult{col: stringCollation{identity: cached.col.identity, rank: base.rank}, ok: true}
+			return adoptWalkResult(cached)
 		}
 		var acc stringCollationAccumulator
 		minWeak := false
@@ -642,13 +640,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		}
 		if acc.hasAny {
 			res := acc.result()
-			if res.hasConflict() {
-				return likeWalkResult{col: res, ok: true}
-			}
-			if minWeak && res.rank > base.rank {
-				return likeWalkResult{col: res, ok: true, weak: true}
-			}
-			return likeWalkResult{col: stringCollation{identity: res.identity, rank: base.rank}, ok: true}
+			return adoptWalkResult(likeWalkResult{col: res, ok: true, weak: minWeak && res.rank > 2})
 		}
 		return likeWalkResult{col: base, ok: true}
 	default:
@@ -664,13 +656,13 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 	if !ok {
 		return likeWalkResult{}
 	}
-	if expr.GetP() != nil || (expr.GetV() != nil && !expr.GetV().ValueKindBound) {
+	if expr.GetP() != nil {
 		return likeWalkResult{}
 	}
 	if isNullLiteralExpr(expr) {
 		return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
 	}
-	if base.rank == 0 || base.rank == 1 {
+	if base.rank == 0 {
 		return likeWalkResult{col: base, ok: true}
 	}
 	if expr.GetLit() != nil {
@@ -682,14 +674,14 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 	if raw, exists := storedMySQLSpecialTypeExpr(expr); exists && isEnumPlanType(&raw.Typ) {
 		return likeWalkResult{col: base, ok: true}
 	}
+	if variable := w.builder.sourceUserVariable(expr); variable != nil {
+		if !variable.ValueKindBound && expr.Typ.EnumEncoding == types.EnumCollationLegacy && !expr.Typ.CollationCoercibilitySet {
+			return likeWalkResult{}
+		}
+		return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
+	}
 	if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 {
 		return w.resolveNodeOutput(sub.NodeId, w.nodeDefaultTag(sub.NodeId), 0, stringCollation{identity: base.identity, rank: 2})
-	}
-	if hasExplicitUTF8MB4Bin(&expr.Typ) {
-		return likeWalkResult{col: base, ok: true}
-	}
-	if base.identity != types.EnumCollationLegacy && w.builder.sourceUserVariable(expr) != nil {
-		return likeWalkResult{col: base, ok: true}
 	}
 	switch types.T(expr.Typ.Id) {
 	case types.T_binary, types.T_varbinary, types.T_blob:
@@ -705,7 +697,7 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {
 		fnName := strings.ToLower(fn.Func.ObjName)
 		if fnName == "cast" && !fn.SyntaxExplicitCast &&
-			len(fn.Args) == 2 && fn.Args[0] != nil && types.T(expr.Typ.Id).IsMySQLString() {
+			len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1] != nil && types.T(expr.Typ.Id).IsMySQLString() {
 			if fn.Args[1].Typ.EnumEncoding != types.EnumCollationLegacy || hasExplicitUTF8MB4Bin(&fn.Args[1].Typ) {
 				return likeWalkResult{col: base, ok: true}
 			}

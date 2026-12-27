@@ -3902,17 +3902,24 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			var setCollation stringCollation
 			var hasSetCollation bool
 			if targetArgType.Oid.IsMySQLString() {
-				if res := builder.resolveSetOpLikeCollation(subCtxList, columnIdx); res.ok {
+				setLike := builder.resolveSetOpLikeCollation(subCtxList, columnIdx)
+				if setLike.ok {
 					if setLikeCollations == nil {
 						setLikeCollations = make([]likeWalkResult, projectLength)
 					}
-					setLikeCollations[columnIdx] = res
+					setLikeCollations[columnIdx] = setLike
 				}
 				branches := make([]*Expr, len(subCtxList))
 				for i, branch := range subCtxList {
 					branches[i] = branch.results[columnIdx]
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
+				if hasSetCollation && setCollation.hasConflict() && setLike.ok && !setLike.col.hasConflict() {
+					// A scalar-subquery tiebreaker (e.g. SELECT (SELECT b ...))
+					// defaults to rank 4 in raw stringComparisonCollation; use
+					// the resolved flat-group domain when it eliminates the tie.
+					setCollation = setLike.col
+				}
 				if hasSetCollation {
 					if err := setCollation.conflictError(builder.GetContext(), "UNION"); err != nil {
 						return 0, err

@@ -174,14 +174,25 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 // Only a pass-through column or scalar query still reads the variable's
 // value. A cast, aggregate, or set operation supplies its own domain.
 func (builder *QueryBuilder) sourceUserVariable(expr *Expr) *plan.VarRef {
+	var seen map[*Expr]bool
 	for expr != nil {
+		if seen[expr] {
+			break
+		}
 		if variable := expr.GetV(); variable != nil && !variable.System {
 			return variable
 		}
-		if builder == nil {
+		if builder == nil || builder.qry == nil {
 			break
 		}
+		if seen == nil {
+			seen = make(map[*Expr]bool)
+		}
+		seen[expr] = true
 		if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 {
+			if sub.NodeId < 0 || int(sub.NodeId) >= len(builder.ctxByNode) {
+				break
+			}
 			ctx := builder.ctxByNode[sub.NodeId]
 			if ctx == nil || len(ctx.projects) != 1 {
 				break
@@ -190,9 +201,9 @@ func (builder *QueryBuilder) sourceUserVariable(expr *Expr) *plan.VarRef {
 			continue
 		}
 		if col := expr.GetCol(); col != nil {
-			if id, ok := builder.tag2NodeID[col.RelPos]; ok {
+			if id, ok := builder.tag2NodeID[col.RelPos]; ok && id >= 0 && int(id) < len(builder.qry.Nodes) {
 				node := builder.qry.Nodes[id]
-				if node.NodeType == plan.Node_PROJECT && len(node.BindingTags) == 1 &&
+				if node != nil && node.NodeType == plan.Node_PROJECT && len(node.BindingTags) == 1 &&
 					node.BindingTags[0] == col.RelPos && col.ColPos >= 0 && int(col.ColPos) < len(node.ProjectList) {
 					expr = node.ProjectList[col.ColPos]
 					continue
@@ -1147,6 +1158,20 @@ func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected strin
 		if !ok || candidate.identity != uint32(types.CharsetBinary) || candidate.rank <= selected.rank {
 			return expr, nil
 		}
+		source := expr
+		oid := types.T(expr.Typ.Id)
+		if oid != types.T_binary && oid != types.T_varbinary && oid != types.T_blob &&
+			!(expr.GetLit() != nil && expr.GetLit().IsBin) {
+			// A binary-charset VARCHAR value flowing through a join or derived
+			// projection can lose CharsetBinary/IsBin metadata across join
+			// output vectors. Materialize a binary OID before the UTF-8 cast so
+			// func_cast unconditionally validates UTF-8 bytes at execution time.
+			var err error
+			source, err = appendCastBeforeExpr(ctx, expr, Type{Id: int32(types.T_blob)})
+			if err != nil {
+				return nil, err
+			}
+		}
 		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 		castIdentity := selected.identity
 		if isUCAPlannerCollation(castIdentity) {
@@ -1155,7 +1180,7 @@ func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected strin
 			castIdentity = uint32(types.CharsetUTF8)
 		}
 		(stringCollation{identity: castIdentity, rank: candidate.rank}).apply(&target)
-		castExpr, err := appendCastBeforeExpr(ctx, expr, target)
+		castExpr, err := appendCastBeforeExpr(ctx, source, target)
 		if err != nil {
 			return nil, err
 		}
@@ -1604,14 +1629,16 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			for i := 0; i < len(operands) && i < len(args); i++ {
 				if operands[i].Typ.EnumEncoding == uint32(types.CharsetBinary) &&
 					operands[i].Typ.CollationCoercibilitySet &&
-					operands[i].Typ.CollationCoercibility > selected.rank &&
-					args[i].Typ.EnumEncoding != uint32(types.CharsetBinary) {
-					if coerceArgs == nil || &coerceArgs[0] == &args[0] {
-						coerceArgs = append([]*Expr(nil), args...)
+					operands[i].Typ.CollationCoercibility > selected.rank {
+					argCol, argOK := expressionStringCollation(args[i])
+					if !argOK || argCol.identity != uint32(types.CharsetBinary) || argCol.rank <= selected.rank {
+						if coerceArgs == nil || &coerceArgs[0] == &args[0] {
+							coerceArgs = append([]*Expr(nil), args...)
+						}
+						copied := *args[i]
+						(stringCollation{identity: uint32(types.CharsetBinary), rank: operands[i].Typ.CollationCoercibility}).apply(&copied.Typ)
+						coerceArgs[i] = &copied
 					}
-					copied := *args[i]
-					(stringCollation{identity: uint32(types.CharsetBinary), rank: operands[i].Typ.CollationCoercibility}).apply(&copied.Typ)
-					coerceArgs[i] = &copied
 				}
 			}
 			converted, err := coerceWeakerBinaryStrings(ctx, coerceArgs, selected)
@@ -1621,7 +1648,9 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			return enumLikeWithCharset(ctx, converted, selected.identity)
 		}
 		if selected.identity == types.EnumCollationLegacy &&
-			(isUCAPlannerCollation(args[0].Typ.EnumEncoding) || (found && isUCAPlannerCollation(operands[0].Typ.EnumEncoding))) {
+			(isUCAPlannerCollation(args[0].Typ.EnumEncoding) ||
+				(args[0].Typ.CollationCoercibilitySet && args[0].Typ.CollationCoercibility == 1) ||
+				(found && isUCAPlannerCollation(operands[0].Typ.EnumEncoding))) {
 			result := append([]*Expr(nil), args...)
 			subject := DeepCopyExpr(args[0])
 			selected.apply(&subject.Typ)
