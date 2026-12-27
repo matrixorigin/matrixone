@@ -108,6 +108,69 @@ func TestOrder(t *testing.T) {
 	}
 }
 
+func TestOrderForwardFinalBatchLifecycle(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := &Order{OrderBySpec: []*plan.OrderBySpec{{Expr: newExpression(0)}}}
+	children := make([]*colexec.MockOperator, 0, 2)
+	t.Cleanup(func() {
+		for _, child := range children {
+			child.Free(proc, false, nil)
+		}
+		arg.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	newInput := func(values ...int64) *batch.Batch {
+		zs := make([]int64, len(values))
+		for i := range zs {
+			zs[i] = 1
+		}
+		return testutil.NewBatchWithVectors([]*vector.Vector{
+			testutil.NewVector(len(values), types.T_int64.ToType(), proc.Mp(), false, values),
+		}, zs)
+	}
+
+	children = append(children, resetChildren(arg, []*batch.Batch{newInput(2, 1)}))
+	require.NoError(t, arg.Prepare(proc))
+	result, err := vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
+	require.Same(t, result.Batch, arg.ctr.rbat)
+	require.False(t, arg.ForwardFinalBatch(nil))
+	require.False(t, arg.ForwardFinalBatch(batch.EmptyBatch))
+	require.True(t, arg.ForwardFinalBatch(result.Batch))
+	require.False(t, arg.ForwardFinalBatch(result.Batch))
+	forwarded := result.Batch
+	result, err = vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch)
+	require.Same(t, forwarded, arg.ctr.rbat)
+	require.True(t, arg.ctr.forwardedRbat)
+	require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](forwarded.Vecs[0]))
+
+	arg.Reset(proc, false, nil)
+	require.Nil(t, arg.ctr.rbat)
+	require.False(t, arg.ctr.forwardedRbat)
+
+	// Reuse without the lease preserves the ordinary next-Call cleanup.
+	children = append(children, resetChildren(arg, []*batch.Batch{newInput(4, 3)}))
+	require.NoError(t, arg.Prepare(proc))
+	result, err = vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.Equal(t, []int64{3, 4}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
+	result, err = vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch)
+	require.Nil(t, arg.ctr.rbat)
+	require.False(t, arg.ctr.forwardedRbat)
+
+	nonFinal := &Order{}
+	nonFinal.ctr.state = vm.Build
+	nonFinal.ctr.rbat = batch.EmptyBatch
+	require.False(t, nonFinal.ForwardFinalBatch(batch.EmptyBatch))
+}
+
 func TestOrderCopyDoesNotRetainUpstreamAccount(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
