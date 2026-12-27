@@ -118,6 +118,8 @@ all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 # The prerequisites that make Make rebuild a library, for its rule and the check.
 USEARCH_DEPS=install/include/fp16.h install/include/stringzilla/stringzilla.h
 TINYCC_DEPS=$(TINYCC_TAR) tinycc-xcall.patch
+# A change to the bundled metric implementation also invalidates the library.
+USEARCH_DEPS+=$(USEARCH_TAR) usearch-integer.patch
 # $(call requested,names): not empty if this run was asked for one of the names.
 requested=$(filter all check-tools $(1),$(or $(MAKECMDGOALS),all))
 check-tools:
@@ -133,7 +135,7 @@ check-tools:
 		for dep in "$$@"; do [ -e "$$dep" ] && [ ! "$$dep" -nt "$$lib" ] || return 0; done; \
 		return 1; \
 	}; \
-	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then need cmake; fi; \
+	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then need cmake; need patch; fi; \
 	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then \
 		case "$$(tar --version 2>/dev/null)" in bsdtar*) ;; *) need bzip2 ;; esac; \
 		need shasum perl; \
@@ -196,8 +198,8 @@ install/include/usearch.h: $(USEARCH_DEPS) | init
 	mkdir -p $(USEARCH_DIR)
 	tar zxf $(USEARCH_TAR) -C $(USEARCH_DIR) --strip-components=1
 	mkdir -p $(USEARCH_DIR)/fp16 $(USEARCH_DIR)/stringzilla
-	cp -r $(FP16_DIR)/* $(USEARCH_DIR)/fp16
-	cp -r $(STRINGZILLA_DIR)/* $(USEARCH_DIR)/stringzilla
+	tar zxf $(FP16_TAR) -C $(USEARCH_DIR)/fp16 --strip-components=1
+	tar zxf $(STRINGZILLA_TAR) -C $(USEARCH_DIR)/stringzilla --strip-components=1
 # usearch compiles with -march=native, which tunes the artifact to the build
 # host's CPU. On a release/CI builder that is not the deployment target this
 # bakes in instructions the target may not implement. x86 is pinned to a haswell
@@ -211,6 +213,10 @@ install/include/usearch.h: $(USEARCH_DEPS) | init
 	elif $(CC) -march=armv8-a -E - < /dev/null > /dev/null 2>&1; then \
 		sed -i -e "s/march=native/march=armv8-a/g" $(USEARCH_DIR)/CMakeLists.txt; \
 	fi
+# Keep integer dot products exact through 65535 dimensions (255^2 * 65535
+# fits uint32). Finish 1 - dot and cosine normalization in double before
+# USearch rounds the distance to float32 for candidate selection.
+	patch -d $(USEARCH_DIR) -p1 < usearch-integer.patch
 	(cd $(USEARCH_DIR) && cmake -B build $(USEARCH_CMAKE_FLAG) && cmake --build build --config Release)
 ifeq ($(UNAME_S),darwin)
 	cp $(USEARCH_DIR)/build/*.dylib install/lib
