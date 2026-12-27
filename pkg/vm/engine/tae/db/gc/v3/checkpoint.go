@@ -119,10 +119,13 @@ type checkpointCleaner struct {
 			name      string
 			startTime time.Time
 		}
-		scanned                  *GCWindow
-		metaFiles                map[string]ioutil.TSRangeFile
-		snapshotMeta             *logtail.SnapshotMeta
-		replayDone               bool
+		scanned      *GCWindow
+		metaFiles    map[string]ioutil.TSRangeFile
+		snapshotMeta *logtail.SnapshotMeta
+		replayDone   bool
+		// Legacy metadata has no durable scan proof. Keep GC disabled until the
+		// authoritative checkpoints have rebuilt the catalog state.
+		replayNeedsScanRebuild   bool
 		backupProtectionSnapshot backupSnapshot
 	}
 
@@ -367,23 +370,14 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	}
 
 	var (
-		maxConsumedStart types.TS
-		maxConsumedEnd   types.TS
-		maxSnapEnd       types.TS
-		maxAcctEnd       types.TS
+		maxSnapEnd     types.TS
+		maxAcctEnd     types.TS
+		scanProofStart types.TS
+		scanProofEnd   types.TS
+		hasScanProof   bool
 	)
 
-	// Get effective minMerged
-	var snapFile, acctFile string
 	for _, meta := range tsFiles {
-		if meta.IsSnapshotExt() && maxSnapEnd.LT(meta.GetEnd()) {
-			maxSnapEnd = *meta.GetEnd()
-			snapFile = meta.GetName()
-		}
-		if meta.IsAcctExt() && maxAcctEnd.LT(meta.GetEnd()) {
-			maxAcctEnd = *meta.GetEnd()
-			acctFile = meta.GetName()
-		}
 		c.mutation.metaFiles[meta.GetName()] = meta
 	}
 
@@ -392,25 +386,11 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		if meta.IsSnapshotExt() || meta.IsAcctExt() {
 			continue
 		}
-		if maxConsumedStart.IsEmpty() || maxConsumedStart.LT(meta.GetEnd()) {
-			maxConsumedStart = *meta.GetStart()
-			maxConsumedEnd = *meta.GetEnd()
-			gcFiles = append(gcFiles, meta.GetName())
-		}
+		gcFiles = append(gcFiles, meta.GetName())
 	}
 
-	// In the normal process, gcFiles is empty, and it is impossible to have snapFile and acctFile,
-	// but when upgrading from 1.2 to 1.3, there may be such a situation, so you need to replay table info first
-	if acctFile != "" {
-		if err = c.mutation.snapshotMeta.ReadTableInfo(
-			c.ctx,
-			ioutil.MakeGCFullName(acctFile),
-			c.fs,
-		); err != nil {
-			return
-		}
-	}
 	if len(gcFiles) == 0 {
+		c.mutation.replayNeedsScanRebuild = len(tsFiles) > 0
 		return
 	}
 	logger := logutil.Info
@@ -433,9 +413,48 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		if err != nil {
 			return
 		}
+		proofStart, proofEnd := window.ScannedRange()
+		if !proofEnd.IsEmpty() && (!hasScanProof || scanProofEnd.LT(&proofEnd)) {
+			scanProofStart, scanProofEnd = proofStart, proofEnd
+			hasScanProof = true
+		}
 		c.mutAddScannedLocked(window)
 	}
-	if snapFile != "" {
+
+	// Snapshot and account files are written before the GC window. Only a
+	// durable scan proof commits them. Legacy windows have no proof and may also
+	// have had their filename widened by backup, so force the checkpoint rebuild
+	// path instead of trusting either their filename or cache contents.
+	var snapFile, acctFile string
+	if hasScanProof {
+		for _, meta := range tsFiles {
+			if meta.GetEnd().GT(&scanProofEnd) {
+				continue
+			}
+			if meta.IsSnapshotExt() && maxSnapEnd.LT(meta.GetEnd()) {
+				maxSnapEnd = *meta.GetEnd()
+				snapFile = meta.GetName()
+			}
+			if meta.IsAcctExt() && maxAcctEnd.LT(meta.GetEnd()) {
+				maxAcctEnd = *meta.GetEnd()
+				acctFile = meta.GetName()
+			}
+		}
+		if snapFile == "" || maxSnapEnd != scanProofEnd {
+			hasScanProof = false
+			acctFile = ""
+		}
+	}
+	if acctFile != "" {
+		if err = c.mutation.snapshotMeta.ReadTableInfo(
+			c.ctx,
+			ioutil.MakeGCFullName(acctFile),
+			c.fs,
+		); err != nil {
+			return
+		}
+	}
+	if hasScanProof && snapFile != "" {
 		if err = c.mutation.snapshotMeta.ReadMeta(
 			ctx,
 			ioutil.MakeGCFullName(snapFile),
@@ -444,10 +463,16 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			return
 		}
 	}
-	ckp := checkpoint.NewCheckpointEntry(
-		c.sid, maxConsumedStart, maxConsumedEnd, checkpoint.ET_Incremental,
-	)
-	c.updateScanWaterMark(ckp)
+	if hasScanProof {
+		ckp := checkpoint.NewCheckpointEntry(
+			c.sid, scanProofStart, scanProofEnd, checkpoint.ET_Incremental,
+		)
+		c.updateScanWaterMark(ckp)
+	} else {
+		c.watermarks.scanWaterMark.Store(nil)
+		c.mutation.replayNeedsScanRebuild = true
+		logutil.Warn("GC-REPLAY-LEGACY-SCAN-STATE-REBUILD")
+	}
 	compacted := c.checkpointCli.GetCompacted()
 	if compacted != nil {
 		start := time.Now()
@@ -1771,7 +1796,7 @@ func (c *checkpointCleaner) tryScanLocked(
 		v2.TaskGCScanDurationHistogram.Observe(time.Since(scanStart).Seconds())
 	}()
 
-	tryGC = true
+	tryGC = !c.mutation.replayNeedsScanRebuild
 	// get the max scanned timestamp
 	var maxScannedTS types.TS
 	if scanWaterMark := c.GetScanWaterMark(); scanWaterMark != nil {
@@ -1868,6 +1893,7 @@ func (c *checkpointCleaner) tryScanLocked(
 		checkpointWatermark := scanWaterMarkEntry.GetEnd().ToTimestamp().PhysicalTime
 		c.syncProtection.CleanupSoftDeleted(checkpointWatermark)
 	}
+	c.mutation.replayNeedsScanRebuild = false
 	return
 }
 
@@ -2086,8 +2112,12 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 	})
 	if err != nil {
 		gcWindow.Close()
-		// A failed window must not leave newer snapshot metadata for replay.
-		if len(newFiles) > 0 {
+		// WriteEnd can publish the GC window and then return an error (for
+		// example, after a directory sync failure). If it returned a name, keep
+		// the snapshot and table index because Replay may observe that window.
+		// Before WriteEnd there is no durable window, so those dependencies can
+		// be removed safely.
+		if gcMetaFile == "" && len(newFiles) > 0 {
 			err = errors.Join(err, c.fs.Delete(context.WithoutCancel(ctx), newFiles...))
 		}
 		return nil, nil, err

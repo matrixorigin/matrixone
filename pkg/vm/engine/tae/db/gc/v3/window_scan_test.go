@@ -41,9 +41,11 @@ import (
 
 type scanFailureFS struct {
 	fileservice.FileService
-	readPath  string
-	failWrite bool
-	failure   error
+	readPath        string
+	failWrite       bool
+	writeAfterFault func(string) error
+	deleteFault     func(string) error
+	failure         error
 }
 
 func (f *scanFailureFS) Read(ctx context.Context, v *fileservice.IOVector) error {
@@ -56,7 +58,23 @@ func (f *scanFailureFS) Write(ctx context.Context, v fileservice.IOVector) error
 	if f.failWrite && strings.HasPrefix(v.FilePath, "gc/") {
 		return f.failure
 	}
-	return f.FileService.Write(ctx, v)
+	if err := f.FileService.Write(ctx, v); err != nil {
+		return err
+	}
+	if f.writeAfterFault != nil {
+		return f.writeAfterFault(v.FilePath)
+	}
+	return nil
+}
+func (f *scanFailureFS) Delete(ctx context.Context, paths ...string) error {
+	if f.deleteFault != nil {
+		for _, path := range paths {
+			if err := f.deleteFault(path); err != nil {
+				return err
+			}
+		}
+	}
+	return f.FileService.Delete(ctx, paths...)
 }
 
 type mergeReadFailureFS struct {
@@ -76,6 +94,25 @@ func (f *mergeReadFailureFS) Read(ctx context.Context, v *fileservice.IOVector) 
 type mergeReadFailureRunner struct {
 	checkpoint.Runner
 	entry *checkpoint.CheckpointEntry
+}
+
+type replayCheckpointRunner struct{ checkpoint.Runner }
+
+func (*replayCheckpointRunner) GetCompacted() *checkpoint.CheckpointEntry              { return nil }
+func (*replayCheckpointRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry       { return nil }
+func (*replayCheckpointRunner) MinIncrementalCheckpoint() *checkpoint.CheckpointEntry  { return nil }
+func (*replayCheckpointRunner) ICKPSeekLT(types.TS, int) []*checkpoint.CheckpointEntry { return nil }
+func (*replayCheckpointRunner) GetAllCheckpointsForBackup(*checkpoint.CheckpointEntry) []*checkpoint.CheckpointEntry {
+	return nil
+}
+
+type scanCheckpointRunner struct {
+	checkpoint.Runner
+	entries []*checkpoint.CheckpointEntry
+}
+
+func (r *scanCheckpointRunner) ICKPSeekLT(types.TS, int) []*checkpoint.CheckpointEntry {
+	return r.entries
 }
 
 func (r *mergeReadFailureRunner) GetCompacted() *checkpoint.CheckpointEntry { return nil }
@@ -243,6 +280,145 @@ func TestGCWindowPublishesScanProof(t *testing.T) {
 		})
 	}
 
+}
+
+func TestCheckpointReplayUsesOnlyProvenMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		withProof bool
+	}{
+		{name: "proof ignores newer snapshot published before window", withProof: true},
+		{name: "legacy metadata rebuilds from checkpoints"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			baseFS, err := fileservice.NewMemoryFS("gc-replay-proof", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer baseFS.Close(ctx)
+			mp := common.DebugAllocator
+
+			start, committedEnd, uncommittedEnd := types.BuildTS(1, 0), types.BuildTS(10, 0), types.BuildTS(20, 0)
+			oldSnapshot := ioutil.EncodeSnapshotMetadataName(start, committedEnd)
+			_, err = logtail.NewSnapshotMeta().SaveMeta(ioutil.MakeGCFullName(oldSnapshot), baseFS)
+			require.NoError(t, err)
+			newSnapshot := ioutil.EncodeSnapshotMetadataName(types.BuildTS(11, 0), uncommittedEnd)
+			_, err = logtail.NewSnapshotMeta().SaveMeta(ioutil.MakeGCFullName(newSnapshot), baseFS)
+			require.NoError(t, err)
+
+			windowEnd := types.BuildTS(30, 0) // backup inherited a higher GC filename watermark
+			window := NewGCWindow(mp, baseFS)
+			window.tsRange.start, window.tsRange.end = start, windowEnd
+			if tc.withProof {
+				window.scanRange = gcScanRange{start, committedEnd}
+			}
+			_, err = window.writeMetaForRemainings(ctx, nil)
+			require.NoError(t, err)
+			window.Close()
+
+			sentinel := errors.New("uncommitted snapshot must not be read")
+			fs := &scanFailureFS{FileService: baseFS, readPath: ioutil.MakeGCFullName(newSnapshot), failure: sentinel}
+			cleaner := NewCheckpointCleaner(ctx, "gc-replay-proof", fs, nil, &replayCheckpointRunner{}).(*checkpointCleaner)
+			defer cleaner.Stop()
+			require.NoError(t, cleaner.Replay(ctx))
+			watermark := cleaner.GetScanWaterMark()
+			if tc.withProof {
+				require.NotNil(t, watermark)
+				require.Equal(t, committedEnd, watermark.GetEnd())
+				require.False(t, cleaner.mutation.replayNeedsScanRebuild)
+			} else {
+				require.Nil(t, watermark)
+				require.True(t, cleaner.mutation.replayNeedsScanRebuild)
+				buffer := MakeGCWindowBuffer(mpool.MB)
+				defer buffer.Close(mp)
+				cleaner.mutation.Lock()
+				_, tryGC := cleaner.tryScanLocked(ctx, buffer, func(*checkpoint.CheckpointEntry) bool { return true })
+				cleaner.mutation.Unlock()
+				require.False(t, tryGC, "legacy metadata must rebuild before GC can delete objects")
+			}
+		})
+	}
+}
+
+func TestCheckpointScanPreservesDependenciesAfterAmbiguousMetadataWrite(t *testing.T) {
+	ctx := t.Context()
+	mp := common.DebugAllocator
+	baseFS, err := fileservice.NewMemoryFS("gc-scan-ambiguous-window", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer baseFS.Close(ctx)
+
+	cat := catalog.MockCatalog(nil)
+	defer cat.Close()
+	db, err := cat.CreateDBEntry("gc_scan", "", "", nil)
+	require.NoError(t, err)
+	table, err := db.CreateTableEntry(catalog.MockSchema(2, 0), nil, nil)
+	require.NoError(t, err)
+	id := objectio.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+	require.NoError(t, objectio.SetObjectStatsLocation(stats, objectio.BuildLocation(
+		objectio.BuildObjectNameWithObjectID(&id), objectio.NewExtent(0, 0, 1, 1), 1, 0)))
+	_, err = table.CreateCommittedObject(types.BuildTS(50, 0), &objectio.CreateObjOpt{Stats: stats}, nil)
+	require.NoError(t, err)
+
+	start, end := types.BuildTS(1, 0), types.BuildTS(100, 0)
+	data, err := logtail.IncrementalCheckpointDataFactory(start, end, 0, baseFS)(cat)
+	require.NoError(t, err)
+	defer data.Close()
+	location, _, err := data.Sync(ctx, baseFS)
+	require.NoError(t, err)
+	entry := checkpoint.NewCheckpointEntry("", start, end, checkpoint.ET_Incremental)
+	entry.SetLocation(location, location)
+	windowPath := ioutil.MakeGCFullName(ioutil.EncodeGCMetadataName(start, end))
+	injectedWrite := errors.New("metadata write returned an error after publication")
+	injectedDelete := errors.New("ambiguous metadata delete failed")
+	deleteAttempts := 0
+	fs := &scanFailureFS{FileService: baseFS}
+	fs.writeAfterFault = func(path string) error {
+		if path == windowPath {
+			return injectedWrite
+		}
+		return nil
+	}
+	fs.deleteFault = func(path string) error {
+		if path == windowPath {
+			deleteAttempts++
+			return injectedDelete
+		}
+		return nil
+	}
+	cleaner := NewCheckpointCleaner(ctx, "gc-scan-ambiguous-window", fs, nil,
+		&scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{entry}},
+		WithMaxScanCheckpointCount(2)).(*checkpointCleaner)
+	defer cleaner.Stop()
+	cleaner.watermarks.scanWaterMark.Store(createMockCheckpointEntry(0, 1))
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	cleaner.mutation.Lock()
+	err, _ = cleaner.tryScanLocked(ctx, buffer, func(*checkpoint.CheckpointEntry) bool { return true })
+	cleaner.mutation.Unlock()
+	require.ErrorIs(t, err, injectedWrite)
+	require.Zero(t, deleteAttempts, "an ambiguously published window must remain with its dependencies")
+
+	files, err := ioutil.ListTSRangeFilesInGCDir(ctx, baseFS)
+	require.NoError(t, err)
+	paths := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		paths[ioutil.MakeGCFullName(file.GetName())] = struct{}{}
+	}
+	for _, name := range []string{
+		ioutil.EncodeSnapshotMetadataName(start, end),
+		ioutil.EncodeAcctMetadataName(start, end),
+		ioutil.EncodeGCMetadataName(start, end),
+	} {
+		require.Contains(t, paths, ioutil.MakeGCFullName(name))
+	}
+
+	restarted := NewCheckpointCleaner(ctx, "gc-scan-ambiguous-window-replay", baseFS, nil, &replayCheckpointRunner{}).(*checkpointCleaner)
+	defer restarted.Stop()
+	require.NoError(t, restarted.Replay(ctx))
+	require.NotNil(t, restarted.GetScanWaterMark())
+	require.Equal(t, end, restarted.GetScanWaterMark().GetEnd())
+	require.NotNil(t, restarted.GetScannedWindow())
+	require.NotEmpty(t, restarted.mutation.snapshotMeta.GetAllTableIDs())
 }
 
 func TestGCWindowScanProofMergeAndEncoding(t *testing.T) {
