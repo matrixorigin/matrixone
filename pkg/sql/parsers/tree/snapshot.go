@@ -21,11 +21,7 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[DropSnapShot](
-		func() *DropSnapShot { return &DropSnapShot{} },
-		func(d *DropSnapShot) { d.reset() },
-		reuse.DefaultOptions[DropSnapShot](), //.
-	) //WithEnableChecker()
+	registerNodePool((*DropSnapShot).reset)
 }
 
 type SnapshotLevel int

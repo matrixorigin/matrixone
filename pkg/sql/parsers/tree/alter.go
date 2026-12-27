@@ -21,209 +21,71 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[AlterUser](
-		func() *AlterUser { return &AlterUser{} },
-		func(a *AlterUser) { a.reset() },
-		reuse.DefaultOptions[AlterUser](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterUser).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterRole](
-		func() *AlterRole { return &AlterRole{} },
-		func(a *AlterRole) { a.reset() },
-		reuse.DefaultOptions[AlterRole](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterRole).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterRoleAddRule](
-		func() *AlterRoleAddRule { return &AlterRoleAddRule{} },
-		func(a *AlterRoleAddRule) { a.reset() },
-		reuse.DefaultOptions[AlterRoleAddRule](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterRoleAddRule).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterRoleDropRule](
-		func() *AlterRoleDropRule { return &AlterRoleDropRule{} },
-		func(a *AlterRoleDropRule) { a.reset() },
-		reuse.DefaultOptions[AlterRoleDropRule](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterRoleDropRule).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterAccount](
-		func() *AlterAccount { return &AlterAccount{} },
-		func(a *AlterAccount) { a.reset() },
-		reuse.DefaultOptions[AlterAccount](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterAccount).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterView](
-		func() *AlterView { return &AlterView{} },
-		func(a *AlterView) { a.reset() },
-		reuse.DefaultOptions[AlterView](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterView).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterDataBaseConfig](
-		func() *AlterDataBaseConfig { return &AlterDataBaseConfig{} },
-		func(a *AlterDataBaseConfig) { a.reset() },
-		reuse.DefaultOptions[AlterDataBaseConfig](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterDataBaseConfig).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterTable](
-		func() *AlterTable { return &AlterTable{} },
-		func(a *AlterTable) { a.reset() },
-		reuse.DefaultOptions[AlterTable](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterTable).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionAlterIndex](
-		func() *AlterOptionAlterIndex { return &AlterOptionAlterIndex{} },
-		func(a *AlterOptionAlterIndex) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterIndex](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterOptionAlterIndex).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionAlterReIndex](
-		func() *AlterOptionAlterReIndex { return &AlterOptionAlterReIndex{} },
-		func(a *AlterOptionAlterReIndex) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterReIndex](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterOptionAlterReIndex).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionAlterCheck](
-		func() *AlterOptionAlterCheck { return &AlterOptionAlterCheck{} },
-		func(a *AlterOptionAlterCheck) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterCheck](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterOptionAlterCheck).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionAlterAutoUpdate](
-		func() *AlterOptionAlterAutoUpdate { return &AlterOptionAlterAutoUpdate{} },
-		func(a *AlterOptionAlterAutoUpdate) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterAutoUpdate](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterOptionAlterAutoUpdate).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionAlgorithm](
-		func() *AlterOptionAlgorithm { return &AlterOptionAlgorithm{} },
-		func(a *AlterOptionAlgorithm) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlgorithm](),
-	)
+	registerNodePool((*AlterOptionAlgorithm).reset)
+	registerNodePool((*AlterOptionLock).reset)
+	registerNodePool((*AlterOptionAdd).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionLock](
-		func() *AlterOptionLock { return &AlterOptionLock{} },
-		func(a *AlterOptionLock) { a.reset() },
-		reuse.DefaultOptions[AlterOptionLock](),
-	)
+	registerNodePool((*AlterOptionDrop).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionAdd](
-		func() *AlterOptionAdd { return &AlterOptionAdd{} },
-		func(a *AlterOptionAdd) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAdd](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterOptionTableName).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionDrop](
-		func() *AlterOptionDrop { return &AlterOptionDrop{} },
-		func(a *AlterOptionDrop) { a.reset() },
-		reuse.DefaultOptions[AlterOptionDrop](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterAddCol).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterOptionTableName](
-		func() *AlterOptionTableName { return &AlterOptionTableName{} },
-		func(a *AlterOptionTableName) { a.reset() },
-		reuse.DefaultOptions[AlterOptionTableName](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterPublication).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterAddCol](
-		func() *AlterAddCol { return &AlterAddCol{} },
-		func(a *AlterAddCol) { a.reset() },
-		reuse.DefaultOptions[AlterAddCol](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterTableModifyColumnClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterPublication](
-		func() *AlterPublication { return &AlterPublication{} },
-		func(a *AlterPublication) { a.reset() },
-		reuse.DefaultOptions[AlterPublication](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterTableChangeColumnClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterTableModifyColumnClause](
-		func() *AlterTableModifyColumnClause { return &AlterTableModifyColumnClause{} },
-		func(a *AlterTableModifyColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableModifyColumnClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterTableAddColumnClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterTableChangeColumnClause](
-		func() *AlterTableChangeColumnClause { return &AlterTableChangeColumnClause{} },
-		func(a *AlterTableChangeColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableChangeColumnClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterTableRenameColumnClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterTableAddColumnClause](
-		func() *AlterTableAddColumnClause { return &AlterTableAddColumnClause{} },
-		func(a *AlterTableAddColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableAddColumnClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterTableAlterColumnClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterTableRenameColumnClause](
-		func() *AlterTableRenameColumnClause { return &AlterTableRenameColumnClause{} },
-		func(a *AlterTableRenameColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableRenameColumnClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterTableOrderByColumnClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterTableAlterColumnClause](
-		func() *AlterTableAlterColumnClause { return &AlterTableAlterColumnClause{} },
-		func(a *AlterTableAlterColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableAlterColumnClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterAccountAuthOption).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterTableOrderByColumnClause](
-		func() *AlterTableOrderByColumnClause { return &AlterTableOrderByColumnClause{} },
-		func(a *AlterTableOrderByColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableOrderByColumnClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterColumnOrder).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterAccountAuthOption](
-		func() *AlterAccountAuthOption { return &AlterAccountAuthOption{} },
-		func(a *AlterAccountAuthOption) { a.reset() },
-		reuse.DefaultOptions[AlterAccountAuthOption](), //.
-	) // WithEnableChecker()
+	registerNodePool((*ColumnPosition).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterColumnOrder](
-		func() *AlterColumnOrder { return &AlterColumnOrder{} },
-		func(a *AlterColumnOrder) { a.reset() },
-		reuse.DefaultOptions[AlterColumnOrder](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterPartitionRedefinePartitionClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[ColumnPosition](
-		func() *ColumnPosition { return &ColumnPosition{} },
-		func(c *ColumnPosition) { c.reset() },
-		reuse.DefaultOptions[ColumnPosition](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterPartitionAddPartitionClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterPartitionRedefinePartitionClause](
-		func() *AlterPartitionRedefinePartitionClause { return &AlterPartitionRedefinePartitionClause{} },
-		func(a *AlterPartitionRedefinePartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionRedefinePartitionClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterPartitionDropPartitionClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterPartitionAddPartitionClause](
-		func() *AlterPartitionAddPartitionClause { return &AlterPartitionAddPartitionClause{} },
-		func(a *AlterPartitionAddPartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionAddPartitionClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AlterPartitionTruncatePartitionClause).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterPartitionDropPartitionClause](
-		func() *AlterPartitionDropPartitionClause { return &AlterPartitionDropPartitionClause{} },
-		func(a *AlterPartitionDropPartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionDropPartitionClause](), //.
-	) // WithEnableChecker()
+	registerNodePool((*AccountsSetOption).reset) // WithEnableChecker()
 
-	reuse.CreatePool[AlterPartitionTruncatePartitionClause](
-		func() *AlterPartitionTruncatePartitionClause { return &AlterPartitionTruncatePartitionClause{} },
-		func(a *AlterPartitionTruncatePartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionTruncatePartitionClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AccountsSetOption](
-		func() *AccountsSetOption { return &AccountsSetOption{} },
-		func(a *AccountsSetOption) { a.reset() },
-		reuse.DefaultOptions[AccountsSetOption](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[RenameTable](
-		func() *RenameTable { return &RenameTable{} },
-		func(r *RenameTable) { r.reset() },
-		reuse.DefaultOptions[RenameTable](), //.
-	) // WithEnableChecker()
+	registerNodePool((*RenameTable).reset) // WithEnableChecker()
 }
 
 type AlterUser struct {

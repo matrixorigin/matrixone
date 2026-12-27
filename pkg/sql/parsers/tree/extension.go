@@ -17,17 +17,8 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[CreateExtension](
-		func() *CreateExtension { return &CreateExtension{} },
-		func(c *CreateExtension) { c.reset() },
-		reuse.DefaultOptions[CreateExtension](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[LoadExtension](
-		func() *LoadExtension { return &LoadExtension{} },
-		func(l *LoadExtension) { l.reset() },
-		reuse.DefaultOptions[LoadExtension](), //.
-	) //WithEnableChecker()
+	registerNodePool((*CreateExtension).reset)
+	registerNodePool((*LoadExtension).reset)
 }
 
 type CreateExtension struct {

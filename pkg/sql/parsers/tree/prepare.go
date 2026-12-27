@@ -17,23 +17,9 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[PrepareStmt](
-		func() *PrepareStmt { return &PrepareStmt{} },
-		func(p *PrepareStmt) { p.reset() },
-		reuse.DefaultOptions[PrepareStmt](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[PrepareString](
-		func() *PrepareString { return &PrepareString{} },
-		func(p *PrepareString) { p.reset() },
-		reuse.DefaultOptions[PrepareString](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[PrepareVar](
-		func() *PrepareVar { return &PrepareVar{} },
-		func(p *PrepareVar) { p.reset() },
-		reuse.DefaultOptions[PrepareVar](), //.
-	) //WithEnableChecker()
+	registerNodePool((*PrepareStmt).reset)
+	registerNodePool((*PrepareString).reset)
+	registerNodePool((*PrepareVar).reset)
 }
 
 type Prepare interface {

@@ -21,23 +21,9 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[AlterSequence](
-		func() *AlterSequence { return &AlterSequence{} },
-		func(a *AlterSequence) { a.reset() },
-		reuse.DefaultOptions[AlterSequence](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateSequence](
-		func() *CreateSequence { return &CreateSequence{} },
-		func(c *CreateSequence) { c.reset() },
-		reuse.DefaultOptions[CreateSequence](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropSequence](
-		func() *DropSequence { return &DropSequence{} },
-		func(a *DropSequence) { a.reset() },
-		reuse.DefaultOptions[DropSequence](), //.
-	) //WithEnableChecker()
+	registerNodePool((*AlterSequence).reset)
+	registerNodePool((*CreateSequence).reset)
+	registerNodePool((*DropSequence).reset)
 }
 
 type CreateSequence struct {

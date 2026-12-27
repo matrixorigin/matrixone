@@ -21,17 +21,8 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[DropPitr](
-		func() *DropPitr { return &DropPitr{} },
-		func(d *DropPitr) { d.reset() },
-		reuse.DefaultOptions[DropPitr](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AlterPitr](
-		func() *AlterPitr { return &AlterPitr{} },
-		func(d *AlterPitr) { d.reset() },
-		reuse.DefaultOptions[AlterPitr](), //.
-	) //WithEnableChecker()
+	registerNodePool((*DropPitr).reset)
+	registerNodePool((*AlterPitr).reset)
 }
 
 type PitrLevel int

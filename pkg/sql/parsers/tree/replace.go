@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[Replace](
-		func() *Replace { return &Replace{} },
-		func(r *Replace) { r.reset() },
-		reuse.DefaultOptions[Replace](), //.
-	) //WithEnableChecker()
+	registerNodePool((*Replace).reset)
 }
 
 // the REPLACE statement.

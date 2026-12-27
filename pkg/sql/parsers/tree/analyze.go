@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[AnalyzeStmt](
-		func() *AnalyzeStmt { return &AnalyzeStmt{} },
-		func(a *AnalyzeStmt) { a.reset() },
-		reuse.DefaultOptions[AnalyzeStmt](), //.
-	) //WithEnableChecker()
+	registerNodePool((*AnalyzeStmt).reset)
 }
 
 // AnalyzeTableEntry represents a single table entry in ANALYZE TABLE statement.

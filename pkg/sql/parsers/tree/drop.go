@@ -17,68 +17,17 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[DropDatabase](
-		func() *DropDatabase { return &DropDatabase{} },
-		func(d *DropDatabase) { d.reset() },
-		reuse.DefaultOptions[DropDatabase](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropTable](
-		func() *DropTable { return &DropTable{} },
-		func(d *DropTable) { d.reset() },
-		reuse.DefaultOptions[DropTable](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropView](
-		func() *DropView { return &DropView{} },
-		func(d *DropView) { d.reset() },
-		reuse.DefaultOptions[DropView](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropIndex](
-		func() *DropIndex { return &DropIndex{} },
-		func(d *DropIndex) { d.reset() },
-		reuse.DefaultOptions[DropIndex](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropRole](
-		func() *DropRole { return &DropRole{} },
-		func(d *DropRole) { d.reset() },
-		reuse.DefaultOptions[DropRole](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropUser](
-		func() *DropUser { return &DropUser{} },
-		func(d *DropUser) { d.reset() },
-		reuse.DefaultOptions[DropUser](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropAccount](
-		func() *DropAccount { return &DropAccount{} },
-		func(d *DropAccount) { d.reset() },
-		reuse.DefaultOptions[DropAccount](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropPublication](
-		func() *DropPublication { return &DropPublication{} },
-		func(d *DropPublication) { d.reset() },
-		reuse.DefaultOptions[DropPublication](), //.
-	)
-	reuse.CreatePool[DropCcprSubscription](
-		func() *DropCcprSubscription { return &DropCcprSubscription{} },
-		func(d *DropCcprSubscription) { d.reset() },
-		reuse.DefaultOptions[DropCcprSubscription](), //.
-	) //WithEnableChecker()
-	reuse.CreatePool[ResumeCcprSubscription](
-		func() *ResumeCcprSubscription { return &ResumeCcprSubscription{} },
-		func(r *ResumeCcprSubscription) { r.reset() },
-		reuse.DefaultOptions[ResumeCcprSubscription](), //.
-	) //WithEnableChecker()
-	reuse.CreatePool[PauseCcprSubscription](
-		func() *PauseCcprSubscription { return &PauseCcprSubscription{} },
-		func(p *PauseCcprSubscription) { p.reset() },
-		reuse.DefaultOptions[PauseCcprSubscription](), //.
-	) //WithEnableChecker()
+	registerNodePool((*DropDatabase).reset)
+	registerNodePool((*DropTable).reset)
+	registerNodePool((*DropView).reset)
+	registerNodePool((*DropIndex).reset)
+	registerNodePool((*DropRole).reset)
+	registerNodePool((*DropUser).reset)
+	registerNodePool((*DropAccount).reset)
+	registerNodePool((*DropPublication).reset)
+	registerNodePool((*DropCcprSubscription).reset)
+	registerNodePool((*ResumeCcprSubscription).reset)
+	registerNodePool((*PauseCcprSubscription).reset)
 }
 
 // DROP Database statement

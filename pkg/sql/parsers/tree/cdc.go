@@ -21,11 +21,7 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[DropCDC](
-		func() *DropCDC { return &DropCDC{} },
-		func(d *DropCDC) { d.reset() },
-		reuse.DefaultOptions[DropCDC](), //.
-	) //WithEnableChecker()
+	registerNodePool((*DropCDC).reset)
 }
 
 type CreateCDCOption struct {

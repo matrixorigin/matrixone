@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[Use](
-		func() *Use { return &Use{} },
-		func(u *Use) { u.reset() },
-		reuse.DefaultOptions[Use](), //.
-	) //WithEnableChecker()
+	registerNodePool((*Use).reset)
 }
 
 type SecondaryRoleType int
