@@ -165,6 +165,16 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 	require.Empty(t, active.pendingCatalog.objects)
 	require.Empty(t, active.pendingCatalog.tombstones)
 
+	// Replay selects the newest snapshot. Retiring the last pending object
+	// must leave a durable snapshot that supersedes the earlier references.
+	size, err := active.SaveMeta("retired-catalog", fs)
+	require.NoError(t, err)
+	require.NotZero(t, size)
+	retired := NewSnapshotMeta()
+	require.NoError(t, retired.ReadMeta(ctx, "retired-catalog", fs))
+	require.Empty(t, retired.pendingCatalog.objects)
+	require.Empty(t, retired.pendingCatalog.tombstones)
+
 	// Change only the checkpoint boundaries. Keep the physical blocks and policy identical.
 	p := NewPitrInfo()
 	p.database[50] = []types.TS{ts(12)}

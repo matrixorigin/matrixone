@@ -1465,10 +1465,9 @@ func (sm *SnapshotMeta) SetTid(tid uint64) {
 }
 
 func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
+	// Replay picks the newest snapshot file. Write an empty snapshot too,
+	// otherwise an older file can resurrect already consumed catalog objects.
 	hasPending := len(sm.pendingCatalog.objects)+len(sm.pendingCatalog.tombstones) > 0
-	if !hasPending && len(sm.objects) == 0 && len(sm.pitr.objects) == 0 && len(sm.iscp.objects) == 0 {
-		return 0, nil
-	}
 	newObjectBatch := func() *containers.Batch {
 		b := containers.NewBatch()
 		for i, attr := range objectInfoSchemaAttr {
