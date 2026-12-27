@@ -243,22 +243,17 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 			ctx.WriteByte(')')
 		}
 	default:
-		if node.Scale > 0 || (ctx.explicitFloatZeroScale && node.hasExplicitZeroFloatScale()) {
+		hasWidth := node.DisplayWith > 0 || node.DisplayWith == DefaultDisplayWidth
+		if hasWidth || node.Scale > 0 {
 			ctx.WriteByte('(')
-			if node.DisplayWith == -1 {
-				ctx.WriteString(strconv.FormatInt(int64(0), 10))
-			} else {
-				ctx.WriteString(strconv.FormatInt(int64(node.DisplayWith), 10))
-			}
-			ctx.WriteString(", ")
-			ctx.WriteString(strconv.FormatInt(int64(node.Scale), 10))
-			ctx.WriteByte(')')
-		} else if node.DisplayWith > 0 || node.DisplayWith == -1 {
-			ctx.WriteByte('(')
-			if node.DisplayWith == -1 {
-				ctx.WriteString(strconv.FormatInt(int64(0), 10))
-			} else {
-				ctx.WriteString(strconv.FormatInt(int64(node.DisplayWith), 10))
+			ctx.WriteString(strconv.FormatInt(int64(max(node.DisplayWith, 0)), 10))
+			// FLOAT(M) uses NotDefineDec. FLOAT(M, 0) rounds to an integer.
+			// DECIMAL also uses FloatFamily, but its omitted scale is zero.
+			zeroScale := ctx.explicitFloatZeroScale && node.Scale == 0 &&
+				(node.Oid == uint32(defines.MYSQL_TYPE_FLOAT) || node.Oid == uint32(defines.MYSQL_TYPE_DOUBLE))
+			if node.Scale > 0 || zeroScale {
+				ctx.WriteString(", ")
+				ctx.WriteString(strconv.FormatInt(int64(node.Scale), 10))
 			}
 			ctx.WriteByte(')')
 		}
@@ -277,12 +272,6 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 		ctx.WriteString(" srid ")
 		ctx.WriteString(strconv.FormatUint(uint64(node.GeoMetadata.SRID), 10))
 	}
-}
-
-func (node *InternalType) hasExplicitZeroFloatScale() bool {
-	return node.Scale == 0 &&
-		(node.DisplayWith > 0 || node.DisplayWith == -1) &&
-		(node.Oid == uint32(defines.MYSQL_TYPE_FLOAT) || node.Oid == uint32(defines.MYSQL_TYPE_DOUBLE))
 }
 
 // sql type

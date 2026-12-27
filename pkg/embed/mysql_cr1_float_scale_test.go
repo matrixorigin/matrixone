@@ -16,106 +16,37 @@ package embed
 
 import (
 	"database/sql"
+	"fmt"
 	"testing"
 )
 
 func TestMySQLRoutineCR1FloatZeroScale(t *testing.T) {
-	withRoutineR2(t, func(a, _ *sql.Conn) {
+	withRoutineR2(t, func(a, b *sql.Conn) {
 		t.Run("local_declarations", func(t *testing.T) {
 			for _, tc := range []struct {
-				name string
-				ddl  string
-				q    string
-				want string
+				name, localType, returnType, expr, want string
 			}{
-				{
-					name: "float_8_0_rounds_before_multiply",
-					ddl:  "create function f_loc_f80() returns double begin declare x float(8,0) default 1.75; return x * 4; end",
-					q:    "select f_loc_f80()",
-					want: "8",
-				},
-				{
-					name: "float_bare_omitted_scale",
-					ddl:  "create function f_loc_fbare() returns double begin declare x float default 1.75; return x * 4; end",
-					q:    "select f_loc_fbare()",
-					want: "7",
-				},
-				{
-					name: "float_8_omitted_scale",
-					ddl:  "create function f_loc_f8() returns double begin declare x float(8) default 1.75; return x * 4; end",
-					q:    "select f_loc_f8()",
-					want: "7",
-				},
-				{
-					name: "float_24_omitted_scale",
-					ddl:  "create function f_loc_f24() returns double begin declare x float(24) default 1.75; return x * 4; end",
-					q:    "select f_loc_f24()",
-					want: "7",
-				},
-				{
-					name: "float_24_0_rounds_before_multiply",
-					ddl:  "create function f_loc_f240() returns double begin declare x float(24,0) default 1.75; return x * 4; end",
-					q:    "select f_loc_f240()",
-					want: "8",
-				},
-				{
-					name: "float_8_1_positive_scale",
-					ddl:  "create function f_loc_f81() returns double begin declare x float(8,1) default 1.75; return round(x * 4, 1); end",
-					q:    "select f_loc_f81()",
-					want: "7.2",
-				},
-				{
-					name: "double_8_1_positive_scale",
-					ddl:  "create function f_loc_d81() returns double begin declare x double(8,1) default 1.75; return x * 4; end",
-					q:    "select f_loc_d81()",
-					want: "7.2",
-				},
-				{
-					name: "float_8_2_positive_scale",
-					ddl:  "create function f_loc_f82() returns double begin declare x float(8,2) default 1.75; return x * 4; end",
-					q:    "select f_loc_f82()",
-					want: "7",
-				},
-				{
-					name: "double_10_0_rounds_before_multiply",
-					ddl:  "create function f_loc_d100() returns double begin declare x double(10,0) default 1.75; return x * 4; end",
-					q:    "select f_loc_d100()",
-					want: "8",
-				},
-				{
-					name: "double_precision_10_0_rounds_before_multiply",
-					ddl:  "create function f_loc_dp100() returns double begin declare x double precision(10,0) default 1.75; return x * 4; end",
-					q:    "select f_loc_dp100()",
-					want: "8",
-				},
-				{
-					name: "real_10_0_rounds_before_multiply",
-					ddl:  "create function f_loc_r100() returns double begin declare x real(10,0) default 1.75; return x * 4; end",
-					q:    "select f_loc_r100()",
-					want: "8",
-				},
-				{
-					name: "float_8_0_unsigned_rounds_before_multiply",
-					ddl:  "create function f_loc_f80u() returns double begin declare x float(8,0) unsigned default 1.75; return x * 4; end",
-					q:    "select f_loc_f80u()",
-					want: "8",
-				},
-				{
-					name: "decimal_10_0_control",
-					ddl:  "create function f_loc_dec0() returns decimal(10,0) begin declare x decimal(10,0) default 1.75; return x * 4; end",
-					q:    "select f_loc_dec0()",
-					want: "8",
-				},
-				{
-					name: "decimal_10_2_control",
-					ddl:  "create function f_loc_dec2() returns decimal(10,2) begin declare x decimal(10,2) default 1.75; return x * 4; end",
-					q:    "select f_loc_dec2()",
-					want: "7.00",
-				},
+				{"f_loc_f80", "float(8,0)", "double", "x * 4", "8"},
+				{"f_loc_fbare", "float", "double", "x * 4", "7"},
+				{"f_loc_f8", "float(8)", "double", "x * 4", "7"},
+				{"f_loc_f24", "float(24)", "double", "x * 4", "7"},
+				{"f_loc_f240", "float(24,0)", "double", "x * 4", "8"},
+				{"f_loc_f81", "float(8,1)", "double", "round(x * 4, 1)", "7.2"},
+				{"f_loc_d81", "double(8,1)", "double", "x * 4", "7.2"},
+				{"f_loc_f82", "float(8,2)", "double", "x * 4", "7"},
+				{"f_loc_d100", "double(10,0)", "double", "x * 4", "8"},
+				{"f_loc_dp100", "double precision(10,0)", "double", "x * 4", "8"},
+				{"f_loc_r100", "real(10,0)", "double", "x * 4", "8"},
+				{"f_loc_f80u", "float(8,0) unsigned", "double", "x * 4", "8"},
+				{"f_loc_dec0", "decimal(10,0)", "decimal(10,0)", "x * 4", "8"},
+				{"f_loc_dec2", "decimal(10,2)", "decimal(10,2)", "x * 4", "7.00"},
 			} {
-				t.Run(tc.name, func(t *testing.T) {
-					routineR2Exec(t, a, tc.ddl)
-					routineR2Row(t, a, tc.q, tc.want)
+				t.Run(tc.localType, func(t *testing.T) {
+					ddl := fmt.Sprintf("create function %s() returns %s begin declare x %s default 1.75; return %s; end",
+						tc.name, tc.returnType, tc.localType, tc.expr)
+					routineR2Exec(t, a, ddl)
+					query := fmt.Sprintf("select %s(), cast(1.75 as %s) * 4", tc.name, tc.localType)
+					routineR2Row(t, b, query, tc.want, tc.want)
 				})
 			}
 		})

@@ -74,17 +74,28 @@ func unsafeRoutineOperand(arg *Expr) bool {
 	return volatile
 }
 
+// RoutineReplayOptions keeps compiled functions and interpreted procedures
+// round-trippable under the SQL mode in which the routine was created.
+func RoutineReplayOptions(mode string) []tree.FmtCtxOption {
+	opts := []tree.FmtCtxOption{
+		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(),
+		tree.WithReplayableComparisonOps(), tree.WithByteExactBinaryLiterals(),
+		tree.WithExplicitFloatZeroScale(),
+	}
+	if mysql.ParseSQLModeFlags(mode).Has(mysql.SQLModeNoBackslashEscapes) {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
+	return opts
+}
+
 // CompileSQLRoutine lowers a scalar routine to the SQL expression understood
 // by the existing UDF catalog and binder. The caller's values never become
 // SQL text: $n is bound to a plan expression, including for column arguments.
 func CompileSQLRoutine(ctx context.Context, cf *tree.CreateFunction, mode string) (string, error) {
 	c := routineCompiler{
 		ctx:       ctx,
-		opts:      []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithReplayableComparisonOps(), tree.WithByteExactBinaryLiterals(), tree.WithExplicitFloatZeroScale()},
+		opts:      RoutineReplayOptions(mode),
 		remaining: 1 << 20,
-	}
-	if mysql.ParseSQLModeFlags(mode).Has(mysql.SQLModeNoBackslashEscapes) {
-		c.opts = append(c.opts, tree.WithNoBackslashEscape())
 	}
 	scope := make(routineScope, len(cf.Args))
 	for i, arg := range cf.Args {

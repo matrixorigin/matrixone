@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
@@ -262,15 +261,7 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 // Format and reparse each statement with the procedure's creation mode.
 // Rebinding a fresh AST on each iteration avoids sharing planner mutations.
 func (interpreter *Interpreter) setReplayMode(mode string) {
-	opts := []tree.FmtCtxOption{
-		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(),
-		tree.WithReplayableComparisonOps(), tree.WithByteExactBinaryLiterals(),
-		tree.WithExplicitFloatZeroScale(),
-	}
-	if mysql.ParseSQLModeFlags(mode).Has(mysql.SQLModeNoBackslashEscapes) {
-		opts = append(opts, tree.WithNoBackslashEscape())
-	}
-	interpreter.fmtctx = tree.NewFmtCtx(dialect.MYSQL, opts...)
+	interpreter.fmtctx = tree.NewFmtCtx(dialect.MYSQL, plan2.RoutineReplayOptions(mode)...)
 	interpreter.replayMode = mode
 }
 

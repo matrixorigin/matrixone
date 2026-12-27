@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"net"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -144,7 +143,7 @@ func renderProcedure(ctx context.Context, row []string, noBackslash bool) (strin
 	if err := json.Unmarshal([]byte(row[2]), &args); err != nil || args == nil {
 		return "", moerr.NewInternalError(ctx, "invalid stored procedure arguments")
 	}
-	opts := []tree.FmtCtxOption{tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()}
+	opts := []tree.FmtCtxOption{tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithExplicitFloatZeroScale()}
 	if noBackslash {
 		opts = append(opts, tree.WithNoBackslashEscape())
 	}
@@ -170,42 +169,13 @@ func renderProcedure(ctx context.Context, row []string, noBackslash bool) (strin
 		// The serialized UnresolvedName may lack its private CStr fields.
 		tree.NewUnresolvedColName(arg.ArgName).Format(buf)
 		buf.WriteByte(' ')
-		formatProcedureArgType(buf, arg.Type)
+		arg.Type.InternalType.Format(buf)
 	}
 	buf.WriteString(") LANGUAGE ")
 	buf.WriteString(sqlquote.StringWithMode(row[3], noBackslash))
 	buf.WriteByte(' ')
 	buf.WriteString(sqlquote.StringWithMode(row[4], noBackslash))
 	return buf.String(), nil
-}
-
-// formatProcedureArgType preserves explicit zero-scale floating-point
-// declarations (Scale == 0 vs omitted Scale == NotDefineDec) that
-// tree.InternalType.Format otherwise omits.
-func formatProcedureArgType(buf *tree.FmtCtx, t *tree.T) {
-	it := t.InternalType
-	if it.Family == tree.ArrayFamily && it.ArrayContents != nil {
-		buf.WriteString(strings.ToLower(it.FamilyString))
-		buf.WriteByte('(')
-		formatProcedureArgType(buf, it.ArrayContents)
-		buf.WriteByte(')')
-		return
-	}
-	if (it.Oid == uint32(defines.MYSQL_TYPE_FLOAT) || it.Oid == uint32(defines.MYSQL_TYPE_DOUBLE)) &&
-		it.Scale == 0 && (it.DisplayWith > 0 || it.DisplayWith == tree.DefaultDisplayWidth) {
-		buf.WriteString(strings.ToLower(it.FamilyString))
-		buf.WriteByte('(')
-		buf.WriteString(strconv.FormatInt(int64(max(it.DisplayWith, 0)), 10))
-		buf.WriteString(", 0)")
-		if it.Unsigned {
-			buf.WriteString(" unsigned")
-		}
-		if it.Zerofill {
-			buf.WriteString(" zerofill")
-		}
-		return
-	}
-	it.Format(buf)
 }
 
 func canonicalShowHost(host string) string {

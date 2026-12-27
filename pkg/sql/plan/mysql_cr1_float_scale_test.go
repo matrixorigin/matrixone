@@ -43,7 +43,7 @@ func TestMySQLRoutineCR1CompileFloatZeroScale(t *testing.T) {
 		t.Helper()
 		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+exprSQL, 1)
 		require.NoError(t, err, exprSQL)
-		defer stmt.Free()
+		t.Cleanup(stmt.Free)
 		sel := stmt.(*tree.Select).Select.(*tree.SelectClause)
 		cast, ok := sel.Exprs[0].Expr.(*tree.CastExpr)
 		require.True(t, ok, exprSQL)
