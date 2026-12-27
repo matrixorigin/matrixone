@@ -84,6 +84,9 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 					const single = "select max(u) from mixed where id=2"
 					checkEquality("t", "customer", "("+single+" union "+single+")", 42)
 					checkUnicodeCIGrouping(t, db)
+					t.Run("prepared text comparisons", func(t *testing.T) {
+						checkPreparedTextCollation(t, db)
+					})
 
 					// CTAS must preserve the original strings when materializing an unindexed column.
 					exec("create table copied as select n,customer from p")
@@ -234,6 +237,16 @@ func checkUnicodeCIGrouping(t *testing.T, db *sql.DB) {
 		}
 	}
 
+	t.Run("conditional result collation", func(t *testing.T) {
+		const choice = "if(id=1,'Maß' collate utf8mb4_unicode_ci,u)"
+		for _, expr := range []string{choice, "(select " + choice + ")"} {
+			query := "select distinct " + expr + " from mixed where id in "
+			require.Len(t, queryStringRows(t, ctx, db, query+"(1,2)"), 2, expr)
+			require.Len(t, queryStringRows(t, ctx, db, query+"(1,3)"), 1, expr)
+			require.Equal(t, []int{2}, queryIntColumn(t, ctx, db, "select count(distinct "+expr+") from mixed"), expr)
+		}
+	})
+
 	// The same key governs set membership. A second output column
 	// must still distinguish rows with the same Unicode key.
 	for _, tc := range []struct {
@@ -251,6 +264,57 @@ func checkUnicodeCIGrouping(t *testing.T, db *sql.DB) {
 		q := "select count(*) from (" + tc.body + ") as members"
 		require.Equal(t, []int{tc.rows}, queryIntColumn(t, ctx, db, q), q)
 	}
+}
+
+// mixed.u contains Maß, Mas, Mass and NULL. The general_ci column
+// mixed.g has the same values in reverse order and uppercase.
+func checkPreparedTextCollation(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := t.Context()
+	for _, tc := range []struct {
+		predicate       string
+		mas, null, mass string
+	}{
+		{"u = ?", "2", "", "1,3"},
+		{"u = ? collate utf8mb4_general_ci", "1,2", "", "3"},
+		{"? collate utf8mb4_unicode_ci = g", "2", "", "1,3"},
+		{"u = ? collate utf8mb4_bin", "2", "", "3"},
+		{"u = lower(? collate utf8mb4_general_ci)", "1,2", "", "3"},
+		{"u in (?)", "2", "", "1,3"},
+		{"u in (?, 'Mass', 'x')", "1,2,3", "1,3", "1,3"},
+		{"g in (? collate utf8mb4_unicode_ci, 'Mass')", "1,2,3", "1,3", "1,3"},
+	} {
+		t.Run(tc.predicate, func(t *testing.T) {
+			stmt, err := db.PrepareContext(ctx, "select group_concat(id order by id) from mixed where "+tc.predicate)
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, test := range []struct {
+				value any
+				want  string
+			}{{"Mas", tc.mas}, {nil, tc.null}, {"Mass", tc.mass}} {
+				var got sql.NullString
+				require.NoError(t, stmt.QueryRowContext(ctx, test.value).Scan(&got))
+				require.Equal(t, sql.NullString{String: test.want, Valid: test.want != ""}, got, test.value)
+			}
+		})
+	}
+	t.Run("enum labels and ordinals", func(t *testing.T) {
+		execSQLDB(t, ctx, db, "create table labels(id int, e enum('other','Maß') collate utf8mb4_general_ci)")
+		execSQLDB(t, ctx, db, "insert into labels values (1,'other'),(2,'Maß')")
+		stmt, err := db.PrepareContext(ctx, "select id from labels where e = ? collate utf8mb4_unicode_ci")
+		require.NoError(t, err)
+		defer stmt.Close()
+		var id int
+		require.NoError(t, stmt.QueryRowContext(ctx, "Mass").Scan(&id))
+		require.Equal(t, 2, id)
+		require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&id))
+		require.Equal(t, 1, id)
+	})
+	stmt, err := db.PrepareContext(ctx, "select id from mixed where u collate utf8mb4_unicode_ci = ? collate utf8mb4_general_ci")
+	if stmt != nil {
+		defer stmt.Close()
+	}
+	require.ErrorContains(t, err, "Illegal mix of collations")
 }
 
 func TestUnicodeCIRawIndexBackfill(t *testing.T) {

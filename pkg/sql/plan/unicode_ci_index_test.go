@@ -246,8 +246,8 @@ func TestUnicodeCIQuantifiedOperandCopies(t *testing.T) {
 	inner := &BindContext{parent: outer}
 	general := GetColExpr(typ, 1, 0)
 	unicode := GetColExpr(typ, 1, 1)
-	outer.applyUnicodeCIOverride(general, "utf8mb4_general_ci")
-	outer.applyUnicodeCIOverride(unicode, "utf8mb4_unicode_ci")
+	outer.applyExplicitTextCollation(general, "utf8mb4_general_ci")
+	outer.applyExplicitTextCollation(unicode, "utf8mb4_unicode_ci")
 	tuple := &Expr{Expr: &pb.Expr_List{List: &pb.ExprList{List: []*Expr{general, unicode}}}}
 	copied := inner.copyComparisonExpr(tuple).GetList().List
 	for i, original := range tuple.GetList().List {

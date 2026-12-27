@@ -146,7 +146,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.ParenExpr:
 		expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
 		if err == nil {
-			b.ctx.applyUnicodeCIOverride(expr, exprImpl.ExplicitCollation)
+			b.ctx.applyExplicitTextCollation(expr, exprImpl.ExplicitCollation)
 		}
 
 	case *tree.OrExpr:
@@ -479,6 +479,7 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 			},
 		},
 	}
+	b.ctx.applyExplicitTextCollation(param, astExpr.ExplicitCollation)
 	if b.builder != nil && b.builder.odkuValidationParams != nil {
 		b.builder.odkuValidationParams[param.GetP().Pos] = DeepCopyExpr(param)
 	}
@@ -751,9 +752,10 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		}
 
 		expr = &plan.Expr{Typ: *typ}
-		if binding != nil && binding.indexBackfillRaw && supportsColumnCharset(&expr.Typ) {
-			// Backfill groups physical parts, including raw compound and
-			// prefix keys. A weighted index supplies its own key expression.
+		if binding != nil && binding.indexBackfillRaw && binding.isUnicodeCIColumn(colPos) {
+			// Unicode indexes supply their own weight expression. Raw
+			// Unicode parts use bytes. Other collations retain their
+			// existing duplicate checks, including materialized expressions.
 			expr.Typ.EnumEncoding = types.EnumCollationLegacy
 		}
 
@@ -774,7 +776,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				},
 			}
 		}
-		b.ctx.applyUnicodeCIOverride(expr, astExpr.ExplicitCollation)
+		b.ctx.applyExplicitTextCollation(expr, astExpr.ExplicitCollation)
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
@@ -5194,7 +5196,7 @@ func validateApproxPercentileArgs(ctx context.Context, args []*Expr) error {
 // string left operand and a numeric IN-list value. It is deliberately limited
 // to IN/NOT IN fallback comparisons: applying it to every comparison would
 // lose precision for numeric columns compared with string constants.
-func bindMixedInListComparison(ctx context.Context, operator string, left, right *Expr, binaryText bool, builder *QueryBuilder) (*plan.Expr, error) {
+func bindMixedInListComparison(ctx context.Context, operator string, left, right *Expr, binaryText bool, builder *QueryBuilder, bindCtx *BindContext) (*plan.Expr, error) {
 	leftType := makeTypeByPlan2Expr(left)
 	rightType := makeTypeByPlan2Expr(right)
 	if raw, ok := storedMySQLSpecialTypeExpr(left); ok && isEnumPlanType(&raw.Typ) &&
@@ -5215,7 +5217,7 @@ func bindMixedInListComparison(ctx context.Context, operator string, left, right
 		left, right = operands[0], operands[1]
 	}
 	args := []*Expr{left, right}
-	if result, ok, err := rewriteEnumValueComparison(ctx, operator, args, nil, builder, binaryText, false); ok || err != nil {
+	if result, ok, err := rewriteEnumValueComparison(ctx, operator, args, bindCtx, builder, binaryText, false); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
@@ -5223,7 +5225,7 @@ func bindMixedInListComparison(ctx context.Context, operator string, left, right
 	}
 	if !binaryText {
 		var err error
-		args, err = rewriteEnumTextComparison(ctx, operator, args, nil, nil)
+		args, err = rewriteEnumTextComparison(ctx, operator, args, bindCtx, builder)
 		if err != nil {
 			return nil, err
 		}
@@ -5786,10 +5788,10 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			return nil, moerr.NewInternalError(ctx, "The right side of IN must be a list")
 		}
 
-		//if all the expr in the in list can safely cast to left type, we call it safe
+		// Only constants that cast safely to the left type can share the IN vector.
 		if rightList := args[1].GetList(); rightList != nil {
-			identity, enumSource := enumComparisonIdentity(args, nil)
-			binaryEnumIn := enumSource && identity == uint32(types.CharsetBinary)
+			domain, collated := enumComparisonCollation(args, bindCtx)
+			binaryEnumIn := collated && domain.identity == uint32(types.CharsetBinary)
 			typLeft := makeTypeByPlan2Expr(args[0])
 			leftIsConstNull := typLeft.Oid == types.T_any && args[0].GetLit() != nil && args[0].GetLit().Isnull
 			var inExprList, orExprList []*plan.Expr
@@ -5802,16 +5804,25 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 					orExprList = append(orExprList, rightVal)
 					continue
 				}
-				if enumSource && !partitionIn && enumRuntimeParameter(rightVal) {
-					orExprList = append(orExprList, rightVal)
-					continue
-				}
-				if checkNoNeedCast(makeTypeByPlan2Expr(rightVal), typLeft, rightVal) || partitionIn {
-					inExpr, err := appendCastBeforeExpr(ctx, rightVal, args[0].Typ)
+				runtimeValue := collated && enumRuntimeParameter(rightVal)
+				pack := partitionIn || (!runtimeValue && checkNoNeedCast(makeTypeByPlan2Expr(rightVal), typLeft, rightVal))
+				if pack {
+					rightVal, err = appendCastBeforeExpr(ctx, rightVal, args[0].Typ)
 					if err != nil {
 						return nil, err
 					}
-					inExprList = append(inExprList, inExpr)
+				}
+				// Resolve IN as one comparison. Splitting out a parameter may
+				// otherwise lose its explicit COLLATE, and a cast to the left
+				// type alone cannot retain the logical Unicode identity.
+				if !partitionIn && collated && isCharacterStringType(rightVal.Typ.Id) &&
+					(domain.rank == 0 || (pack && domain.identity == unicodeCILiteralCollation)) {
+					item := *rightVal
+					bindCtx.applyTextCollation(&item, domain)
+					rightVal = &item
+				}
+				if pack {
+					inExprList = append(inExprList, rightVal)
 				} else {
 					orExprList = append(orExprList, rightVal)
 				}
@@ -5823,7 +5834,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 				rightList.List = inExprList
 				inArgs := args
 				if !binaryEnumIn {
-					inArgs, err = rewriteEnumTextComparison(ctx, name, args, nil, nil)
+					inArgs, err = rewriteEnumTextComparison(ctx, name, args, bindCtx, builder)
 					if err != nil {
 						return nil, err
 					}
@@ -5859,25 +5870,19 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			if newExpr != nil {
 				expanded = append(expanded, newExpr)
 			}
-			if name == "in" {
-				for _, expr := range orExprList {
-					tmpExpr, err := bindMixedInListComparison(ctx, "=", DeepCopyExpr(args[0]), expr, binaryEnumIn, builder)
-					if err != nil {
-						return nil, err
-					}
-					expanded = append(expanded, tmpExpr)
-				}
-				return combinePlanExprsBalanced(ctx, "or", expanded)
-			} else {
-				for _, expr := range orExprList {
-					tmpExpr, err := bindMixedInListComparison(ctx, "!=", DeepCopyExpr(args[0]), expr, binaryEnumIn, builder)
-					if err != nil {
-						return nil, err
-					}
-					expanded = append(expanded, tmpExpr)
-				}
-				return combinePlanExprsBalanced(ctx, "and", expanded)
+			op, join := "=", "or"
+			if name == "not_in" {
+				op, join = "!=", "and"
 			}
+			for _, expr := range orExprList {
+				left := bindCtx.copyComparisonExpr(args[0])
+				cmp, err := bindMixedInListComparison(ctx, op, left, expr, binaryEnumIn, builder, bindCtx)
+				if err != nil {
+					return nil, err
+				}
+				expanded = append(expanded, cmp)
+			}
+			return combinePlanExprsBalanced(ctx, join, expanded)
 		}
 	case "last_day":
 		if len(args) != 1 {
@@ -6011,8 +6016,9 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		returnType.Width = scale
 	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
-	resultStringType := Type{Id: int32(returnType.Oid)}
-	stringResultCollation(name, args, &resultStringType)
+	// Resolve the logical result before overload casts can promote a
+	// literal or NULL to the precedence of a user-written CAST.
+	resultCollation, hasCollation := bindCtx.stringResultCollation(name, args, returnType.Oid)
 
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
@@ -6286,11 +6292,6 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		}
 	}
 
-	// Resolve the logical domain alongside the physical result type.
-	// An implicit cast inserted below can turn a literal or NULL into
-	// an apparently stronger CAST expression.
-	captureCollation := bindCtx != nil && len(argsCastType) != 0 && resultStringType.EnumEncoding == types.EnumCollationGeneralCI
-	unicodeResult := captureCollation && bindCtx.functionUsesUnicodeCI(name, args)
 	if len(argsCastType) != 0 {
 		if len(argsCastType) != argsLength {
 			return nil, moerr.NewInvalidArg(ctx, "cast types length not match args length", "")
@@ -6380,11 +6381,6 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	// return new expr
 	Typ := makePlan2Type(&returnType)
 	Typ.NotNullable = function.DeduceNotNullable(funcID, args)
-	if resultStringType.CollationCoercibilitySet && types.T(Typ.Id).IsMySQLString() {
-		Typ.EnumEncoding = resultStringType.EnumEncoding
-		Typ.CollationCoercibility = resultStringType.CollationCoercibility
-		Typ.CollationCoercibilitySet = true
-	}
 	expr := &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
@@ -6394,8 +6390,8 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		},
 		Typ: Typ,
 	}
-	if captureCollation {
-		bindCtx.rememberUnicodeCI(expr, unicodeResult)
+	if hasCollation && types.T(Typ.Id).IsMySQLString() {
+		bindCtx.applyTextCollation(expr, resultCollation)
 	}
 	if !legacyEpoch && name == "from_unixtime" && len(args) == 1 &&
 		types.T(args[0].Typ.Id) == types.T_decimal256 && Typ.Scale == 0 {
@@ -7384,13 +7380,7 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		return returnHexNumExpr(string(bytes), true)
 	case tree.P_char:
 		expr := makePlan2StringConstExprWithType(astExpr.String())
-		if name := astExpr.ExplicitCollation; name != "" {
-			id := uint32(types.TextCollationForName(name))
-			if strings.EqualFold(name, "utf8mb4_unicode_ci") {
-				id = unicodeCILiteralCollation
-			}
-			(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
-		}
+		b.ctx.applyExplicitTextCollation(expr, astExpr.ExplicitCollation)
 		return expr, nil
 	case tree.P_star:
 		expr := makePlan2StringConstExprWithType(astExpr.String())

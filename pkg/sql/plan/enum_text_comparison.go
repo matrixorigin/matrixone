@@ -90,13 +90,16 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) {
 			for _, arg := range fn.Args {
 				changed = bind(arg) || changed
 			}
-			if changed && fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() &&
+			if changed && fn.Func != nil && !hasExplicitCollation(expr) && types.T(expr.Typ.Id).IsMySQLString() &&
 				len(stringResultValueIndexes(strings.ToLower(fn.Func.ObjName), len(fn.Args))) != 0 {
-				result := Type{Id: expr.Typ.Id}
-				stringResultCollation(strings.ToLower(fn.Func.ObjName), fn.Args, &result)
-				expr.Typ.EnumEncoding = result.EnumEncoding
-				expr.Typ.CollationCoercibility = result.CollationCoercibility
-				expr.Typ.CollationCoercibilitySet = result.CollationCoercibilitySet
+				domain, ok := b.ctx.stringResultCollation(strings.ToLower(fn.Func.ObjName), fn.Args, types.T(expr.Typ.Id))
+				if ok {
+					b.ctx.applyTextCollation(expr, domain)
+				} else {
+					expr.Typ.EnumEncoding = 0
+					expr.Typ.CollationCoercibility = 0
+					expr.Typ.CollationCoercibilitySet = false
+				}
 			}
 		}
 		return changed
@@ -201,9 +204,9 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 			}
 			return
 		}
-		// Parameters and variables retain their runtime source kind. They are
-		// resolved by the execution contract rather than guessed at binding.
-		if expr.GetP() != nil || (expr.GetV() != nil && !expr.GetV().ValueKindBound) {
+		// An untyped parameter has no collation until execution. An
+		// explicit COLLATE is known even before a value is supplied.
+		if (expr.GetP() != nil && !hasExplicitCollation(expr)) || (expr.GetV() != nil && !expr.GetV().ValueKindBound) {
 			return
 		}
 		var source *plan.Type
@@ -573,6 +576,10 @@ func explicitCollationName(id uint32) string {
 	return types.EnumCollationName(id)
 }
 
+func hasExplicitCollation(expr *Expr) bool {
+	return expr != nil && expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0
+}
+
 // An explicit derivation cannot lose a tie to another explicit collation.
 // Check before rewriting either operand into an ordinal or a weight string.
 func checkExplicitCollations(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) error {
@@ -585,7 +592,7 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr, bin
 					return err
 				}
 			}
-		} else if arg != nil && arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0 {
+		} else if hasExplicitCollation(arg) {
 			id := arg.Typ.EnumEncoding
 			if bindCtx.unicodeCIResult(arg) {
 				id = unicodeCILiteralCollation
@@ -615,7 +622,7 @@ func hasBoundRangeCollation(args []*Expr, bindCtx *BindContext) bool {
 		// Bound Unicode columns need the same three-operand UCA comparison
 		// as a literal with an explicit unicode_ci collation.
 		collated = collated || bindCtx.unicodeCIResult(arg) ||
-			(arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
+			hasExplicitCollation(arg)
 	}
 	return collated
 }
@@ -722,10 +729,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		// Match flags are not a collation input. Keep historical defaults when
 		// neither string explicitly selects a collation.
 		operands := args[:2]
-		explicit := func(e *Expr) bool {
-			return e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 0
-		}
-		if explicit(operands[0]) || explicit(operands[1]) {
+		if hasExplicitCollation(operands[0]) || hasExplicitCollation(operands[1]) {
 			selected, found := enumComparisonCollation(operands, bindCtx)
 			if found && selected.identity != types.EnumCollationLegacy {
 				converted, err := coerceWeakerBinaryStrings(ctx, operands, selected)
@@ -752,7 +756,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		// COLLATE on the escape character must not choose the comparison
 		// collation. Keep the existing byte semantics of ESCAPE BINARY.
 		operands := args
-		if len(args) == 3 && args[2].Typ.CollationCoercibilitySet && args[2].Typ.CollationCoercibility == 0 {
+		if len(args) == 3 && hasExplicitCollation(args[2]) {
 			operands = args[:2]
 		}
 		selected, found := enumComparisonCollation(operands, bindCtx)
@@ -793,10 +797,7 @@ func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stri
 
 func rewriteRegexpMatchTypeOperands(ctx context.Context, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
 	operands := args[:2]
-	explicit := func(e *Expr) bool {
-		return e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 0
-	}
-	if explicit(operands[0]) || explicit(operands[1]) {
+	if hasExplicitCollation(operands[0]) || hasExplicitCollation(operands[1]) {
 		selected, found := enumComparisonCollation(operands, bindCtx)
 		if found && selected.identity != types.EnumCollationLegacy {
 			converted, err := coerceWeakerBinaryStrings(ctx, operands, selected)

@@ -81,8 +81,12 @@ func (b *Binding) markUnicodeCIColumn(pos int) {
 	b.unicodeCI[pos] = true
 }
 
-func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
-	if name == "" || bc == nil || expr == nil || !supportsColumnCharset(&expr.Typ) {
+func (b *Binding) isUnicodeCIColumn(pos int32) bool {
+	return pos >= 0 && int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+}
+
+func (bc *BindContext) applyExplicitTextCollation(expr *Expr, name string) {
+	if name == "" || expr == nil || !supportsColumnCharset(&expr.Typ) {
 		return
 	}
 	id := uint32(types.TextCollationForName(name))
@@ -97,8 +101,7 @@ func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
 // Both CI domains use one vector encoding. Record either choice, including
 // general_ci when a scalar is replaced by its underlying Unicode column.
 func (bc *BindContext) applyTextCollation(expr *Expr, domain stringCollation) {
-	switch domain.identity {
-	case unicodeCILiteralCollation, types.EnumCollationGeneralCI:
+	if bc != nil && (domain.identity == unicodeCILiteralCollation || domain.identity == types.EnumCollationGeneralCI) {
 		bc.rememberUnicodeCI(expr, domain.identity == unicodeCILiteralCollation)
 		domain.identity = types.EnumCollationGeneralCI
 	}
@@ -126,7 +129,8 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	// Resolve only arguments that determine the returned text. A CASE
 	// condition, for example, must not influence its result's collation.
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {
-		return bc.functionUsesUnicodeCI(strings.ToLower(fn.Func.ObjName), fn.Args)
+		domain, ok := bc.inheritedTextCollation(strings.ToLower(fn.Func.ObjName), fn.Args)
+		return ok && domain.identity == unicodeCILiteralCollation
 	}
 	var rel, pos int32
 	if col := expr.GetCol(); col != nil {
@@ -140,7 +144,7 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	// may still refer to the outer table, and its right to a projected column.
 	for scope := bc; scope != nil && pos >= 0; scope = scope.parent {
 		if b := scope.bindingByTag[rel]; b != nil {
-			return int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+			return b.isUnicodeCIColumn(pos)
 		}
 		// A reference to a materialized slot retains the physical type
 		// and coercibility, but its logical collation belongs to the
@@ -168,13 +172,6 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 		return scope.unicodeCIResult(source)
 	}
 	return false
-}
-
-func (bc *BindContext) functionUsesUnicodeCI(name string, args []*Expr) bool {
-	domain, ok := inheritedStringCollation(name, args, func(arg *Expr) (stringCollation, bool) {
-		return expressionStringCollationForComparison(arg, bc, 0)
-	})
-	return ok && domain.identity == unicodeCILiteralCollation
 }
 
 // A projected value can become a scalar and then a join column. Resolve
