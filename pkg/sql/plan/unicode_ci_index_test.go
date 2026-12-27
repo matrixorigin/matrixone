@@ -131,7 +131,7 @@ func TestUnicodeCIIndexCopyReplay(t *testing.T) {
 			require.Equal(t, tc.key, types.T(dst.IndexTables[0].Cols[0].Typ.Id))
 			require.Equal(t, src.TableDef.Indexes[0].IndexAlgoParams, dst.TableDef.Indexes[0].IndexAlgoParams)
 			require.Equal(t, tc.key == types.T_varbinary, IsUnicodeCIIndex(dst.TableDef.Indexes[0]))
-			require.Equal(t, tc.key == types.T_varchar, hasRawTextKey(dst.TableDef, "k"))
+			require.Equal(t, tc.key == types.T_varchar, hasRawTextKey(dst.TableDef, "k", true))
 
 			// A replacement key with the same logical name must be planned as new.
 			alter.CopyTableDef.Indexes[0].IndexName = "uk"
@@ -139,6 +139,28 @@ func TestUnicodeCIIndexCopyReplay(t *testing.T) {
 			require.Empty(t, AlterCopyRawUniqueIndexes(t.Context(), alter.TableDef, alter.CopyTableDef))
 		})
 	}
+}
+
+func TestUnicodeCICopyPreservesLegacyComparison(t *testing.T) {
+	const ddl = "create table ci_legacy (id int primary key, k varchar(40) collate utf8mb4_unicode_ci)"
+	mock := NewMockOptimizer(true)
+	src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91501)
+	src.TableDef.Createsql = ddl
+	// Older releases retained the COLLATE clause only in the CREATE SQL.
+	src.TableDef.Cols[1].Typ.EnumEncoding = types.EnumCollationLegacy
+	built, err := runOneStmt(mock, t, "alter table ci_legacy add column fresh varchar(40) collate utf8mb4_unicode_ci, algorithm=copy")
+	require.NoError(t, err)
+	alter := built.GetDdl().GetAlterTable()
+	stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateTable)
+	create.InheritedTableDefault = AlterCopyTableDefault(alter.CopyTableDef)
+	replay, err := BuildPlan(mock.CurrentContext(), create, false)
+	require.NoError(t, err)
+	cols := replay.GetDdl().GetCreateTable().TableDef.Cols
+	require.Equal(t, types.EnumCollationLegacy, FindColumn(cols, "k").Typ.EnumEncoding)
+	require.Equal(t, types.EnumCollationGeneralCI, FindColumn(cols, "fresh").Typ.EnumEncoding)
 }
 
 func TestUpdateMutationIndexKeyStorageEncoding(t *testing.T) {
@@ -202,7 +224,7 @@ func TestBindRawTextKeys(t *testing.T) {
 			col := &ColDef{Name: "k", Typ: Type{Id: int32(tc.oid), Width: 32, EnumEncoding: types.EnumCollationGeneralCI}}
 			other := &ColDef{Name: "payload", Typ: col.Typ}
 			tc.table.Cols = []*ColDef{col, other}
-			bound := bindRawTextKeys(&tc.table)
+			bound, _ := bindTableTextColumns(t.Context(), &tc.table)
 			require.Equal(t, tc.want, bound.Cols[0].Typ.EnumEncoding)
 			require.Equal(t, types.EnumCollationGeneralCI, tc.table.Cols[0].Typ.EnumEncoding)
 			require.Same(t, other, bound.Cols[1])
@@ -224,10 +246,8 @@ func TestUnicodeCIComparisonBinding(t *testing.T) {
 	for _, name := range names {
 		table.Cols = append(table.Cols, &ColDef{Name: name, Typ: Type{Id: int32(types.T_varchar), EnumEncoding: types.EnumCollationGeneralCI}})
 	}
-	scan := bindRawTextKeys(table)
-	binding := &Binding{cols: names}
-	binding.bindUnicodeCIColumns(t.Context(), scan)
-	require.Equal(t, []bool{true, false, true, false}, binding.unicodeCI)
+	scan, unicodeCI := bindTableTextColumns(t.Context(), table)
+	require.Equal(t, []bool{true, false, true, false}, unicodeCI)
 	for i := range table.Cols {
 		require.Equal(t, types.EnumCollationGeneralCI, table.Cols[i].Typ.EnumEncoding)
 		want := types.EnumCollationGeneralCI

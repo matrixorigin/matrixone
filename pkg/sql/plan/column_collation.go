@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -26,39 +27,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// COPY replays COLLATE even for a 4.2 table whose keys were written as
-// raw text. Do not fold distinct stored keys into the same DML target.
-// Both expression binding and runtime matchers consume the scan schema.
-// Copy only affected columns, leaving the catalog and DDL types intact.
-func bindRawTextKeys(table *TableDef) *TableDef {
+// Bind from the catalog once, keeping the logical Unicode comparison
+// separate from the vector encoding shared with general_ci. A raw primary
+// or full unique key must still address one stored value on upgraded tables.
+func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bool) {
 	bound := table
-	for i, col := range table.Cols {
-		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) || !hasRawTextKey(table, col.Name) {
-			continue
-		}
-		if bound == table {
-			bound = CloneTableDefForPlan(table, true)
-		}
-		key := *col
-		key.Typ.EnumEncoding = types.EnumCollationLegacy
-		bound.Cols[i] = &key
-	}
-	return bound
-}
-
-// The catalog uses the same text selector for general_ci and unicode_ci.
-// Keep this distinction on the binding only. Collation 224 is a comparison
-// identity, not a supported vector encoding (including CREATE AS SELECT).
-// bindRawTextKeys has already excluded unmarked, bytewise keys.
-func (b *Binding) bindUnicodeCIColumns(ctx context.Context, table *TableDef) {
+	var unicodeCI []bool
 	var declared map[string]string
 	checked := false
 	for i, col := range table.Cols {
 		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) {
 			continue
 		}
-		// The marker is authoritative even when the original DDL is missing.
-		// A peer in a join may have the same declaration without an index.
+		// A marked weight index is authoritative even without the source DDL.
 		if !hasUnicodeCIIndex(table, col.Name) {
 			if !checked {
 				checked = true
@@ -66,12 +47,44 @@ func (b *Binding) bindUnicodeCIColumns(ctx context.Context, table *TableDef) {
 					declared, _ = declaredColumnCollations(ctx, table)
 				}
 			}
-			if declared[col.Name] != "utf8mb4_unicode_ci" {
+			unicode := declared[col.Name] == "utf8mb4_unicode_ci"
+			if hasRawTextKey(table, col.Name, unicode) {
+				// Both expression binding and runtime matchers use the scan
+				// schema. Never mutate the catalog or the DDL column type.
+				if bound == table {
+					bound = CloneTableDefForPlan(table, true)
+				}
+				key := *col
+				key.Typ.EnumEncoding = types.EnumCollationLegacy
+				bound.Cols[i] = &key
+				continue
+			}
+			if !unicode {
 				continue
 			}
 		}
-		b.markUnicodeCIColumn(i)
+		if unicodeCI == nil {
+			unicodeCI = make([]bool, len(table.Cols))
+		}
+		unicodeCI[i] = true
 	}
+	return bound, unicodeCI
+}
+
+// ALTER COPY replays the original COLLATE clause. A legacy text column
+// can carry that declaration without a CI selector. The final COPY schema
+// already accounts for renamed, added and explicitly redefined columns.
+func AlterCopyTableDefault(table *TableDef) *tree.InheritedTableDefault {
+	inherited := tree.NewInheritedTableDefault(table)
+	for _, col := range table.Cols {
+		if supportsColumnCharset(&col.Typ) && col.Typ.EnumEncoding == types.EnumCollationLegacy {
+			if inherited.LegacyTextColumns == nil {
+				inherited.LegacyTextColumns = make(map[string]bool)
+			}
+			inherited.LegacyTextColumns[col.Name] = true
+		}
+	}
+	return inherited
 }
 
 func (b *Binding) markUnicodeCIColumn(pos int) {
@@ -242,19 +255,23 @@ func unicodeCISetOutput(branches []*BindContext, idx int) bool {
 	return found && selected.identity == unicodeCILiteralCollation
 }
 
-func hasRawTextKey(table *TableDef, name string) bool {
-	pk := table.Pkey
-	raw := pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name))
+func hasRawTextKey(table *TableDef, name string, unicode bool) bool {
+	if pk := table.Pkey; pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name)) {
+		return true
+	}
 	for _, idx := range table.Indexes {
-		if !idx.Unique || !slices.Contains(idx.Parts, name) {
+		if !idx.Unique || !slices.Contains(idx.Parts, name) || IsUnicodeCIIndex(idx) {
 			continue
 		}
-		if IsUnicodeCIIndex(idx) {
-			return false
+		// Composite and prefix indexes store raw parts. Their backfill
+		// compares the stored keys, but adding one must not change the
+		// declared Unicode comparison of the whole column in a predicate.
+		if unicode && (len(idx.Parts) > 1 || catalog.IndexPrefixLengthsFromParams(idx.IndexAlgoParams)[name] > 0) {
+			continue
 		}
-		raw = true
+		return true
 	}
-	return raw
+	return false
 }
 
 func textColumnCollationScale(name string) (int32, bool) {
