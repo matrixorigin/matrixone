@@ -58,9 +58,7 @@ func groupedCountContext(t *testing.T) *fixedStatsCompilerContext {
 func buildGroupedCountPlan(t *testing.T, sql string) *plan.Query {
 	t.Helper()
 	ctx := groupedCountContext(t)
-	stmt := mustParseStmt(t, ctx.GetContext(), sql)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, ctx.GetContext(), ctx, sql)
 	return p.GetQuery()
 }
 

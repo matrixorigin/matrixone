@@ -110,9 +110,7 @@ func newShowIndexStatusTestContext(t *testing.T) *iscpLogCompilerContext {
 
 func TestShowIndexStatus(t *testing.T) {
 	cc := newShowIndexStatusTestContext(t)
-	stmt := mustParseStmt(t, t.Context(), "show index status from vt where State = 'stopped'")
-	defer stmt.Free()
-	p := mustBuildPlan(t, cc, stmt)
+	p := mustPlanWithContext(t, t.Context(), cc, "show index status from vt where State = 'stopped'")
 	query := p.GetQuery()
 	require.Equal(t, []string{"Key_name", "Table", "State", "Error_message", "Ignored_rows", "Max_bad_records", "Synced_at"}, query.Headings)
 	// the ignored tables are counted on behalf of vt
@@ -129,9 +127,7 @@ func TestShowIndexStatus(t *testing.T) {
 
 	// a table whose indexes keep no job and no ignored rows has an empty result of the same columns
 	cc.exec.rows = nil
-	stmt2 := mustParseStmt(t, t.Context(), "show index status from nation")
-	defer stmt2.Free()
-	p = mustBuildPlan(t, cc, stmt2)
+	p = mustPlanWithContext(t, t.Context(), cc, "show index status from nation")
 	require.Empty(t, showIndexIgnoredScans(p.GetQuery()))
 	require.Len(t, p.GetQuery().Headings, 7)
 }

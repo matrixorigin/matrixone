@@ -49,9 +49,7 @@ func TestSumAvgSQLBindingCoercesNumericOperands(t *testing.T) {
 			types.T_time.ToTypeWithScale(6), types.T_datetime.ToTypeWithScale(6),
 			types.T_timestamp.ToTypeWithScale(6),
 		} {
-			for _, shape := range []struct {
-				name, sql string
-			}{
+			for _, shape := range []namedSQL{
 				{"ordinary", "select " + name + "(n_name) from nation"},
 				{"distinct", "select " + name + "(distinct n_name) from nation"},
 				{"grouped", "select " + name + "(n_name) from nation group by n_regionkey"},

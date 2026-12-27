@@ -45,14 +45,12 @@ func requireTableDumpJSONTypeOverloads(t *testing.T, def *planpb.TableDef, overl
 
 func TestTableDumpJSONTypeBindingCompatibility(t *testing.T) {
 	compiler := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), `create table t (
+	built := mustPlanWithContext(t, t.Context(), compiler, `create table t (
 		id int primary key,
 		doc json,
 		kind varchar(32) generated always as (json_type(doc)) stored,
 		constraint valid_kind check (json_type(doc) in ('INTEGER', 'UNSIGNED INTEGER'))
 	)`)
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
 	fresh := built.GetDdl().GetCreateTable().GetTableDef()
 	requireTableDumpJSONTypeOverloads(t, fresh, 1)
 
@@ -139,11 +137,9 @@ func TestTableDumpVerifiesV429JSONTypeBindings(t *testing.T) {
 	require.Len(t, extra.Checks, 1)
 
 	compiler := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), "create table released_json_type ("+
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table released_json_type ("+
 		"id int primary key, doc json, kind varchar(32) generated always as (JSON_TYPE(doc)) stored, "+
 		"constraint released_json_type_integer check (JSON_TYPE(`doc`) = 'INTEGER'))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	stored := proto.Clone(target).(*planpb.TableDef)
 	stored.Checks = extra.Checks

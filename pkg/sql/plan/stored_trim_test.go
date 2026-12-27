@@ -48,9 +48,7 @@ func requireTrimOverload(t *testing.T, want int32, expr *planpb.Expr) {
 
 func buildTrimPlan(t *testing.T, compiler CompilerContext, sql string) *planpb.Plan {
 	t.Helper()
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, sql)
 	return built
 }
 

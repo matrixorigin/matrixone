@@ -110,9 +110,7 @@ func TestAlterCopyUnchangedBinaryProjection(t *testing.T) {
 		compiler.objects[name] = &pbplan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(def.TblId)}
 	}
 	compiler.SetContext(context.WithValue(compiler.GetContext(), defines.AlterCopyOpt{}, &pbplan.AlterCopyOpt{TargetTableName: "dst"}))
-	stmt := mustParseStmt(t, t.Context(), "insert into dst select v from src")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "insert into dst select v from src")
 	casts := 0
 	var visit func(*pbplan.Expr)
 	visit = func(e *pbplan.Expr) {

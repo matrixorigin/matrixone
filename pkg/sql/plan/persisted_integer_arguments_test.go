@@ -67,9 +67,7 @@ func TestPersistedIntegerArgumentGeneratedAndCheck(t *testing.T) {
 			if tc.callTemplate != "" {
 				call = fmt.Sprintf(tc.callTemplate, tc.argument)
 			}
-			stmt := mustParseStmt(t, t.Context(), fmt.Sprintf("create table t(a %s,g varchar(64) generated always as (%s) stored,check(length(%s)>=0))", tc.sqlType, call, call))
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, fmt.Sprintf("create table t(a %s,g varchar(64) generated always as (%s) stored,check(length(%s)>=0))", tc.sqlType, call, call))
 			original := built.GetDdl().GetCreateTable().GetTableDef()
 			require.NotNil(t, original)
 			wire, err := proto.Marshal(original)
@@ -160,9 +158,7 @@ func TestPersistedIntegerArgumentDefaultOrigin(t *testing.T) {
 		{"1.5e0", "a.b"}, {"cast(1.5 as double)", "a"}, {"2.5", "a.b.c"},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
-			stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(64) default (substring_index('a.b.c.d','.',"+tc.source+")))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a varchar(64) default (substring_index('a.b.c.d','.',"+tc.source+")))")
 			var def *planpb.Default
 			for _, col := range built.GetDdl().GetCreateTable().GetTableDef().Cols {
 				if col.Name == "a" {

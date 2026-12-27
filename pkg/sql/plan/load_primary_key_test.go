@@ -178,18 +178,14 @@ func TestLoadPrimaryKeyValidationExemptions(t *testing.T) {
 func TestLoadCompositePrimaryKeyValidationPlan(t *testing.T) {
 	ctx := newTestCompiler(t, true)
 	setLoadPrimaryKeyCheck(ctx, 1)
-	create := mustParseStmt(t, t.Context(), "create table load_tuple(a int,b int,primary key(a,b))")
-	defer create.Free()
-	ddl := mustBuildPlan(t, ctx, create)
+	ddl := mustPlanWithContext(t, t.Context(), ctx, "create table load_tuple(a int,b int,primary key(a,b))")
 	table := ddl.GetDdl().GetCreateTable().TableDef
 	table.TblId = 990030411
 	table.TableType = catalog.SystemOrdinaryRel
 	table.Cols = append(table.Cols, MakeRowIdColDef())
 	ctx.tables["load_tuple"] = table
 	ctx.objects["load_tuple"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "load_tuple"}
-	stmt := mustParseStmt(t, t.Context(), "load data inline format='csv', data='1,1' into table load_tuple fields terminated by ','")
-	defer stmt.Free()
-	pn := mustBuildPlan(t, ctx, stmt)
+	pn := mustPlanWithContext(t, t.Context(), ctx, "load data inline format='csv', data='1,1' into table load_tuple fields terminated by ','")
 	found := false
 	for _, n := range pn.GetQuery().Nodes {
 		if n.NodeType == planpb.Node_JOIN && n.JoinType == planpb.Node_DEDUP {

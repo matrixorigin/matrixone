@@ -26,9 +26,7 @@ import (
 
 func buildTableDumpBinaryTableDef(t *testing.T, ctx CompilerContext) *planpb.TableDef {
 	t.Helper()
-	stmt := mustParseStmt(t, t.Context(), "create table t(src varchar(256), g varbinary(512) generated always as (binary src) stored)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, "create table t(src varchar(256), g varbinary(512) generated always as (binary src) stored)")
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, def)
 	return def

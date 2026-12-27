@@ -80,9 +80,7 @@ func TestGroupingSetInputSharingProtocolGate(t *testing.T) {
 	build := func(version int64) *planpb.Query {
 		t.Helper()
 		setPlanTestGlobalVariable(t, ctx.GetProcess().GetService(), moruntime.MOProtocolVersion, version)
-		stmt := mustParseStmt(t, context.Background(), sql)
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, context.Background(), ctx, sql)
 		return built.GetQuery()
 	}
 

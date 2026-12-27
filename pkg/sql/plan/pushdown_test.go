@@ -833,10 +833,7 @@ func TestPushdownLimitToSortGuards(t *testing.T) {
 }
 
 func TestDerivedSortPaginationKeepsBoundaries(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
+	for _, test := range []namedSQL{
 		{"zero outer limit", "select * from (select empno from constraint_test.emp order by empno desc limit 10) d limit 0"},
 		{"filter above inner page", "select * from (select empno from constraint_test.emp order by empno desc limit 10) d where empno < 5 limit 3"},
 		{"exhausted inner page", "select * from (select empno from constraint_test.emp order by empno desc limit 10) d limit 3 offset 10"},

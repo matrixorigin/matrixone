@@ -57,7 +57,7 @@ func TestCorrelationSinkReductionPreservesMainOutput(t *testing.T) {
 }
 
 func TestDependentDMLStepOwnership(t *testing.T) {
-	cases := []struct{ name, sql string }{
+	cases := []namedSQL{
 		{"ordinary_external", "INSERT INTO dependent_ext SELECT n.N_NATIONKEY FROM NATION n"},
 		{"dependent_select", "SELECT (SELECT (SELECT n.N_NATIONKEY)) FROM NATION n"},
 		{"dependent_external", "INSERT INTO dependent_ext SELECT (SELECT (SELECT n.N_NATIONKEY)) FROM NATION n"},

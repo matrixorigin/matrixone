@@ -61,9 +61,7 @@ func TestRangeScalarKeyDedupPlan(t *testing.T) {
 				stats.MaxValMap["k"] = 256
 				ctx.statsCache.Set(mock.tables[name].TblId, stats)
 			}
-			stmt := mustParseStmt(t, context.Background(), tc.query)
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, context.Background(), ctx, tc.query)
 			q := p.GetQuery()
 			scans := 0
 			seen := make(map[int32]bool)

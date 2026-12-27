@@ -1242,13 +1242,9 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 		)`
 	mustPlanSQL(t, immediateParent)
 
-	for _, tt := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "empty intermediate scope",
-			sql: `SELECT n1.N_NATIONKEY
+	for _, tt := range []namedSQL{
+		{"empty intermediate scope",
+			`SELECT n1.N_NATIONKEY
 				FROM NATION n1
 				WHERE EXISTS (
 					SELECT 1
@@ -1258,11 +1254,9 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 							WHERE n3.N_NATIONKEY = n1.N_NATIONKEY
 						) d
 					)
-				)`,
-		},
-		{
-			name: "empty then non-empty intermediate scopes",
-			sql: `SELECT n1.N_NATIONKEY
+				)`},
+		{"empty then non-empty intermediate scopes",
+			`SELECT n1.N_NATIONKEY
 				FROM NATION n1
 				WHERE EXISTS (
 					SELECT 1
@@ -1275,11 +1269,9 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 							) d
 						)
 					)
-				)`,
-		},
-		{
-			name: "non-empty then empty intermediate scopes",
-			sql: `SELECT n1.N_NATIONKEY
+				)`},
+		{"non-empty then empty intermediate scopes",
+			`SELECT n1.N_NATIONKEY
 				FROM NATION n1
 				WHERE EXISTS (
 					SELECT 1 FROM NATION n2
@@ -1292,11 +1284,9 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 							) d
 						)
 					)
-				)`,
-		},
-		{
-			name: "grandparent only",
-			sql: `SELECT n1.N_NATIONKEY
+				)`},
+		{"grandparent only",
+			`SELECT n1.N_NATIONKEY
 				FROM NATION n1
 				WHERE EXISTS (
 					SELECT 1 FROM NATION n2
@@ -1307,11 +1297,9 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 								WHERE n3.N_NATIONKEY = n1.N_NATIONKEY
 							) d
 						)
-				)`,
-		},
-		{
-			name: "mixed immediate and grandparent",
-			sql: `SELECT n1.N_NATIONKEY
+				)`},
+		{"mixed immediate and grandparent",
+			`SELECT n1.N_NATIONKEY
 				FROM NATION n1
 				WHERE EXISTS (
 					SELECT 1 FROM NATION n2
@@ -1323,8 +1311,7 @@ func TestCorrelatedDerivedTableForwardsDeepAncestor(t *testing.T) {
 									AND n3.N_NATIONKEY = n1.N_NATIONKEY
 							) d
 						)
-				)`,
-		},
+				)`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := mustPlanSQL(t, tt.sql)
@@ -1575,41 +1562,30 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 }
 
 func TestFilteringOrOfExistsUsesOneUnionSemiJoin(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "different inner relations",
-			sql: `select n.n_name from tpch.nation n where
+	tests := []namedSQL{
+		{"different inner relations",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.region r where r.r_regionkey = n.n_regionkey) or
-				exists (select 1 from tpch.nation n2 where n2.n_regionkey = n.n_regionkey)`,
-		},
-		{
-			name: "composite correlation key",
-			sql: `select n.n_name from tpch.nation n where
+				exists (select 1 from tpch.nation n2 where n2.n_regionkey = n.n_regionkey)`},
+		{"composite correlation key",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.nation n2 where
 					n2.n_regionkey = n.n_regionkey and n2.n_name = n.n_name) or
 				exists (select 1 from tpch.nation n3 where
-					n3.n_regionkey = n.n_regionkey and n3.n_name = n.n_name)`,
-		},
-		{
-			name: "three branches",
-			sql: `select n.n_name from tpch.nation n where
+					n3.n_regionkey = n.n_regionkey and n3.n_name = n.n_name)`},
+		{"three branches",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.region r where r.r_regionkey = n.n_regionkey) or
 				exists (select 1 from tpch.nation n2 where n2.n_regionkey = n.n_regionkey) or
-				exists (select 1 from tpch.nation n3 where n3.n_regionkey = n.n_regionkey)`,
-		},
-		{
-			name: "independent disjunctions",
-			sql: `select n.n_name from tpch.nation n where (
+				exists (select 1 from tpch.nation n3 where n3.n_regionkey = n.n_regionkey)`},
+		{"independent disjunctions",
+			`select n.n_name from tpch.nation n where (
 				exists (select 1 from tpch.region r1 where r1.r_regionkey = n.n_regionkey) or
 				exists (select 1 from tpch.nation n2 where n2.n_regionkey = n.n_regionkey)
 			) and (
 				exists (select 1 from tpch.nation n3 where n3.n_nationkey = n.n_nationkey) or
 				exists (select 1 from tpch.nation n4 where n4.n_nationkey = n.n_nationkey)
-			)`,
-		},
+			)`},
 	}
 
 	for _, tt := range tests {
@@ -1627,56 +1603,39 @@ func TestFilteringOrOfExistsUsesOneUnionSemiJoin(t *testing.T) {
 }
 
 func TestFilteringOrOfExistsRewriteControls(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "different outer keys",
-			sql: `select n.n_name from tpch.nation n where
+	tests := []namedSQL{
+		{"different outer keys",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.region r1 where r1.r_regionkey = n.n_regionkey) or
-				exists (select 1 from tpch.region r2 where r2.r_regionkey = n.n_nationkey)`,
-		},
-		{
-			name: "negative existential",
-			sql: `select n.n_name from tpch.nation n where
+				exists (select 1 from tpch.region r2 where r2.r_regionkey = n.n_nationkey)`},
+		{"negative existential",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.region r1 where r1.r_regionkey = n.n_regionkey) or
-				not exists (select 1 from tpch.region r2 where r2.r_regionkey = n.n_regionkey)`,
-		},
-		{
-			name: "non equality correlation",
-			sql: `select n.n_name from tpch.nation n where
+				not exists (select 1 from tpch.region r2 where r2.r_regionkey = n.n_regionkey)`},
+		{"non equality correlation",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.region r1 where r1.r_regionkey = n.n_regionkey) or
-				exists (select 1 from tpch.region r2 where r2.r_regionkey > n.n_regionkey)`,
-		},
-		{
-			name: "projected boolean",
-			sql: `select
+				exists (select 1 from tpch.region r2 where r2.r_regionkey > n.n_regionkey)`},
+		{"projected boolean",
+			`select
 				exists (select 1 from tpch.region r1 where r1.r_regionkey = n.n_regionkey) or
 				exists (select 1 from tpch.region r2 where r2.r_regionkey = n.n_regionkey)
-			from tpch.nation n`,
-		},
-		{
-			name: "three valued in",
-			sql: `select n.n_name from tpch.nation n where
+			from tpch.nation n`},
+		{"three valued in",
+			`select n.n_name from tpch.nation n where
 				n.n_regionkey in (select r1.r_regionkey from tpch.region r1) or
-				n.n_regionkey in (select r2.r_regionkey from tpch.region r2)`,
-		},
-		{
-			name: "volatile branch predicate",
-			sql: `select n.n_name from tpch.nation n where
+				n.n_regionkey in (select r2.r_regionkey from tpch.region r2)`},
+		{"volatile branch predicate",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.region r1 where
 					r1.r_regionkey = n.n_regionkey and rand() > 0.5) or
-				exists (select 1 from tpch.region r2 where r2.r_regionkey = n.n_regionkey)`,
-		},
-		{
-			name: "fallible projected key",
-			sql: `select n.n_name from tpch.nation n where
+				exists (select 1 from tpch.region r2 where r2.r_regionkey = n.n_regionkey)`},
+		{"fallible projected key",
+			`select n.n_name from tpch.nation n where
 				exists (select 1 from tpch.region r1 where
 					hll_cardinality(cast(r1.r_comment as varbinary)) = n.n_regionkey) or
 				exists (select 1 from tpch.region r2 where
-					hll_cardinality(cast(r2.r_comment as varbinary)) = n.n_regionkey)`,
-		},
+					hll_cardinality(cast(r2.r_comment as varbinary)) = n.n_regionkey)`},
 	}
 
 	for _, tt := range tests {
@@ -3055,10 +3014,7 @@ func TestExistenceMarkProducerProof(t *testing.T) {
 }
 
 func TestCorrelatedScalarRootZeroKeepsInnerScan(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"filtered", `select n.n_nationkey, (select n.n_nationkey from tpch.region r where r.r_regionkey > n.n_nationkey limit 0) as v from tpch.nation n`},
 		{"arithmetic in comparison", `select n.n_nationkey, (select n.n_nationkey from tpch.region r where r.r_regionkey > n.n_nationkey + 1 limit 0) as v from tpch.nation n`},
 		{"unfiltered", `select n.n_nationkey, (select n.n_nationkey from tpch.region r limit 0) as v from tpch.nation n`},

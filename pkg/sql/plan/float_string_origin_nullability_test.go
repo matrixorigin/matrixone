@@ -32,9 +32,7 @@ import (
 func TestLegacyFloatOriginRejectsForgedRootNullability(t *testing.T) {
 	mock := newTestOptimizer(t)
 	compiler := &mock.ctxt
-	stmt := mustParseStmt(t, t.Context(), "select coalesce(cast(x'61' as char), 'fallback')")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "select coalesce(cast(x'61' as char), 'fallback')")
 	q := built.GetQuery()
 	require.NotNil(t, q)
 	var root *planpb.Expr

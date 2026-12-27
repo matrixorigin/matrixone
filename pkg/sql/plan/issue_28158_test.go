@@ -207,39 +207,30 @@ func issue28158EqualityFilter(tag, colPos int32, value int64) *plan.Expr {
 }
 
 func TestIssue28158KeepsUnsafeOrUnfilteredShapesUnchanged(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "unfiltered outer relation",
-			sql: `
+	tests := []namedSQL{
+		{"unfiltered outer relation",
+			`
 			SELECT o.o_orderkey,
 			       (SELECT MAX(l.l_quantity)
 			          FROM lineitem l
 			         WHERE l.l_orderkey = o.o_orderkey)
-			  FROM orders o`,
-		},
-		{
-			name: "volatile outer predicate",
-			sql: `
+			  FROM orders o`},
+		{"volatile outer predicate",
+			`
 			SELECT o.o_orderkey,
 			       (SELECT MAX(l.l_quantity)
 			          FROM lineitem l
 			         WHERE l.l_orderkey = o.o_orderkey)
 			  FROM orders o
-			 WHERE o.o_orderkey > FLOOR(RAND() * 100)`,
-		},
-		{
-			name: "computed inner key",
-			sql: `
+			 WHERE o.o_orderkey > FLOOR(RAND() * 100)`},
+		{"computed inner key",
+			`
 			SELECT o.o_orderkey,
 			       (SELECT MAX(l.l_quantity)
 			          FROM lineitem l
 			         WHERE l.l_orderkey + 1 = o.o_orderkey)
 			  FROM orders o
-			 WHERE o.o_orderkey = 1`,
-		},
+			 WHERE o.o_orderkey = 1`},
 	}
 
 	for _, test := range tests {

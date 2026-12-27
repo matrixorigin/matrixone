@@ -264,14 +264,12 @@ func TestBuildMedianWithinGroupRejectsInvalidShape(t *testing.T) {
 }
 
 func BenchmarkBuildMedianForms(b *testing.B) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "ordinary", sql: "select median(a) from select_test.bind_select"},
-		{name: "within_group", sql: "select median() within group (order by a) from select_test.bind_select"},
-		{name: "ordinary_scalar_subquery", sql: "select median((select 1)) from select_test.bind_select"},
-		{name: "within_group_scalar_subquery", sql: "select median() within group (order by (select 1)) from select_test.bind_select"},
+	for _, tc := range []namedSQL{
+		{"ordinary", "select median(a) from select_test.bind_select"},
+		{"within_group", "select median() within group (order by a) from select_test.bind_select"},
+		{"ordinary_scalar_subquery", "select median((select 1)) from select_test.bind_select"},
+		{"within_group_scalar_subquery",
+			"select median() within group (order by (select 1)) from select_test.bind_select"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			ctx := newTestCompiler(b, true)

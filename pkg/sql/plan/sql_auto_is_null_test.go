@@ -46,9 +46,7 @@ func newSqlAutoIsNullTestContext(t *testing.T, value interface{}, resolveErr err
 
 func buildSqlAutoIsNullQuery(t *testing.T, cc *MockCompilerContext, sql string) *plan.Query {
 	t.Helper()
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-	p := mustBuildPlan(t, cc, stmt)
+	p := mustPlanWithContext(t, t.Context(), cc, sql)
 	require.NotNil(t, p.GetQuery())
 	return p.GetQuery()
 }

@@ -85,9 +85,7 @@ func TestTableDumpHistoricalJSONDefaults(t *testing.T) {
 
 func TestTableDumpRejectsMixedJSONEra(t *testing.T) {
 	compiler := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), "create table mixed_json_era(a int default (ifnull(json_length('null'),0) + ifnull(json_length('null'),0)))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table mixed_json_era(a int default (ifnull(json_length('null'),0) + ifnull(json_length('null'),0)))")
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	item := tableDumpExpressions(target)[0]
 	parsed, ast, _, err := parseTableDumpExpression(t.Context(), item.origin, "")

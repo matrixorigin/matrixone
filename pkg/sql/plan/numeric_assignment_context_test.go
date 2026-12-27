@@ -953,7 +953,7 @@ func TestPreparedNumericContextUsesPaginatedTableFunctionProjection(t *testing.T
 	const joined = " from v cross join " + function
 	const projection = source + "v.*, g.*, ? + ? as sal" + joined + " limit 2)"
 	const outerLimit = " limit 1"
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"no_outer_limit", "insert into " + target + projection},
 		{"outer_limit", "insert into " + target + projection + outerLimit},
 		{"explicit_columns", "insert into " + target + source + "v.i, g.result, ? + ? as sal" + joined + " limit 2)" + outerLimit},

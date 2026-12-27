@@ -176,9 +176,7 @@ func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
 		{wide, "point BIGINT bounds", widePredicate(0), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt := mustParseStmt(t, tc.ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate)
-			defer stmt.Free()
-			p := mustBuildPlan(t, tc.ctx, stmt)
+			p := mustPlanWithContext(t, tc.ctx.GetContext(), tc.ctx, "select n_regionkey from nation where "+tc.predicate)
 			var scan *planpb.Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -407,9 +405,7 @@ func TestPlanNonPrimaryInBlockFilters(t *testing.T) {
 				TableCnt: 60000, BlockNumber: 9,
 				ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{"n_name": {Overlap: 1}, "n_regionkey": {Overlap: 1}},
 			}}
-			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			scans, inFilters := 0, 0
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_TABLE_SCAN {

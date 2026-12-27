@@ -284,9 +284,7 @@ func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
 	compiler := NewMockCompilerContext(true, proc)
 
 	const sizeExpr = `json_length(json_extract('{"n":[1]}', '$.n'))`
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		{"nth_value", "select nth_value(v, " + sizeExpr + ") over (order by v) from (select 7 as v) as input"},
 		{"ema", "select ema(v, " + sizeExpr + ") over (order by v) from (select 7 as v) as input"},
 		{"range frame", "select count(*) over (order by d range between interval " + sizeExpr +
@@ -1082,22 +1080,11 @@ func TestBuildPlanDefaultValueWindowFrames(t *testing.T) {
 }
 
 func TestPreparedNamedWindowParameterMetadata(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "used",
-			sql:  "select sum(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)",
-		},
-		{
-			name: "unused",
-			sql:  "select 1 from nation window w as (order by n_nationkey rows ? preceding)",
-		},
-		{
-			name: "reused by multiple functions",
-			sql:  "select sum(n_nationkey) over w, avg(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)",
-		},
+	tests := []namedSQL{
+		{"used", "select sum(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)"},
+		{"unused", "select 1 from nation window w as (order by n_nationkey rows ? preceding)"},
+		{"reused by multiple functions",
+			"select sum(n_nationkey) over w, avg(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)"},
 	}
 
 	for _, test := range tests {

@@ -35,9 +35,7 @@ const admissionPrefixTimestampType = types.T_timestamp
 func admissionPrefixFixtureContext(t *testing.T, ddl string) *MockCompilerContext {
 	t.Helper()
 	ctx := newTestOptimizer(t).CurrentContext().(*MockCompilerContext)
-	stmt := mustParseStmt(t, t.Context(), ddl)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, ddl)
 	def := p.GetDdl().GetCreateTable().TableDef
 	require.NotNil(t, def)
 	// The mock catalog resolves update targets through the hidden rowid
@@ -61,9 +59,7 @@ func admissionPrefixFixtureContext(t *testing.T, ddl string) *MockCompilerContex
 
 func admissionPrefixBuildPlan(t *testing.T, ctx *MockCompilerContext, sql string) *Plan {
 	t.Helper()
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, sql)
 	require.NotNil(t, p.GetQuery())
 	return p
 }
@@ -426,9 +422,7 @@ func TestUpdateIgnorePrefixAdmissionRelationsPlan(t *testing.T) {
 			sql := "update ignore constraint_test.t_on_update_gen a " +
 				"join constraint_test.t_on_update_gen b on a.id = b.id set " + tc.assignments
 
-			stmt := mustParseStmt(t, t.Context(), sql)
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, sql)
 			query := built.GetQuery()
 
 			checkFilters := []int32{}

@@ -1154,12 +1154,9 @@ func TestInetNtoaLiteralDomains(t *testing.T) {
 }
 
 func TestInetNtoaNestedLiteralDomains(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "concat keeps nested hex as string prefix", sql: "select inet_ntoa(concat(X'31'))"},
-		{name: "cast keeps nested hex as string prefix", sql: "select inet_ntoa(cast(X'31' as char))"},
+	for _, test := range []namedSQL{
+		{"concat keeps nested hex as string prefix", "select inet_ntoa(concat(X'31'))"},
+		{"cast keeps nested hex as string prefix", "select inet_ntoa(cast(X'31' as char))"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stmt := mustParseStmt(t, context.Background(), test.sql)

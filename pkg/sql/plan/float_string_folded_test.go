@@ -222,9 +222,7 @@ func TestLegacyFloatDefaultSessionWitnesses(t *testing.T) {
 			if tc.explicit {
 				value = "cast(a as char(32))"
 			}
-			stmt := mustParseStmt(t, creation, "create table t(a double, g varchar(100) default (concat("+value+","+tc.suffix+")))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, creation, compiler, "create table t(a double, g varchar(100) default (concat("+value+","+tc.suffix+")))")
 			source := built.GetDdl().GetCreateTable().TableDef
 			require.Equal(t, !tc.explicit, hasLegacyFloatStringCast(source.Cols[1].Default.Expr))
 			snapshot := proto.Clone(source)
@@ -297,9 +295,7 @@ func TestLegacyFloatDefaultSessionWitnesses(t *testing.T) {
 
 func TestHistoricalFloatJSONFoldingAdmission(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
-	stmt := mustParseStmt(t, compiler.GetContext(), "create table t(g varchar(100) default(json_unquote(json_array(cast('1e20' as double)))))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, compiler.GetContext(), compiler, "create table t(g varchar(100) default(json_unquote(json_array(cast('1e20' as double)))))")
 	def := built.GetDdl().GetCreateTable().TableDef
 	expr := def.Cols[0].Default.Expr
 	require.NotNil(t, expr.GetF(), "ordinary binding preserves JSON admission identity")
@@ -510,9 +506,7 @@ func TestCreateViewCastLiteralNullability87(t *testing.T) {
 			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             sql,
 		}
-		stmt := mustParseStmt(t, context.Background(), sql)
-		defer stmt.Free()
-		p := mustBuildPlan(t, ctx, stmt)
+		p := mustPlanWithContext(t, context.Background(), ctx, sql)
 		cv := p.GetDdl().GetCreateView()
 		require.NotNil(t, cv, sql)
 		return cv.GetTableDef()

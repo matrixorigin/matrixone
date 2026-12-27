@@ -4985,12 +4985,9 @@ func addCostActivityRegularIndex(t testing.TB, ctx *encodedIndexPlanTestContext,
 
 func TestEncodedIndexCostChoosesProfitableSiblingIndependentOfDDLOrder(t *testing.T) {
 	narrowParts := []string{"state", catalog.CreateAlias(catalog.CPrimaryKeyColName)}
-	for _, query := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "point backfill", sql: "select amount from cost_activity where state = 'READY'"},
-		{name: "range backfill", sql: "select created_at from cost_activity where amount between 1 and 2"},
+	for _, query := range []namedSQL{
+		{"point backfill", "select amount from cost_activity where state = 'READY'"},
+		{"range backfill", "select created_at from cost_activity where amount between 1 and 2"},
 	} {
 		for _, narrowFirst := range []bool{true, false} {
 			order := "wide first"
@@ -8716,18 +8713,11 @@ func TestRangeBackfillUsesCompleteRangeIndexAlternative(t *testing.T) {
 }
 
 func TestScopedForceHintsRejectLossyPrefixIndex(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "order by",
-			sql:  "select id from index_hint_t force index for order by(idx_a) where a between 'abcX' and 'abdA' order by a",
-		},
-		{
-			name: "group by",
-			sql:  "select a, count(*) from index_hint_t force index for group by(idx_a) where a between 'abcX' and 'abdA' group by a",
-		},
+	tests := []namedSQL{
+		{"order by",
+			"select id from index_hint_t force index for order by(idx_a) where a between 'abcX' and 'abdA' order by a"},
+		{"group by",
+			"select a, count(*) from index_hint_t force index for group by(idx_a) where a between 'abcX' and 'abdA' group by a"},
 	}
 
 	for _, test := range tests {

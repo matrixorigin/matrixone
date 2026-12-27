@@ -273,13 +273,9 @@ func TestCTELazyBindingVisibilityGuards(t *testing.T) {
 func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "exists subquery cannot add a recursive source",
-			sql: `
+	for _, test := range []namedSQL{
+		{"exists subquery cannot add a recursive source",
+			`
 				with recursive r(n) as (
 					select 1
 					union all
@@ -288,11 +284,9 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 					where exists (select 1 from r nested)
 					  and n < 3
 				)
-				select * from r`,
-		},
-		{
-			name: "scalar subquery cannot add a recursive source",
-			sql: `
+				select * from r`},
+		{"scalar subquery cannot add a recursive source",
+			`
 				with recursive r(n) as (
 					select 1
 					union all
@@ -304,11 +298,9 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 					from r
 					where n < 3
 				)
-				select * from r`,
-		},
-		{
-			name: "nested recursive cte cannot add an outer recursive source",
-			sql: `
+				select * from r`},
+		{"nested recursive cte cannot add an outer recursive source",
+			`
 				with recursive r(n) as (
 					select 1
 					union all
@@ -325,8 +317,7 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 						select 1 from x
 					  )
 				)
-				select * from r`,
-		},
+				select * from r`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := runOneStmt(mock, t, test.sql)
@@ -1666,7 +1657,7 @@ func TestCTEScalarUnionRowBound(t *testing.T) {
 }
 
 func TestCTEMultiReferenceBoundedLimitKeepsUnsafeConsumersInline(t *testing.T) {
-	for _, test := range []struct{ name, sql string }{
+	for _, test := range []namedSQL{
 		{"grouped output", `with c as (
 			select l_suppkey, sum(l_extendedprice) as v from lineitem group by l_suppkey
 		) select v from c union all select v from c limit 2`},
@@ -2334,31 +2325,24 @@ func TestCTEReuseCurrentRolesExemptionRejectsAmplifyingSubtree(t *testing.T) {
 	require.Equal(t, 1, countReachableNodeType(purePlan.GetQuery(), planpb.Node_SINK))
 	require.Equal(t, 1, countReachableTableFunction(purePlan.GetQuery(), "mo_current_roles"))
 
-	earlyStopQueries := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "limit union",
-			sql: `
+	earlyStopQueries := []namedSQL{
+		{"limit union",
+			`
 				WITH c AS (
 					SELECT l.l_comment, r.role_id
 					FROM lineitem l CROSS JOIN mo_current_roles() r
 				)
 				(SELECT role_id FROM c LIMIT 1)
 				UNION ALL
-				(SELECT role_id FROM c LIMIT 1)`,
-		},
-		{
-			name: "semi join",
-			sql: `
+				(SELECT role_id FROM c LIMIT 1)`},
+		{"semi join",
+			`
 				WITH c AS (
 					SELECT l.l_comment, r.role_id
 					FROM lineitem l CROSS JOIN mo_current_roles() r
 				)
 				SELECT role_id FROM c a
-				WHERE EXISTS (SELECT 1 FROM c b WHERE a.role_id = b.role_id)`,
-		},
+				WHERE EXISTS (SELECT 1 FROM c b WHERE a.role_id = b.role_id)`},
 	}
 	for _, test := range earlyStopQueries {
 		t.Run(test.name, func(t *testing.T) {

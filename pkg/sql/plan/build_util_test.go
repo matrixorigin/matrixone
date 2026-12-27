@@ -128,11 +128,9 @@ func TestStoredGeneratedFunctionIdentities(t *testing.T) {
 // comparisons without changing either definition.
 func TestArchiveWithPreviousMainFunctionIDs(t *testing.T) {
 	compiler := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), `create table g (
+	bound := mustPlanWithContext(t, t.Context(), compiler, `create table g (
 		id int primary key, t varchar(20), n bigint, u bigint unsigned, f uuid,
 		ver smallint generated always as (uuid_extract_version(f)) stored)`)
-	defer stmt.Free()
-	bound := mustBuildPlan(t, compiler, stmt)
 	target := bound.GetDdl().GetCreateTable().GetTableDef()
 	source := DeepCopyTableDef(target, true)
 	fixtures := generatedFunctionFixtures(t)

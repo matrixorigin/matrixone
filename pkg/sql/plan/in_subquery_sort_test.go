@@ -50,10 +50,7 @@ func TestInSubqueryEliminatesUnobservedSort(t *testing.T) {
 func TestInSubqueryRetainsObservableOrUnsafeSort(t *testing.T) {
 	const from = "select l.a from bvt_test1.t1 l where "
 	const right = "(select r.a from bvt_test2.t2 r "
-	for _, tt := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tt := range []namedSQL{
 		{"limit", from + "l.a in " + right + "order by r.a limit 2)"},
 		{"offset", from + "l.a in " + right + "order by r.a limit 2 offset 1)"},
 		{"correlation", from + "l.a in " + right + "where r.b = l.b order by r.a)"},

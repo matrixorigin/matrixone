@@ -77,10 +77,7 @@ func TestPartitionTopNRecognizesRankWithBoundaryTies(t *testing.T) {
 }
 
 func TestPartitionTopNFallsBackForUnsupportedShapes(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{"too large", formatPartitionTopNSQL("rn <= 1025")},
 		{"or", formatPartitionTopNSQL("rn <= 2 or o_orderkey > 0")},
 		{"wrapped rank", formatPartitionTopNSQL("rn + 0 <= 2")},

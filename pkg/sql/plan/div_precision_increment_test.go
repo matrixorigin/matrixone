@@ -500,9 +500,7 @@ func TestDivisionSQLBoundaries(t *testing.T) {
 			mock := NewMockCompilerContext(true, nil)
 			mock.GetProcessFunc = func() *process.Process { return proc }
 			ctx := divPrecisionCompilerContext{CompilerContext: mock, increment: test.increment}
-			statement := mustParseStmt(t, t.Context(), test.sql)
-			defer statement.Free()
-			plan := mustBuildPlan(t, ctx, statement)
+			plan := mustPlanWithContext(t, t.Context(), ctx, test.sql)
 			query := plan.GetQuery()
 			expr := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[0]
 			result, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, expr)

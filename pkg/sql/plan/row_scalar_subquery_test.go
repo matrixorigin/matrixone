@@ -145,69 +145,82 @@ func TestScalarAggregateSubqueryRefreshPreservesIfNullContract(t *testing.T) {
 }
 
 func TestRowConstructorScalarSubqueryComparisonBuilds(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{name: "equal", sql: "select (1, 'AFRICA') = (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "not equal", sql: "select (1, 'AFRICA') <> (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "less", sql: "select (1, 'AFRICA') < (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "less equal", sql: "select (1, 'AFRICA') <= (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "greater", sql: "select (1, 'AFRICA') > (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "greater equal", sql: "select (1, 'AFRICA') >= (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "null safe equal", sql: "select (1, 'AFRICA') <=> (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "subquery on left", sql: "select (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0) < (1, 'AFRICA')"},
-		{name: "constant subquery", sql: "select (1, 'AFRICA') = (select 1, 'AFRICA')"},
-		{name: "nested scalar in left row", sql: "select (1, (select 'AFRICA')) = (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
-		{name: "nested scalar in right row", sql: "select (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0) = ((select 0), 'AFRICA')"},
-		{name: "correlated", sql: `select N_NATIONKEY from NATION
+	tests := []namedSQL{
+		{"equal", "select (1, 'AFRICA') = (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"not equal", "select (1, 'AFRICA') <> (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"less", "select (1, 'AFRICA') < (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"less equal", "select (1, 'AFRICA') <= (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"greater", "select (1, 'AFRICA') > (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"greater equal", "select (1, 'AFRICA') >= (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"null safe equal", "select (1, 'AFRICA') <=> (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"subquery on left", "select (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0) < (1, 'AFRICA')"},
+		{"constant subquery", "select (1, 'AFRICA') = (select 1, 'AFRICA')"},
+		{"nested scalar in left row",
+			"select (1, (select 'AFRICA')) = (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0)"},
+		{"nested scalar in right row",
+			"select (select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = 0) = ((select 0), 'AFRICA')"},
+		{"correlated",
+			`select N_NATIONKEY from NATION
 			where (N_REGIONKEY, N_NAME) =
 				(select R_REGIONKEY, R_NAME from REGION where R_REGIONKEY = N_REGIONKEY)`},
-		{name: "correlated first result", sql: `select N_NATIONKEY from NATION n
+		{"correlated first result",
+			`select N_NATIONKEY from NATION n
 			where (n.N_REGIONKEY, n.N_REGIONKEY) =
 				(select n.N_REGIONKEY, r.R_REGIONKEY from REGION r where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "correlated later result", sql: `select N_NATIONKEY from NATION n
+		{"correlated later result",
+			`select N_NATIONKEY from NATION n
 			where (n.N_REGIONKEY, n.N_REGIONKEY) =
 				(select r.R_REGIONKEY, n.N_REGIONKEY from REGION r where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "correlated result with constant", sql: `select N_NATIONKEY from NATION n
+		{"correlated result with constant",
+			`select N_NATIONKEY from NATION n
 			where (n.N_REGIONKEY, 1) =
 				(select n.N_REGIONKEY, 1 from REGION r where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "correlated outer-only result with limit", sql: `select N_NATIONKEY from NATION n
+		{"correlated outer-only result with limit",
+			`select N_NATIONKEY from NATION n
 			where (n.N_REGIONKEY, 1) =
 				(select n.N_REGIONKEY, 1 from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY limit 1)`},
-		{name: "correlated outer-only result with distinct", sql: `select N_NATIONKEY from NATION n
+		{"correlated outer-only result with distinct",
+			`select N_NATIONKEY from NATION n
 			where (n.N_REGIONKEY, 1) =
 				(select distinct n.N_REGIONKEY, 1 from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "correlated later result with limit", sql: `select N_NATIONKEY from NATION n
+		{"correlated later result with limit",
+			`select N_NATIONKEY from NATION n
 			where (n.N_REGIONKEY, n.N_REGIONKEY) =
 				(select r.R_REGIONKEY, n.N_REGIONKEY from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY limit 1)`},
-		{name: "correlated later result with distinct", sql: `select N_NATIONKEY from NATION n
+		{"correlated later result with distinct",
+			`select N_NATIONKEY from NATION n
 			where (n.N_REGIONKEY, n.N_REGIONKEY) =
 				(select distinct r.R_REGIONKEY, n.N_REGIONKEY from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "correlated aggregate having empty", sql: `select N_NATIONKEY from NATION n
+		{"correlated aggregate having empty",
+			`select N_NATIONKEY from NATION n
 			where (0, null) <=>
 				(select count(*), sum(r.R_REGIONKEY) from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY + 100 having count(*) = 0)`},
-		{name: "correlated aggregate first outer result", sql: `select N_NATIONKEY from NATION n
+		{"correlated aggregate first outer result",
+			`select N_NATIONKEY from NATION n
 			where (0, 1, 0) =
 				(select n.N_REGIONKEY, count(*), sum(r.R_REGIONKEY) from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "correlated aggregate later outer result", sql: `select N_NATIONKEY from NATION n
+		{"correlated aggregate later outer result",
+			`select N_NATIONKEY from NATION n
 			where (1, 0, 0) =
 				(select count(*), n.N_REGIONKEY, sum(r.R_REGIONKEY) from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "correlated aggregate compared with outer row", sql: `select N_NATIONKEY from NATION n
+		{"correlated aggregate compared with outer row",
+			`select N_NATIONKEY from NATION n
 			where (1, n.N_REGIONKEY, n.N_REGIONKEY) =
 				(select count(*), sum(r.R_REGIONKEY), n.N_REGIONKEY from REGION r
 					where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "scalar aggregate compared with outer", sql: `select N_NATIONKEY from NATION n
+		{"scalar aggregate compared with outer",
+			`select N_NATIONKEY from NATION n
 			where n.N_REGIONKEY =
 				(select sum(r.R_REGIONKEY) from REGION r where r.R_REGIONKEY = n.N_REGIONKEY)`},
-		{name: "aggregate row compared with outer", sql: `select N_NATIONKEY from NATION n
+		{"aggregate row compared with outer",
+			`select N_NATIONKEY from NATION n
 			where (1, n.N_REGIONKEY) =
 				(select count(*), sum(r.R_REGIONKEY) from REGION r where r.R_REGIONKEY = n.N_REGIONKEY)`},
 	}
@@ -400,10 +413,7 @@ func TestRowConstructorCorrelatedVolatileProjectionFailsClosed(t *testing.T) {
 }
 
 func TestRowConstructorScalarOrderingDoesNotDuplicateVolatileFields(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
+	for _, test := range []namedSQL{
 		{"row on left", "select (nextval('row_cmp_seq'), 0) < (select 1, 1)"},
 		{"row on right", "select (select 1, 1) > (nextval('row_cmp_seq'), 0)"},
 		{"subquery projection", "select (1, 0) < (select nextval('row_cmp_seq'), 1)"},

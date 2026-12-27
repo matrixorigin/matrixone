@@ -78,10 +78,7 @@ func TestSingletonLiteralValuesProductPublicPlan(t *testing.T) {
 }
 
 func TestSingletonLiteralValuesProductPublicNegativeControls(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"multiple rows", "select n_nationkey, s.v from nation cross join (values row(7), row(8)) as s(v)"},
 		{"outer join", "select n_nationkey, s.v from nation left join (values row(7)) as s(v) on true"},
 		{"join predicate", "select n_nationkey, s.v from nation join (values row(7)) as s(v) on n_nationkey=s.v"},

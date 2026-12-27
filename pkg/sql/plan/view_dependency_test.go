@@ -174,10 +174,7 @@ func TestAuthoritativeViewGenerationCapturesDirectDependency(t *testing.T) {
 	ctx.tables["nation"].LogicalId = 13
 	ctx.tables["nation"].Version = 17
 
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	var data ViewData
 	require.NoError(t, json.Unmarshal(
 		[]byte(p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &data))
@@ -207,9 +204,7 @@ func TestViewDependencyPhysicalOwnerSurvivesRegeneration(t *testing.T) {
 	}
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 7, nil }
 
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	persisted := p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()
 
 	var created ViewData
@@ -247,9 +242,7 @@ func TestAuthoritativeViewGenerationCapturesViewNotItsSources(t *testing.T) {
 		ViewSql:   &planpb.ViewDef{View: string(viewJSON)},
 	}
 
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 
 	var data ViewData
 	require.NoError(t, json.Unmarshal(
@@ -271,9 +264,7 @@ func TestAuthoritativeViewGenerationCapturesSnapshotBinding(t *testing.T) {
 	}
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 
 	var data ViewData
 	require.NoError(t, json.Unmarshal(
@@ -1111,9 +1102,7 @@ func TestAuthoritativeViewGenerationCapturesLimitZeroStarDependency(t *testing.T
 	}
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 
 	var data ViewData
 	require.NoError(t, json.Unmarshal(

@@ -287,9 +287,7 @@ func TestValuesWithSubqueriesTypedArrayF64BranchCarrier(t *testing.T) {
 // as a bare Literal_VecVal. Uniformly with the vecf32 lowering, the row keeps
 // the checked string-to-array assignment conversion in its branch expression.
 func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
-	for _, stmt := range []struct {
-		name, sql string
-	}{
+	for _, stmt := range []namedSQL{
 		{"insert-vecf32-bit", `insert into docs_vec_raw values (1, b'1', (select 3)), (2, null, null)`},
 		{"replace-vecf32-bit", `replace into docs_vec_raw values (1, b'1', (select 3))`},
 		// Destination-aligned but never parsed: 32 payload bits cannot pass a
@@ -363,9 +361,7 @@ func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
 	ctx.objectsByQualifiedName[qualified] = &twinRef
 	ctx.objects[twinName] = &twinRef
 
-	for _, stmt := range []struct {
-		name, sql string
-	}{
+	for _, stmt := range []namedSQL{
 		{"vecf64-insert-bit-b1", "insert into " + twinName + " values (1, b'1', (select 3)), (2, null, null)"},
 		{"vecf64-replace-bit-b1", "replace into " + twinName + " values (1, b'1', (select 3))"},
 		// 64 destination-aligned payload bits: aligned for float64, still

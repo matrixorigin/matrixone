@@ -78,10 +78,7 @@ func TestCountEliminatesUnobservedSort(t *testing.T) {
 }
 
 func TestCountAndExactBigIntSumEliminateUnionAllInputSort(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tt := range []namedSQL{
 		{"count only", `select count(*), count(a) from (
 			(select a from bvt_test1.t1 order by a+0)
 			union all
@@ -107,10 +104,7 @@ func TestCountAndExactBigIntSumEliminateUnionAllInputSort(t *testing.T) {
 }
 
 func TestCountKeepsObservableOrUnsafeSort(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tt := range []namedSQL{
 		{"limit", "select count(comm) from (select comm from constraint_test.emp order by comm limit 2) s"},
 		{"offset", "select count(*) from (select ename from constraint_test.emp order by ename limit 2 offset 1) s"},
 		// sal is DECIMAL(7,2), not the exact BIGINT SUM admitted by this rule.
@@ -232,10 +226,7 @@ func TestLeftJoinPruneRejectsFallibleJoinInRightBranch(t *testing.T) {
 }
 
 func TestCountSortEliminationPreservesOuterOrder(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tt := range []namedSQL{
 		{"direct count", "select count(*) from (select ename from constraint_test.emp order by ename) s order by count(*)"},
 		{"union mixed aggregate", `select count(*), sum(a) from (
 			(select a from bvt_test1.t1 order by a+0)

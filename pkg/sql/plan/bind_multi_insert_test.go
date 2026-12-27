@@ -586,10 +586,7 @@ func TestMultiInsertRejectsTooManyTargets(t *testing.T) {
 // so every representation of zero and NULL counts as "generated" in the default
 // sql_mode, whatever literal the user wrote.
 func TestMultiInsertMergedAutoIncrRejectsGeneratedMixes(t *testing.T) {
-	rejected := []struct {
-		name string
-		sql  string
-	}{
+	rejected := []namedSQL{
 		{"null and literal", "insert all into auto_t (seq, val) values (null, a) into auto_t (seq, val) values (5, a) select a from t3"},
 		{"int zero and literal", "insert all into auto_t (seq, val) values (0, a) into auto_t (seq, val) values (5, a) select a from t3"},
 		{"float zero and literal", "insert all into auto_t (seq, val) values (0.0, a) into auto_t (seq, val) values (5, a) select a from t3"},
@@ -606,10 +603,7 @@ func TestMultiInsertMergedAutoIncrRejectsGeneratedMixes(t *testing.T) {
 		})
 	}
 
-	accepted := []struct {
-		name string
-		sql  string
-	}{
+	accepted := []namedSQL{
 		{"all generated", "insert all into auto_t (val) values (a) into auto_t (val) values (a + 1) select a from t3"},
 		{"all non-zero literals", "insert all into auto_t (seq, val) values (5, a) into auto_t (seq, val) values (6, a) select a from t3"},
 	}
@@ -738,10 +732,7 @@ func runOneStmtWithRewriteHints(opt Optimizer, t *testing.T, sql string) (*Plan,
 // branch subquery is under test.
 func TestMultiInsertBranchSubqueriesObeyRewritePolicy(t *testing.T) {
 	const hint = `/*+ {"rewrites": {"tpch.dept": "select 1 as x"}} */ `
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{
 			"WHEN subquery",
 			"insert all when exists (select 1 from dept where deptno = 1)" +
@@ -772,10 +763,7 @@ func TestMultiInsertBranchSubqueriesObeyRewritePolicy(t *testing.T) {
 // are reads by that statement. Binding them in a fresh root context made the
 // CTE name unresolvable.
 func TestMultiInsertBranchSubqueriesSeeStatementCTEs(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{
 			"WHEN subquery",
 			"with vip as (select n_nationkey as k from nation where n_nationkey < 5)" +

@@ -831,10 +831,7 @@ func TestAffineSumFamilyPlanShape(t *testing.T) {
 		require.Equal(t, 3, physicalAggregateCount(t, sql.String()))
 	})
 
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{
 			name: "every aggregate consumer",
 			sql: "select sum(attr_seqnum + 1), sum(attr_seqnum + 2), " +

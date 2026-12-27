@@ -105,10 +105,7 @@ func TestPreparedPercentileParameterExpressions(t *testing.T) {
 }
 
 func TestPreparedPercentilePreservesSupportedDecimalConfigType(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{
 			name: NameApproxPercentile,
 			sql:  "select approx_percentile(n_nationkey, cast(? as decimal(19,18))) from nation",
@@ -356,64 +353,37 @@ func TestPreparedAggregateParametersAreDiscoveredAndExecutable(t *testing.T) {
 }
 
 func TestPreparedNumericAggregateParameters(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{name: "direct sum", sql: "select sum(?) from nation"},
-		{name: "direct avg", sql: "select avg(?) from nation"},
-		{name: "window sum", sql: "select sum(?) over () from nation"},
-		{name: "window avg", sql: "select avg(?) over () from nation"},
-		{name: "derived parameter", sql: "select sum(n) from (select ? as n) d"},
-		{name: "nonrecursive cte parameter", sql: "with c(n) as (select ?) select avg(n) from c"},
-		{
-			name: "recursive cte sum",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) from r",
-		},
-		{
-			name: "recursive cte avg",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(n) from r",
-		},
-		{
-			name: "recursive cte window",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) over () from r",
-		},
-		{
-			name: "recursive cte aggregate in window order",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(1) over (order by sum(n)) from r",
-		},
-		{
-			name: "recursive cte aggregate in window partition",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(1) over (partition by sum(n)) from r",
-		},
-		{
-			name: "recursive cte having",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r having sum(n) > 0",
-		},
-		{
-			name: "recursive cte order by",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r order by sum(n)",
-		},
-		{
-			name: "recursive cte joined source",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r cross join nation",
-		},
-		{
-			name: "recursive cte comma joined source",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r, nation",
-		},
-		{
-			name: "recursive cte nested derived source",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(d.n) from (select n from r) d",
-		},
-		{
-			name: "recursive cte compatible consumer targets",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n), sum(r.n + cast(1 as signed)) from r",
-		},
-		{
-			name: "recursive cte compatible targets across aliases",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(a.n), sum(b.n + cast(1 as signed)) from r a cross join r b",
-		},
+	tests := []namedSQL{
+		{"direct sum", "select sum(?) from nation"},
+		{"direct avg", "select avg(?) from nation"},
+		{"window sum", "select sum(?) over () from nation"},
+		{"window avg", "select avg(?) over () from nation"},
+		{"derived parameter", "select sum(n) from (select ? as n) d"},
+		{"nonrecursive cte parameter", "with c(n) as (select ?) select avg(n) from c"},
+		{"recursive cte sum",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) from r"},
+		{"recursive cte avg",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(n) from r"},
+		{"recursive cte window",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) over () from r"},
+		{"recursive cte aggregate in window order",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(1) over (order by sum(n)) from r"},
+		{"recursive cte aggregate in window partition",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(1) over (partition by sum(n)) from r"},
+		{"recursive cte having",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r having sum(n) > 0"},
+		{"recursive cte order by",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r order by sum(n)"},
+		{"recursive cte joined source",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r cross join nation"},
+		{"recursive cte comma joined source",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r, nation"},
+		{"recursive cte nested derived source",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(d.n) from (select n from r) d"},
+		{"recursive cte compatible consumer targets",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n), sum(r.n + cast(1 as signed)) from r"},
+		{"recursive cte compatible targets across aliases",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(a.n), sum(b.n + cast(1 as signed)) from r a cross join r b"},
 	}
 
 	for _, test := range tests {

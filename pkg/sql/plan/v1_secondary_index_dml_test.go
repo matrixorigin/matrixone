@@ -213,10 +213,7 @@ func TestHasUnsupportedNativeUnicodeSecondaryIndex(t *testing.T) {
 }
 
 func TestV1RegularSecondaryIndexBinaryPrefixDML(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"insert", "insert into v1_binary values (1, 'Alpha', 1, 'ABCD')"},
 		{"update", "update v1_binary set b='CDEF' where id=1"},
 		{"delete", "delete from v1_binary where id=1"},

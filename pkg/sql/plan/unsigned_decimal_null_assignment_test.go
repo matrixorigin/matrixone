@@ -81,9 +81,7 @@ func buildUnsignedDecimalNullInsertPlan(t *testing.T, sql string) *plan.Plan {
 	ctx := NewMockCompilerContext(true, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 	newUnsignedDecimalMockTable(ctx)
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, sql)
 	return built
 }
 

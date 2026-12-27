@@ -132,10 +132,7 @@ func buildOneGeneratedExpr(
 // MySQL-mode session and persist the storage-truth contract.
 func TestNativeModeDDLBooleanParity(t *testing.T) {
 	nativeOpt, _ := nativeModeOptimizer(t)
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"assignment-bool-target", "create table tg (e enum('a','b'), g bool generated always as (e))"},
 		{"case-when", "create table tg (e enum('a','b'), g int generated always as (case when e then 1 else 0 end))"},
 		{"and-operator", "create table tg (e enum('a','b'), g int generated always as (e and 1))"},

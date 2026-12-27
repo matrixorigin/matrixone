@@ -147,22 +147,13 @@ func TestPrimaryKeyGroupEliminationSupportsSingleRowAggregates(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationRemapsAggregateReferencesInExpressionLists(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "select list",
-			sql:  "select empno, count(*) in (count(*), sum(empno)) from constraint_test.emp group by empno limit 1",
-		},
-		{
-			name: "order by",
-			sql:  "select empno from constraint_test.emp group by empno order by count(*) in (count(*), sum(empno)) limit 1",
-		},
-		{
-			name: "having",
-			sql:  "select empno from constraint_test.emp group by empno having count(*) in (count(*), sum(empno)) limit 1",
-		},
+	tests := []namedSQL{
+		{"select list",
+			"select empno, count(*) in (count(*), sum(empno)) from constraint_test.emp group by empno limit 1"},
+		{"order by",
+			"select empno from constraint_test.emp group by empno order by count(*) in (count(*), sum(empno)) limit 1"},
+		{"having",
+			"select empno from constraint_test.emp group by empno having count(*) in (count(*), sum(empno)) limit 1"},
 	}
 
 	for _, test := range tests {
@@ -858,34 +849,17 @@ func TestPrimaryKeyGroupEliminationRemovesProvenConstantOrder(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationKeepsNonConstantOrObservableOrder(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "mixed row key",
-			sql:  "select empno, count(*) c from constraint_test.emp group by empno order by c, empno limit 10",
-		},
-		{
-			name: "nullable count",
-			sql:  "select empno, count(comm) c from constraint_test.emp group by empno order by c limit 10",
-		},
-		{
-			name: "row value aggregate",
-			sql:  "select empno, min(empno) c from constraint_test.emp group by empno order by c limit 10",
-		},
-		{
-			name: "varying sum",
-			sql:  "select empno, sum(sal) c from constraint_test.emp group by empno order by c limit 10",
-		},
-		{
-			name: "volatile expression",
-			sql:  "select empno, count(*) c from constraint_test.emp group by empno order by c + rand() limit 10",
-		},
-		{
-			name: "division by zero",
-			sql:  "select empno, count(*) c from constraint_test.emp group by empno order by c / 0 limit 10",
-		},
+	tests := []namedSQL{
+		{"mixed row key",
+			"select empno, count(*) c from constraint_test.emp group by empno order by c, empno limit 10"},
+		{"nullable count", "select empno, count(comm) c from constraint_test.emp group by empno order by c limit 10"},
+		{"row value aggregate",
+			"select empno, min(empno) c from constraint_test.emp group by empno order by c limit 10"},
+		{"varying sum", "select empno, sum(sal) c from constraint_test.emp group by empno order by c limit 10"},
+		{"volatile expression",
+			"select empno, count(*) c from constraint_test.emp group by empno order by c + rand() limit 10"},
+		{"division by zero",
+			"select empno, count(*) c from constraint_test.emp group by empno order by c / 0 limit 10"},
 	}
 
 	for _, test := range tests {
@@ -1143,18 +1117,9 @@ func TestPrimaryKeyGroupEliminationRequiresGroupingCompatiblePrimaryKey(t *testi
 			Id: int32(types.T_varchar), Width: 8, Charset: uint32(types.CharsetUTF8),
 		}},
 	}
-	queries := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "aggregate-bearing rewrite",
-			sql:  "select empno, count(*) from constraint_test.emp group by empno limit 1",
-		},
-		{
-			name: "aggregate-free rewrite",
-			sql:  "select empno from constraint_test.emp group by empno limit 1",
-		},
+	queries := []namedSQL{
+		{"aggregate-bearing rewrite", "select empno, count(*) from constraint_test.emp group by empno limit 1"},
+		{"aggregate-free rewrite", "select empno from constraint_test.emp group by empno limit 1"},
 	}
 
 	for _, primaryKeyType := range primaryKeyTypes {
@@ -1310,22 +1275,10 @@ func TestOnlyFullGroupByRequiresGroupingCompatiblePrimaryKey(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationPreservesInactiveGroupingSetsWithoutAggregates(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "rollup",
-			sql:  "select empno from constraint_test.emp group by rollup(empno) limit 10",
-		},
-		{
-			name: "cube",
-			sql:  "select empno from constraint_test.emp group by cube(empno) limit 10",
-		},
-		{
-			name: "grouping sets",
-			sql:  "select empno from constraint_test.emp group by grouping sets ((empno), ()) limit 10",
-		},
+	tests := []namedSQL{
+		{"rollup", "select empno from constraint_test.emp group by rollup(empno) limit 10"},
+		{"cube", "select empno from constraint_test.emp group by cube(empno) limit 10"},
+		{"grouping sets", "select empno from constraint_test.emp group by grouping sets ((empno), ()) limit 10"},
 	}
 
 	for _, test := range tests {
@@ -1428,30 +1381,16 @@ func TestPrimaryKeyRollupCountGuardMetadata(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationFailsClosed(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "missing primary key",
-			sql:  "select deptno, count(*) from constraint_test.emp group by deptno limit 10",
-		},
-		{
-			name: "distinct aggregate",
-			sql:  "select empno, count(distinct deptno) from constraint_test.emp group by empno limit 10",
-		},
-		{
-			name: "unsupported aggregate",
-			sql:  "select empno, group_concat(ename) from constraint_test.emp group by empno limit 10",
-		},
-		{
-			name: "unbounded aggregate keeps established plan",
-			sql:  "select empno, count(*) from constraint_test.emp group by empno",
-		},
-		{
-			name: "grouping family stays atomic",
-			sql:  "select empno, count(*) from constraint_test.emp group by cube(empno) limit 10",
-		},
+	tests := []namedSQL{
+		{"missing primary key", "select deptno, count(*) from constraint_test.emp group by deptno limit 10"},
+		{"distinct aggregate",
+			"select empno, count(distinct deptno) from constraint_test.emp group by empno limit 10"},
+		{"unsupported aggregate",
+			"select empno, group_concat(ename) from constraint_test.emp group by empno limit 10"},
+		{"unbounded aggregate keeps established plan",
+			"select empno, count(*) from constraint_test.emp group by empno"},
+		{"grouping family stays atomic",
+			"select empno, count(*) from constraint_test.emp group by cube(empno) limit 10"},
 	}
 
 	for _, test := range tests {

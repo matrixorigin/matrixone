@@ -40,9 +40,7 @@ func (c tableDumpEnumSetEraContext) GetContext() context.Context {
 
 func buildTableDumpLabelEraTableDef(t *testing.T, ctx CompilerContext, sql string) *planpb.TableDef {
 	t.Helper()
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, sql)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, def)
 	return def

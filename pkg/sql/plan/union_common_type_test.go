@@ -112,46 +112,20 @@ func TestUnionDecimalLiteralCommonType(t *testing.T) {
 }
 
 func TestUnionSignedUnsignedIntegerCommonType(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "union all signed first",
-			sql:  "select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "union all unsigned first",
-			sql:  "select cast(18446744073709551615 as unsigned) as x union all select cast(-1 as signed) as x",
-		},
-		{
-			name: "union distinct",
-			sql:  "select cast(-1 as signed) as x union select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "intersect",
-			sql:  "select cast(-1 as signed) as x intersect select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "intersect all",
-			sql:  "select cast(-1 as signed) as x intersect all select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "except",
-			sql:  "select cast(-1 as signed) as x except select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "minus",
-			sql:  "select cast(-1 as signed) as x minus select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "null branch",
-			sql:  "select null as x union all select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "direct coalesce",
-			sql:  "select coalesce(cast(-1 as signed), cast(18446744073709551615 as unsigned)) as x",
-		},
+	for _, test := range []namedSQL{
+		{"union all signed first",
+			"select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x"},
+		{"union all unsigned first",
+			"select cast(18446744073709551615 as unsigned) as x union all select cast(-1 as signed) as x"},
+		{"union distinct", "select cast(-1 as signed) as x union select cast(18446744073709551615 as unsigned) as x"},
+		{"intersect", "select cast(-1 as signed) as x intersect select cast(18446744073709551615 as unsigned) as x"},
+		{"intersect all",
+			"select cast(-1 as signed) as x intersect all select cast(18446744073709551615 as unsigned) as x"},
+		{"except", "select cast(-1 as signed) as x except select cast(18446744073709551615 as unsigned) as x"},
+		{"minus", "select cast(-1 as signed) as x minus select cast(18446744073709551615 as unsigned) as x"},
+		{"null branch",
+			"select null as x union all select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x"},
+		{"direct coalesce", "select coalesce(cast(-1 as signed), cast(18446744073709551615 as unsigned)) as x"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			typ := buildFirstQueryResultType(t, test.sql)
@@ -181,10 +155,7 @@ func TestUnionSignedUnsignedIntegerColumnCommonType(t *testing.T) {
 		},
 	}
 
-	stmt := mustParseStmt(t, context.Background(), "select s as x from test.union_signed_unsigned_columns union all select u from test.union_signed_unsigned_columns")
-	defer stmt.Free()
-
-	logicPlan := mustBuildPlan(t, ctx, stmt)
+	logicPlan := mustPlanWithContext(t, context.Background(), ctx, "select s as x from test.union_signed_unsigned_columns union all select u from test.union_signed_unsigned_columns")
 	query := logicPlan.GetQuery()
 	require.NotEmpty(t, query.Steps)
 
@@ -230,9 +201,7 @@ func TestUnionMediumIntColumnMetadata(t *testing.T) {
 					{Name: "m", Typ: medium}, {Name: "i", Typ: ordinary},
 				}}
 				ctx.tables["union_medium"] = table
-				stmt := mustParseStmt(t, t.Context(), "select "+tc.left+" as x from test.union_medium union all select "+tc.right+" from test.union_medium")
-				defer stmt.Free()
-				built := mustBuildPlan(t, ctx, stmt)
+				built := mustPlanWithContext(t, t.Context(), ctx, "select "+tc.left+" as x from test.union_medium union all select "+tc.right+" from test.union_medium")
 				query := built.GetQuery()
 				root := query.Nodes[query.Steps[len(query.Steps)-1]]
 				require.Equal(t, int32(oid), root.ProjectList[0].Typ.Id)

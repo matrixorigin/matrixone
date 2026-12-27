@@ -334,11 +334,9 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 				}
 				return fallback.ResolveVariable(name, isSystem, isGlobal)
 			}
-			ddl := mustParseStmt(t, t.Context(), `create table short_src (
+			built := mustPlanWithContext(t, t.Context(), mock, `create table short_src (
 				id int primary key, c1 char(1), c3 char(3), c5 char(5), v1 varchar(1), v2 varchar(2), s varchar(10),
 				e enum('a','b'), e_ci enum('a','b') collate utf8mb4_general_ci)`)
-			defer ddl.Free()
-			built := mustBuildPlan(t, mock, ddl)
 			table := built.GetDdl().GetCreateTable().GetTableDef()
 			table.TblId, table.DbId, table.TableType = 222, 123, catalog.SystemOrdinaryRel
 			mock.tables[table.Name] = table

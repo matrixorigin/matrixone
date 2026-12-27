@@ -164,9 +164,7 @@ func TestCoalesceTextDomainSharedProjectionMemo(t *testing.T) {
 }
 
 func TestCoalesceTextDomainLeavesOtherPlansUnchanged(t *testing.T) {
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		{"text coalesce", "select char_length(coalesce(n_name, n_comment)) from nation"},
 		{"binary coalesce", "select char_length(coalesce(cast(n_name as varbinary), cast(n_comment as varbinary))) from nation"},
 		{"non-consumer", "select hex(" + mixedCoalesce + ") from nation"},

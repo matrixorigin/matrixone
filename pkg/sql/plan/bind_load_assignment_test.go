@@ -54,9 +54,7 @@ func TestLocalLoadTimeAssignmentAndDecoderPolicies(t *testing.T) {
 		t.Run(fmt.Sprintf("legacy%v", legacy), func(t *testing.T) {
 			proc := testutil.NewPlanProcess(t)
 			ctx := NewMockCompilerContext(true, proc)
-			create := mustParseStmt(t, t.Context(), "create table local_time_load(v time(6))")
-			defer create.Free()
-			ddl := mustBuildPlan(t, ctx, create)
+			ddl := mustPlanWithContext(t, t.Context(), ctx, "create table local_time_load(v time(6))")
 			table := ddl.GetDdl().GetCreateTable().TableDef
 			table.TblId = 990004
 			ctx.tables["local_time_load"] = table
@@ -213,10 +211,7 @@ func TestLegacyLoadTimeAndMediumIntAssignmentBeforeDefaults(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	setLoadAssignmentProtocol(t, proc)
 	ctx := NewMockCompilerContext(true, proc)
-	create := mustParseStmt(t, t.Context(),
-		"create table mixed_load(t time(6), m mediumint, u mediumint unsigned, n int, d time(6) default (t))")
-	defer create.Free()
-	ddl := mustBuildPlan(t, ctx, create)
+	ddl := mustPlanWithContext(t, t.Context(), ctx, "create table mixed_load(t time(6), m mediumint, u mediumint unsigned, n int, d time(6) default (t))")
 	table := ddl.GetDdl().GetCreateTable().TableDef
 	table.TblId = 990002
 	table.Name2ColIndex = make(map[string]int32, len(table.Cols))
@@ -266,9 +261,7 @@ func TestTextLoadTimeScanTypes(t *testing.T) {
 				proc := testutil.NewPlanProcess(t)
 				setLoadAssignmentProtocol(t, proc)
 				ctx := NewMockCompilerContext(true, proc)
-				create := mustParseStmt(t, t.Context(), "create table text_time_load(t time(6), n int)")
-				defer create.Free()
-				ddl := mustBuildPlan(t, ctx, create)
+				ddl := mustPlanWithContext(t, t.Context(), ctx, "create table text_time_load(t time(6), n int)")
 				table := ddl.GetDdl().GetCreateTable().TableDef
 				table.TblId = 990003
 				table.Name2ColIndex = make(map[string]int32, len(table.Cols))

@@ -301,9 +301,7 @@ func TestRecoverReleasedBitCountRejectsLossyIntegerCheck(t *testing.T) {
 			compiler := newTestCompiler(t, false)
 			ddl := "create table t (id int primary key, s " + tc.columnType +
 				", d double, constraint native_range check (" + tc.predicate + " and bit_count(cast(d as double)) = 1))"
-			stmt := mustParseStmt(t, t.Context(), ddl)
-			defer stmt.Free()
-			current := mustBuildPlan(t, compiler, stmt)
+			current := mustPlanWithContext(t, t.Context(), compiler, ddl)
 			target := current.GetDdl().GetCreateTable().GetTableDef()
 
 			expressions := tableDumpExpressions(target)

@@ -1236,10 +1236,7 @@ func TestMakeTimeBinaryLiteralBindAndExecute(t *testing.T) {
 }
 
 func TestMakeTimeExtremeExactSecondBindAndExecute(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{"exponent", "select maketime(12, 34, '1e" + strings.Repeat("9", 8192) + "')"},
 		{"mantissa", "select maketime(12, 34, '" + strings.Repeat("9", 4097) + "')"},
 	}

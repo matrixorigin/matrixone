@@ -164,7 +164,7 @@ func TestTemporalIntegerCastMaterializedCorrelation(t *testing.T) {
 }
 
 func TestTemporalIntegerCastAliasPreservesScalarOutput(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"literal", "select (select cast('2024-02-29 23:59:59.500000' as datetime(6))) as d order by cast(d as signed)"},
 		{"correlated", "select (select cast(l_shipdate as datetime(6))) as d from lineitem order by cast(d as signed)"},
 		{"dependent", "select (select (select cast(l_shipdate as datetime(6)))) as d from lineitem order by cast(d as signed)"},

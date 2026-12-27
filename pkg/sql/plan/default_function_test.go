@@ -1186,7 +1186,7 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 
 func TestGeneratedDefaultPrimaryKeyNullability(t *testing.T) {
 	mock := newTestOptimizer(t)
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"table key", "CREATE TABLE t (a INT, g INT AS (DEFAULT(a)) STORED, PRIMARY KEY(a))"},
 		{"inline key", "CREATE TABLE t (a INT PRIMARY KEY, g INT AS (DEFAULT(a)) STORED)"},
 		{"composite key", "CREATE TABLE t (a INT, b INT, g INT AS (DEFAULT(a)) STORED, PRIMARY KEY(a,b))"},

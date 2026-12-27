@@ -1577,18 +1577,9 @@ func TestAlterTableCopyDropsEveryAdjacentIndexForDroppedColumn(t *testing.T) {
 func TestAlterTableRejectsNonGeometrySRIDAttribute(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "add non-geometry srid column",
-			sql:  "alter table t1 add column d int srid 4326;",
-		},
-		{
-			name: "modify non-geometry srid column",
-			sql:  "alter table t1 modify column b int srid 4326;",
-		},
+	tests := []namedSQL{
+		{"add non-geometry srid column", "alter table t1 add column d int srid 4326;"},
+		{"modify non-geometry srid column", "alter table t1 modify column b int srid 4326;"},
 	}
 
 	for _, tt := range tests {
@@ -1750,7 +1741,7 @@ func buildSingleStmt(opt Optimizer, t *testing.T, sql string) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	// this sql always return single statement
+	defer statements[0].Free()
 	context := opt.CurrentContext()
 	plan, err := BuildPlan(context, statements[0], false, nil)
 	if plan != nil {

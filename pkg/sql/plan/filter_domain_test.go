@@ -1209,23 +1209,16 @@ func TestRewriteInDomainCastSkippedForAmbiguousStringIntegralDomain(t *testing.T
 }
 
 func TestNormalizeColumnDomainInListExpressionFixpoint(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{
 			name: "issue reproducer",
 			sql: "select count(*) from mo_catalog.mo_snapshots where kind = 'branch' and sname in (" +
 				"concat('__mo_branch_', cast(288097 as char)), concat('__mo_branch_', cast(288098 as char)))",
 		},
-		{
-			name: "cast constants",
-			sql:  "select count(*) from nation where n_name = 'x' and n_comment in (cast(1 as char), cast(2 as char))",
-		},
-		{
-			name: "mixed constant and expression",
-			sql:  "select count(*) from nation where n_name = 'x' and n_comment in ('prefix-1', concat('prefix-', cast(2 as char)))",
-		},
+		{"cast constants",
+			"select count(*) from nation where n_name = 'x' and n_comment in (cast(1 as char), cast(2 as char))"},
+		{"mixed constant and expression",
+			"select count(*) from nation where n_name = 'x' and n_comment in ('prefix-1', concat('prefix-', cast(2 as char)))"},
 		{
 			name: "prepared concat parameters",
 			sql: "prepare stmt from 'select count(*) from nation where n_name = ''x'' and n_comment in (" +

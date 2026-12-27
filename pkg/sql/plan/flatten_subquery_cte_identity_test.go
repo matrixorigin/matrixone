@@ -63,7 +63,7 @@ func TestCorrelatedAggregateForwardsInlineCTEIdentity(t *testing.T) {
 // aggregate's HAVING list, also after the CTE projection it reads is inlined.
 func TestCorrelatedAggregateFilterReadsInlineCTEColumns(t *testing.T) {
 	const filter = ` b WHERE b.N_NATIONKEY > (SELECT AVG(x.R_REGIONKEY) FROM REGION x WHERE x.R_REGIONKEY<=b.N_REGIONKEY)`
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"base table", `SELECT b.N_NATIONKEY FROM NATION` + filter},
 		{"CTE", `WITH q AS (SELECT * FROM NATION) SELECT b.N_NATIONKEY FROM q` + filter},
 		{"CTE without other consumers", `WITH q AS (SELECT * FROM NATION) SELECT COUNT(*) FROM q` + filter},

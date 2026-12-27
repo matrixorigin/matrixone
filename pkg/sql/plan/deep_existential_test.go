@@ -100,7 +100,7 @@ func TestDeepExistentialPublicPlans(t *testing.T) {
 
 func TestDeepExistentialAdmission(t *testing.T) {
 	deep := `exists(select 1 from nation j where j.n_nationkey=i.n_nationkey and j.n_regionkey=o.n_regionkey)`
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"projected", "select exists(select 1 from nation i where " + deep + ") from nation o"},
 		{"outer_or", "select 1 from nation o where o.n_nationkey=1 or exists(select 1 from nation i where " + deep + ")"},
 		{"middle_or", "select 1 from nation o where exists(select 1 from nation i where i.n_nationkey=1 or " + deep + ")"},

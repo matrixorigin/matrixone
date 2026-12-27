@@ -422,9 +422,7 @@ func TestSingleRowOnDupTargetsWithStaleStats(t *testing.T) {
 				ctx.statsByID[table.TblId] = stats
 				ctx.statsCache.Set(table.TblId, stats)
 			}
-			stmt := mustParseStmt(t, t.Context(), insert+tc.source+update)
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, insert+tc.source+update)
 			query := built.GetQuery()
 			found := make(map[uint64]bool)
 			for id := range cteReachablePlanNodes(query) {

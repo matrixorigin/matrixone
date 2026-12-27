@@ -354,18 +354,11 @@ func TestSubscriptionShowIndexRoutesCatalogScansToPublisher(t *testing.T) {
 
 func TestSubscriptionStatisticsPreservesSourcesAcrossQueryShapes(t *testing.T) {
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "database-qualified projection",
-			sql:  "select information_schema.statistics.index_name from information_schema.statistics",
-		},
-		{
-			name: "account wide",
-			sql:  "select table_schema, index_name from information_schema.statistics where table_name = 'nation'",
-		},
+	for _, test := range []namedSQL{
+		{"database-qualified projection",
+			"select information_schema.statistics.index_name from information_schema.statistics"},
+		{"account wide",
+			"select table_schema, index_name from information_schema.statistics where table_name = 'nation'"},
 		{
 			name: "join on",
 			sql: "select s.index_name from information_schema.statistics s " +
@@ -905,10 +898,7 @@ func TestSubscriptionStatisticsPlanningObservesCancellation(t *testing.T) {
 }
 
 func BenchmarkSubscriptionStatisticsPlanning(b *testing.B) {
-	queries := []struct {
-		name string
-		sql  string
-	}{
+	queries := []namedSQL{
 		{
 			name: "one-occurrence",
 			sql: "select count(*) from information_schema.statistics " +

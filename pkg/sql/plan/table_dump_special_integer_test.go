@@ -67,9 +67,7 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(fixtures[name], &source))
-			stmt := mustParseStmt(t, t.Context(), "create table t(a decimal(10,2), b decimal(10,2), g varchar(100) generated always as ("+sql+") stored, check ("+sql+" is not null))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a decimal(10,2), b decimal(10,2), g varchar(100) generated always as ("+sql+") stored, check ("+sql+" is not null))")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			// The fixture predates table-prefixed CHECK naming: freshly planned
 			// tables name anonymous CHECKs <table>_chk_<n> while the dump
@@ -96,9 +94,7 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 func TestTableDumpPowerOverloads(t *testing.T) {
 	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
-	stmt := mustParseStmt(t, t.Context(), "create table t(a double, b double, constraint ck check (pow(a,b) + power(a,b) > 0))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a double, b double, constraint ck check (pow(a,b) + power(a,b) > 0))")
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	powerRefs := func(table *planpb.TableDef) []*planpb.ObjectRef {
 		t.Helper()
@@ -161,9 +157,7 @@ func TestTableDumpReleasedPowerChecks(t *testing.T) {
 			released := decode(tc.released)
 			compiler := newTestCompiler(t, false)
 			compiler.tables["t"] = &planpb.TableDef{Name: "t"}
-			stmt := mustParseStmt(t, t.Context(), "create table t("+tc.columns+", constraint "+released.Name+" check ("+released.OriginSql+"))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t("+tc.columns+", constraint "+released.Name+" check ("+released.OriginSql+"))")
 			current := built.GetDdl().GetCreateTable().GetTableDef()
 			current.OriginalName = "original_table_name"
 			legacy := proto.Clone(current).(*planpb.TableDef)
@@ -216,9 +210,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 	build := func(t *testing.T, name, declarations string) *planpb.TableDef {
 		t.Helper()
 		compiler.tables[name] = &planpb.TableDef{Name: name}
-		stmt := mustParseStmt(t, t.Context(), "create table "+name+" ("+declarations+")")
-		defer stmt.Free()
-		built := mustBuildPlan(t, compiler, stmt)
+		built := mustPlanWithContext(t, t.Context(), compiler, "create table "+name+" ("+declarations+")")
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}
 
@@ -335,9 +327,7 @@ func TestRecoverTableDumpV1RejectsOtherSensitiveChecks(t *testing.T) {
 		{"inside POW", "check (power(a/b, 0.5)>0)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt := mustParseStmt(t, t.Context(), "create table t(a decimal(10,2), b decimal(10,2), "+tc.declarations+")")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a decimal(10,2), b decimal(10,2), "+tc.declarations+")")
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			replacement, _, err := RecoverTableDumpV1Bindings(compiler, def)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
@@ -626,9 +616,7 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 			if name == "direct_decimal" {
 				check = expression + " < cast('2024-01-01 00:01:00' as datetime(6))"
 			}
-			stmt := mustParseStmt(t, t.Context(), "create table t(a decimal(10,2),g datetime(6) generated always as ("+expression+") stored,check ("+check+"))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a decimal(10,2),g datetime(6) generated always as ("+expression+") stored,check ("+check+"))")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, target.Checks, len(source.Checks))
 			for i := range target.Checks {
@@ -762,9 +750,7 @@ func TestTableDumpExactPreDecimalDivBindings(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(fixtures[name], &source))
-			stmt := mustParseStmt(t, t.Context(), sql)
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, sql)
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, target.Checks, len(source.Checks))
 			for i := range target.Checks {
@@ -934,9 +920,7 @@ func TestTableDumpPreTemporalNullabilityBindings(t *testing.T) {
 				typ = "varchar(64)"
 			}
 			ctx := newTestCompiler(t, false)
-			stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(32) not null,g "+typ+" generated always as ("+exprs[name]+") stored,check("+exprs[name]+" is not null))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a varchar(32) not null,g "+typ+" generated always as ("+exprs[name]+") stored,check("+exprs[name]+" is not null))")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, target.Checks, len(source.Checks))
 			for i := range target.Checks {
@@ -977,9 +961,7 @@ func TestTableDumpPreTemporalNullabilityBindings(t *testing.T) {
 
 func TestTableDumpRejectsMixedTemporalNullability(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), "create table t(g varchar(64) generated always as (concat(cast('2024-01-01' as datetime),cast('2024-02-01' as datetime))) stored)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, "create table t(g varchar(64) generated always as (concat(cast('2024-01-01' as datetime),cast('2024-02-01' as datetime))) stored)")
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	forged := proto.Clone(target).(*planpb.TableDef)
 	var casts []*planpb.Expr
@@ -1034,9 +1016,7 @@ func TestTableDumpPreIncompleteTemporalStringBindings(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(raw, &source))
 			ctx := newTestCompiler(t, false)
-			stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(32) not null,g varchar(64) generated always as (date_format(a,'"+pattern+"')) stored)")
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a varchar(32) not null,g varchar(64) generated always as (date_format(a,'"+pattern+"')) stored)")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			before := proto.Clone(target)
 			mustAnalyzeDumpBindings(t, ctx, target, &source)

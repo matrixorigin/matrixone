@@ -561,9 +561,7 @@ func (c *sqlUdfMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*fu
 
 func TestSQLUDFRetainsNestedZeroScalarRewriteSources(t *testing.T) {
 	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
-	stmt := mustParseStmt(t, context.Background(), "select f_discard((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n union all select 1))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, context.Background(), ctx, "select f_discard((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n union all select 1))")
 	retained := make(map[string]bool)
 	for _, node := range built.GetQuery().Nodes {
 		if IsValidationPrivilegeCarrier(node) && node.ObjRef != nil {
@@ -606,9 +604,7 @@ func TestSQLIdentityUDFKeepsNestedZeroScalarSources(t *testing.T) {
 
 func TestBuiltinRetainsNestedZeroScalarRewriteSources(t *testing.T) {
 	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
-	stmt := mustParseStmt(t, context.Background(), "select null + (select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, context.Background(), ctx, "select null + (select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1)")
 	retained := make(map[string]bool)
 	for _, node := range built.GetQuery().Nodes {
 		if IsValidationPrivilegeCarrier(node) && node.ObjRef != nil {
@@ -866,9 +862,7 @@ func TestSQLUDFBindsPowerInDefinitionScope(t *testing.T) {
 			}
 			caller := function.WithPersistedPowerBinding(t.Context(), tc.callerLegacy)
 			ctx.SetContext(caller)
-			stmt := mustParseStmt(t, caller, "select "+tc.expression+" from nation")
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, caller, ctx, "select "+tc.expression+" from nation")
 			seen := make(map[int32]struct{})
 			require.NoError(t, plan.VisitExpressionsInOwner(built.GetQuery(), func(expr *plan.Expr) error {
 				return plan.VisitExprTree(expr, func(e *plan.Expr) error {
@@ -918,9 +912,7 @@ func TestPreparedSQLUDFRetainsBoundPowerSemantics(t *testing.T) {
 			// Prepared SET takes the parameter-fill path at execution even
 			// when a pure SELECT could use its cached compile or rebind its AST.
 			sql := "prepare p from 'set @answer = " + tc.call + "'"
-			stmt := mustParseStmt(t, t.Context(), sql)
-			defer stmt.Free()
-			prepared := mustBuildPlan(t, compiler, stmt)
+			prepared := mustPlanWithContext(t, t.Context(), compiler, sql)
 			preparePlan := prepared.GetDcl().GetPrepare().GetPlan()
 			original := preparePlan.GetDcl().GetSetVariables().Items[0].Value
 
@@ -1036,10 +1028,8 @@ func TestBindSQLUDFPerformIdentifiers(t *testing.T) {
 			"qualified_column": {Body: "perform.perform + $1"},
 		},
 	}
-	stmt := mustParseStmt(t, t.Context(), `select bare_column(2), qualified_column(3)
+	built := mustPlanWithContext(t, t.Context(), ctx, `select bare_column(2), qualified_column(3)
 		from (select n_nationkey as perform from nation) as perform`)
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
 	require.NotNil(t, built.GetQuery())
 }
 
@@ -2320,9 +2310,7 @@ func TestBuildPlan_DatetimeTimestampComparisonIsZonemappable(t *testing.T) {
 		}},
 	}
 
-	stmt := mustParseStmt(t, context.Background(), "select request_at from system.statement_info where request_at > date_sub(now(), interval 1 hour)")
-	defer stmt.Free()
-	queryPlan := mustBuildPlan(t, compilerCtx, stmt)
+	queryPlan := mustPlanWithContext(t, context.Background(), compilerCtx, "select request_at from system.statement_info where request_at > date_sub(now(), interval 1 hour)")
 
 	var scan *plan.Node
 	for _, node := range queryPlan.GetQuery().GetNodes() {
@@ -2390,58 +2378,20 @@ func TestBindFuncExprImplByPlanExpr_JsonComparisonWithDynamicParam(t *testing.T)
 }
 
 func TestBindNameConstConstArgs(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "collated string literal",
-			sql:  "select name_const('myname', _utf8mb4'Á' collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "collated numeric literal",
-			sql:  "select name_const('myname', 1 collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "derived collated literal",
-			sql:  "select sub.myname from (select name_const('myname', ('Á') collate utf8mb4_unicode_ci)) sub",
-		},
-		{
-			name: "string name and int value",
-			sql:  "select name_const('myname', 14)",
-		},
-		{
-			name: "numeric name and negative value",
-			sql:  "select name_const(123, -456)",
-		},
-		{
-			name: "parenthesized literals",
-			sql:  "select name_const(('myname'), (14))",
-		},
-		{
-			name: "null value",
-			sql:  "select name_const('myname', null)",
-		},
-		{
-			name: "decimal value",
-			sql:  "select name_const('myname', 12.34)",
-		},
-		{
-			name: "negative decimal value",
-			sql:  "select name_const('myname', -12.34)",
-		},
-		{
-			name: "positive signed integer value",
-			sql:  "select name_const('myname', +1)",
-		},
-		{
-			name: "positive signed decimal value",
-			sql:  "select name_const('myname', +12.34)",
-		},
-		{
-			name: "string value with backslash",
-			sql:  `select name_const('myname', 'a\\b')`,
-		},
+	for _, tc := range []namedSQL{
+		{"collated string literal", "select name_const('myname', _utf8mb4'Á' collate utf8mb4_unicode_ci)"},
+		{"collated numeric literal", "select name_const('myname', 1 collate utf8mb4_unicode_ci)"},
+		{"derived collated literal",
+			"select sub.myname from (select name_const('myname', ('Á') collate utf8mb4_unicode_ci)) sub"},
+		{"string name and int value", "select name_const('myname', 14)"},
+		{"numeric name and negative value", "select name_const(123, -456)"},
+		{"parenthesized literals", "select name_const(('myname'), (14))"},
+		{"null value", "select name_const('myname', null)"},
+		{"decimal value", "select name_const('myname', 12.34)"},
+		{"negative decimal value", "select name_const('myname', -12.34)"},
+		{"positive signed integer value", "select name_const('myname', +1)"},
+		{"positive signed decimal value", "select name_const('myname', +12.34)"},
+		{"string value with backslash", `select name_const('myname', 'a\\b')`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, bindNameConstSelect(t, tc.sql))
@@ -2450,70 +2400,22 @@ func TestBindNameConstConstArgs(t *testing.T) {
 }
 
 func TestBindNameConstInvalidArgs(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "collated name",
-			sql:  "select name_const('myname' collate utf8mb4_unicode_ci, 'a')",
-		},
-		{
-			name: "collated function value",
-			sql:  "select name_const('myname', lower('A') collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "collated explicit cast value",
-			sql:  "select name_const('myname', cast('a' as char) collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "collated column value",
-			sql:  "select name_const('myname', a collate utf8mb4_unicode_ci) from t",
-		},
-		{
-			name: "wrong arg count",
-			sql:  "select name_const('myname')",
-		},
-		{
-			name: "null name",
-			sql:  "select name_const(null, 1)",
-		},
-		{
-			name: "unary minus name",
-			sql:  "select name_const(-123, -456)",
-		},
-		{
-			name: "column name",
-			sql:  "select name_const(a, 1) from t",
-		},
-		{
-			name: "column value",
-			sql:  "select name_const('myname', a) from t",
-		},
-		{
-			name: "cast function value",
-			sql:  "select name_const('myname', cast(14 as signed))",
-		},
-		{
-			name: "decimal cast function value",
-			sql:  "select name_const('myname', cast('12.34' as decimal(10,2)))",
-		},
-		{
-			name: "cast hex name",
-			sql:  "select name_const(cast(0x61 as varchar), 1)",
-		},
-		{
-			name: "cast hex value",
-			sql:  "select name_const('x', cast(0x31 as varchar))",
-		},
-		{
-			name: "foldable function value",
-			sql:  "select name_const('myname', abs(-1))",
-		},
-		{
-			name: "non-foldable function value",
-			sql:  "select name_const('myname', now())",
-		},
+	for _, tc := range []namedSQL{
+		{"collated name", "select name_const('myname' collate utf8mb4_unicode_ci, 'a')"},
+		{"collated function value", "select name_const('myname', lower('A') collate utf8mb4_unicode_ci)"},
+		{"collated explicit cast value", "select name_const('myname', cast('a' as char) collate utf8mb4_unicode_ci)"},
+		{"collated column value", "select name_const('myname', a collate utf8mb4_unicode_ci) from t"},
+		{"wrong arg count", "select name_const('myname')"},
+		{"null name", "select name_const(null, 1)"},
+		{"unary minus name", "select name_const(-123, -456)"},
+		{"column name", "select name_const(a, 1) from t"},
+		{"column value", "select name_const('myname', a) from t"},
+		{"cast function value", "select name_const('myname', cast(14 as signed))"},
+		{"decimal cast function value", "select name_const('myname', cast('12.34' as decimal(10,2)))"},
+		{"cast hex name", "select name_const(cast(0x61 as varchar), 1)"},
+		{"cast hex value", "select name_const('x', cast(0x31 as varchar))"},
+		{"foldable function value", "select name_const('myname', abs(-1))"},
+		{"non-foldable function value", "select name_const('myname', now())"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Error(t, bindNameConstSelect(t, tc.sql))

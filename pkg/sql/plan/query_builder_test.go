@@ -1237,10 +1237,7 @@ func TestQueryBuilderBindGroupingSetLiteralAlias(t *testing.T) {
 }
 
 func TestQueryBuilderBuildGroupingSetAliases(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"window alias", "select n_regionkey as x,sum(n_nationkey),row_number() over(order by sum(n_nationkey) desc) from nation group by x with rollup"},
 		{"window having alias", "select n_regionkey as x,sum(n_nationkey) as s,row_number() over(order by sum(n_nationkey) desc) from nation group by x with rollup having s>0"},
 		{"window mixed ordinal", "select row_number() over(order by sum(n_nationkey) desc) as rn,n_regionkey as x,n_name as y,sum(n_nationkey) from nation group by x,3 with rollup"},
@@ -1567,35 +1564,22 @@ func TestQueryBuilderSortRollupFailsClosed(t *testing.T) {
 	}()
 	rt.SetGlobalVariables("optimizer_hints", "rollupSort=1")
 
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "repeated grouping expression",
-			sql: `select a, count(*) from select_test.bind_select
-				group by a, a with rollup`,
-		},
-		{
-			name: "complex grouping expression",
-			sql: `select a + 1, count(*) from select_test.bind_select
-				group by a + 1 with rollup`,
-		},
-		{
-			name: "window expression",
-			sql: `select a, count(*), row_number() over ()
-				from select_test.bind_select group by a with rollup`,
-		},
-		{
-			name: "input-order-sensitive aggregate",
-			sql: `select a, group_concat(b) from select_test.bind_select
-				group by a with rollup`,
-		},
-		{
-			name: "hidden input-order-sensitive aggregate",
-			sql: `select a, count(*) from select_test.bind_select
-				group by a with rollup having group_concat(b) is not null`,
-		},
+	tests := []namedSQL{
+		{"repeated grouping expression",
+			`select a, count(*) from select_test.bind_select
+				group by a, a with rollup`},
+		{"complex grouping expression",
+			`select a + 1, count(*) from select_test.bind_select
+				group by a + 1 with rollup`},
+		{"window expression",
+			`select a, count(*), row_number() over ()
+				from select_test.bind_select group by a with rollup`},
+		{"input-order-sensitive aggregate",
+			`select a, group_concat(b) from select_test.bind_select
+				group by a with rollup`},
+		{"hidden input-order-sensitive aggregate",
+			`select a, count(*) from select_test.bind_select
+				group by a with rollup having group_concat(b) is not null`},
 	}
 
 	for _, test := range tests {
@@ -1847,13 +1831,9 @@ func TestQueryBuilderSortRollupFilterIsAggregateBoundary(t *testing.T) {
 }
 
 func TestQueryBuilderBuildRollupWithGroupingFunctionExpressions(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "grouping expressions match case-insensitively",
-			sql: `select year(o.a) as order_year,
+	tests := []namedSQL{
+		{"grouping expressions match case-insensitively",
+			`select year(o.a) as order_year,
 		month(o.a) as order_month,
 		o.b,
 		count(*) as total_sales,
@@ -1862,32 +1842,23 @@ func TestQueryBuilderBuildRollupWithGroupingFunctionExpressions(t *testing.T) {
 		grouping(O.B) as city_grouping
 		from select_test.bind_select as o
 		group by year(o.a), month(o.a), o.b with rollup
-		order by order_year, order_month, o.b`,
-		},
-		{
-			name: "group by expressions match case-insensitively",
-			sql: `select grouping(year(o.a)), grouping(month(o.a)), grouping(o.b), count(*)
+		order by order_year, order_month, o.b`},
+		{"group by expressions match case-insensitively",
+			`select grouping(year(o.a)), grouping(month(o.a)), grouping(o.b), count(*)
 		from select_test.bind_select as o
-		group by YEAR(O.A), MONTH(O.A), O.B with rollup`,
-		},
-		{
-			name: "database-qualified grouping argument matches unqualified group by",
-			sql: `select grouping(select_test.bind_select.a), count(*)
+		group by YEAR(O.A), MONTH(O.A), O.B with rollup`},
+		{"database-qualified grouping argument matches unqualified group by",
+			`select grouping(select_test.bind_select.a), count(*)
 		from select_test.bind_select
-		group by a with rollup`,
-		},
-		{
-			name: "unqualified grouping argument matches database-qualified group by",
-			sql: `select grouping(a), count(*)
+		group by a with rollup`},
+		{"unqualified grouping argument matches database-qualified group by",
+			`select grouping(a), count(*)
 		from select_test.bind_select
-		group by select_test.bind_select.a with rollup`,
-		},
-		{
-			name: "nested expression matches across qualification depth",
-			sql: `select grouping(year(select_test.bind_select.a)), count(*)
+		group by select_test.bind_select.a with rollup`},
+		{"nested expression matches across qualification depth",
+			`select grouping(year(select_test.bind_select.a)), count(*)
 		from select_test.bind_select
-		group by year(a) with rollup`,
-		},
+		group by year(a) with rollup`},
 	}
 
 	for _, test := range tests {
@@ -1912,26 +1883,11 @@ func TestQueryBuilderBuildRollupWithGroupingFunctionExpressions(t *testing.T) {
 }
 
 func TestQueryBuilderRejectsGroupingOutsideGroupingExtensions(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "plain select",
-			sql:  `select grouping(a) from select_test.bind_select order by a, b`,
-		},
-		{
-			name: "ordinary group by",
-			sql:  `select a, grouping(a), count(*) from select_test.bind_select group by a order by a`,
-		},
-		{
-			name: "having",
-			sql:  `select a, count(*) from select_test.bind_select group by a having grouping(a) = 0 order by a`,
-		},
-		{
-			name: "order by",
-			sql:  `select a from select_test.bind_select order by grouping(a), a`,
-		},
+	tests := []namedSQL{
+		{"plain select", `select grouping(a) from select_test.bind_select order by a, b`},
+		{"ordinary group by", `select a, grouping(a), count(*) from select_test.bind_select group by a order by a`},
+		{"having", `select a, count(*) from select_test.bind_select group by a having grouping(a) = 0 order by a`},
+		{"order by", `select a from select_test.bind_select order by grouping(a), a`},
 	}
 
 	for _, test := range tests {
@@ -3138,24 +3094,17 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionDistinctRejectsHiddenKe
 // select-list expression only by function-name case or by outer parentheses is
 // a valid visible-projection match and must not be rejected.
 func TestQueryBuilderBuildRollupOrderByGroupingExpressionDistinctAcceptsEquivalent(t *testing.T) {
-	testCases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "function name case",
-			sql: `select distinct GROUPING(A)
+	testCases := []namedSQL{
+		{"function name case",
+			`select distinct GROUPING(A)
 				from select_test.bind_select
 				group by a with rollup
-				order by grouping(a)`,
-		},
-		{
-			name: "outer parens",
-			sql: `select distinct grouping(a)
+				order by grouping(a)`},
+		{"outer parens",
+			`select distinct grouping(a)
 				from select_test.bind_select
 				group by a with rollup
-				order by (grouping(a))`,
-		},
+				order by (grouping(a))`},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -4804,26 +4753,11 @@ func bindOrderByWithTestContext(
 }
 
 func TestQueryBuilder_bindOrderByExpressionAliasPrecedence(t *testing.T) {
-	for _, testCase := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "unary expression",
-			sql:  "select a, -a as a from select_test.bind_select order by a",
-		},
-		{
-			name: "binary expression",
-			sql:  "select a, b + 0 as a from select_test.bind_select order by a",
-		},
-		{
-			name: "constant expression",
-			sql:  "select a, 20 as a from select_test.bind_select order by a",
-		},
-		{
-			name: "parenthesized root name",
-			sql:  "select a, -a as a from select_test.bind_select order by (a)",
-		},
+	for _, testCase := range []namedSQL{
+		{"unary expression", "select a, -a as a from select_test.bind_select order by a"},
+		{"binary expression", "select a, b + 0 as a from select_test.bind_select order by a"},
+		{"constant expression", "select a, 20 as a from select_test.bind_select order by a"},
+		{"parenthesized root name", "select a, -a as a from select_test.bind_select order by (a)"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			_, bindCtx, boundOrderBys, _, err := bindOrderByForTest(t, testCase.sql, false)
@@ -4879,14 +4813,9 @@ func TestQueryBuilder_bindOrderByExpressionAliasPrecedence(t *testing.T) {
 		require.Equal(t, int32(0), col.ColPos)
 	})
 
-	for _, testCase := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "bare column alias collides with selected column",
-			sql:  "select a, b as a from select_test.bind_select order by a",
-		},
+	for _, testCase := range []namedSQL{
+		{"bare column alias collides with selected column",
+			"select a, b as a from select_test.bind_select order by a"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			_, _, _, _, err := bindOrderByForTest(t, testCase.sql, false)
@@ -5533,10 +5462,7 @@ func TestSetOperationUnspecifiedBinaryWidthRemainsUnbounded(t *testing.T) {
 }
 
 func TestSetOperationTextAndDatetimeKeepsFullTemporalWidth(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"literal first", "select '2026-01-01' as d union all select cast('2026-02-02 10:20:30' as datetime)"},
 		{"datetime first", "select cast('2026-02-02 10:20:30' as datetime) as d union all select '2026-01-01'"},
 		{"fractional seconds", "select 'x' as d union all select cast('2026-02-02 10:20:30.123456' as datetime(6))"},
@@ -5565,18 +5491,9 @@ func TestSetOperationTextAndDatetimeKeepsFullTemporalWidth(t *testing.T) {
 }
 
 func TestSetOperationMixedCharVarcharCommonTypeIsOrderIndependent(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "char first",
-			sql:  "select cast('MO' as char(8)) intersect select cast('MO' as varchar(8))",
-		},
-		{
-			name: "varchar first",
-			sql:  "select cast('MO' as varchar(8)) intersect select cast('MO' as char(8))",
-		},
+	for _, tc := range []namedSQL{
+		{"char first", "select cast('MO' as char(8)) intersect select cast('MO' as varchar(8))"},
+		{"varchar first", "select cast('MO' as varchar(8)) intersect select cast('MO' as char(8))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logicPlan := mustPlanSQL(t, tc.sql)
@@ -5808,22 +5725,13 @@ func TestDistinctPromotedCharUsesSeparatePadSpaceKey(t *testing.T) {
 }
 
 func TestDistinctPromotedCharKeepsPadSpaceKeyAcrossDerivedTable(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "derived table",
-			sql:  "select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d",
-		},
-		{
-			name: "cte",
-			sql:  "with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select distinct x from d",
-		},
-		{
-			name: "union all",
-			sql:  "select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation union all select cast(r_name as varchar(8)) from region) d",
-		},
+	for _, tc := range []namedSQL{
+		{"derived table",
+			"select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d"},
+		{"cte",
+			"with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select distinct x from d"},
+		{"union all",
+			"select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation union all select cast(r_name as varchar(8)) from region) d"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logicPlan := mustPlanSQL(t, tc.sql)
@@ -5843,22 +5751,13 @@ func TestDistinctPromotedCharKeepsPadSpaceKeyAcrossDerivedTable(t *testing.T) {
 }
 
 func TestPromotedCharPadSpaceMetadataCrossesTransparentBoundaries(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "derived table",
-			sql:  "select x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d",
-		},
-		{
-			name: "cte",
-			sql:  "with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x from d",
-		},
-		{
-			name: "union all",
-			sql:  "select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) from nation union all select cast(r_name as varchar(8)) from region",
-		},
+	for _, tc := range []namedSQL{
+		{"derived table",
+			"select x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d"},
+		{"cte",
+			"with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x from d"},
+		{"union all",
+			"select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) from nation union all select cast(r_name as varchar(8)) from region"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logicPlan := mustPlanSQL(t, tc.sql)
@@ -5985,30 +5884,17 @@ func TestLeastGreatestPreservePromotedCharPadSpaceKey(t *testing.T) {
 }
 
 func TestGroupByPromotedCharUsesSeparatePadSpaceKey(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "coalesce char and literal",
-			sql:  "select coalesce(cast(n_name as char(8)), ''), count(*) from nation group by coalesce(cast(n_name as char(8)), '')",
-		},
-		{
-			name: "ifnull char and literal",
-			sql:  "select ifnull(cast(n_name as char(8)), ''), count(*) from nation group by ifnull(cast(n_name as char(8)), '')",
-		},
-		{
-			name: "direct",
-			sql:  "select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))), count(*) from nation group by coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8)))",
-		},
-		{
-			name: "derived table",
-			sql:  "select x, count(*) from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d group by x",
-		},
-		{
-			name: "cte",
-			sql:  "with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x, count(*) from d group by x",
-		},
+	for _, tc := range []namedSQL{
+		{"coalesce char and literal",
+			"select coalesce(cast(n_name as char(8)), ''), count(*) from nation group by coalesce(cast(n_name as char(8)), '')"},
+		{"ifnull char and literal",
+			"select ifnull(cast(n_name as char(8)), ''), count(*) from nation group by ifnull(cast(n_name as char(8)), '')"},
+		{"direct",
+			"select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))), count(*) from nation group by coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8)))"},
+		{"derived table",
+			"select x, count(*) from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d group by x"},
+		{"cte",
+			"with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x, count(*) from d group by x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logicPlan := mustPlanSQL(t, tc.sql)

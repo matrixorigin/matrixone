@@ -211,9 +211,7 @@ func TestExistentialStringCastTotalityBoundaries(t *testing.T) {
 }
 
 func TestExistentialKeyTotalityKeepsUnsafeBarriers(t *testing.T) {
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		{"narrowed string", `select exists (select 1 from tpch.region r where r.r_name = cast(n.n_comment as char(1))) from tpch.nation n`},
 		{"fallible projected integer origin", `select exists (select 1 from tpch.region r where r.r_regionkey = d.k - 1) from (select cast(n.n_comment as int) as k from tpch.nation n) d`},
 		{"fallible case arm", `select exists (select 1 from tpch.region r where r.r_name = case when n.n_name = 'x' then 'ok' else cast(cast(n.n_comment as unsigned) as char) end) from tpch.nation n`},

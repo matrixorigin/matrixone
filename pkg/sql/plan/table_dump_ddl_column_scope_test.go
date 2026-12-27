@@ -27,9 +27,7 @@ import (
 
 func tableDumpDDLCreate(t *testing.T, ctx CompilerContext, sql string) *planpb.TableDef {
 	t.Helper()
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-	value := mustBuildPlan(t, ctx, stmt)
+	value := mustPlanWithContext(t, t.Context(), ctx, sql)
 	return value.GetDdl().GetCreateTable().GetTableDef()
 }
 

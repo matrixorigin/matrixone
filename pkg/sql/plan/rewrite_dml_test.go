@@ -122,10 +122,7 @@ func TestRoleRuleDMLKeepsSinglePointScan(t *testing.T) {
 // Compare planning with a role rewrite to explicitly filtering the same rows.
 func BenchmarkRoleRulePointUpdatePlan(b *testing.B) {
 	const statement = "update nation set n_name = 'updated' where n_nationkey = 5"
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"explicit", statement + " and n_regionkey = 1"},
 		{"policy", pointUpdateRoleRule + statement},
 	} {

@@ -105,7 +105,7 @@ func TestRowNumberMax(t *testing.T) {
 
 func TestRowNumberMaxConsumerGuards(t *testing.T) {
 	const inner = "select row_number() over (order by a) rn from bvt_test1.t1"
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"rank filter", "select max(rn) from (" + inner + ") q where rn = 1"},
 		{"outer limit", "select max(rn) from (" + inner + ") q limit 1"},
 		{"outer having", "select max(rn) from (" + inner + ") q having max(rn) > 0"},

@@ -50,9 +50,7 @@ func TestPersistedFormatCatalogCompatibility(t *testing.T) {
 				t.Run(fmt.Sprintf("v%d/%s/%s", version, numericType, call), func(t *testing.T) {
 					rt.SetGlobalVariables(moruntime.MOProtocolVersion, version)
 					sql := fmt.Sprintf("create table t(a %s, g varchar(100) generated always as (%s) stored, check (%s = '1'))", numericType, call, call)
-					stmt := mustParseStmt(t, t.Context(), sql)
-					defer stmt.Free()
-					built := mustBuildPlan(t, ctx, stmt)
+					built := mustPlanWithContext(t, t.Context(), ctx, sql)
 					data, err := proto.Marshal(built.GetDdl().GetCreateTable().GetTableDef())
 					require.NoError(t, err)
 					// The catalog expression is reused unchanged, even after a downgrade.
@@ -83,9 +81,7 @@ func TestPersistedFormatCatalogCompatibility(t *testing.T) {
 
 func TestPersistedMediumIntCatalogType(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), "CREATE TABLE mediumint_catalog (m MEDIUMINT, mu MEDIUMINT UNSIGNED, display_int INT(24))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, "CREATE TABLE mediumint_catalog (m MEDIUMINT, mu MEDIUMINT UNSIGNED, display_int INT(24))")
 
 	data, err := proto.Marshal(built.GetDdl().GetCreateTable().GetTableDef())
 	require.NoError(t, err)

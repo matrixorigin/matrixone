@@ -50,15 +50,12 @@ func (c *dmlUnsupportedOnceCompilerContext) Resolve(schemaName, tableName string
 }
 
 func TestDMLPlannerPropagatesNonMoResolveErrors(t *testing.T) {
-	statements := []struct {
-		name string
-		sql  string
-	}{
-		{name: "insert", sql: "insert into t values (1)"},
-		{name: "load", sql: "load data inline format='csv', data='1' into table t fields terminated by ','"},
-		{name: "delete", sql: "delete from t where a = 1"},
-		{name: "update", sql: "update t set a = 1"},
-		{name: "replace", sql: "replace into t values (1)"},
+	statements := []namedSQL{
+		{"insert", "insert into t values (1)"},
+		{"load", "load data inline format='csv', data='1' into table t fields terminated by ','"},
+		{"delete", "delete from t where a = 1"},
+		{"update", "update t set a = 1"},
+		{"replace", "replace into t values (1)"},
 	}
 	errorsToPropagate := []struct {
 		name string
@@ -95,13 +92,10 @@ func TestDMLPlannerPropagatesNonMoResolveErrors(t *testing.T) {
 }
 
 func TestDMLPlannerRoutesUnsupportedDMLToLegacyPlanner(t *testing.T) {
-	statements := []struct {
-		name string
-		sql  string
-	}{
-		{name: "insert", sql: "insert into nation values (1, 'name', 1, 'comment')"},
-		{name: "load", sql: "load data inline format='csv', data='1,name,1,comment' into table nation fields terminated by ','"},
-		{name: "delete", sql: "delete from nation where n_nationkey = 1"},
+	statements := []namedSQL{
+		{"insert", "insert into nation values (1, 'name', 1, 'comment')"},
+		{"load", "load data inline format='csv', data='1,name,1,comment' into table nation fields terminated by ','"},
+		{"delete", "delete from nation where n_nationkey = 1"},
 	}
 
 	for _, statement := range statements {

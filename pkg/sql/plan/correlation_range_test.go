@@ -87,7 +87,7 @@ func TestQuantifiedAggregatePlans(t *testing.T) {
 }
 
 func TestRangeScalarCompleteRelation(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"guarded row operand", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o`},
 		{"guarded expression", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (SELECT SUM(i.N_NATIONKEY)+1 FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY) ELSE 0 END FROM NATION o`},
 		{"volatile result", `SELECT (SELECT MAX(i.N_NATIONKEY)+RAND() FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY) FROM NATION o`},

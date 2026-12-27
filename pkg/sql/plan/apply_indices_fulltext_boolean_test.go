@@ -99,9 +99,7 @@ func TestFullTextBooleanPublicPlanner(t *testing.T) {
 			cc.objects["ft"] = &planpb.ObjectRef{SchemaName: "test", ObjName: "ft"}
 			builder := NewQueryBuilder(planpb.Query_SELECT, cc, false, true)
 			registerFullTextJoinRegularIndexTable(builder, def.Indexes[0].IndexTableName)
-			stmt := mustParseStmt(t, t.Context(), query)
-			defer stmt.Free()
-			p := mustBuildPlan(t, cc, stmt)
+			p := mustPlanWithContext(t, t.Context(), cc, query)
 			require.Zero(t, countReachableFullTextMatches(p.GetQuery()), "public planner must admit preserving composition")
 			left := 0
 			for _, n := range p.GetQuery().Nodes {

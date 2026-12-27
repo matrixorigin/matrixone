@@ -178,9 +178,7 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	compiler := newTestCompiler(t, false)
 	compiler.tables["legacydag"] = table
 	compiler.objects["legacydag"] = &pb.ObjectRef{SchemaName: "tpch", ObjName: "legacydag", Obj: 12345}
-	stmt := mustParseStmt(t, context.Background(), "select g14 from legacydag where g14 > 0")
-	defer stmt.Free()
-	pl := mustBuildPlan(t, compiler, stmt)
+	pl := mustPlanWithContext(t, context.Background(), compiler, "select g14 from legacydag where g14 > 0")
 	projectCount := 0
 	exprNodes := 0
 	visited := make(map[int32]bool)
@@ -214,9 +212,7 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 
 	t.Run("ordered primary key update retains duplicate check", func(t *testing.T) {
 		compiler.isDml = true
-		stmt := mustParseStmt(t, t.Context(), "update legacydag set id=id+10, val=val+1 order by id")
-		defer stmt.Free()
-		update := mustBuildPlan(t, compiler, stmt)
+		update := mustPlanWithContext(t, t.Context(), compiler, "update legacydag set id=id+10, val=val+1 order by id")
 		for _, node := range update.GetQuery().Nodes {
 			if node == nil || !node.FilterIsBarrier {
 				continue

@@ -413,10 +413,7 @@ func TestModernUpdatePlansAvoidPreInsertKeyStaging(t *testing.T) {
 }
 
 func TestModernUpdateAllowsReadOnlyTableListSources(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{
 			name: "comma derived source",
 			sql: "UPDATE emp, (SELECT deptno FROM dept) src " +

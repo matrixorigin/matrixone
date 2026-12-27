@@ -131,9 +131,7 @@ func TestSQLTableUdfIsInlined(t *testing.T) {
 func TestSQLTableUdfColumnsAndCasts(t *testing.T) {
 	ctx := newTableUdfContext(t,
 		`create function tf_wide(x bigint) returns table(name varchar(10), k bigint) language sql as 'select n_name, n_nationkey + x from nation'`)
-	stmt := mustParseStmt(t, context.Background(), "select * from tf_wide(1)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, context.Background(), ctx, "select * from tf_wide(1)")
 	query := built.GetQuery()
 
 	// The output carries the declared names and types.

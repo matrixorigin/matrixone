@@ -983,10 +983,7 @@ func TestCreateTableInheritsEffectiveServerCollation(t *testing.T) {
 		}
 		return nil, nil
 	}
-	stmt := mustParseStmt(t, t.Context(), "create table t(v varchar(8))")
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, mock, stmt)
+	p := mustPlanWithContext(t, t.Context(), mock, "create table t(v varchar(8))")
 	tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, uint32(types.CharsetUTF8MB4Bin), tableDef.DefaultCharset)
 	require.Equal(t, uint32(types.CharsetUTF8MB4Bin), tableDef.Cols[0].Typ.Charset)
@@ -1599,9 +1596,7 @@ func TestBuildCreateViewDefinitionReplaysExpressionHeading(t *testing.T) {
 		rootSQL:             rootSQL,
 	}
 
-	stmt := mustParseStmt(t, t.Context(), rootSQL)
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 
 	tableDef := built.GetDdl().GetCreateView().GetTableDef()
 	require.Len(t, tableDef.GetCols(), 1)
@@ -1631,9 +1626,7 @@ func TestBuildCreateViewDefinitionReplaysUnaliasedBinaryHeading(t *testing.T) {
 		rootSQL:             rootSQL,
 	}
 
-	stmt := mustParseStmt(t, t.Context(), rootSQL)
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 
 	tableDef := built.GetDdl().GetCreateView().GetTableDef()
 	require.Len(t, tableDef.GetCols(), 1)
@@ -2140,10 +2133,7 @@ func TestGenViewTableDefCapturesRootSQLOnce(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	require.Equal(t, 1, ctx.calls)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
@@ -2169,10 +2159,7 @@ func TestGenViewTableDefPersistsExpandedStarSelectList(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 	require.Len(t, tableDef.GetCols(), 4)
@@ -2199,9 +2186,7 @@ func TestGenViewTableDefPersistsExpandedStarSelectList(t *testing.T) {
 		Default:    &plan.Default{NullAbility: true},
 	})
 
-	selectStmt := mustParseStmt(t, context.Background(), "select * from v_star")
-	defer selectStmt.Free()
-	selectPlan := mustBuildPlan(t, ctx, selectStmt)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_star")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 
 	missingStmt := mustParseStmt(t, context.Background(), "select n_extra from v_star")
@@ -2216,10 +2201,7 @@ func TestGenViewTableDefPersistsExpandedStarInsideUnpivot(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, t.Context(), rootSQL)
-	defer stmt.Free()
-
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 	tableDef := built.GetDdl().GetCreateView().GetTableDef()
 	var viewData ViewData
 	require.NoError(t, json.Unmarshal([]byte(tableDef.GetViewSql().GetView()), &viewData))
@@ -2273,10 +2255,7 @@ func TestGenViewTableDefExpandedStarFromDerivedAggregateCanRebind(t *testing.T) 
 		},
 	}
 	ctx.objects["t1"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "t1"}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 	require.Equal(t, []string{"id", "min(ti)"}, []string{tableDef.GetCols()[0].Name, tableDef.GetCols()[1].Name})
@@ -2295,9 +2274,7 @@ func TestGenViewTableDefExpandedStarFromDerivedAggregateCanRebind(t *testing.T) 
 	ctx.tables["v_star_agg"] = DeepCopyTableDef(tableDef, true)
 	ctx.objects["v_star_agg"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "v_star_agg"}
 
-	selectStmt := mustParseStmt(t, context.Background(), "select * from v_star_agg")
-	defer selectStmt.Free()
-	selectPlan := mustBuildPlan(t, ctx, selectStmt)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_star_agg")
 	require.Equal(t, []string{"id", "min(ti)"}, selectPlan.GetQuery().GetHeadings())
 }
 
@@ -2307,10 +2284,7 @@ func TestGenViewTableDefDoesNotRewriteCountStar(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -2326,10 +2300,7 @@ func TestGenViewTableDefFreezesSampleStar(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -2347,9 +2318,7 @@ func TestGenViewTableDefFreezesSampleStar(t *testing.T) {
 		Typ:        plan.Type{Id: int32(types.T_int32)},
 		Default:    &plan.Default{NullAbility: true},
 	})
-	selectStmt := mustParseStmt(t, context.Background(), "select * from v_sample")
-	defer selectStmt.Free()
-	selectPlan := mustBuildPlan(t, ctx, selectStmt)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_sample")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 }
 
@@ -2359,10 +2328,7 @@ func TestGenViewTableDefExpandsOuterStarWithNestedSample(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -2382,9 +2348,7 @@ func TestGenViewTableDefExpandsOuterStarWithNestedSample(t *testing.T) {
 		Typ:        plan.Type{Id: int32(types.T_int32)},
 		Default:    &plan.Default{NullAbility: true},
 	})
-	selectStmt := mustParseStmt(t, context.Background(), "select * from v_outer_sample")
-	defer selectStmt.Free()
-	selectPlan := mustBuildPlan(t, ctx, selectStmt)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_outer_sample")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 }
 
@@ -2395,10 +2359,7 @@ func TestGenViewTableDefRewritesSubqueryInsideSampleColumns(t *testing.T) {
 		rootSQL:             rootSQL,
 	}
 	addOneColViewStarTestTable(ctx.MockCompilerContext)
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -2422,10 +2383,7 @@ func TestGenViewTableDefExpandsMixedStarAndSample(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -2460,10 +2418,7 @@ func TestGenViewTableDefExpandsGroupingSetStars(t *testing.T) {
 				rootSQL:             tt.stmt,
 			}
 			addOneColViewStarTestTable(ctx.MockCompilerContext)
-			stmt := mustParseStmt(t, context.Background(), tt.stmt)
-			defer stmt.Free()
-
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, context.Background(), ctx, tt.stmt)
 			tableDef := p.GetDdl().GetCreateView().GetTableDef()
 			require.NotNil(t, tableDef)
 
@@ -2489,10 +2444,7 @@ func TestGenViewTableDefPersistsExpandedUnionStars(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -2656,10 +2608,7 @@ func TestGenViewTableDefPersistsExpandedCTEStars(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	tableDef := p.GetDdl().GetCreateView().GetTableDef()
 	require.NotNil(t, tableDef)
 	var viewData ViewData
@@ -2681,9 +2630,7 @@ func TestGenViewTableDefPersistsExpandedCTEStars(t *testing.T) {
 		Default:    &plan.Default{NullAbility: true},
 	})
 
-	selectStmt := mustParseStmt(t, context.Background(), "select * from v_cte")
-	defer selectStmt.Free()
-	selectPlan := mustBuildPlan(t, ctx, selectStmt)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_cte")
 	require.Equal(t, []string{"n_nationkey", "n_name", "n_regionkey", "n_comment"}, selectPlan.GetQuery().GetHeadings())
 }
 
@@ -2745,10 +2692,7 @@ func TestGenViewTableDefPersistsExpandedExpressionSubqueryStars(t *testing.T) {
 				rootSQL:             tt.rootSQL,
 			}
 			addOneColViewStarTestTable(ctx.MockCompilerContext)
-			stmt := mustParseStmt(t, context.Background(), tt.rootSQL)
-			defer stmt.Free()
-
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, context.Background(), ctx, tt.rootSQL)
 			tableDef := p.GetDdl().GetCreateView().GetTableDef()
 			require.NotNil(t, tableDef)
 
@@ -2766,9 +2710,7 @@ func TestGenViewTableDefPersistsExpandedExpressionSubqueryStars(t *testing.T) {
 			ctx.objects[tt.viewName] = &plan.ObjectRef{SchemaName: "tpch", ObjName: tt.viewName}
 			appendOneColExtraColumn(ctx.MockCompilerContext)
 
-			selectStmt := mustParseStmt(t, context.Background(), "select * from "+tt.viewName)
-			defer selectStmt.Free()
-			selectPlan := mustBuildPlan(t, ctx, selectStmt)
+			selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from "+tt.viewName)
 			require.Equal(t, tt.headings, selectPlan.GetQuery().GetHeadings())
 		})
 	}
@@ -2791,10 +2733,7 @@ func TestBuildAlterViewPersistsExpandedJoinOnSubqueryStars(t *testing.T) {
 	}
 	ctx.objects["v_join_star"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "v_join_star"}
 
-	stmt := mustParseStmt(t, context.Background(), alterSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, alterSQL)
 	tableDef := p.GetDdl().GetAlterView().GetTableDef()
 	require.NotNil(t, tableDef)
 
@@ -2810,9 +2749,7 @@ func TestBuildAlterViewPersistsExpandedJoinOnSubqueryStars(t *testing.T) {
 
 	ctx.tables["v_join_star"] = DeepCopyTableDef(tableDef, true)
 	appendOneColExtraColumn(ctx.MockCompilerContext)
-	selectStmt := mustParseStmt(t, context.Background(), "select * from v_join_star")
-	defer selectStmt.Free()
-	selectPlan := mustBuildPlan(t, ctx, selectStmt)
+	selectPlan := mustPlanWithContext(t, context.Background(), ctx, "select * from v_join_star")
 	require.Equal(t, []string{"n_nationkey"}, selectPlan.GetQuery().GetHeadings())
 }
 
@@ -2936,9 +2873,7 @@ func TestBuildCreateViewExplicitColumnList(t *testing.T) {
 			func() {
 				sql := prefix + selectSQL
 				ctx := &rootSQLCompilerContext{MockCompilerContext: newTestCompiler(t, false), rootSQL: sql}
-				stmt := mustParseStmt(t, t.Context(), sql)
-				defer stmt.Free()
-				p := mustBuildPlan(t, ctx, stmt)
+				p := mustPlanWithContext(t, t.Context(), ctx, sql)
 				var cols []*plan.ColDef
 				if view := p.GetDdl().GetCreateView(); view != nil {
 					cols = view.TableDef.Cols
@@ -2963,10 +2898,7 @@ func TestBuildCreateViewExplicitColumnList(t *testing.T) {
 			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             rootSQL,
 		}
-		stmt := mustParseStmt(t, context.Background(), rootSQL)
-		defer stmt.Free()
-
-		p := mustBuildPlan(t, ctx, stmt)
+		p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 		cols := p.GetDdl().GetCreateView().GetTableDef().GetCols()
 		require.Len(t, cols, 2)
 		require.Equal(t, "alias#one", cols[0].GetName())
@@ -3030,9 +2962,7 @@ func TestBuildCreateViewConsumesOutputColumnDefaultProvenance(t *testing.T) {
 				OriginString: "7",
 			}
 
-			stmt := mustParseStmt(t, t.Context(), rootSQL)
-			defer stmt.Free()
-			viewPlan := mustBuildPlan(t, ctx, stmt)
+			viewPlan := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 			cols := viewPlan.GetDdl().GetCreateView().GetTableDef().GetCols()
 			require.Len(t, cols, 1)
 			def := cols[0].GetDefault()
@@ -3061,9 +2991,7 @@ func TestBuildCreateViewDefaultProvenanceAcrossBoundaries(t *testing.T) {
 	buildView := func(t *testing.T, ctx *MockCompilerContext, sql string) *plan.TableDef {
 		t.Helper()
 		rootCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}
-		stmt := mustParseStmt(t, t.Context(), sql)
-		defer stmt.Free()
-		p := mustBuildPlan(t, rootCtx, stmt)
+		p := mustPlanWithContext(t, t.Context(), rootCtx, sql)
 		return p.GetDdl().GetCreateView().GetTableDef()
 	}
 
@@ -3091,9 +3019,7 @@ func TestBuildCreateViewDefaultProvenanceAcrossBoundaries(t *testing.T) {
 		ctx.tables["nation"].Cols[0].Default = newDefault(7)
 		const rootSQL = "create or replace view v_replace as select n_nationkey as qty from nation"
 		rootCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: rootSQL}
-		stmt := mustParseStmt(t, t.Context(), rootSQL)
-		defer stmt.Free()
-		p := mustBuildPlan(t, rootCtx, stmt)
+		p := mustPlanWithContext(t, t.Context(), rootCtx, rootSQL)
 		require.True(t, p.GetDdl().GetCreateView().GetReplace())
 		require.Equal(t, "7", p.GetDdl().GetCreateView().GetTableDef().GetCols()[0].GetDefault().GetOriginString())
 	})
@@ -3129,9 +3055,7 @@ func TestBuildCreateViewDefaultProvenanceAcrossBoundaries(t *testing.T) {
 		leftJoinDef.TableType = catalog.SystemViewRel
 		ctx.tables[leftJoinDef.Name] = leftJoinDef
 		ctx.objects[leftJoinDef.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: leftJoinDef.Name}
-		ctasStmt := mustParseStmt(t, t.Context(), "create table copied_left_join as select * from v_left_join")
-		defer ctasStmt.Free()
-		ctasPlan := mustBuildPlan(t, ctx, ctasStmt)
+		ctasPlan := mustPlanWithContext(t, t.Context(), ctx, "create table copied_left_join as select * from v_left_join")
 		require.True(t, ctasPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault().GetNullAbility())
 
 		ambiguousSQL := "create view v_ambiguous as select n_nationkey from nation l join nation2 r " +
@@ -3177,9 +3101,7 @@ func TestBuildCreateViewPreservesDefaultKinds(t *testing.T) {
 	)
 	const rootSQL = "create view v_defaults as select nullable_default_null, str_default, expr_default from nation"
 	rootCtx := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: rootSQL}
-	stmt := mustParseStmt(t, t.Context(), rootSQL)
-	defer stmt.Free()
-	p := mustBuildPlan(t, rootCtx, stmt)
+	p := mustPlanWithContext(t, t.Context(), rootCtx, rootSQL)
 	cols := p.GetDdl().GetCreateView().GetTableDef().GetCols()
 	require.Len(t, cols, 3)
 	require.True(t, cols[0].GetDefault().GetNullAbility())
@@ -3336,9 +3258,7 @@ func TestOctNotNullSourceCTAS(t *testing.T) {
 			source := ctx.tables["nation"].Cols[0]
 			source.Typ = plan.Type{Id: int32(typ), Width: 10, NotNullable: true}
 			source.Default = &plan.Default{NullAbility: false}
-			stmt := mustParseStmt(t, t.Context(), "create table oct_copy as select oct(n_nationkey) as o from nation")
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, t.Context(), ctx, "create table oct_copy as select oct(n_nationkey) as o from nation")
 			col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 			require.Equal(t, int32(types.T_varchar), col.Typ.Id)
 			require.Equal(t, typ != types.T_int64, col.GetDefault().GetNullAbility())
@@ -3383,9 +3303,7 @@ func TestTemporalTextExtractionCTASAllowsSynthesizedNull(t *testing.T) {
 				source.Typ.NotNullable = true
 				source.Default = &plan.Default{NullAbility: false}
 			}
-			stmt := mustParseStmt(t, t.Context(), "create table temporal_copy as select "+expression+" as v from nation")
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, t.Context(), ctx, "create table temporal_copy as select "+expression+" as v from nation")
 			col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 			require.False(t, col.Typ.NotNullable)
 			require.True(t, col.GetDefault().GetNullAbility())
@@ -3493,9 +3411,7 @@ func TestBuildCTASFromViewUsesIndependentExecutableDefault(t *testing.T) {
 		{name: "view through cte", selectSQL: "with d as (select qty, str_col, amount, priority, flags, nullable_col, expr_col, nullable_expr from v_source_t) select * from d"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt := mustParseStmt(t, t.Context(), "create table copied as "+test.selectSQL)
-			defer stmt.Free()
-			ctasPlan := mustBuildPlan(t, ctx, stmt)
+			ctasPlan := mustPlanWithContext(t, t.Context(), ctx, "create table copied as "+test.selectSQL)
 			cols := ctasPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.GreaterOrEqual(t, len(cols), 8)
 			for i, wantOrigin := range []string{"0", "''", "0.00", "'low'", "''", ""} {
@@ -3643,10 +3559,7 @@ func TestBuildCreateViewPreservesMySQLSpecialColumnTypes(t *testing.T) {
 		OriginString: "'red'",
 	}
 
-	stmt := mustParseStmt(t, t.Context(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 	cols := p.GetDdl().GetCreateView().GetTableDef().GetCols()
 	require.Len(t, cols, 3)
 	priorityType := cols[0].GetTyp()
@@ -3698,10 +3611,7 @@ func TestBuildCreateViewTracksMySQLSpecialColumnTypeProvenance(t *testing.T) {
 				rootSQL:             rootSQL,
 			}
 			addMySQLSpecialTypeColumns(ctx.MockCompilerContext)
-			stmt := mustParseStmt(t, t.Context(), rootSQL)
-			defer stmt.Free()
-
-			viewPlan := mustBuildPlan(t, ctx, stmt)
+			viewPlan := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 			cols := viewPlan.GetDdl().GetCreateView().GetTableDef().GetCols()
 			require.Len(t, cols, 2)
 			if test.wantSpecialType {
@@ -3756,10 +3666,7 @@ func TestBuildCTASPreservesMySQLSpecialColumnTypes(t *testing.T) {
 	const sql = "create table copied as select priority, flags, n_name from nation"
 	ctx := newTestCompiler(t, false)
 	addMySQLSpecialTypeColumns(ctx)
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, sql)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 3)
 	require.True(t, isEnumPlanType(&cols[0].Typ))
@@ -3847,10 +3754,7 @@ func TestBuildCTASPreservesJsonUnquoteTextBounds(t *testing.T) {
 		&plan.ColDef{Name: "json_longtext", Typ: plan.Type{Id: int32(types.T_text), Width: types.MaxLongTextLen, Charset: uint32(types.CharsetUTF8MB4Bin)}},
 		&plan.ColDef{Name: "json_doc", Typ: plan.Type{Id: int32(types.T_json)}},
 	)
-	stmt := mustParseStmt(t, t.Context(), sql)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, sql)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 5)
 	for i, width := range []int32{0, types.MaxMediumTextLen, types.MaxLongTextLen} {
@@ -4209,9 +4113,7 @@ func TestBuildCTASConsumesOutputColumnProvenance(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			sql := "create table copied as " + test.selectSQL
-			stmt := mustParseStmt(t, t.Context(), sql)
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, t.Context(), ctx, sql)
 			cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.NotEmpty(t, cols)
 			require.Equal(t, test.wantDefault, cols[0].GetDefault().GetOriginString())
@@ -4316,10 +4218,7 @@ func TestBuildTemporaryTableMarksCatalogRelkind(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	createTable := p.GetDdl().GetCreateTable()
 	require.NotNil(t, createTable)
 	require.NotEmpty(t, createTable.IndexTables)
@@ -4338,10 +4237,7 @@ func TestBuildCreateTablePreservesSingleStatementSQL(t *testing.T) {
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	require.Equal(t, rootSQL, tableDefCreateSQL(p.GetDdl().GetCreateTable().GetTableDef()))
 }
 
@@ -4393,9 +4289,7 @@ func TestBuildCreateTableLikePersistsExpandedSQL(t *testing.T) {
 	}
 	ctx.objects["legacy_source"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "legacy_source"}
 
-	stmt := mustParseStmt(t, t.Context(), rootSQL)
-	defer stmt.Free()
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 	persisted := tableDefCreateSQL(built.GetDdl().GetCreateTable().GetTableDef())
 	require.NotContains(t, strings.ToUpper(persisted), " LIKE ")
 	require.Contains(t, strings.ToUpper(persisted), "TINYTEXT")
@@ -4559,9 +4453,7 @@ func TestBuildCreateTableLikeSubscriptionForeignKeysUseSourceOnlyContext(t *test
 				publisherByID: map[uint64]*TableDef{101: parent},
 			}
 
-			stmt := mustParseStmt(t, t.Context(), rootSQL)
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, rootSQL)
 			require.Equal(t, "localdb", built.GetDdl().GetCreateTable().GetDatabase())
 			require.Nil(t, ctx.GetQueryingSubscription())
 		})
@@ -4619,12 +4511,9 @@ func TestConstructCreateTableSQLSubscriptionCloneMapsPublisherForeignKeyToTarget
 }
 
 func TestBuildCreateTableLikeAndCloneReconcileLegacyIndexVisibility(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "like", sql: "CREATE TABLE visibility_like LIKE legacy_visibility_source"},
-		{name: "clone", sql: "CREATE TABLE visibility_clone CLONE legacy_visibility_source"},
+	for _, tc := range []namedSQL{
+		{"like", "CREATE TABLE visibility_like LIKE legacy_visibility_source"},
+		{"clone", "CREATE TABLE visibility_clone CLONE legacy_visibility_source"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := NewMockCompilerContext(false, nil)
@@ -4686,9 +4575,7 @@ func TestBuildCreateTableLikeAndCloneReconcileLegacyIndexVisibility(t *testing.T
 				}),
 			)
 
-			stmt := mustParseStmt(t, t.Context(), tc.sql)
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, tc.sql)
 			require.Equal(t, 1, visibilityQueries)
 
 			createPlan := built
@@ -4747,9 +4634,7 @@ func TestBuildCreateTableLikeAndCloneRejectsSequenceSource(t *testing.T) {
 	ctx := newTestCompiler(t, false)
 	const sequenceSQL = "CREATE SEQUENCE seq1 INCREMENT 2 START WITH 11 NO CYCLE"
 
-	sequenceStmt := mustParseStmt(t, t.Context(), sequenceSQL)
-	defer sequenceStmt.Free()
-	sequencePlan := mustBuildPlan(t, ctx, sequenceStmt)
+	sequencePlan := mustPlanWithContext(t, t.Context(), ctx, sequenceSQL)
 
 	sequenceDef := DeepCopyTableDef(
 		sequencePlan.GetDdl().GetCreateSequence().GetTableDef(),
@@ -4787,10 +4672,7 @@ func TestBuildPartitionedTablePersistsCanonicalSingleStatementSQL(t *testing.T) 
 		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             rootSQL,
 	}
-	stmt := mustParseStmt(t, context.Background(), rootSQL)
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, rootSQL)
 	createTable := p.GetDdl().GetCreateTable()
 	require.Equal(t, createTable.GetRawSQL(), tableDefCreateSQL(createTable.GetTableDef()))
 	require.NotEqual(t, rootSQL, createTable.GetRawSQL())
@@ -4877,10 +4759,7 @@ func TestBuildTemporaryTableIndexDDLKeepsIndexRelkind(t *testing.T) {
 			// Resolve supplies this contextual bit for an existing temporary
 			// table; the durable-marker helper intentionally does not.
 			ctx.tables["nation"].IsTemporary = true
-			stmt := mustParseStmt(t, context.Background(), test.sql)
-			defer stmt.Free()
-
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, context.Background(), ctx, test.sql)
 			indexTables := test.indexTables(p)
 			require.NotEmpty(t, indexTables)
 			for _, tableDef := range indexTables {
@@ -5843,12 +5722,9 @@ func TestBuildMongoDBExternalTableRejectsSetColumns(t *testing.T) {
 		SV: &config.FrontendParameters{MongoDB: config.MongoDBParameters{Enable: true}},
 	}))
 
-	for _, members := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "nonempty", sql: "'a','b'"},
-		{name: "single_empty", sql: "''"},
+	for _, members := range []namedSQL{
+		{"nonempty", "'a','b'"},
+		{"single_empty", "''"},
 	} {
 		for _, nullability := range []struct {
 			name string
@@ -6410,10 +6286,7 @@ func TestBuildCTASDoesNotCopyAutoIncrement(t *testing.T) {
 	sourceCol.Typ.AutoIncr = true
 	sourceCol.Default = nil
 
-	stmt := mustParseStmt(t, t.Context(), "create table copied as select n_nationkey as id, n_name as payload from nation")
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, "create table copied as select n_nationkey as id, n_name as payload from nation")
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	var visible []*plan.ColDef
 	for _, col := range cols {
@@ -6453,10 +6326,7 @@ func TestBuildCTASExplicitTargetDefaultOverridesAutoIncrementTypeDefault(t *test
 	sourceCol.Typ.AutoIncr = true
 	sourceCol.Default = nil
 
-	stmt := mustParseStmt(t, t.Context(), "create table copied_explicit (id int not null default 42, payload varchar(25)) as select n_nationkey as id, n_name as payload from nation")
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, "create table copied_explicit (id int not null default 42, payload varchar(25)) as select n_nationkey as id, n_name as payload from nation")
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	var idCol *plan.ColDef
 	for _, col := range cols {
@@ -6555,10 +6425,7 @@ func TestDynamicStringIntervalCanProduceNullInCTASAndView(t *testing.T) {
 
 	t.Run("view", func(t *testing.T) {
 		ctx := newTestCompiler(t, false)
-		stmt := mustParseStmt(t, t.Context(), "create view interval_view as "+selectSQL)
-		defer stmt.Free()
-
-		logicPlan := mustBuildPlan(t, ctx, stmt)
+		logicPlan := mustPlanWithContext(t, t.Context(), ctx, "create view interval_view as "+selectSQL)
 
 		for _, column := range logicPlan.GetDdl().GetCreateView().GetTableDef().GetCols()[:2] {
 			require.True(t, column.GetDefault().GetNullAbility(),
@@ -6570,10 +6437,7 @@ func TestDynamicStringIntervalCanProduceNullInCTASAndView(t *testing.T) {
 func TestCreateTableAsSelectPreservesSpecialTypeNullability(t *testing.T) {
 	ctx := newTestCompiler(t, false)
 	addMySQLSpecialTypeColumns(ctx)
-	stmt := mustParseStmt(t, t.Context(), "create table copied as select n.priority from nation n right join region r on n.n_regionkey = r.r_regionkey")
-	defer stmt.Free()
-
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, t.Context(), ctx, "create table copied as select n.priority from nation n right join region r on n.n_regionkey = r.r_regionkey")
 	col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
 	require.True(t, isEnumPlanType(&col.Typ))
 	require.Equal(t, "low,medium,high", col.Typ.GetEnumvalues())
@@ -8204,10 +8068,7 @@ func TestBuildCTASUnsignedDecimalAttributeProvenance(t *testing.T) {
 		},
 	)
 
-	stmt := mustParseStmt(t, t.Context(), "create table copied as select ud_amount, uz_count, ud_amount + 0 as computed_amount, n_name from nation")
-	defer stmt.Free()
-
-	built := mustBuildPlan(t, ctx, stmt)
+	built := mustPlanWithContext(t, t.Context(), ctx, "create table copied as select ud_amount, uz_count, ud_amount + 0 as computed_amount, n_name from nation")
 	cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 4)
 	require.Equal(t, "ud_amount", cols[0].Name)
@@ -8273,7 +8134,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 	}
 
 	unionShapes := map[string]*plan.Type{}
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"union all", "create table dst_uall as select ud_amount from nation union all select ud_amount from nation"},
 		{"union distinct", "create table dst_u as select ud_amount from nation union select ud_amount from nation"},
 		{"union all aliased", "create table dst_ualias as select ud_amount as amount from nation union all select ud_amount from nation"},
@@ -8315,9 +8176,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 		)
 		ctx.objects["dst_uall"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "dst_uall"}
 
-		stmt := mustParseStmt(t, t.Context(), "insert into dst_uall(a) values (-1.5)")
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into dst_uall(a) values (-1.5)")
 		require.Empty(t,
 			collectAssignmentFunctionExprs(built, admissionNames...),
 			"a set-operation CTAS result is plain signed decimal; negative insertion composes no admission: %s",
@@ -8335,9 +8194,7 @@ func TestBuildCTASUnsignedDecimalSetOperationProvenance(t *testing.T) {
 				Default: &plan.Default{NullAbility: true}},
 		)
 		ctx.objects["dst_att"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "dst_att"}
-		stmt := mustParseStmt(t, t.Context(), "insert into dst_att(a) values (-1.5)")
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into dst_att(a) values (-1.5)")
 		require.NotEmpty(t,
 			collectAssignmentFunctionExprs(built, unsignedDecimalAdmissionName),
 			"the comparison control proves the negative-insertion assertion above is discriminating")

@@ -24,28 +24,21 @@ import (
 )
 
 func TestCTASAvgExactNumericMetadata(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "ordinary aggregate",
-			sql: `create table t_avg as select
+	for _, test := range []namedSQL{
+		{"ordinary aggregate",
+			`create table t_avg as select
 avg(n_nationkey) as avg_i,
 avg(cast(n_nationkey as decimal(20,6))) as avg_d,
 avg(cast(n_nationkey as decimal(38,38))) as avg_high_scale,
 avg(cast(n_nationkey as double)) as avg_f
-from nation`,
-		},
-		{
-			name: "window aggregate",
-			sql: `create table t_avg_window as select
+from nation`},
+		{"window aggregate",
+			`create table t_avg_window as select
 avg(n_nationkey) over () as avg_i,
 avg(cast(n_nationkey as decimal(20,6))) over () as avg_d,
 avg(cast(n_nationkey as decimal(38,38))) over () as avg_high_scale,
 avg(cast(n_nationkey as double)) over () as avg_f
-from nation`,
-		},
+from nation`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stmt := mustParseStmt(t, context.Background(), test.sql)

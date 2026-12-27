@@ -77,7 +77,7 @@ func TestCorrelatedLocalCTENonEqAggregateUsesCompleteRelation(t *testing.T) {
 		require.NotNil(t, p.GetQuery().Correlation)
 		require.NoError(t, p.GetQuery().ValidateCorrelation())
 	})
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"synthetic row argument", `SELECT o.N_NATIONKEY,
 			(WITH x AS (SELECT SUM(1) AS m FROM NATION i WHERE i.N_NATIONKEY <= o.N_NATIONKEY)
 			 SELECT m FROM x) FROM NATION o`},
@@ -97,7 +97,7 @@ func TestCorrelatedLocalCTENonEqAggregateUsesCompleteRelation(t *testing.T) {
 }
 
 func TestCorrelatedLocalCTEAggregateSiblingOutputsSurviveRemapping(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"raw scalar before range", `SELECT o.N_NATIONKEY,
 			(SELECT i.N_REGIONKEY FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY),
 			(WITH x AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY <= o.N_NATIONKEY)
@@ -142,7 +142,7 @@ func TestCorrelatedLocalCTEAggregateSiblingOutputsSurviveRemapping(t *testing.T)
 }
 
 func TestCorrelatedAggregatePreservesExistentialOuterOutputs(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"direct after exists filter", `SELECT o.N_NATIONKEY,
 			(SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY <= o.N_NATIONKEY)
 			FROM NATION o WHERE EXISTS
@@ -181,9 +181,7 @@ func TestCorrelatedLocalCTEEqualityComputedEmptyResult(t *testing.T) {
 }
 
 func TestCorrelatedLocalCTEEqualityAggregateBoundaries(t *testing.T) {
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		{"having", `SELECT o.N_NATIONKEY, (WITH x AS
 			(SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY
 			 HAVING MAX(i.N_NATIONKEY) > 0) SELECT m FROM x) FROM NATION o`},
@@ -221,7 +219,7 @@ func TestCorrelatedLocalCTEIndependentAggregateFilter(t *testing.T) {
 }
 
 func TestDeepNonEqualityScalarAggregateDoesNotEscapeIntoExists(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"no FROM range", `SELECT o.N_NATIONKEY FROM NATION o
 			WHERE EXISTS (SELECT 1 WHERE 1 = (SELECT MAX(i.N_NATIONKEY) FROM NATION i
 				WHERE i.N_NATIONKEY < o.N_NATIONKEY))`},

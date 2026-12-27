@@ -117,10 +117,7 @@ func TestBindDateFormatMetadata(t *testing.T) {
 func TestBuildCTASDateFormatMetadataAndHeading(t *testing.T) {
 	ctx := newDateFormatCompilerContext(t)
 
-	stmt := mustParseStmt(t, context.Background(), "create table time02 as select date_format(col2, '%W %M %Y') from time01")
-	defer stmt.Free()
-
-	logicPlan := mustBuildPlan(t, ctx, stmt)
+	logicPlan := mustPlanWithContext(t, context.Background(), ctx, "create table time02 as select date_format(col2, '%W %M %Y') from time01")
 	wantName := "date_format(col2, '%W %M %Y')"
 
 	var visible []*planpb.ColDef
@@ -174,10 +171,7 @@ func TestBuildCTASPreservesBinaryDateTimeFormatHeadings(t *testing.T) {
 func TestBuildCTASPreservesNestedDateFormatHeading(t *testing.T) {
 	ctx := newDateFormatCompilerContext(t)
 
-	stmt := mustParseStmt(t, context.Background(), "create table time02 as select concat(date_format(col2, '%M'), 'X'), concat(date_format(col2, '%m'), 'X') from time01")
-	defer stmt.Free()
-
-	logicPlan := mustBuildPlan(t, ctx, stmt)
+	logicPlan := mustPlanWithContext(t, context.Background(), ctx, "create table time02 as select concat(date_format(col2, '%M'), 'X'), concat(date_format(col2, '%m'), 'X') from time01")
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -261,10 +255,7 @@ func parseSelectHeadingExpr(t *testing.T, sql string) tree.Expr {
 
 func TestBuildCTASLowercasesApostropheInQuotedAlias(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, context.Background(), "create table t as select 1 as `A'B`")
-	defer stmt.Free()
-
-	logicPlan := mustBuildPlan(t, ctx, stmt)
+	logicPlan := mustPlanWithContext(t, context.Background(), ctx, "create table t as select 1 as `A'B`")
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -317,10 +308,7 @@ func newDateFormatCompilerContext(t testing.TB) *MockCompilerContext {
 
 func requireCTASColumnName(t *testing.T, ctx *MockCompilerContext, sql, want string) {
 	t.Helper()
-	stmt := mustParseStmt(t, context.Background(), sql)
-	defer stmt.Free()
-
-	logicPlan := mustBuildPlan(t, ctx, stmt)
+	logicPlan := mustPlanWithContext(t, context.Background(), ctx, sql)
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
 		if !col.Hidden {
@@ -367,10 +355,7 @@ func TestBuildCTASUsesSafeHeadingForMismatchedFullJoinUsing(t *testing.T) {
 func TestBuildCTASPreservesDateFormatHeadingThroughRollupWindowRewrite(t *testing.T) {
 	ctx := newDateFormatCompilerContext(t)
 	sql := "create table time02 as select date_format(col2, '%M'), date_format(col2, '%m'), row_number() over () from time01 group by col2 with rollup"
-	stmt := mustParseStmt(t, context.Background(), sql)
-	defer stmt.Free()
-
-	logicPlan := mustBuildPlan(t, ctx, stmt)
+	logicPlan := mustPlanWithContext(t, context.Background(), ctx, sql)
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
 		if !col.Hidden {

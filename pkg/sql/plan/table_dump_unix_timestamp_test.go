@@ -60,9 +60,7 @@ func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
 	compiler := NewMockCompilerContext(true, proc)
 	compiler.tables[table.Name] = &table
 	compiler.objects[table.Name] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: table.Name, Obj: int64(table.TblId)}
-	stmt := mustParseStmt(t, t.Context(), "insert into tpch.released_default values ()")
-	defer stmt.Free()
-	insert := mustBuildPlan(t, compiler, stmt)
+	insert := mustPlanWithContext(t, t.Context(), compiler, "insert into tpch.released_default values ()")
 	require.Equal(t, planpb.Query_INSERT, insert.GetQuery().StmtType)
 	var insertDefaults []*planpb.Expr
 	for _, node := range insert.GetQuery().Nodes {
@@ -106,11 +104,9 @@ func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt := mustParseStmt(t, t.Context(), "create table t("+
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t("+
 		"future bigint default (unix_timestamp('3001-01-20 00:00:00')),"+
 		"in_range bigint default (unix_timestamp('3001-01-18 23:59:58')))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	_, _, err := RecoverTableDumpV1Bindings(compiler, current)
 	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
@@ -162,10 +158,7 @@ func TestTableDumpV1UnixTimestampDefaultWithStableLiteral(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt := mustParseStmt(t, t.Context(),
-		"create table t(a bigint default (unix_timestamp('1971-01-01 00:00:00')))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a bigint default (unix_timestamp('1971-01-01 00:00:00')))")
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	legacy, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, current)
 	require.NoError(t, err)
@@ -192,10 +185,7 @@ func TestTableDumpV1UnixTimestampBoundaryRemainsSensitive(t *testing.T) {
 			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			compiler := NewMockCompilerContext(false, proc)
-			stmt := mustParseStmt(t, t.Context(),
-				"create table t(a bigint default (unix_timestamp('"+value+"')))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a bigint default (unix_timestamp('"+value+"')))")
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			sensitive := mustAnalyzeDumpBindings(t, compiler, def, nil)
 			require.True(t, sensitive, "v1 has no payload to distinguish the changed range semantics")
@@ -207,10 +197,7 @@ func TestTableDumpV1UnixTimestampDatetimeRemainsSensitive(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt := mustParseStmt(t, t.Context(),
-		"create table t(a bigint default (unix_timestamp(cast('1971-01-01 00:00:00' as datetime))))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a bigint default (unix_timestamp(cast('1971-01-01 00:00:00' as datetime))))")
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	sensitive := mustAnalyzeDumpBindings(t, compiler, def, nil)
 	require.True(t, sensitive, "v1 cannot distinguish the earlier DATETIME-to-string binding")
@@ -220,10 +207,7 @@ func TestTableDumpReleasedUnixTimestampDatetimeOverload(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt := mustParseStmt(t, t.Context(),
-		"create table t(a bigint default (unix_timestamp(cast('3001-01-20 00:00:00' as datetime))))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a bigint default (unix_timestamp(cast('3001-01-20 00:00:00' as datetime))))")
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	legacy := proto.Clone(current).(*planpb.TableDef)
 	found := false

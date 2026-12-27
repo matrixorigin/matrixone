@@ -580,10 +580,7 @@ func TestEwmConstantExpressionConfigs(t *testing.T) {
 			require.NotEmpty(t, logicPlan.GetQuery().Nodes)
 		})
 	}
-	rejections := []struct {
-		name string
-		sql  string
-	}{
+	rejections := []namedSQL{
 		{"column-dependent case policy",
 			"select ewmmean(n_nationkey, 0.5, case when n_regionkey > 0 then true else false end) over (order by n_nationkey) from nation"},
 		{"column-dependent case decay",

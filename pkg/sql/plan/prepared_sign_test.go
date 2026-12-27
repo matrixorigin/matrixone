@@ -40,13 +40,10 @@ func TestPreparedSignRebindsRuntimeNumericDomain(t *testing.T) {
 	require.NotNil(t, ordinaryFn)
 	require.NotEqual(t, int32(types.T_float64), ordinaryFn.GetF().Args[0].Typ.Id)
 
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "explicit decimal", sql: "prepare stmt_sign_decimal from 'select sign(cast(? as decimal(20,5)))'"},
-		{name: "explicit double", sql: "prepare stmt_sign_double from 'select sign(cast(? as double))'"},
-		{name: "explicit integer", sql: "prepare stmt_sign_integer from 'select sign(cast(? as signed))'"},
+	for _, test := range []namedSQL{
+		{"explicit decimal", "prepare stmt_sign_decimal from 'select sign(cast(? as decimal(20,5)))'"},
+		{"explicit double", "prepare stmt_sign_double from 'select sign(cast(? as double))'"},
+		{"explicit integer", "prepare stmt_sign_integer from 'select sign(cast(? as signed))'"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared := mustPlanSQL(t, test.sql)

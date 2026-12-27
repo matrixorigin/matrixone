@@ -39,9 +39,7 @@ func TestImplicitLoadScanSkipsGeneratedColumns(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newTestCompiler(t, true)
-			create := mustParseStmt(t, t.Context(), tc.create)
-			defer create.Free()
-			ddl := mustBuildPlan(t, ctx, create)
+			ddl := mustPlanWithContext(t, t.Context(), ctx, tc.create)
 			table := ddl.GetDdl().GetCreateTable().TableDef
 			table.TblId = 990137
 			table.Name2ColIndex = make(map[string]int32, len(table.Cols))

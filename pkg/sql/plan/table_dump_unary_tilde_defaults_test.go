@@ -44,9 +44,7 @@ func TestTableDumpHistoricalUnaryTildeDefaults(t *testing.T) {
 			compiler := newTestCompiler(t, false)
 			// DUMP of a table created before the upgrade re-verifies its catalog.
 			mustAnalyzeDumpBindings(t, compiler, &source, &source)
-			stmt := mustParseStmt(t, t.Context(), fixture.SQL)
-			defer stmt.Free()
-			fresh := mustBuildPlan(t, compiler, stmt)
+			fresh := mustPlanWithContext(t, t.Context(), compiler, fixture.SQL)
 			target := fresh.GetDdl().GetCreateTable().GetTableDef()
 			require.True(t, proto.Equal(source.Cols[0].Default, target.Cols[0].Default),
 				"the current planner must bind the historical default identically")

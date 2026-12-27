@@ -650,34 +650,25 @@ func TestBindControlFlowBinaryCharacterCharsetWidth(t *testing.T) {
 }
 
 func TestBuildCaseSignedUnsignedMetadataWithNull(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "leading null",
-			sql: `select case
+	for _, test := range []namedSQL{
+		{"leading null",
+			`select case
 				when false then null
 				when true then cast(18446744073709551615 as unsigned)
 				else cast(-1 as signed)
-			end`,
-		},
-		{
-			name: "middle null",
-			sql: `select case
+			end`},
+		{"middle null",
+			`select case
 				when false then cast(18446744073709551615 as unsigned)
 				when false then null
 				else cast(-1 as signed)
-			end`,
-		},
-		{
-			name: "trailing null",
-			sql: `select case
+			end`},
+		{"trailing null",
+			`select case
 				when true then cast(18446744073709551615 as unsigned)
 				when false then cast(-1 as signed)
 				else null
-			end`,
-		},
+			end`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stmt := mustParseStmt(t, context.Background(), test.sql)
@@ -788,25 +779,17 @@ func TestBuildControlFlowDecimalStringMetadataWidth(t *testing.T) {
 }
 
 func TestBuildControlFlowTimeVarcharMetadata(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "case",
-			sql: `select case
+	for _, test := range []namedSQL{
+		{"case",
+			`select case
 				when false then 'x'
 				when false then 1
 				else cast('12:34:56.123456' as time(6))
-			end`,
-		},
-		{
-			name: "coalesce",
-			sql: `select coalesce(
+			end`},
+		{"coalesce", `select coalesce(
 				'x',
 				1,
-				cast('12:34:56.123456' as time(6)))`,
-		},
+				cast('12:34:56.123456' as time(6)))`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stmt := mustParseStmt(t, context.Background(), test.sql)
@@ -899,10 +882,7 @@ func TestBuildControlFlowTextFamilyMetadataFromColumns(t *testing.T) {
 		{name: "coalesce tiny", sql: "select coalesce(tiny_col, tiny_col) from text_family", width: types.MaxTinyTextLen},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt := mustParseStmt(t, context.Background(), test.sql)
-			defer stmt.Free()
-
-			pl := mustBuildPlan(t, ctx, stmt)
+			pl := mustPlanWithContext(t, context.Background(), ctx, test.sql)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)

@@ -396,9 +396,7 @@ func TestTableDumpVerifiesLegacyNumericWidthLiteralDefault(t *testing.T) {
 func TestTableDumpVerifiesNewSignedDecimalLiteralDefault(t *testing.T) {
 	compiler := newTestCompiler(t, false)
 
-	stmt := mustParseStmt(t, t.Context(), "create table t (v varchar(5) default -1.25)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(5) default -1.25)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 
@@ -468,9 +466,7 @@ func TestTableDumpVerifiesAdmittedParenthesizedSignedDecimalExpressionDefault(t 
 	// The complete CREATE plan stores the same catalog state and must keep
 	// verifying through the real dump consumer unchanged.
 	compiler := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), "create table t (v varchar(1) default (-0.25))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(1) default (-0.25))")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 
@@ -520,9 +516,7 @@ func TestTableDumpVerifiesAdmittedParenthesizedSignedDecimalExpressionDefault(t 
 // the same origin keeps verifying, and a tampered payload stays rejected.
 func TestTableDumpVerifiesLeadingZeroBareSignedDecimalDefault(t *testing.T) {
 	compiler := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), "create table t (v varchar(5) default -000001.25)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(5) default -000001.25)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 	var col *plan.ColDef
@@ -649,9 +643,7 @@ func TestDDLUnaryPlusBareLiteralAdmission(t *testing.T) {
 	// self-verify through the real table-dump analysis exactly like the
 	// minus form in TestTableDumpVerifiesNewSignedDecimalLiteralDefault.
 	compiler := newTestCompiler(t, false)
-	stmt := mustParseStmt(t, t.Context(), "create table t (v varchar(5) default +1.25)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t (v varchar(5) default +1.25)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, source)
 	snapshot := proto.Clone(source)

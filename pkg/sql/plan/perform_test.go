@@ -32,13 +32,10 @@ func TestBuildPerformUsesSelectPlan(t *testing.T) {
 }
 
 func TestBuildPerformRejectsSelectIntoOutfile(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{name: "outer select", sql: "perform select 1 into outfile 'result.csv'"},
-		{name: "left union branch", sql: "perform (select 1 into outfile 'result.csv') union select 2"},
-		{name: "right union branch", sql: "perform select 1 union (select 2 into outfile 'result.csv')"},
+	tests := []namedSQL{
+		{"outer select", "perform select 1 into outfile 'result.csv'"},
+		{"left union branch", "perform (select 1 into outfile 'result.csv') union select 2"},
+		{"right union branch", "perform select 1 union (select 2 into outfile 'result.csv')"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -242,10 +242,7 @@ func TestShowEventsResultColumns(t *testing.T) {
 	}
 	for _, sql := range []string{"show events", "show events from tpch", "show events in tpch"} {
 		t.Run(sql, func(t *testing.T) {
-			stmt := mustParseStmt(t, ctx.GetContext(), sql)
-			defer stmt.Free()
-
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, ctx.GetContext(), ctx, sql)
 			cols := GetResultColumnsFromPlan(p)
 			names := make([]string, len(cols))
 			for i, col := range cols {
@@ -407,9 +404,7 @@ func TestSequenceDumpMetadata(t *testing.T) {
 
 func TestShowCreateSequenceWithoutPersistedDDL(t *testing.T) {
 	mock := newTestCompiler(t, false)
-	sequenceStmt := mustParseStmt(t, t.Context(), "CREATE SEQUENCE seq_empty")
-	defer sequenceStmt.Free()
-	sequencePlan := mustBuildPlan(t, mock, sequenceStmt)
+	sequencePlan := mustPlanWithContext(t, t.Context(), mock, "CREATE SEQUENCE seq_empty")
 
 	sequenceDef := DeepCopyTableDef(sequencePlan.GetDdl().GetCreateSequence().GetTableDef(), true)
 	sequenceDef.DbName = mock.DefaultDatabase()
@@ -1022,9 +1017,7 @@ func TestTenantProtectionShowSources(t *testing.T) {
 		{"show pitr where pitr_name in (select sname from mo_catalog.mo_snapshots)", catalog.MO_PITR, 1},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt := mustParseStmt(t, t.Context(), tc.sql)
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, t.Context(), ctx, tc.sql)
 			require.Equal(t, previous, ctx.GetContext())
 			var local, system int
 			for _, node := range p.GetQuery().Nodes {

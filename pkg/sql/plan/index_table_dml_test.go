@@ -62,14 +62,11 @@ func TestSingleSQLQuery(t *testing.T) {
 }
 
 func TestRegularIndexDMLRejectsStalePrefixMetadata(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{name: "insert", sql: "insert into constraint_test.dept values (1, 'SALES', 'NY')"},
-		{name: "update", sql: "update constraint_test.dept set dname = 'SALES' where deptno = 1"},
-		{name: "delete", sql: "delete from constraint_test.dept where deptno = 1"},
-		{name: "replace", sql: "replace into constraint_test.dept values (1, 'SALES', 'NY')"},
+	tests := []namedSQL{
+		{"insert", "insert into constraint_test.dept values (1, 'SALES', 'NY')"},
+		{"update", "update constraint_test.dept set dname = 'SALES' where deptno = 1"},
+		{"delete", "delete from constraint_test.dept where deptno = 1"},
+		{"replace", "replace into constraint_test.dept values (1, 'SALES', 'NY')"},
 	}
 
 	for _, test := range tests {

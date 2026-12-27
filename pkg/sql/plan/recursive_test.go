@@ -84,28 +84,19 @@ func TestRecursiveCTEParenthesizedRecursiveOperandLimit(t *testing.T) {
 }
 
 func TestRecursiveCTEParenthesizedRecursiveOperandPlan(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "both operands",
-			sql: `WITH RECURSIVE r(n) AS (
+	tests := []namedSQL{
+		{"both operands",
+			`WITH RECURSIVE r(n) AS (
 				(SELECT 1) UNION ALL (SELECT n+1 FROM r WHERE n<3)
-			) SELECT n FROM r ORDER BY n`,
-		},
-		{
-			name: "right operand",
-			sql: `WITH RECURSIVE r(n) AS (
+			) SELECT n FROM r ORDER BY n`},
+		{"right operand",
+			`WITH RECURSIVE r(n) AS (
 				SELECT 1 UNION ALL (SELECT n+1 FROM r WHERE n<3)
-			) SELECT n FROM r ORDER BY n`,
-		},
-		{
-			name: "nested right operand parentheses",
-			sql: `WITH RECURSIVE r(n) AS (
+			) SELECT n FROM r ORDER BY n`},
+		{"nested right operand parentheses",
+			`WITH RECURSIVE r(n) AS (
 				SELECT 1 UNION ALL ((SELECT n+1 FROM r WHERE n<3))
-			) SELECT n FROM r ORDER BY n`,
-		},
+			) SELECT n FROM r ORDER BY n`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -2044,37 +2044,28 @@ func TestRollupWindowHavingPreservesFromScopeErrors(t *testing.T) {
 }
 
 func TestRollupWindowHavingAvoidsUnsafeASTVisitor(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "searched case",
-			sql: `
+	for _, test := range []namedSQL{
+		{"searched case",
+			`
 				select n_regionkey,
 				       row_number() over (order by n_regionkey) as rn
 				from nation
 				group by n_regionkey with rollup
-				having case when n_regionkey > 0 then 1 else 0 end = 1`,
-		},
-		{
-			name: "prepared parameter",
-			sql: `
+				having case when n_regionkey > 0 then 1 else 0 end = 1`},
+		{"prepared parameter",
+			`
 				prepare stmt1 from select n_regionkey,
 				       row_number() over (order by n_regionkey) as rn
 				from nation
 				group by n_regionkey with rollup
-				having sum(n_nationkey) > ?`,
-		},
-		{
-			name: "case insensitive name in expression",
-			sql: `
+				having sum(n_nationkey) > ?`},
+		{"case insensitive name in expression",
+			`
 				select n_regionkey,
 				       row_number() over (order by n_regionkey) as rn
 				from nation
 				group by n_regionkey with rollup
-				having abs(N_REGIONKEY) >= 0`,
-		},
+				having abs(N_REGIONKEY) >= 0`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
@@ -3928,18 +3919,9 @@ func TestInsertIntoMarkedTemporaryTableUsesModernPath(t *testing.T) {
 	// alias is mapped to its physical table.
 	mock.ctxt.tables["nation"].IsTemporary = true
 
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "plain insert",
-			sql:  "insert into nation values (1, 'n', 2, 'plain')",
-		},
-		{
-			name: "insert ignore",
-			sql:  "insert ignore into nation values (1, 'n', 2, 'ignore')",
-		},
+	tests := []namedSQL{
+		{"plain insert", "insert into nation values (1, 'n', 2, 'plain')"},
+		{"insert ignore", "insert ignore into nation values (1, 'n', 2, 'ignore')"},
 		{
 			name: "on duplicate key update",
 			sql: "insert into nation values (1, 'n', 2, 'upsert') " +
@@ -5329,17 +5311,13 @@ func TestDeleteSetNullMaintainsSerializedSecondaryIndexEntry(t *testing.T) {
 }
 
 func TestPreparedInsertForeignKeyPlansRemainSensitiveAcrossChecks(t *testing.T) {
-	statements := []struct {
-		name string
-		sql  string
-	}{
-		{name: "plain insert", sql: "prepare stmt1 from insert into replace_fk_c values (?, ?)"},
-		{name: "insert ignore", sql: "prepare stmt1 from insert ignore into replace_fk_c values (?, ?)"},
-		{name: "on duplicate key update", sql: "prepare stmt1 from insert into replace_fk_c values (?, ?) on duplicate key update pid = values(pid)"},
-		{
-			name: "no real key on duplicate key update fallback",
-			sql:  "prepare stmt1 from insert into insert_fk_no_key_c values (?, ?) on duplicate key update pid = values(pid)",
-		},
+	statements := []namedSQL{
+		{"plain insert", "prepare stmt1 from insert into replace_fk_c values (?, ?)"},
+		{"insert ignore", "prepare stmt1 from insert ignore into replace_fk_c values (?, ?)"},
+		{"on duplicate key update",
+			"prepare stmt1 from insert into replace_fk_c values (?, ?) on duplicate key update pid = values(pid)"},
+		{"no real key on duplicate key update fallback",
+			"prepare stmt1 from insert into insert_fk_no_key_c values (?, ?) on duplicate key update pid = values(pid)"},
 	}
 
 	for _, checks := range []int64{0, 1} {
@@ -7822,14 +7800,12 @@ func TestReplaceForeignKeyPlanRemainsSensitiveWhenChecksDisabled(t *testing.T) {
 }
 
 func TestChildInsertSkipsForeignKeyLockBarrierInOptimisticMode(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "insert", sql: "INSERT INTO replace_fk_c VALUES (10, 1), (11, 1)"},
-		{name: "insert ignore", sql: "INSERT IGNORE INTO replace_fk_c VALUES (10, 1), (11, 1)"},
-		{name: "on duplicate key update", sql: "INSERT INTO replace_fk_c VALUES (10, 1), (11, 1) ON DUPLICATE KEY UPDATE pid = VALUES(pid)"},
-		{name: "replace", sql: "REPLACE INTO replace_fk_c VALUES (10, 1), (11, 1)"},
+	for _, tc := range []namedSQL{
+		{"insert", "INSERT INTO replace_fk_c VALUES (10, 1), (11, 1)"},
+		{"insert ignore", "INSERT IGNORE INTO replace_fk_c VALUES (10, 1), (11, 1)"},
+		{"on duplicate key update",
+			"INSERT INTO replace_fk_c VALUES (10, 1), (11, 1) ON DUPLICATE KEY UPDATE pid = VALUES(pid)"},
+		{"replace", "REPLACE INTO replace_fk_c VALUES (10, 1), (11, 1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
@@ -10428,6 +10404,20 @@ func outPutPlan(logicPlan *Plan, toFile bool, t *testing.T) {
 
 // Positive paths share setup. Tests of parser or binder rejection call the
 // underlying operation directly so they can inspect the error and partial result.
+type namedSQL struct {
+	name string
+	sql  string
+}
+
+// A parsing context and a compiler context can have different lifetimes.
+// Keep the supplied ones and release the syntax tree after planning.
+func mustPlanWithContext(t testing.TB, parseCtx context.Context, compiler CompilerContext, sql string) *Plan {
+	t.Helper()
+	stmt := mustParseStmt(t, parseCtx, sql)
+	defer stmt.Free()
+	return mustBuildPlan(t, compiler, stmt)
+}
+
 func mustPlan(t testing.TB, opt Optimizer, sql string) *Plan {
 	t.Helper()
 	p, err := runOneStmt(opt, t, sql)
@@ -10937,10 +10927,7 @@ func TestModernMultiTargetGeneratedColumns(t *testing.T) {
 
 func TestUpdateIgnoreChecksRepeatedPhysicalAliasesAtMergedCandidate(t *testing.T) {
 	mock := newTestOptimizer(t)
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{
 			name: "two aliases",
 			sql: "UPDATE IGNORE dept a JOIN dept b ON a.deptno = b.deptno " +

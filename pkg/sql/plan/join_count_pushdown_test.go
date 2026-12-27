@@ -88,9 +88,7 @@ func TestJoinCountPushdownSQL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := joinCountContext(t)
-			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			query := p.GetQuery()
 			counted, sums := "", 0
 			for _, node := range reachableNodes(query) {

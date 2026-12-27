@@ -1204,14 +1204,11 @@ func TestPreparedPlanInetNtoaParamPositions(t *testing.T) {
 }
 
 func TestPreparedDirectResultSpecializationUpdatesVisibleType(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "direct", sql: "prepare runtime_direct from 'select ? as result'"},
-		{name: "order by", sql: "prepare runtime_order from 'select ? as result order by result'"},
-		{name: "distinct", sql: "prepare runtime_distinct from 'select distinct ? as result'"},
-		{name: "distinct row source", sql: "prepare runtime_distinct_rows from 'select distinct ? as result from nation'"},
+	for _, test := range []namedSQL{
+		{"direct", "prepare runtime_direct from 'select ? as result'"},
+		{"order by", "prepare runtime_order from 'select ? as result order by result'"},
+		{"distinct", "prepare runtime_distinct from 'select distinct ? as result'"},
+		{"distinct row source", "prepare runtime_distinct_rows from 'select distinct ? as result from nation'"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared := mustPlanSQL(t, test.sql)

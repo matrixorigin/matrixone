@@ -1668,22 +1668,10 @@ func TestBuildPreparedCaseConditionParameter(t *testing.T) {
 }
 
 func TestBuildSearchedCaseAcceptsImplicitBooleanConditions(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "literal null",
-			sql:  "select case when null then 'a' else 'b' end",
-		},
-		{
-			name: "null arithmetic",
-			sql:  "select case when 0 / 0 then 'a' else 'b' end",
-		},
-		{
-			name: "mixed conditions",
-			sql:  "select case when null then 'a' when 1 = 1 then 'b' else 'c' end",
-		},
+	for _, test := range []namedSQL{
+		{"literal null", "select case when null then 'a' else 'b' end"},
+		{"null arithmetic", "select case when 0 / 0 then 'a' else 'b' end"},
+		{"mixed conditions", "select case when null then 'a' when 1 = 1 then 'b' else 'c' end"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stmt := mustParseStmt(t, context.Background(), test.sql)

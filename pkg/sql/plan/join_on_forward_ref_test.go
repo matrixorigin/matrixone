@@ -33,34 +33,25 @@ import (
 func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	forwardCases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "forward alias binds as the left ON operand",
-			sql: `
+	forwardCases := []namedSQL{
+		{"forward alias binds as the left ON operand",
+			`
 				select t1.a, t2.a, t3.a
 				from bvt_test1.t1 as t1
 				left join bvt_test2.t2 as t2 on (t3.a = t2.a)
-				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`,
-		},
-		{
-			name: "forward alias binds as the right ON operand",
-			sql: `
+				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`},
+		{"forward alias binds as the right ON operand",
+			`
 				select t1.a, t2.a, t3.a
 				from bvt_test1.t1 as t1
 				left join bvt_test2.t2 as t2 on (t2.a = t3.a)
-				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`,
-		},
-		{
-			name: "forward alias binds beside an earlier column",
-			sql: `
+				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`},
+		{"forward alias binds beside an earlier column",
+			`
 				select t1.a, t2.a, t3.a
 				from bvt_test1.t1 as t1
 				left join bvt_test2.t2 as t2 on (t2.b = t3.a)
-				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`,
-		},
+				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`},
 	}
 
 	for _, tc := range forwardCases {
@@ -91,34 +82,21 @@ func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
 func TestJoinOnForwardReferenceControls(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	noErrorCases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "left join over a prior alias",
-			sql:  `select t1.a from bvt_test1.t1 as t1 left join bvt_test2.t2 as t2 on t1.a = t2.a`,
-		},
-		{
-			name: "inner join over a prior alias",
-			sql:  `select t1.a from bvt_test1.t1 as t1 join bvt_test2.t2 as t2 on t1.a = t2.a`,
-		},
-		{
-			name: "db-qualified prior tables",
-			sql: `select bvt_test1.t1.a from bvt_test1.t1
-			      left join bvt_test2.t2 on bvt_test1.t1.a = bvt_test2.t2.a`,
-		},
-		{
-			name: "on subquery scoped by its own FROM list",
-			sql: `select t1.a from bvt_test1.t1 as t1
-			      left join bvt_test2.t2 as t2 on t1.a = t2.a and t2.b in (select s.b from bvt_test2.t2 as s)`,
-		},
-		{
-			name: "outer correlation resolved from a join on",
-			sql: `select t3.a from bvt_test2.t3 as t3
+	noErrorCases := []namedSQL{
+		{"left join over a prior alias",
+			`select t1.a from bvt_test1.t1 as t1 left join bvt_test2.t2 as t2 on t1.a = t2.a`},
+		{"inner join over a prior alias",
+			`select t1.a from bvt_test1.t1 as t1 join bvt_test2.t2 as t2 on t1.a = t2.a`},
+		{"db-qualified prior tables",
+			`select bvt_test1.t1.a from bvt_test1.t1
+			      left join bvt_test2.t2 on bvt_test1.t1.a = bvt_test2.t2.a`},
+		{"on subquery scoped by its own FROM list",
+			`select t1.a from bvt_test1.t1 as t1
+			      left join bvt_test2.t2 as t2 on t1.a = t2.a and t2.b in (select s.b from bvt_test2.t2 as s)`},
+		{"outer correlation resolved from a join on",
+			`select t3.a from bvt_test2.t3 as t3
 			      where t3.a in (select t2.a from bvt_test2.t2 as t2
-			                     join bvt_test2.t3 as i3 on i3.a = t3.a)`,
-		},
+			                     join bvt_test2.t3 as i3 on i3.a = t3.a)`},
 	}
 	for _, tc := range noErrorCases {
 		t.Run(tc.name, func(t *testing.T) {

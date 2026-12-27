@@ -58,7 +58,7 @@ func hiddenWriteOptimizer(t *testing.T) *MockOptimizer {
 }
 
 func TestHiddenWriteTargets(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"insert values", "insert into hidden_composite(__mo_cpkey_col,a,b) values('x',1,2)"},
 		{"insert select", "insert into hidden_composite(a,b,__mo_cpkey_col) select 1,2,'x'"},
 		{"insert set", "insert into hidden_composite set a=1,b=2,__mo_cpkey_col='x'"},

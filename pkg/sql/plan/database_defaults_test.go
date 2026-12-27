@@ -146,9 +146,7 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 		t.Run(tc.sql, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
 			ctx.ResolveVariableFunc = func(string, bool, bool) (any, error) { return "utf8mb4_bin", nil }
-			stmt := mustParseStmt(t, t.Context(), tc.sql)
-			defer stmt.Free()
-			p := mustBuildPlan(t, ctx, stmt)
+			p := mustPlanWithContext(t, t.Context(), ctx, tc.sql)
 			copy := DeepCopyPlan(p)
 			var defaults *planpb.DatabaseDefaults
 			if ddl := p.GetDdl().GetAlterDatabase(); ddl != nil {

@@ -74,9 +74,7 @@ func TestTableDumpTimestampDefaults(t *testing.T) {
 					return "", nil
 				}
 			}
-			stmt := mustParseStmt(t, t.Context(), tc.sql)
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, tc.sql)
 			def := built.GetDdl().GetCreateTable().TableDef
 			before := proto.Clone(def)
 			if tc.changeTZ || tc.createTZ != 0 {
@@ -220,9 +218,7 @@ func TestTableDumpDefaultTimeZones(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt := mustParseStmt(t, t.Context(), "create table t(a "+tc.declaration+")")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a "+tc.declaration+")")
 			def := built.GetDdl().GetCreateTable().TableDef
 			before := proto.Clone(def)
 			backupZones := []*time.Location{time.FixedZone("backup", 8*3600), location}
@@ -417,9 +413,7 @@ func TestTableDumpDefaultLocales(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt := mustParseStmt(t, t.Context(), "create table t(a "+tc.declaration+")")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a "+tc.declaration+")")
 			def := built.GetDdl().GetCreateTable().TableDef
 			before := proto.Clone(def)
 			for _, readingLocale := range []string{tc.locale, "de_DE"} {
@@ -511,9 +505,7 @@ func TestTableDumpHistoricalJapaneseMonthAbbrev(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt := mustParseStmt(t, t.Context(), "create table legacy_ja(a "+tc.declaration+")")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table legacy_ja(a "+tc.declaration+")")
 			current := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, tc.currentValue, current.Cols[0].Default.Expr.GetLit().GetSval())
 
@@ -621,9 +613,7 @@ func TestTableDumpCurrentMonthAbbrevLargeExpressionNearZoneBoundary(t *testing.T
 	}
 	defaultSQL := "concat('Donnerstag:', date_format(from_unixtime(1709251200), '%b %Y-%m-%d %H:%i')" +
 		strings.Repeat(", 'x'", 290) + ")"
-	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a varchar(2048) default ("+defaultSQL+"))")
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), "Mar 2024-03-01 13:47")
 	before := proto.Clone(def)
@@ -650,9 +640,7 @@ func TestTableDumpHistoricalJapaneseLargeExpressionNonHourZone(t *testing.T) {
 	}
 	defaultSQL := "concat(date_format(from_unixtime(1709251200), '%b %Y-%m-%d %H:%i')" +
 		strings.Repeat(", 'x'", 80) + ")"
-	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a varchar(2048) default ("+defaultSQL+"))")
 	legacy := proto.Clone(built.GetDdl().GetCreateTable().GetTableDef()).(*planpb.TableDef)
 	value := legacy.Cols[0].Default.Expr.GetLit().GetSval()
 	require.Contains(t, value, " 3月 2024-03-01 13:47")
@@ -684,9 +672,7 @@ func TestTableDumpGermanDefaultNearZoneBoundaryWithinBudget(t *testing.T) {
 			}
 			defaultSQL := "concat(date_format(from_unixtime(1709251200), '" + verb + " %Y-%m-%d %H:%i')" +
 				strings.Repeat(", 'x'", 180) + ")"
-			stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a varchar(2048) default ("+defaultSQL+"))")
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			before := proto.Clone(def)
 			proc.GetSessionInfo().TimeZone = time.UTC
@@ -716,9 +702,7 @@ func TestTableDumpGermanMonthLengthRanksLocaleWithinBudget(t *testing.T) {
 	defaultSQL := "concat(length(date_format(from_unixtime(1706745600), '%M')), ':', " +
 		"date_format(from_unixtime(1706745600), '%Y-%m-%d %H:%i')" +
 		strings.Repeat(", 'x'", 120) + ")"
-	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a varchar(2048) default ("+defaultSQL+"))")
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), "7:2024-02-01 13:47")
 	before := proto.Clone(def)
@@ -757,9 +741,7 @@ func TestTableDumpConditionalLocaleDefaultFindsMinuteOffset(t *testing.T) {
 				"length(date_format(from_unixtime(1706745600), '%M')), 0), ':', " +
 				"date_format(from_unixtime(1706745600), '" + tc.format + "')" +
 				strings.Repeat(", 'x'", tc.literalCount) + ")"
-			stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a varchar(2048) default ("+defaultSQL+"))")
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), tc.want)
 			before := proto.Clone(def)
@@ -803,9 +785,7 @@ func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
 					"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
 					"date_format(from_unixtime(%d),'%%b %%Y-%%m-%%d %%H:%%i:%%s')))", i, 1709251200+i*tc.step*3600)
 			}
-			stmt := mustParseStmt(t, t.Context(), "create table t("+strings.Join(columns, ",")+")")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t("+strings.Join(columns, ",")+")")
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			for i := range columns {
 				want := fmt.Sprintf("0:Mar 2024-03-01 %02d:30:00", 5+i*tc.step)
@@ -853,9 +833,7 @@ func TestTableDumpHistoricalJapaneseSharedTimezoneWitness(t *testing.T) {
 			"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
 			"date_format(from_unixtime(%d),'%%b %%Y-%%m-%%d %%H:%%i:%%s')))", i, 1709251200+i*3600)
 	}
-	stmt := mustParseStmt(t, t.Context(), "create table t("+strings.Join(columns, ",")+")")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t("+strings.Join(columns, ",")+")")
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	legacy := proto.Clone(current).(*planpb.TableDef)
 	for i := range columns {
@@ -899,12 +877,10 @@ func TestTableDumpCurrentMonthAbbrevNamedZoneRules(t *testing.T) {
 		}
 		return "", nil
 	}
-	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(200) default (concat("+
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a varchar(200) default (concat("+
 		"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
 		"date_format(from_unixtime(1704067200),'%Y-%m-%d %H:%i'), '|', "+
 		"date_format(from_unixtime(1722470400),'%Y-%m-%d %H:%i %b'))))")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, "0:2023-12-31 19:00|2024-07-31 20:00 Jul", def.Cols[0].Default.Expr.GetLit().GetSval())
 	proc.GetSessionInfo().TimeZone = time.UTC
@@ -971,9 +947,7 @@ func TestTableDumpCheapPrecisionCandidatesBeforeSessions(t *testing.T) {
 				}
 				sql += fmt.Sprintf("a%d varchar(200) default (%s)", i, expression)
 			}
-			stmt := mustParseStmt(t, t.Context(), sql+")")
-			defer stmt.Free()
-			built := mustBuildPlan(t, compiler, stmt)
+			built := mustPlanWithContext(t, t.Context(), compiler, sql+")")
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			before := proto.Clone(def)
 			for _, readingLocale := range []string{"en_US", "de_DE"} {
@@ -1099,9 +1073,7 @@ func TestTableDumpPreZeroTemporalDefault(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt := mustParseStmt(t, t.Context(), "create table t(a timestamp default "+origin+")")
-			defer stmt.Free()
-			current := mustBuildPlan(t, ctx, stmt)
+			current := mustPlanWithContext(t, t.Context(), ctx, "create table t(a timestamp default "+origin+")")
 			target := current.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, int64(types.ZeroTimestamp), target.Cols[0].Default.Expr.GetLit().GetTimestampval())
 			require.False(t, proto.Equal(target.Cols[0].Default.Expr, source.Cols[0].Default.Expr))

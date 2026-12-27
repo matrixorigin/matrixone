@@ -138,9 +138,7 @@ func indexStatsTestContext(t *testing.T) *MockCompilerContext {
 
 func TestMoIndexStatsPlannerDispatchAndSourceDependency(t *testing.T) {
 	mock := indexStatsTestContext(t)
-	stmt := mustParseStmt(t, mock.GetContext(), "SELECT * FROM mo_index_stats('db','stats_source','idx') AS s")
-	defer stmt.Free()
-	p := mustBuildPlan(t, mock, stmt)
+	p := mustPlanWithContext(t, mock.GetContext(), mock, "SELECT * FROM mo_index_stats('db','stats_source','idx') AS s")
 	// Ordinary cached queries must validate the source behind the function scan.
 	require.Len(t, p.GetQuery().CatalogDependencies, 1)
 	ref := p.GetQuery().CatalogDependencies[0]

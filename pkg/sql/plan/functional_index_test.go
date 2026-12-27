@@ -371,9 +371,7 @@ func TestFunctionalIndexOriginStringQuotesLiterals(t *testing.T) {
 	t.Cleanup(func() { rt.SetGlobalVariables(runtime.MOProtocolVersion, old) })
 
 	build := func(sql string) *TableDef {
-		stmt := mustParseStmt(t, t.Context(), sql)
-		defer stmt.Free()
-		plan := mustBuildPlan(t, ctx, stmt)
+		plan := mustPlanWithContext(t, t.Context(), ctx, sql)
 		return plan.GetDdl().GetCreateTable().TableDef
 	}
 

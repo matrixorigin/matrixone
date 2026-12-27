@@ -48,9 +48,7 @@ func TestLeastGreatestCollationSQLNull(t *testing.T) {
 				t.Run(name+"/"+call, func(t *testing.T) {
 					proc := testutil.NewPlanProcess(t)
 					ctx := NewMockCompilerContext(false, proc)
-					stmt := mustParseStmt(t, t.Context(), "select "+name+"("+call+")")
-					defer stmt.Free()
-					built := mustBuildPlan(t, ctx, stmt)
+					built := mustPlanWithContext(t, t.Context(), ctx, "select "+name+"("+call+")")
 					qry := built.GetQuery()
 					expr := qry.Nodes[qry.Steps[0]].ProjectList[0]
 					data, err := expr.Marshal()

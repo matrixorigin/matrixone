@@ -234,22 +234,13 @@ func TestViewDefinitionProtocolSurvivesConstantFolding(t *testing.T) {
 		return built.GetDdl().GetCreateView().GetTableDef(), nil
 	}
 
-	cases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "between",
-			sql:  `create view v_view_definition_between as select 5 between length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) and 10 as folded`,
-		},
-		{
-			name: "arithmetic",
-			sql:  `create view v_view_definition_arithmetic as select length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) + 1 as folded`,
-		},
-		{
-			name: "cast",
-			sql:  `create view v_view_definition_cast as select cast(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}') as char) as folded`,
-		},
+	cases := []namedSQL{
+		{"between",
+			`create view v_view_definition_between as select 5 between length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) and 10 as folded`},
+		{"arithmetic",
+			`create view v_view_definition_arithmetic as select length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) + 1 as folded`},
+		{"cast",
+			`create view v_view_definition_cast as select cast(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}') as char) as folded`},
 	}
 
 	for _, test := range cases {

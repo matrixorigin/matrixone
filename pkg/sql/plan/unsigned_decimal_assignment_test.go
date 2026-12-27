@@ -81,10 +81,7 @@ func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt := mustParseStmt(t, t.Context(), tc.sql)
-			defer stmt.Free()
-
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, t.Context(), ctx, tc.sql)
 			cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.NotEmpty(t, cols)
 			require.Equal(t, tc.colName, cols[0].Name)
@@ -96,9 +93,7 @@ func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
 	}
 
 	t.Run("integer unsigned channels stay out of the decimal mask axis", func(t *testing.T) {
-		stmt := mustParseStmt(t, t.Context(), "create table ud_t8 (a tinyint unsigned, b decimal(10,2))")
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, t.Context(), ctx, "create table ud_t8 (a tinyint unsigned, b decimal(10,2))")
 		cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 		require.Zero(t, cols[0].Typ.GetNumericAttributes(), "integer columns keep the legacy signedness channel")
 		require.Zero(t, cols[1].Typ.GetNumericAttributes())
@@ -145,9 +140,7 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 	})
 
 	t.Run("constant non-negative default persists the admission composition", func(t *testing.T) {
-		stmt := mustParseStmt(t, t.Context(), "create table sd_ok (a decimal(10,2) unsigned default 1.25)")
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, t.Context(), ctx, "create table sd_ok (a decimal(10,2) unsigned default 1.25)")
 		def := built.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault()
 		require.NotNil(t, def)
 		text := def.GetExpr().String()
@@ -298,9 +291,7 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 	newUnsignedDecimalMockTable(ctx)
 
 	t.Run("plain insert composes mode-resolved admission on the attributed column only", func(t *testing.T) {
-		stmt := mustParseStmt(t, t.Context(), "insert into ud_ins(a, b) values (-1.5, -2.5)")
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into ud_ins(a, b) values (-1.5, -2.5)")
 		text := built.String()
 		// The composition appears at the VALUES-rowset layer and again at the
 		// projection assignment boundary; the admission is policy-idempotent,
@@ -316,9 +307,7 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 	})
 
 	t.Run("insert ignore switches both boundary layers to the ignore entry", func(t *testing.T) {
-		stmt := mustParseStmt(t, t.Context(), "insert ignore into ud_ins(a, b) values (-1.5, -2.5)")
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert ignore into ud_ins(a, b) values (-1.5, -2.5)")
 		text := built.String()
 		admissions := strings.Count(text, unsignedDecimalAdmissionIgnoreQuoted)
 		require.GreaterOrEqual(t, admissions, 1, text)
@@ -336,9 +325,7 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 				Default: &plan.Default{NullAbility: true}},
 		)
 		ctx.objects["sd_ins"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "sd_ins"}
-		stmt := mustParseStmt(t, t.Context(), "insert into sd_ins(b) values (-2.5)")
-		defer stmt.Free()
-		built := mustBuildPlan(t, ctx, stmt)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into sd_ins(b) values (-2.5)")
 		require.Zero(t, strings.Count(built.String(), "unsigned_decimal_admission"),
 			"a plain signed DECIMAL keeps the pre-change assignment shapes")
 	})

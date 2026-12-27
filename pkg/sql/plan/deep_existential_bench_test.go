@@ -19,7 +19,7 @@ import (
 // These old-success controls also run unchanged against the parent revision.
 // Include an eligible type at depth two that needs no new decorrelation.
 func BenchmarkExistentialPlanningControls(b *testing.B) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"shallow", `select o.n_nationkey from nation o where exists(select 1 from nation i where i.n_regionkey=o.n_regionkey)`},
 		{"depth_two_old", `select o.n_nationkey from nation o where exists(select 1 from nation i where i.n_regionkey=o.n_regionkey and exists(select 1 from nation j where j.n_nationkey=i.n_nationkey))`},
 		{"scalar", `select (select max(i.n_nationkey) from nation i where i.n_regionkey=o.n_regionkey) from nation o`},

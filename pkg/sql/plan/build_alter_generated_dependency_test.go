@@ -775,26 +775,13 @@ func newGeneratedIndexAlterMock(t *testing.T) *MockOptimizer {
 }
 
 func TestAlterModifyRebuildsOnlyDirectAndGeneratedDependentIndexes(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "modify",
-			sql:  "alter table constraint_test.t_on_update_gen modify column val bigint",
-		},
-		{
-			name: "same-name change",
-			sql:  "alter table constraint_test.t_on_update_gen change column val val bigint",
-		},
-		{
-			name: "reorder then modify",
-			sql:  "alter table constraint_test.t_on_update_gen modify column val int after updated_at, modify column val bigint",
-		},
-		{
-			name: "rename unrelated then modify",
-			sql:  "alter table constraint_test.t_on_update_gen change column updated_at changed_at timestamp, modify column val bigint",
-		},
+	tests := []namedSQL{
+		{"modify", "alter table constraint_test.t_on_update_gen modify column val bigint"},
+		{"same-name change", "alter table constraint_test.t_on_update_gen change column val val bigint"},
+		{"reorder then modify",
+			"alter table constraint_test.t_on_update_gen modify column val int after updated_at, modify column val bigint"},
+		{"rename unrelated then modify",
+			"alter table constraint_test.t_on_update_gen change column updated_at changed_at timestamp, modify column val bigint"},
 	}
 
 	for _, tc := range tests {

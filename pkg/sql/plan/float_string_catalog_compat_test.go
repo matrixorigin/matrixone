@@ -232,9 +232,7 @@ func TestLegacyFloatStringCatalogCollationProvenance(t *testing.T) {
 
 func TestLegacyFloatStringCatalogNativeProvenance(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
-	stmt := mustParseStmt(t, t.Context(), "create table t(a double, g varchar(100) collate utf8mb4_unicode_ci generated always as (concat(a/1) collate utf8mb4_unicode_ci) stored)")
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a double, g varchar(100) collate utf8mb4_unicode_ci generated always as (concat(a/1) collate utf8mb4_unicode_ci) stored)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	col := source.Cols[1]
 	parsed, ast, _, err := parseTableDumpExpression(t.Context(), col.GeneratedCol.OriginString, "")
@@ -283,9 +281,7 @@ func TestTableDumpLegacyFloatStringBindings(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
 	source := legacyFloatTable(t, "division")
 	snapshot := proto.Clone(source)
-	stmt := mustParseStmt(t, t.Context(), floatDivisionDDL)
-	defer stmt.Free()
-	built := mustBuildPlan(t, compiler, stmt)
+	built := mustPlanWithContext(t, t.Context(), compiler, floatDivisionDDL)
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	for _, def := range []*planpb.TableDef{source, target} {
 		sensitive := mustAnalyzeDumpBindings(t, compiler, def, source)

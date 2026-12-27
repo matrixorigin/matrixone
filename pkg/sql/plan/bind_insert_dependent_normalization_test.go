@@ -132,9 +132,7 @@ func dependentAnyCoalesceUnderLit(nodes []*planpb.Node, companion int64) bool {
 func dependentBuildTable(t *testing.T, ddl string) *planpb.TableDef {
 	t.Helper()
 	ctx := newTestCompiler(t, true)
-	stmt := mustParseStmt(t, ctx.GetContext(), ddl)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, ctx.GetContext(), ctx, ddl)
 	table := p.GetDdl().GetCreateTable().TableDef
 	require.NotNil(t, table)
 	return table

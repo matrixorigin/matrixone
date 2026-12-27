@@ -50,9 +50,7 @@ func TestBuildCreateTimeConversionNullabilityMetadata(t *testing.T) {
 				func() {
 					sql := prefix + tc.selectSQL
 					ctx := &rootSQLCompilerContext{MockCompilerContext: newTestCompiler(t, false), rootSQL: sql}
-					stmt := mustParseStmt(t, t.Context(), sql)
-					defer stmt.Free()
-					p := mustBuildPlan(t, ctx, stmt)
+					p := mustPlanWithContext(t, t.Context(), ctx, sql)
 					var cols []*plan.ColDef
 					if view := p.GetDdl().GetCreateView(); view != nil {
 						cols = view.TableDef.Cols

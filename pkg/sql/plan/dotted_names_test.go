@@ -83,9 +83,7 @@ func TestScanColumnNamesResolve(t *testing.T) {
 		{"select pad from plain_probe as `e_1.1` where `e_1.1`.v = 1", "e_1.1.v", "v"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			scans := 0
 			for _, node := range built.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_TABLE_SCAN {
@@ -125,9 +123,7 @@ func TestIcebergDMLFilterKeepsDottedColumn(t *testing.T) {
 					Default: &planpb.Default{NullAbility: true},
 				})
 			}
-			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
-			defer stmt.Free()
-			built := mustBuildPlan(t, ctx, stmt)
+			built := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			scans := 0
 			for _, node := range built.GetQuery().Nodes {
 				if node.ExternScan == nil || node.ExternScan.Type != int32(planpb.ExternType_ICEBERG_TB) {

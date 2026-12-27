@@ -120,9 +120,7 @@ func requireNoScanRejects(t *testing.T, scans [][]string, col string) {
 }
 
 func TestRankedVectorQueryRejectsNullVectors(t *testing.T) {
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		{"force", `select id from vnull order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force'`},
 		{"force desc", `select id from vnull order by l2_distance(v,'[0,0]') desc limit 2 by rank with option 'mode=force'`},
 		{"auto desc", `select id from vnull order by l2_distance(v,'[0,0]') desc limit 2 by rank with option 'mode=auto'`},
@@ -187,9 +185,7 @@ func TestRankedPreWithoutFilterKeepsPostPlan(t *testing.T) {
 }
 
 func TestUnrankedVectorQueryNullVectors(t *testing.T) {
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		// No index serves these: the relational order keeps NULL vectors.
 		{"desc", `select id from vnull order by l2_distance(v,'[0,0]') desc limit 2`},
 		{"no limit", `select id from vnull order by l2_distance(v,'[0,0]')`},
@@ -256,7 +252,7 @@ func TestRankedVectorQueryShapesRejectNullVectors(t *testing.T) {
 }
 
 func TestUnrankedIndexedShapesRejectNullVectors(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"secondary key", `select id from vnull order by l2_distance(v,'[0,0]'), id limit 2`},
 		{"join", `select a.id from vnull a join vnull b on a.id = b.id order by l2_distance(a.v,'[0,0]') limit 2`},
 		{"window projection", `select id, row_number() over (order by id) as rn from vnull order by l2_distance(v,'[0,0]') limit 2`},

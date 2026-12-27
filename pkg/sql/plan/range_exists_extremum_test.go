@@ -59,9 +59,7 @@ const rangeExistsQuery = "SELECT COUNT(*), SUM(q.k) FROM range_outer q WHERE EXI
 
 func rangeExistsTestPlan(t *testing.T, ctx CompilerContext, sql string) []*plan.Node {
 	t.Helper()
-	stmt := mustParseStmt(t, context.Background(), sql)
-	defer stmt.Free()
-	p := mustBuildPlan(t, ctx, stmt)
+	p := mustPlanWithContext(t, context.Background(), ctx, sql)
 	return reachableFlattenSubqueryNodes(p.GetQuery())
 }
 
