@@ -20,7 +20,10 @@ with their implementation and feature designs, including
 
 The registry describes a function once. Each bound expression owns its
 execution. Keep a direct evaluator for an existing function value and a
-factory returning an `Execution` for an operation that needs construction.
+factory returning a `scalarOp` for an operation that needs construction.
+This private result carries only the four scalar callbacks. Returning a full
+`Execution` here copies plan-specific output and admission fields that a
+scalar factory cannot use. `GetPlanExecution` supplies that wider result.
 A factory must create its evaluator and any reset, free and retained-byte
 callbacks from the **same instance**. Binding another expression must give
 it independent state, even when no cleanup callback is needed. For example,
@@ -34,7 +37,7 @@ already selected during registration. Leave calls that allocate, bind a
 method or capture state inside their factory. This replaces the two scalar
 factory fields without enlarging an overload or adding row-level dispatch.
 
-The executor obtains the existing callback tuple through `GetExecuteMethod`.
+The executor obtains the four callbacks through `GetExecuteMethod`.
 It still owns reset, cleanup and accounting. XCall's borrowed output,
 multi-result value selection, script execution and plan-specific label
 readers retain their own admission and lifecycle. Binding does not change
