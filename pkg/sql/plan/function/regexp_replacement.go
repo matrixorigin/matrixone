@@ -157,7 +157,8 @@ func parseRegexpReplacementGroup(replacement string, start int, reg regexpCaptur
 	maxGroup := reg.NumSubexp()
 	group = int(replacement[start] - '0')
 	if group > maxGroup {
-		return 0, start, invalidRegexpReplacementTemplate()
+		return 0, start, moerr.WithMySQLDiagnostic(invalidRegexpReplacementTemplate(),
+			moerr.ER_REGEXP_INDEX_OUTOFBOUNDS_ERROR, moerr.MySQLDefaultSqlState)
 	}
 	next = start + 1
 	for next < len(replacement) && replacement[next] >= '0' && replacement[next] <= '9' {

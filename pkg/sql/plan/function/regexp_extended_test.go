@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 func TestRegexpExtendedSearch(t *testing.T) {
@@ -80,8 +82,14 @@ func TestRegexpExtendedReplace(t *testing.T) {
 		require.NoError(t, err, tc.pat)
 		require.Equal(t, tc.want, v, tc.pat)
 	}
-	_, err := rs.regularReplace(`(?=a)`, "a", "$8", 1, 0)
-	require.Error(t, err)
+	for _, pat := range []string{"(?=a)", "a"} {
+		_, err := rs.regularReplace(pat, "a", "$8", 1, 0)
+		var diagnostic *moerr.Error
+		require.ErrorAs(t, err, &diagnostic)
+		require.Equal(t, moerr.ErrInvalidInput, diagnostic.ErrorCode())
+		require.Equal(t, moerr.ER_REGEXP_INDEX_OUTOFBOUNDS_ERROR, diagnostic.MySQLCode())
+		require.Equal(t, "HY000", diagnostic.SqlState())
+	}
 	_, re, err := rs.compilePredicateMatcher(`(?=.)`, "")
 	require.NoError(t, err)
 	_, err = regexp2Replace(re, "a", "123", 0, 0, 3)
