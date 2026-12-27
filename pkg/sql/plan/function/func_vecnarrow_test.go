@@ -31,28 +31,20 @@ func TestL2DistanceNarrowArray(t *testing.T) {
 
 	// int8: exact integer values, so distance matches float reference exactly.
 	t.Run("int8", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{{1, 2, 3}}, []bool{false}),
-				NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{{4, 6, 8}}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, []bool{false}),
-			L2DistanceArrayViaF32[int8])
-		s, info := tc.RunAndFree()
-		require.True(t, s, info)
+		checkFunction(t, proc, L2DistanceArrayViaF32[int8],
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, nil),
+			NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{{1, 2, 3}}, nil),
+			NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{{4, 6, 8}}, nil),
+		)
 	})
 
 	// uint8: exact unsigned integer values, distance matches the float reference.
 	t.Run("uint8", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{{1, 2, 3}}, []bool{false}),
-				NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{{4, 6, 8}}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, []bool{false}),
-			L2DistanceArrayViaF32[uint8])
-		s, info := tc.RunAndFree()
-		require.True(t, s, info)
+		checkFunction(t, proc, L2DistanceArrayViaF32[uint8],
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, nil),
+			NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{{1, 2, 3}}, nil),
+			NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{{4, 6, 8}}, nil),
+		)
 	})
 
 	// bf16: small integers are exactly representable in bf16, so still exact.
@@ -64,15 +56,11 @@ func TestL2DistanceNarrowArray(t *testing.T) {
 			}
 			return out
 		}
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_array_bf16.ToType(), [][]types.BF16{mk(1, 2, 3)}, []bool{false}),
-				NewFunctionTestInput(types.T_array_bf16.ToType(), [][]types.BF16{mk(4, 6, 8)}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, []bool{false}),
-			L2DistanceArrayViaF32[types.BF16])
-		s, info := tc.RunAndFree()
-		require.True(t, s, info)
+		checkFunction(t, proc, L2DistanceArrayViaF32[types.BF16],
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, nil),
+			NewFunctionTestInput(types.T_array_bf16.ToType(), [][]types.BF16{mk(1, 2, 3)}, nil),
+			NewFunctionTestInput(types.T_array_bf16.ToType(), [][]types.BF16{mk(4, 6, 8)}, nil),
+		)
 	})
 
 	// float16: same exact small integers.
@@ -84,15 +72,11 @@ func TestL2DistanceNarrowArray(t *testing.T) {
 			}
 			return out
 		}
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_array_float16.ToType(), [][]types.Float16{mk(1, 2, 3)}, []bool{false}),
-				NewFunctionTestInput(types.T_array_float16.ToType(), [][]types.Float16{mk(4, 6, 8)}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, []bool{false}),
-			L2DistanceArrayViaF32[types.Float16])
-		s, info := tc.RunAndFree()
-		require.True(t, s, info)
+		checkFunction(t, proc, L2DistanceArrayViaF32[types.Float16],
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{7.0710678118654755}, nil),
+			NewFunctionTestInput(types.T_array_float16.ToType(), [][]types.Float16{mk(1, 2, 3)}, nil),
+			NewFunctionTestInput(types.T_array_float16.ToType(), [][]types.Float16{mk(4, 6, 8)}, nil),
+		)
 	})
 }
 

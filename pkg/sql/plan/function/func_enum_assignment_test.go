@@ -82,13 +82,12 @@ func TestTaggedEnumNumericAssignment(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.SetStmtProfile(&process.StmtProfile{})
 	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
-	check := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, castTaggedIntegerToEnum[int64],
+		NewFunctionTestResult(enum, false, []types.Enum{2, 0, 0, 0}, nil),
 		NewFunctionTestConstInput(text, []string{"2#1:a1:b", "2#1:a1:b", "2#1:a1:b", "2#1:a1:b"}, nil),
 		NewFunctionTestInput(number, []int64{2, 0, -1, 65537}, nil),
 		NewFunctionTestConstInput(number, []int64{1, 1, 1, 1}, nil),
-	}, NewFunctionTestResult(enum, false, []types.Enum{2, 0, 0, 0}, nil), castTaggedIntegerToEnum[int64])
-	ok, info := check.RunAndFree()
-	require.True(t, ok, info)
+	)
 }
 
 func TestValidateExtractedEnumOrdinal(t *testing.T) {
@@ -119,12 +118,11 @@ func TestEnumIgnoreFill(t *testing.T) {
 	proc.SetStmtProfile(&process.StmtProfile{})
 	run := func(values []types.Enum, nulls []bool, fill types.Enum, fillNull bool, want []types.Enum, wantNulls []bool) {
 		t.Helper()
-		check := NewFunctionTestCase(proc, []FunctionTestInput{
+		checkFunction(t, proc, enumIgnoreFill,
+			NewFunctionTestResult(enum, false, want, wantNulls),
 			NewFunctionTestInput(enum, values, nulls),
 			NewFunctionTestConstInput(enum, []types.Enum{fill}, []bool{fillNull}),
-		}, NewFunctionTestResult(enum, false, want, wantNulls), enumIgnoreFill)
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		)
 	}
 	run([]types.Enum{0, 1, 2, 0}, []bool{false, false, false, true}, 1, false,
 		[]types.Enum{0, 1, 2, 1}, []bool{false, false, false, false})

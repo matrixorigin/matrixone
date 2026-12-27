@@ -160,8 +160,8 @@ func TestPreparedTemporalHistoryPublicationAndCache(t *testing.T) {
 	require.NoError(t, err)
 	assertResult(datePlan, types.T_date, "2024-02-29")
 	// Install through the same logical-cache owner and exercise its lookup.
-	require.NotNil(t, cw.runtimeCachePlan)
-	prepared.installRuntimeSpecializationCache(cw.runtimeCacheKey, cw.runtimeCachePlan, nil, cw.runtimeCacheDiagnostics, cw.runtimeCacheDecimalFloatProofs, cw.runtimeCacheColDefData)
+	require.NotNil(t, cw.pendingRuntime.plan)
+	prepared.installRuntimeSpecializationCache(cw.pendingRuntime.preparedSpecialization, nil)
 	cw.discardRuntimeCacheCandidate()
 	cached, err := bind()
 	require.NoError(t, err)

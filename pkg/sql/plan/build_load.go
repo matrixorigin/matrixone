@@ -94,15 +94,12 @@ func getNormalExternalProject(stmt *tree.Load, ctx CompilerContext, tableDef *Ta
 	colToIndex := make(map[string]int32, 0)
 	for i, col := range tableDef.Cols {
 		if col.Name != catalog.FakePrimaryKeyColName {
-			colExpr := &plan.Expr{
-				Typ: loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(i),
-						Name:   tblName + "." + tableDef.Cols[i].Name,
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(
+				loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
+				0,
+				int32(i),
+				tblName+"."+tableDef.Cols[i].Name,
+			)
 			externalProject = append(externalProject, colExpr)
 			colToIndex[col.Name] = int32(i)
 		}
@@ -132,15 +129,7 @@ func getExternalWithColListProject(stmt *tree.Load, ctx CompilerContext, tableDe
 			if column == nil || column.Hidden {
 				return nil, nil, nil, nil, moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%s' does not exist", colName)
 			}
-			colExpr := &plan.Expr{
-				Typ: loadTimeInputType(stmt.Param.Format, column.Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(colPos),
-						Name:   tblName + "." + colName,
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(loadTimeInputType(stmt.Param.Format, column.Typ), 0, int32(colPos), tblName+"."+colName)
 			externalProject = append(externalProject, colExpr)
 			colToIndex[colName] = int32(colPos)
 			colPos++
@@ -1036,15 +1025,12 @@ func getProjectNode(
 			continue
 		}
 		if colListId, ok := colToIndex[tableDef.Cols[i].Name]; ok {
-			tmp = &plan.Expr{
-				Typ: loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(colListId),
-						Name:   tblName + "." + tableDef.Cols[i].Name,
-					},
-				},
-			}
+			tmp = plan.NewColExpr(
+				loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
+				0,
+				int32(colListId),
+				tblName+"."+tableDef.Cols[i].Name,
+			)
 			node.ProjectList[i] = tmp
 			continue
 		}

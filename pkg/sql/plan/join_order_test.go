@@ -172,13 +172,10 @@ func TestJoinGraphOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
 			Stats: &plan.Stats{Cost: 73_049, Outcnt: 365, Selectivity: 0.005}},
 	}
 	joinCondition := func(leftTag, leftCol, rightTag, rightCol int32) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
-			},
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
+		})
 	}
 
 	vertices := builder.getJoinGraph(builder.qry.Nodes, []*plan.Expr{
@@ -220,13 +217,10 @@ func TestSemiJoinPushdownUsesFactKeyActiveDomain(t *testing.T) {
 	builder.tag2Table[1] = itemTable
 	builder.tag2Table[2] = dateTable
 	joinCondition := func(leftTag, leftCol, rightTag, rightCol int32) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
-			},
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
+		})
 	}
 	builder.qry.Nodes = []*plan.Node{
 		{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{0}, TableDef: factTable,

@@ -313,8 +313,7 @@ func withLoadPrivilegeFixture(
 	addTablePrivilegeResultsForRole(t, sql2result, roleID, dbName, tableName,
 		map[PrivilegeType]bool{PrivilegeTypeInsert: allowInsert})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	for sql, result := range sql2result {
 		bh.sql2result[sql] = result
 	}

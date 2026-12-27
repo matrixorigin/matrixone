@@ -38,13 +38,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 	"github.com/matrixorigin/mysql"
 )
 
@@ -71,202 +71,12 @@ func escapeSQLString(s string) string {
 	return s
 }
 
-func isRowIDCol(col *plan.ColDef) bool {
-	return col != nil && (col.Name == catalog.Row_ID || types.T(col.Typ.Id) == types.T_Rowid)
-}
-
-// resolveInsertBatchColIndices resolves the commit-ts and primary-key vector
-// indices in a ChangesHandle insert batch (retainRowID=false). ChangesHandle
-// outputs every non-__mo_rowid column in tableDef.Cols order (including hidden
-// columns like __mo_cpkey_col and __mo_fake_pk_col wherever they sit) followed
-// by commit-ts at the end.
-func resolveInsertBatchColIndices(tableDef *plan.TableDef) (insTsColIdx int, insPkColIdx int, err error) {
-	if tableDef == nil {
-		return 0, 0, moerr.NewInternalErrorNoCtx("table definition is nil")
-	}
-	if len(tableDef.Cols) == 0 {
-		return 0, 0, moerr.NewInternalErrorNoCtx("table definition has no columns")
-	}
-	if tableDef.Pkey == nil {
-		return 0, 0, moerr.NewInternalErrorNoCtx("table definition has no primary key")
-	}
-
-	pkColName := tableDef.Pkey.PkeyColName
-	if pkColName == "" {
-		switch len(tableDef.Pkey.Names) {
-		case 0:
-			return 0, 0, moerr.NewInternalErrorNoCtx("table definition has empty primary key")
-		case 1:
-			pkColName = tableDef.Pkey.Names[0]
-		default:
-			pkColName = catalog.CPrimaryKeyColName
-		}
-	}
-	if pkColName == "" {
-		return 0, 0, moerr.NewInternalErrorNoCtx("primary key column name is empty")
-	}
-
-	insPkColIdx = -1
-	pkDefIdx := -1
-	batchIdx := 0
-	rowIDCount := 0
-	for i, col := range tableDef.Cols {
-		if col == nil {
-			return 0, 0, moerr.NewInternalErrorNoCtxf("column %d is nil", i)
-		}
-		if isRowIDCol(col) {
-			rowIDCount++
-			continue
-		}
-		if col.Name == pkColName {
-			if insPkColIdx >= 0 {
-				return 0, 0, moerr.NewInternalErrorNoCtxf("duplicate primary key column %q in table definition", pkColName)
-			}
-			insPkColIdx = batchIdx
-			pkDefIdx = i
-		}
-		batchIdx++
-	}
-	if rowIDCount > 1 {
-		return 0, 0, moerr.NewInternalErrorNoCtx("duplicate rowid column in table definition")
-	}
-	if insPkColIdx < 0 {
-		return 0, 0, moerr.NewInternalErrorNoCtxf("primary key column %q not found in table definition", pkColName)
-	}
-	if tableDef.Name2ColIndex != nil {
-		if mappedIdx, ok := tableDef.Name2ColIndex[pkColName]; ok && int(mappedIdx) != pkDefIdx {
-			return 0, 0, moerr.NewInternalErrorNoCtxf(
-				"primary key column %q mapping %d does not match column index %d",
-				pkColName, mappedIdx, pkDefIdx,
-			)
-		}
-	}
-
-	if rowIDCount > 0 {
-		insTsColIdx = batchIdx
-	} else {
-		insTsColIdx = len(tableDef.Cols) - 1
-	}
-	return insTsColIdx, insPkColIdx, nil
+func resolveInsertBatchColIndices(tableDef *plan.TableDef) (int, int, error) {
+	return changebatch.InsertColumns(tableDef)
 }
 
 func validateAtomicBatchColIndices(bat *batch.Batch, tsColIdx, pkColIdx int) error {
-	if bat == nil {
-		return nil
-	}
-	if tsColIdx < 0 || tsColIdx >= len(bat.Vecs) {
-		return moerr.NewInternalErrorNoCtxf("ts column index %d out of range for batch with %d vectors", tsColIdx, len(bat.Vecs))
-	}
-	if pkColIdx < 0 || pkColIdx >= len(bat.Vecs) {
-		return moerr.NewInternalErrorNoCtxf("primary key column index %d out of range for batch with %d vectors", pkColIdx, len(bat.Vecs))
-	}
-	if bat.Vecs[tsColIdx] == nil || bat.Vecs[tsColIdx].GetType().Oid != types.T_TS {
-		return moerr.NewInternalErrorNoCtxf("column %d is not a valid ts vector", tsColIdx)
-	}
-	if bat.Vecs[pkColIdx] == nil {
-		return moerr.NewInternalErrorNoCtxf("primary key vector at column %d is nil", pkColIdx)
-	}
-	return nil
-}
-
-// extractRowFromEveryVector gets the rowIndex row from the first len(row) vectors.
-// bat columns layout (with __mo_rowid stripped by ChangesHandle):
-// 1. data: non-rowid tableDef.Cols in schema order (including hidden cols like cpk) | commit-ts
-// 2. tombstone: pk/cpk | commit-ts
-func extractRowFromEveryVector(
-	ctx context.Context,
-	dataSet *batch.Batch,
-	rowIndex int,
-	row []any,
-) error {
-	if len(row) == 0 {
-		return nil
-	}
-	if dataSet == nil {
-		return moerr.NewInternalError(ctx, "batch is nil")
-	}
-	if len(row) > len(dataSet.Vecs) {
-		return moerr.NewInternalErrorf(ctx, "row length %d exceeds batch vector count %d", len(row), len(dataSet.Vecs))
-	}
-	for i := 0; i < len(row); i++ {
-		vec := dataSet.Vecs[i]
-		if vec == nil {
-			return moerr.NewInternalErrorf(ctx, "batch vector %d is nil", i)
-		}
-		rowIndexBackup := rowIndex
-		if vec.IsConstNull() {
-			row[i] = nil
-			continue
-		}
-		if vec.IsConst() {
-			rowIndex = 0
-		}
-
-		if err := extractRowFromVector(ctx, vec, i, row, rowIndex); err != nil {
-			return err
-		}
-		rowIndex = rowIndexBackup
-	}
-	return nil
-}
-
-// extractProjectedRowFromEveryVector gets the rowIndex row from the vectors
-// selected by srcIdx: row slot j is decoded from vector srcIdx[j]. The sql
-// sink drops generated and hidden columns from its statements and must not
-// decode their vectors either, because some admissible generated payloads
-// (geometry) have no extractor case and would fail rows that otherwise
-// replicate fine.
-func extractProjectedRowFromEveryVector(
-	ctx context.Context,
-	dataSet *batch.Batch,
-	rowIndex int,
-	row []any,
-	srcIdx []int,
-) error {
-	if len(row) == 0 {
-		return nil
-	}
-	if dataSet == nil {
-		return moerr.NewInternalError(ctx, "batch is nil")
-	}
-	if len(srcIdx) < len(row) {
-		return moerr.NewInternalErrorf(ctx, "projected row length %d exceeds source column mapping %d", len(row), len(srcIdx))
-	}
-	for j := 0; j < len(row); j++ {
-		if srcIdx[j] < 0 || srcIdx[j] >= len(dataSet.Vecs) {
-			return moerr.NewInternalErrorf(ctx, "projected column index %d out of range for batch with %d vectors", srcIdx[j], len(dataSet.Vecs))
-		}
-		vec := dataSet.Vecs[srcIdx[j]]
-		if vec == nil {
-			return moerr.NewInternalErrorf(ctx, "batch vector %d is nil", srcIdx[j])
-		}
-		rowIndexBackup := rowIndex
-		if vec.IsConstNull() {
-			row[j] = nil
-			continue
-		}
-		if vec.IsConst() {
-			rowIndex = 0
-		}
-
-		if err := extractRowFromVector(ctx, vec, j, row, rowIndex); err != nil {
-			return err
-		}
-		rowIndex = rowIndexBackup
-	}
-	return nil
-}
-
-// extractRowFromVector gets the rowIndex row from the i vector
-func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []any, rowIndex int) error {
-	if !vector.SupportsAny(vec.GetType().Oid) {
-		logutil.Error(
-			"Failed to extract row from vector, unsupported type",
-			zap.Int("typeID", int(vec.GetType().Oid)))
-		return moerr.NewInternalErrorf(ctx, "extractRowFromVector : unsupported type %d", vec.GetType().Oid)
-	}
-	row[i] = vector.ExportValue(vec, rowIndex)
-	return nil
+	return changebatch.ValidateKeys(bat, tsColIdx, pkColIdx)
 }
 
 // convertColIntoSql renders a value as a SQL literal. Quoted text and JSON
@@ -414,7 +224,7 @@ func makeMysqlConfig(user, password string, ip string, port int, timeout string)
 	// The driver applies Params on every physical connection after the
 	// handshake (and therefore after the server-side init_connect), so each
 	// pooled or reconnected sink session uses the lexical dialect assumed by
-	// convertColIntoSql, and the UTC zone that extractRowFromEveryVector
+	// convertColIntoSql, and the UTC zone that the row reader
 	// renders timestamps in: a zone-free UTC literal must be parsed as the
 	// same instant by the target, whatever the server or account default
 	// time zone is (the embedded default is the host's non-UTC zone, and

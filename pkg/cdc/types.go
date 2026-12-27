@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/tidwall/btree"
 	"go.uber.org/zap"
@@ -825,21 +826,7 @@ func (iter *atomicBatchRowIter) Next() bool {
 
 func (iter *atomicBatchRowIter) Row(ctx context.Context, row []any) error {
 	batchRow := iter.iter.Item()
-	if iter.srcIdx != nil {
-		return extractProjectedRowFromEveryVector(
-			ctx,
-			batchRow.Src,
-			batchRow.Offset,
-			row,
-			iter.srcIdx,
-		)
-	}
-	return extractRowFromEveryVector(
-		ctx,
-		batchRow.Src,
-		batchRow.Offset,
-		row,
-	)
+	return changebatch.ReadRow(ctx, batchRow.Src, batchRow.Offset, row, iter.srcIdx)
 }
 
 func (iter *atomicBatchRowIter) Close() {

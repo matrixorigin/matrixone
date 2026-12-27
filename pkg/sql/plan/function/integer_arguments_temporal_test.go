@@ -50,9 +50,11 @@ func TestIntegerArgumentTemporalCast(t *testing.T) {
 		{input: NewFunctionTestInput(types.T_varchar.ToType(), []string{"1.9tail", "2.5"}, nil), want: []int64{1, 2}},
 		{input: NewFunctionTestInput(types.T_varchar.ToType(), []string{"9223372036854775808"}, nil), wantErr: true},
 	} {
-		test := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), tc.wantErr, tc.want, tc.nulls), NewTemporalIntegerArgumentCast)
-		ok, info := test.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, NewTemporalIntegerArgumentCast,
+			NewFunctionTestResult(types.T_int64.ToType(), tc.wantErr, tc.want, tc.nulls),
+			tc.input,
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+		)
 	}
 	ts, err := types.ParseTimestamp(time.UTC, "2024-01-01 23:59:59.5", 6)
 	require.NoError(t, err)
@@ -63,15 +65,19 @@ func TestIntegerArgumentTemporalCast(t *testing.T) {
 		{time.UTC, 20240102000000}, {time.FixedZone("UTC+8", 8*3600), 20240102080000},
 	} {
 		proc.GetSessionInfo().TimeZone = tc.zone
-		test := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{ts}, nil), NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{tc.want}, nil), NewTemporalIntegerArgumentCast)
-		ok, info := test.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, NewTemporalIntegerArgumentCast,
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{tc.want}, nil),
+			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{ts}, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+		)
 	}
 	// Permission is in the execution identity, not inferred from a runtime value.
 	for _, kernel := range []executeLogicOfOverload{NewIntegerArgumentCast, NewTruncatedIntegerArgumentCast} {
-		test := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_time.ToType(), []types.Time{1500000}, nil), NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil), kernel)
-		ok, info := test.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, kernel,
+			wantFunctionError(types.T_int64.ToType()),
+			NewFunctionTestInput(types.T_time.ToType(), []types.Time{1500000}, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+		)
 	}
 }
 

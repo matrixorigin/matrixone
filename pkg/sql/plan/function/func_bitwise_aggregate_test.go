@@ -317,12 +317,11 @@ func TestBitwiseAggregateCastRegistration(t *testing.T) {
 
 	value, err := types.ParseDecimal128("9223372036854775808", decimalType.Width, decimalType.Scale)
 	require.NoError(t, err)
-	testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, executeLogicOfOverload(eval),
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{math.MinInt64}, nil),
 		NewFunctionTestInput(decimalType, []types.Decimal128{value}, nil),
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{math.MinInt64}, nil), executeLogicOfOverload(eval))
-	success, info := testCase.RunAndFree()
-	require.True(t, success, info)
+	)
 }
 
 func TestBitwiseAggregateCastDispatchAndErrors(t *testing.T) {

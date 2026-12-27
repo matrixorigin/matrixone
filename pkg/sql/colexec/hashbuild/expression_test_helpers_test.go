@@ -27,10 +27,7 @@ import (
 func makeIssue26454ConcatKey(t testing.TB, proc *process.Process) *plan.Expr {
 	t.Helper()
 	cast := func(colPos int32) *plan.Expr {
-		col := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int32)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: colPos}},
-		}
+		col := plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, colPos, "")
 		targetType := plan.Type{
 			Id:    int32(types.T_varchar),
 			Width: types.MaxVarcharLen,
@@ -64,13 +61,7 @@ func makeIssue26454ConcatKey(t testing.TB, proc *process.Process) *plan.Expr {
 
 func makeIssue26454CaseKey(t testing.TB, proc *process.Process) *plan.Expr {
 	t.Helper()
-	column := &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(types.T_varchar),
-			Width: types.MaxVarcharLen,
-		},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, 0, 0, "")
 	condition, err := plan2.BindFuncExprImplByPlanExpr(
 		proc.Ctx,
 		"=",

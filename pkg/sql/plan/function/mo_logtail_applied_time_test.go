@@ -47,7 +47,7 @@ func TestMoLogtailAppliedTime(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(bound.GetReturnType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(2))
-	execute := overload.newOp()
+	execute := overload.testEval(t)
 
 	err = execute(nil, result, proc, 2)
 	require.ErrorContains(t, err, "storage engine is unavailable")

@@ -521,14 +521,7 @@ func resetChildren(arg *TimeWin, m *mpool.MPool) {
 }
 
 func newExpression(pos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{}, 0, pos, "")
 }
 
 func makeInterval() types.Datetime {

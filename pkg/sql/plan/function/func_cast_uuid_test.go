@@ -38,12 +38,11 @@ func TestUUIDIdentityCast(t *testing.T) {
 	t.Run("vector values and null", func(t *testing.T) {
 		values := []types.Uuid{first, second, first}
 		nulls := []bool{false, false, true}
-		testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+		checkFunction(t, proc, NewExplicitCast,
+			NewFunctionTestResult(uuidType, false, values, nulls),
 			NewFunctionTestInput(uuidType, values, nulls),
 			NewFunctionTestInput(uuidType, []types.Uuid{}, nil),
-		}, NewFunctionTestResult(uuidType, false, values, nulls), NewExplicitCast)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		)
 	})
 
 	t.Run("constant input stays typed", func(t *testing.T) {

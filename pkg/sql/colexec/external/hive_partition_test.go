@@ -750,60 +750,34 @@ func makeTableDef(cols ...string) *plan.TableDef {
 }
 
 func makeColExpr(colPos int32, name string) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: colPos, Name: name}},
-	}
+	return plan.NewColExpr(plan.Type{}, 0, colPos, name)
 }
 
 func makeLitInt64(val int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}})
 }
 
 func makeLitString(val string) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: val}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_Sval{Sval: val}})
 }
 
 func makeEqExpr(left, right *plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EqualFunctionEncodedID},
-			Args: []*plan.Expr{left, right},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: function.EqualFunctionEncodedID}, []*plan.Expr{left, right})
 }
 
 func makeInExpr(col *plan.Expr, vals ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.InFunctionEncodedID},
-			Args: []*plan.Expr{
-				col,
-				{Expr: &plan.Expr_List{List: &plan.ExprList{List: vals}}},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: function.InFunctionEncodedID}, []*plan.Expr{
+		col,
+		{Expr: &plan.Expr_List{List: &plan.ExprList{List: vals}}},
+	})
 }
 
 func makeBetweenExpr(col, low, high *plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.BETWEEN) << 32},
-			Args: []*plan.Expr{col, low, high},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(function.BETWEEN) << 32}, []*plan.Expr{col, low, high})
 }
 
 func makeFuncExpr(fid int32, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(fid) << 32},
-			Args: args,
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(fid) << 32}, args)
 }
 
 func makeAndExpr(args ...*plan.Expr) *plan.Expr {
@@ -830,12 +804,11 @@ func TestClassifyFilters_Basic(t *testing.T) {
 	partColSet := map[string]bool{"year": true}
 
 	yearEq := makeEqExpr(makeColExpr(0, "year"), makeLitInt64(2025))
-	amountGt := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
-			Args: []*plan.Expr{makeColExpr(1, "amount"), makeLitInt64(100)},
-		}},
-	}
+	amountGt := plan.NewFunctionExpr(
+		plan.Type{},
+		&plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
+		[]*plan.Expr{makeColExpr(1, "amount"), makeLitInt64(100)},
+	)
 	fpFilter := makeEqExpr(makeColExpr(3, "__mo_filepath"), makeLitString("/path"))
 
 	partF, fpF, rowF := ClassifyFilters(td, []*plan.Expr{yearEq, amountGt, fpFilter}, partColSet)
@@ -885,12 +858,11 @@ func TestClassifyFilters_MixedReference(t *testing.T) {
 	td := makeTableDef("year", "amount")
 	partColSet := map[string]bool{"year": true}
 
-	mixed := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
-			Args: []*plan.Expr{makeColExpr(0, "year"), makeColExpr(1, "amount")},
-		}},
-	}
+	mixed := plan.NewFunctionExpr(
+		plan.Type{},
+		&plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
+		[]*plan.Expr{makeColExpr(0, "year"), makeColExpr(1, "amount")},
+	)
 	partF, fpF, rowF := ClassifyFilters(td, []*plan.Expr{mixed}, partColSet)
 
 	assert.Equal(t, 0, len(partF))
@@ -922,12 +894,7 @@ func TestClassifyFilters_FunctionWrappedPartitionColumnConservative(t *testing.T
 	td := makeTableDef("year", "data")
 	partColSet := map[string]bool{"year": true}
 
-	wrappedYear := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: 123, ObjName: "cast"},
-			Args: []*plan.Expr{makeColExpr(0, "year")},
-		}},
-	}
+	wrappedYear := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: 123, ObjName: "cast"}, []*plan.Expr{makeColExpr(0, "year")})
 	filter := makeEqExpr(wrappedYear, makeLitInt64(2024))
 	partF, fpF, rowF := ClassifyFilters(td, []*plan.Expr{filter}, partColSet)
 
@@ -970,15 +937,10 @@ func TestClassifyFilters_OrFilepathAndLiteral(t *testing.T) {
 	partColSet := map[string]bool{"year": true}
 
 	// OR(__mo_filepath = 'x', false-literal) — no columns on the right arm.
-	orExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.OR) << 32, ObjName: "or"},
-			Args: []*plan.Expr{
-				makeEqExpr(makeColExpr(1, catalog.ExternalFilePath), makeLitString("x")),
-				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}}},
-			},
-		}},
-	}
+	orExpr := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(function.OR) << 32, ObjName: "or"}, []*plan.Expr{
+		makeEqExpr(makeColExpr(1, catalog.ExternalFilePath), makeLitString("x")),
+		{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}}},
+	})
 	_, fpF, _ := ClassifyFilters(td, []*plan.Expr{orExpr}, partColSet)
 	assert.Equal(t, 1, len(fpF),
 		"OR(filepath, literal) must go to fpFilters; the compile-side caller is responsible for "+
@@ -992,15 +954,10 @@ func TestFilterFileList_ReturnsUnconsumedOrFilter(t *testing.T) {
 	proc := testutil.NewProc(t)
 
 	td := makeTableDef("year", catalog.ExternalFilePath)
-	orExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.OR) << 32, ObjName: "or"},
-			Args: []*plan.Expr{
-				makeEqExpr(makeColExpr(1, catalog.ExternalFilePath), makeLitString("x")),
-				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}}},
-			},
-		}},
-	}
+	orExpr := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(function.OR) << 32, ObjName: "or"}, []*plan.Expr{
+		makeEqExpr(makeColExpr(1, catalog.ExternalFilePath), makeLitString("x")),
+		{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}}},
+	})
 	tmpNode := &plan.Node{
 		TableDef:   td,
 		FilterList: []*plan.Expr{orExpr},
@@ -1065,12 +1022,11 @@ func TestColNamesWithDots(t *testing.T) {
 
 func TestCollectBareColNames_Nested(t *testing.T) {
 	td := makeTableDef("year", "month")
-	expr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
-			Args: []*plan.Expr{makeColExpr(0, "year"), makeColExpr(1, "month")},
-		}},
-	}
+	expr := plan.NewFunctionExpr(
+		plan.Type{},
+		&plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
+		[]*plan.Expr{makeColExpr(0, "year"), makeColExpr(1, "month")},
+	)
 	names := collectBareColNames(td, expr)
 	assert.True(t, names["year"])
 	assert.True(t, names["month"])
@@ -1146,12 +1102,11 @@ func TestExtractPartitionPredicates_NonStructurable(t *testing.T) {
 	td := makeTableDef("year", "data")
 	partColSet := map[string]bool{"year": true}
 
-	gtExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
-			Args: []*plan.Expr{makeColExpr(0, "year"), makeLitInt64(2024)},
-		}},
-	}
+	gtExpr := plan.NewFunctionExpr(
+		plan.Type{},
+		&plan.ObjectRef{Obj: int64(function.GREAT_THAN) << 32},
+		[]*plan.Expr{makeColExpr(0, "year"), makeLitInt64(2024)},
+	)
 	preds := ExtractPartitionPredicatesFromExprs(td, []*plan.Expr{gtExpr}, partColSet)
 	assert.Equal(t, 0, len(preds), "non EQ/IN should be silently skipped")
 }
@@ -1160,12 +1115,7 @@ func TestExtractPartitionPredicates_RejectsCast(t *testing.T) {
 	td := makeTableDef("year", "data")
 	partColSet := map[string]bool{"year": true}
 
-	castExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: 123},
-			Args: []*plan.Expr{makeLitInt64(2025)},
-		}},
-	}
+	castExpr := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: 123}, []*plan.Expr{makeLitInt64(2025)})
 	eqWithCast := makeEqExpr(makeColExpr(0, "year"), castExpr)
 	preds := ExtractPartitionPredicatesFromExprs(td, []*plan.Expr{eqWithCast}, partColSet)
 	assert.Equal(t, 0, len(preds), "Expr_F on constant side should be rejected")
@@ -1184,9 +1134,7 @@ func TestExtractPartitionPredicates_NullLiteral(t *testing.T) {
 	td := makeTableDef("year", "data")
 	partColSet := map[string]bool{"year": true}
 
-	nullLit := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
+	nullLit := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Isnull: true})
 	eqNull := makeEqExpr(makeColExpr(0, "year"), nullLit)
 	preds := ExtractPartitionPredicatesFromExprs(td, []*plan.Expr{eqNull}, partColSet)
 	assert.Equal(t, 0, len(preds), "NULL literal should be rejected")
@@ -1196,12 +1144,7 @@ func TestExtractPartitionPredicates_InWithNonLiteral(t *testing.T) {
 	td := makeTableDef("year", "data")
 	partColSet := map[string]bool{"year": true}
 
-	castInList := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: 123},
-			Args: []*plan.Expr{makeLitInt64(2025)},
-		}},
-	}
+	castInList := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: 123}, []*plan.Expr{makeLitInt64(2025)})
 	inExpr := makeInExpr(makeColExpr(0, "year"), makeLitInt64(2024), castInList)
 	preds := ExtractPartitionPredicatesFromExprs(td, []*plan.Expr{inExpr}, partColSet)
 	assert.Equal(t, 0, len(preds), "IN list with non-literal item should be rejected entirely")
@@ -1227,12 +1170,7 @@ func TestExtractPartitionPredicates_InVec(t *testing.T) {
 	}
 	colExpr := makeColExpr(0, "year")
 	colExpr.Typ = plan.Type{Id: int32(types.T_int32)}
-	inExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.InFunctionEncodedID},
-			Args: []*plan.Expr{colExpr, vecExpr},
-		}},
-	}
+	inExpr := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: function.InFunctionEncodedID}, []*plan.Expr{colExpr, vecExpr})
 	preds := ExtractPartitionPredicatesFromExprs(td, []*plan.Expr{inExpr}, partColSet)
 	require.Equal(t, 1, len(preds))
 	assert.Equal(t, PartOpIn, preds[0].Op)
@@ -1258,12 +1196,7 @@ func TestExtractPartitionPredicates_InVecLengthMismatch(t *testing.T) {
 	}
 	colExpr := makeColExpr(0, "year")
 	colExpr.Typ = plan.Type{Id: int32(types.T_int32)}
-	inExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.InFunctionEncodedID},
-			Args: []*plan.Expr{colExpr, vecExpr},
-		}},
-	}
+	inExpr := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: function.InFunctionEncodedID}, []*plan.Expr{colExpr, vecExpr})
 	preds := ExtractPartitionPredicatesFromExprs(td, []*plan.Expr{inExpr}, partColSet)
 	assert.Empty(t, preds, "LiteralVec length mismatch must disable partition pruning")
 }
@@ -1287,12 +1220,7 @@ func TestExtractPartitionPredicates_InVecVarchar(t *testing.T) {
 	}
 	colExpr := makeColExpr(0, "country")
 	colExpr.Typ = plan.Type{Id: int32(types.T_varchar)}
-	inExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.InFunctionEncodedID},
-			Args: []*plan.Expr{colExpr, vecExpr},
-		}},
-	}
+	inExpr := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: function.InFunctionEncodedID}, []*plan.Expr{colExpr, vecExpr})
 	preds := ExtractPartitionPredicatesFromExprs(td, []*plan.Expr{inExpr}, partColSet)
 	require.Equal(t, 1, len(preds))
 	assert.Equal(t, PartOpIn, preds[0].Op)

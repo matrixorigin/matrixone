@@ -622,9 +622,7 @@ func TestProcessValueFunc_NthValueWithMaxInt64Position(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 		End: &plan.FrameBound{Type: plan.FrameBound_CURRENT_ROW},
 	}
@@ -660,9 +658,7 @@ func TestProcessValueFunc_NthValueWithOverflowingRowsFrame(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_FOLLOWING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}}),
 		},
 		End: &plan.FrameBound{
 			Type:      plan.FrameBound_FOLLOWING,
@@ -834,10 +830,7 @@ func TestGetNthValueOffsetRejectsInvalidOffset(t *testing.T) {
 func TestGetNthValueOffsetFromVecForSource(t *testing.T) {
 	mp := mpool.MustNewZero()
 	nativeParam := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
-	implicitCastParam := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "cast"},
-		Args: []*plan.Expr{nativeParam},
-	}}}
+	implicitCastParam := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{nativeParam})
 	userVariable := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "n"}}}
 
 	for _, test := range []struct {
@@ -1069,15 +1062,11 @@ func TestProcessValueFunc_FirstValueWithFrame(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 		End: &plan.FrameBound{
 			Type: plan.FrameBound_FOLLOWING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 	}
 
@@ -1119,15 +1108,11 @@ func TestProcessValueFunc_LastValueWithFrame(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 		End: &plan.FrameBound{
 			Type: plan.FrameBound_FOLLOWING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 	}
 

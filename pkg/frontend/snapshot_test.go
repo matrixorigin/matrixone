@@ -235,8 +235,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	currentObjectSQL := buildTableInfoListSQL("dst-db", "seq", timestamp.Timestamp{}, 20)
 
 	t.Run("copies the exact historical state", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		setCurrentRestoreObject(bh, "dst-db", "seq", 20, catalog.SystemSequenceRel)
 		err := restoreSequence(
 			ctx, bh, createSQL,
@@ -254,8 +253,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	})
 
 	t.Run("creates when the destination object is absent", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		setCurrentRestoreObject(bh, "dst-db", "seq", 20, "")
 
 		err := restoreSequence(
@@ -273,8 +271,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	})
 
 	t.Run("stops when reading the destination object fails", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := moerr.NewInternalErrorNoCtx("lookup failed")
 		bh.sql2err[currentObjectSQL] = wantErr
 
@@ -288,8 +285,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	})
 
 	t.Run("rejects ambiguous destination metadata", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[currentObjectSQL] = newMrsForRestoreStringRows(
 			[]string{"relname", "table_type", "relkind", "viewdef"},
 			[][]interface{}{
@@ -307,8 +303,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	})
 
 	t.Run("stops before copying state when creation fails", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		setCurrentRestoreObject(bh, "dst-db", "seq", 20, catalog.SystemSequenceRel)
 		wantErr := moerr.NewInternalErrorNoCtx("create failed")
 		bh.sql2err[createSQL] = wantErr
@@ -327,8 +322,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	})
 
 	t.Run("stops when dropping the destination fails", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		setCurrentRestoreObject(bh, "dst-db", "seq", 20, catalog.SystemSequenceRel)
 		dropSQL := "drop sequence if exists `dst-db`.`seq`"
 		wantErr := moerr.NewInternalErrorNoCtx("drop failed")
@@ -344,8 +338,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	})
 
 	t.Run("stops before copying state when delete fails", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		setCurrentRestoreObject(bh, "dst-db", "seq", 20, catalog.SystemSequenceRel)
 		deleteSQL := "delete from `dst-db`.`seq` where true"
 		wantErr := moerr.NewInternalErrorNoCtx("delete failed")
@@ -366,8 +359,7 @@ func TestRestoreSequenceState(t *testing.T) {
 	})
 
 	t.Run("returns the historical state copy error", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		setCurrentRestoreObject(bh, "dst-db", "seq", 20, catalog.SystemSequenceRel)
 		copySQL := "insert into `dst-db`.`seq` select * from `src-db`.`seq` {MO_TS = 12345}"
 		wantErr := moerr.NewInternalErrorNoCtx("copy failed")
@@ -441,8 +433,7 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			currentObjectSQL := setCurrentRestoreObject(
 				bh, "db1", "seq1", tc.toAccountID, tc.currentKind)
 
@@ -458,8 +449,7 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 	}
 
 	t.Run("account identity is required", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		err := recreateTable(context.Background(), "", bh, "snapshot1", sequence, 10, snapshotTS, false)
 		require.Error(t, err)
@@ -551,8 +541,7 @@ func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *te
 	t.Cleanup(ses.Close)
 
 	t.Run("capability disabled", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		require.NoError(t, invalidateAccountViewMetadata(context.Background(), ses, bh, 42))
 		require.Equal(t, compile.ViewMetadataRequireRevalidationSQL(), bh.executedSQLs)
 		require.Equal(t, []uint32{0, 0, 0, 0}, bh.executionAccountIDs)
@@ -561,8 +550,7 @@ func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *te
 	})
 
 	t.Run("success", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		require.NoError(t, invalidateAccountViewMetadataEnabled(context.Background(), bh, 42))
 		require.Len(t, bh.executedSQLs, 3)
 		require.Equal(t, []uint32{0, 0, 0}, bh.executionAccountIDs)
@@ -572,8 +560,7 @@ func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *te
 	})
 
 	t.Run("gate failure", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		testErr := moerr.NewInternalErrorNoCtx("gate failed")
 		bh.sql2err[catalog.ViewMetadataLifecycleGateSQL] = testErr
 		require.ErrorIs(t, invalidateAccountViewMetadataEnabled(context.Background(), bh, 42), testErr)
@@ -581,8 +568,7 @@ func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *te
 	})
 
 	t.Run("closure failure", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		testErr := moerr.NewInternalErrorNoCtx("closure failed")
 		// The generation is time-derived, so fail the mutation after both gates.
 		bh.sql2err[catalog.ViewMetadataLifecycleGateSQL] = nil
@@ -599,8 +585,7 @@ func TestPrepareViewMetadataMutationCatalogCompatibilityAndFailures(t *testing.T
 
 	for i, table := range []string{catalog.MO_FEATURE_REGISTRY, catalog.MO_VIEW_REFRESH, catalog.MO_VIEW_DEPENDENCIES} {
 		t.Run("typed missing "+table+" remains compatible", func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2err[statements[i]] = moerr.NewNoSuchTableNoCtx("mo_catalog", table)
 			enabled, err := prepareViewMetadataMutation(context.Background(), bh, ses.GetService())
 			require.NoError(t, err)
@@ -610,8 +595,7 @@ func TestPrepareViewMetadataMutationCatalogCompatibilityAndFailures(t *testing.T
 	}
 
 	t.Run("ordinary failure aborts mutation", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		testErr := moerr.NewInternalErrorNoCtx("marker failed")
 		bh.sql2err[statements[2]] = testErr
 		enabled, err := prepareViewMetadataMutation(context.Background(), bh, ses.GetService())
@@ -625,8 +609,7 @@ func TestPublicationInvalidationPersistsMarkerWhenCapabilityIsClosed(t *testing.
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	require.NoError(t, invalidatePublicationViewMetadata(context.Background(), bh, ses.GetService(),
 		&pubsub.PubInfo{PubAccountId: 7, DbId: 11}))
 	require.Equal(t, compile.ViewMetadataRequireRevalidationSQL(), bh.executedSQLs)
@@ -639,8 +622,7 @@ func TestReconcileAccountViewMetadataUsesSystemContext(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	require.NoError(t, reconcileAccountViewMetadataEnabled(context.Background(), bh, 42))
 	require.Len(t, bh.executedSQLs, 5)
 	require.Equal(t, []string{catalog.SnapshotLifecycleGateSQL, catalog.ViewMetadataLifecycleGateSQL}, bh.executedSQLs[:2])
@@ -656,8 +638,7 @@ func TestLockViewMetadataLifecycleUsesSystemContextWithoutMutatingCaller(t *test
 	callerAccountID, err := defines.GetAccountId(callerCtx)
 	require.NoError(t, err)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	require.NoError(t, lockViewMetadataLifecycle(callerCtx, bh))
 	require.Equal(t,
 		[]string{catalog.SnapshotLifecycleGateSQL, catalog.ViewMetadataLifecycleGateSQL},
@@ -684,14 +665,12 @@ func TestSharedLifecycleLocksAcquireLocalGateBeforeSQL(t *testing.T) {
 	}
 	t.Cleanup(func() { acquireAccountLifecycleSharedGates = originalAcquire })
 
-	snapshotExec := &backgroundExecTest{}
-	snapshotExec.init()
+	snapshotExec := newBackgroundExecTest()
 	require.NoError(t, lockSnapshotLifecycleShared(callerCtx, nil, snapshotExec))
 	require.Equal(t, []string{catalog.SnapshotLifecycleSharedGateSQL}, snapshotExec.executedSQLs)
 	require.Equal(t, []bool{false}, snapshotExec.lockWriterFair)
 
-	viewExec := &backgroundExecTest{}
-	viewExec.init()
+	viewExec := newBackgroundExecTest()
 	require.NoError(t, lockViewMetadataLifecycleShared(callerCtx, nil, viewExec))
 	require.Equal(t,
 		[]string{catalog.SnapshotLifecycleSharedGateSQL, catalog.ViewMetadataLifecycleSharedGateSQL},
@@ -735,8 +714,7 @@ func TestMergeFkDepsDeduplicatesSources(t *testing.T) {
 
 func TestFkTablesTopoSortUsesSchemaWhenCatalogRowsAreMissing(t *testing.T) {
 	const dbName = "legacy"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result["select db_name, table_name, refer_db_name, refer_table_name "+
 		"from mo_catalog.mo_foreign_keys where db_name = 'legacy'"] = newMrsForPitrRecord(nil)
 
@@ -805,8 +783,7 @@ func TestHistoricalRestoreTopoSortUsesSchemaWhenCatalogRowsAreMissing(t *testing
 	)
 
 	t.Run("pitr", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[catalogSQL] = newMrsForPitrRecord(nil)
 
 		sorted, err := fkTablesTopoSortInPitrRestore(
@@ -822,8 +799,7 @@ func TestHistoricalRestoreTopoSortUsesSchemaWhenCatalogRowsAreMissing(t *testing
 	})
 
 	t.Run("dropped account timestamp restore", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[catalogSQL] = newMrsForPitrRecord(nil)
 
 		sorted, err := fkTablesTopoSortWithTS(
@@ -909,8 +885,7 @@ func TestCollectRestoreSourceTableInfos(t *testing.T) {
 }
 
 func TestResolveSnapshotDatabaseID(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	const sysSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 0;"
 	const tenantSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 42;"
 	bh.sql2result[sysSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(101)}})
@@ -942,8 +917,7 @@ func TestShowDatabasesAtTSDoesNotResolveSnapshotMetadata(t *testing.T) {
 		accountID  = uint32(42)
 	)
 	sql := fmt.Sprintf("show databases {MO_TS = %d}", snapshotTS)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[sql] = newMrsForSqlForShowDatabases([][]interface{}{
 		{"db1"},
 		{"db2"},
@@ -959,8 +933,7 @@ func TestShowDatabasesAtTSDoesNotResolveSnapshotMetadata(t *testing.T) {
 func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 	convey.Convey("snapshot bulk restore skips external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			snapshotName = "sp_ext"
 			dbName       = "db1"
@@ -992,8 +965,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 
 	convey.Convey("snapshot table restore rejects explicit external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			snapshotName = "sp_ext"
 			dbName       = "db1"
@@ -1017,8 +989,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 
 	convey.Convey("restore from TS bulk path skips external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			dbName      = "db1"
 			snapshotTs  = int64(100)
@@ -1050,8 +1021,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 func TestRestorePitrExternalTable(t *testing.T) {
 	convey.Convey("PITR bulk restore skips external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			pitrName = "pitr_ext"
 			dbName   = "db1"
@@ -1082,8 +1052,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 
 	convey.Convey("PITR table restore rejects explicit external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			pitrName = "pitr_ext"
 			dbName   = "db1"
@@ -1166,8 +1135,7 @@ func TestMarkedDatabaseRestoreRejectsBeforeDestructiveWorkBelowCapability(t *tes
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[test.query] = newMrsForRestoreStringRows(
 				[]string{"datname", "dat_createsql", "dat_type"},
 				[][]interface{}{{dbName, "create database " + dbName, catalog.SystemDBTypeDataBranch}},
@@ -1230,8 +1198,7 @@ func TestMarkedAccountRestorePreflightsBeforeDestructiveWorkBelowCapability(t *t
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			cdcSQL := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
 			bh.sql2result[cdcSQL] = newMrsForRestoreStringRows([]string{"attname"}, [][]interface{}{{"source_table_id"}, {"owner_generation"}, {"pending_source_table_id"}, {"target_identity"}})
 			cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, sysAccountID)
@@ -1266,8 +1233,7 @@ func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 		sourceID     = uint32(1)
 	)
 	ctx := defines.AttachAccountId(context.Background(), uint32(sysAccountID))
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	currentAccountsSQL := getCurrentExistsAccountsFmt
 	pastAccountsSQL := fmt.Sprintf(getPastAccountsFmt, snapshotTS)
@@ -1443,8 +1409,7 @@ func TestMarkedDatabaseRestorePreservesIdentityAtCapability(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[test.query] = newMrsForRestoreStringRows(
 				[]string{"datname", "dat_createsql", "dat_type"},
 				[][]interface{}{{dbName, "create database " + dbName, catalog.SystemDBTypeDataBranch}},
@@ -1484,8 +1449,7 @@ func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
 		tblInfo := &tableInfo{dbName: "db1", tblName: "hive_ext", relKind: catalog.SystemExternalRel}
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		err := recreateTable(ctx, "", bh, "sp_ext", tblInfo, uint32(sysAccountID), 100, false)
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "external table db1.hive_ext cannot be restored from snapshot")
@@ -1530,8 +1494,7 @@ func TestRecreateTableReferencedByForeignKey(t *testing.T) {
 		{name: "bulk restore keeps skipping the referenced table", rejectMasterTable: false, wantErr: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[masterSQL] = newMrsForRestoreStringRows(
 				[]string{"db_name"},
 				[][]interface{}{{"db1"}},
@@ -1548,8 +1511,7 @@ func TestRecreateTableReferencedByForeignKey(t *testing.T) {
 	}
 
 	t.Run("propagates foreign key lookup errors", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := errors.New("check foreign key failed")
 		bh.sql2err[masterSQL] = wantErr
 
@@ -1568,8 +1530,7 @@ func TestValidateRestoreTableTarget(t *testing.T) {
 	)
 
 	t.Run("rejects referenced table", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[masterSQL] = newMrsForRestoreStringRows(
 			[]string{"db_name"},
 			[][]interface{}{{"db1"}},
@@ -1582,8 +1543,7 @@ func TestValidateRestoreTableTarget(t *testing.T) {
 	})
 
 	t.Run("allows table without foreign key dependents", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[masterSQL] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 
 		err := validateRestoreTableTarget(ctx, "", bh, "snapshot", "db1", "parent", uint32(sysAccountID))
@@ -1593,8 +1553,7 @@ func TestValidateRestoreTableTarget(t *testing.T) {
 	})
 
 	t.Run("propagates foreign key lookup errors", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := errors.New("check foreign key failed")
 		bh.sql2err[masterSQL] = wantErr
 
@@ -1619,8 +1578,7 @@ func TestRestoreTablesWithFkRejectsReferencedTable(t *testing.T) {
 		quoteSQLStringLiteral(tblInfo.tblName),
 	)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[masterSQL] = newMrsForRestoreStringRows(
 		[]string{"db_name"},
 		[][]interface{}{{tblInfo.dbName}},
@@ -1646,8 +1604,7 @@ func TestRestoreTableRejectsReferencedTableBeforeMutation(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	const (
 		snapshotName = "snapshot"
 		dbName       = "db1"
@@ -1743,8 +1700,7 @@ func TestBuildTableInfoListSQLEscapesLiterals(t *testing.T) {
 
 func TestGetTableInfosFromTSSkipsStaleTableMetadata(t *testing.T) {
 	ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	const (
 		dbName      = "acc_test02"
@@ -1780,8 +1736,7 @@ func TestGetTableInfosFromTSSkipsStaleTableMetadata(t *testing.T) {
 
 func TestGetTableInfosFromTSReturnsCreateTableErrors(t *testing.T) {
 	ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	const (
 		dbName      = "acc_test02"
@@ -1807,10 +1762,7 @@ func TestGetTableInfosFromTSReturnsCreateTableErrors(t *testing.T) {
 func newMrsForRestoreStringRows(colNames []string, rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 	for _, colName := range colNames {
-		col := &MysqlColumn{}
-		col.SetName(colName)
-		col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-		mrs.AddColumn(col)
+		mrs.AddColumn(resultColumn(colName, defines.MYSQL_TYPE_VARCHAR))
 	}
 	for _, row := range rows {
 		values := append([]interface{}(nil), row...)
@@ -1890,8 +1842,7 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 			}
 			freeStatements(stmts)
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			require.NoError(t, executeViewCreateSQLForRestore(context.Background(), bh, tblInfo))
 			require.Equal(t, test.create, bh.currentSql)
 			require.Equal(t, test.wantMode, bh.parserSQLMode)
@@ -1977,8 +1928,7 @@ func TestRecreateUserDefinedFunctionCatalogPreservesCurrentSchema(t *testing.T) 
 		return "select attname from mo_catalog.mo_columns" + snapshot + " where account_id = 10 and att_database = 'mo_catalog' and att_relname = 'mo_user_defined_function' and attname = 'sql_mode' limit 2"
 	}
 	newExec := func(snapshot string) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[modeQuery(snapshot)] = newMrsForSqlForShowDatabases([][]interface{}{{"sql_mode"}})
 		return bh
 	}
@@ -2100,8 +2050,7 @@ func TestRecreateUserDefinedFunctionCatalogPreservesCurrentSchema(t *testing.T) 
 		require.Equal(t, []string{modeQuery(" {MO_TS = 123}")}, bh.executedSQLs)
 	})
 	t.Run("legacy procedure uses current schema", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		query := "select attname from mo_catalog.mo_columns {MO_TS = 123} where account_id = 10 and att_database = 'mo_catalog' and att_relname = 'mo_stored_procedure' and attname = 'sql_mode' limit 2"
 		bh.sql2result[query] = newMrsForSqlForShowDatabases(nil)
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
@@ -2143,8 +2092,7 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 	)
 
 	t.Run("same account current revision schema", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[validationSQL] = &MysqlResultSet{}
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
 		require.NoError(t, recreateTable(ctx, "", bh, snapshotName, currentTable, sourceAccount, snapshotTS, false))
@@ -2157,8 +2105,7 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 	})
 
 	t.Run("legacy revision rows are not copied", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
 		require.NoError(t, recreateTable(ctx, "", bh, snapshotName, legacyTable, sourceAccount, snapshotTS, false))
 		require.Equal(t, []string{
@@ -2169,8 +2116,7 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 	})
 
 	t.Run("cross account named snapshot", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[validationSQL] = &MysqlResultSet{}
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
 		require.NoError(t, recreateTable(ctx, "", bh, snapshotName, currentTable, targetAccount, snapshotTS, false))
@@ -2183,8 +2129,7 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 	})
 
 	t.Run("cross account timestamp restore", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[validationSQL] = &MysqlResultSet{}
 		require.NoError(t, recreateTableFromTS(
 			t.Context(), "", bh, currentTable, snapshotTS, sourceAccount, targetAccount,
@@ -2198,8 +2143,7 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 	})
 
 	t.Run("point in time recovery", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[validationSQL] = &MysqlResultSet{}
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
 		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "python_revision_pitr", snapshotTS, currentTable, false))
@@ -2220,10 +2164,7 @@ func Test_fkTablesTopoSortWithTS(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2233,14 +2174,7 @@ func Test_fkTablesTopoSortWithTS(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
@@ -2271,10 +2205,7 @@ func Test_getFkDepsWithTS(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2284,14 +2215,7 @@ func Test_getFkDepsWithTS(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
@@ -2351,10 +2275,7 @@ func Test_restoreAccountUsingClusterSnapshotToNew(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2364,14 +2285,7 @@ func Test_restoreAccountUsingClusterSnapshotToNew(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
@@ -2406,14 +2320,7 @@ func Test_dropExistsAccount_InRestoreTransaction(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
@@ -2470,45 +2377,21 @@ func Test_dropExistsAccount_InRestoreTransaction(t *testing.T) {
 func newMrsForSnapshotRecord(snapshotId, snapshotName string, ts int64, level, accountName, databaseName, tableName string, objId uint64) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("snapshot_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col1)
+	mrs.AddColumn(resultColumn("snapshot_id", defines.MYSQL_TYPE_VARCHAR))
 
-	col2 := &MysqlColumn{}
-	col2.SetName("sname")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col2)
+	mrs.AddColumn(resultColumn("sname", defines.MYSQL_TYPE_VARCHAR))
 
-	col3 := &MysqlColumn{}
-	col3.SetName("ts")
-	col3.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	mrs.AddColumn(col3)
+	mrs.AddColumn(resultColumn("ts", defines.MYSQL_TYPE_LONGLONG))
 
-	col4 := &MysqlColumn{}
-	col4.SetName("level")
-	col4.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col4)
+	mrs.AddColumn(resultColumn("level", defines.MYSQL_TYPE_VARCHAR))
 
-	col5 := &MysqlColumn{}
-	col5.SetName("account_name")
-	col5.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col5)
+	mrs.AddColumn(resultColumn("account_name", defines.MYSQL_TYPE_VARCHAR))
 
-	col6 := &MysqlColumn{}
-	col6.SetName("database_name")
-	col6.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col6)
+	mrs.AddColumn(resultColumn("database_name", defines.MYSQL_TYPE_VARCHAR))
 
-	col7 := &MysqlColumn{}
-	col7.SetName("table_name")
-	col7.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col7)
+	mrs.AddColumn(resultColumn("table_name", defines.MYSQL_TYPE_VARCHAR))
 
-	col8 := &MysqlColumn{}
-	col8.SetName("obj_id")
-	col8.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	mrs.AddColumn(col8)
+	mrs.AddColumn(resultColumn("obj_id", defines.MYSQL_TYPE_LONGLONG))
 
 	mrs.AddRow([]interface{}{snapshotId, snapshotName, ts, level, accountName, databaseName, tableName, objId})
 
@@ -2519,10 +2402,7 @@ func newMrsForSnapshotRecord(snapshotId, snapshotName string, ts int64, level, a
 func newMrsForDatabaseNames(dbNames []string) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("datname")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col1)
+	mrs.AddColumn(resultColumn("datname", defines.MYSQL_TYPE_VARCHAR))
 
 	for _, dbName := range dbNames {
 		mrs.AddRow([]interface{}{dbName})
@@ -2535,40 +2415,19 @@ func newMrsForDatabaseNames(dbNames []string) *MysqlResultSet {
 func newMrsForPublicationInfo(accountID uint64, accountName, pubName, dbName string, dbID uint64, tableList, accountList string) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("account_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	mrs.AddColumn(col1)
+	mrs.AddColumn(resultColumn("account_id", defines.MYSQL_TYPE_LONGLONG))
 
-	col2 := &MysqlColumn{}
-	col2.SetName("account_name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col2)
+	mrs.AddColumn(resultColumn("account_name", defines.MYSQL_TYPE_VARCHAR))
 
-	col3 := &MysqlColumn{}
-	col3.SetName("pub_name")
-	col3.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col3)
+	mrs.AddColumn(resultColumn("pub_name", defines.MYSQL_TYPE_VARCHAR))
 
-	col4 := &MysqlColumn{}
-	col4.SetName("database_name")
-	col4.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col4)
+	mrs.AddColumn(resultColumn("database_name", defines.MYSQL_TYPE_VARCHAR))
 
-	col5 := &MysqlColumn{}
-	col5.SetName("database_id")
-	col5.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	mrs.AddColumn(col5)
+	mrs.AddColumn(resultColumn("database_id", defines.MYSQL_TYPE_LONGLONG))
 
-	col6 := &MysqlColumn{}
-	col6.SetName("table_list")
-	col6.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col6)
+	mrs.AddColumn(resultColumn("table_list", defines.MYSQL_TYPE_VARCHAR))
 
-	col7 := &MysqlColumn{}
-	col7.SetName("account_list")
-	col7.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col7)
+	mrs.AddColumn(resultColumn("account_list", defines.MYSQL_TYPE_VARCHAR))
 
 	mrs.AddRow([]interface{}{accountID, accountName, pubName, dbName, dbID, tableList, accountList})
 
@@ -2588,10 +2447,7 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2656,10 +2512,7 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2717,10 +2570,7 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2775,10 +2625,7 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2832,10 +2679,7 @@ func Test_handleGetDatabases(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2903,10 +2747,7 @@ func Test_handleGetDatabases(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2964,10 +2805,7 @@ func Test_handleGetDatabases(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3022,10 +2860,7 @@ func Test_handleGetDatabases(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3093,10 +2928,7 @@ func Test_handleGetDatabases(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3147,8 +2979,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -3174,8 +3005,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -3198,8 +3028,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -3225,8 +3054,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -3268,8 +3096,7 @@ func TestLockedPublicationRejectsRetiredSubscriber(t *testing.T) {
 		{name: "dropped name", wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			if test.liveExists {
 				bh.sql2result[liveSQL] = newMrsForCheckTenant([][]interface{}{{test.liveID, "subscriber", "open", 0}})
 			} else {
@@ -3295,25 +3122,13 @@ func TestLockedPublicationRejectsRetiredSubscriber(t *testing.T) {
 func newMrsForMoIndexes(records [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("table_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	mrs.AddColumn(col1)
+	mrs.AddColumn(resultColumn("table_id", defines.MYSQL_TYPE_LONGLONG))
 
-	col2 := &MysqlColumn{}
-	col2.SetName("name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col2)
+	mrs.AddColumn(resultColumn("name", defines.MYSQL_TYPE_VARCHAR))
 
-	col3 := &MysqlColumn{}
-	col3.SetName("algo_table_type")
-	col3.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col3)
+	mrs.AddColumn(resultColumn("algo_table_type", defines.MYSQL_TYPE_VARCHAR))
 
-	col4 := &MysqlColumn{}
-	col4.SetName("index_table_name")
-	col4.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col4)
+	mrs.AddColumn(resultColumn("index_table_name", defines.MYSQL_TYPE_VARCHAR))
 
 	for _, record := range records {
 		mrs.AddRow(record)
@@ -3331,10 +3146,7 @@ func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3406,10 +3218,7 @@ func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3477,10 +3286,7 @@ func Test_handleInternalGetDdl_GoodPath(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3608,8 +3414,7 @@ func TestRestoreSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
 	ctx := context.Background()
 	ses := newTestSession(t, ctrl)
 	defer ses.Close()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	beginErr := errors.New("begin failed")
 	bh.sql2err["begin;"] = beginErr
 	oldNewBackgroundExec := NewBackgroundExec
@@ -3636,8 +3441,7 @@ func TestDropSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
 		Tenant:      sysAccountName,
 		DefaultRole: moAdminRoleName,
 	})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	beginErr := errors.New("begin failed")
 	bh.sql2err["begin;"] = beginErr
 	oldNewBackgroundExec := NewBackgroundExec
@@ -3682,14 +3486,7 @@ func TestDataBranchAuditFkDepsEscapesQuotedNames(t *testing.T) {
 	rm, _ := NewRoutineManager(ctx, "")
 	ses.rm = rm
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 
@@ -3730,8 +3527,7 @@ func TestDataBranchAuditFkDepsEscapesQuotedNames(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[tc.sql] = result
 
 			got, err := tc.run(bh)
@@ -3749,8 +3545,7 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		quoteSQLStringLiteral(info.dbName), quoteSQLStringLiteral(info.tblName))
 
 	t.Run("failed lookup propagates and prevents mutation", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := errors.New("injected foreign key metadata lookup failure")
 		bh.sql2err[lookup] = wantErr
 		err := reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false)
@@ -3760,8 +3555,7 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 	})
 
 	t.Run("referenced table is skipped", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[lookup] = newMrsForRestoreStringRows(
 			[]string{"db_name", "table_name"}, [][]interface{}{{"child_db", "child_table"}})
 		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false))
@@ -3773,8 +3567,7 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 	})
 
 	t.Run("healthy lookup continues restore", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[lookup] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false))
 		require.Equal(t, lookup, bh.executedSQLs[0])
@@ -3789,8 +3582,7 @@ func TestTenantRestoreSnapshotLookup(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), tenant.GetTenantID())
 	const local = "select * from mo_catalog.mo_snapshots where sname = 'snap'"
 	const managed = local + " and level = 'account' and obj_id = 42 and account_name = 'protected_a' and kind != 'branch' and sname not like 'ccpr_%'"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[local] = newMrsForSqlForShowDatabases(nil)
 	bh.sql2result[managed] = newMrsForSnapshotRecord("1", "snap", 100, "account", "protected_a", "", "", 42)
 

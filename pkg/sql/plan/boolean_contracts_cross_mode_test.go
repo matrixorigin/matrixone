@@ -168,10 +168,7 @@ func TestNativeModeDDLBooleanParity(t *testing.T) {
 // session, so a native-mode session cannot rebind or execute the catalog
 // copy; the protocol dimension stays insufficient at the same binary version.
 func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
-	jsonColumn := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_json)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	jsonColumn := GetColExpr(plan.Type{Id: int32(types.T_json)}, 0, 0)
 	cased, err := BindFuncExprImplByPlanExpr(context.Background(), "case", []*plan.Expr{
 		jsonColumn,
 		MakePlan2Int64ConstExprWithType(1),
@@ -192,10 +189,7 @@ func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
 
 	// A plain numeric expression never carries the contracts and stays
 	// consumable in both session modes.
-	numeric := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	numeric := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)
 	numericIf, err := BindFuncExprImplByPlanExpr(context.Background(), "if", []*plan.Expr{
 		numeric,
 		MakePlan2Int64ConstExprWithType(1),
@@ -207,10 +201,7 @@ func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), nativeProc, nil))
 
 	// The ENUM storage-truth cast is covered by the same contract surface.
-	enumStorage := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "low,mid,high"},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	enumStorage := GetColExpr(plan.Type{Id: int32(types.T_enum), Enumvalues: "low,mid,high"}, 0, 0)
 	enumCast, err := makePlan2CastExpr(context.Background(), enumStorage, plan.Type{Id: int32(types.T_bool)})
 	require.NoError(t, err)
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), mysqlProc, enumCast))
@@ -224,10 +215,7 @@ func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
 	// evaluate them identically in every receiver and session mode, so they
 	// stay consumable in BOTH session modes - a native refusal here would lock
 	// native sessions out of SET persisted definitions base already serves.
-	setStorage := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_uint64), Enumvalues: "'a','b'"},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	setStorage := GetColExpr(plan.Type{Id: int32(types.T_uint64), Enumvalues: "'a','b'"}, 0, 0)
 	setIf, err := BindFuncExprImplByPlanExpr(context.Background(), "if", []*plan.Expr{
 		setStorage,
 		MakePlan2Int64ConstExprWithType(1),

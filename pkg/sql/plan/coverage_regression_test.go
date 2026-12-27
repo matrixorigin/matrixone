@@ -36,18 +36,10 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*planpb.Expr{
-		{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "="},
-					Args: []*planpb.Expr{
-						{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-						makePlan2StringConstExprWithType("n2"),
-					},
-				},
-			},
-		},
+		planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+			{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		}),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
@@ -96,21 +88,13 @@ func TestApplyIndicesForSortUsingIvfflat_DistancePredicateOwnership(t *testing.T
 			vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, tc.mode, 0, 2)
 			setIvfIncludeModeTestPagination(vecCtx, 2, 1)
 			scanNode.FilterList = []*planpb.Expr{
-				{
-					Typ: planpb.Type{Id: int32(types.T_bool)},
-					Expr: &planpb.Expr_F{
-						F: &planpb.Function{
-							Func: &planpb.ObjectRef{ObjName: "<="},
-							Args: []*planpb.Expr{
-								{
-									Typ:  planpb.Type{Id: int32(types.T_float64)},
-									Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
-								},
-								MakePlan2Float64ConstExprWithType(0.5),
-							},
-						},
+				planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "<="}, []*planpb.Expr{
+					{
+						Typ:  planpb.Type{Id: int32(types.T_float64)},
+						Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
 					},
-				},
+					MakePlan2Float64ConstExprWithType(0.5),
+				}),
 			}
 
 			if tc.mode != "post" {
@@ -153,13 +137,11 @@ func TestApplyIndicesForSortUsingIvfflat_FallsBackOnResidualDistancePredicate(t 
 				Typ:  planpb.Type{Id: int32(types.T_float64)},
 				Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
 			}
-			scanNode.FilterList = []*planpb.Expr{{
-				Typ: planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "between"},
-					Args: []*planpb.Expr{distance, MakePlan2Float64ConstExprWithType(489.5), MakePlan2Float64ConstExprWithType(501.5)},
-				}},
-			}}
+			scanNode.FilterList = []*planpb.Expr{planpb.NewFunctionExpr(
+				planpb.Type{Id: int32(types.T_bool)},
+				&planpb.ObjectRef{ObjName: "between"},
+				[]*planpb.Expr{distance, MakePlan2Float64ConstExprWithType(489.5), MakePlan2Float64ConstExprWithType(501.5)},
+			)}
 			original := DeepCopyExprList(scanNode.FilterList)
 
 			root, err := builder.applyIndicesForSortUsingIvfflat(

@@ -66,12 +66,10 @@ func TestBitUnaryTildeUsesUnsigned64Domain(t *testing.T) {
 			require.Equal(t, types.T_uint64, bound.GetReturnType().Oid)
 			assertBitwiseExecFactory(t, bound)
 
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(test.typ, test.input, nil)},
+			checkFunction(t, proc, operatorUnaryTilde[uint64],
 				NewFunctionTestResult(types.T_uint64.ToType(), false, test.result, nil),
-				operatorUnaryTilde[uint64])
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(test.typ, test.input, nil),
+			)
 		})
 	}
 }
@@ -151,15 +149,11 @@ func TestIntegerDivBitPreservesFullUnsignedRange(t *testing.T) {
 func TestIntegerDivBitSignedDivisorAndMinInt64(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	bit64 := types.New(types.T_bit, 64, 0)
-	tc1 := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(bit64, []uint64{0, 1, 1}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -2, math.MinInt64}, nil),
-		},
+	checkFunction(t, proc, integerDivFn,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 0, 0}, nil),
-		integerDivFn)
-	ok, info := tc1.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(bit64, []uint64{0, 1, 1}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -2, math.MinInt64}, nil),
+	)
 
 	tc2 := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
@@ -179,16 +173,11 @@ func TestIntegerDivBitNullConstantAndMaskedRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	bit64 := types.New(types.T_bit, 64, 0)
 	t.Run("constant divisor and null propagation", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(bit64, []uint64{uint64(1) << 63, 0}, []bool{false, true}),
-				NewFunctionTestConstInput(types.T_uint64.ToType(), []uint64{1}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{uint64(1) << 63, 0}, []bool{false, true}),
-			integerDivFn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, integerDivFn,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{uint64(1) << 63, 0}, []bool{false, true}),
+			NewFunctionTestInput(bit64, []uint64{uint64(1) << 63, 0}, []bool{false, true}),
+			NewFunctionTestConstInput(types.T_uint64.ToType(), []uint64{1}, nil),
+		)
 	})
 
 }
@@ -242,16 +231,11 @@ func TestIntegerDivBitUnsignedZeroAndMaskedRows(t *testing.T) {
 	})
 
 	t.Run("null suppresses zero divisor", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(bit64, []uint64{0, 4}, []bool{true, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, 2}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0, 2}, []bool{true, false}),
-			integerDivFn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, integerDivFn,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 2}, []bool{true, false}),
+			NewFunctionTestInput(bit64, []uint64{0, 4}, []bool{true, false}),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, 2}, nil),
+		)
 	})
 
 }

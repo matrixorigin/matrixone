@@ -70,10 +70,10 @@ func TestFieldIntegerRepresentations(t *testing.T) {
 		NewFunctionTestInput(types.T_uint32.ToType(), []uint32{^uint32(0), 1, 8}, nil),
 		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
 	}
-	fc := NewFunctionTestCase(proc, inputs,
-		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 7, 0}, nil), FieldInteger)
-	ok, info := fc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, FieldInteger,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 7, 0}, nil),
+		inputs...,
+	)
 }
 
 func TestFieldDecimalScalesAndNulls(t *testing.T) {

@@ -6898,26 +6898,10 @@ func (builder *QueryBuilder) applyIndicesForJoins(nodeID int32, node *plan.Node,
 		recalcStatsByRuntimeFilter(builder.qry.Nodes[idxTableNodeID], node, builder)
 	}
 
-	pkExpr := &plan.Expr{
-		Typ: leftChild.TableDef.Cols[pkIdx].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: leftChild.BindingTags[0],
-				ColPos: pkIdx,
-			},
-		},
-	}
+	pkExpr := GetColExpr(leftChild.TableDef.Cols[pkIdx].Typ, leftChild.BindingTags[0], pkIdx)
 	pkJoinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 		pkExpr,
-		{
-			Typ: pkExpr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: idxTag,
-					ColPos: 1,
-				},
-			},
-		},
+		GetColExpr(pkExpr.Typ, idxTag, 1),
 	})
 
 	idxJoinNodeID := builder.appendNode(&plan.Node{
@@ -7100,43 +7084,19 @@ func (builder *QueryBuilder) findJoinIndexCandidate(
 			var componentProbeExprs []*plan.Expr
 			if numParts == 1 {
 				condition := onList[condIdx[0].exprIdx].GetF()
-				rfBuildExpr = &plan.Expr{
-					Typ: condition.Args[1].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: -1,
-							ColPos: int32(condIdx[0].hashSlot),
-						},
-					},
-				}
+				rfBuildExpr = GetColExpr(condition.Args[1].Typ, -1, int32(condIdx[0].hashSlot))
 			} else {
 				serialArgs := make([]*plan.Expr, len(condIdx))
 				componentProbeExprs = make([]*plan.Expr, len(condIdx))
 				for i := range condIdx {
 					componentProbeExprs[i] =
 						onList[condIdx[i].exprIdx].GetF().Args[0]
-					serialArgs[i] = &plan.Expr{
-						Typ: onList[condIdx[i].exprIdx].GetF().Args[1].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: -1,
-								ColPos: int32(condIdx[i].hashSlot),
-							},
-						},
-					}
+					serialArgs[i] = GetColExpr(onList[condIdx[i].exprIdx].GetF().Args[1].Typ, -1, int32(condIdx[i].hashSlot))
 				}
 				rfBuildExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), serialArgs)
 			}
 
-			probeExpr := &plan.Expr{
-				Typ: idxTableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxTag,
-						ColPos: 0,
-					},
-				},
-			}
+			probeExpr := GetColExpr(idxTableDef.Cols[0].Typ, idxTag, 0)
 			var nodeProbeRuntimeFilter, nodeBuildRuntimeFilter *plan.RuntimeFilterSpec
 			var hasRuntimeFilter bool
 			if len(componentProbeExprs) == 0 {

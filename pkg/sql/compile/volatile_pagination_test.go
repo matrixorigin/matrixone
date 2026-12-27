@@ -26,22 +26,12 @@ import (
 )
 
 func volatilePaginationTestExpr() *plan.Expr {
-	name := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "s"},
-		}},
-	}
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_uint64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				Obj:     function.EncodeOverloadID(function.NEXTVAL, 0),
-				ObjName: "nextval",
-			},
-			Args: []*plan.Expr{name},
-		}},
-	}
+	name := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "s"}})
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_uint64)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(function.NEXTVAL, 0), ObjName: "nextval"},
+		[]*plan.Expr{name},
+	)
 }
 
 func paginationOperatorCounts(scopes []*Scope) map[vm.OpType]int {

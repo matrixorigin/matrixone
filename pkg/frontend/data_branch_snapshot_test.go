@@ -67,8 +67,7 @@ func TestCreateBranchProtectSnapshotQuotesSingleValuesRow(t *testing.T) {
 		srcTableID:     7,
 		dstTableID:     8,
 	}
-	backgroundExec := &backgroundExecTest{}
-	backgroundExec.init()
+	backgroundExec := newBackgroundExecTest()
 	capture := &branchSnapshotSQLCapture{backgroundExecTest: backgroundExec}
 
 	ctx := defines.AttachAccountId(context.Background(), receipt.srcAccount)
@@ -112,8 +111,7 @@ func TestCreateBranchProtectSnapshotBatchPreservesRows(t *testing.T) {
 	}
 	// Restore receipts without identities must not become protect snapshots.
 	receipts = append(receipts, nil, &cloneReceipt{}, &cloneReceipt{dstTableID: 99})
-	background := &backgroundExecTest{}
-	background.init()
+	background := newBackgroundExecTest()
 	capture := &branchSnapshotSQLCapture{backgroundExecTest: background}
 	require.NoError(t, createBranchProtectSnapshot(defines.AttachAccountId(t.Context(), 42), nil, capture, receipts...))
 	var got [][]string
@@ -145,8 +143,7 @@ func TestCreateBranchProtectSnapshotBatchPreservesRows(t *testing.T) {
 func TestCreateBranchProtectSnapshotFailure(t *testing.T) {
 	for _, mode := range []string{"insert error", "account lookup error", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
-			background := &backgroundExecTest{}
-			background.init()
+			background := newBackgroundExecTest()
 			receipt := cloneReceipt{srcAccount: 42, srcAccountName: "source", srcDb: "d", srcTbl: "t", srcTableID: 7, dstTableID: 8}
 			ctx, cancel := context.WithCancel(defines.AttachAccountId(t.Context(), 42))
 			defer cancel()
@@ -235,8 +232,7 @@ func registerEmptyHistoricalLineageResults(bh *backgroundExecTest) {
 func newHistoricalLineageBackgroundExec(
 	metadataRows, edgeRows, snapshotRows, pitrRows [][]interface{},
 ) *backgroundExecTest {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[historicalAlterLineageMetadataSQL()] = historicalLineageTestResult(metadataRows, 6)
 	bh.sql2result[historicalAlterLineageEdgeSQL()] = historicalLineageTestResult(edgeRows, 6)
 	bh.sql2result[historicalSnapshotSourceSQL()] = historicalLineageTestResult(snapshotRows, 6)
@@ -357,21 +353,12 @@ func TestDoDropSnapshotRollsBackCompactionFailure(t *testing.T) {
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
+	pu := newTestParameterUnit()
 	setPu("", pu)
 	ctx := context.WithValue(context.Background(), config.ParameterUnitKey, pu)
 	rm, _ := NewRoutineManager(ctx, "")
 	ses.rm = rm
-	ses.SetTenantInfo(&TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	})
+	ses.SetTenantInfo(GetBackgroundTenant())
 
 	stmt := &tree.DropSnapShot{Name: tree.Identifier("snapshot_test")}
 	checkSQL, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")

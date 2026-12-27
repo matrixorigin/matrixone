@@ -33,12 +33,7 @@ import (
 )
 
 func loopJoinIssueColumn(typ types.Type, rel, col int) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: int32(rel), ColPos: int32(col),
-		}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, int32(rel), int32(col), "")
 }
 
 func loopJoinIssuePredicate(
@@ -78,10 +73,7 @@ func TestLoopJoinConditionStagesOnlyReferencedProbeColumns(t *testing.T) {
 		{
 			name: "constant without probe references",
 			condition: func(testing.TB) *plan.Expr {
-				return &plan.Expr{
-					Typ:  plan.Type{Id: int32(types.T_bool)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}},
-				}
+				return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}})
 			},
 			expected: make([]int, 4),
 		},

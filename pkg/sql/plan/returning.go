@@ -353,14 +353,7 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 			return moerr.NewInternalErrorf(builder.GetContext(), "DML RETURNING cannot locate final image column %s", col.Name)
 		}
 		visibleCols = append(visibleCols, &planpb.ColDef{Name: col.Name, Typ: col.Typ})
-		scanProjects = append(scanProjects, &planpb.Expr{
-			Typ: col.Typ,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: sourceSink.BindingTags[0],
-				ColPos: pos,
-				Name:   col.Name,
-			}},
-		})
+		scanProjects = append(scanProjects, planpb.NewColExpr(col.Typ, sourceSink.BindingTags[0], pos, col.Name))
 	}
 	returningFilterProjectPos := int32(-1)
 	if builder.returningFilterPos >= 0 {
@@ -368,13 +361,10 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 			return moerr.NewInternalError(builder.GetContext(), "DML RETURNING selector is unavailable")
 		}
 		returningFilterProjectPos = int32(len(scanProjects))
-		scanProjects = append(scanProjects, &planpb.Expr{
-			Typ: sourceSink.ProjectList[builder.returningFilterPos].Typ,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: sourceSink.BindingTags[0],
-				ColPos: builder.returningFilterPos,
-			}},
-		})
+		scanProjects = append(
+			scanProjects,
+			GetColExpr(sourceSink.ProjectList[builder.returningFilterPos].Typ, sourceSink.BindingTags[0], builder.returningFilterPos),
+		)
 	}
 	scanID := builder.appendNode(&planpb.Node{
 		NodeType:    planpb.Node_SINK_SCAN,
@@ -399,15 +389,9 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 	returningInputID := scanID
 	if returningFilterProjectPos >= 0 {
 		returningInputID = builder.appendNode(&planpb.Node{
-			NodeType: planpb.Node_FILTER,
-			Children: []int32{scanID},
-			FilterList: []*planpb.Expr{{
-				Typ: sourceSink.ProjectList[builder.returningFilterPos].Typ,
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: scanTag,
-					ColPos: returningFilterProjectPos,
-				}},
-			}},
+			NodeType:   planpb.Node_FILTER,
+			Children:   []int32{scanID},
+			FilterList: []*planpb.Expr{GetColExpr(sourceSink.ProjectList[builder.returningFilterPos].Typ, scanTag, returningFilterProjectPos)},
 		}, returnCtx)
 	}
 	binding := returnCtx.bindings[0]

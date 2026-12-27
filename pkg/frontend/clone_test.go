@@ -417,8 +417,7 @@ func TestLockNamedDataBranchCloneSnapshot(t *testing.T) {
 	))
 
 	t.Run("matching snapshot is locked", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sourceCtx := defines.AttachAccountId(ctx, 47)
 		bh.sql2result[lockSQL] = newMrsForSnapshotRecord(
 			"id", "snap", 42, "table", "acc", "db", "tbl", 7,
@@ -441,8 +440,7 @@ func TestLockNamedDataBranchCloneSnapshot(t *testing.T) {
 		)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[lockSQL] = tc.record
 			err := lockNamedDataBranchCloneSnapshot(ctx, bh, snapshot)
 			require.Error(t, err)

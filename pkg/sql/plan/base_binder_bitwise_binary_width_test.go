@@ -55,13 +55,7 @@ func TestBindBitwiseAggregateSubstringBinaryWidth(t *testing.T) {
 				{name: "two args still oversized", start: 1, wantWidth: 512, wantError: true},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					sourceExpr := &planpb.Expr{
-						Typ: makePlan2Type(&source.typ),
-						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-							RelPos: 0,
-							ColPos: 0,
-						}},
-					}
+					sourceExpr := GetColExpr(makePlan2Type(&source.typ), 0, 0)
 					args := []*planpb.Expr{sourceExpr, makePlan2Int64ConstExprWithType(test.start)}
 					if test.hasLength {
 						args = append(args, makePlan2Int64ConstExprWithType(test.length))
@@ -145,13 +139,7 @@ func TestBinarySubstringBoundHelpers(t *testing.T) {
 func TestRefineBinarySubstringReturnTypeConservativeCases(t *testing.T) {
 	varbinaryType := types.NewWithCharset(types.T_varbinary, 512, 0, types.CharsetBinary)
 	sourceExpr := func(typ types.Type) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: makePlan2Type(&typ),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			}},
-		}
+		return GetColExpr(makePlan2Type(&typ), 0, 0)
 	}
 	newReturnType := func() types.Type {
 		return types.NewWithCharset(types.T_varbinary, 512, 0, types.CharsetBinary)
@@ -205,10 +193,7 @@ func TestRefineBinarySubstringReturnTypeConservativeCases(t *testing.T) {
 func TestRefineCharacterSubstringAndLeftRightBoundedWidths(t *testing.T) {
 	textType := types.New(types.T_varchar, 512, 0)
 	source := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&textType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-		}
+		return GetColExpr(makePlan2Type(&textType), 0, 0)
 	}
 	returnType := func() types.Type { return types.New(types.T_varchar, 512, 0) }
 
@@ -236,10 +221,7 @@ func TestRefineCharacterSubstringAndLeftRightBoundedWidths(t *testing.T) {
 
 	binaryType := types.NewWithCharset(types.T_varbinary, 512, 0, types.CharsetBinary)
 	binarySource := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&binaryType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-		}
+		return GetColExpr(makePlan2Type(&binaryType), 0, 0)
 	}
 	for _, name := range []string{"left", "right"} {
 		result := returnType()
@@ -374,13 +356,7 @@ func TestRefineStringSliceRequiresBinaryRuntimeDomain(t *testing.T) {
 			tag2NodeID: map[int32]int32{7: 0},
 		}
 		binder := &baseBinder{builder: builder}
-		derived := &planpb.Expr{
-			Typ: makePlan2Type(&varbinaryType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 7,
-				ColPos: 0,
-			}},
-		}
+		derived := GetColExpr(makePlan2Type(&varbinaryType), 7, 0)
 		binder.annotateStringDomainSources([]*planpb.Expr{derived})
 		require.NotNil(t, derived.GetPreparedNumeric().GetStringDomainSource())
 		expr := bind(t, "left", derived)
@@ -422,9 +398,7 @@ func TestCastStringDomainMatchesResultType(t *testing.T) {
 	} {
 		t.Run(target.Oid.String(), func(t *testing.T) {
 			sourceType := types.T_int32.ToType()
-			source := &planpb.Expr{Typ: makePlan2Type(&sourceType), Expr: &planpb.Expr_Col{
-				Col: &planpb.ColRef{RelPos: 1, ColPos: 0},
-			}}
+			source := GetColExpr(makePlan2Type(&sourceType), 1, 0)
 			cast, err := appendCastBeforeExpr(context.Background(), source, makePlan2Type(&target))
 			require.NoError(t, err)
 			var want uint8
@@ -443,13 +417,7 @@ func TestCastStringDomainMatchesResultType(t *testing.T) {
 func TestStringDomainSourceWitnessStaysBounded(t *testing.T) {
 	source := makePlan2VarBinaryConstExprWithType("x")
 	for i := 0; i < 64; i++ {
-		source = &planpb.Expr{
-			Typ: source.Typ,
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "derived_string"},
-				Args: []*planpb.Expr{source},
-			}},
-		}
+		source = planpb.NewFunctionExpr(source.Typ, &planpb.ObjectRef{ObjName: "derived_string"}, []*planpb.Expr{source})
 	}
 
 	witness := stringDomainSourceWitness(
@@ -476,13 +444,11 @@ func TestStringDomainSourceWitnessStaysBounded(t *testing.T) {
 		}
 	}
 	binaryType := types.T_varbinary.ToType()
-	mixed := &planpb.Expr{
-		Typ: makePlan2Type(&binaryType),
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "if"},
-			Args: []*planpb.Expr{param(0), param(1), param(2)},
-		}},
-	}
+	mixed := planpb.NewFunctionExpr(
+		makePlan2Type(&binaryType),
+		&planpb.ObjectRef{ObjName: "if"},
+		[]*planpb.Expr{param(0), param(1), param(2)},
+	)
 	mixedWitness := stringDomainSourceWitness(
 		mixed, possibleStringDomainText|possibleStringDomainBinary)
 	require.Equal(t, []int32{1, 2}, []int32{
@@ -497,13 +463,7 @@ func TestStringDomainSourceWitnessStaysBounded(t *testing.T) {
 func TestRefineCharacterStringReturnTypesUseFormattedNumericBounds(t *testing.T) {
 	ctx := context.Background()
 	decimalType := types.New(types.T_decimal64, 5, 2)
-	source := &planpb.Expr{
-		Typ: makePlan2Type(&decimalType),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	source := GetColExpr(makePlan2Type(&decimalType), 0, 0)
 
 	for _, name := range []string{"substring"} {
 		t.Run(name, func(t *testing.T) {
@@ -527,13 +487,7 @@ func TestRefineCharacterStringReturnTypesUseFormattedNumericBounds(t *testing.T)
 func TestBindPublicFunctionResultContracts(t *testing.T) {
 	ctx := context.Background()
 	sourceExpr := func(typ types.Type) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: makePlan2Type(&typ),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			}},
-		}
+		return GetColExpr(makePlan2Type(&typ), 0, 0)
 	}
 	length := makePlan2Int64ConstExprWithType(7)
 
@@ -574,13 +528,7 @@ func TestBindPublicFunctionResultContracts(t *testing.T) {
 func TestBindBitwiseAggregatePreservesBlobSubstringType(t *testing.T) {
 	ctx := context.Background()
 	sourceType := types.T_blob.ToType()
-	sourceExpr := &planpb.Expr{
-		Typ: makePlan2Type(&sourceType),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	sourceExpr := GetColExpr(makePlan2Type(&sourceType), 0, 0)
 
 	substring, err := BindFuncExprImplByPlanExpr(ctx, "substring", []*planpb.Expr{
 		sourceExpr,

@@ -418,8 +418,7 @@ func TestExecuteIcebergUnregisterAccessCallDoesNotReturnCommittedResultWhenCommi
 
 func TestExecuteIcebergUnregisterAccessCallKeepsPrincipalForRemainingScope(t *testing.T) {
 	ctx := context.Background()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	catalogSQL := icebergsql.GetCatalogByNameSQL(9, "tiera") + " for update"
 	clusterCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'cluster' and account_id = 0 and catalog_id = 7"
 	accountCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'account' and account_id = 9 and catalog_id = 7"

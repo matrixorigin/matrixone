@@ -44,10 +44,7 @@ func TestGuardTargetLocalExprPreservesYear(t *testing.T) {
 	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true, proc), false, false)
 	column := func(pos int32, typ types.T) *planpb.Expr {
 		colType := typ.ToType()
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&colType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: pos}},
-		}
+		return GetColExpr(makePlan2Type(&colType), 0, pos)
 	}
 	guarded, err := builder.guardTargetLocalExpr(
 		column(0, types.T_bool), column(1, types.T_year), column(2, types.T_year))
@@ -1442,12 +1439,7 @@ func TestBindUpdateParentForeignKeySafetyGates(t *testing.T) {
 		}))
 		require.GreaterOrEqual(t, deptnoPos, int32(0))
 		checkExpr, err := BindFuncExprImplByPlanExpr(t.Context(), ">", []*planpb.Expr{
-			{
-				Typ: emp.Cols[deptnoPos].Typ,
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: 0, ColPos: deptnoPos,
-				}},
-			},
+			GetColExpr(emp.Cols[deptnoPos].Typ, 0, deptnoPos),
 			MakePlan2Int64ConstExprWithType(0),
 		})
 		require.NoError(t, err)

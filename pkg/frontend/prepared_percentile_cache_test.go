@@ -72,6 +72,6 @@ func TestPreparedPercentileDisablesMixedRuntimeSpecializationCache(t *testing.T)
 		require.NotNil(t, p)
 		require.True(t, prepared.hasPercentileParams)
 		require.Nil(t, comp, "a value-bound percentile must not reuse a compile")
-		require.Nil(t, cw.runtimeCacheTarget, "mixed ABS specialization must not admit the percentile compile")
+		require.Nil(t, cw.pendingRuntime.owner, "mixed ABS specialization must not admit the percentile compile")
 	}
 }

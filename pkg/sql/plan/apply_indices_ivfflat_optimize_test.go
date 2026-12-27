@@ -164,12 +164,7 @@ func TestApplyIndicesForProjectPreparedIvfIndexOnlyKeepsCatalogDependencies(t *t
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{ObjName: "l2_distance"},
 			Args: []*plan.Expr{
-				{
-					Typ: vectorType,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: scanTag, ColPos: 1, Name: "v",
-					}},
-				},
+				plan.NewColExpr(vectorType, scanTag, 1, "v"),
 				{
 					Typ: vectorType,
 					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
@@ -190,14 +185,9 @@ func TestApplyIndicesForProjectPreparedIvfIndexOnlyKeepsCatalogDependencies(t *t
 		RankOption: &plan.RankOption{Mode: "pre"},
 	}, ctx)
 	projectNodeID := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_PROJECT,
-		Children: []int32{sortNodeID},
-		ProjectList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: scanTag, ColPos: 0, Name: "id",
-			}},
-		}},
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{sortNodeID},
+		ProjectList: []*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, scanTag, 0, "id")},
 	}, ctx)
 	builder.qry.Steps = []int32{projectNodeID}
 
@@ -453,14 +443,8 @@ func TestApplyIndicesForSortUsingIvfflat_OuterScanSecondaryIndexJoinNotApplied(t
 					F: &plan.Function{
 						Func: &plan.ObjectRef{ObjName: "="},
 						Args: []*plan.Expr{
-							{
-								Typ:  plan.Type{Id: int32(types.T_int32)},
-								Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: "status"}},
-							},
-							{
-								Typ:  plan.Type{Id: int32(types.T_int32)},
-								Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1}}},
-							},
+							plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 1, "status"),
+							plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1}}),
 						},
 					},
 				},
@@ -619,10 +603,7 @@ func TestApplyIndicesForSortUsingIvfflat_OuterScanIndexOnlyUsesOptimizedPk(t *te
 					F: &plan.Function{
 						Func: &plan.ObjectRef{ObjName: "="},
 						Args: []*plan.Expr{
-							{
-								Typ:  plan.Type{Id: int32(types.T_int64)},
-								Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: "file_id"}},
-							},
+							plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 1, "file_id"),
 							makePlan2Int64ConstExprWithType(1),
 						},
 					},
@@ -798,14 +779,7 @@ func TestStabilizeExactVectorSort_GuardBranches(t *testing.T) {
 	projectNode := &plan.Node{
 		NodeType: plan.Node_PROJECT,
 		ProjectList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 1,
-					ColPos: 0,
-					Name:   "other",
-				}},
-			},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0, "other"),
 		},
 	}
 	builder.qry.Nodes = []*plan.Node{projectNode}
@@ -833,14 +807,7 @@ func TestResolveProjectedVectorSortTiebreak_GuardBranches(t *testing.T) {
 		Children:    []int32{0},
 		BindingTags: []int32{10},
 		ProjectList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_array_float32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 10,
-					ColPos: 0,
-					Name:   "vec",
-				}},
-			},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_array_float32)}, 10, 0, "vec"),
 		},
 	}
 	assert.Nil(t, builder.resolveProjectedVectorSortTiebreak(projectNode, plan.Type{Id: int32(types.T_int64)}, "id"))
@@ -871,26 +838,10 @@ func newExactVectorFallbackApplyIndicesCase(t *testing.T, sortFlag plan.OrderByS
 		BindingTags: []int32{scanTag},
 	}, ctx)
 
-	distExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_float32)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "l2_distance"},
-			Args: []*plan.Expr{
-				{
-					Typ: vecTyp,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: scanTag,
-						ColPos: 1,
-						Name:   "vec",
-					}},
-				},
-				{
-					Typ:  vecTyp,
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[0,0,0]"}}},
-				},
-			},
-		}},
-	}
+	distExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float32)}, &ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+		plan.NewColExpr(vecTyp, scanTag, 1, "vec"),
+		plan.NewLiteralExpr(vecTyp, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[0,0,0]"}}),
+	})
 
 	sortNodeID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_SORT,
@@ -899,10 +850,7 @@ func newExactVectorFallbackApplyIndicesCase(t *testing.T, sortFlag plan.OrderByS
 			Expr: distExpr,
 			Flag: sortFlag,
 		}},
-		Limit: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_uint64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}},
-		},
+		Limit:      plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}),
 		RankOption: rankOption,
 	}, ctx)
 
@@ -910,14 +858,7 @@ func newExactVectorFallbackApplyIndicesCase(t *testing.T, sortFlag plan.OrderByS
 		NodeType: plan.Node_PROJECT,
 		Children: []int32{sortNodeID},
 		ProjectList: []*plan.Expr{
-			{
-				Typ: tableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: scanTag,
-					ColPos: 0,
-					Name:   "id",
-				}},
-			},
+			plan.NewColExpr(tableDef.Cols[0].Typ, scanTag, 0, "id"),
 		},
 	}, ctx)
 
@@ -949,26 +890,10 @@ func newProjectedExactVectorFallbackApplyIndicesCase(t *testing.T) (*QueryBuilde
 		BindingTags: []int32{scanTag},
 	}, ctx)
 
-	distExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_float32)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "l2_distance"},
-			Args: []*plan.Expr{
-				{
-					Typ: vecTyp,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: scanTag,
-						ColPos: 1,
-						Name:   "vec",
-					}},
-				},
-				{
-					Typ:  vecTyp,
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[0,0,0]"}}},
-				},
-			},
-		}},
-	}
+	distExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float32)}, &ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+		plan.NewColExpr(vecTyp, scanTag, 1, "vec"),
+		plan.NewLiteralExpr(vecTyp, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[0,0,0]"}}),
+	})
 
 	childTag := builder.genNewBindTag()
 	childProjectID := builder.appendNode(&plan.Node{
@@ -976,14 +901,7 @@ func newProjectedExactVectorFallbackApplyIndicesCase(t *testing.T) (*QueryBuilde
 		Children:    []int32{scanNodeID},
 		BindingTags: []int32{childTag},
 		ProjectList: []*plan.Expr{
-			{
-				Typ: tableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: scanTag,
-					ColPos: 0,
-					Name:   "id",
-				}},
-			},
+			plan.NewColExpr(tableDef.Cols[0].Typ, scanTag, 0, "id"),
 			distExpr,
 		},
 	}, ctx)
@@ -992,20 +910,10 @@ func newProjectedExactVectorFallbackApplyIndicesCase(t *testing.T) (*QueryBuilde
 		NodeType: plan.Node_SORT,
 		Children: []int32{childProjectID},
 		OrderBy: []*plan.OrderBySpec{{
-			Expr: &plan.Expr{
-				Typ: distExpr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: childTag,
-					ColPos: 1,
-					Name:   "dist",
-				}},
-			},
+			Expr: plan.NewColExpr(distExpr.Typ, childTag, 1, "dist"),
 			Flag: 0,
 		}},
-		Limit: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_uint64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}},
-		},
+		Limit:      plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}),
 		RankOption: &plan.RankOption{Mode: "force"},
 	}, ctx)
 
@@ -1013,14 +921,7 @@ func newProjectedExactVectorFallbackApplyIndicesCase(t *testing.T) (*QueryBuilde
 		NodeType: plan.Node_PROJECT,
 		Children: []int32{sortNodeID},
 		ProjectList: []*plan.Expr{
-			{
-				Typ: distExpr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: childTag,
-					ColPos: 1,
-					Name:   "dist",
-				}},
-			},
+			plan.NewColExpr(distExpr.Typ, childTag, 1, "dist"),
 		},
 	}, ctx)
 
@@ -1053,26 +954,10 @@ func newProjectedHiddenPkExactVectorFallbackApplyIndicesCase(t *testing.T) (*Que
 		BindingTags: []int32{scanTag},
 	}, ctx)
 
-	distExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_float32)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "l2_distance"},
-			Args: []*plan.Expr{
-				{
-					Typ: vecTyp,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: scanTag,
-						ColPos: 2,
-						Name:   "vec",
-					}},
-				},
-				{
-					Typ:  vecTyp,
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[0,0,0]"}}},
-				},
-			},
-		}},
-	}
+	distExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float32)}, &ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+		plan.NewColExpr(vecTyp, scanTag, 2, "vec"),
+		plan.NewLiteralExpr(vecTyp, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[0,0,0]"}}),
+	})
 
 	childTag := builder.genNewBindTag()
 	childProjectID := builder.appendNode(&plan.Node{
@@ -1080,14 +965,7 @@ func newProjectedHiddenPkExactVectorFallbackApplyIndicesCase(t *testing.T) (*Que
 		Children:    []int32{scanNodeID},
 		BindingTags: []int32{childTag},
 		ProjectList: []*plan.Expr{
-			{
-				Typ: tableDef.Cols[1].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: scanTag,
-					ColPos: 1,
-					Name:   "file_id",
-				}},
-			},
+			plan.NewColExpr(tableDef.Cols[1].Typ, scanTag, 1, "file_id"),
 			distExpr,
 		},
 	}, ctx)
@@ -1096,20 +974,10 @@ func newProjectedHiddenPkExactVectorFallbackApplyIndicesCase(t *testing.T) (*Que
 		NodeType: plan.Node_SORT,
 		Children: []int32{childProjectID},
 		OrderBy: []*plan.OrderBySpec{{
-			Expr: &plan.Expr{
-				Typ: distExpr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: childTag,
-					ColPos: 1,
-					Name:   "dist",
-				}},
-			},
+			Expr: plan.NewColExpr(distExpr.Typ, childTag, 1, "dist"),
 			Flag: 0,
 		}},
-		Limit: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_uint64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}},
-		},
+		Limit:      plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}),
 		RankOption: &plan.RankOption{Mode: "force"},
 	}, ctx)
 
@@ -1117,14 +985,7 @@ func newProjectedHiddenPkExactVectorFallbackApplyIndicesCase(t *testing.T) (*Que
 		NodeType: plan.Node_PROJECT,
 		Children: []int32{sortNodeID},
 		ProjectList: []*plan.Expr{
-			{
-				Typ: tableDef.Cols[1].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: childTag,
-					ColPos: 0,
-					Name:   "file_id",
-				}},
-			},
+			plan.NewColExpr(tableDef.Cols[1].Typ, childTag, 0, "file_id"),
 		},
 	}, ctx)
 

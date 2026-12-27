@@ -42,12 +42,7 @@ func TestReplaceFoldExprPreservesCastTargetMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			column := &planpb.Expr{
-				Typ: makePlan2Type(&tc.source),
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					Name: "v", ColPos: 0,
-				}},
-			}
+			column := planpb.NewColExpr(makePlan2Type(&tc.source), 0, 0, "v")
 			var left, cast, right *planpb.Expr
 			var err error
 			if tc.ordinary {
@@ -145,12 +140,7 @@ func TestReplaceFoldExprStillFoldsWholeConstantCast(t *testing.T) {
 	require.True(t, canFold, "the type marker must not make a constant CAST non-foldable")
 	require.Empty(t, executors)
 
-	column := &planpb.Expr{
-		Typ: makePlan2Type(&target),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			Name: "v", ColPos: 0,
-		}},
-	}
+	column := planpb.NewColExpr(makePlan2Type(&target), 0, 0, "v")
 	filter, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*planpb.Expr{column, cast})
 	require.NoError(t, err)
 	canFold, err = ReplaceFoldExpr(proc, filter, &executors)

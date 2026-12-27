@@ -436,8 +436,7 @@ func TestSubscriptionMetadataEnumerationObservesCancellation(t *testing.T) {
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, metas)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	visible, err := getVisibleSubscriptionMetadata(ctx, bh, []*pbplan.SubscriptionMeta{{
 		SubName: "sub_db",
 	}}, defines.MORPCVersion41)
@@ -481,8 +480,7 @@ func TestActiveSubscriptionMetadataCandidatesAreBoundedAtCatalogQuery(t *testing
 				test.maxCandidates+1,
 			)
 			candidates := subscriptionCandidateResult(test.rowCount, test.modernCatalog)
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[columnCheckSQL] = columnExists
 			bh.sql2result[candidateSQL] = candidates
 
@@ -574,8 +572,7 @@ func TestLegacySubscriptionMetadataResolvesPublisherAccountAtCatalogBoundary(t *
 		" and sub_account_id = 7 and status = 0 and sub_name is not null and sub_name <> '' limit 2"
 	lookupSQL := subscriptionPublisherAccountLookupSQL([]string{"publisher"})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[columnCheckSQL] = &MysqlResultSet{}
 	bh.sql2result[candidateSQL] = subscriptionCandidateResult(1, false)
 	bh.sql2result[lookupSQL] = subscriptionPublisherAccountResult(
@@ -635,8 +632,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionFailsClosed(t *testing.T) 
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			lookupSQL := subscriptionPublisherAccountLookupSQL([]string{"publisher"})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[lookupSQL] = subscriptionPublisherAccountResult(test.lookupRows...)
 			subInfos := []*pubsub.SubInfo{{
 				SubName: "sub_db", PubAccountName: "publisher",
@@ -680,8 +676,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionIsBatched(t *testing.T) {
 	}
 	secondRows := [][]interface{}{{int64(publisherCount), secondBatch[0]}}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[firstSQL] = subscriptionPublisherAccountResult(firstRows...)
 	bh.sql2result[secondSQL] = subscriptionPublisherAccountResult(secondRows...)
 
@@ -720,8 +715,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionDoesNotPartiallyMutateAcro
 		firstRows = append(firstRows, []interface{}{int64(i + 1), accountName})
 	}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[firstSQL] = subscriptionPublisherAccountResult(firstRows...)
 	bh.sql2result[secondSQL] = subscriptionPublisherAccountResult()
 
@@ -740,8 +734,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionObservesCancellation(t *te
 	wantErr := errors.New("stop legacy publisher identity resolution")
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(wantErr)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	err := resolveMissingSubscriptionPublisherAccountIDs(ctx, bh, []*pubsub.SubInfo{{
 		SubName: "sub_db", PubAccountName: "publisher",
 	}})
@@ -771,8 +764,7 @@ func TestGetVisibleSubscriptionMetadata(t *testing.T) {
 	result.AddRow([]interface{}{"table_visible", int64(1), uint64(0)})
 	result.AddRow([]interface{}{"unknown", int64(1), uint64(0)})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[query] = result
 	got, err := getVisibleSubscriptionMetadata(
 		context.Background(), bh, metas, defines.MORPCVersion41,

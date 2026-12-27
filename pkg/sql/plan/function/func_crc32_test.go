@@ -69,9 +69,7 @@ func TestCRC32Uint64ResultWrapper(t *testing.T) {
 	input := NewFunctionTestInput(types.T_varchar.ToType(), []string{"hello", ""}, []bool{false, false})
 	result := NewFunctionTestResult(types.T_uint64.ToType(), false,
 		[]uint64{907060870, 0}, []bool{false, false})
-	caseData := NewFunctionTestCase(proc, []FunctionTestInput{input}, result, newCrc32ExecContext().builtInCrc32)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, newCrc32ExecContext().builtInCrc32, result, input)
 }
 func TestCRC32PreservesTextAndBinaryBytes(t *testing.T) {
 	proc := testutil.NewProcess(t)
@@ -108,9 +106,10 @@ func TestCRC32ExecutionIdentityPreservesLegacyJSON(t *testing.T) {
 	encoded := makeJSONEncodedFromText(t, []string{`{"t1":"a"}`}, nil)
 	f, err := GetFunctionById(proc.Ctx, EncodeOverloadID(CRC32, 0))
 	require.NoError(t, err)
-	run := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), encoded, nil)}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3719146973}, nil), f.newOp())
-	ok, info := run.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, f.testEval(t),
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3719146973}, nil),
+		NewFunctionTestInput(types.T_json.ToType(), encoded, nil),
+	)
 	_, err = GetFunctionById(proc.Ctx, EncodeOverloadID(CRC32, 1))
 	require.Error(t, err)
 	for _, tc := range []struct {
@@ -138,8 +137,9 @@ func TestCRC32LegacyJSONShapesAndReuse(t *testing.T) {
 	}
 	ctx := newCrc32ExecContext()
 	for i := 0; i < 2; i++ {
-		c := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), encoded, nulls)}, NewFunctionTestResult(types.T_uint32.ToType(), false, want, nulls), ctx.builtInCrc32)
-		ok, info := c.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, ctx.builtInCrc32,
+			NewFunctionTestResult(types.T_uint32.ToType(), false, want, nulls),
+			NewFunctionTestInput(types.T_json.ToType(), encoded, nulls),
+		)
 	}
 }

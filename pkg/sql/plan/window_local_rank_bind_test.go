@@ -372,19 +372,13 @@ func TestLocalRankBindArityAndDomain(t *testing.T) {
 // markers hidden inside arithmetic, volatile functions and any other shape
 // are not.
 func TestLocalRankBindWindowIntervalSourceAdmitted(t *testing.T) {
-	col := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}},
-	}
+	col := GetColExpr(planpb.Type{Id: int32(types.T_int32)}, 0, 0)
 	marker := &planpb.Expr{
 		Typ:  planpb.Type{Id: int32(types.T_int64)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
 	fold := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name},
-			Args: args,
-		}}}
+		return planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: name}, args)
 	}
 	// bindFunctionNode resolves one call through the real overload resolver,
 	// so the walk sees exactly the node shape production binding produces
@@ -428,12 +422,11 @@ func TestLocalRankBindWindowIntervalSourceAdmitted(t *testing.T) {
 // return cleanly), mirroring window_binder_moctl_test.go's pattern.
 func TestLocalRankBindTmRankWidthNilProcSafety(t *testing.T) {
 	ctrl := func(name string) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name},
-			Args: []*planpb.Expr{{
-				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "cn"}}},
-			}},
-		}}}
+		return planpb.NewFunctionExpr(
+			planpb.Type{},
+			&planpb.ObjectRef{ObjName: name},
+			[]*planpb.Expr{planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "cn"}})},
+		)
 	}
 	intervalOf := func(source *planpb.Expr) *Expr {
 		return &planpb.Expr{
@@ -451,13 +444,10 @@ func TestLocalRankBindTmRankWidthNilProcSafety(t *testing.T) {
 		// Direct and nested control calls are refused before evaluation.
 		for _, source := range []*planpb.Expr{
 			ctrl(name),
-			{Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "+"},
-				Args: []*planpb.Expr{
-					{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}}}},
-					ctrl(name),
-				},
-			}}},
+			planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "+"}, []*planpb.Expr{
+				{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}}}},
+				ctrl(name),
+			}),
 		} {
 			_, _, err := bindTmRankWidthArgument(ctx, nil, intervalOf(source), "tmrank")
 			require.Error(t, err, name)
@@ -471,10 +461,7 @@ func TestLocalRankBindTmRankWidthNilProcSafety(t *testing.T) {
 
 	// The static walk also refuses before evaluation: a column-reference
 	// magnitude and a volatile magnitude both never reach the nil proc.
-	col := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}},
-	}
+	col := GetColExpr(planpb.Type{Id: int32(types.T_int32)}, 0, 0)
 	_, _, err := bindTmRankWidthArgument(ctx, nil, intervalOf(col), "tmrank")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "a constant, foldable expression or direct parameter")
@@ -506,10 +493,7 @@ func TestLocalRankBindTmRankWidthNilProcSafety(t *testing.T) {
 
 // lit64 builds a non-NULL int64 literal for the admission-boundary probes.
 func lit64(v int64) *planpb.Expr {
-	return &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}}},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_int64)}, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}})
 }
 
 // TestLocalRankBindPreparedWidth pins D18's raw publication and D19's
@@ -611,17 +595,14 @@ func TestLocalRankPreparedFillDistinguishesTypedWidths(t *testing.T) {
 		return &planpb.Expr{
 			Typ: planpb.Type{Id: int32(types.T_interval)},
 			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{source,
-				{Typ: planpb.Type{Id: int32(types.T_varchar)},
-					Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-						Value: &planpb.Literal_Sval{Sval: "day"}}}},
+				planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_varchar)}, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "day"}}),
 			}}},
 		}
 	}
-	decSource := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_decimal64), Scale: 1},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: int64(decBits)}}}},
-	}
+	decSource := planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_decimal64), Scale: 1},
+		&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: int64(decBits)}}},
+	)
 	normalized, normalizeErr := resetWindowIntervalExpr(ctx, nil, rawPair(decSource))
 	require.NoError(t, normalizeErr)
 	numList := normalized.GetList().List
@@ -629,10 +610,7 @@ func TestLocalRankPreparedFillDistinguishesTypedWidths(t *testing.T) {
 	require.Equal(t, int64(129600000000), numList[0].GetLit().GetI64Val(), normalized.String())
 	require.Equal(t, int64(types.MicroSecond), numList[1].GetLit().GetI64Val(), normalized.String())
 
-	textSource := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1.5"}}},
-	}
+	textSource := planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_varchar)}, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1.5"}})
 	normalizedText, textErr := resetWindowIntervalExpr(ctx, nil, rawPair(textSource))
 	require.NoError(t, textErr)
 	textList := normalizedText.GetList().List

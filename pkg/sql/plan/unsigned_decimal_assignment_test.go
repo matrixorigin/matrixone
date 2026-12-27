@@ -383,10 +383,7 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 		Scale:             2,
 		NumericAttributes: types.NumericAttributeUnsigned,
 	}
-	src := &plan.Expr{
-		Typ:  attributed,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, RelPos: 0}},
-	}
+	src := GetColExpr(attributed, 0, 0)
 
 	names := func(expr *plan.Expr) (outer, inner string) {
 		f := expr.GetF()
@@ -500,16 +497,10 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 		// A user CAST over the attributed type has a literal user arg where the
 		// plan-owned admission node would sit: the rewriter must abstain and
 		// return the input pointer unchanged.
-		userCast := &plan.Expr{
-			Typ: attributed,
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "cast"},
-				Args: []*plan.Expr{src, {
-					Typ:  attributed,
-					Expr: &plan.Expr_T{T: &plan.TargetType{}},
-				}},
-			}},
-		}
+		userCast := plan.NewFunctionExpr(attributed, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{src, {
+			Typ:  attributed,
+			Expr: &plan.Expr_T{T: &plan.TargetType{}},
+		}})
 		_, _, ok := matchUnsignedDecimalAssignmentComposition(userCast)
 		require.False(t, ok)
 		out, err := rePoliceUnsignedDecimalAssignmentBoundary(tctx, userCast, true, proc)
@@ -538,10 +529,7 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 	})
 
 	t.Run("NULL-by-construction sources degrade to the plain cast wrapper", func(t *testing.T) {
-		nullLit := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_any)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		nullLit := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})
 		wrapped, err := forceUnsignedDecimalAssignmentComposition(tctx, nullLit, attributed, "cast_assign", "ud_amt")
 		require.NoError(t, err)
 		require.Equal(t, "cast", wrapped.GetF().Func.ObjName)

@@ -38,36 +38,22 @@ func makeRuntimeFilterTestEqTypes(
 	leftType, rightType planpb.Type,
 	leftTag, rightTag, leftPos, rightPos int32,
 ) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-			Args: []*planpb.Expr{
-				GetColExpr(leftType, leftTag, leftPos),
-				GetColExpr(rightType, rightTag, rightPos),
-			},
-		}},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool), NotNullable: true}, getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="), []*planpb.Expr{
+		GetColExpr(leftType, leftTag, leftPos),
+		GetColExpr(rightType, rightTag, rightPos),
+	})
 }
 
 func makeMixedSideRuntimeFilterResidual(typ planpb.Type, leftTag, rightTag int32) *planpb.Expr {
-	mixedArg := &planpb.Expr{
-		Typ: typ,
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: getFunctionObjRef(function.EncodeOverloadID(int32(function.PLUS), 0), "+"),
-			Args: []*planpb.Expr{
-				GetColExpr(typ, leftTag, 0),
-				GetColExpr(typ, rightTag, 0),
-			},
-		}},
-	}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-			Args: []*planpb.Expr{mixedArg, GetColExpr(typ, rightTag, 0)},
-		}},
-	}
+	mixedArg := planpb.NewFunctionExpr(typ, getFunctionObjRef(function.EncodeOverloadID(int32(function.PLUS), 0), "+"), []*planpb.Expr{
+		GetColExpr(typ, leftTag, 0),
+		GetColExpr(typ, rightTag, 0),
+	})
+	return planpb.NewFunctionExpr(
+		planpb.Type{Id: int32(types.T_bool), NotNullable: true},
+		getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
+		[]*planpb.Expr{mixedArg, GetColExpr(typ, rightTag, 0)},
+	)
 }
 
 func newRuntimeFilterSingleTestBuilder(t testing.TB, rightSingle bool) *QueryBuilder {
@@ -926,12 +912,11 @@ func TestSafeRuntimeFilterIntegerCast(t *testing.T) {
 func TestSerializedRuntimeFilterComponentColRejectsForgedShape(t *testing.T) {
 	require.Nil(t, serializedRuntimeFilterComponentCol(nil))
 	require.Nil(t, serializedRuntimeFilterComponentCol(&planpb.Expr{}))
-	require.Nil(t, serializedRuntimeFilterComponentCol(&planpb.Expr{
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "plus"},
-			Args: []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_int32)}, 1, 0)},
-		}},
-	}))
+	require.Nil(t, serializedRuntimeFilterComponentCol(planpb.NewFunctionExpr(
+		planpb.Type{},
+		&planpb.ObjectRef{ObjName: "plus"},
+		[]*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_int32)}, 1, 0)},
+	)))
 }
 
 func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
