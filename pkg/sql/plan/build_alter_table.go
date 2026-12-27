@@ -1388,7 +1388,7 @@ func ResolveAlterTableAlgorithm(
 			requiresCopy = true
 		case *tree.AlterTableModifyColumnClause:
 			var ok bool
-			ok, err = isInplaceModifyColumn(ctx, option, tableDef)
+			ok, err = isInplaceModifyColumn(ctx, option, tableDef, validAlterSpecs...)
 			if err != nil {
 				return
 			}
@@ -1495,6 +1495,7 @@ func isInplaceModifyColumn(
 	ctx context.Context,
 	clause *tree.AlterTableModifyColumnClause,
 	tableDef *TableDef,
+	options ...tree.AlterTableOption,
 ) (ok bool, err error) {
 	oCol := FindColumn(tableDef.Cols, clause.NewColumn.Name.ColName())
 	if oCol == nil {
@@ -1511,7 +1512,7 @@ func isInplaceModifyColumn(
 		return
 	}
 
-	ok, err = storageAgnosticType(ctx, clause.NewColumn, oCol)
+	ok, err = storageAgnosticType(ctx, clause.NewColumn, oCol, tableDef, options)
 	if err != nil {
 		return
 	}
@@ -1624,11 +1625,37 @@ func positionMatched(
 	return
 }
 
+// A UNIQUE added in the same ALTER can already have picked its key encoding
+// by the time MODIFY refreshes the table declaration.
+func uniqueKeyUsesColumn(table *TableDef, options []tree.AlterTableOption, name string) bool {
+	for _, idx := range table.Indexes {
+		if idx.GetUnique() && slices.Contains(idx.Parts, name) {
+			return true
+		}
+	}
+	for _, opt := range options {
+		add, ok := opt.(*tree.AlterOptionAdd)
+		if !ok {
+			continue
+		}
+		if idx, ok := add.Def.(*tree.UniqueIndex); ok {
+			for _, part := range idx.KeyParts {
+				if part != nil && part.ColName != nil && part.ColName.ColName() == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // return true for char and varchar with increased width
 func storageAgnosticType(
 	ctx context.Context,
 	nCol *tree.ColumnTableDef,
 	oCol *ColDef,
+	table *TableDef,
+	options []tree.AlterTableOption,
 ) (ok bool, err error) {
 	oTy := oCol.Typ
 	if oTy.Id != int32(types.T_varchar) && oTy.Id != int32(types.T_char) {
@@ -1664,13 +1691,24 @@ func storageAgnosticType(
 		return
 	}
 
-	widthIncrease := oTy.Width <= nTy.Width
-	if !widthIncrease {
-		return
+	if oTy.Width > nTy.Width {
+		return false, nil
 	}
-
-	ok = true
-	return
+	if uniqueKeyUsesColumn(table, options, oCol.Name) {
+		// general_ci and unicode_ci share a storage selector. Only an
+		// explicit Unicode declaration opts a new key into weights, even
+		// when the table default has the same name. Preserve legacy raw
+		// keys when that declaration is unchanged.
+		declared, fallback := declaredColumnCollations(ctx, table)
+		old, target := declared[oCol.Name], columnCollationAttribute(nCol.Attributes)
+		const unicodeCI = "utf8mb4_unicode_ci"
+		if (old == unicodeCI) != (target == unicodeCI) ||
+			(target != unicodeCI && hasUnicodeCIIndex(table, oCol.Name)) ||
+			textColumnCollation(old, fallback, &oTy) != textColumnCollation(target, fallback, &nTy) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func storageAgnosticAttrs(

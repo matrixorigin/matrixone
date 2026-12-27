@@ -837,12 +837,24 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	return returnByRewriteSQL(ctx, sql.String(), ddlType)
 }
 
+func textColumnCollation(name string, tableDefault enumDDLDefault, typ *Type) string {
+	if name != "" {
+		return name
+	}
+	if tableDefault.collation == "utf8_general_ci" {
+		return "utf8mb4_general_ci"
+	}
+	if tableDefault.collation != "" {
+		return tableDefault.collation
+	}
+	if hasExplicitUTF8MB4Bin(typ) {
+		return "utf8mb4_bin"
+	}
+	return "utf8_bin"
+}
+
 func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
 	declared, tableDefault := declaredColumnCollations(ctx, table)
-	collation := tableDefault.collation
-	if collation == "utf8_general_ci" {
-		collation = "utf8mb4_general_ci"
-	}
 	var expr strings.Builder
 	for _, col := range table.Cols {
 		if col.Hidden || (!supportsColumnCharset(&col.Typ) && !isEnumOrSetPlanType(&col.Typ)) {
@@ -853,16 +865,7 @@ func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
 			name = types.EnumCollationName(col.Typ.EnumCollation)
 		}
 		if name == "" {
-			name = declared[col.Name]
-		}
-		if name == "" {
-			name = collation
-		}
-		if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) {
-			name = "utf8mb4_bin"
-		}
-		if name == "" {
-			name = "utf8_bin"
+			name = textColumnCollation(declared[col.Name], tableDefault, &col.Typ)
 		}
 		if expr.Len() == 0 {
 			expr.WriteString("case col.attname")

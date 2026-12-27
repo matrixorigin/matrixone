@@ -5391,7 +5391,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 		case *tree.AlterTableModifyColumnClause:
 			// defensively check again
-			ok, _ := isInplaceModifyColumn(ctx.GetContext(), opt, tableDef)
+			ok, _ := isInplaceModifyColumn(ctx.GetContext(), opt, tableDef, stmt.Options...)
 			if !ok {
 				return nil, moerr.NewInvalidInputf(
 					ctx.GetContext(),
