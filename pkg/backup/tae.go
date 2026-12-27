@@ -38,6 +38,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -51,25 +52,43 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
-const backupProtectionUpdateInterval = 5 * time.Minute
+const (
+	backupProtectionUpdateInterval = 5 * time.Minute
+	backupProtectionCleanupTimeout = 30 * time.Second
+)
 
-// getBackupFileNames decodes the control result while its vector still owns the bytes.
-func getBackupFileNames(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) ([]string, error) {
-	res, err := exec.Exec(ctx, "select mo_ctl('dn','Backup','')", opts)
+// Both control statements are scalar SELECTs. Decode while the result owns
+// the bytes, and never accept just the first cell of a partial response.
+func execBackupControl(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string, out any) error {
+	res, err := exec.Exec(ctx, sql, opts)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if len(res.Batches) != 1 || res.Batches[0] == nil {
+		// Result.Close expects every batch to be non-nil.
+		res.Batches = slices.DeleteFunc(res.Batches, func(b *batch.Batch) bool { return b == nil })
+		res.Close()
+		return moerr.NewInternalError(ctx, "invalid backup control result")
 	}
 	defer res.Close()
-
-	if len(res.Batches) == 0 || res.Batches[0].RowCount() == 0 || len(res.Batches[0].Vecs) == 0 {
-		return nil, moerr.NewInternalError(ctx, "empty backup control result")
+	b := res.Batches[0]
+	if b.RowCount() != 1 || len(b.Vecs) != 1 {
+		return moerr.NewInternalError(ctx, "invalid backup control result")
 	}
-	payload, err := res.Batches[0].Vecs[0].GetBytesAtChecked(0)
+	v := b.Vecs[0]
+	if v == nil || v.GetType().Oid != types.T_varchar || v.Length() != 1 || v.IsNull(0) {
+		return moerr.NewInternalError(ctx, "invalid backup control value")
+	}
+	payload, err := v.GetBytesAtChecked(0)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	return json.Unmarshal(payload, out)
+}
+
+func getBackupFileNames(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) ([]string, error) {
 	var cr ctl.Result
-	if err := json.Unmarshal(payload, &cr); err != nil {
+	if err := execBackupControl(ctx, exec, opts, "select mo_ctl('dn','Backup','')", &cr); err != nil {
 		return nil, err
 	}
 	rsSlice, ok := cr.Data.([]interface{})
@@ -1293,31 +1312,39 @@ func (c backupFileCopier) streamCopyFile(
 	return hasher.Sum(nil), nil
 }
 
-func backupProtectionSQL(op string, owner types.Uuid) string {
-	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s.%s')", op, owner.String())
+// A lease belongs to one backup attempt, including an attempt whose
+// registration reached only some TNs. Only removal outlives its parent.
+type backupLease struct {
+	owner types.Uuid
+	exec  executor.SQLExecutor
+	opts  executor.Options
 }
 
-// execProtectionSQL requires a positive acknowledgement from every TN.
-// mo_ctl can succeed with an empty result when no TN shard was found.
-func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string) error {
-	res, err := exec.Exec(ctx, sql, opts)
-	if err != nil {
+func (l backupLease) request(ctx context.Context, op string, cancelCopy context.CancelCauseFunc) error {
+	// An OK delivered late may describe an already expired 20-minute lease.
+	timeout := backupProtectionUpdateInterval
+	if op == cmd_util.UnregisterBackupProtection {
+		ctx = context.WithoutCancel(ctx)
+		timeout = backupProtectionCleanupTimeout
+	}
+	ctx, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
+	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	defer res.Close()
-	if len(res.Batches) != 1 || res.Batches[0].RowCount() != 1 || len(res.Batches[0].Vecs) != 1 {
-		return moerr.NewInternalError(ctx, "invalid backup protection response")
+	if cancelCopy != nil {
+		// Signal a running copy at renewal expiry even if Exec is still
+		// waiting for a response. Disarm before canceling a successful call.
+		disarm := context.AfterFunc(ctx, func() { cancelCopy(context.Cause(ctx)) })
+		defer disarm()
 	}
-	payload, err := res.Batches[0].Vecs[0].GetBytesAtChecked(0)
-	if err != nil {
-		return err
-	}
+	sql := fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s.%s')", op, l.owner.String())
 	var response struct {
 		Result []struct {
 			ReturnStr string `json:"returnStr"`
 		} `json:"result"`
 	}
-	if err = json.Unmarshal(payload, &response); err != nil {
+	if err := execBackupControl(ctx, l.exec, l.opts, sql, &response); err != nil {
 		return err
 	}
 	if len(response.Result) == 0 {
@@ -1327,6 +1354,13 @@ func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts exec
 		if ack.ReturnStr != "OK" {
 			return moerr.NewInternalErrorf(ctx, "backup protection rejected: %s", ack.ReturnStr)
 		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	// The timer goroutine may not have run yet at the deadline.
+	if deadline, _ := ctx.Deadline(); !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
 	}
 	return nil
 }
@@ -1338,16 +1372,13 @@ func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts e
 	if err != nil {
 		return err
 	}
-	// Registration may have succeeded on only a subset of TNs. Removal is
-	// owner-scoped and idempotent, so also attempt it on an ambiguous failure.
+	lease := backupLease{owner: owner, exec: exec, opts: opts}
 	defer func() {
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer stop()
-		if err := execProtectionSQL(cleanup, exec, opts, backupProtectionSQL(cmd_util.UnregisterBackupProtection, owner)); err != nil {
+		if err := lease.request(ctx, cmd_util.UnregisterBackupProtection, nil); err != nil {
 			logutil.Errorf("backup: failed to remove backup protection %s: %v", owner.String(), err)
 		}
 	}()
-	if err := execProtectionSQL(ctx, exec, opts, backupProtectionSQL(cmd_util.RegisterBackupProtection, owner)); err != nil {
+	if err := lease.request(ctx, cmd_util.RegisterBackupProtection, nil); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -1356,7 +1387,6 @@ func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts e
 		cancel(nil)
 		<-done // Stop renewal before releasing the lease, even on cancellation.
 	}()
-	sql := backupProtectionSQL(cmd_util.RenewBackupProtection, owner)
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(backupProtectionUpdateInterval)
@@ -1366,11 +1396,7 @@ func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts e
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				// Bound renewal well within the cleaner's 20 minute lease.
-				renew, stop := context.WithTimeout(ctx, backupProtectionUpdateInterval)
-				err := execProtectionSQL(renew, exec, opts, sql)
-				stop()
-				if err != nil {
+				if err := lease.request(ctx, cmd_util.RenewBackupProtection, cancel); err != nil {
 					cancel(err)
 					return
 				}
