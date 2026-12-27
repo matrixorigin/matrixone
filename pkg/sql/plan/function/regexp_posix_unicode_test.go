@@ -1367,3 +1367,72 @@ func TestRegexpPosixUnicodeMatcherReuse(t *testing.T) {
 		require.ErrorContains(t, err, "exceeds the maximum supported size")
 	}
 }
+
+func TestRegexpPosixUnicodeLiteralHyphenAfterExpandedMember(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct {
+		name, pattern, subject, matchType string
+		binary                            bool
+		want                              bool
+	}{
+		{name: "target_hyphen", pattern: `^[[:digit:][:space:]-+]$`, subject: "-", want: true},
+		{name: "target_plus", pattern: `^[[:digit:][:space:]-+]$`, subject: "+", want: true},
+		{name: "target_space", pattern: `^[[:digit:][:space:]-+]$`, subject: " ", want: true},
+		{name: "target_nbsp", pattern: `^[[:digit:][:space:]-+]$`, subject: "\u00a0", want: true},
+		{name: "target_digit", pattern: `^[[:digit:][:space:]-+]$`, subject: "1", want: true},
+		{name: "target_nonmatch", pattern: `^[[:digit:][:space:]-+]$`, subject: "x", want: false},
+		{name: "start_hyphen", pattern: `^[-+[:space:][:digit:]]$`, subject: "-", want: true},
+		{name: "start_plus", pattern: `^[-+[:space:][:digit:]]$`, subject: "+", want: true},
+		{name: "end_hyphen", pattern: `^[[:digit:][:space:]+-]$`, subject: "-", want: true},
+		{name: "end_plus", pattern: `^[[:digit:][:space:]+-]$`, subject: "+", want: true},
+		{name: "negated_hyphen", pattern: `^[^[:digit:][:space:]-+]$`, subject: "-", want: false},
+		{name: "negated_space", pattern: `^[^[:digit:][:space:]-+]$`, subject: " ", want: false},
+		{name: "negated_nonmatch", pattern: `^[^[:digit:][:space:]-+]$`, subject: "x", want: true},
+		{name: "after_posix_hyphen", pattern: `^[[:space:]-a]$`, subject: "-", want: true},
+		{name: "after_posix_letter", pattern: `^[[:space:]-a]$`, subject: "a", want: true},
+		{name: "after_posix_plus_reject", pattern: `^[[:space:]-a]$`, subject: "+", want: false},
+		{name: "between_posix", pattern: `^[[:digit:]-[:space:]]$`, subject: "-", want: true},
+		{name: "escaped_hyphen", pattern: `^[[:digit:][:space:]\-+]$`, subject: "-", want: true},
+		{name: "escaped_plus", pattern: `^[[:digit:][:space:]\-+]$`, subject: "+", want: true},
+		{name: "real_range_a", pattern: `^[[:digit:]a-z[:space:]]$`, subject: "a", want: true},
+		{name: "real_range_m", pattern: `^[[:digit:]a-z[:space:]]$`, subject: "m", want: true},
+		{name: "real_range_hyphen_reject", pattern: `^[[:digit:]a-z[:space:]]$`, subject: "-", want: false},
+		{name: "quoted_literal", pattern: `^\Q[[:digit:][:space:]-+]\E$`, subject: "[[:digit:][:space:]-+]", want: true},
+		{name: "binary_hyphen", pattern: `^[[:digit:][:space:]-+]$`, subject: "-", binary: true, want: true},
+		{name: "binary_space", pattern: `^[[:digit:][:space:]-+]$`, subject: " ", binary: true, want: true},
+		{name: "binary_nbsp_reject", pattern: `^[[:digit:][:space:]-+]$`, subject: "\u00a0", binary: true, want: false},
+		{name: "property_letter", pattern: `^[[:digit:][:space:]\p{Letter}-+]$`, subject: "é", matchType: "i", want: true},
+		{name: "property_hyphen", pattern: `^[[:digit:][:space:]\p{Letter}-+]$`, subject: "-", matchType: "i", want: true},
+		{name: "fold_case_compat_hyphen", pattern: `(?i)(?=.)^[[:upper:][:space:]-+]$`, subject: "-", want: true},
+		{name: "fold_case_compat_plus", pattern: `(?i)(?=.)^[[:upper:][:space:]-+]$`, subject: "+", want: true},
+		{name: "fold_case_compat_space", pattern: `(?i)(?=.)^[[:upper:][:space:]-+]$`, subject: " ", want: true},
+		{name: "fold_case_compat_upper", pattern: `(?i)(?=.)^[[:upper:][:space:]-+]$`, subject: "A", want: true},
+		{name: "fold_case_compat_digit_reject", pattern: `(?i)(?=.)^[[:upper:][:space:]-+]$`, subject: "1", want: false},
+		{name: "fold_case_compat_negated", pattern: `(?i)(?=.)^[^[:upper:][:space:]-+]$`, subject: "1", want: true},
+		{name: "fold_case_compat_negated_hyphen", pattern: `(?i)(?=.)^[^[:upper:][:space:]-+]$`, subject: "-", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, tc.subject, tc.binary, tc.matchType)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	translated, changed, err := translateUnicodePOSIX(`^[[:digit:][:space:]-+]$`)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, `^[`+`\p{Nd}`+regexpRE2SpaceClass+`\-+]$`, translated)
+	_, err = rs.regularMatchWithPureMatchType(`^[a-[:space:]z[:digit:]]$`, "a", false, "")
+	require.Error(t, err)
+
+	matched, got, err := rs.regularSubstrWithMatchType(`^[[:digit:][:space:]-+]$`, "-", 1, 1, false, "")
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.Equal(t, "-", got)
+	at, err := rs.regularInstrWithMatchType(`^[[:digit:][:space:]-+]$`, "-", 1, 1, 0, false, "")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), at)
+	replaced, err := rs.regularReplaceWithMatchType(`^[[:digit:][:space:]-+]$`, "-", "X", 1, 0, false, "")
+	require.NoError(t, err)
+	require.Equal(t, "X", replaced)
+}

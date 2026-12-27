@@ -194,6 +194,14 @@ func translateUnicodePOSIX(pattern string) (string, bool, error) {
 					if err := replace(j, tokenEnd, member); err != nil {
 						return "", false, err
 					}
+					// A hyphen immediately after a POSIX token is literal. Do not
+					// let the expanded ranges turn it into a range operator.
+					if tokenEnd < end-2 && pattern[tokenEnd] == '-' {
+						if err := replace(tokenEnd, tokenEnd+1, `\-`); err != nil {
+							return "", false, err
+						}
+						tokenEnd++
+					}
 				}
 				j = tokenEnd
 			}

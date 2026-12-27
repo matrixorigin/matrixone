@@ -1288,6 +1288,13 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed, c
 				if err := appendRegexpTranslatedPart(&body, member); err != nil {
 					return "", err
 				}
+				if closed && member != token && tokenEnd < bodyEnd-1 && pattern[tokenEnd] == '-' && pattern[tokenEnd+1] != '[' {
+					// Preserve the source literal hyphen after the expanded member.
+					if err := appendRegexpTranslatedPart(&body, `\-`); err != nil {
+						return "", err
+					}
+					tokenEnd++
+				}
 				i = tokenEnd
 				continue
 			}
