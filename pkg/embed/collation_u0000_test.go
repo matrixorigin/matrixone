@@ -2307,6 +2307,135 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 							require.Equal(t, []int{2}, queryIntList(
 								"SELECT id FROM r23_like_ascs WHERE v LIKE CONCAT(p, '') ORDER BY id"))
 						})
+
+						// R24 dual-review wire closures: JSON_TABLE, aliased RECURSIVE_CTE, UNION branch UCA/1267,
+						// explicit CAST AS CHAR vs implicit DATE/BOOL cast, multi-window, scalar subquery & GROUP_CONCAT, 25-level diamond DAG.
+						t.Run("R24_dual_review_like_wire", func(t *testing.T) {
+							queryIntTuple := func(q string, n int) []int {
+								t.Helper()
+								rows, qErr := conn.QueryContext(ctx, q)
+								require.NoError(t, qErr, q)
+								defer rows.Close()
+								require.True(t, rows.Next(), q)
+								vals := make([]int, n)
+								ptrs := make([]any, n)
+								for i := range vals {
+									ptrs[i] = &vals[i]
+								}
+								require.NoError(t, rows.Scan(ptrs...), q)
+								require.False(t, rows.Next(), q)
+								require.NoError(t, rows.Err(), q)
+								return vals
+							}
+
+							exec("CREATE TABLE r24_ai (" +
+								"id INT PRIMARY KEY, " +
+								"p VARCHAR(12), " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+								"b VARCHAR(12) COLLATE utf8mb4_bin, " +
+								"u VARCHAR(12) COLLATE utf8mb4_unicode_ci" +
+								") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("CREATE TABLE r24_cs (id INT PRIMARY KEY, p VARCHAR(12)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs")
+							exec("INSERT INTO r24_ai VALUES (1, 'A', 'A', 'a', 'a')")
+							exec("INSERT INTO r24_cs VALUES (1, 'A')")
+
+							// 1. Neon R24-H1: JSON_TABLE does not steal outer SELECT column's collation.
+							func() {
+								rows, qErr := conn.QueryContext(ctx,
+									`SELECT a.p, jt.val LIKE 'a' FROM r24_ai a, JSON_TABLE('["A"]', '$[*]' COLUMNS (val VARCHAR(12) PATH '$')) jt`)
+								require.NoError(t, qErr)
+								defer rows.Close()
+								require.True(t, rows.Next())
+								var pVal string
+								var matched int
+								require.NoError(t, rows.Scan(&pVal, &matched))
+								require.False(t, rows.Next())
+								require.NoError(t, rows.Err())
+								require.Equal(t, "A", pVal)
+								require.Equal(t, 0, matched)
+							}()
+							require.Equal(t, 0, queryInt(
+								`SELECT jt.val LIKE a.v FROM r24_ai a, JSON_TABLE('["a"]', '$[*]' COLUMNS (val VARCHAR(12) PATH '$')) jt ORDER BY jt.val LIKE a.v`))
+							func() {
+								rows, qErr := conn.QueryContext(ctx,
+									`SELECT a.u, jt.val LIKE a.v FROM r24_ai a, JSON_TABLE('["a"]', '$[*]' COLUMNS (val VARCHAR(12) PATH '$')) jt ORDER BY jt.val LIKE a.v`)
+								require.NoError(t, qErr)
+								defer rows.Close()
+								require.True(t, rows.Next())
+								var uVal string
+								var matched int
+								require.NoError(t, rows.Scan(&uVal, &matched))
+								require.False(t, rows.Next())
+								require.NoError(t, rows.Err())
+								require.Equal(t, "a", uVal)
+								require.Equal(t, 0, matched)
+							}()
+
+							// 1b. Neon R24-H1: Aliased recursive CTE resolves inherited 0900_ai_ci from anchor.
+							exec("CREATE TABLE r24_rec (id INT PRIMARY KEY, v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, p VARCHAR(12), b VARCHAR(12) COLLATE utf8mb4_bin) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("INSERT INTO r24_rec VALUES (1, 'A', 'a', 'a'), (2, 'a', 'a', 'a')")
+							require.Equal(t, []int{1, 2}, queryIntList(
+								"WITH RECURSIVE c AS (SELECT id, p FROM r24_rec UNION ALL SELECT c.id + 10, c.p FROM c WHERE c.id < 2) SELECT t.id FROM r24_rec t JOIN c AS c2 ON t.id = c2.id WHERE t.v LIKE c2.p ORDER BY t.id"))
+							require.Equal(t, []int{2}, queryIntList(
+								"WITH RECURSIVE c AS (SELECT id, b FROM r24_rec UNION ALL SELECT c.id + 10, c.b FROM c WHERE c.id < 2) SELECT t.id FROM r24_rec t JOIN c AS c2 ON t.id = c2.id WHERE t.v LIKE c2.b ORDER BY t.id"))
+
+							// 2. Astra R24-H4 + Neon R24-H2: Set-op branch UCA retention and 1267 conflict.
+							require.ElementsMatch(t, []string{"A", "a"}, queryStringList(t,
+								"SELECT d.s FROM r24_ai a CROSS JOIN (SELECT p AS s FROM r24_ai UNION ALL SELECT LOWER(v) FROM r24_ai) d WHERE a.v LIKE d.s"))
+							require.ElementsMatch(t, []string{"A", "a"}, queryStringList(t,
+								"SELECT d.s FROM r24_ai a CROSS JOIN (SELECT p AS s FROM r24_ai UNION ALL SELECT CONCAT(LOWER(v), '') FROM r24_ai) d WHERE a.v LIKE d.s"))
+							unionConflict := queryExpectErr(t,
+								"SELECT a.id FROM r24_ai a CROSS JOIN (SELECT p AS s FROM r24_ai UNION ALL SELECT LOWER(u) FROM r24_ai) d WHERE a.v LIKE d.s")
+							require.Contains(t, unionConflict.Error(), "Illegal mix of collations")
+							require.Equal(t, []string{"A"}, queryStringList(t,
+								"SELECT d.s FROM r24_ai a CROSS JOIN (SELECT p AS s FROM r24_ai UNION ALL SELECT LOWER(b) FROM r24_ai) d WHERE a.v LIKE d.s"))
+
+							// 3. Astra R24-H1 + Neon R24-M1: Explicit CAST(... AS CHAR) honors connection collation; implicit DATE/BOOL cast stays weak.
+							exec("CREATE TABLE r24_enum (e ENUM('a') COLLATE utf8mb4_general_ci)")
+							exec("INSERT INTO r24_enum VALUES ('a')")
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+							require.Equal(t, []int{0, 0, 0}, queryIntTuple(
+								"SELECT CAST(p AS CHAR) LIKE 'a', CAST(v AS CHAR) LIKE 'a', 'a' LIKE CAST(p AS CHAR) FROM r24_ai", 3))
+							require.Equal(t, 0, queryInt("SELECT d.x LIKE 'a' FROM (SELECT CAST(p AS CHAR) AS x FROM r24_ai) d"))
+							require.Equal(t, 1, queryInt("SELECT (CAST(p AS CHAR) COLLATE utf8mb4_0900_ai_ci) LIKE 'a' FROM r24_ai"))
+							require.Equal(t, []int{0, 0}, queryIntTuple(
+								"SELECT CAST(a.p AS CHAR) LIKE e.e, CAST(a.v AS CHAR) LIKE e.e FROM r24_ai a CROSS JOIN r24_enum e", 2))
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci")
+							require.Equal(t, []int{0, 0}, queryIntTuple(
+								"SELECT CAST(p AS CHAR) LIKE 'a', CAST(v AS CHAR) LIKE 'a' FROM r24_ai", 2))
+							require.Equal(t, []int{1, 1}, queryIntTuple(
+								"SELECT CAST(a.p AS CHAR) LIKE e.e, CAST(a.v AS CHAR) LIKE e.e FROM r24_ai a CROSS JOIN r24_enum e", 2))
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+							require.Equal(t, []int{1, 1, 0}, queryIntTuple(
+								"SELECT CONCAT(p, DATE '2026-01-01') LIKE 'a%', CONCAT(v, DATE '2026-01-01') LIKE 'a%', CONCAT(b, DATE '2026-01-01') LIKE 'A%' FROM r24_ai", 3))
+
+							// 4. Astra R24-H2: Multi-window outputs read their exact WindowIdx slot.
+							require.Equal(t, []int{0, 1}, queryIntTuple(
+								"SELECT d.x LIKE 'a', d.y LIKE 'a' FROM (SELECT FIRST_VALUE(c.p) OVER (ORDER BY c.id) AS x, FIRST_VALUE(a.p) OVER (ORDER BY a.id) AS y FROM r24_cs c CROSS JOIN r24_ai a) d", 2))
+							require.Equal(t, []int{1, 0}, queryIntTuple(
+								"SELECT d.x LIKE 'a', d.y LIKE 'a' FROM (SELECT FIRST_VALUE(a.p) OVER (ORDER BY a.id) AS x, FIRST_VALUE(c.p) OVER (ORDER BY c.id) AS y FROM r24_cs c CROSS JOIN r24_ai a) d", 2))
+							require.Equal(t, []int{0, 1}, queryIntTuple(
+								"SELECT d.x LIKE 'a', d.y LIKE 'a' FROM (SELECT ROW_NUMBER() OVER (ORDER BY a.id) AS rn, FIRST_VALUE(c.p) OVER (PARTITION BY c.id ORDER BY c.id) AS x, FIRST_VALUE(a.p) OVER (PARTITION BY a.id ORDER BY a.id) AS y FROM r24_cs c CROSS JOIN r24_ai a) d", 2))
+
+							// 5. Astra R24-H3 + Neon R24-M2: Scalar subqueries (incl. hidden ORDER BY) & GROUP_CONCAT.
+							require.Equal(t, []int{0, 0, 0}, queryIntTuple(
+								"SELECT CONCAT(a.p, '') LIKE a.b, CONCAT(a.p, '') LIKE (SELECT b FROM r24_ai WHERE id = 1), CONCAT(a.p, '') LIKE d.g FROM r24_ai a CROSS JOIN (SELECT GROUP_CONCAT(b) AS g FROM r24_ai) d", 3))
+							require.Equal(t, 1, queryInt("SELECT 'a' LIKE (SELECT p FROM r24_ai ORDER BY id LIMIT 1)"))
+							require.Equal(t, 1, queryInt(
+								"SELECT CONCAT(a.p, '') LIKE d.g FROM r24_ai a CROSS JOIN (SELECT GROUP_CONCAT(p ORDER BY b) AS g FROM r24_ai) d"))
+							subConflict := queryExpectErr(t, "SELECT id FROM r24_ai WHERE v LIKE (SELECT u FROM r24_ai WHERE id = 1)")
+							require.Contains(t, subConflict.Error(), "Illegal mix of collations")
+
+							// 6. Astra R24-H5: 25-level diamond projection DAG executes cleanly and returns 1.
+							diamond := "(SELECT LEFT(CONCAT(p, p), 1) AS x FROM r24_ai) d1"
+							for lvl := 2; lvl <= 25; lvl++ {
+								diamond = fmt.Sprintf("(SELECT LEFT(CONCAT(x, x), 1) AS x FROM %s) d%d", diamond, lvl)
+							}
+							require.Equal(t, 1, queryInt("SELECT x LIKE 'a' FROM "+diamond))
+
+							// Restore session collation for any subsequent assertions.
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+						})
 					})
 				})
 			})

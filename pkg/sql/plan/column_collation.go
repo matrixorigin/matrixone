@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/binary"
 	"slices"
 	"strings"
 
@@ -280,6 +281,58 @@ func (b *baseBinder) like0900Collation(subjectAst, patternAst tree.Expr, subject
 	return effectiveColumnCollation(columns, tableDefault, table.Cols[col.ColPos].Name), nil
 }
 
+type likeNodeSlotKey struct {
+	nodeID int32
+	relPos int32
+	colPos int32
+	rank   uint32
+}
+
+type likeWalkResult struct {
+	col  stringCollation
+	ok   bool
+	weak bool
+}
+
+type likeTableDeclCache struct {
+	declared     map[string]string
+	tableDefault enumDDLDefault
+}
+
+type likeCollationWalk struct {
+	ctx       context.Context
+	builder   *QueryBuilder
+	inStack   map[likeNodeSlotKey]bool
+	slotMemo  map[likeNodeSlotKey]likeWalkResult
+	tableDecl map[*TableDef]likeTableDeclCache
+	hitCycle  bool
+}
+
+func (builder *QueryBuilder) isExplicitStringCast(fn *plan.Function) bool {
+	if builder == nil || fn == nil || len(builder.explicitStringCasts) == 0 {
+		return false
+	}
+	_, ok := builder.explicitStringCasts[fn]
+	return ok
+}
+
+func groupConcatValueArgCount(fn *plan.Function) int {
+	if fn == nil || len(fn.Args) == 0 {
+		return 0
+	}
+	if fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER && len(fn.AggConfig) >= 5 {
+		count := int(binary.BigEndian.Uint32(fn.AggConfig[1:5]))
+		if count > 0 && count <= len(fn.Args) {
+			return count
+		}
+		return 0
+	}
+	if len(fn.Args) < 2 {
+		return 0
+	}
+	return len(fn.Args) - 1
+}
+
 func effectiveLikeExprCollation(
 	ctx context.Context,
 	expr *Expr,
@@ -289,20 +342,45 @@ func effectiveLikeExprCollation(
 	if expr == nil || builder == nil || builder.qry == nil {
 		return stringCollation{}, false
 	}
-	resolved, _, enriched := resolveLikeExprCollation(ctx, expr, bindCtx, builder, nil)
-	return resolved, enriched
+	base, ok := expressionStringCollation(expr)
+	if !ok {
+		return stringCollation{}, false
+	}
+	walk := &likeCollationWalk{
+		ctx:     ctx,
+		builder: builder,
+	}
+	resolved := walk.resolveExpr(expr, bindCtx)
+	if !resolved.ok {
+		return stringCollation{}, false
+	}
+	if resolved.col.hasConflict() || resolved.col.identity != base.identity || resolved.col.rank != base.rank {
+		return resolved.col, true
+	}
+	return stringCollation{}, false
 }
 
-func resolveLikeTableCollation(ctx context.Context, table *TableDef, colPos int32) (uint32, bool) {
+func (w *likeCollationWalk) resolveTableCollation(table *TableDef, colPos int32) (uint32, bool) {
 	if table == nil || colPos < 0 || int(colPos) >= len(table.Cols) {
 		return 0, false
 	}
 	col := table.Cols[colPos]
-	if !supportsColumnCharset(&col.Typ) || hasExplicitUTF8MB4Bin(&col.Typ) {
+	if col == nil || !supportsColumnCharset(&col.Typ) || hasExplicitUTF8MB4Bin(&col.Typ) {
 		return 0, false
 	}
-	declared, tableDefault := declaredColumnCollations(ctx, table)
-	switch effectiveColumnCollation(declared, tableDefault, col.Name) {
+	if col.Typ.EnumEncoding != types.EnumCollationLegacy {
+		return col.Typ.EnumEncoding, true
+	}
+	if w.tableDecl == nil {
+		w.tableDecl = make(map[*TableDef]likeTableDeclCache)
+	}
+	entry, cached := w.tableDecl[table]
+	if !cached {
+		declared, tableDefault := declaredColumnCollations(w.ctx, table)
+		entry = likeTableDeclCache{declared: declared, tableDefault: tableDefault}
+		w.tableDecl[table] = entry
+	}
+	switch effectiveColumnCollation(entry.declared, entry.tableDefault, col.Name) {
 	case "utf8mb4_0900_ai_ci":
 		return uca0900AICollation, true
 	case "utf8mb4_0900_as_cs":
@@ -337,200 +415,314 @@ func likeNodeBindCtx(builder *QueryBuilder, nodeID int32) *BindContext {
 	return builder.ctxByNode[nodeID]
 }
 
-func resolveLikeNodeOutputCollation(
-	ctx context.Context,
+func (w *likeCollationWalk) nodeDefaultTag(nodeID int32) int32 {
+	if nodeID < 0 || int(nodeID) >= len(w.builder.qry.Nodes) {
+		return -1
+	}
+	if n := w.builder.qry.Nodes[nodeID]; n != nil && len(n.BindingTags) > 0 {
+		return n.BindingTags[0]
+	}
+	return -1
+}
+
+func (w *likeCollationWalk) adopt(src *Expr, srcCtx *BindContext, base stringCollation) likeWalkResult {
+	if src == nil {
+		return likeWalkResult{col: base, ok: true}
+	}
+	res := w.resolveExpr(src, srcCtx)
+	if !res.ok {
+		return likeWalkResult{col: base, ok: true}
+	}
+	if res.col.hasConflict() {
+		return likeWalkResult{col: res.col, ok: true}
+	}
+	if res.weak && src.GetV() == nil && res.col.identity == types.EnumCollationLegacy && res.col.rank > base.rank {
+		return likeWalkResult{col: res.col, ok: true, weak: true}
+	}
+	return likeWalkResult{col: stringCollation{identity: res.col.identity, rank: base.rank}, ok: true}
+}
+
+func (w *likeCollationWalk) resolveNodeOutput(
 	nodeID, relPos, colPos int32,
 	base stringCollation,
-	builder *QueryBuilder,
-	visited map[[2]int32]bool,
-) (stringCollation, bool, bool) {
-	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) || colPos < 0 {
-		return base, true, false
+) likeWalkResult {
+	if nodeID < 0 || int(nodeID) >= len(w.builder.qry.Nodes) || colPos < 0 {
+		return likeWalkResult{col: base, ok: true}
 	}
-	node := builder.qry.Nodes[nodeID]
+	node := w.builder.qry.Nodes[nodeID]
 	if node == nil {
-		return base, true, false
-	}
-	adopt := func(src *Expr, srcCtx *BindContext) (stringCollation, bool, bool) {
-		cand, ok, changed := resolveLikeExprCollation(ctx, src, srcCtx, builder, visited)
-		if !ok {
-			return base, true, false
-		}
-		if changed {
-			if cand.hasConflict() || (cand.identity == types.EnumCollationLegacy && cand.rank > base.rank) {
-				return cand, true, true
-			}
-			return stringCollation{identity: cand.identity, rank: base.rank}, true, true
-		}
-		if src.GetV() == nil && cand.identity == types.EnumCollationLegacy && cand.rank > base.rank {
-			return cand, true, true
-		}
-		return base, true, false
+		return likeWalkResult{col: base, ok: true}
 	}
 
+	key := likeNodeSlotKey{nodeID: nodeID, relPos: relPos, colPos: colPos, rank: base.rank}
+	if cached, ok := w.slotMemo[key]; ok {
+		return cached
+	}
+	if w.inStack[key] {
+		w.hitCycle = true
+		return likeWalkResult{col: base, ok: true}
+	}
+	if w.inStack == nil {
+		w.inStack = make(map[likeNodeSlotKey]bool)
+	}
+	w.inStack[key] = true
+	prevCycle := w.hitCycle
+	w.hitCycle = false
+
+	res := w.resolveNodeOutputUncached(node, nodeID, relPos, colPos, base)
+
+	subtreeHitCycle := w.hitCycle
+	delete(w.inStack, key)
+	w.hitCycle = prevCycle || subtreeHitCycle
+	if !subtreeHitCycle {
+		if w.slotMemo == nil {
+			w.slotMemo = make(map[likeNodeSlotKey]likeWalkResult)
+		}
+		w.slotMemo[key] = res
+	}
+	return res
+}
+
+func (w *likeCollationWalk) resolveSetBranch(nodeID, colPos int32, base stringCollation) likeWalkResult {
+	if nodeID >= 0 && int(nodeID) < len(w.builder.qry.Nodes) {
+		if cur := w.builder.qry.Nodes[nodeID]; cur != nil &&
+			cur.NodeType == plan.Node_PROJECT && colPos >= 0 && int(colPos) < len(cur.ProjectList) && cur.ProjectList[colPos] != nil {
+			if res := w.resolveExpr(cur.ProjectList[colPos], likeNodeBindCtx(w.builder, nodeID)); res.ok {
+				return res
+			}
+			return likeWalkResult{col: base, ok: true}
+		}
+	}
+	return w.resolveNodeOutput(nodeID, w.nodeDefaultTag(nodeID), colPos, base)
+}
+
+func (w *likeCollationWalk) resolveNodeOutputUncached(
+	node *plan.Node,
+	nodeID, relPos, colPos int32,
+	base stringCollation,
+) likeWalkResult {
 	switch node.NodeType {
 	case plan.Node_TABLE_SCAN:
-		if id, ok := resolveLikeTableCollation(ctx, node.TableDef, colPos); ok {
-			return stringCollation{identity: id, rank: base.rank}, true, true
+		if id, ok := w.resolveTableCollation(node.TableDef, colPos); ok {
+			return likeWalkResult{col: stringCollation{identity: id, rank: base.rank}, ok: true}
 		}
-		return base, true, false
+		return likeWalkResult{col: base, ok: true}
 	case plan.Node_PROJECT:
 		if int(colPos) < len(node.ProjectList) {
-			return adopt(node.ProjectList[colPos], likeNodeBindCtx(builder, nodeID))
+			return w.adopt(node.ProjectList[colPos], likeNodeBindCtx(w.builder, nodeID), base)
 		}
+		return likeWalkResult{col: base, ok: true}
 	case plan.Node_AGG:
 		if len(node.BindingTags) >= 1 && node.BindingTags[0] == relPos && int(colPos) < len(node.GroupBy) {
-			return adopt(node.GroupBy[colPos], likeNodeBindCtx(builder, nodeID))
+			return w.adopt(node.GroupBy[colPos], likeNodeBindCtx(w.builder, nodeID), base)
 		}
 		if len(node.BindingTags) >= 2 && node.BindingTags[1] == relPos && int(colPos) < len(node.AggList) {
-			return adopt(node.AggList[colPos], likeNodeBindCtx(builder, nodeID))
+			return w.adopt(node.AggList[colPos], likeNodeBindCtx(w.builder, nodeID), base)
 		}
+		return likeWalkResult{col: base, ok: true}
 	case plan.Node_WINDOW:
-		if int(colPos) < len(node.WinSpecList) {
-			if w := node.WinSpecList[colPos].GetW(); w != nil && w.WindowFunc != nil {
-				return adopt(w.WindowFunc, likeNodeBindCtx(builder, nodeID))
+		// All Node_WINDOW nodes in one SELECT share windowTag and record their
+		// global column slot in WindowIdx (with optional Node_PARTITION nodes in between).
+		curID := nodeID
+		seenWin := make(map[int32]bool)
+		for curID >= 0 && int(curID) < len(w.builder.qry.Nodes) && !seenWin[curID] {
+			seenWin[curID] = true
+			cur := w.builder.qry.Nodes[curID]
+			if cur == nil {
+				break
+			}
+			if cur.NodeType == plan.Node_WINDOW {
+				if (len(cur.BindingTags) == 0 || cur.BindingTags[0] == relPos) &&
+					cur.GetWindowIdx() == colPos && len(cur.WinSpecList) > 0 {
+					if win := cur.WinSpecList[0].GetW(); win != nil && win.WindowFunc != nil {
+						return w.adopt(win.WindowFunc, likeNodeBindCtx(w.builder, curID), base)
+					}
+					return likeWalkResult{col: base, ok: true}
+				}
+				if len(cur.Children) == 1 {
+					curID = cur.Children[0]
+					continue
+				}
+				break
+			}
+			if cur.NodeType == plan.Node_PARTITION && len(cur.Children) == 1 {
+				curID = cur.Children[0]
+				continue
+			}
+			break
+		}
+		if subCtx := likeNodeBindCtx(w.builder, nodeID); subCtx != nil && subCtx.windowTag == relPos && int(colPos) < len(subCtx.windows) {
+			if win := subCtx.windows[colPos].GetW(); win != nil && win.WindowFunc != nil {
+				return w.adopt(win.WindowFunc, subCtx, base)
 			}
 		}
-	case plan.Node_SINK_SCAN:
+		return likeWalkResult{col: base, ok: true}
+	case plan.Node_DISTINCT, plan.Node_SORT, plan.Node_FILTER, plan.Node_SINK:
+		if len(node.Children) == 1 {
+			childID := node.Children[0]
+			childRel := relPos
+			if len(node.BindingTags) > 0 || childRel < 0 {
+				childRel = w.nodeDefaultTag(childID)
+			}
+			return w.resolveNodeOutput(childID, childRel, colPos, base)
+		}
+		return likeWalkResult{col: base, ok: true}
+	case plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
+		// SINK_SCAN reads its materialized sink step; recursive CTEs fix column
+		// types and collations from their non-recursive anchor (SourceStep[0]).
 		if len(node.SourceStep) > 0 {
 			step := node.SourceStep[0]
-			if step >= 0 && int(step) < len(builder.qry.Steps) {
-				sinkID := builder.qry.Steps[step]
-				if sinkID >= 0 && int(sinkID) < len(builder.qry.Nodes) {
-					if sink := builder.qry.Nodes[sinkID]; sink != nil && len(sink.Children) == 1 {
-						childID := sink.Children[0]
-						childTag := int32(-1)
-						if childID >= 0 && int(childID) < len(builder.qry.Nodes) && len(builder.qry.Nodes[childID].BindingTags) > 0 {
-							childTag = builder.qry.Nodes[childID].BindingTags[0]
-						}
-						return resolveLikeNodeOutputCollation(ctx, childID, childTag, colPos, base, builder, visited)
-					}
-				}
+			if step >= 0 && int(step) < len(w.builder.qry.Steps) {
+				srcRootID := w.builder.qry.Steps[step]
+				return w.resolveNodeOutput(srcRootID, w.nodeDefaultTag(srcRootID), colPos, base)
 			}
 		}
+		return likeWalkResult{col: base, ok: true}
 	case plan.Node_UNION, plan.Node_UNION_ALL,
 		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
 		plan.Node_MINUS, plan.Node_MINUS_ALL:
 		var acc stringCollationAccumulator
-		anyEnriched := false
+		minWeak := false
 		for _, childID := range node.Children {
-			childTag := int32(-1)
-			if childID >= 0 && int(childID) < len(builder.qry.Nodes) && len(builder.qry.Nodes[childID].BindingTags) > 0 {
-				childTag = builder.qry.Nodes[childID].BindingTags[0]
-			}
-			cand, ok, changed := resolveLikeNodeOutputCollation(ctx, childID, childTag, colPos, base, builder, visited)
-			if ok {
-				acc.add(cand)
-				anyEnriched = anyEnriched || changed
+			if cand := w.resolveSetBranch(childID, colPos, base); cand.ok {
+				if !acc.hasAny || cand.col.rank < acc.minRank {
+					minWeak = cand.weak
+				} else if cand.col.rank == acc.minRank && !cand.weak {
+					minWeak = false
+				}
+				acc.add(cand.col)
 			}
 		}
-		if anyEnriched && acc.hasAny {
+		if acc.hasAny {
 			res := acc.result()
-			if res.hasConflict() || res.identity != base.identity || res.rank != base.rank {
-				return res, true, true
+			if res.hasConflict() {
+				return likeWalkResult{col: res, ok: true}
 			}
+			if minWeak && res.identity == types.EnumCollationLegacy && res.rank > base.rank {
+				return likeWalkResult{col: res, ok: true, weak: true}
+			}
+			return likeWalkResult{col: stringCollation{identity: res.identity, rank: base.rank}, ok: true}
 		}
-		return base, true, false
+		return likeWalkResult{col: base, ok: true}
 	default:
-		if node.TableDef != nil {
-			if id, ok := resolveLikeTableCollation(ctx, node.TableDef, colPos); ok {
-				return stringCollation{identity: id, rank: base.rank}, true, true
-			}
-		}
-		if subCtx := likeNodeBindCtx(builder, nodeID); subCtx != nil && int(colPos) < len(subCtx.projects) {
-			return adopt(subCtx.projects[colPos], subCtx)
-		}
+		// Table-backed scans (FUNCTION_SCAN/JSON_TABLE/UNNEST, EXTERNAL_SCAN,
+		// VALUE_SCAN, MATERIAL_SCAN) and other operators must never fall through
+		// to an enclosing BindContext.projects slice.
+		return likeWalkResult{col: base, ok: true}
 	}
-	return base, true, false
 }
 
-func resolveLikeExprCollation(
-	ctx context.Context,
-	expr *Expr,
-	bindCtx *BindContext,
-	builder *QueryBuilder,
-	visited map[[2]int32]bool,
-) (stringCollation, bool, bool) {
+func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWalkResult {
 	base, ok := expressionStringCollation(expr)
 	if !ok {
-		return stringCollation{}, false, false
+		return likeWalkResult{}
 	}
-	if isNullLiteralExpr(expr) || base.rank == 0 || base.rank == 1 ||
-		base.identity != types.EnumCollationLegacy || hasExplicitUTF8MB4Bin(&expr.Typ) {
-		return base, true, false
+	if isNullLiteralExpr(expr) {
+		return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
+	}
+	if base.rank == 0 || base.rank == 1 {
+		return likeWalkResult{col: base, ok: true}
+	}
+	if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 {
+		if !expr.Typ.CollationCoercibilitySet || base.identity == types.EnumCollationLegacy {
+			return w.resolveNodeOutput(sub.NodeId, w.nodeDefaultTag(sub.NodeId), 0, stringCollation{identity: base.identity, rank: 2})
+		}
+		return likeWalkResult{col: base, ok: true}
+	}
+	if base.identity != types.EnumCollationLegacy || hasExplicitUTF8MB4Bin(&expr.Typ) {
+		return likeWalkResult{col: base, ok: true}
+	}
+	if expr.GetLit() != nil {
+		return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
 	}
 
 	if col := expr.GetCol(); col != nil {
-		return resolveLikeColOrCorr(ctx, col.RelPos, col.ColPos, base, bindCtx, builder, visited)
+		return w.resolveColOrCorr(col.RelPos, col.ColPos, base, bindCtx)
 	}
 	if corr := expr.GetCorr(); corr != nil {
-		return resolveLikeColOrCorr(ctx, corr.RelPos, corr.ColPos, base, bindCtx, builder, visited)
-	}
-	if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 {
-		if subCtx := likeNodeBindCtx(builder, sub.NodeId); subCtx != nil && len(subCtx.projects) == 1 {
-			cand, ok, changed := resolveLikeExprCollation(ctx, subCtx.projects[0], subCtx, builder, visited)
-			if ok && changed {
-				return cand, true, true
-			}
-		}
-		return base, true, false
+		return w.resolveColOrCorr(corr.RelPos, corr.ColPos, base, bindCtx)
 	}
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {
 		fnName := strings.ToLower(fn.Func.ObjName)
-		if fnName == "cast" && !fn.SyntaxExplicitCast && len(fn.Args) == 2 && types.T(expr.Typ.Id).IsMySQLString() {
+		if fnName == "cast" && !w.builder.isExplicitStringCast(fn) && !fn.SyntaxExplicitCast &&
+			len(fn.Args) == 2 && fn.Args[0] != nil && types.T(expr.Typ.Id).IsMySQLString() {
 			if isNullLiteralExpr(fn.Args[0]) {
-				return stringCollation{rank: 6}, true, true
+				return likeWalkResult{col: stringCollation{rank: 6}, ok: true, weak: true}
 			}
-			if isCharacterPlanOID(types.T(fn.Args[0].Typ.Id)) {
-				return resolveLikeExprCollation(ctx, fn.Args[0], bindCtx, builder, visited)
+			srcOID := types.T(fn.Args[0].Typ.Id)
+			if isCharacterPlanOID(srcOID) {
+				return w.resolveExpr(fn.Args[0], bindCtx)
 			}
+			if srcOID != types.T_binary && srcOID != types.T_varbinary && srcOID != types.T_blob &&
+				!(fn.Args[0].GetLit() != nil && fn.Args[0].GetLit().IsBin) {
+				// Compiler-inserted non-string implicit cast (e.g. DATE/BOOL/INT in CONCAT).
+				return likeWalkResult{col: stringCollation{rank: 5}, ok: true, weak: true}
+			}
+			return likeWalkResult{col: base, ok: true}
 		}
-		indexes := stringResultValueIndexes(fnName, len(fn.Args))
+		var indexes []int
+		if fnName == "group_concat" {
+			if count := groupConcatValueArgCount(fn); count > 0 {
+				indexes = make([]int, count)
+				for i := range indexes {
+					indexes[i] = i
+				}
+			}
+		} else {
+			indexes = stringResultValueIndexes(fnName, len(fn.Args))
+		}
 		if len(indexes) == 0 {
-			return base, true, false
+			return likeWalkResult{col: base, ok: true}
 		}
 		var acc stringCollationAccumulator
-		anyEnriched := false
+		minWeak := false
 		for _, idx := range indexes {
-			if idx < 0 || idx >= len(fn.Args) {
+			if idx < 0 || idx >= len(fn.Args) || fn.Args[idx] == nil {
 				continue
 			}
-			cand, ok, changed := resolveLikeExprCollation(ctx, fn.Args[idx], bindCtx, builder, visited)
-			if ok {
-				acc.add(cand)
-				anyEnriched = anyEnriched || changed
+			if cand := w.resolveExpr(fn.Args[idx], bindCtx); cand.ok {
+				if !acc.hasAny || cand.col.rank < acc.minRank {
+					minWeak = cand.weak
+				} else if cand.col.rank == acc.minRank && !cand.weak {
+					minWeak = false
+				}
+				acc.add(cand.col)
 			}
 		}
-		if anyEnriched && acc.hasAny {
+		if acc.hasAny {
 			res := acc.result()
-			if res.hasConflict() || res.identity != base.identity || res.rank != base.rank {
-				return res, true, true
-			}
+			return likeWalkResult{col: res, ok: true, weak: minWeak && !res.hasConflict() && res.identity == types.EnumCollationLegacy && res.rank > 2}
 		}
 	}
-	return base, true, false
+	return likeWalkResult{col: base, ok: true}
 }
 
-func resolveLikeColOrCorr(
-	ctx context.Context,
+func (w *likeCollationWalk) resolveColOrCorr(
 	relPos, colPos int32,
 	base stringCollation,
 	bindCtx *BindContext,
-	builder *QueryBuilder,
-	visited map[[2]int32]bool,
-) (stringCollation, bool, bool) {
-	nodeID, ok := resolveLikeBindingNodeID(relPos, bindCtx, builder)
-	if !ok {
-		return base, true, false
+) likeWalkResult {
+	if nodeID, ok := resolveLikeBindingNodeID(relPos, bindCtx, w.builder); ok {
+		return w.resolveNodeOutput(nodeID, relPos, colPos, base)
 	}
-	if visited == nil {
-		visited = make(map[[2]int32]bool)
+	// Same-level aggregates, GROUP BY keys, and windows may be bound before
+	// their Node_AGG / Node_WINDOW operators are appended to builder.qry.Nodes.
+	for c := bindCtx; c != nil; c = c.parent {
+		if colPos < 0 {
+			break
+		}
+		if relPos == c.groupTag && int(colPos) < len(c.groups) {
+			return w.adopt(c.groups[colPos], c, base)
+		}
+		if relPos == c.aggregateTag && int(colPos) < len(c.aggregates) {
+			return w.adopt(c.aggregates[colPos], c, base)
+		}
+		if relPos == c.windowTag && int(colPos) < len(c.windows) {
+			if win := c.windows[colPos].GetW(); win != nil && win.WindowFunc != nil {
+				return w.adopt(win.WindowFunc, c, base)
+			}
+			return likeWalkResult{col: base, ok: true}
+		}
 	}
-	key := [2]int32{relPos, colPos}
-	if visited[key] {
-		return base, true, false
-	}
-	visited[key] = true
-	defer delete(visited, key)
-	return resolveLikeNodeOutputCollation(ctx, nodeID, relPos, colPos, base, builder, visited)
+	return likeWalkResult{col: base, ok: true}
 }

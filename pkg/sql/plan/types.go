@@ -346,8 +346,9 @@ type QueryBuilder struct {
 	equalityRowBounds                map[*plan.Expr]float64
 
 	// Domain metadata is reused only while this statement is being planned.
-	enumDomains    map[enumDomainKey]*enumDomainInfo
-	lastEnumDomain *enumDomainInfo
+	enumDomains         map[enumDomainKey]*enumDomainInfo
+	lastEnumDomain      *enumDomainInfo
+	explicitStringCasts map[*plan.Function]struct{}
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32

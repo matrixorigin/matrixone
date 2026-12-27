@@ -322,6 +322,14 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			}
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)
+			if err == nil && b.builder != nil && text {
+				if fn := expr.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "cast") {
+					if b.builder.explicitStringCasts == nil {
+						b.builder.explicitStringCasts = make(map[*plan.Function]struct{})
+					}
+					b.builder.explicitStringCasts[fn] = struct{}{}
+				}
+			}
 		}
 
 	case *tree.BitCastExpr:
