@@ -70,7 +70,7 @@ func (hashBuild *HashBuild) completeLocalDomain(pass bool) {
 	if source == nil {
 		return
 	}
-	source.Complete(pass)
+	hashBuild.ctr.domainElapsed += source.Complete(pass)
 	hashBuild.ctr.domainSource = nil
 	if hashBuild.OpAnalyzer != nil {
 		stats := hashBuild.OpAnalyzer.GetOpStats()

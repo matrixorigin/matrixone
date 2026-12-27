@@ -488,6 +488,11 @@ select trim(both from ' abc '), trim(leading from ' abcd'), trim(trailing from '
 select trim(both 'abc' from ' abc'), trim(leading 'abc' from 'abcd'), trim(trailing 'abc' from 'axabc');
 select trim('嗷嗷' from '嗷嗷abc嗷嗷'), trim(both '嗷嗷' from '嗷嗷abc嗷嗷'), trim(leading '嗷嗷' from '嗷嗷abcd嗷嗷'), trim(trailing '嗷嗷' from '嗷嗷abc嗷嗷');
 select trim(null from ' abc '), trim('abc' from null), trim(null from null);
+select trim(both '202' from '20202'), trim(both '202' from '20202202'), trim(both 'aa' from 'aaaaa'), trim(both '202' from '202x202');
+drop table if exists t1;
+create table t1(a varchar(20), b varchar(20) generated always as (trim(both '202' from a)) stored, check (trim(both '202' from a) <> '02'));
+insert into t1(a) values('20202');
+select b, trim(both '202' from a) from t1;
 
 drop table if exists t1;
 create table t1(a varchar(100), b varchar(100));

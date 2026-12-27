@@ -10840,6 +10840,36 @@ func initTrimTestCase() []tcTemp {
 			trimWord: "嗷嗷0k七七",
 			output:   "",
 		},
+		{
+			mode:     "leading",
+			input:    "20202",
+			trimWord: "202",
+			output:   "02",
+		},
+		{
+			mode:     "trailing",
+			input:    "20202",
+			trimWord: "202",
+			output:   "20",
+		},
+		{
+			mode:     "both",
+			input:    "202x202",
+			trimWord: "202",
+			output:   "x",
+		},
+		{
+			mode:     "both",
+			input:    "aaaaa",
+			trimWord: "aa",
+			output:   "a",
+		},
+		{
+			mode:     "both",
+			input:    "20202",
+			trimWord: "",
+			output:   "20202",
+		},
 	}
 
 	var testInputs = make([]tcTemp, 0, len(cases))
@@ -10868,7 +10898,59 @@ func TestTrim(t *testing.T) {
 	for _, tc := range testCases {
 		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Trim)
 		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		require.True(t, s, "case is %q, err info is %q", tc.info, info)
+	}
+}
+
+// Matches at the two ends can share bytes. The order then decides the result:
+// queries remove the leading matches first, and stored overload 0 does not.
+func TestTrimBothOverlap(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	inputs := []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"both", "both", "both", "both", "both", "both"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"202", "202", "aba", "七八七", "202", ""},
+			[]bool{false, false, false, false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"20202", "20202202", "ababa", "七八七八七", "", "20202"},
+			[]bool{false, false, false, false, true, false}),
+	}
+	nulls := []bool{false, false, false, false, true, true}
+	for _, tc := range []struct {
+		overload int32
+		want     []string
+	}{
+		{0, []string{"20", "20", "ab", "七八", "", ""}},
+		{1, []string{"02", "02", "ba", "八七", "", ""}},
+	} {
+		fn, err := GetFunctionById(proc.Ctx, EncodeOverloadID(TRIM, tc.overload))
+		require.NoError(t, err)
+		eval, _, _, _ := fn.GetExecuteMethod()
+		fcTC := NewFunctionTestCase(proc, inputs,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, nulls), eval)
+		s, info := fcTC.RunAndFree()
+		require.True(t, s, "overload %d: %s", tc.overload, info)
+	}
+}
+
+func TestTrimBinding(t *testing.T) {
+	args := []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()}
+	stored := WithStoredUnaryOperandBinding(t.Context())
+	current, legacy := EncodeOverloadID(TRIM, 1), EncodeOverloadID(TRIM, 0)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want int64
+	}{
+		{"query", t.Context(), current},
+		{"stored", stored, legacy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, source := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_varbinary, types.T_int64} {
+				args[2] = source.ToType()
+				fn, err := GetFunctionByName(tc.ctx, "trim", args)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, fn.GetEncodedOverloadID(), source.String())
+			}
+		})
 	}
 }
 
