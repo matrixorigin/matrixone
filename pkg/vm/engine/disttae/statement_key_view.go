@@ -152,7 +152,7 @@ func (tbl *txnTableDelegate) NewStatementKeyView(
 		if v.partitionTables[id] != nil {
 			continue
 		}
-		parts, err := d.combined.tbl.tablesFunc()
+		parts, err := d.combined.tbl.relations(ctx)
 		if err != nil {
 			return nil, err
 		}

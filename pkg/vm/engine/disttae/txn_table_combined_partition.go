@@ -16,8 +16,11 @@ package disttae
 
 import (
 	"context"
+	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/partitionprune"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -60,28 +63,57 @@ func getPartitionPrunePKFunc(
 	}
 }
 
-func getPartitionTableFunc(
+func getPartitionTableWithCtxFunc(
 	proc *process.Process,
 	metadata partition.PartitionMetadata,
 	db *txnDatabase,
-) tablesFunc {
-	relations := make([]engine.Relation, 0, len(metadata.Partitions))
-	return func() ([]engine.Relation, error) {
-		if len(relations) > 0 {
-			return relations, nil
+) tablesWithCtxFunc {
+	var mu sync.Mutex
+	cached := make(map[uint32][]engine.Relation)
+	return func(ctx context.Context) ([]engine.Relation, error) {
+		if ctx == nil {
+			ctx = proc.Ctx
 		}
+		accountID, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		if rels, ok := cached[accountID]; ok {
+			mu.Unlock()
+			return rels, nil
+		}
+		mu.Unlock()
+
+		// Resolve every declared child into a local slice without holding mu
+		// across catalog reads, preserving cancellation isolation and retryability.
+		relations := make([]engine.Relation, 0, len(metadata.Partitions))
 		for _, p := range metadata.Partitions {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			rel, err := db.relation(
-				proc.Ctx,
+				ctx,
 				p.PartitionTableName,
 				proc,
 			)
 			if err != nil {
-				relations = relations[:0]
 				return nil, err
+			}
+			if rel == nil {
+				return nil, moerr.NewNoSuchTable(ctx, db.databaseName, p.PartitionTableName)
 			}
 			relations = append(relations, rel)
 		}
+
+		// Publish only the complete, immutable slice.
+		mu.Lock()
+		if existing, ok := cached[accountID]; ok {
+			mu.Unlock()
+			return existing, nil
+		}
+		cached[accountID] = relations
+		mu.Unlock()
 		return relations, nil
 	}
 }

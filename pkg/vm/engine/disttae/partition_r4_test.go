@@ -16,16 +16,28 @@ package disttae
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -205,14 +217,14 @@ func TestPartitionDDLR6CombinedRelations(t *testing.T) {
 	add(102, "b", features.Partition)
 
 	type combinedRelProvider interface {
-		CombinedRelations() ([]engine.Relation, bool, error)
+		CombinedRelations(context.Context) ([]engine.Relation, bool, error)
 	}
 
 	r, err := openCreatedTable(txn.proc.Ctx, parent, txn.proc)
 	require.NoError(t, err)
 	provider, ok := r.(combinedRelProvider)
-	require.True(t, ok, "combined delegate must expose CombinedRelations")
-	children, isCombined, err := provider.CombinedRelations()
+	require.True(t, ok, "combined delegate must expose CombinedRelations(ctx)")
+	children, isCombined, err := provider.CombinedRelations(txn.proc.Ctx)
 	require.NoError(t, err)
 	require.True(t, isCombined)
 	require.Len(t, children, 2)
@@ -222,8 +234,220 @@ func TestPartitionDDLR6CombinedRelations(t *testing.T) {
 	plain := &txnTableDelegate{origin: add(103, "plain", 0)}
 	plainProvider, ok := engine.Relation(plain).(combinedRelProvider)
 	require.True(t, ok)
-	none, isCombined, err := plainProvider.CombinedRelations()
+	none, isCombined, err := plainProvider.CombinedRelations(txn.proc.Ctx)
 	require.NoError(t, err)
 	require.False(t, isCombined)
 	require.Nil(t, none)
+}
+
+func TestPartitionDDLR7BuildBlockReadersCombined(t *testing.T) {
+	const service = "r7-combined-block-readers-test"
+	admission := new(remoteMembershipFilterAdmission)
+	rt := moruntime.NewRuntime(metadata.ServiceType_CN, service, nil)
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	rt.SetGlobalVariables(moruntime.CNMemoryThrottler, admission)
+
+	proc := testutil.NewProcess(t)
+	e := &Engine{service: service, fs: proc.GetFileService()}
+	tableDef := &plan.TableDef{
+		Name: "pt_multi_cn",
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"},
+	}
+	payload := append([]byte{docfilter.TagSorted64}, make([]byte, 8)...)
+
+	makePart := func(blocks int, seed byte) engine.RelData {
+		d := readutil.NewBlockListRelationData(0)
+		for i := 0; i < blocks; i++ {
+			blk := objectio.BlockInfo{BlockID: objectio.Blockid{seed, byte(i + 1)}}
+			d.AppendBlockInfo(&blk)
+		}
+		require.NoError(t, d.AttachTombstones(&mockTombstoner{}))
+		return d
+	}
+
+	for _, tc := range []struct {
+		name       string
+		partBlocks []int
+		num        int
+	}{
+		{"empty_combined", []int{0, 0}, 2},
+		{"single_partition_many_readers", []int{3}, 2},
+		{"single_partition_padded", []int{1}, 3},
+		{"two_partitions_balanced", []int{3, 2}, 4},
+		{"four_partitions_merged_into_two", []int{1, 2, 1, 1}, 2},
+		{"four_partitions_merged_into_one", []int{2, 1, 1, 1}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeAcq := admission.acquired.Load()
+			beforeRel := admission.released.Load()
+			combined := newCombinedRelData()
+			for i, cnt := range tc.partBlocks {
+				part := makePart(cnt, byte(i+1))
+				combined.tables = append(combined.tables, part)
+				combined.cnt += part.DataCnt()
+			}
+			var readers []engine.Reader
+			var err error
+			require.NotPanics(t, func() {
+				readers, err = e.BuildBlockReaders(
+					t.Context(),
+					proc,
+					timestamp.Timestamp{},
+					nil,
+					tableDef,
+					combined,
+					tc.num,
+					engine.FilterHint{MembershipFilterBytes: payload},
+				)
+			})
+			require.NoError(t, err)
+			require.Len(t, readers, tc.num)
+			for _, rd := range readers {
+				require.NoError(t, rd.Close())
+			}
+			require.Equal(t, admission.acquired.Load()-beforeAcq, admission.released.Load()-beforeRel)
+		})
+	}
+
+	// Preserve existing CombinedRelData.Split contract tested by TestCombinedRelData_Split.
+	require.PanicsWithValue(t, "not implemented", func() {
+		(&CombinedRelData{}).Split(0)
+	})
+}
+
+func TestPartitionDDLR7CombinedRelationsCtxAndRace(t *testing.T) {
+	type combinedRelProvider interface {
+		CombinedRelations(context.Context) ([]engine.Relation, bool, error)
+	}
+
+	newServableEngine := func() *Engine {
+		eng := &Engine{}
+		cc := cache.NewCatalog()
+		cc.UpdateDuration(types.TS{}, types.MaxTs())
+		eng.catalog.Store(cc)
+		return eng
+	}
+
+	t.Run("account_switched_ctx_and_missing_child_error", func(t *testing.T) {
+		eng := newServableEngine()
+		op, txn := newResetTxnForTest(t, eng)
+		ps := &r4PartitionService{}
+		txn.proc.Base.PartitionService = ps
+		txn.proc.Base.TxnOperator = op
+		// Process context is bound to subscriber account 2, while publisher tables live in account 1.
+		subCtx := defines.AttachAccountId(t.Context(), 2)
+		pubCtx := defines.AttachAccountId(t.Context(), 1)
+		txn.proc.Ctx = subCtx
+		db := &txnDatabase{op: op, databaseId: 10, databaseName: "pub_db"}
+		txn.databaseOps.addCreateDatabase(genDatabaseKey(1, "pub_db"), 1, db)
+		addPub := func(id uint64, name string, flags uint64) *txnTable {
+			obj := &txnTable{db: db, accountId: 1, tableId: id, tableName: name, extraInfo: &api.SchemaExtra{FeatureFlag: flags}, eng: eng}
+			txn.tableOps.addCreateTable(genTableKey(1, name, 10, "pub_db"), 1, obj)
+			return obj
+		}
+		parent := addPub(100, "pt", features.Partitioned)
+		addPub(101, "a", features.Partition)
+		addPub(102, "b", features.Partition)
+
+		r, err := openTxnTable(pubCtx, parent, txn.proc, true, false)
+		require.NoError(t, err)
+		provider, ok := r.(combinedRelProvider)
+		require.True(t, ok, "combined delegate must expose CombinedRelations(ctx)")
+
+		children, isCombined, err := provider.CombinedRelations(pubCtx)
+		require.NoError(t, err)
+		require.True(t, isCombined)
+		require.Len(t, children, 2)
+		require.EqualValues(t, 101, children[0].GetTableID(pubCtx))
+		require.EqualValues(t, 102, children[1].GetTableID(pubCtx))
+
+		// Wrong tenant ctx must report an error rather than silently returning an empty list.
+		_, _, err = provider.CombinedRelations(subCtx)
+		require.Error(t, err)
+	})
+
+	t.Run("concurrent_first_read_race_and_complete_slice", func(t *testing.T) {
+		eng := newServableEngine()
+		op, txn := newResetTxnForTest(t, eng)
+		ps := &r4PartitionService{}
+		txn.proc.Base.PartitionService = ps
+		txn.proc.Base.TxnOperator = op
+		ctx := defines.AttachAccountId(t.Context(), 0)
+		txn.proc.Ctx = ctx
+		db := &txnDatabase{op: op, databaseId: 10, databaseName: "db"}
+		txn.databaseOps.addCreateDatabase(genDatabaseKey(0, "db"), 1, db)
+		add := func(id uint64, name string, flags uint64) *txnTable {
+			obj := &txnTable{db: db, tableId: id, tableName: name, extraInfo: &api.SchemaExtra{FeatureFlag: flags}, eng: eng}
+			txn.tableOps.addCreateTable(genTableKey(0, name, 10, "db"), 1, obj)
+			return obj
+		}
+		parent := add(100, "pt", features.Partitioned)
+		add(101, "a", features.Partition)
+		add(102, "b", features.Partition)
+
+		r, err := openTxnTable(ctx, parent, txn.proc, true, false)
+		require.NoError(t, err)
+		del := r.(*txnTableDelegate)
+
+		const workers = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var errs atomic.Int64
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				rels, err := del.combined.tbl.tablesFunc()
+				if err != nil || len(rels) != 2 {
+					errs.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		require.Zero(t, errs.Load())
+	})
+
+	t.Run("second_child_failure_retry_and_cancel_isolation", func(t *testing.T) {
+		eng := newServableEngine()
+		op, txn := newResetTxnForTest(t, eng)
+		ps := &r4PartitionService{}
+		txn.proc.Base.PartitionService = ps
+		txn.proc.Base.TxnOperator = op
+		ctx := defines.AttachAccountId(t.Context(), 0)
+		txn.proc.Ctx = ctx
+		db := &txnDatabase{op: op, databaseId: 10, databaseName: "db"}
+		txn.databaseOps.addCreateDatabase(genDatabaseKey(0, "db"), 1, db)
+		add := func(id uint64, name string, flags uint64) *txnTable {
+			obj := &txnTable{db: db, tableId: id, tableName: name, extraInfo: &api.SchemaExtra{FeatureFlag: flags}, eng: eng}
+			txn.tableOps.addCreateTable(genTableKey(0, name, 10, "db"), 1, obj)
+			return obj
+		}
+		parent := add(100, "pt", features.Partitioned)
+		add(101, "a", features.Partition)
+		// Omit child "b" initially so the first attempt fails on the second child.
+		r, err := openTxnTable(ctx, parent, txn.proc, true, false)
+		require.NoError(t, err)
+		provider, ok := r.(combinedRelProvider)
+		require.True(t, ok)
+
+		_, _, err = provider.CombinedRelations(ctx)
+		require.Error(t, err)
+
+		// Now install child "b", verify a cancelled caller fails without poisoning
+		// the cache, and a live caller resolves and caches all children.
+		add(102, "b", features.Partition)
+		cancelledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _, err = provider.CombinedRelations(cancelledCtx)
+		require.ErrorIs(t, err, context.Canceled)
+
+		rels, isCombined, err := provider.CombinedRelations(ctx)
+		require.NoError(t, err)
+		require.True(t, isCombined)
+		require.Len(t, rels, 2)
+		require.EqualValues(t, 101, rels[0].GetTableID(ctx))
+		require.EqualValues(t, 102, rels[1].GetTableID(ctx))
+	})
 }

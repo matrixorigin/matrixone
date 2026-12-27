@@ -859,9 +859,9 @@ func tableColumnExtrema(
 	minMaxIdx int,
 ) (any, int32, bool, error) {
 	if combined, ok := rel.(interface {
-		CombinedRelations() ([]engine.Relation, bool, error)
+		CombinedRelations(context.Context) ([]engine.Relation, bool, error)
 	}); ok {
-		children, isCombined, err := combined.CombinedRelations()
+		children, isCombined, err := combined.CombinedRelations(ctx)
 		if err != nil {
 			return nil, 0, false, err
 		}

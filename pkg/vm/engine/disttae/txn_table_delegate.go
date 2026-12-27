@@ -1181,11 +1181,15 @@ func (tbl *txnTableDelegate) MaxAndMinValuesUsePlannerColumns() bool {
 	return !tbl.combined.is && tbl.origin.MaxAndMinValuesUsePlannerColumns()
 }
 
-func (tbl *txnTableDelegate) CombinedRelations() ([]engine.Relation, bool, error) {
+func (tbl *txnTableDelegate) IsCombinedRelation() bool {
+	return tbl.combined.is
+}
+
+func (tbl *txnTableDelegate) CombinedRelations(ctx context.Context) ([]engine.Relation, bool, error) {
 	if !tbl.combined.is {
 		return nil, false, nil
 	}
-	rels, err := tbl.combined.tbl.tablesFunc()
+	rels, err := tbl.combined.tbl.relations(ctx)
 	return rels, true, err
 }
 
@@ -1440,8 +1444,11 @@ func (tbl *txnTableDelegate) getReadRequest(
 // A nil slice reports an unpublished slot. Never expose a prefix of the
 // child indexes, even when some partitions have already replayed the DDL.
 func (tbl *txnTableDelegate) getPartitionIndexesTables(
-	proc *process.Process, metadata partition.PartitionMetadata,
+	ctx context.Context, proc *process.Process, metadata partition.PartitionMetadata,
 ) ([]engine.Relation, error) {
+	if ctx == nil {
+		ctx = proc.Ctx
+	}
 	e := tbl.origin.db.getEng()
 	idx := slices.Index(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId)
 	if idx < 0 {
@@ -1451,8 +1458,8 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 	relations := make([]engine.Relation, 0, len(metadata.Partitions))
 	for _, p := range metadata.Partitions {
 		_, _, r, err := e.GetRelationById(
-			proc.Ctx,
-			proc.GetTxnOperator(),
+			ctx,
+			tbl.origin.db.op,
 			p.PartitionID,
 		)
 		if err != nil {
@@ -1464,8 +1471,8 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 			return nil, nil
 		}
 		_, _, r, err = e.GetRelationById(
-			proc.Ctx,
-			proc.GetTxnOperator(),
+			ctx,
+			tbl.origin.db.op,
 			indexes[idx],
 		)
 		if err != nil {

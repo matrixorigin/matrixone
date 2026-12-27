@@ -48,11 +48,21 @@ type prunePKFunc func(
 
 type tablesFunc func() ([]engine.Relation, error)
 
+type tablesWithCtxFunc func(ctx context.Context) ([]engine.Relation, error)
+
 type combinedTxnTable struct {
-	primary     *txnTable
-	pruneFunc   pruneFunc
-	tablesFunc  tablesFunc
-	prunePKFunc prunePKFunc
+	primary           *txnTable
+	pruneFunc         pruneFunc
+	tablesFunc        tablesFunc
+	tablesWithCtxFunc tablesWithCtxFunc
+	prunePKFunc       prunePKFunc
+}
+
+func (t *combinedTxnTable) relations(ctx context.Context) ([]engine.Relation, error) {
+	if t.tablesWithCtxFunc != nil {
+		return t.tablesWithCtxFunc(ctx)
+	}
+	return t.tablesFunc()
 }
 
 func newCombinedTxnTable(
@@ -172,7 +182,7 @@ func (t *combinedTxnTable) BuildReaders(
 
 	var readers []engine.Reader
 	if relData == nil {
-		tables, err := t.tablesFunc()
+		tables, err := t.relations(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -253,7 +263,7 @@ func (t *combinedTxnTable) BuildShardingReaders(
 func (t *combinedTxnTable) Rows(
 	ctx context.Context,
 ) (uint64, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -274,7 +284,7 @@ func (t *combinedTxnTable) Stats(
 	ctx context.Context,
 	sync bool,
 ) (*statsinfo.StatsInfo, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +305,7 @@ func (t *combinedTxnTable) Size(
 	ctx context.Context,
 	columnName string,
 ) (uint64, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -317,7 +327,7 @@ func (t *combinedTxnTable) CollectTombstones(
 	txnOffset int,
 	policy engine.TombstoneCollectPolicy,
 ) (engine.Tombstoner, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +350,7 @@ func (t *combinedTxnTable) CollectTombstones(
 }
 
 func (t *combinedTxnTable) StarCount(ctx context.Context) (uint64, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -357,7 +367,7 @@ func (t *combinedTxnTable) StarCount(ctx context.Context) (uint64, error) {
 }
 
 func (t *combinedTxnTable) EstimateCommittedTombstoneCount(ctx context.Context) (int, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -379,7 +389,7 @@ func (t *combinedTxnTable) CollectChanges(
 	skipDeletes bool,
 	mp *mpool.MPool,
 ) (engine.ChangesHandle, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -940,7 +950,7 @@ func (t *combinedTxnTable) CollectObjectList(
 }
 
 func (t *combinedTxnTable) ApproxObjectsNum(ctx context.Context) int {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return 0
 	}
@@ -961,7 +971,7 @@ func (t *combinedTxnTable) MergeObjects(
 }
 
 func (t *combinedTxnTable) GetNonAppendableObjectStats(ctx context.Context) ([]objectio.ObjectStats, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -982,7 +992,7 @@ func (t *combinedTxnTable) GetColumMetadataScanInfo(
 	name string,
 	visitTombstone bool,
 ) ([]*plan.MetadataScanInfo, error) {
-	tables, err := t.tablesFunc()
+	tables, err := t.relations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1081,7 +1091,7 @@ func (t *combinedTxnTable) PrimaryKeysMayBeModified(
 	} else {
 		// A primary-key-only lock can carry an encoded composite key. The
 		// batch has no partition column to evaluate the partition expressions.
-		relations, err = t.tablesFunc()
+		relations, err = t.relations(ctx)
 	}
 	if err != nil {
 		return false, err

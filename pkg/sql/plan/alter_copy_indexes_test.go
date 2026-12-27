@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/stretchr/testify/require"
 )
 
@@ -137,5 +138,50 @@ func TestAlterCopyCloneChecksIncludedValues(t *testing.T) {
 				require.Equal(t, change == "unchanged", clones["ivf"])
 			})
 		}
+	}
+}
+
+func TestPartitionDDLR7AlterCopyCloneSkipsPartitioned(t *testing.T) {
+	base := func() *TableDef {
+		return &TableDef{
+			Name: "src",
+			Cols: []*ColDef{
+				{Name: "id", ColId: 0, Seqnum: 1, Typ: Type{Id: int32(types.T_int32), NotNullable: true}},
+				{Name: "v", ColId: 1, Seqnum: 2, Typ: Type{Id: int32(types.T_int32)}},
+			},
+			Pkey:    &PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+			Indexes: []*pb.IndexDef{{IndexName: "k0", IndexTableName: "hidden_k0", Parts: []string{"v", catalog.CreateAlias("id")}}},
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		decorate func(old, target *TableDef)
+		want     bool
+	}{
+		{"plain_clones", func(*TableDef, *TableDef) {}, true},
+		{"feature_flag_partitioned", func(old, target *TableDef) {
+			old.FeatureFlag |= features.Partitioned
+			target.FeatureFlag |= features.Partitioned
+		}, false},
+		{"partition_def_present", func(old, target *TableDef) {
+			old.Partition = &pb.Partition{}
+			target.Partition = &pb.Partition{}
+		}, false},
+		{"target_only_partitioned", func(_ *TableDef, target *TableDef) {
+			target.FeatureFlag |= features.Partitioned
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := base()
+			target := DeepCopyTableDef(old, true)
+			target.Name = "copy"
+			tc.decorate(old, target)
+			ctx := initAlterTableContext(old, target, "db")
+			locator := alterCopyPrimaryKeyUnchanged(old, target, ctx, nil)
+			require.True(t, locator)
+			clone, err := alterCopyCloneIndexes(old, target, ctx, nil, locator)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, clone["k0"])
+		})
 	}
 }

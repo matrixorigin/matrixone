@@ -217,14 +217,18 @@ func openTxnTable(ctx context.Context, origin *txnTable, process *process.Proces
 				tbl.combined.layout = &metadata.Partitions[0]
 			}
 			if partitioned {
+				withCtx := getPartitionTableWithCtxFunc(process, metadata, db)
 				combined = newCombinedTxnTable(
 					tbl.origin,
-					getPartitionTableFunc(process, metadata, db),
+					func() ([]engine.Relation, error) {
+						return withCtx(process.Ctx)
+					},
 					getPruneTablesFunc(process, metadata, db, tbl.origin),
 					getPartitionPrunePKFunc(process, metadata, db),
 				)
+				combined.tablesWithCtxFunc = withCtx
 			} else {
-				relations, err := tbl.getPartitionIndexesTables(process, metadata)
+				relations, err := tbl.getPartitionIndexesTables(ctx, process, metadata)
 				if err != nil {
 					return nil, err
 				}

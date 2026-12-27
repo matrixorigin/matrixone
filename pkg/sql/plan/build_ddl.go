@@ -4700,12 +4700,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		Database:       databaseName,
 		TableDef:       tableDef,
 		IsClusterTable: util.TableIsClusterTable(tableDef.GetTableType()),
-		RawSQL: tree.StringWithOpts(
-			stmt,
-			dialect.MYSQL,
-			tree.WithQuoteIdentifier(),
-			tree.WithSingleQuoteString(),
-		),
+		RawSQL:         FormatAlterTableReplaySQL(stmt),
 	}
 	colMap := make(map[string]*ColDef)
 	for _, col := range tableDef.Cols {

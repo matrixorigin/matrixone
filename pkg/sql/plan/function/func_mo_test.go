@@ -841,6 +841,7 @@ type r6MockRelation struct {
 	combined     bool
 	children     []engine.Relation
 	childrenErr  error
+	seenCtx      context.Context
 	usePlanner   bool
 	tableDef     *plan.TableDef
 	attrs        []*engine.Attribute
@@ -852,7 +853,8 @@ type r6MockRelation struct {
 	panicExtrema bool
 }
 
-func (r *r6MockRelation) CombinedRelations() ([]engine.Relation, bool, error) {
+func (r *r6MockRelation) CombinedRelations(ctx context.Context) ([]engine.Relation, bool, error) {
+	r.seenCtx = ctx
 	return r.children, r.combined, r.childrenErr
 }
 
@@ -1030,4 +1032,70 @@ func TestPartitionDDLR6ColExtrema(t *testing.T) {
 			require.ErrorIs(t, err, injected)
 		}
 	})
+}
+
+func TestPartitionDDLR7ColExtremaSubscriptionCtx(t *testing.T) {
+	persistedBlk := objectio.BlockInfo{BlockID: objectio.Blockid{1}}
+	attrs := []*engine.Attribute{
+		{Name: "id", Type: types.T_int32.ToType()},
+		{Name: "v", Type: types.T_int32.ToType()},
+	}
+	p0 := &r6MockRelation{
+		attrs:   attrs,
+		relData: &r6MockRelData{blocks: []objectio.BlockInfo{persistedBlk}},
+		extrema: [][2]any{{int32(1), int32(1)}, {int32(10), int32(10)}},
+	}
+	p1 := &r6MockRelation{
+		attrs:   attrs,
+		relData: &r6MockRelData{blocks: []objectio.BlockInfo{persistedBlk}},
+		extrema: [][2]any{{int32(11), int32(11)}, {int32(50), int32(50)}},
+	}
+	parent := &r6MockRelation{
+		combined:     true,
+		children:     []engine.Relation{p0, p1},
+		attrs:        attrs,
+		relData:      &r6MockRelData{blocks: []objectio.BlockInfo{persistedBlk}, panicOnGet: true},
+		panicExtrema: true,
+	}
+
+	ctrl := gomock.NewController(t)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	subDB := mock_frontend.NewMockDatabase(ctrl)
+	pubDB := mock_frontend.NewMockDatabase(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	// Subscriber runs under account 7; fallbackSubscriptionSQL returns publisher account 2 / db "origin".
+	proc.Ctx = context.WithValue(defines.AttachAccountId(t.Context(), 7), defines.EngineKey{}, eng)
+	proc.Base.TxnOperator = txn
+	proc.Base.SessionInfo.SqlHelper = &fallbackSubscriptionSQL{}
+
+	eng.EXPECT().Database(gomock.Any(), "sub", txn).Return(subDB, nil)
+	subDB.EXPECT().IsSubscription(gomock.Any()).Return(true)
+	eng.EXPECT().Database(gomock.Any(), "origin", txn).Return(pubDB, nil)
+	pubDB.EXPECT().Relation(gomock.Any(), "pt", nil).Return(parent, nil)
+
+	in := []*vector.Vector{
+		testutil.MakeVarcharVector([]string{"sub"}, nil, proc.Mp()),
+		testutil.MakeVarcharVector([]string{"pt"}, nil, proc.Mp()),
+		testutil.MakeVarcharVector([]string{"v"}, nil, proc.Mp()),
+	}
+	for _, v := range in {
+		defer v.Free(proc.Mp())
+	}
+	res := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+	defer res.Free()
+	require.NoError(t, res.PreExtendAndReset(1))
+
+	var err error
+	require.NotPanics(t, func() {
+		err = MoTableColMax(in, res, proc, 1, nil)
+	})
+	require.NoError(t, err)
+	require.False(t, res.GetResultVector().IsNull(0))
+	require.Equal(t, "50", res.GetResultVector().GetStringAt(0))
+	require.NotNil(t, parent.seenCtx)
+	accID, err := defines.GetAccountId(parent.seenCtx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, accID)
 }

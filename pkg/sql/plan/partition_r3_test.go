@@ -178,3 +178,64 @@ func TestPartitionDDLR6DropIndexAndFK(t *testing.T) {
 		})
 	}
 }
+
+func TestPartitionDDLR7DropIndexReplayQuoting(t *testing.T) {
+	newCtx := func(tblName string, idxName string) *MockCompilerContext {
+		ctx := NewMockCompilerContext(false)
+		pt := DeepCopyTableDef(ctx.tables["nation"], true)
+		pt.Name = tblName
+		pt.TblId = 9101
+		pt.FeatureFlag |= features.Partitioned
+		pt.Indexes = []*plan.IndexDef{{IndexName: idxName, TableExist: true, Parts: []string{"n_regionkey"}}}
+		ctx.tables[tblName] = pt
+		ctx.objects[tblName] = &ObjectRef{SchemaName: "tpch", ObjName: tblName}
+		return ctx
+	}
+	parse := func(t *testing.T, sql string) tree.Statement {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err, sql)
+		t.Cleanup(stmt.Free)
+		return stmt
+	}
+
+	for _, tc := range []struct {
+		name    string
+		tbl     string
+		idx     string
+		sql     string
+		optKind string
+	}{
+		{"drop_index_hyphen", "t-1", "k-0", "drop index `k-0` on `t-1`", "drop"},
+		{"drop_index_space", "t-1", "k 0", "drop index `k 0` on `t-1`", "drop"},
+		{"drop_index_reserved", "t-1", "select", "drop index `select` on `t-1`", "drop"},
+		{"drop_index_backtick", "t-1", "k`0", "drop index `k``0` on `t-1`", "drop"},
+		{"alter_drop_key_hyphen", "t-1", "k-0", "alter table `t-1` drop key `k-0`", "drop"},
+		{"alter_index_invisible_hyphen", "t-1", "k-0", "alter table `t-1` alter index `k-0` invisible", "alter_index"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCtx(tc.tbl, tc.idx)
+			p, err := BuildPlan(ctx, parse(t, tc.sql), false)
+			require.NoError(t, err)
+			require.Equal(t, plan.DataDefinition_ALTER_TABLE, p.GetDdl().GetDdlType())
+			rawSQL := p.GetDdl().GetAlterTable().GetRawSQL()
+			require.NotEmpty(t, rawSQL)
+			reparsed, err := mysql.ParseOne(t.Context(), rawSQL, 1)
+			require.NoError(t, err, "RawSQL must re-parse cleanly: %s", rawSQL)
+			defer reparsed.Free()
+			alterStmt, ok := reparsed.(*tree.AlterTable)
+			require.True(t, ok)
+			require.Len(t, alterStmt.Options, 1)
+			if tc.optKind == "drop" {
+				dropOpt, ok := alterStmt.Options[0].(*tree.AlterOptionDrop)
+				require.True(t, ok)
+				require.Equal(t, tc.idx, string(dropOpt.Name))
+			} else {
+				idxOpt, ok := alterStmt.Options[0].(*tree.AlterOptionAlterIndex)
+				require.True(t, ok)
+				require.Equal(t, tc.idx, string(idxOpt.Name))
+				require.Equal(t, tree.VISIBLE_TYPE_INVISIBLE, idxOpt.Visibility)
+			}
+		})
+	}
+}

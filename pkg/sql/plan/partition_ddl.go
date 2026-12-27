@@ -264,3 +264,74 @@ func (builder *QueryBuilder) bindPartitionSelection(scan *plan.Node, names tree.
 	scan.NotCacheable = true
 	return nil
 }
+
+// FormatAlterTableReplaySQL serializes an ALTER TABLE statement for partition
+// child replay while preserving backtick quoting on option identifiers such as
+// index and key names (which tree.AlterOptionDrop and tree.AlterOptionAlterIndex
+// emit unquoted via Identifier.Format).
+func FormatAlterTableReplaySQL(stmt *tree.AlterTable) string {
+	var b strings.Builder
+	b.WriteString("alter table ")
+	b.WriteString(tree.StringWithOpts(
+		stmt.Table,
+		dialect.MYSQL,
+		tree.WithQuoteIdentifier(),
+		tree.WithSingleQuoteString(),
+	))
+	for i, opt := range stmt.Options {
+		if i == 0 {
+			b.WriteByte(' ')
+		} else {
+			b.WriteString(", ")
+		}
+		switch o := opt.(type) {
+		case *tree.AlterOptionDrop:
+			switch o.Typ {
+			case tree.AlterTableDropIndex:
+				b.WriteString("drop index ")
+				b.WriteString(sqlquote.Ident(string(o.Name)))
+			case tree.AlterTableDropKey:
+				b.WriteString("drop key ")
+				b.WriteString(sqlquote.Ident(string(o.Name)))
+			case tree.AlterTableDropColumn:
+				b.WriteString("drop column ")
+				b.WriteString(sqlquote.Ident(string(o.Name)))
+			case tree.AlterTableDropForeignKey:
+				b.WriteString("drop foreign key ")
+				b.WriteString(sqlquote.Ident(string(o.Name)))
+			default:
+				b.WriteString(tree.StringWithOpts(
+					opt,
+					dialect.MYSQL,
+					tree.WithQuoteIdentifier(),
+					tree.WithSingleQuoteString(),
+				))
+			}
+		case *tree.AlterOptionAlterIndex:
+			b.WriteString("alter index ")
+			b.WriteString(sqlquote.Ident(string(o.Name)))
+			switch o.Visibility {
+			case tree.VISIBLE_TYPE_VISIBLE:
+				b.WriteString(" visible")
+			case tree.VISIBLE_TYPE_INVISIBLE:
+				b.WriteString(" invisible")
+			}
+		default:
+			b.WriteString(tree.StringWithOpts(
+				opt,
+				dialect.MYSQL,
+				tree.WithQuoteIdentifier(),
+				tree.WithSingleQuoteString(),
+			))
+		}
+	}
+	if stmt.PartitionOption != nil {
+		b.WriteString(tree.StringWithOpts(
+			stmt.PartitionOption,
+			dialect.MYSQL,
+			tree.WithQuoteIdentifier(),
+			tree.WithSingleQuoteString(),
+		))
+	}
+	return b.String()
+}

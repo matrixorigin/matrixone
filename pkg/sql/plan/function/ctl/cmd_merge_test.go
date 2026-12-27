@@ -15,11 +15,26 @@
 package ctl
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/stretchr/testify/require"
+	"context"
 	"math"
 	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseArgs(t *testing.T) {
@@ -163,5 +178,142 @@ func TestParseArgs(t *testing.T) {
 		} else {
 			require.Equal(t, c.r, a)
 		}
+	}
+}
+
+type r7MergeMockEngine struct {
+	engine.Engine
+	db  engine.Database
+	rel engine.Relation
+}
+
+func (e *r7MergeMockEngine) Database(context.Context, string, client.TxnOperator) (engine.Database, error) {
+	return e.db, nil
+}
+func (e *r7MergeMockEngine) GetRelationById(context.Context, client.TxnOperator, uint64) (string, string, engine.Relation, error) {
+	return "db", e.rel.GetTableName(), e.rel, nil
+}
+
+type r7MergeMockDB struct {
+	engine.Database
+	rel engine.Relation
+}
+
+func (d *r7MergeMockDB) Relation(context.Context, string, any) (engine.Relation, error) {
+	return d.rel, nil
+}
+
+type r7MergeMockRel struct {
+	engine.Relation
+	name        string
+	extra       *api.SchemaExtra
+	def         *plan.TableDef
+	panicMerge  bool
+	statsCalls  int
+	mergeCalls  int
+	statsErr    error
+	mergeResult *api.MergeCommitEntry
+	mergeErr    error
+}
+
+func (r *r7MergeMockRel) GetTableName() string                       { return r.name }
+func (r *r7MergeMockRel) GetExtraInfo() *api.SchemaExtra             { return r.extra }
+func (r *r7MergeMockRel) GetTableDef(context.Context) *plan.TableDef { return r.def }
+func (r *r7MergeMockRel) GetNonAppendableObjectStats(context.Context) ([]objectio.ObjectStats, error) {
+	r.statsCalls++
+	return nil, r.statsErr
+}
+func (r *r7MergeMockRel) MergeObjects(context.Context, []objectio.ObjectStats, uint32) (*api.MergeCommitEntry, error) {
+	r.mergeCalls++
+	if r.panicMerge {
+		panic("not implemented")
+	}
+	return r.mergeResult, r.mergeErr
+}
+
+type r7MergeMockTxn struct {
+	client.TxnOperator
+}
+
+type r7MergeMockLockService struct {
+	lockservice.LockService
+	id string
+}
+
+func (m r7MergeMockLockService) GetConfig() lockservice.Config {
+	return lockservice.Config{ServiceID: m.id}
+}
+
+func TestPartitionDDLR7MergeObjectsRejectsCombinedParent(t *testing.T) {
+	const sid = "r7-merge-objects-guard-test"
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(sid, rt)
+	mc := clusterservice.NewMOCluster(
+		sid,
+		nil,
+		time.Hour,
+		clusterservice.WithDisableRefresh(),
+		clusterservice.WithServices(nil, []metadata.TNService{{
+			ServiceID:         "tn1",
+			TxnServiceAddress: "127.0.0.1:6001",
+			Shards:            []metadata.TNShard{{TNShardRecord: metadata.TNShardRecord{ShardID: 1}, ReplicaID: 1}},
+		}}),
+	)
+	defer mc.Close()
+	rt.SetGlobalVariables(moruntime.ClusterService, mc)
+
+	run := func(rel engine.Relation, param string) error {
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		proc.Base.LockService = r7MergeMockLockService{id: sid}
+		proc.Ctx = defines.AttachAccountId(t.Context(), 0)
+		proc.Base.TxnOperator = &r7MergeMockTxn{}
+		proc.Base.SessionInfo.StorageEngine = &r7MergeMockEngine{
+			db:  &r7MergeMockDB{rel: rel},
+			rel: rel,
+		}
+		var err error
+		require.NotPanics(t, func() {
+			_, err = handleCNMerge(proc, cn, param, nil)
+		})
+		return err
+	}
+
+	parent := &r7MergeMockRel{
+		name:       "pt",
+		extra:      &api.SchemaExtra{FeatureFlag: features.Partitioned},
+		def:        &plan.TableDef{Name: "pt", FeatureFlag: features.Partitioned, Partition: &plan.Partition{}},
+		panicMerge: true,
+	}
+	for _, param := range []string{
+		"t:db.pt",
+		"o:100:018f27b6-c6e1-7bef-a1e8-0f639ddedeef_0",
+	} {
+		err := run(parent, param)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "param=%s err=%v", param, err)
+		require.Zero(t, parent.statsCalls)
+		require.Zero(t, parent.mergeCalls)
+	}
+
+	// Non-partitioned plain table and physical partition child must NOT be rejected.
+	sentinel := moerr.NewInternalErrorNoCtx("reached physical stats")
+	for _, tc := range []struct {
+		name  string
+		flags uint64
+	}{
+		{"plain", 0},
+		{"physical_partition", features.Partition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := &r7MergeMockRel{
+				name:     tc.name,
+				extra:    &api.SchemaExtra{FeatureFlag: tc.flags},
+				def:      &plan.TableDef{Name: tc.name, FeatureFlag: tc.flags},
+				statsErr: sentinel,
+			}
+			err := run(rel, "t:db."+tc.name)
+			require.ErrorIs(t, err, sentinel)
+			require.Equal(t, 1, rel.statsCalls)
+		})
 	}
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -232,6 +233,14 @@ func handleCNMerge(
 			logutil.Errorf("mergeblocks err on cn, tblId %d, err %s", tblId, err.Error())
 			return Result{}, err
 		}
+		if isCombinedMergeTarget(ctx, rel) {
+			return Result{}, moerr.NewNotSupportedf(
+				ctx,
+				"cannot execute %s on partitioned parent table %s; specify a physical partition table",
+				MergeObjectsMethod,
+				rel.GetTableName(),
+			)
+		}
 
 		resp, err := mergeAndWrite(rel, a.objs)
 		if err != nil {
@@ -254,6 +263,14 @@ func handleCNMerge(
 		if err != nil {
 			logutil.Errorf("mergeblocks err on cn, table %s, err %s", a.tbl, err.Error())
 			return Result{}, err
+		}
+		if isCombinedMergeTarget(ctx, rel) {
+			return Result{}, moerr.NewNotSupportedf(
+				ctx,
+				"cannot execute %s on partitioned parent table %s; specify a physical partition table",
+				MergeObjectsMethod,
+				rel.GetTableName(),
+			)
 		}
 
 		stats, err := rel.GetNonAppendableObjectStats(ctx)
@@ -331,6 +348,22 @@ func handleCNMerge(
 		}, nil
 	}
 	return Result{}, nil
+}
+
+func isCombinedMergeTarget(ctx context.Context, rel engine.Relation) bool {
+	if rel == nil {
+		return false
+	}
+	if combined, ok := rel.(interface{ IsCombinedRelation() bool }); ok && combined.IsCombinedRelation() {
+		return true
+	}
+	if extra := rel.GetExtraInfo(); extra != nil && features.IsPartitioned(extra.FeatureFlag) {
+		return true
+	}
+	if def := rel.GetTableDef(ctx); def != nil && (def.Partition != nil || features.IsPartitioned(def.FeatureFlag)) {
+		return true
+	}
+	return false
 }
 
 func getTNShard(service string) metadata.TNShard {

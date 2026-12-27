@@ -77,7 +77,7 @@ func alterCopyPrimaryKeyUnchanged(old, target *TableDef, ctx *AlterTableContext,
 // definitions must survive unchanged; a matching name alone is insufficient.
 func alterCopyCloneIndexes(old, target *TableDef, ctx *AlterTableContext, preserved map[string]bool, locatorUnchanged bool) (map[string]bool, error) {
 	clone := make(map[string]bool)
-	if !locatorUnchanged {
+	if !locatorUnchanged || isPartitionedTableDef(old) || isPartitionedTableDef(target) {
 		return clone, nil
 	}
 	byName := make(map[string][]*plan.IndexDef)

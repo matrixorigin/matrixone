@@ -1462,23 +1462,30 @@ func alterCopyMasterOptions(
 	if len(opt.GetSkipIndexesCopy()) == 0 {
 		return opt, nil
 	}
+	// Partitioned replicas populate each physical partition's hidden index
+	// tables during INSERT ... SELECT. Leaving SkipIndexesCopy populated would
+	// skip partition index maintenance and invoke cloneUnaffectedIndexes on the
+	// combined parent index relation.
+	if features.IsPartitioned(planned.GetFeatureFlag()) || features.IsPartitioned(replica.GetFeatureFlag()) ||
+		planned.GetPartition() != nil || replica.GetPartition() != nil {
+		copyOpt := *opt
+		copyOpt.SkipIndexesCopy = nil
+		return &copyOpt, nil
+	}
 	effective := opt
 	var source *plan.TableDef
 	for _, index := range planned.Indexes {
 		if !opt.SkipIndexesCopy[index.IndexName] || !catalog.IsMasterIndexAlgo(index.IndexAlgo) {
 			continue
 		}
-		// Partition index rows are populated from each replacement partition.
-		if !features.IsPartitioned(replica.FeatureFlag) {
-			if source == nil {
-				source = sourceDef(ctx)
-				if source == nil || source.TblId != planned.TblId || source.Version != planned.Version {
-					return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
-				}
+		if source == nil {
+			source = sourceDef(ctx)
+			if source == nil || source.TblId != planned.TblId || source.Version != planned.Version {
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 			}
-			if masterIndexSeqnumsMatch(index, source, replica) {
-				continue
-			}
+		}
+		if masterIndexSeqnumsMatch(index, source, replica) {
+			continue
 		}
 		if effective == opt {
 			copyOpt := *opt
@@ -1583,62 +1590,102 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	if len(surviving) == 0 {
 		return nil
 	}
-	constraint, err := GetConstraintDef(c.proc.Ctx, target)
-	if err != nil {
-		return err
+	var children []engine.Relation
+	var isCombined bool
+	if combined, ok := target.(interface {
+		CombinedRelations(context.Context) ([]engine.Relation, bool, error)
+	}); ok {
+		var err error
+		children, isCombined, err = combined.CombinedRelations(c.proc.Ctx)
+		if err != nil {
+			return err
+		}
 	}
-	targetID := target.GetTableID(c.proc.Ctx)
-	changed := false
-	if constraint != nil {
-		for _, entry := range constraint.Cts {
-			indexes, ok := entry.(*engine.IndexDef)
-			if !ok {
-				continue
-			}
-			for _, index := range indexes.Indexes {
-				key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
-				old, ok := surviving[key]
+
+	preserveConstraint := func(rel engine.Relation, useAlterTable bool) (uint64, error) {
+		constraint, err := GetConstraintDef(c.proc.Ctx, rel)
+		if err != nil {
+			return 0, err
+		}
+		relID := rel.GetTableID(c.proc.Ctx)
+		changed := false
+		if constraint != nil {
+			for _, entry := range constraint.Cts {
+				indexes, ok := entry.(*engine.IndexDef)
 				if !ok {
 					continue
 				}
-				if index.Visible != old.Visible {
-					index.Visible = old.Visible
-					changed = true
-				}
-				sourceVars, err := catalog.IndexParamsSessionVars(old.IndexAlgoParams)
-				if err != nil {
-					return err
-				}
-				targetVars, err := catalog.IndexParamsSessionVars(index.IndexAlgoParams)
-				if err != nil {
-					return err
-				}
-				if bytes.Equal(sourceVars, targetVars) {
-					continue
-				}
-				params := make(map[string]string)
-				if index.IndexAlgoParams != "" {
-					params, err = catalog.IndexParamsStringToMap(index.IndexAlgoParams)
-					if err != nil {
-						return err
+				for _, index := range indexes.Indexes {
+					key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
+					old, ok := surviving[key]
+					if !ok {
+						continue
 					}
-				}
-				index.IndexAlgoParams, err = catalog.IndexParamsMapToJsonStringWithSessionVars(params, sourceVars)
-				if err != nil {
-					return err
-				}
-				changed = true
-				sql := fmt.Sprintf("update mo_catalog.mo_indexes set algo_params = %s where table_id = %d and name = %s and algo_table_type = %s",
-					sqlquote.String(index.IndexAlgoParams), targetID, sqlquote.String(index.IndexName), sqlquote.String(index.IndexAlgoTableType))
-				if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
-					return err
+					if index.Visible != old.Visible {
+						index.Visible = old.Visible
+						changed = true
+					}
+					sourceVars, err := catalog.IndexParamsSessionVars(old.IndexAlgoParams)
+					if err != nil {
+						return 0, err
+					}
+					targetVars, err := catalog.IndexParamsSessionVars(index.IndexAlgoParams)
+					if err != nil {
+						return 0, err
+					}
+					if bytes.Equal(sourceVars, targetVars) {
+						continue
+					}
+					params := make(map[string]string)
+					if index.IndexAlgoParams != "" {
+						params, err = catalog.IndexParamsStringToMap(index.IndexAlgoParams)
+						if err != nil {
+							return 0, err
+						}
+					}
+					index.IndexAlgoParams, err = catalog.IndexParamsMapToJsonStringWithSessionVars(params, sourceVars)
+					if err != nil {
+						return 0, err
+					}
+					changed = true
+					sql := fmt.Sprintf("update mo_catalog.mo_indexes set algo_params = %s where table_id = %d and name = %s and algo_table_type = %s",
+						sqlquote.String(index.IndexAlgoParams), relID, sqlquote.String(index.IndexName), sqlquote.String(index.IndexAlgoTableType))
+					if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
+						return 0, err
+					}
 				}
 			}
 		}
+		if changed {
+			if useAlterTable {
+				ct, err := constraint.MarshalBinary()
+				if err != nil {
+					return 0, err
+				}
+				req := api.NewUpdateConstraintReq(rel.GetDBID(c.proc.Ctx), relID, string(ct))
+				if err = rel.AlterTable(c.proc.Ctx, constraint, []*api.AlterTableReq{req}); err != nil {
+					return 0, err
+				}
+			} else if err = rel.UpdateConstraint(c.proc.Ctx, constraint); err != nil {
+				return 0, err
+			}
+		}
+		return relID, nil
 	}
-	if changed {
-		if err = target.UpdateConstraint(c.proc.Ctx, constraint); err != nil {
-			return err
+
+	targetID, err := preserveConstraint(target, isCombined)
+	if err != nil {
+		return err
+	}
+	var childIDs []uint64
+	if isCombined {
+		childIDs = make([]uint64, 0, len(children))
+		for _, child := range children {
+			childID, err := preserveConstraint(child, true)
+			if err != nil {
+				return err
+			}
+			childIDs = append(childIDs, childID)
 		}
 	}
 	// Visibility is stored in mo_indexes; IndexDef.Visible alone is not the
@@ -1650,7 +1697,15 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	invisible = slices.DeleteFunc(invisible, func(name string) bool {
 		return !survivingNames[sqlcompat.ToLower(name)]
 	})
-	return c.setInvisibleIndexes(targetID, invisible)
+	if err = c.setInvisibleIndexes(targetID, invisible); err != nil {
+		return err
+	}
+	for _, childID := range childIDs {
+		if err = c.setInvisibleIndexes(childID, invisible); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Compile) invisibleIndexNames(tableID uint64, snapshot *plan.Snapshot, account int32) ([]string, error) {
@@ -2779,12 +2834,7 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 						table.ObjectNamePrefix,
 						table.AtTsExpr,
 					)
-					sql := tree.StringWithOpts(
-						stmt,
-						dialect.MYSQL,
-						tree.WithQuoteIdentifier(),
-						tree.WithSingleQuoteString(),
-					)
+					sql := plan2.FormatAlterTableReplaySQL(stmt)
 					if err := c.runSql(sql); err != nil {
 						return err
 					}

@@ -1182,6 +1182,10 @@ func (e *Engine) BuildBlockReaders(
 	var rds []engine.Reader
 	proc := p.(*process.Process)
 	blkCnt := relData.DataCnt()
+	combined, isCombined := relData.(*CombinedRelData)
+	if isCombined {
+		blkCnt = combinedLeafDataCnt(combined)
+	}
 	newNum := num
 	if blkCnt < num {
 		newNum = blkCnt
@@ -1189,7 +1193,7 @@ func (e *Engine) BuildBlockReaders(
 			rds = append(rds, new(readutil.EmptyReader))
 		}
 	}
-	if blkCnt == 0 {
+	if blkCnt == 0 || newNum <= 0 {
 		return rds, nil
 	}
 	fs, err := fileservice.Get[fileservice.FileService](e.fs, defines.SharedFileServiceName)
@@ -1214,30 +1218,153 @@ func (e *Engine) BuildBlockReaders(
 		defer mainFilter.Free()
 	}
 
-	shards := relData.Split(newNum)
+	var shards []engine.RelData
+	if isCombined {
+		shards = splitCombinedBlockData(combined, newNum)
+	} else {
+		shards = relData.Split(newNum)
+	}
+	if len(shards) == 0 {
+		for len(rds) < num {
+			rds = append(rds, new(readutil.EmptyReader))
+		}
+		return rds, nil
+	}
+	buildSource := func(i int) (engine.DataSource, error) {
+		return readutil.NewRemoteDataSource(ctx, fs, ts, shards[i]), nil
+	}
+	buildReader := func(ds engine.DataSource, readerHint engine.FilterHint) (engine.Reader, error) {
+		return readutil.NewReader(
+			ctx,
+			proc.Mp(),
+			e.packerPool,
+			e.fs,
+			def,
+			ts,
+			expr,
+			ds,
+			readutil.GetThresholdForReader(len(shards)),
+			readerHint,
+		)
+	}
+	if len(shards) > newNum {
+		built, err := buildReadersWithMembershipFilter(
+			nil,
+			len(shards),
+			hint,
+			mainFilter,
+			buildSource,
+			buildReader,
+		)
+		if err != nil {
+			closeReaders(rds)
+			return nil, err
+		}
+		return append(rds, groupBlockReaders(built, newNum)...), nil
+	}
 	return buildReadersWithMembershipFilter(
 		rds,
-		newNum,
+		len(shards),
 		hint,
 		mainFilter,
-		func(i int) (engine.DataSource, error) {
-			return readutil.NewRemoteDataSource(ctx, fs, ts, shards[i]), nil
-		},
-		func(ds engine.DataSource, readerHint engine.FilterHint) (engine.Reader, error) {
-			return readutil.NewReader(
-				ctx,
-				proc.Mp(),
-				e.packerPool,
-				e.fs,
-				def,
-				ts,
-				expr,
-				ds,
-				readutil.GetThresholdForReader(newNum),
-				readerHint,
-			)
-		},
+		buildSource,
+		buildReader,
 	)
+}
+
+func collectCombinedLeafRelData(r *CombinedRelData, out *[]engine.RelData) {
+	if r == nil {
+		return
+	}
+	for _, child := range r.tables {
+		if child == nil {
+			continue
+		}
+		if nested, ok := child.(*CombinedRelData); ok {
+			collectCombinedLeafRelData(nested, out)
+			continue
+		}
+		if child.DataCnt() > 0 {
+			*out = append(*out, child)
+		}
+	}
+}
+
+func combinedLeafDataCnt(r *CombinedRelData) int {
+	var leaves []engine.RelData
+	collectCombinedLeafRelData(r, &leaves)
+	total := 0
+	for _, leaf := range leaves {
+		total += leaf.DataCnt()
+	}
+	return total
+}
+
+func splitCombinedBlockData(r *CombinedRelData, num int) []engine.RelData {
+	if num <= 0 {
+		return nil
+	}
+	var leaves []engine.RelData
+	collectCombinedLeafRelData(r, &leaves)
+	if len(leaves) == 0 {
+		return nil
+	}
+	if len(leaves) >= num {
+		shards := make([]engine.RelData, 0, len(leaves))
+		for _, leaf := range leaves {
+			shards = append(shards, leaf.Split(1)...)
+		}
+		return shards
+	}
+	alloc := make([]int, len(leaves))
+	assigned := 0
+	for i := range leaves {
+		alloc[i] = 1
+		assigned++
+	}
+	for assigned < num {
+		best := -1
+		for i, leaf := range leaves {
+			if alloc[i] >= leaf.DataCnt() {
+				continue
+			}
+			if best == -1 || int64(leaf.DataCnt())*int64(alloc[best]) > int64(leaves[best].DataCnt())*int64(alloc[i]) {
+				best = i
+			}
+		}
+		if best == -1 {
+			break
+		}
+		alloc[best]++
+		assigned++
+	}
+	shards := make([]engine.RelData, 0, assigned)
+	for i, leaf := range leaves {
+		shards = append(shards, leaf.Split(alloc[i])...)
+	}
+	return shards
+}
+
+func groupBlockReaders(readers []engine.Reader, n int) []engine.Reader {
+	if len(readers) <= n {
+		return readers
+	}
+	groups := make([]engine.Reader, 0, n)
+	size, extra := len(readers)/n, len(readers)%n
+	start := 0
+	for i := 0; i < n; i++ {
+		end := start + size
+		if i < extra {
+			end++
+		}
+		if end-start == 1 {
+			groups = append(groups, readers[start])
+		} else {
+			groups = append(groups, readutil.NewMergeReader(readers[start:end]))
+		}
+		start = end
+	}
+	return groups
 }
 
 func (e *Engine) GetTNServices() []DNStore {
