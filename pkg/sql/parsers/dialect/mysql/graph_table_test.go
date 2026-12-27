@@ -25,8 +25,7 @@ import (
 
 func parseGraphTable(t *testing.T, sql string) (*tree.GraphTable, string) {
 	t.Helper()
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	t.Cleanup(stmt.Free)
 	aliased := firstAliasedTable(t, stmt)
 	g, ok := aliased.Expr.(*tree.GraphTable)
@@ -175,8 +174,7 @@ func TestGraphTableRemainsAnIdentifier(t *testing.T) {
 		"select * from t where a - b > 0 and c <-1",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			stmt.Free()
 		})
 	}

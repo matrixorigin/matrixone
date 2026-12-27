@@ -556,8 +556,7 @@ func TestSubStringBinaryOverloadsResolveAndExecute(t *testing.T) {
 	length := newVectorByType(mp, types.T_int64.ToType(), []int64{2}, nil)
 	defer length.Free(mp)
 
-	twoArgs, err := GetFunctionByName(proc.Ctx, "substring", []types.Type{inputType, types.T_int64.ToType()})
-	require.NoError(t, err)
+	twoArgs := mustResolveFunction(t, proc.Ctx, "substring", []types.Type{inputType, types.T_int64.ToType()})
 	twoArgsResult, err := RunFunctionDirectly(proc, twoArgs.GetEncodedOverloadID(), []*vector.Vector{input, start}, 1)
 	require.NoError(t, err)
 	defer twoArgsResult.Free(mp)
@@ -565,8 +564,7 @@ func TestSubStringBinaryOverloadsResolveAndExecute(t *testing.T) {
 	require.False(t, isNull)
 	require.Equal(t, raw[1:], string(value))
 
-	threeArgs, err := GetFunctionByName(proc.Ctx, "substring", []types.Type{inputType, types.T_int64.ToType(), types.T_int64.ToType()})
-	require.NoError(t, err)
+	threeArgs := mustResolveFunction(t, proc.Ctx, "substring", []types.Type{inputType, types.T_int64.ToType(), types.T_int64.ToType()})
 	threeArgsResult, err := RunFunctionDirectly(proc, threeArgs.GetEncodedOverloadID(), []*vector.Vector{input, start, length}, 1)
 	require.NoError(t, err)
 	defer threeArgsResult.Free(mp)

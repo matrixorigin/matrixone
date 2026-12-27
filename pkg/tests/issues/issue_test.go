@@ -55,16 +55,14 @@ func TestIssue23861FulltextSnapshotRestore(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*240)
 			defer cancel()
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			port := cn.GetServiceConfig().CN.Frontend.Port
 			dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", port)
-			sqlDB, err := sql.Open("mysql", dsn)
-			require.NoError(t, err)
+			sqlDB := testutils.OpenMySQL(t, dsn)
 			defer sqlDB.Close()
 			sqlDB.SetMaxOpenConns(4)
-			execSQLRequire(t, ctx, sqlDB, "set role moadmin")
+			testutils.RequireExec(t, ctx, sqlDB, "set role moadmin")
 
 			dbName := strings.ToLower(testutils.GetDatabaseName(t))
 			tableName := "ft_test"
@@ -84,25 +82,23 @@ func TestIssue23861FulltextSnapshotRestore(t *testing.T) {
 				}
 			}()
 
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("drop database if exists `%s`", dbName))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("create database `%s`", dbName))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("drop database if exists `%s`", dbName))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("create database `%s`", dbName))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf(
 				"create table `%s`.`%s` (id int primary key, content text, fulltext index ft_content (content) with parser ngram)",
 				dbName,
 				tableName,
 			))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("insert into `%s`.`%s` values (1, 'hello')", dbName, tableName))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("create snapshot %s for account sys", snapshotName1))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("delete from `%s`.`%s`", dbName, tableName))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("insert into `%s`.`%s` values (2, 'world')", dbName, tableName))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("create snapshot %s for account sys", snapshotName2))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("insert into `%s`.`%s` values (1, 'hello')", dbName, tableName))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("create snapshot %s for account sys", snapshotName1))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("delete from `%s`.`%s`", dbName, tableName))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("insert into `%s`.`%s` values (2, 'world')", dbName, tableName))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("create snapshot %s for account sys", snapshotName2))
 
-			conn1, err := sqlDB.Conn(ctx)
-			require.NoError(t, err)
+			conn1 := testutils.RequireConn(t, ctx, sqlDB)
 			defer conn1.Close()
 
-			conn2, err := sqlDB.Conn(ctx)
-			require.NoError(t, err)
+			conn2 := testutils.RequireConn(t, ctx, sqlDB)
 			defer conn2.Close()
 
 			restoreSQL1 := fmt.Sprintf(
@@ -130,8 +126,8 @@ func TestIssue23861FulltextSnapshotRestore(t *testing.T) {
 				runConcurrentRestoreRound(t, ctx, restoreSQL1, restoreSQL2, conn1, conn2, round)
 			}
 
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("delete from `%s`.`%s`", dbName, tableName))
-			execSQLRequire(t, ctx, sqlDB, fmt.Sprintf("insert into `%s`.`%s` values (3, 'world-again')", dbName, tableName))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("delete from `%s`.`%s`", dbName, tableName))
+			testutils.RequireExec(t, ctx, sqlDB, fmt.Sprintf("insert into `%s`.`%s` values (3, 'world-again')", dbName, tableName))
 
 			rows, err := sqlDB.QueryContext(ctx, fmt.Sprintf("select id, content from `%s`.`%s` order by id", dbName, tableName))
 			require.NoError(t, err)
@@ -189,12 +185,6 @@ func runConcurrentRestoreRound(
 	}
 }
 
-func execSQLRequire(t *testing.T, ctx context.Context, db *sql.DB, statement string) {
-	t.Helper()
-	_, err := db.ExecContext(ctx, statement)
-	require.NoErrorf(t, err, "exec failed: %s", statement)
-}
-
 func execSQLMaybe(t *testing.T, ctx context.Context, db *sql.DB, statement string) {
 	t.Helper()
 	_, _ = db.ExecContext(ctx, statement)
@@ -203,11 +193,9 @@ func execSQLMaybe(t *testing.T, ctx context.Context, db *sql.DB, statement strin
 func TestWWConflict(t *testing.T) {
 	embed.RunBaseClusterTests(t,
 		func(c embed.Cluster) {
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 
-			cn2, err := c.GetCNService(1)
-			require.NoError(t, err)
+			cn2 := testutils.RequireCN(t, c, 1)
 
 			db := testutils.GetDatabaseName(t)
 			defer cleanDatabase(t, context.Background(), cn1.RawService().(cnservice.Service), db)
@@ -384,8 +372,7 @@ func cleanDatabase(
 // #18754: a cluster-by object is sorted by a, not by its hidden primary key.
 func TestBinarySearchBlkDataOnUnSortedFakePKCol(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		sqlExecutor := testutils.GetSQLExecutor(cn)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -465,8 +452,7 @@ func TestBinarySearchBlkDataOnUnSortedFakePKCol(t *testing.T) {
 func TestCNFlushS3Deletes(t *testing.T) {
 	embed.RunBaseClusterTests(t,
 		func(c embed.Cluster) {
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute*5)
 			defer cancel()
@@ -564,11 +550,9 @@ func TestDedupForAutoPk(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 			defer cancel()
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 
-			cn2, err := c.GetCNService(1)
-			require.NoError(t, err)
+			cn2 := testutils.RequireCN(t, c, 1)
 
 			db := testutils.GetDatabaseName(t)
 			defer cleanDatabase(t, ctx, cn1.RawService().(cnservice.Service), db)
@@ -591,7 +575,7 @@ func TestDedupForAutoPk(t *testing.T) {
 			)
 
 			exec2 := testutils.GetSQLExecutor(cn2)
-			err = exec2.ExecTxn(
+			err := exec2.ExecTxn(
 				ctx,
 				func(txn executor.TxnExecutor) error {
 					res, err := txn.Exec(
@@ -652,11 +636,9 @@ func TestLockNeedUpgrade(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 			defer cancel()
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 
-			cn2, err := c.GetCNService(1)
-			require.NoError(t, err)
+			cn2 := testutils.RequireCN(t, c, 1)
 
 			db := testutils.GetDatabaseName(t)
 			table := "t"
@@ -703,7 +685,7 @@ func TestLockNeedUpgrade(t *testing.T) {
 
 			// case 1
 			// Test coarsening at the local lock-table owner.
-			err = exec1.ExecTxn(
+			err := exec1.ExecTxn(
 				ctx,
 				func(txn executor.TxnExecutor) error {
 					res, err := txn.Exec(
@@ -800,8 +782,7 @@ func TestIssue19551(t *testing.T) {
 				},
 			)
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 			lockSID := lockservice.GetLockServiceByServiceID(cn1.ServiceID()).GetServiceID()
 
 			db := testutils.GetDatabaseName(t)
@@ -933,7 +914,7 @@ func TestIssue19551(t *testing.T) {
 			wg.Wait()
 
 			// service is resume, txn3 can commit ok
-			err = exec.ExecTxn(
+			err := exec.ExecTxn(
 				ctx,
 				func(txn executor.TxnExecutor) error {
 					res, err := txn.Exec(
@@ -966,8 +947,7 @@ func TestIssue35405LockserviceFencingIsolation(t *testing.T) {
 			}
 			return true
 		})
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		lockSID := lockservice.GetLockServiceByServiceID(cn.ServiceID()).GetServiceID()
 		db := testutils.GetDatabaseName(t)
 		testutils.CreateTableAndWaitCNApplied(t, db, "t35405",
@@ -976,7 +956,7 @@ func TestIssue35405LockserviceFencingIsolation(t *testing.T) {
 
 		orphan := []byte("issue35405-orphan")
 		allocator.AddCannotCommit([]lock.OrphanTxn{{Service: lockSID, Txn: [][]byte{orphan}}})
-		_, err = allocator.Valid(lockSID, orphan, nil)
+		_, err := allocator.Valid(lockSID, orphan, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
 
 		longResult := make(chan error, 1)
@@ -1070,8 +1050,7 @@ func TestIssue35405LockserviceFencingIsolation(t *testing.T) {
 func TestLikePatternPlus(t *testing.T) {
 	embed.RunBaseClusterTests(t,
 		func(c embed.Cluster) {
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			exec := testutils.GetSQLExecutor(cn)
 			require.NotNil(t, exec)
@@ -1112,8 +1091,7 @@ func TestLikePatternPlus(t *testing.T) {
 func TestFaultInjection(t *testing.T) {
 	embed.RunBaseClusterTests(t,
 		func(c embed.Cluster) {
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute*5)
 			defer cancel()

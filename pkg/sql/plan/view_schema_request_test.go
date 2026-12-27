@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -129,7 +128,7 @@ type viewSchemaTestFixture struct {
 
 func newViewSchemaTestFixture(t testing.TB) *viewSchemaTestFixture {
 	t.Helper()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.SetContext(t.Context())
 	mock.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	mock.GetDatabaseIdFunc = func(string, *Snapshot) (uint64, error) { return 7, nil }
@@ -986,8 +985,7 @@ func TestViewSchemaRequestNoUseCreationContext(t *testing.T) {
 					empty := ""
 					f.compiler.defaultDatabase = &empty
 					f.compiler.rootSQL = "create view tpch.source_v as select " + projection
-					statement, err := mysql.ParseOne(t.Context(), f.compiler.rootSQL, 1)
-					require.NoError(t, err)
+					statement := mustParseStmt(t, t.Context(), f.compiler.rootSQL)
 					defer statement.Free()
 					created, err := buildCreateView(statement.(*tree.CreateView), f.compiler)
 					require.NoError(t, err, "qualified/no-table CREATE VIEW must work without USE")
@@ -2089,7 +2087,7 @@ func TestViewSchemaRequestLegacyPeelExpansionSplit(t *testing.T) {
 
 	storedExpansion := func(t *testing.T, definition string) (*Plan, error) {
 		t.Helper()
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		tsType := types.T_datetime.ToType()
 		// The mock's binder resolves only its own default database, so the
 		// expansion replica rewrites the stored definition's database label to

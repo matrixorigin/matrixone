@@ -21,13 +21,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/constraints"
 )
 
 func checkIntegerWidening[T1, T2 constraints.Integer | constraints.Float](t *testing.T, source, target types.T, values []T1, want []T2, handled bool) {
 	t.Helper()
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	input := newVectorByType(proc.Mp(), source.ToType(), values, nil)
 	t.Cleanup(func() { input.Free(proc.Mp()) })
@@ -85,7 +86,7 @@ func TestIntegerWideningBatch(t *testing.T) {
 }
 
 func TestIntegerWideningReuse(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	fc := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestInput(types.T_int8.ToType(), []int8{-128, 0, 127}, nil),
@@ -160,7 +161,7 @@ func TestIntegerWideningReuse(t *testing.T) {
 }
 
 func TestIntegerWideningConstNull(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	source := vector.NewConstNull(types.T_int8.ToType(), 3, proc.Mp())
 	t.Cleanup(func() { source.Free(proc.Mp()) })
@@ -177,7 +178,7 @@ func TestIntegerWideningConstNull(t *testing.T) {
 }
 
 func TestIntegerWideningConstUnsigned(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	source, err := vector.NewConstFixed(types.T_uint32.ToType(), uint32(math.MaxUint32), 3, proc.Mp())
 	require.NoError(t, err)
@@ -196,7 +197,7 @@ func BenchmarkIntegerWideningCastPipeline(b *testing.B) {
 	for _, sourceOID := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_uint8, types.T_uint16, types.T_uint32} {
 		for _, shape := range []string{"all rows", "nullable"} {
 			b.Run(sourceOID.String()+"/"+shape, func(b *testing.B) {
-				proc := newMemoryFunctionTestProcess(b)
+				proc := testutil.NewPlanProcess(b)
 				b.Cleanup(func() { proc.Free(); require.Zero(b, proc.Mp().CurrNB()) })
 				targetOID := types.T_int64
 				if sourceOID == types.T_uint8 || sourceOID == types.T_uint16 || sourceOID == types.T_uint32 {

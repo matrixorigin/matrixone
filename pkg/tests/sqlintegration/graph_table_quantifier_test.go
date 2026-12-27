@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -126,8 +127,7 @@ func walkGraph(t *testing.T, database string, test func(ctx context.Context, con
 		{"back", "i1", "t2", 0}, {"back", "i2", "t4", 0},
 	}
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -339,8 +339,7 @@ func TestGraphTableAnyShortestRelationNames(t *testing.T) {
 // one over a copy of them in a table of their own.
 func TestGraphTableAnyShortestEdgeInVertexRow(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -392,8 +391,7 @@ func TestGraphTableAnyShortestEdgeInVertexRow(t *testing.T) {
 // matches with ordinary joins.
 func TestGraphTableAnyShortestMixedKeyTypes(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -433,8 +431,7 @@ func TestGraphTableAnyShortestMixedKeyTypes(t *testing.T) {
 // keys, such as 2147483648, fit an INT.
 func TestGraphTableAnyShortestNarrowFirstEdge(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -470,8 +467,7 @@ func TestGraphTableAnyShortestNarrowFirstEdge(t *testing.T) {
 // because of it.
 func TestGraphTableAnyShortestDanglingEdge(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -508,8 +504,7 @@ func TestGraphTableAnyShortestDanglingEdge(t *testing.T) {
 // they end when no round reaches a new vertex.
 func TestGraphTableAnyShortestBeyondRecursionDepth(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))

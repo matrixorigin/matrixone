@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -24,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,15 +32,12 @@ import (
 // executor after the rebuild, so the gap cannot disappear before the read.
 func TestFulltext2JSONProbeAfterAlterTail(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		var executor *iscp.ISCPTaskExecutor
 		paused := false
@@ -54,8 +51,7 @@ func TestFulltext2JSONProbeAfterAlterTail(t *testing.T) {
 		const schema = "ft2_json_alter_tail"
 		exec := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		exec("create database " + schema)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)

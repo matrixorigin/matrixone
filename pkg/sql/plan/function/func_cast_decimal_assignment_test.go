@@ -281,7 +281,7 @@ func TestDecimalAssignmentFromMaterializedByteString(t *testing.T) {
 		{"valid ASCII digits", "-1.5", true, 0, -15},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			defer proc.Free()
 			warnings := &numericWarningSession{}
 			proc.WarningSink = warnings

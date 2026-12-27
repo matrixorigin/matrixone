@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -34,13 +33,10 @@ func TestExistsOverUnionAllResults(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const schema = "exists_union_all"
@@ -54,8 +50,7 @@ func TestExistsOverUnionAllResults(t *testing.T) {
 			"insert into a values (1,1,1),(2,1,null),(3,null,1),(4,null,null),(5,2,3),(6,0,9)",
 			"insert into b values (1,1),(1,1),(2,null),(null,3),(3,2)",
 		} {
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 
 		const (

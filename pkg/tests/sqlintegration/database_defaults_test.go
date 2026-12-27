@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,24 +31,19 @@ func TestDatabaseCharsetInheritanceContract(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const schema = "c03_database_defaults"
 		const other = "c03_database_other"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema, "drop database if exists "+other)
-		first, err := db.Conn(ctx)
-		require.NoError(t, err)
+		first := testutils.RequireConn(t, ctx, db)
 		defer first.Close()
-		second, err := db.Conn(ctx)
-		require.NoError(t, err)
+		second := testutils.RequireConn(t, ctx, db)
 		defer second.Close()
 		exec := func(t *testing.T, conn *sql.Conn, statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		collation := func(t *testing.T, table, column string) string {
 			t.Helper()

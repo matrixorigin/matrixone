@@ -43,8 +43,7 @@ func TestBareEndSerialMatchesExplicitExpansionTwins(t *testing.T) {
 		"other_name_expanded": "CREATE TABLE t (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE)",
 	} {
 		t.Run(name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			create, ok := stmt.(*tree.CreateTable)
 			require.True(t, ok, sql)
 			require.Equal(t, 1, len(create.Defs), sql)
@@ -66,8 +65,7 @@ func TestBareEndSerialMatchesExplicitExpansionTwins(t *testing.T) {
 // The ALTER ADD column owner shares the same declaration rule.
 func TestBareEndSerialInAlterAddColumn(t *testing.T) {
 	sql := "ALTER TABLE t ADD COLUMN end SERIAL"
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	formatted := tree.String(stmt, dialect.MYSQL)
 	require.Contains(t, formatted, "end", formatted)
 	require.Contains(t, formatted, "auto_increment", formatted)

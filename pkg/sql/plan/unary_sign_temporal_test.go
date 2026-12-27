@@ -24,8 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -57,8 +55,7 @@ func TestUnarySignTemporalOperands(t *testing.T) {
 		{name: "plus datetime", expr: "+cast('2024-06-18 01:02:03' as datetime)", oid: types.T_datetime, want: "2024-06-18 01:02:03"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+tc.expr, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select "+tc.expr)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)

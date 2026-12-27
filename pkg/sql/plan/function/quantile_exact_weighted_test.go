@@ -29,10 +29,9 @@ func TestQuantileExactWeightedRegistration(t *testing.T) {
 	intValue := types.T_int32.ToType()
 	intWeight := types.T_int32.ToType()
 	doubleLevel := types.T_float64.ToType()
-	fn, err := GetFunctionByName(context.Background(),
+	fn := mustResolveFunction(t, context.Background(),
 		"quantileexactweighted",
 		[]types.Type{intValue, intWeight, doubleLevel})
-	require.NoError(t, err)
 	fid, overload := DecodeOverloadID(fn.GetEncodedOverloadID())
 	require.Equal(t, int32(QUANTILE_EXACT_WEIGHTED), fid)
 	require.Zero(t, overload)

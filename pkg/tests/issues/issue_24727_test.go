@@ -35,15 +35,13 @@ func TestIssue24727MultiRowPreparedInsertUUIDStrings(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		address := fmt.Sprintf("127.0.0.1:%d", cn.GetServiceConfig().CN.Frontend.Port)
 
 		for _, interpolateParams := range []bool{false, true} {
 			t.Run("interpolateParams="+strconv.FormatBool(interpolateParams), func(t *testing.T) {
 				database := strings.ToLower(strings.ReplaceAll(testutils.GetDatabaseName(t), "/", "_"))
-				root, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(%s)/?timeout=5s&readTimeout=15s&writeTimeout=15s", address))
-				require.NoError(t, err)
+				root := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(%s)/?timeout=5s&readTimeout=15s&writeTimeout=15s", address))
 				require.NoError(t, root.PingContext(ctx))
 				require.NoError(t, execIssue24727(ctx, root, "create database `"+database+"`"))
 				t.Cleanup(func() {
@@ -53,10 +51,9 @@ func TestIssue24727MultiRowPreparedInsertUUIDStrings(t *testing.T) {
 					_ = root.Close()
 				})
 
-				db, err := sql.Open("mysql", fmt.Sprintf(
+				db := testutils.OpenMySQL(t, fmt.Sprintf(
 					"dump:111@tcp(%s)/%s?interpolateParams=%t&timeout=5s&readTimeout=15s&writeTimeout=15s",
 					address, database, interpolateParams))
-				require.NoError(t, err)
 				defer db.Close()
 				require.NoError(t, db.PingContext(ctx))
 				require.NoError(t, execIssue24727(ctx, db, `create table volume_files (
@@ -78,7 +75,7 @@ func TestIssue24727MultiRowPreparedInsertUUIDStrings(t *testing.T) {
 				// The same UUID text without a parameter must remain a rejected SQL
 				// expression, and must not leave a partially inserted row behind.
 				require.NoError(t, execIssue24727(ctx, db, "delete from volume_files"))
-				_, err = db.ExecContext(ctx, `insert into volume_files
+				_, err := db.ExecContext(ctx, `insert into volume_files
 					(volume_id,file_id,file_name,file_path,created_by,updated_by)
 					values (180001,ad027c8b-1111-4111-8111-111111111111,'bad.txt','','user1','user1')`)
 				require.Error(t, err)

@@ -23,20 +23,18 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIncompleteTemporalStrings(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(q string) { t.Helper(); _, err := conn.ExecContext(ctx, q); require.NoError(t, err, q) }
 		exec("set sql_mode=''")
@@ -85,8 +83,7 @@ func TestIncompleteTemporalStrings(t *testing.T) {
 			defer exec("set sql_mode=''")
 			exec("create table " + schema + ".times(t time(2))")
 			exec("insert into " + schema + ".times values('12:00:00.24')")
-			stmt, err := conn.PrepareContext(ctx, "select t = ? from "+schema+".times")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select t = ? from "+schema+".times")
 			defer stmt.Close()
 			for _, input := range []string{"12:00:00.24", "not-a-time", "12:00:00.24"} {
 				var got sql.NullInt64
@@ -138,8 +135,7 @@ func TestIncompleteTemporalStrings(t *testing.T) {
 						require.Equal(t, wantRows, count)
 					}
 					checkRows(func() (*sql.Rows, error) { return conn.QueryContext(ctx, query) })
-					stmt, err := conn.PrepareContext(ctx, query)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, query)
 					defer stmt.Close()
 					exec("prepare temporal_gapfill from '" + strings.ReplaceAll(query, "'", "''") + "'")
 					defer exec("deallocate prepare temporal_gapfill")
@@ -152,8 +148,7 @@ func TestIncompleteTemporalStrings(t *testing.T) {
 		})
 		t.Run("date_format_invalid_conversion", func(t *testing.T) {
 			inputs := []string{"123456", "19981321000000", "19981033000000", "0000-01-01", "0000-02-28", "2026-02-30"}
-			stmt, err := conn.PrepareContext(ctx, "select date_format(?,'%Y-%m-%d')")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select date_format(?,'%Y-%m-%d')")
 			defer stmt.Close()
 			for _, input := range inputs {
 				check(t, "select date_format('"+input+"','%Y-%m-%d')", []sql.NullString{{}})
@@ -216,8 +211,7 @@ func TestIncompleteTemporalStrings(t *testing.T) {
 				check(t, q("v")+" from "+schema+".dates where id<=3 order by id", []sql.NullString{partial, value(tc.complete), {}})
 				warnings(t, warn)
 				func() {
-					stmt, err := conn.PrepareContext(ctx, q("?"))
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, q("?"))
 					defer stmt.Close()
 					inputs := []any{"2024-00-00", "2024-02-29", nil, "2024-00-00"}
 					if calendarTotal {
@@ -263,8 +257,7 @@ func TestIncompleteTemporalStrings(t *testing.T) {
 		}
 		for _, name := range []string{"date_add", "date_sub"} {
 			t.Run("prepared_null_interval/"+name, func(t *testing.T) {
-				stmt, err := conn.PrepareContext(ctx, "select "+name+"(?,interval ? day)")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, "select "+name+"(?,interval ? day)")
 				defer stmt.Close()
 				for _, interval := range []any{nil, int64(1), nil} {
 					var got sql.NullString
@@ -292,8 +285,7 @@ func TestIncompleteTemporalStrings(t *testing.T) {
 		} {
 			t.Run("not_null_ctas/"+tc.name, func(t *testing.T) {
 				table := schema + ".materialized_" + tc.name
-				_, err := conn.ExecContext(ctx, "create table "+table+" as select id,"+tc.expression+" as n from "+schema+".required_dates")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "create table "+table+" as select id,"+tc.expression+" as n from "+schema+".required_dates")
 				check(t, "select n from "+table+" order by id", []sql.NullString{{}, value(tc.complete)})
 				check(t, "select is_nullable from information_schema.columns where table_schema='"+schema+"' and table_name='materialized_"+tc.name+"' and column_name='n'", []sql.NullString{value("YES")})
 			})
@@ -316,15 +308,13 @@ func TestIncompleteTemporalStrings(t *testing.T) {
 				table := schema + "." + tableName
 				query := "select date_format(v,'" + tc.format + "') as n from " + schema + ".week_dates where id=" + tc.sourceID
 				check(t, query, []sql.NullString{value(tc.want)})
-				_, err := conn.ExecContext(ctx, "create table "+table+" as "+query)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "create table "+table+" as "+query)
 				check(t, "select n from "+table, []sql.NullString{value(tc.want)})
 				insert := "insert into " + table + " values('" + tc.want + "')"
 				if tc.name == "iso_week_boundary" {
 					insert = "insert into " + table + " " + query
 				}
-				_, err = conn.ExecContext(ctx, insert)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, insert)
 				check(t, "select n from "+table+" order by n", []sql.NullString{value(tc.want), value(tc.want)})
 				check(t, "select character_maximum_length from information_schema.columns where table_schema='"+schema+"' and table_name='"+tableName+"' and column_name='n'", []sql.NullString{value(tc.width)})
 			})

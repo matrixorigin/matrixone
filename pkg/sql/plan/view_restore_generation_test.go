@@ -34,7 +34,7 @@ func TestRestoredViewCreationContextCarriesAuthoredCTEGeneration(t *testing.T) {
 		{"current-generation recorded definition rebinding stays corrected", recorded, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+			mock := newTestCompiler(t, true)
 			base := mock.GetContext()
 			if base == nil {
 				base = context.Background()

@@ -37,21 +37,18 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			var tenantPools []*sql.DB
 			open := func(index int, user string) *sql.Conn {
 				t.Helper()
-				cn, err := c.GetCNService(index)
-				require.NoError(t, err)
-				db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/?multiStatements=true", user, cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				cn := testutils.RequireCN(t, c, index)
+				db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/?multiStatements=true", user, cn.GetServiceConfig().CN.Frontend.Port))
 				t.Cleanup(func() { require.NoError(t, db.Close()) })
 				if user != "dump" {
 					tenantPools = append(tenantPools, db)
 				}
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				t.Cleanup(func() { require.NoError(t, conn.Close()) })
 				return conn
 			}
 			root := open(0, "dump")
-			mustExec(t, ctx, root, "create account epoch_auth admin_name 'admin' identified by '111'")
+			testutils.RequireExec(t, ctx, root, "create account epoch_auth admin_name 'admin' identified by '111'")
 			// Registered before tenant resources: close them first, keeping root alive.
 			t.Cleanup(func() {
 				for _, db := range tenantPools {
@@ -73,7 +70,7 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			})
 			owner := open(0, "epoch_auth#admin#accountadmin")
 			for _, q := range []string{"create database app", "create table app.marker(id int)", "create table app.t(id int primary key, tenant int)", "insert into app.t values (1,1),(2,2)", "create role reader", "create user learner identified by '111' default role reader", "grant reader to learner", "grant connect on account * to reader"} {
-				mustExec(t, ctx, owner, q)
+				testutils.RequireExec(t, ctx, owner, q)
 			}
 			waitForAuthCatalogReplay(t, ctx, c)
 			reader := open(1, "epoch_auth#learner#reader")
@@ -103,8 +100,8 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			require.Eventually(t, func() bool { n, _, ok := fault.TriggerFaultInDomain(fault.DomainFrontend, probe); return ok && n == 1 }, 20*time.Second, time.Millisecond, "statement did not reach the grant-read boundary")
 			// Both commits occur after A's empty rules and before its grant traversal.
 			// Reading grants at the later B would incorrectly allow both unfiltered rows.
-			mustExec(t, ctx, owner, "alter role reader add rule 'select id, tenant from app.t where tenant=1' on table app.t")
-			mustExec(t, ctx, owner, "grant select on table app.t to reader")
+			testutils.RequireExec(t, ctx, owner, "alter role reader add rule 'select id, tenant from app.t where tenant=1' on table app.t")
+			testutils.RequireExec(t, ctx, owner, "grant select on table app.t to reader")
 			waitForAuthCatalogReplay(t, ctx, c)
 			_, err := fault.RemoveFaultPointFromDomain(ctx, fault.DomainFrontend, barrier)
 			require.NoError(t, err)
@@ -137,18 +134,18 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			require.Equal(t, 2, count)
 			// Replacement BEGIN commits the preceding writer before acquiring its new
 			// epoch, while the replacement transaction itself remains rollbackable.
-			mustExec(t, ctx, owner, "begin; insert into app.marker values (1); begin; insert into app.marker values (2); rollback")
+			testutils.RequireExec(t, ctx, owner, "begin; insert into app.marker values (1); begin; insert into app.marker values (2); rollback")
 			var marker int
 			require.NoError(t, owner.QueryRowContext(ctx, "select count(*), min(id) from app.marker").Scan(&count, &marker))
 			require.Equal(t, 1, count, "replacement BEGIN's write must roll back")
 			require.Equal(t, 1, marker, "the preceding transaction must commit")
 			// An implicit commit advances the real session minimum. Re-establish the
 			// whole authorization/rewrite owner before creating the DDL's transaction.
-			mustExec(t, ctx, owner, "begin")
-			mustExec(t, ctx, owner, "insert into app.t values (3,3)")
+			testutils.RequireExec(t, ctx, owner, "begin")
+			testutils.RequireExec(t, ctx, owner, "insert into app.t values (3,3)")
 			// This first batch statement replaces the epoch before its sibling base
 			// is needed. The continuation must still descend from the live request.
-			mustExec(t, ctx, owner, "truncate table app.marker; insert into app.marker values (9)")
+			testutils.RequireExec(t, ctx, owner, "truncate table app.marker; insert into app.marker values (9)")
 			waitForAuthCatalogReplay(t, ctx, c)
 			observer := open(1, "epoch_auth#admin#accountadmin")
 			require.NoError(t, observer.QueryRowContext(ctx, "select count(*) from app.t").Scan(&count))
@@ -159,16 +156,15 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			// CREATE TABLE is transactional in this repository; the implicit-commit
 			// TRUNCATE/RENAME forms are excluded from prepareable_stmt. Retained
 			// binary DDL must preserve the existing user transaction's data view.
-			stmt, err := owner.PrepareContext(ctx, "create table app.binary_commit(id int)")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, owner, "create table app.binary_commit(id int)")
 			defer stmt.Close()
-			mustExec(t, ctx, owner, "begin")
-			mustExec(t, ctx, owner, "insert into app.t values (4,4)")
+			testutils.RequireExec(t, ctx, owner, "begin")
+			testutils.RequireExec(t, ctx, owner, "insert into app.t values (4,4)")
 			_, err = stmt.ExecContext(ctx)
 			require.NoError(t, err)
 			require.NoError(t, observer.QueryRowContext(ctx, "select count(*) from app.t").Scan(&count))
 			require.Equal(t, 3, count)
-			mustExec(t, ctx, owner, "commit")
+			testutils.RequireExec(t, ctx, owner, "commit")
 			waitForAuthCatalogReplay(t, ctx, c)
 			require.NoError(t, observer.QueryRowContext(ctx, "select count(*) from app.t").Scan(&count))
 			require.Equal(t, 4, count)

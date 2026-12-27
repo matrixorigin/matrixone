@@ -25,7 +25,7 @@ import (
 
 func newCopyDropPrimaryKeyOptimizer(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["test_idx"]
 	tableDef.Pkey = &planpb.PrimaryKeyDef{
 		Names:       []string{"n_nationkey"},
@@ -89,8 +89,7 @@ func TestAlterCopyDropPrimaryKeyClauses(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newCopyDropPrimaryKeyOptimizer(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			copyDef := alter.CopyTableDef
@@ -157,8 +156,7 @@ func TestAlterCopyDropPrimaryKeyReplacement(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newCopyDropPrimaryKeyOptimizer(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			alter := logicPlan.GetDdl().GetAlterTable()
 			copyDef := alter.CopyTableDef
 			require.NotNil(t, copyDef.Pkey)

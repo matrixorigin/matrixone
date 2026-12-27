@@ -26,7 +26,7 @@ import (
 )
 
 func TestPrivilegeLevelProbeOrderAndScope(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(getDefaultAccount())
 	ses.SetDatabaseName("a'pp")
@@ -127,7 +127,7 @@ func TestPrivilegeLevelProbeOrderAndScope(t *testing.T) {
 }
 
 func TestPrivilegeLevelProbeErrorsRemainOrdered(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(getDefaultAccount())
 	ses.SetDatabaseName("app")

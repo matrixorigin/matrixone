@@ -28,12 +28,13 @@ import (
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func preparedCompositePointTable(t *testing.T) (*plan2.MockCompilerContext, *plan.TableDef) {
 	t.Helper()
-	base := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	base := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	_, table, err := base.Resolve("tpch", "partsupp", nil, nil)
 	require.NoError(t, err)
 	keys := []string{"ps_partkey", "ps_suppkey", "ps_comment"}

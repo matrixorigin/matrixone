@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -69,7 +68,7 @@ func TestSecondaryUniqueLeftJoinElimination(t *testing.T) {
 		{name: "hash proof hint", hint: "determineHashOnPK=1", keepJoin: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			left := mock.ctxt.tables["composite_unique_in_t"]
 			right := DeepCopyTableDef(left, true)
@@ -104,9 +103,8 @@ func TestSecondaryUniqueLeftJoinElimination(t *testing.T) {
 				on = "r.c=l.c and l.a=r.a and r.b=l.b"
 			}
 			ctx := mock.CurrentContext()
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "select "+selectList+
-				" from composite_unique_in_t l left join secondary_unique_right r on "+on+tc.tail, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), "select "+selectList+
+				" from composite_unique_in_t l left join secondary_unique_right r on "+on+tc.tail)
 			defer stmt.Free()
 			p, err := BuildPlan(ctx, stmt, tc.prepare, nil)
 			require.NoError(t, err)
@@ -193,7 +191,7 @@ func TestSecondaryUniqueLeftJoinRejectsUnexpectedBoundState(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			table := mock.ctxt.tables["composite_unique_in_t"]
 			setSecondaryUniqueJoinHiddenPrimaryKey(table)
@@ -205,9 +203,8 @@ func TestSecondaryUniqueLeftJoinRejectsUnexpectedBoundState(t *testing.T) {
 				table.Cols[pos].Default.NullAbility = false
 			}
 			ctx := mock.CurrentContext()
-			stmt, err := mysql.ParseOne(ctx.GetContext(),
-				"select l.a from composite_unique_in_t l left join composite_unique_in_t r on r.a=l.a and r.b=l.b and r.c=l.c", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(),
+				"select l.a from composite_unique_in_t l left join composite_unique_in_t r on r.a=l.a and r.b=l.b and r.c=l.c")
 			defer stmt.Free()
 			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
 			builder.zeroScalarPolicy = zeroScalarExecutable

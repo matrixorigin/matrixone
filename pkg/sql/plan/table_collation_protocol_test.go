@@ -42,7 +42,7 @@ func TestTableCollationExpressionProtocolIdentity(t *testing.T) {
 }
 
 func TestTableCollationViewProtocol(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := moruntime.ServiceRuntime(ctx.GetProcess().GetService())
 	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor, moruntime.PersistedExpressionProtocolAuthoringFloor} {
 		old, existed := rt.GetGlobalVariables(key)

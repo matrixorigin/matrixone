@@ -56,8 +56,7 @@ func TestEnumSetResultMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newEnumSetResultMock(t)
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			snapshot := proto.Clone(p)
 			cols := GetResultColumnsFromPlan(p)
 			require.Len(t, cols, len(tc.want))
@@ -125,7 +124,7 @@ func TestEnumSetResultMetadataDoesNotRestoreSchemaSource(t *testing.T) {
 }
 
 func TestProtoP305ResultColumnOriginAndMultipleKey(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["c_p3_meta_5"] = &pb.ObjectRef{SchemaName: "tpch", Obj: 9010, ObjName: "c_p3_meta_5"}
 	mock.ctxt.tables["c_p3_meta_5"] = &pb.TableDef{
 		TblId:        9010,
@@ -147,9 +146,7 @@ func TestProtoP305ResultColumnOriginAndMultipleKey(t *testing.T) {
 		},
 	}
 
-	p, err := runOneStmt(mock, t,
-		"SELECT a.n AS number_alias, a.b AS binary_alias, a.e AS enum_alias, a.u, a.p1, a.p2 FROM c_p3_meta_5 AS a WHERE 1 = 0")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "SELECT a.n AS number_alias, a.b AS binary_alias, a.e AS enum_alias, a.u, a.p1, a.p2 FROM c_p3_meta_5 AS a WHERE 1 = 0")
 
 	cols := GetResultColumnsFromPlan(p)
 	require.Len(t, cols, 6)
@@ -214,8 +211,7 @@ func TestProtoP305ResultColumnOriginAndMultipleKey(t *testing.T) {
 		},
 		Pkey: &pb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
 	}
-	framedPlan, err := runOneStmt(mock, t, "SELECT f.fe AS framed_alias FROM c_p3_framed_enum AS f WHERE 1 = 0")
-	require.NoError(t, err)
+	framedPlan := mustPlan(t, mock, "SELECT f.fe AS framed_alias FROM c_p3_framed_enum AS f WHERE 1 = 0")
 	framedCols := GetResultColumnsFromPlan(framedPlan)
 	require.Len(t, framedCols, 1)
 	require.Equal(t, "f", framedCols[0].TblName)
@@ -538,12 +534,11 @@ func TestResultColumnMySQLKeyFlags(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.shortCharStorage {
 				mock.ctxt.SetContext(WithShortCharStorage(mock.ctxt.GetContext(), true))
 			}
-			ddl, err := runOneStmt(mock, t, tc.ddl)
-			require.NoError(t, err)
+			ddl := mustPlan(t, mock, tc.ddl)
 			table := ddl.GetDdl().GetCreateTable().GetTableDef()
 			require.NotNil(t, table)
 			if tc.shortCharStorage {
@@ -555,8 +550,7 @@ func TestResultColumnMySQLKeyFlags(t *testing.T) {
 			mock.ctxt.tables[table.Name] = table
 			snapshot := proto.Clone(table)
 
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			cols := GetResultColumnsFromPlan(p)
 			require.Len(t, cols, len(tc.want))
 			for i, want := range tc.want {

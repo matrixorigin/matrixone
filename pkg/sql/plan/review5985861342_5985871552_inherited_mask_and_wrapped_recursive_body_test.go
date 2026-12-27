@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -48,8 +46,7 @@ import (
 
 func parseExactlyOneSelect(t *testing.T, sql string) *tree.Select {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	t.Cleanup(stmt.Free)
 	sel, ok := stmt.(*tree.Select)
 	require.True(t, ok, sql)
@@ -58,7 +55,7 @@ func parseExactlyOneSelect(t *testing.T, sql string) *tree.Select {
 }
 
 func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// requireNoPhysical proves through the real mock resolver (the same
 	// compatibility fallback production uses) that no physical object with
@@ -100,8 +97,7 @@ func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
 				SELECT a FROM childuse)`
 		sel := parseExactlyOneSelect(t, sql)
 		require.Len(t, sel.With.CTEs, 1)
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		mustPlan(t, mock, sql)
 	})
 
 	t.Run("g1_derived_table_child_sees_enclosing_definition", func(t *testing.T) {
@@ -109,16 +105,14 @@ func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
 			WITH seed7 AS (SELECT 7 AS a)
 				(WITH childuse AS (SELECT a FROM (SELECT a FROM seed7) dsource), seed7 AS (SELECT 9 AS a)
 				SELECT a FROM childuse)`
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		mustPlan(t, mock, sql)
 	})
 
 	t.Run("c1_prior_sibling_through_child_stays_visible", func(t *testing.T) {
 		sql := `
 			WITH early7 AS (SELECT 7 AS a), miduse AS (SELECT (SELECT a FROM early7) AS b)
 			SELECT b FROM miduse`
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		mustPlan(t, mock, sql)
 	})
 
 	t.Run("two_owners_outer_later_sibling_withheld_from_inner_body", func(t *testing.T) {
@@ -162,8 +156,7 @@ func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
 				),
 				outertarget AS (SELECT 4 AS a)
 			SELECT v FROM midowner`
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		mustPlan(t, mock, sql)
 	})
 
 	t.Run("two_owners_inner_later_sibling_withheld", func(t *testing.T) {
@@ -201,8 +194,7 @@ func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
 		requireNoPhysical(t, "innerearly")
 		requireNoPhysical(t, "innertop")
 		requireNoPhysical(t, "midowner")
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		mustPlan(t, mock, sql)
 	})
 
 	t.Run("g1_forward_reference_child_withheld_and_typed_missing_no_physical", func(t *testing.T) {
@@ -223,8 +215,7 @@ func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
 		sql := `
 			WITH plainuse AS (SELECT (SELECT a FROM c) AS a), c AS (SELECT 9 AS a)
 			SELECT a FROM plainuse`
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		mustPlan(t, mock, sql)
 	})
 
 	t.Run("physical_t1_scan_provenance_beats_invisible_later_cte", func(t *testing.T) {
@@ -239,8 +230,7 @@ func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
 		sql := `
 			WITH plainuse2 AS (SELECT (SELECT a FROM t1) AS a), t1 AS (SELECT 9 AS a)
 			SELECT a FROM plainuse2`
-		plan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		plan := mustPlan(t, mock, sql)
 		require.NotNil(t, plan)
 		qry := plan.GetQuery()
 		require.NotNil(t, qry, "expected a query plan from the bound statement")
@@ -303,20 +293,18 @@ func TestInheritedMaskAndWrappedRecursiveBodyControls(t *testing.T) {
 	})
 
 	t.Run("g2_with_wrapped_recursive_union_body", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			WITH RECURSIVE q(n) AS (
 				WITH x AS (SELECT 1 AS a)
 				(SELECT a FROM x UNION ALL SELECT n + 1 FROM q WHERE n < 3))
 			SELECT n FROM q`)
-		require.NoError(t, err)
 	})
 
 	t.Run("g2_unwrapped_body_control", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			WITH RECURSIVE q(n) AS (
 				WITH x AS (SELECT 1 AS a)
 				SELECT a FROM x UNION ALL SELECT n + 1 FROM q WHERE n < 3)
 			SELECT n FROM q`)
-		require.NoError(t, err)
 	})
 }

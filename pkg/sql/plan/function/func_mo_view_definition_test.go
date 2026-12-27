@@ -51,9 +51,7 @@ func TestViewDefinitionFunctionRegistration(t *testing.T) {
 	require.Len(t, registered.Overloads, 1)
 	require.Equal(t, types.T_varchar, registered.Overloads[0].retType(nil).Oid)
 	require.NotNil(t, registered.Overloads[0].testEval(t))
-	function, err = GetFunctionByName(
-		context.Background(), "mo_view_check_option", []types.Type{types.T_varchar.ToType()})
-	require.NoError(t, err)
+	function = mustResolveFunction(t, context.Background(), "mo_view_check_option", []types.Type{types.T_varchar.ToType()})
 	functionID, _ = DecodeOverloadID(function.GetEncodedOverloadID())
 	require.Equal(t, int32(MO_VIEW_CHECK_OPTION), functionID)
 	require.Equal(t, types.T_varchar, function.GetReturnType().Oid)

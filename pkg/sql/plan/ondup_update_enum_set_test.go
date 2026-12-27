@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -46,7 +44,7 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		tableDef.Cols = append(tableDef.Cols, col)
 		tableDef.Name2ColIndex[col.Name] = int32(i)
 	}
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 
 	for _, test := range []struct {
 		assignment string
@@ -117,9 +115,7 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		{"s = s | 1", 0},
 	} {
 		t.Run(test.assignment, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"insert into t(e) values ('red') on duplicate key update "+test.assignment, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "insert into t(e) values ('red') on duplicate key update "+test.assignment)
 			update := stmt.(*tree.Insert).OnDuplicateUpdate[0]
 			target := tableDef.Cols[tableDef.Name2ColIndex[update.Names[0].ColName()]].Typ
 			binder := NewOndupUpdateBinder(t.Context(), builder, NewBindContext(builder, nil), 11, 7, tableDef, "db", "t", 1)

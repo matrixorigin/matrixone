@@ -19,8 +19,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -39,8 +37,7 @@ func TestAlterCopyRetainsIcebergEnvelopeReplay(t *testing.T) {
 	source.Createsql = originalDDL + " /* MO_ICEBERG: version=1; kind=iceberg_table; catalog=c1; namespace=ns1; table=tbl1; default_ref=main */"
 	mock.ctxt.tables["t_ice"] = source
 
-	p, err := runOneStmt(mock, t, "ALTER TABLE t_ice ADD COLUMN marker INT DEFAULT 7 FIRST")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "ALTER TABLE t_ice ADD COLUMN marker INT DEFAULT 7 FIRST")
 	alter := p.GetDdl().GetAlterTable()
 	require.NotNil(t, alter)
 
@@ -52,8 +49,7 @@ func TestAlterCopyRetainsIcebergEnvelopeReplay(t *testing.T) {
 
 	// The retained CREATE must parse cleanly and keep the table/shape the
 	// planner built; it is the exact display spelling the renderer returned.
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, alter.CreateTmpTableSql, 1)
-	require.NoError(t, err, alter.CreateTmpTableSql)
+	stmt := mustParseStmt(t, context.Background(), alter.CreateTmpTableSql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
 	require.Equal(t, alter.CopyTableDef.Name, string(create.Table.ObjectName))

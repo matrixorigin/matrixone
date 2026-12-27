@@ -51,8 +51,7 @@ func TestRegisteredBinaryAssignmentPhysicalReplay(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(source, []byte(tc.input), tc.null, proc.Mp()))
 				target := vector.NewConstNull(tc.target, 1, proc.Mp())
 				defer target.Free(proc.Mp())
-				fn, err := GetFunctionByName(proc.Ctx, name, []types.Type{tc.source, tc.target})
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, proc.Ctx, name, []types.Type{tc.source, tc.target})
 				value, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{source, target}, 1)
 				if tc.reject && name == "cast_assign" {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrCastWidthExceeded))

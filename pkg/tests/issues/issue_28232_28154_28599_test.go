@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -25,27 +24,24 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 // TestIssueTemporalCompatibility exercises three temporal fixes through the
 // public MySQL protocol with deterministic value and metadata assertions.
 func TestIssueTemporalCompatibility(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, query string) {
 			t.Helper()
-			_, e := conn.ExecContext(ctx, query)
-			require.NoError(t, e, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		var text string
 		var count int
@@ -54,8 +50,7 @@ func TestIssueTemporalCompatibility(t *testing.T) {
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			_, cleanupErr := conn.ExecContext(cleanupCtx, "drop database if exists qa_temporal_transfer")
-			require.NoError(t, cleanupErr)
+			testutils.RequireExec(t, cleanupCtx, conn, "drop database if exists qa_temporal_transfer")
 		}()
 		exec(t, "use qa_temporal_transfer")
 
@@ -73,8 +68,7 @@ func TestIssueTemporalCompatibility(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"select microsecond(case when id=1 then dt else null end) from fsp where id=1").Scan(&count))
 			require.Equal(t, 123456, count)
-			stmt, e := conn.PrepareContext(ctx, "select microsecond(if(id=1,d,dt)) from fsp where id=?")
-			require.NoError(t, e)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select microsecond(if(id=1,d,dt)) from fsp where id=?")
 			defer stmt.Close()
 			require.NoError(t, stmt.QueryRowContext(ctx, 2).Scan(&count))
 			require.Equal(t, 654321, count)
@@ -159,8 +153,7 @@ func TestIssueTemporalCompatibility(t *testing.T) {
 			require.Equal(t, 1704067200, count)
 			require.NoError(t, conn.QueryRowContext(ctx, "select year(sysdate())").Scan(&count))
 			require.NotEqual(t, 2024, count, "SYSDATE must remain tied to the real clock")
-			stmt, e := conn.PrepareContext(ctx, "select cast(now(6) as char)")
-			require.NoError(t, e)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select cast(now(6) as char)")
 			defer stmt.Close()
 			for i := 0; i < 2; i++ {
 				require.NoError(t, stmt.QueryRowContext(ctx).Scan(&text))
@@ -184,7 +177,7 @@ func TestIssueTemporalCompatibility(t *testing.T) {
 				require.Equal(t, "2024-01-01 00:00:00.125000", microseconds)
 			}
 			exec(t, "set session sql_mode=@qa_temporal_sql_mode")
-			_, e = conn.ExecContext(ctx, "set session timestamp=-1")
+			_, e := conn.ExecContext(ctx, "set session timestamp=-1")
 			require.Error(t, e)
 			require.NoError(t, stmt.QueryRowContext(ctx).Scan(&text))
 			require.Equal(t, "2024-01-01 00:00:00.125000", text, "rejected SET must retain the override")

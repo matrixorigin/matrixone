@@ -31,6 +31,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func mustResolveFunction(t testing.TB, ctx context.Context, name string, args []types.Type) FuncGetResult {
+	t.Helper()
+	fn, err := GetFunctionByName(ctx, name, args)
+	if err != nil {
+		t.Fatalf("resolve %s(%v) failed with %v", name, args, err)
+	}
+	return fn
+}
+
 func TestGetFunctionByIdRejectsUnknownOverload(t *testing.T) {
 	// An older CN may receive an overload selected by a newer CN. It must
 	// reject the unknown index instead of panicking while indexing Overloads.
@@ -57,8 +66,7 @@ func TestRegisteredArgumentType(t *testing.T) {
 		{"decimal", types.T_decimal64, types.T_decimal64, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(t.Context(), "coalesce", []types.Type{test.input.ToType(), test.input.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, t.Context(), "coalesce", []types.Type{test.input.ToType(), test.input.ToType()})
 			identity := resolved.GetEncodedOverloadID()
 			if test.legacy {
 				// This retained registered CHAR identity predates canonical binding.
@@ -92,8 +100,7 @@ func TestDecimalFloatAdditionResolvesToDouble(t *testing.T) {
 		{"float32 first", [2]types.Type{types.T_float32.ToType(), decimal}, [2]types.Type{double, doubleScale2}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "+", test.in[:])
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "+", test.in[:])
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, test.want[:], targets)
@@ -255,8 +262,7 @@ func TestGetArithmeticFunctionBitSignedBigintUsesDecimal(t *testing.T) {
 	} {
 		for _, name := range []string{"+", "-", "*", "%"} {
 			t.Run(operands.name+"/"+name, func(t *testing.T) {
-				get, err := GetFunctionByName(proc.Ctx, name, []types.Type{operands.left, operands.right})
-				require.NoError(t, err)
+				get := mustResolveFunction(t, proc.Ctx, name, []types.Type{operands.left, operands.right})
 				targets, shouldCast := get.ShouldDoImplicitTypeCast()
 				require.True(t, shouldCast)
 				require.Equal(t, []types.Type{want, want}, targets)
@@ -646,8 +652,7 @@ func Test_GetFunctionByName(t *testing.T) {
 func TestGetFunctionByNameWithoutError(t *testing.T) {
 	args := []types.Type{types.T_int8.ToType(), types.T_int16.ToType()}
 
-	want, err := GetFunctionByName(context.Background(), "+", args)
-	require.NoError(t, err)
+	want := mustResolveFunction(t, context.Background(), "+", args)
 
 	got, ok := GetFunctionByNameWithoutError("+", args)
 	require.True(t, ok)
@@ -669,10 +674,8 @@ func TestGetFunctionByNameWithoutError(t *testing.T) {
 
 func TestPointAliasUsesSTPointFunction(t *testing.T) {
 	args := []types.Type{types.T_float64.ToType(), types.T_float64.ToType()}
-	point, err := GetFunctionByName(context.Background(), "point", args)
-	require.NoError(t, err)
-	stPoint, err := GetFunctionByName(context.Background(), "st_point", args)
-	require.NoError(t, err)
+	point := mustResolveFunction(t, context.Background(), "point", args)
+	stPoint := mustResolveFunction(t, context.Background(), "st_point", args)
 	require.Equal(t, stPoint.GetEncodedOverloadID(), point.GetEncodedOverloadID())
 	require.Equal(t, stPoint.GetReturnType(), point.GetReturnType())
 }
@@ -680,37 +683,33 @@ func TestPointAliasUsesSTPointFunction(t *testing.T) {
 func TestMakeTimeReturnScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	integerResult, err := GetFunctionByName(proc.Ctx, "maketime", []types.Type{
+	integerResult := mustResolveFunction(t, proc.Ctx, "maketime", []types.Type{
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, types.T_time.ToType(), integerResult.retType)
 
-	fractionalResult, err := GetFunctionByName(proc.Ctx, "maketime", []types.Type{
+	fractionalResult := mustResolveFunction(t, proc.Ctx, "maketime", []types.Type{
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 		types.New(types.T_decimal128, 20, 6),
 	})
-	require.NoError(t, err)
 	require.True(t, fractionalResult.needCast)
 	require.Equal(t, types.T_varchar, fractionalResult.targetTypes[2].Oid)
 	require.Equal(t, int32(6), fractionalResult.targetTypes[2].Scale)
 	require.Equal(t, types.T_time.ToTypeWithScale(6), fractionalResult.retType)
 
-	defaultFloatResult, err := GetFunctionByName(proc.Ctx, "maketime", []types.Type{
+	defaultFloatResult := mustResolveFunction(t, proc.Ctx, "maketime", []types.Type{
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 		{Oid: types.T_float64, Size: 8, Scale: -1},
 	})
-	require.NoError(t, err)
 	require.Equal(t, types.T_time.ToTypeWithScale(6), defaultFloatResult.retType)
 
-	variableFloatResult, err := GetFunctionByName(proc.Ctx, "maketime", []types.Type{
+	variableFloatResult := mustResolveFunction(t, proc.Ctx, "maketime", []types.Type{
 		types.T_int64.ToType(), types.T_int64.ToType(), types.T_float64.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, types.T_time.ToTypeWithScale(6), variableFloatResult.retType,
 		"a FLOAT variable can contain fractional seconds even when its plan Scale is zero")
 }
@@ -720,10 +719,9 @@ func TestTimeArithmeticFloatDurationKeepsFractionalPrecision(t *testing.T) {
 	for _, name := range []string{"addtime", "subtime"} {
 		for _, floatType := range []types.T{types.T_float32, types.T_float64,
 			types.T_bf16, types.T_float16, types.T_float8, types.T_float4} {
-			result, err := GetFunctionByName(proc.Ctx, name, []types.Type{
+			result := mustResolveFunction(t, proc.Ctx, name, []types.Type{
 				types.T_time.ToType(), floatType.ToType(),
 			})
-			require.NoError(t, err)
 			require.True(t, result.needCast)
 			require.Equal(t, types.T_varchar, result.targetTypes[1].Oid)
 			require.Equal(t, int32(6), result.targetTypes[1].Scale)
@@ -753,10 +751,9 @@ func TestTimeArithmeticTypedDurationKeepsFractionalPrecision(t *testing.T) {
 			{"timestamp duration precision", types.T_timestamp.ToType(), 6, types.T_datetime, 6, 4},
 		} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				result, err := GetFunctionByName(proc.Ctx, name, []types.Type{
+				result := mustResolveFunction(t, proc.Ctx, name, []types.Type{
 					tc.first, types.T_time.ToTypeWithScale(tc.duration),
 				})
-				require.NoError(t, err)
 				require.True(t, result.needCast)
 				require.Equal(t, types.T_varchar, result.targetTypes[1].Oid)
 				require.Equal(t, int32(17), result.targetTypes[1].Width)
@@ -772,63 +769,55 @@ func TestTimeArithmeticTypedDurationKeepsFractionalPrecision(t *testing.T) {
 func TestSecToTimeReturnScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	integerResult, err := GetFunctionByName(proc.Ctx, "sec_to_time", []types.Type{
+	integerResult := mustResolveFunction(t, proc.Ctx, "sec_to_time", []types.Type{
 		types.T_int64.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, types.T_time.ToType(), integerResult.retType)
 
-	decimalResult, err := GetFunctionByName(proc.Ctx, "sec_to_time", []types.Type{
+	decimalResult := mustResolveFunction(t, proc.Ctx, "sec_to_time", []types.Type{
 		types.New(types.T_decimal128, 20, 3),
 	})
-	require.NoError(t, err)
 	require.True(t, decimalResult.needCast)
 	require.Equal(t, types.T_varchar, decimalResult.targetTypes[0].Oid)
 	require.Equal(t, int32(3), decimalResult.targetTypes[0].Scale)
 	require.Equal(t, types.T_time.ToTypeWithScale(3), decimalResult.retType)
 
-	stringResult, err := GetFunctionByName(proc.Ctx, "sec_to_time", []types.Type{
+	stringResult := mustResolveFunction(t, proc.Ctx, "sec_to_time", []types.Type{
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 	require.True(t, stringResult.needCast)
 	require.Equal(t, int32(-1), stringResult.targetTypes[0].Scale)
 	require.Equal(t, types.T_time.ToTypeWithScale(6), stringResult.retType)
 
-	floatResult, err := GetFunctionByName(proc.Ctx, "sec_to_time", []types.Type{
+	floatResult := mustResolveFunction(t, proc.Ctx, "sec_to_time", []types.Type{
 		{Oid: types.T_float64, Size: 8, Scale: -1},
 	})
-	require.NoError(t, err)
 	require.Equal(t, types.T_time.ToTypeWithScale(6), floatResult.retType)
 
-	variableFloatResult, err := GetFunctionByName(proc.Ctx, "sec_to_time", []types.Type{
+	variableFloatResult := mustResolveFunction(t, proc.Ctx, "sec_to_time", []types.Type{
 		types.T_float64.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, types.T_time.ToTypeWithScale(6), variableFloatResult.retType)
 }
 
 func TestUnixTimestampTemporalReturnScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	integerResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+	integerResult := mustResolveFunction(t, proc.Ctx, "unix_timestamp", []types.Type{
 		types.T_timestamp.ToType(),
 	})
-	require.NoError(t, err)
 	require.False(t, integerResult.needCast)
 	require.Equal(t, types.T_int64.ToType(), integerResult.retType)
 
-	fractionalTimestampResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+	fractionalTimestampResult := mustResolveFunction(t, proc.Ctx, "unix_timestamp", []types.Type{
 		types.T_timestamp.ToTypeWithScale(6),
 	})
-	require.NoError(t, err)
 	require.False(t, fractionalTimestampResult.needCast)
 	require.Equal(t, types.New(types.T_decimal128, 38, 6), fractionalTimestampResult.retType)
 
-	fractionalDatetimeResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+	fractionalDatetimeResult := mustResolveFunction(t, proc.Ctx, "unix_timestamp", []types.Type{
 		types.T_datetime.ToTypeWithScale(6),
 	})
-	require.NoError(t, err)
 	require.False(t, fractionalDatetimeResult.needCast)
 	require.Equal(t, types.New(types.T_decimal128, 38, 6), fractionalDatetimeResult.retType)
 }
@@ -838,21 +827,18 @@ func TestUnixTimestampDatetimeOverloadDoesNotAdmitTime(t *testing.T) {
 	_, err := GetFunctionByName(ctx, "unix_timestamp", []types.Type{types.T_time.ToType()})
 	require.ErrorContains(t, err, "invalid argument function unix_timestamp")
 
-	current, err := GetFunctionByName(ctx, "unix_timestamp", []types.Type{types.T_datetime.ToTypeWithScale(6)})
-	require.NoError(t, err)
+	current := mustResolveFunction(t, ctx, "unix_timestamp", []types.Type{types.T_datetime.ToTypeWithScale(6)})
 	require.Equal(t, int32(8), current.overloadId)
 	require.False(t, current.needCast)
 
-	legacy, err := GetFunctionByName(WithUnixTimestampBinding(ctx, UnixTimestampBeforeDatetime), "unix_timestamp", []types.Type{types.T_datetime.ToTypeWithScale(6)})
-	require.NoError(t, err)
+	legacy := mustResolveFunction(t, WithUnixTimestampBinding(ctx, UnixTimestampBeforeDatetime), "unix_timestamp", []types.Type{types.T_datetime.ToTypeWithScale(6)})
 	require.Equal(t, int32(1), legacy.overloadId)
 	require.True(t, legacy.needCast)
 	require.Equal(t, types.T_timestamp, legacy.targetTypes[0].Oid)
 
 	// The verifier's legacy context must not alter ordinary overload families.
 	for _, input := range []types.T{types.T_timestamp, types.T_varchar} {
-		_, err := GetFunctionByName(WithUnixTimestampBinding(ctx, UnixTimestampBeforeDatetime), "unix_timestamp", []types.Type{input.ToType()})
-		require.NoError(t, err)
+		mustResolveFunction(t, WithUnixTimestampBinding(ctx, UnixTimestampBeforeDatetime), "unix_timestamp", []types.Type{input.ToType()})
 	}
 }
 
@@ -892,8 +878,7 @@ func TestMakeTimeDecimalHourMinuteUseExactOverloads(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		result, err := GetFunctionByName(proc.Ctx, "maketime", test.inputs)
-		require.NoError(t, err)
+		result := mustResolveFunction(t, proc.Ctx, "maketime", test.inputs)
 		require.True(t, result.needCast)
 		selected, err := GetFunctionById(proc.Ctx, result.GetEncodedOverloadID())
 		require.NoError(t, err)
@@ -931,8 +916,7 @@ func TestMakeTimeDecimal256OverloadMatrix(t *testing.T) {
 				continue
 			}
 			for _, second := range secondChoices {
-				result, err := GetFunctionByName(proc.Ctx, "maketime", []types.Type{hour.input, minute.input, second.input})
-				require.NoError(t, err)
+				result := mustResolveFunction(t, proc.Ctx, "maketime", []types.Type{hour.input, minute.input, second.input})
 				selected, err := GetFunctionById(proc.Ctx, result.GetEncodedOverloadID())
 				require.NoError(t, err)
 				requireLegacyMakeTimeSignature(t, []types.T{hour.target, minute.target, second.target})
@@ -945,12 +929,11 @@ func TestMakeTimeDecimal256OverloadMatrix(t *testing.T) {
 func TestMakeTimeStringSecondUsesExactOverload(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	result, err := GetFunctionByName(proc.Ctx, "maketime", []types.Type{
+	result := mustResolveFunction(t, proc.Ctx, "maketime", []types.Type{
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 	require.True(t, result.needCast)
 	require.Len(t, result.targetTypes, 3)
 	require.Equal(t, types.T_int64, result.targetTypes[0].Oid)
@@ -966,8 +949,7 @@ func TestSerialFunctionsReturnBinaryVarchar(t *testing.T) {
 
 	for _, name := range []string{SerialFunctionName, SerialFullFunctionName} {
 		t.Run(name, func(t *testing.T) {
-			result, err := GetFunctionByName(proc.Ctx, name, inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, name, inputs)
 			require.Equal(t, types.T_varchar, result.GetReturnType().Oid)
 			require.Equal(t, types.CharsetBinary, result.GetReturnType().Charset)
 		})
@@ -1027,8 +1009,7 @@ func TestConcatFunctionsPreserveStringCollation(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			result, err := GetFunctionByName(proc.Ctx, testCase.function, testCase.inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, testCase.function, testCase.inputs)
 			require.Equal(t, testCase.wantOID, result.GetReturnType().Oid)
 			require.Equal(t, testCase.wantCharset, result.GetReturnType().Charset)
 		})
@@ -1088,8 +1069,7 @@ func TestConditionalStringFunctionsPreserveCommonCollation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := GetFunctionByName(proc.Ctx, test.function, test.inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, test.function, test.inputs)
 			require.Equal(t, types.T_varchar, result.GetReturnType().Oid)
 			require.Equal(t, test.wantCharset, result.GetReturnType().Charset)
 			require.Equal(t, test.wantWidth, result.GetReturnType().Width)
@@ -1153,8 +1133,7 @@ func TestMinConditionalStringsUsesPropagatedBinaryCollation(t *testing.T) {
 			for i := range test.inputs {
 				inputTypes[i] = *test.inputs[i].GetType()
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, test.name, inputTypes)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, test.name, inputTypes)
 			values, err := RunFunctionDirectly(
 				proc, resolved.GetEncodedOverloadID(), test.inputs, 2)
 			require.NoError(t, err)
@@ -1190,8 +1169,7 @@ func TestDerivedStringFunctionsPreserveSourceCollation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := GetFunctionByName(proc.Ctx, test.name, test.inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, test.name, test.inputs)
 			require.Equal(t, test.inputs[test.wantSource].Charset, result.GetReturnType().Charset)
 		})
 	}
@@ -1231,8 +1209,7 @@ func TestMinConvertUsingAndSubstringUseDerivedCollation(t *testing.T) {
 			charset, err := vector.NewConstBytes(charsetType, []byte(test.name), 2, proc.Mp())
 			require.NoError(t, err)
 			defer charset.Free(proc.Mp())
-			convert, err := GetFunctionByName(proc.Ctx, "convert", []types.Type{inputType, charsetType})
-			require.NoError(t, err)
+			convert := mustResolveFunction(t, proc.Ctx, "convert", []types.Type{inputType, charsetType})
 			converted, err := RunFunctionDirectly(
 				proc, convert.GetEncodedOverloadID(), []*vector.Vector{input, charset}, 2)
 			require.NoError(t, err)
@@ -1246,8 +1223,7 @@ func TestMinConvertUsingAndSubstringUseDerivedCollation(t *testing.T) {
 		position, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 2, proc.Mp())
 		require.NoError(t, err)
 		defer position.Free(proc.Mp())
-		substring, err := GetFunctionByName(proc.Ctx, "substring", []types.Type{inputType, types.T_int64.ToType()})
-		require.NoError(t, err)
+		substring := mustResolveFunction(t, proc.Ctx, "substring", []types.Type{inputType, types.T_int64.ToType()})
 		values, err := RunFunctionDirectly(
 			proc, substring.GetEncodedOverloadID(), []*vector.Vector{input, position}, 2)
 		require.NoError(t, err)
@@ -1265,8 +1241,7 @@ func TestMinConcatUsesPropagatedBinaryCollation(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(input, []byte("a"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(input, []byte("B"), false, proc.Mp()))
 
-	concat, err := GetFunctionByName(proc.Ctx, "concat", []types.Type{inputType, inputType})
-	require.NoError(t, err)
+	concat := mustResolveFunction(t, proc.Ctx, "concat", []types.Type{inputType, inputType})
 	concatenated, err := RunFunctionDirectly(
 		proc, concat.GetEncodedOverloadID(), []*vector.Vector{input, input}, 2)
 	require.NoError(t, err)
@@ -1335,8 +1310,7 @@ func TestMakeTimeStringArgumentTargets(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := GetFunctionByName(proc.Ctx, "maketime", test.inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, "maketime", test.inputs)
 			requireLegacyMakeTimeSignature(t, test.overloadArgs)
 			require.True(t, result.needCast)
 			targets := []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), test.inputs[2]}
@@ -1366,8 +1340,7 @@ func TestMakeTimeBinaryArgumentsUseNumericOverloads(t *testing.T) {
 			}
 			inputs[position] = binaryType.ToType()
 
-			result, err := GetFunctionByName(proc.Ctx, "maketime", inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, "maketime", inputs)
 			require.True(t, result.needCast)
 			if position == 2 {
 				// Seconds are not an integer parameter. Binary strings may
@@ -1424,8 +1397,7 @@ func TestGetFunctionByNameAESDecryptReturnsBlob(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			get, err := GetFunctionByName(proc.Ctx, "aes_decrypt", tc.args)
-			require.NoError(t, err)
+			get := mustResolveFunction(t, proc.Ctx, "aes_decrypt", tc.args)
 			require.Equal(t, int32(AES_DECRYPT), get.fid)
 			require.Equal(t, types.T_blob.ToType(), get.retType)
 		})
@@ -1787,8 +1759,7 @@ func TestOctNullability(t *testing.T) {
 	for _, typ := range []types.T{types.T_char, types.T_varchar, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_int64, types.T_float64, types.T_time, types.T_bit} {
 		t.Run(typ.String(), func(t *testing.T) {
-			fn, err := GetFunctionByName(t.Context(), "oct", []types.Type{typ.ToType()})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, t.Context(), "oct", []types.Type{typ.ToType()})
 			arg := &plan.Expr{Typ: plan.Type{Id: int32(typ), NotNullable: true}}
 			want := typ == types.T_int64 || typ == types.T_float64 || typ == types.T_time || typ == types.T_bit
 			require.Equal(t, want, DeduceNotNullable(fn.GetEncodedOverloadID(), []*plan.Expr{arg}))
@@ -2141,8 +2112,7 @@ func TestIntegerComparisonDomainsAreSymmetricAndExact(t *testing.T) {
 					require.Zero(t, left.Scale)
 				}
 				for _, op := range []string{"=", "!=", "<", ">", "<=", ">=", "<=>"} {
-					_, err := GetFunctionByName(context.Background(), op, []types.Type{pair[0].ToType(), pair[1].ToType()})
-					require.NoError(t, err)
+					mustResolveFunction(t, context.Background(), op, []types.Type{pair[0].ToType(), pair[1].ToType()})
 				}
 			}
 		}
@@ -2161,8 +2131,7 @@ func TestIntegerComparisonDomainsAreSymmetricAndExact(t *testing.T) {
 	require.Equal(t, types.T_int32, l.Oid)
 	require.Equal(t, l, r)
 	for _, in := range [][]types.Type{{types.T_int16.ToType(), types.T_uint8.ToType(), types.T_uint16.ToType()}, {types.T_int8.ToType(), types.T_uint64.ToType(), types.T_int64.ToType()}} {
-		_, err := GetFunctionByName(context.Background(), "between", in)
-		require.NoError(t, err)
+		mustResolveFunction(t, context.Background(), "between", in)
 	}
 }
 
@@ -2247,8 +2216,7 @@ func TestCalendarNumericResultTypes(t *testing.T) {
 		{"weekofyear", []types.Type{types.T_date.ToType()}, types.T_int64},
 	} {
 		t.Run(fmt.Sprint(tc.name, tc.args), func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), tc.name, tc.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.name, tc.args)
 			require.Equal(t, tc.want.ToType(), resolved.retType)
 		})
 	}

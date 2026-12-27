@@ -161,7 +161,7 @@ func TestBuildShowDatabasesRejectsTableSnapshot(t *testing.T) {
 
 func TestBuildShowDatabasesRestrictsDatabaseSnapshot(t *testing.T) {
 	ctx := &namedSnapshotCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		snapshot: &Snapshot{
 			TS:     &timestamp.Timestamp{PhysicalTime: 42},
 			Tenant: &planpb.SnapshotTenant{},

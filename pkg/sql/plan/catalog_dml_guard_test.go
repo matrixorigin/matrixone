@@ -51,7 +51,7 @@ func TestProtectedCatalogDMLReadSourceAndUpgradeCapability(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	sql := "UPDATE mo_catalog.mo_columns SET att_is_unsigned = 1 WHERE account_id = 0"
 	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
@@ -69,8 +69,7 @@ func TestProtectedCatalogDMLReadSourceAndUpgradeCapability(t *testing.T) {
 		"UPDATE mo_catalog.mo_database SET datname='x'",
 		"DELETE FROM mo_catalog.mo_columns WHERE account_id=0",
 	} {
-		other, parseErr := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-		require.NoError(t, parseErr)
+		other := mustParseStmt(t, ctx.GetContext(), sql)
 		_, err = BuildPlan(ctx, other, false, nil)
 		other.Free()
 		require.ErrorContains(t, err, "direct DML on mo_catalog.")

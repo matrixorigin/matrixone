@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,7 +33,7 @@ func TestPreparedDecimalFloatSingleSlotCache(t *testing.T) {
 	const wide = "1152921504606846976"
 	for _, first := range []string{"7", wide} {
 		t.Run(first, func(t *testing.T) {
-			base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			base := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			_, table, err := base.Resolve("tpch", "nation", nil, nil)
 			require.NoError(t, err)
 			for _, col := range table.Cols {

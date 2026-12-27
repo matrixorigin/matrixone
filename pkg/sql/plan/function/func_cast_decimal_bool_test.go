@@ -37,8 +37,7 @@ func TestCastDecimalToBool(t *testing.T) {
 		t.Helper()
 		from := types.New(oid, width, scale)
 		require.True(t, IfTypeCastSupported(oid, types.T_bool))
-		_, err := GetFunctionByName(context.Background(), "cast", []types.Type{from, types.T_bool.ToType()})
-		require.NoError(t, err)
+		mustResolveFunction(t, context.Background(), "cast", []types.Type{from, types.T_bool.ToType()})
 		inputs := []FunctionTestInput{
 			NewFunctionTestInput(from, values, nulls),
 			NewFunctionTestInput(types.T_bool.ToType(), []bool{}, []bool{}),

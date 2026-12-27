@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,18 +31,15 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		mustExec(t, ctx, conn, "create database issue_28469_assignment")
+		testutils.RequireExec(t, ctx, conn, "create database issue_28469_assignment")
 		defer func() { _, _ = conn.ExecContext(context.Background(), "drop database issue_28469_assignment") }()
-		mustExec(t, ctx, conn, "use issue_28469_assignment")
-		mustExec(t, ctx, conn, "create table dst(id int primary key,v bigint)")
+		testutils.RequireExec(t, ctx, conn, "use issue_28469_assignment")
+		testutils.RequireExec(t, ctx, conn, "create table dst(id int primary key,v bigint)")
 		for _, tc := range []struct {
 			name, value string
 			want        int64
@@ -54,18 +52,18 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 			{"approximate_negative_odd", "-3.5E0", -4},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				mustExec(t, ctx, conn, "delete from dst where id=1")
-				mustExec(t, ctx, conn, "insert into dst values (1,"+tc.value+")")
+				testutils.RequireExec(t, ctx, conn, "delete from dst where id=1")
+				testutils.RequireExec(t, ctx, conn, "insert into dst values (1,"+tc.value+")")
 				var got int64
 				require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 				require.Equal(t, tc.want, got)
-				mustExec(t, ctx, conn, "insert into dst values (1,"+tc.value+") on duplicate key update v=values(v)")
+				testutils.RequireExec(t, ctx, conn, "insert into dst values (1,"+tc.value+") on duplicate key update v=values(v)")
 				require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 				require.Equal(t, tc.want, got)
 			})
 		}
 		t.Run("sql_prepare", func(t *testing.T) {
-			mustExec(t, ctx, conn, "prepare p from 'insert into dst values (1,?)'")
+			testutils.RequireExec(t, ctx, conn, "prepare p from 'insert into dst values (1,?)'")
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare p") }()
 			for _, tc := range []struct {
 				value string
@@ -75,9 +73,9 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 				{"cast(3.5 as double)", 4}, {"2.5", 3},
 			} {
 				t.Run(tc.value, func(t *testing.T) {
-					mustExec(t, ctx, conn, "delete from dst where id=1")
-					mustExec(t, ctx, conn, "set @v="+tc.value)
-					mustExec(t, ctx, conn, "execute p using @v")
+					testutils.RequireExec(t, ctx, conn, "delete from dst where id=1")
+					testutils.RequireExec(t, ctx, conn, "set @v="+tc.value)
+					testutils.RequireExec(t, ctx, conn, "execute p using @v")
 					var got int64
 					require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 					require.Equal(t, tc.want, got)
@@ -96,7 +94,7 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 				{float64(2.5), 2}, {"7", 7},
 			} {
 				t.Run(fmt.Sprint(tc.value), func(t *testing.T) {
-					mustExec(t, ctx, conn, "delete from dst where id=1")
+					testutils.RequireExec(t, ctx, conn, "delete from dst where id=1")
 					_, err := stmt.ExecContext(ctx, tc.value)
 					require.NoError(t, err)
 					var got int64
@@ -104,7 +102,7 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 					require.Equal(t, tc.want, got)
 				})
 			}
-			mustExec(t, ctx, conn, "delete from dst where id=1")
+			testutils.RequireExec(t, ctx, conn, "delete from dst where id=1")
 			_, err = stmt.ExecContext(ctx, "2.5")
 			require.NoError(t, err)
 			var count int
@@ -113,14 +111,14 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 			var got int64
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 			require.Equal(t, int64(3), got)
-			mustExec(t, ctx, conn, "delete from dst where id=1")
+			testutils.RequireExec(t, ctx, conn, "delete from dst where id=1")
 			_, err = stmt.ExecContext(ctx, float64(-2.5))
 			require.NoError(t, err)
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 			require.Equal(t, int64(-2), got)
 		})
 		t.Run("binary_integer_assignment_reuse", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table integer_reuse(id int primary key,v tinyint,u bigint unsigned)")
+			testutils.RequireExec(t, ctx, conn, "create table integer_reuse(id int primary key,v tinyint,u bigint unsigned)")
 			stmt, err := conn.PrepareContext(ctx, "insert into integer_reuse values (1,?,?)") //nolint:sqlclosecheck // closed via defer; not tracked across closures
 			require.NoError(t, err)
 			defer stmt.Close()
@@ -146,7 +144,7 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 				{name: "recover", v: int64(9), u: uint64(9), wantV: 9, wantU: 9},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					mustExec(t, ctx, conn, "delete from integer_reuse where id=1")
+					testutils.RequireExec(t, ctx, conn, "delete from integer_reuse where id=1")
 					_, err := stmt.ExecContext(ctx, tc.v, tc.u)
 					if tc.wantError {
 						require.Error(t, err)
@@ -177,15 +175,15 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 			}
 		})
 		t.Run("decimal_unsigned_assignment", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table unsigned_dst(v bigint unsigned)")
+			testutils.RequireExec(t, ctx, conn, "create table unsigned_dst(v bigint unsigned)")
 			for _, source := range []string{"2.5", "cast(2.5 as decimal(30,1))", "cast(2.5 as decimal(65,1))"} {
-				mustExec(t, ctx, conn, "delete from unsigned_dst where v>=0")
-				mustExec(t, ctx, conn, "insert into unsigned_dst values ("+source+")")
+				testutils.RequireExec(t, ctx, conn, "delete from unsigned_dst where v>=0")
+				testutils.RequireExec(t, ctx, conn, "insert into unsigned_dst values ("+source+")")
 				var got uint64
 				require.NoError(t, conn.QueryRowContext(ctx, "select v from unsigned_dst").Scan(&got))
 				require.Equal(t, uint64(3), got)
 			}
-			mustExec(t, ctx, conn, "create table tiny_unsigned_dst(v tinyint unsigned)")
+			testutils.RequireExec(t, ctx, conn, "create table tiny_unsigned_dst(v tinyint unsigned)")
 			_, err := conn.ExecContext(ctx, "insert into tiny_unsigned_dst values (2.5),(255.5)")
 			require.Error(t, err)
 			var count int
@@ -193,20 +191,20 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 			require.Zero(t, count)
 		})
 		t.Run("legacy_values_parenthesized_decimal", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table no_key_dst(v bigint)")
-			mustExec(t, ctx, conn, "insert into no_key_dst values ((2.5)),((-2.5)) on duplicate key update v=values(v)")
+			testutils.RequireExec(t, ctx, conn, "create table no_key_dst(v bigint)")
+			testutils.RequireExec(t, ctx, conn, "insert into no_key_dst values ((2.5)),((-2.5)) on duplicate key update v=values(v)")
 			var low, high int64
 			require.NoError(t, conn.QueryRowContext(ctx, "select min(v),max(v) from no_key_dst").Scan(&low, &high))
 			require.Equal(t, int64(-3), low)
 			require.Equal(t, int64(3), high)
 		})
 		t.Run("typed_assignment_controls", func(t *testing.T) {
-			mustExec(t, ctx, conn, "delete from dst where id=1")
-			mustExec(t, ctx, conn, "insert into dst select 1,cast(2.5 as decimal(5,1))")
+			testutils.RequireExec(t, ctx, conn, "delete from dst where id=1")
+			testutils.RequireExec(t, ctx, conn, "insert into dst select 1,cast(2.5 as decimal(5,1))")
 			var got int64
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 			require.Equal(t, int64(3), got)
-			mustExec(t, ctx, conn, "update dst set v=cast(-2.5 as double)")
+			testutils.RequireExec(t, ctx, conn, "update dst set v=cast(-2.5 as double)")
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 			require.Equal(t, int64(-2), got)
 			_, err := conn.ExecContext(ctx, "insert into dst values (2,2.5),(3,1E100)")

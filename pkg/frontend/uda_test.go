@@ -160,8 +160,7 @@ func TestIsUda(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previous := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background

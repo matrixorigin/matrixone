@@ -24,8 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/stretchr/testify/require"
@@ -98,7 +96,7 @@ func newUdaBindMockContext(t *testing.T) *udaBindMockContext {
 		return u
 	}
 	c := &udaBindMockContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		udfs: map[string]*function.Udf{
 			"avg_step": udaIdentity(&function.Udf{Body: pair, RetType: function.MultiReturnTypeName(2)},
 				udf.LanguageStarlark, f64, i64, f64),
@@ -143,8 +141,7 @@ func udaTestDb(ref UdaFuncRef) (string, string) {
 }
 
 func buildUdaPlan(t *testing.T, c *udaBindMockContext, sql string) (*Plan, error) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 	return BuildPlan(c, stmt, false, nil)
 }

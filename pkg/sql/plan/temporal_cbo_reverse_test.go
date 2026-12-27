@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,8 +37,7 @@ func TestTemporalCBOTimestampKeyTypedSelectionAndResidual(t *testing.T) {
 	column.GetCol().Name = "d"
 	bound := types.DatetimeFromClock(2026, 1, 1, 0, 0, 0, 0)
 	literal := &pb.Expr{Typ: pb.Type{Id: int32(types.T_datetime), Scale: 6}, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_Datetimeval{Datetimeval: int64(bound)}}}}
-	filter, err := BindFuncExprImplByPlanExpr(proc.Ctx, ">", []*pb.Expr{column, literal})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, proc.Ctx, ">", []*pb.Expr{column, literal})
 	scan.FilterList = []*pb.Expr{filter}
 	source.observation.Kind = types.T_timestamp
 	source.observation.Min = float64(types.DatetimeFromClock(2024, 1, 1, 0, 0, 0, 0).ToTimestamp(time.UTC))
@@ -62,10 +60,8 @@ func TestTemporalCBOTimestampKeyTypedSelectionAndResidual(t *testing.T) {
 	// Encode exactly the index's (timestamp, primary-key) shape, then run the
 	// chosen scan's own block expression and remapped complete row predicate.
 	typedColumn := GetColExpr(scan.TableDef.Cols[0].Typ, 0, 0)
-	serial, err := BindFuncExprImplByPlanExpr(proc.Ctx, indexTableComparisonSerialFunc(), []*pb.Expr{typedColumn, MakePlan2Int64ConstExprWithType(7)})
-	require.NoError(t, err)
-	encoder, err := colexec.NewExpressionExecutor(proc, serial)
-	require.NoError(t, err)
+	serial := mustBindFunction(t, proc.Ctx, indexTableComparisonSerialFunc(), []*pb.Expr{typedColumn, MakePlan2Int64ConstExprWithType(7)})
+	encoder := mustNewExecutor(t, proc, serial)
 	defer encoder.Free()
 	raw := batch.NewWithSize(1)
 	defer raw.Clean(proc.Mp())
@@ -95,11 +91,9 @@ func TestTemporalCBOTimestampKeyTypedSelectionAndResidual(t *testing.T) {
 	}
 	toInput(candidate)
 	toInput(residual)
-	candidateExec, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	candidateExec := mustNewExecutor(t, proc, candidate)
 	defer candidateExec.Free()
-	residualExec, err := colexec.NewExpressionExecutor(proc, residual)
-	require.NoError(t, err)
+	residualExec := mustNewExecutor(t, proc, residual)
 	defer residualExec.Free()
 	candidateResult, err := candidateExec.Eval(proc, []*batch.Batch{physical}, nil)
 	require.NoError(t, err)

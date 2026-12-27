@@ -24,7 +24,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -59,8 +58,7 @@ func (bh *accountDropTestExec) getTxn() TxnOperator {
 
 func newAccountDropTest(t *testing.T) (context.Context, *Session, *accountDropTestExec, string) {
 	t.Helper()
-	ses := newSes(nil, gomock.NewController(t))
-	t.Cleanup(ses.Close)
+	ses := newPrivilegeSession(t, nil)
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	bh := &accountDropTestExec{}
 	bh.init()

@@ -33,34 +33,30 @@ func TestIssue26866BinaryPreparedNthValueOffsetValidation(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
 
-		mustExec(t, ctx, conn, "create table t (id int primary key, grp int)")
-		mustExec(t, ctx, conn, "insert into t values (1,1),(2,1),(3,1),(4,2),(5,2)")
-		stmt, err := conn.PrepareContext(ctx, `select id, nth_value(id, ?) over (
+		testutils.RequireExec(t, ctx, conn, "create table t (id int primary key, grp int)")
+		testutils.RequireExec(t, ctx, conn, "insert into t values (1,1),(2,1),(3,1),(4,2),(5,2)")
+		stmt := testutils.RequirePrepare(t, ctx, conn, `select id, nth_value(id, ?) over (
 			partition by grp order by id
 			rows between unbounded preceding and unbounded following
 		) from t order by grp, id`)
-		require.NoError(t, err)
 		defer stmt.Close()
 
 		assertRows := func(offset any, expected []sql.NullInt64) {
@@ -114,13 +110,11 @@ func TestIssue26866BinaryPreparedNthValueOffsetValidation(t *testing.T) {
 		// both handles across type changes, NULL, and a failed execution.
 		for _, initial := range []string{"'2'", "2"} {
 			t.Run("prepared_with_"+initial, func(t *testing.T) {
-				mustExec(t, ctx, conn, "set @n = "+initial)
+				testutils.RequireExec(t, ctx, conn, "set @n = "+initial)
 				const query = ", nth_value(id, @n) over (order by id rows between unbounded preceding and unbounded following) from t"
-				plain, err := conn.PrepareContext(ctx, "select 7"+query)
-				require.NoError(t, err)
+				plain := testutils.RequirePrepare(t, ctx, conn, "select 7"+query)
 				defer plain.Close()
-				marked, err := conn.PrepareContext(ctx, "select ?"+query)
-				require.NoError(t, err)
+				marked := testutils.RequirePrepare(t, ctx, conn, "select ?"+query)
 				defer marked.Close()
 
 				for _, tc := range []struct {
@@ -134,7 +128,7 @@ func TestIssue26866BinaryPreparedNthValueOffsetValidation(t *testing.T) {
 					{"0", sql.NullInt64{}, true},
 					{"1", value(1), false},
 				} {
-					mustExec(t, ctx, conn, "set @n = "+tc.assign)
+					testutils.RequireExec(t, ctx, conn, "set @n = "+tc.assign)
 					check := func(s *sql.Stmt, args ...any) {
 						t.Helper()
 						rows, err := s.QueryContext(ctx, args...)

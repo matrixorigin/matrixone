@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/require"
@@ -33,7 +32,7 @@ import (
 func outerCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int32), NotNullable: true}
@@ -49,12 +48,10 @@ func outerCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 		TableDef: rightDef, Stats: &plan.Stats{Outcnt: 10000}}, nil)
 	b.tag2Table[leftTag], b.tag2Table[rightTag] = leftDef, rightDef
 	ctx.statsCache.Set(rightDef.TblId, &statsinfo.StatsInfo{TableCnt: 10000, NdvMap: map[string]float64{"k": 100}})
-	on, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*plan.Expr{GetColExpr(keyType, leftTag, 0), GetColExpr(keyType, rightTag, 0)})
-	require.NoError(t, err)
+	on := mustBindFunction(t, b.GetContext(), "=", []*plan.Expr{GetColExpr(keyType, leftTag, 0), GetColExpr(keyType, rightTag, 0)})
 	join := b.appendNode(&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_LEFT,
 		Children: []int32{left, right}, OnList: []*plan.Expr{on}}, nil)
-	count, err := BindFuncExprImplByPlanExpr(b.GetContext(), "count", []*plan.Expr{GetColExpr(valueType, rightTag, 1)})
-	require.NoError(t, err)
+	count := mustBindFunction(t, b.GetContext(), "count", []*plan.Expr{GetColExpr(valueType, rightTag, 1)})
 	groupTag, countTag := b.genNewBindTag(), b.genNewBindTag()
 	agg := b.appendNode(&plan.Node{NodeType: plan.Node_AGG, Children: []int32{join},
 		BindingTags: []int32{groupTag, countTag}, GroupingFlag: []bool{true},
@@ -185,7 +182,7 @@ func TestOuterCountIntegerSpanBounds(t *testing.T) {
 
 func TestOuterCountSQLReachability(t *testing.T) {
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for _, name := range []string{"customer", "orders"} {
 		table := ctx.tables[name]
@@ -211,11 +208,9 @@ func TestOuterCountSQLReachability(t *testing.T) {
 		(select c_custkey, count(o_orderkey) as c_count from customer
 		 left join orders on c_custkey=o_custkey and o_comment not like '%pending%accounts%'
 		 group by c_custkey) x group by c_count order by custdist desc, c_count desc`
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	t.Cleanup(stmt.Free)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	query := p.GetQuery()
 	found := false
 	seen := make(map[int32]bool)
@@ -314,9 +309,8 @@ func outerExtremumTestBuilder(t *testing.T, name string) (*QueryBuilder, int32) 
 			NdvMap:           map[string]float64{"k": 100},
 			JoinDistribution: outerTestDistribution(n.TableDef, n.TableDef.Cols[0], int(n.Stats.Outcnt), 100)})
 	}
-	measure, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, []*plan.Expr{
+	measure := mustBindFunction(t, b.GetContext(), name, []*plan.Expr{
 		GetColExpr(right.TableDef.Cols[1].Typ, right.BindingTags[0], 1)})
-	require.NoError(t, err)
 	agg.AggList[0] = measure
 	b.qry.Nodes[root].ProjectList[1] = GetColExpr(measure.Typ, agg.BindingTags[1], 0)
 	return b, root
@@ -337,9 +331,8 @@ func TestOuterExtremumPushdownPreservesOutputs(t *testing.T) {
 					measure.GetF().Args[0].Typ.NotNullable = true
 				}
 				if filtered {
-					pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*plan.Expr{
+					pred := mustBindFunction(t, b.GetContext(), "=", []*plan.Expr{
 						GetColExpr(right.TableDef.Cols[1].Typ, right.BindingTags[0], 1), makePlan2Int64ConstExprWithType(5)})
-					require.NoError(t, err)
 					join.OnList = append(join.OnList, pred)
 				}
 				oldType := b.qry.Nodes[3].AggList[0].Typ
@@ -388,8 +381,7 @@ func TestOuterExtremumPushdownRejections(t *testing.T) {
 			agg, join, left, right := b.qry.Nodes[3], b.qry.Nodes[2], b.qry.Nodes[0], b.qry.Nodes[1]
 			v := GetColExpr(right.TableDef.Cols[1].Typ, right.BindingTags[0], 1)
 			bind := func(name string, args ...*plan.Expr) *plan.Expr {
-				expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-				require.NoError(t, err)
+				expr := mustBindFunction(t, b.GetContext(), name, args)
 				return expr
 			}
 			switch name {
@@ -571,7 +563,7 @@ func TestOuterExtremumCostBoundaries(t *testing.T) {
 func outerExtremumSQLPlan(t *testing.T, sql string) *plan.Query {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	setOuterDomainReader(t, ctx)
 	for _, name := range []string{"customer", "orders"} {
@@ -600,11 +592,9 @@ func outerExtremumSQLPlan(t *testing.T, sql string) *plan.Query {
 		require.NotNil(t, s.JoinDistribution)
 		ctx.statsCache.Set(table.TblId, s)
 	}
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	t.Cleanup(stmt.Free)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	return p.GetQuery()
 }
 
@@ -677,8 +667,7 @@ func TestOuterExtremumVarcharSQLPath(t *testing.T) {
 			require.Equal(t, "orders."+tc.col, arg.GetCol().Name)
 			ref := plan.Expr{Typ: arg.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}
 			ref.Typ.NotNullable = false
-			want, err := BindFuncExprImplByPlanExpr(context.Background(), tc.fn, []*plan.Expr{&ref})
-			require.NoError(t, err)
+			want := mustBindFunction(t, context.Background(), tc.fn, []*plan.Expr{&ref})
 			out := query.Nodes[query.Steps[0]]
 			require.Equal(t, plan.Node_PROJECT, out.NodeType)
 			require.Len(t, out.ProjectList, 2)

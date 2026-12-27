@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,18 +36,14 @@ func TestUnicodeUniqueDiagnostics(t *testing.T) {
 			t.Run(fmt.Sprintf("CN%d", cnIndex), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 				defer cancel()
-				cn, err := c.GetCNService(cnIndex)
-				require.NoError(t, err)
-				db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				cn := testutils.RequireCN(t, c, cnIndex)
+				db := testutils.OpenCN(t, cn)
 				defer db.Close()
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				defer conn.Close()
 				exec := func(t *testing.T, q string) {
 					t.Helper()
-					_, err := conn.ExecContext(ctx, q)
-					require.NoError(t, err, q)
+					testutils.RequireExec(t, ctx, conn, q)
 				}
 				database := fmt.Sprintf("unicode_unique_diagnostic_cn%d", cnIndex)
 				exec(t, "create database "+database)
@@ -161,8 +158,7 @@ func TestUnicodeUniqueDiagnostics(t *testing.T) {
 					warning(t, "update ignore u_single a join u_single b on a.id=1 and b.id=3 set a.s='Alpha',b.s='ALPHA'", "ALPHA", "uk_named", 0, 1)
 				})
 				runScenario("prepared_reuse", func(t *testing.T) {
-					stmt, err := conn.PrepareContext(ctx, "insert into u_single values(?,?,7)")
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, "insert into u_single values(?,?,7)")
 					defer stmt.Close()
 					for _, value := range []string{"alpha", "BETA"} {
 						_, err := stmt.ExecContext(ctx, 20, value)
@@ -234,8 +230,7 @@ func TestUnicodeUniqueDiagnostics(t *testing.T) {
 								})
 							}
 							t.Run("prepared_reuse", func(t *testing.T) {
-								stmt, err := conn.PrepareContext(ctx, "insert into u_single values(?,?,7)")
-								require.NoError(t, err)
+								stmt := testutils.RequirePrepare(t, ctx, conn, "insert into u_single values(?,?,7)")
 								defer stmt.Close()
 								for _, value := range []string{"alpha", "BETA"} {
 									func(stmt *sql.Stmt) {
@@ -272,8 +267,7 @@ func TestUnicodeUniqueDiagnostics(t *testing.T) {
 					}
 					t.Run("concurrent_snapshot", func(t *testing.T) {
 						exec(t, "set session mo_pk_check_by_dn=off")
-						other, err := db.Conn(ctx)
-						require.NoError(t, err)
+						other := testutils.RequireConn(t, ctx, db)
 						defer other.Close()
 						for _, c := range []*sql.Conn{conn, other} {
 							_, err := c.ExecContext(ctx, "begin")
@@ -284,7 +278,7 @@ func TestUnicodeUniqueDiagnostics(t *testing.T) {
 							require.Zero(t, count)
 						}
 						exec(t, "insert into u_concurrent values(1,'Alpha')")
-						_, err = other.ExecContext(ctx, "insert into "+database+".u_concurrent values(2,'alpha')")
+						_, err := other.ExecContext(ctx, "insert into "+database+".u_concurrent values(2,'alpha')")
 						require.NoError(t, err)
 						exec(t, "commit")
 						_, err = other.ExecContext(ctx, "commit")

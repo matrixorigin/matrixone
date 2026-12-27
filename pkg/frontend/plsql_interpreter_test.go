@@ -19,7 +19,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -33,8 +32,6 @@ import (
 )
 
 func TestStoredProcedureDecimalVariableEvaluation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	scopes := []map[string]interface{}{{
 		"n1": nil,
@@ -51,7 +48,7 @@ func TestStoredProcedureDecimalVariableEvaluation(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.VarScopeTypeKey{}, &typeScopes)
 	ctx = context.WithValue(ctx, defines.InSp{}, true)
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	execCtx := &ExecCtx{
 		reqCtx: ctx,
@@ -83,11 +80,9 @@ func TestStoredProcedureDecimalVariableEvaluation(t *testing.T) {
 }
 
 func TestInterpreterCoercesDecimalDeclarationAndAssignment(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	proc := testutil.NewProcess(t)
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
@@ -142,8 +137,7 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 	run := func(t *testing.T, sqlMode, body string) ([]tree.Statement, *Interpreter, []map[string]interface{}) {
 		t.Helper()
 
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		t.Cleanup(ses.Close)
 		proc := testutil.NewProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
@@ -215,8 +209,6 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 }
 
 func TestInterpreterCoercesDecimalParameters(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	decimalType := plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2}
 	callerValueScopes := []map[string]interface{}{{"outer_p": "10.00"}}
@@ -224,7 +216,7 @@ func TestInterpreterCoercesDecimalParameters(t *testing.T) {
 	ctx := context.WithValue(context.Background(), defines.VarScopeKey{}, &callerValueScopes)
 	ctx = context.WithValue(ctx, defines.VarScopeTypeKey{}, &callerTypeScopes)
 	ctx = context.WithValue(ctx, defines.InSp{}, true)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	proc := testutil.NewProcess(t)
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
@@ -279,11 +271,9 @@ func TestInterpreterCoercesDecimalParameters(t *testing.T) {
 }
 
 func TestInterpreterSetUserVariable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
 		reqCtx: ctx,
@@ -317,11 +307,9 @@ func TestInterpreterSetUserVariable(t *testing.T) {
 }
 
 func TestBackgroundPreparedStatementUsesClientRegistry(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	owner := newTestSession(t, ctrl)
+	owner := newTestSession(t)
 	defer owner.Close()
 	prepared := &PrepareStmt{Name: "inside_proc", Sql: "select 1"}
 	require.NoError(t, owner.SetPrepareStmt(ctx, prepared.Name, prepared))
@@ -373,7 +361,7 @@ func TestExecuteSpRollsBackCanceledRepeatIteration(t *testing.T) {
 		cancel()
 	}
 
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	interpreter := &Interpreter{
 		ctx:    ctx,
@@ -389,11 +377,9 @@ func TestExecuteSpRollsBackCanceledRepeatIteration(t *testing.T) {
 // stop the enclosing procedure with the original error instead of falling
 // through to the next statement.
 func TestInterpreterCaseStmtPropagatesConditionError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
 		reqCtx: ctx,

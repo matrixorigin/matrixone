@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -27,6 +26,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
@@ -36,19 +36,15 @@ func TestTableCollationViewProtocolSQL(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists c03_function_protocol")
 		exec := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		exec("create database c03_function_protocol")
 		exec("use c03_function_protocol")
@@ -74,7 +70,7 @@ func TestTableCollationViewProtocolSQL(t *testing.T) {
 		}()
 		exec(rpc(113))
 		exec("create view legacy_control as select 1 as c")
-		_, err = conn.ExecContext(ctx, "create view blocked_function as select internal_table_collation('') as c")
+		_, err := conn.ExecContext(ctx, "create view blocked_function as select internal_table_collation('') as c")
 		require.ErrorContains(t, err, "protocol version 118")
 		var published int
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='c03_function_protocol' and relname='blocked_function'").Scan(&published))
@@ -91,8 +87,7 @@ func TestTableCollationViewProtocolSQL(t *testing.T) {
 		defer func() {
 			closeCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
 			defer done()
-			_, err := conn.ExecContext(closeCtx, "deallocate prepare c03_persisted_view")
-			require.NoError(t, err)
+			testutils.RequireExec(t, closeCtx, conn, "deallocate prepare c03_persisted_view")
 		}()
 		viewID := func() uint64 {
 			t.Helper()

@@ -39,8 +39,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
@@ -574,9 +572,7 @@ func TestIsPositivePreparedInteger(t *testing.T) {
 func TestValidatePreparedWindowParamsOriginalDomains(t *testing.T) {
 	build := func(t *testing.T, sql string) *plan.Plan {
 		t.Helper()
-		prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-			"prepare window_param from '"+sql+"'")
-		require.NoError(t, err)
+		prepared := mustPlanSQL(t, "prepare window_param from '"+sql+"'")
 		queryPlan := prepared.GetDcl().GetPrepare().GetPlan()
 		require.NotNil(t, queryPlan)
 		return queryPlan
@@ -1149,8 +1145,7 @@ func TestPreparedPlanDirectResultParamPositions(t *testing.T) {
 		{name: "predicate control", sql: "prepare predicate_only from 'select 1 where ? = 1'"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, test.sql)
 			planUnderTest := prepared.GetDcl().GetPrepare().GetPlan()
 			got := PreparedPlanDirectResultParamPositions(planUnderTest)
 			require.Equal(t, test.want, got)
@@ -1175,8 +1170,7 @@ func TestPreparedPlanConversionParamPositions(t *testing.T) {
 		{name: "no conversion", sql: "prepare no_conversion from 'select abs(?)'", want: nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, test.sql)
 			planUnderTest := prepared.GetDcl().GetPrepare().GetPlan()
 			require.Equal(t, test.want, PreparedPlanConversionParamPositions(planUnderTest))
 		})
@@ -1200,8 +1194,7 @@ func TestPreparedPlanInetNtoaParamPositions(t *testing.T) {
 		{name: "other function", sql: "prepare inet_other from 'select inet_aton(?)'", want: nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, test.sql)
 			planUnderTest := prepared.GetDcl().GetPrepare().GetPlan()
 			require.Equal(t, test.want, PreparedPlanInetNtoaParamPositions(planUnderTest))
 		})
@@ -1211,18 +1204,14 @@ func TestPreparedPlanInetNtoaParamPositions(t *testing.T) {
 }
 
 func TestPreparedDirectResultSpecializationUpdatesVisibleType(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "direct", sql: "prepare runtime_direct from 'select ? as result'"},
-		{name: "order by", sql: "prepare runtime_order from 'select ? as result order by result'"},
-		{name: "distinct", sql: "prepare runtime_distinct from 'select distinct ? as result'"},
-		{name: "distinct row source", sql: "prepare runtime_distinct_rows from 'select distinct ? as result from nation'"},
+	for _, test := range []namedSQL{
+		{"direct", "prepare runtime_direct from 'select ? as result'"},
+		{"order by", "prepare runtime_order from 'select ? as result order by result'"},
+		{"distinct", "prepare runtime_distinct from 'select distinct ? as result'"},
+		{"distinct row source", "prepare runtime_distinct_rows from 'select distinct ? as result from nation'"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, test.sql)
 			filled, specialized, err := FillValuesOfParamsInPlanWithSpecialization(
 				context.Background(), prepared.GetDcl().GetPrepare().GetPlan(), []any{ParamValue{
 					Value: "42", RuntimeType: types.T_int64.ToType(), HasRuntimeType: true,
@@ -1276,10 +1265,7 @@ func TestPreparedDirectDecimal256RestoresRuntimeParamRef(t *testing.T) {
 	require.NotNil(t, restoredParam)
 	require.Equal(t, int32(0), restoredParam.Pos)
 
-	prepared, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare decimal256_order from 'select ? as result order by result'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare decimal256_order from 'select ? as result order by result'")
 	filled, specialized, err = FillValuesOfParamsInPlanWithSpecialization(
 		context.Background(), prepared.GetDcl().GetPrepare().GetPlan(), []any{ParamValue{
 			Value: strings.Repeat("9", 75) + ".1", RuntimeType: runtimeType,
@@ -1464,8 +1450,7 @@ func TestFillValuesOfParamsInPlanRejectsControlStatements(t *testing.T) {
 func TestValidatePreparedPaginationParams(t *testing.T) {
 	buildPreparedPlan := func(t *testing.T, sql string) *plan.Plan {
 		t.Helper()
-		prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, fmt.Sprintf("prepare stmt1 from '%s'", sql))
-		require.NoError(t, err)
+		prepared := mustPlanSQL(t, fmt.Sprintf("prepare stmt1 from '%s'", sql))
 		queryPlan := prepared.GetDcl().GetPrepare().GetPlan()
 		require.NotNil(t, queryPlan)
 		return queryPlan
@@ -1577,14 +1562,12 @@ func TestValidatePreparedPaginationParams(t *testing.T) {
 }
 
 func TestPreparedDirectResultParamUsesRuntimeNumericType(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare stmt1 from 'select ? as result'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt1 from 'select ? as result'")
 	queryPlan := prepared.GetDcl().GetPrepare().GetPlan()
 	require.True(t, PreparedPlanHasDirectResultParams(queryPlan))
 	require.Equal(t, []int32{0}, PreparedPlanDirectResultParamPositions(queryPlan))
 
-	functionPrepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare stmt2 from 'select abs(?)'")
-	require.NoError(t, err)
+	functionPrepared := mustPlanSQL(t, "prepare stmt2 from 'select abs(?)'")
 	require.False(t, PreparedPlanHasDirectResultParams(functionPrepared.GetDcl().GetPrepare().GetPlan()))
 	require.Empty(t, PreparedPlanDirectResultParamPositions(functionPrepared.GetDcl().GetPrepare().GetPlan()))
 
@@ -1603,9 +1586,7 @@ func TestPreparedDirectResultParamUsesRuntimeNumericType(t *testing.T) {
 }
 
 func TestPreparedDirectResultSpecializationIsPositionScoped(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_direct_scope from 'select ? as direct_text, ? as direct_number, abs(?) as nested_number'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_direct_scope from 'select ? as direct_text, ? as direct_number, abs(?) as nested_number'")
 	original := prepared.GetDcl().GetPrepare().GetPlan()
 	require.Equal(t, []int32{0, 1}, PreparedPlanDirectResultParamPositions(original))
 	originalRoot := original.GetQuery().Nodes[original.GetQuery().Steps[len(original.GetQuery().Steps)-1]]
@@ -1774,8 +1755,7 @@ func TestPreparedPlanHasDirectResultParamsBoundaries(t *testing.T) {
 		{name: "numeric function only", sql: "prepare direct_abs from 'select abs(?)'", want: nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, test.sql)
 			got := PreparedPlanDirectResultParamPositions(prepared.GetDcl().GetPrepare().GetPlan())
 			require.Equal(t, test.want, got)
 		})
@@ -1992,8 +1972,7 @@ func TestBindFuncExprWithTrailingZeros(t *testing.T) {
 			})
 
 			// Call BindFuncExprImplByPlanExpr
-			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})
-			require.NoError(t, err)
+			result := mustBindFunction(t, ctx, "=", []*plan.Expr{colExpr, constExpr})
 			require.NotNil(t, result)
 
 			funcExpr := result.GetF()
@@ -3494,8 +3473,7 @@ func TestExprIsZonemappableComparisonDomain(t *testing.T) {
 	for _, oid := range []types.T{types.T_char, types.T_varchar} {
 		left := &plan.Expr{Typ: plan.Type{Id: int32(oid)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
 		right := &plan.Expr{Typ: left.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), "=", []*plan.Expr{left, right})
 		require.Equal(t, oid != types.T_char, ExprIsZonemappable(context.Background(), expr))
 	}
 }
@@ -3512,7 +3490,7 @@ func TestConstantTransposeArithmeticSemantics(t *testing.T) {
 		{name: "integer overflow", op: "+", overflow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cc := NewMockCompilerContext(false, newPlanTestProcess(t))
+			cc := newTestCompiler(t, false)
 			proc := cc.GetProcess()
 			typ := types.T_float64.ToType()
 			literal := MakePlan2Float64ConstExprWithType(1)
@@ -3530,14 +3508,12 @@ func TestConstantTransposeArithmeticSemantics(t *testing.T) {
 			if tc.constantLeft {
 				operands[0], operands[1] = operands[1], operands[0]
 			}
-			arithmetic, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.op, operands)
-			require.NoError(t, err)
+			arithmetic := mustBindFunction(t, proc.Ctx, tc.op, operands)
 			operands = []*plan.Expr{arithmetic, target}
 			if tc.equalityReversed {
 				operands[0], operands[1] = operands[1], operands[0]
 			}
-			source, err := BindFuncExprImplByPlanExpr(proc.Ctx, "=", operands)
-			require.NoError(t, err)
+			source := mustBindFunction(t, proc.Ctx, "=", operands)
 			normalized, err := ConstantTranspose(DeepCopyExpr(source), proc)
 			require.NoError(t, err)
 			input := batch.NewWithSize(1)
@@ -3551,8 +3527,7 @@ func TestConstantTransposeArithmeticSemantics(t *testing.T) {
 				input.SetRowCount(4)
 			}
 			for _, expr := range []*plan.Expr{source, normalized} {
-				executor, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, expr)
 				defer executor.Free()
 				result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 				if tc.overflow {
@@ -3764,8 +3739,7 @@ where (p_partkey = l_partkey and p_brand = 'Brand#12' and p_container = 'SM CASE
    or (p_partkey = l_partkey and p_brand = 'Brand#23' and p_container = 'MED BAG' and p_size = 2
        and l_quantity = 2 and l_shipmode = 'RAIL' and l_shipinstruct = 'COLLECT COD')`
 	scanFilters := func() map[string][]string {
-		stmt, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
-		require.NoError(t, err)
+		stmt := mustPlanSQL(t, query)
 		filters := make(map[string][]string)
 		for _, node := range stmt.GetQuery().Nodes {
 			if node.NodeType == plan.Node_TABLE_SCAN {
@@ -3785,12 +3759,10 @@ where (p_partkey = l_partkey and p_brand = 'Brand#12' and p_container = 'SM CASE
 }
 
 func TestPrepareDoExpressionParameters(t *testing.T) {
-	stmt, err := mysql.ParseOne(t.Context(), "prepare p from 'do @answer := cast(? as signed), abs(?)'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "prepare p from 'do @answer := cast(? as signed), abs(?)'")
 	t.Cleanup(stmt.Free)
 
-	p, err := BuildPlan(NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt)
 	prepared := p.GetDcl().GetPrepare()
 	require.NotNil(t, prepared)
 	require.Len(t, prepared.GetParamTypes(), 2)

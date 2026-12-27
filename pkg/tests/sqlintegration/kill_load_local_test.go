@@ -26,6 +26,7 @@ import (
 
 	mysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
@@ -37,16 +38,14 @@ func TestKillLoadLocal(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists kill_load_local")
 		addr := fmt.Sprintf("127.0.0.1:%d", cn.GetServiceConfig().CN.Frontend.Port)
-		admin, err := sql.Open("mysql", "dump:111@tcp("+addr+")/")
-		require.NoError(t, err)
+		admin := testutils.OpenMySQL(t, "dump:111@tcp("+addr+")/")
 		defer admin.Close()
-		execSQLRequire(t, ctx, admin, "create database kill_load_local")
-		execSQLRequire(t, ctx, admin, "create table kill_load_local.dst(a int)")
-		execSQLRequire(t, ctx, admin, "insert into kill_load_local.dst values(99)")
+		testutils.RequireExec(t, ctx, admin, "create database kill_load_local")
+		testutils.RequireExec(t, ctx, admin, "create table kill_load_local.dst(a int)")
+		testutils.RequireExec(t, ctx, admin, "insert into kill_load_local.dst values(99)")
 
 		for _, phase := range []string{"before EOF", "partial payload", "before finalize", "explicit transaction", "connection kill", "completed control", "sleep control"} {
 			t.Run(phase, func(t *testing.T) {
@@ -121,7 +120,7 @@ func TestKillLoadLocal(t *testing.T) {
 						case <-tick.C:
 						}
 					}
-					execSQLRequire(t, ctx, admin, fmt.Sprintf("kill query %d", id))
+					testutils.RequireExec(t, ctx, admin, fmt.Sprintf("kill query %d", id))
 					select {
 					case err := <-done:
 						var me *mysql.MySQLError
@@ -143,8 +142,7 @@ func TestKillLoadLocal(t *testing.T) {
 						}
 						cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer cancel()
-						_, err := victim.ExecContext(cleanCtx, "rollback")
-						require.NoError(t, err)
+						testutils.RequireExec(t, cleanCtx, victim, "rollback")
 					}()
 				}
 				// Two canceled LOADs on the same connection pin generation/reset behavior.
@@ -157,10 +155,8 @@ func TestKillLoadLocal(t *testing.T) {
 						require.NoError(t, fault.AddFaultPoint(ctx, barrier, ":::", "wait", 0, "", false))
 					}
 					if phase == "explicit transaction" {
-						_, err := victim.ExecContext(ctx, "begin")
-						require.NoError(t, err)
-						_, err = victim.ExecContext(ctx, "insert into kill_load_local.dst values(88)")
-						require.NoError(t, err)
+						testutils.RequireExec(t, ctx, victim, "begin")
+						testutils.RequireExec(t, ctx, victim, "insert into kill_load_local.dst values(88)")
 					}
 					writeLocalTestPacket(t, wire, 0, append([]byte{3}, []byte("load data local infile 'kill.csv' into table kill_load_local.dst")...))
 					request := readLocalTestPacket(t, wire)
@@ -180,14 +176,14 @@ func TestKillLoadLocal(t *testing.T) {
 						response := readLocalTestPacket(t, wire)
 						require.NotEmpty(t, response)
 						require.Equal(t, byte(0), response[0])
-						execSQLRequire(t, ctx, admin, fmt.Sprintf("kill query %d", id))
+						testutils.RequireExec(t, ctx, admin, fmt.Sprintf("kill query %d", id))
 						var after uint32
 						require.NoError(t, victim.QueryRowContext(ctx, "select connection_id()").Scan(&after))
 						require.Equal(t, id, after)
 						var count int
 						require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from kill_load_local.dst where a=7").Scan(&count))
 						require.Equal(t, 1, count, "completed LOAD commits before a later idle KILL")
-						execSQLRequire(t, ctx, admin, "delete from kill_load_local.dst where a=7")
+						testutils.RequireExec(t, ctx, admin, "delete from kill_load_local.dst where a=7")
 						return
 					}
 					if barrier != "" {
@@ -197,7 +193,7 @@ func TestKillLoadLocal(t *testing.T) {
 					if phase == "connection kill" {
 						kill = "kill connection "
 					}
-					execSQLRequire(t, ctx, admin, fmt.Sprintf("%s%d", kill, id))
+					testutils.RequireExec(t, ctx, admin, fmt.Sprintf("%s%d", kill, id))
 					if barrier != "" {
 						_, err = fault.RemoveFaultPoint(ctx, barrier)
 						require.NoError(t, err)
@@ -226,9 +222,8 @@ func TestKillLoadLocal(t *testing.T) {
 						var localCount int
 						require.NoError(t, victim.QueryRowContext(ctx, "select count(*) from kill_load_local.dst where a=88").Scan(&localCount))
 						require.Equal(t, 1, localCount, "KILL QUERY rolls back only the LOAD statement in an explicit transaction")
-						_, err := victim.ExecContext(ctx, "commit")
-						require.NoError(t, err)
-						execSQLRequire(t, ctx, admin, "delete from kill_load_local.dst where a=88")
+						testutils.RequireExec(t, ctx, victim, "commit")
+						testutils.RequireExec(t, ctx, admin, "delete from kill_load_local.dst where a=88")
 					}
 					var rows, sum int
 					require.NoError(t, admin.QueryRowContext(ctx, "select count(*),sum(a) from kill_load_local.dst").Scan(&rows, &sum))

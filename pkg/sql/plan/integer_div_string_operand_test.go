@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -51,8 +49,7 @@ func TestIntegerDivStringFloatJSONOperandsEvaluate(t *testing.T) {
 		{sql: "'7' div null", wantNull: true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select "+tc.sql)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -85,8 +82,7 @@ func TestIntegerDivStringFloatJSONColumnsBind(t *testing.T) {
 	}
 	for _, pair := range pairs {
 		t.Run(pair[0].String()+" div "+pair[1].String(), func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(context.Background(), "div", []*Expr{column(pair[0]), column(pair[1])})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, context.Background(), "div", []*Expr{column(pair[0]), column(pair[1])})
 			require.Equal(t, int32(types.T_int64), bound.Typ.Id)
 			for _, arg := range bound.GetF().Args {
 				require.Equal(t, int32(types.T_float64), arg.Typ.Id)
@@ -94,8 +90,7 @@ func TestIntegerDivStringFloatJSONColumnsBind(t *testing.T) {
 		})
 	}
 
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select n_name div n_comment, n_comment div n_name from nation")
-	require.NoError(t, err)
+	mustPlanSQL(t, "select n_name div n_comment, n_comment div n_name from nation")
 }
 
 // A parameter next to a string is bound as TEXT when the statement is prepared.
@@ -108,8 +103,7 @@ func TestIntegerDivStringAndParamPrepare(t *testing.T) {
 		{sql: "prepare issue36041_right from 'select ? div ''2'''", param: 7},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, tc.sql)
 			queryPlan := prepared.GetDcl().GetPrepare().Plan
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), queryPlan, []any{sqlIntParam(tc.param)})
 			require.NoError(t, err)

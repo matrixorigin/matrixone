@@ -360,8 +360,7 @@ func TestJSONMemberOfFunctionRegistration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, types.T_int64, result.GetReturnType().Oid)
 
-	result, err = GetFunctionByName(ctx, "member of", []types.Type{types.T_int64.ToType(), types.T_bool.ToType()})
-	require.NoError(t, err)
+	result = mustResolveFunction(t, ctx, "member of", []types.Type{types.T_int64.ToType(), types.T_bool.ToType()})
 	require.Equal(t, types.T_int64, result.GetReturnType().Oid)
 
 	_, err = GetFunctionByName(ctx, "member of", []types.Type{types.T_array_float32.ToType(), types.T_varchar.ToType()})

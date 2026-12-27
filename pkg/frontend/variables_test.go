@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -92,7 +93,7 @@ func TestWindowPartitionAlgorithmVariable(t *testing.T) {
 }
 
 func TestSystemVariableSetTypeBits2String(t *testing.T) {
-	svst := InitSystemVariableSetType("sql_mode", "ANSI", "TRADITIONAL", "ONLY_FULL_GROUP_BY")
+	svst := setValues("ANSI", "TRADITIONAL", "ONLY_FULL_GROUP_BY")
 
 	tests := []struct {
 		name string
@@ -128,10 +129,10 @@ func TestLockWaitTimeoutDefaultIsBounded(t *testing.T) {
 
 func TestInnoDBLockWaitTimeoutAlias(t *testing.T) {
 	ctx := context.Background()
-	native := gSysVarsDefs["lock_wait_timeout"]
-	alias := gSysVarsDefs["innodb_lock_wait_timeout"]
-	assert.Equal(t, "innodb_lock_wait_timeout", alias.Name)
-	native.Name = alias.Name
+	native, ok := gSysVarsDefs["lock_wait_timeout"]
+	require.True(t, ok)
+	alias, ok := gSysVarsDefs["innodb_lock_wait_timeout"]
+	require.True(t, ok)
 	assert.Equal(t, native, alias)
 	assert.Equal(t, "lock_wait_timeout", canonicalSystemVariableName("InnoDB_LOCK_WAIT_TIMEOUT"))
 

@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,11 +38,9 @@ func TestGroupingSetMaterializedFanoutWithLazyUnion(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const database = "grouping_set_materialized_fanout"
@@ -51,22 +50,22 @@ func TestGroupingSetMaterializedFanoutWithLazyUnion(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+database)
-		execSQLRequire(t, ctx, db, "use "+database)
-		execSQLRequire(t, ctx, db, "create table grouping_source (k bigint primary key, payload varchar(1000))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "use "+database)
+		testutils.RequireExec(t, ctx, db, "create table grouping_source (k bigint primary key, payload varchar(1000))")
+		testutils.RequireExec(t, ctx, db,
 			"insert into grouping_source select result, repeat('x', 1000) from generate_series(1, 10000) g")
-		execSQLRequire(t, ctx, db, "create table grouping_dim_1 (k bigint primary key)")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create table grouping_dim_1 (k bigint primary key)")
+		testutils.RequireExec(t, ctx, db,
 			"insert into grouping_dim_1 select result from generate_series(1, 10000) g")
-		execSQLRequire(t, ctx, db, "create table grouping_nested (k int)")
-		execSQLRequire(t, ctx, db, "insert into grouping_nested values (1), (null)")
-		execSQLRequire(t, ctx, db, "analyze table grouping_source, grouping_dim_1")
-		execSQLRequire(t, ctx, db, "analyze table grouping_nested")
-		execSQLRequire(t, ctx, db, "create table grouping_empty (a int, b int, v int)")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create table grouping_nested (k int)")
+		testutils.RequireExec(t, ctx, db, "insert into grouping_nested values (1), (null)")
+		testutils.RequireExec(t, ctx, db, "analyze table grouping_source, grouping_dim_1")
+		testutils.RequireExec(t, ctx, db, "analyze table grouping_nested")
+		testutils.RequireExec(t, ctx, db, "create table grouping_empty (a int, b int, v int)")
+		testutils.RequireExec(t, ctx, db,
 			"insert into grouping_empty select result, result % 10, result from generate_series(1, 1000) g")
-		execSQLRequire(t, ctx, db, "delete from grouping_empty")
+		testutils.RequireExec(t, ctx, db, "delete from grouping_empty")
 
 		const emptyGrouping = `select a, b, count(*) as c, sum(v) as s, grouping(a,b) as g
 			from grouping_empty

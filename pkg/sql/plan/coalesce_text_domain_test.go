@@ -29,8 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
@@ -41,11 +39,9 @@ const mixedCoalesce = "coalesce(n_name, cast(n_comment as varbinary))"
 
 func buildTextDomainPlan(t *testing.T, sql string) *planpb.Plan {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	t.Cleanup(stmt.Free)
-	bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	bound := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	return bound
 }
 
@@ -131,8 +127,7 @@ func TestCoalesceTextDomainSharedProjectionMemo(t *testing.T) {
 		return GetColExpr(typ, tag, 0)
 	}
 	coalesce := func(left, right *Expr) *Expr {
-		expr, err := BindFuncExprImplByPlanExpr(t.Context(), "coalesce", []*Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, t.Context(), "coalesce", []*Expr{left, right})
 		require.Len(t, expr.GetF().Args, 2)
 		return expr
 	}
@@ -169,9 +164,7 @@ func TestCoalesceTextDomainSharedProjectionMemo(t *testing.T) {
 }
 
 func TestCoalesceTextDomainLeavesOtherPlansUnchanged(t *testing.T) {
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		{"text coalesce", "select char_length(coalesce(n_name, n_comment)) from nation"},
 		{"binary coalesce", "select char_length(coalesce(cast(n_name as varbinary), cast(n_comment as varbinary))) from nation"},
 		{"non-consumer", "select hex(" + mixedCoalesce + ") from nation"},
@@ -333,8 +326,7 @@ func TestSelectedTextLinearPlans(t *testing.T) {
 func TestPreparedTextRowsRegexp(t *testing.T) {
 	const sql = "prepare selected_rows from 'select hex(x),char_length(x),regexp_instr(cast(x as binary(8)),?) " +
 		"from (select repeat(" + mixedCoalesce + ",if(rand()<0.5,0,1)) x from nation)d'"
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, sql)
 	cached := prepared.GetDcl().GetPrepare().Plan
 	snapshot := proto.Clone(cached)
 	for _, oid := range []types.T{types.T_varbinary, types.T_varchar, types.T_varbinary} {
@@ -384,7 +376,7 @@ func TestTextRowsSlotPreservesWitness(t *testing.T) {
 }
 
 func TestTextRowsWindowPassthrough(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	mp := proc.Mp()
 	input := batch.NewWithSize(3)
 	input.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2, 3}, nil, mp)
@@ -497,7 +489,7 @@ func TestTextRowsSingletonGroup(t *testing.T) {
 }
 
 func TestTextRowsSingletonTemporalGroup(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	cols := mock.ctxt.tables["nation"].Cols
 	cols[0].Typ = Type{Id: int32(types.T_datetime), Scale: 6, NotNullable: true}
 	cols[3].Typ = types.New(types.T_varbinary, 16, 0).PlanType()
@@ -505,8 +497,7 @@ func TestTextRowsSingletonTemporalGroup(t *testing.T) {
 	const value = "coalesce(n_name,n_comment)"
 	for _, predicate := range []string{"n_nationkey = " + ts, ts + " = n_nationkey"} {
 		sql := "select char_length((select " + value + " from nation where " + predicate + " group by " + value + "))"
-		bound, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		bound := mustPlan(t, mock, sql)
 		q := bound.GetQuery()
 		require.True(t, planSubtreeHasNodeType(q, q.Steps[0], planpb.Node_AGG), sql)
 	}

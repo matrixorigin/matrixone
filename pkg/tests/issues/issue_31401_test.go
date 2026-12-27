@@ -66,8 +66,7 @@ type issue31401CopyObserver struct {
 func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 	fixtureRunID := time.Now().UnixNano()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		for _, scenario := range []string{"commit", "rollback", "borrowed", "retire_error", "copy_error", "cancel_rebuild", "no_change", "plugin", "lineage", "lineage_removed", "late_lineage", "fk_grant", "late_lineage_error", "create_error", "publish_retry",
@@ -82,7 +81,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				name := fmt.Sprintf("issue31401_txn_%d_%s", fixtureRunID, scenario)
 				// Run-scoped names preserve direct creation without allowing stale
 				// catalog state from an earlier shared-cluster run to collide.
-				execSQLRequire(t, ctx, db, "create database `"+name+"`")
+				testutils.RequireExec(t, ctx, db, "create database `"+name+"`")
 				defer func() {
 					clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
 					defer stop()
@@ -94,14 +93,14 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				lineageMode := mode == "lineage" || mode == "late_lineage" || lineageRemoved
 				extra := ""
 				if mode == "fk_grant" {
-					execSQLRequire(t, ctx, db, "create table "+name+".parent(id int primary key)")
-					execSQLRequire(t, ctx, db, "insert into "+name+".parent values(1)")
+					testutils.RequireExec(t, ctx, db, "create table "+name+".parent(id int primary key)")
+					testutils.RequireExec(t, ctx, db, "insert into "+name+".parent values(1)")
 					extra = ",pid int default 1,constraint fk foreign key(pid) references " + name + ".parent(id)"
 				}
 				var savedFulltextSetting int
 				if mode == "plugin" {
 					savedFulltextSetting = queryIssue277xxInt(t, ctx, db, "select @@experimental_fulltext2_index")
-					execSQLRequire(t, ctx, db, "set experimental_fulltext2_index=1")
+					testutils.RequireExec(t, ctx, db, "set experimental_fulltext2_index=1")
 					extra = ",body text default 'needle',FULLTEXT2 ft(body)"
 				}
 				indexes := ",unique key uq(v),key idx_v(v)"
@@ -110,13 +109,13 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				} else if master {
 					indexes = ",body varchar(20) default 'needle',index idx_v using master(body)"
 				}
-				execSQLRequire(t, ctx, db, "create table "+name+".t(id int primary key,v int"+indexes+extra+")")
-				execSQLRequire(t, ctx, db, "insert into "+name+".t(id,v) values(1,10),(2,20),(3,30),(6,60)")
+				testutils.RequireExec(t, ctx, db, "create table "+name+".t(id int primary key,v int"+indexes+extra+")")
+				testutils.RequireExec(t, ctx, db, "insert into "+name+".t(id,v) values(1,10),(2,20),(3,30),(6,60)")
 				if mode == "lineage" {
-					execSQLRequire(t, ctx, db, "data branch create table "+name+".branch from "+name+".t")
+					testutils.RequireExec(t, ctx, db, "data branch create table "+name+".branch from "+name+".t")
 				}
 				if lineageRemoved {
-					execSQLRequire(t, ctx, db, "create snapshot "+name+" for table "+name+" t")
+					testutils.RequireExec(t, ctx, db, "create snapshot "+name+" for table "+name+" t")
 					defer func() {
 						cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 						defer stop()
@@ -126,7 +125,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					}()
 				}
 				if mode == "fk_grant" {
-					execSQLRequire(t, ctx, db, "create role "+name)
+					testutils.RequireExec(t, ctx, db, "create role "+name)
 					defer func() {
 						cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 						defer stop()
@@ -134,7 +133,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 							t.Errorf("drop issue31401 role %s: %v", name, err)
 						}
 					}()
-					execSQLRequire(t, ctx, db, "grant select on table "+name+".t to "+name)
+					testutils.RequireExec(t, ctx, db, "grant select on table "+name+".t to "+name)
 				}
 
 				conn, err := db.Conn(ctx)
@@ -276,7 +275,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					alterSQL += " first, algorithm=copy"
 				}
 				if mode == "late_lineage_error" {
-					execSQLRequire(t, ctx, db, "create table "+name+".guard(id int primary key)")
+					testutils.RequireExec(t, ctx, db, "create table "+name+".guard(id int primary key)")
 					before = []string{"insert into " + name + ".guard values(1)"}
 				}
 
@@ -323,14 +322,14 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					t.Fatal(ctx.Err())
 				}
 				if mode == "late_lineage" || mode == "late_lineage_error" {
-					execSQLRequire(t, ctx, db, "data branch create table "+name+".branch from "+name+".t")
+					testutils.RequireExec(t, ctx, db, "data branch create table "+name+".branch from "+name+".t")
 				}
 				if lineageRemoved {
-					execSQLRequire(t, ctx, db, "drop snapshot "+name)
+					testutils.RequireExec(t, ctx, db, "drop snapshot "+name)
 				}
 				if mode != "no_change" {
 					for _, query := range []string{"insert into " + name + ".t(id,v) values(5,50)", "update " + name + ".t set v=31 where id=3", "delete from " + name + ".t where id=6"} {
-						execSQLRequire(t, ctx, db, query)
+						testutils.RequireExec(t, ctx, db, query)
 					}
 				}
 				release()
@@ -380,8 +379,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 						if mode == "rollback" {
 							terminal = "rollback"
 						}
-						_, err = conn.ExecContext(ctx, terminal)
-						require.NoError(t, err)
+						testutils.RequireExec(t, ctx, conn, terminal)
 					}
 					if mode == "rollback" {
 						require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 31, 0}, {5, 50, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".t order by id"))
@@ -396,7 +394,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 						}
 						if !lineageRemoved {
 							require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 30, 0}, {6, 60, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".branch order by id"))
-							execSQLRequire(t, ctx, db, "data branch create table "+name+".next_branch from "+name+".t")
+							testutils.RequireExec(t, ctx, db, "data branch create table "+name+".next_branch from "+name+".t")
 							require.Equal(t, want, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".next_branch order by id"))
 						}
 					} else if mode != "no_change" {
@@ -440,7 +438,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					require.Equal(t, 1, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_iscp_log where table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='t') and job_name='index_ft' and drop_at is null", name))
 				}
 				if failed {
-					execSQLRequire(t, ctx, db, alterSQL)
+					testutils.RequireExec(t, ctx, db, alterSQL)
 				}
 				require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname like 't_copy_%'", name))
 			})
@@ -558,8 +556,7 @@ func issue31401Rows(t *testing.T, ctx context.Context, db *sql.DB, q string) [][
 func TestIssue31401AlterCopyPreservesCommittedUpdates(t *testing.T) {
 	runID := time.Now().UnixNano()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		for _, tc := range []struct {
 			name, index, alter, projection string
 			updatesDuringCopy              bool
@@ -589,12 +586,11 @@ func TestIssue31401AlterCopyPreservesCommittedUpdates(t *testing.T) {
 				table := name + ".t"
 				// Clean up even if the client cannot tell whether CREATE committed.
 				t.Cleanup(func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) })
-				execSQLRequire(t, ctx, db, "create database "+name)
-				execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key, pad int"+tc.index+")")
-				execSQLRequire(t, ctx, db, "insert into "+table+" values (1,10),(2,20)")
+				testutils.RequireExec(t, ctx, db, "create database "+name)
+				testutils.RequireExec(t, ctx, db, "create table "+table+"(id int primary key, pad int"+tc.index+")")
+				testutils.RequireExec(t, ctx, db, "insert into "+table+" values (1,10),(2,20)")
 				// Keep the writer's TCP session checked out while the pool runs ALTER.
-				writer, err := db.Conn(ctx)
-				require.NoError(t, err)
+				writer := testutils.RequireConn(t, ctx, db)
 				t.Cleanup(func() { require.NoError(t, writer.Close()) })
 				update := func(phase string, sequence int) error {
 					result, err := writer.ExecContext(ctx, "update "+table+" set pad=pad+1 where id=1")
@@ -637,7 +633,7 @@ func TestIssue31401AlterCopyPreservesCommittedUpdates(t *testing.T) {
 					}
 					observer.hooksMu.Unlock()
 				}
-				_, err = db.ExecContext(ctx, "alter table "+table+" "+tc.alter)
+				_, err := db.ExecContext(ctx, "alter table "+table+" "+tc.alter)
 				copies, retired := observer.copies.Load(), observer.retired.Load()
 				require.NoError(t, err, "first ALTER, copies=%d retired=%d", copies, retired)
 				if tc.updatesDuringCopy {
@@ -663,8 +659,7 @@ func TestIssue31401AlterCopyPreservesCommittedUpdates(t *testing.T) {
 
 func TestIssue31401AlterCopyWaitsForLoad(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		t.Logf("embedded owner pid=%d config=%s/cn-0.toml data=%s", os.Getpid(), cn.GetServiceConfig().DataDir, cn.GetServiceConfig().DataDir)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
@@ -688,13 +683,12 @@ func TestIssue31401AlterCopyWaitsForLoad(t *testing.T) {
 					defer stop()
 					_, _ = db.ExecContext(clean, "drop database if exists "+database)
 				}()
-				execSQLRequire(t, ctx, db, "create table "+database+".t("+tc.definition+")"+tc.suffix)
+				testutils.RequireExec(t, ctx, db, "create table "+database+".t("+tc.definition+")"+tc.suffix)
 				var sourceID uint64
 				require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='t'", database).Scan(&sourceID))
 				csv := filepath.Join(t.TempDir(), "two.csv")
 				require.NoError(t, os.WriteFile(csv, []byte("1,10\n2,20\n"), 0600))
-				load, err := db.Conn(ctx)
-				require.NoError(t, err)
+				load := testutils.RequireConn(t, ctx, db)
 				defer load.Close()
 				alter, err := db.Conn(ctx)
 				require.NoError(t, err)
@@ -790,8 +784,7 @@ func TestIssue31401AlterCopyWaitsForLoad(t *testing.T) {
 					t.Fatal(ctx.Err())
 				}
 				if tc.cancel {
-					_, err = db.ExecContext(ctx, fmt.Sprintf("kill query %d", alterID))
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, db, fmt.Sprintf("kill query %d", alterID))
 					err = <-alterDone
 					alterJoined = true
 					require.Error(t, err)
@@ -812,7 +805,7 @@ func TestIssue31401AlterCopyWaitsForLoad(t *testing.T) {
 				require.Equal(t, wantCopies, observer.copies.Load())
 				require.Equal(t, wantRetired, observer.retired.Load())
 				if tc.cancel {
-					execSQLRequire(t, ctx, db, "alter table "+database+".t add column d int default 7")
+					testutils.RequireExec(t, ctx, db, "alter table "+database+".t add column d int default 7")
 				}
 				var want [][3]int
 				if !tc.rollback {
@@ -823,7 +816,7 @@ func TestIssue31401AlterCopyWaitsForLoad(t *testing.T) {
 					require.Equal(t, [][3]int{{2, 20, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+database+".t force index(idx_v) where v=20"))
 				}
 				if tc.name == "partition_allocator" {
-					execSQLRequire(t, ctx, db, "insert into "+database+".t(v) values(30)")
+					testutils.RequireExec(t, ctx, db, "insert into "+database+".t(v) values(30)")
 					require.Equal(t, [][3]int{{3, 30, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+database+".t where v=30"))
 				}
 				require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname like 't_copy_%'", database))
@@ -834,10 +827,8 @@ func TestIssue31401AlterCopyWaitsForLoad(t *testing.T) {
 
 func TestIssue32120AlterCopyWaitsForInsert(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		alterCN, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		writerCN, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		alterCN := testutils.RequireCN(t, cluster, 0)
+		writerCN := testutils.RequireCN(t, cluster, 1)
 		ddl := openIssue277xxDB(t, alterCN.GetServiceConfig().CN.Frontend.Port)
 		defer ddl.Close()
 		dml := openIssue277xxDB(t, writerCN.GetServiceConfig().CN.Frontend.Port)
@@ -868,8 +859,8 @@ func TestIssue32120AlterCopyWaitsForInsert(t *testing.T) {
 					defer stop()
 					_, _ = ddl.ExecContext(clean, "drop database if exists "+dbName)
 				}()
-				execSQLRequire(t, ctx, ddl, "create table "+table+"(id int primary key, pad int"+tc.indexes+")")
-				execSQLRequire(t, ctx, ddl, "insert into "+table+" values(1,10),(2,20)")
+				testutils.RequireExec(t, ctx, ddl, "create table "+table+"(id int primary key, pad int"+tc.indexes+")")
+				testutils.RequireExec(t, ctx, ddl, "insert into "+table+" values(1,10),(2,20)")
 				sourceID := queryIssue277xxInt(t, ctx, ddl,
 					"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='t'", dbName)
 				alterClient := alterCN.RawService().(cnservice.Service).GetTxnClient()
@@ -877,8 +868,7 @@ func TestIssue32120AlterCopyWaitsForInsert(t *testing.T) {
 				writer, err := dml.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer writer.Rollback()
-				_, err = writer.ExecContext(ctx, "insert into "+table+"(id,pad) values(3,30)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, writer, "insert into "+table+"(id,pad) values(3,30)")
 				writerID := issue28934RequireExclusiveHolder(t, issue28934LockServices(cluster), uint64(sourceID))
 
 				queued := make(chan struct{}, 1)
@@ -961,10 +951,8 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
-		alterCN, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		writerCN, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		alterCN := testutils.RequireCN(t, cluster, 0)
+		writerCN := testutils.RequireCN(t, cluster, 1)
 		ddl := openIssue277xxDB(t, alterCN.GetServiceConfig().CN.Frontend.Port)
 		defer ddl.Close()
 		dml := openIssue277xxDB(t, writerCN.GetServiceConfig().CN.Frontend.Port)
@@ -980,15 +968,14 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 			_, _ = ddl.ExecContext(clean, "drop database if exists "+name)
 		}()
 		// The secondary index exercises broad publication admission.
-		execSQLRequire(t, ctx, ddl, "create table "+source+"(id int primary key, v int, key idx_v(v))")
-		execSQLRequire(t, ctx, ddl, "insert into "+source+" values(1,10),(2,20)")
+		testutils.RequireExec(t, ctx, ddl, "create table "+source+"(id int primary key, v int, key idx_v(v))")
+		testutils.RequireExec(t, ctx, ddl, "insert into "+source+" values(1,10),(2,20)")
 		alterClient := alterCN.RawService().(cnservice.Service).GetTxnClient()
 		testutils.WaitLogtailApplied(t, alterClient.GetLatestCommitTS(), writerCN)
 		writer, err := dml.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer writer.Rollback()
-		_, err = writer.ExecContext(ctx, "insert into "+source+" values(3,30)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, writer, "insert into "+source+" values(3,30)")
 
 		creating, prepared, publish := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		committed := make(chan timestamp.Timestamp, 1)
@@ -1055,7 +1042,7 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 		commitTS := writerCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
 		committed <- commitTS
 		await(prepared)
-		execSQLRequire(t, ctx, dml,
+		testutils.RequireExec(t, ctx, dml,
 			fmt.Sprintf("data branch create table %s from %s {MO_TS = %d}", branch, source, branchTS))
 		close(publish)
 		<-done
@@ -1070,15 +1057,14 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 // wrong maximum computed from the COPY replica.
 func TestIssue34727AlterCopyAutoIncrementMaximum(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		name := fmt.Sprintf("issue34727_%d", time.Now().UnixNano())
 		t.Cleanup(func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) })
-		execSQLRequire(t, ctx, db, "create database "+name)
+		testutils.RequireExec(t, ctx, db, "create database "+name)
 		for _, tc := range []struct {
 			name, typ, seed string
 			next            uint64
@@ -1090,12 +1076,12 @@ func TestIssue34727AlterCopyAutoIncrementMaximum(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				table := name + ".t_" + tc.name
-				execSQLRequire(t, ctx, db, "create table "+table+" (id "+tc.typ+" primary key auto_increment, v int) auto_id_cache=1")
+				testutils.RequireExec(t, ctx, db, "create table "+table+" (id "+tc.typ+" primary key auto_increment, v int) auto_id_cache=1")
 				if tc.seed != "" {
-					execSQLRequire(t, ctx, db, "insert into "+table+" values "+tc.seed)
+					testutils.RequireExec(t, ctx, db, "insert into "+table+" values "+tc.seed)
 				}
-				execSQLRequire(t, ctx, db, "alter table "+table+" add column d int default 7, auto_increment=1, algorithm=copy")
-				execSQLRequire(t, ctx, db, "insert into "+table+"(v) values(10)")
+				testutils.RequireExec(t, ctx, db, "alter table "+table+" add column d int default 7, auto_increment=1, algorithm=copy")
+				testutils.RequireExec(t, ctx, db, "insert into "+table+"(v) values(10)")
 				var next uint64
 				require.NoError(t, db.QueryRowContext(ctx, "select id from "+table+" where v=10").Scan(&next))
 				require.Equal(t, tc.next, next)
@@ -1106,14 +1092,12 @@ func TestIssue34727AlterCopyAutoIncrementMaximum(t *testing.T) {
 
 func TestAlterCopyRefreshCommittedKeys(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		writer, err := db.Conn(ctx)
-		require.NoError(t, err)
+		writer := testutils.RequireConn(t, ctx, db)
 		defer writer.Close()
 		for _, tc := range []struct {
 			name, index, extra string
@@ -1130,9 +1114,9 @@ func TestAlterCopyRefreshCommittedKeys(t *testing.T) {
 				name := fmt.Sprintf("refresh_%s_%d", tc.name, time.Now().UnixNano())
 				table := name + ".t"
 				t.Cleanup(func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) })
-				execSQLRequire(t, ctx, db, "create database "+name)
-				execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key auto_increment,v int"+tc.index+")")
-				execSQLRequire(t, ctx, db, "insert into "+table+" values (1,10),(2,20),(3,30)")
+				testutils.RequireExec(t, ctx, db, "create database "+name)
+				testutils.RequireExec(t, ctx, db, "create table "+table+"(id int primary key auto_increment,v int"+tc.index+")")
+				testutils.RequireExec(t, ctx, db, "insert into "+table+" values (1,10),(2,20),(3,30)")
 				observer := issue31401Observe(t, cn.ServiceID())
 				observer.hooksMu.Lock()
 				observer.afterCopy = func(_ context.Context, n int32) error {
@@ -1176,14 +1160,14 @@ func TestAlterCopyRefreshCommittedKeys(t *testing.T) {
 					require.EqualValues(t, 1, observer.refreshes.Load())
 				}
 				if tc.failure != nil {
-					execSQLRequire(t, ctx, db, alter)
+					testutils.RequireExec(t, ctx, db, alter)
 				}
 				require.Equal(t, want, issue31401Rows(t, ctx, db, "select id,v,d from "+table+" order by id"))
 				if tc.index != "" {
 					require.Equal(t, want[:2], issue31401Rows(t, ctx, db, "select id,v,d from "+table+" force index(ix) where v<0 order by id"))
 					require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" force index(ix) where v in (10,20)"))
 				}
-				execSQLRequire(t, ctx, db, "insert into "+table+"(v) values(90)")
+				testutils.RequireExec(t, ctx, db, "insert into "+table+"(v) values(90)")
 				require.Equal(t, 1, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" where v=90 and d=7 and id>3"))
 			})
 		}
@@ -1192,10 +1176,8 @@ func TestAlterCopyRefreshCommittedKeys(t *testing.T) {
 
 func TestAlterCopyRefreshMixedKeys(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		other, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		other := testutils.RequireCN(t, cluster, 1)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		writer := openIssue277xxDB(t, other.GetServiceConfig().CN.Frontend.Port)
@@ -1204,11 +1186,11 @@ func TestAlterCopyRefreshMixedKeys(t *testing.T) {
 		defer cancel()
 		name := fmt.Sprintf("refresh_mixed_%d", time.Now().UnixNano())
 		table := name + ".t"
-		execSQLRequire(t, ctx, db, "create database "+name)
+		testutils.RequireExec(t, ctx, db, "create database "+name)
 		defer func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) }()
-		execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key auto_increment,v int,index ix(v))")
+		testutils.RequireExec(t, ctx, db, "create table "+table+"(id int primary key auto_increment,v int,index ix(v))")
 		// Exercise a private replica backed by multiple workspace objects.
-		execSQLRequire(t, ctx, db, "insert into "+table+" select result,result from generate_series(1,1000000) g")
+		testutils.RequireExec(t, ctx, db, "insert into "+table+" select result,result from generate_series(1,1000000) g")
 		waitForAuthCatalogReplay(t, ctx, cluster)
 		observer := issue31401Observe(t, cn.ServiceID())
 		observer.hooksMu.Lock()
@@ -1223,7 +1205,7 @@ func TestAlterCopyRefreshMixedKeys(t *testing.T) {
 			return err
 		}
 		observer.hooksMu.Unlock()
-		execSQLRequire(t, ctx, db, "alter table "+table+" add column d int default 7")
+		testutils.RequireExec(t, ctx, db, "alter table "+table+" add column d int default 7")
 		require.EqualValues(t, 2, observer.copies.Load())
 		require.EqualValues(t, 1, observer.retired.Load())
 		require.Equal(t, 1000001, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table))

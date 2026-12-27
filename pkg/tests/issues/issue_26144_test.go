@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,14 +33,13 @@ func TestIssue26144CloneAndBranchPreserveForeignKeyNames(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
 		defer db.Close()
-		execSQLRequire(t, ctx, db, "set role moadmin")
-		execSQLRequire(t, ctx, db, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
+		testutils.RequireExec(t, ctx, db, "set role moadmin")
+		testutils.RequireExec(t, ctx, db, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
 
 		const (
 			sourceDB       = `issue_26144_src\part`
@@ -58,27 +58,27 @@ func TestIssue26144CloneAndBranchPreserveForeignKeyNames(t *testing.T) {
 			}
 		}()
 
-		execSQLRequire(t, ctx, db, "create database "+quoteIssue26144Identifier(sourceDB))
-		execSQLRequire(t, ctx, db, "use "+quoteIssue26144Identifier(sourceDB))
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, "create database "+quoteIssue26144Identifier(sourceDB))
+		testutils.RequireExec(t, ctx, db, "use "+quoteIssue26144Identifier(sourceDB))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"create table %s (id int primary key)",
 			quoteIssue26144Identifier(parentTable)))
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"create table %s (id int primary key, parent_id int, constraint %s foreign key (parent_id) references %s (id))",
 			quoteIssue26144Identifier(childTable),
 			quoteIssue26144Identifier(constraintName), quoteIssue26144Identifier(parentTable)))
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"insert into %s.%s values (1)",
 			quoteIssue26144Identifier(sourceDB), quoteIssue26144Identifier(parentTable)))
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"insert into %s.%s values (1, 1)",
 			quoteIssue26144Identifier(sourceDB), quoteIssue26144Identifier(childTable)))
 		assertIssue26144ForeignKeyCatalog(t, ctx, db, sourceDB, childTable, constraintName, parentTable)
 
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"data branch create database %s from %s",
 			quoteIssue26144Identifier(branchDB), quoteIssue26144Identifier(sourceDB)))
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"create database %s clone %s",
 			quoteIssue26144Identifier(cloneDB), quoteIssue26144Identifier(sourceDB)))
 
@@ -91,7 +91,7 @@ func TestIssue26144CloneAndBranchPreserveForeignKeyNames(t *testing.T) {
 		}
 
 		for _, name := range []string{branchDB, cloneDB, sourceDB} {
-			execSQLRequire(t, ctx, db, "drop database "+quoteIssue26144Identifier(name))
+			testutils.RequireExec(t, ctx, db, "drop database "+quoteIssue26144Identifier(name))
 		}
 	})
 }

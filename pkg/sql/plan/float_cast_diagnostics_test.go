@@ -49,9 +49,7 @@ func TestFloatCastDiagnosticFolding(t *testing.T) {
 					proc.WarningSink = sink
 					source := makePlan2StringConstExprWithType("inf")
 					if parent == "concat" {
-						var err error
-						source, err = BindFuncExprImplByPlanExpr(proc.Ctx, "concat", []*planpb.Expr{makePlan2StringConstExprWithType("in"), makePlan2StringConstExprWithType("f")})
-						require.NoError(t, err)
+						source = mustBindFunction(t, proc.Ctx, "concat", []*planpb.Expr{makePlan2StringConstExprWithType("in"), makePlan2StringConstExprWithType("f")})
 					}
 					if parent == "scalar-vector" {
 						value, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("inf"), 1, proc.Mp())
@@ -162,8 +160,7 @@ func TestIffStringTruthProtocolFromBinding(t *testing.T) {
 				if tc.rawBinary {
 					source.Expr = &planpb.Expr_Lit{Lit: &planpb.Literal{IsBin: true, LiteralForm: planpb.StringLiteralForm_STRING_LITERAL_HEX, Value: &planpb.Literal_Sval{Sval: "NaN"}}}
 				}
-				expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, alias, []*planpb.Expr{source, makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
-				require.NoError(t, err)
+				expr := mustBindFunction(t, proc.Ctx, alias, []*planpb.Expr{source, makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
 				require.Equal(t, int32(tc.oid), expr.GetF().Args[0].Typ.Id, "IFF retains the condition without a private CAST")
 				features, err := planpb.RequiredRemoteExpressionFeatures(expr)
 				require.NoError(t, err)
@@ -226,8 +223,7 @@ func TestIffStringTruthExecutionModes(t *testing.T) {
 							lit.Value = &planpb.Literal_Sval{Sval: values[row]}
 						}
 						source := &planpb.Expr{Typ: oid.ToType().PlanType(), Expr: &planpb.Expr_Lit{Lit: lit}}
-						expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, alias, []*planpb.Expr{source, makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
-						require.NoError(t, err)
+						expr := mustBindFunction(t, proc.Ctx, alias, []*planpb.Expr{source, makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
 						got, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{one})
 						require.NoError(t, err)
 						require.Equal(t, value, vector.GetFixedAtNoTypeCheck[int64](got, 0), "alias=%s native=%t binary literal row=%d", alias, native, row)
@@ -235,8 +231,7 @@ func TestIffStringTruthExecutionModes(t *testing.T) {
 					}
 				}
 				source := &planpb.Expr{Typ: oid.ToType().PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
-				expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, alias, []*planpb.Expr{source, makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
-				require.NoError(t, err)
+				expr := mustBindFunction(t, proc.Ctx, alias, []*planpb.Expr{source, makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
 				got, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{input})
 				require.NoError(t, err)
 				for row, value := range want {
