@@ -2722,7 +2722,14 @@ func decimal64ToOthers(proc *process.Process,
 		return decimalToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimalToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
+		scale := source.GetType().Scale
+		// 10^19 already exceeds every nonnegative Decimal64. Negative
+		// scales use text diagnostics in the shared loop.
+		divisor := types.Pow10[min(max(scale, 0), int32(len(types.Pow10)-1))]
+		return decimalToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, scale,
+			func(v types.Decimal64) (uint64, bool) {
+				return uint64(v) / divisor, true
+			})
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		return decimalToFloat(ctx, source, rs, length, 32)
@@ -2818,7 +2825,13 @@ func decimal128ToOthers(proc *process.Process,
 		return decimalToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimalToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
+		scale := source.GetType().Scale
+		shift := -scale
+		return decimalToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, scale,
+			func(v types.Decimal128) (uint64, bool) {
+				q, err := v.ScaleTruncate(shift)
+				return q.B0_63, err == nil && q.B64_127 == 0
+			})
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
 		return decimalToSigned(ctx, source, rs, 8, length)
@@ -2915,7 +2928,13 @@ func decimal256ToOthersWithContext(
 		return decimalToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimal256ToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
+		scale := source.GetType().Scale
+		shift := -scale
+		return decimalToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, scale,
+			func(v types.Decimal256) (uint64, bool) {
+				q, err := v.ScaleTruncate(shift)
+				return q.B0_63, err == nil && q.B64_127|q.B128_191|q.B192_255 == 0
+			})
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
 		return decimal256ToSigned(ctx, source, rs, 8, length)
@@ -7752,51 +7771,48 @@ func decimal256ToStr(
 	return nil
 }
 
-func decimalToBitWithIgnore[D decimalIntegerSource[D]](
-	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[D],
-	to *vector.FunctionResult[uint64], bitSize int, length int) error {
-	for i := 0; i < length; i++ {
-		v, null := from.GetValue(uint64(i))
-		if null {
-			if err := to.Append(uint64(0), true); err != nil {
-				return err
-			}
-		} else {
-			xStr := v.Format(from.GetType().Scale)
-			xStr, _, _ = strings.Cut(xStr, ".")
-			result, err := decimalStringToBit(ctx, proc, xStr, bitSize)
-			if err != nil {
-				return err
-			}
-			if err = to.Append(result, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+// Unlike assignment to an integer, BIT discards the fractional digits.
+// A negative sign is significant even when the integral part is zero.
+type decimalBitSource interface {
+	types.Decimal64 | types.Decimal128 | types.Decimal256
+	Sign() bool
+	Format(int32) string
 }
 
-func decimal256ToBitWithIgnore(
+// The typed caller binds the magnitude operation once for the vector.
+// For wide decimals it checks the full quotient before narrowing: a
+// coefficient wider than 64 bits can fit after truncating the fraction.
+func decimalToBitWithIgnore[D decimalBitSource](
 	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[uint64], bitSize int, length int) error {
+	from vector.FunctionParameterWrapper[D], to *vector.FunctionResult[uint64],
+	bitSize, length int, scale int32, magnitude func(D) (uint64, bool),
+) error {
+	limit := maxBitValue(bitSize)
+	if scale < 0 || bitSize <= 0 || bitSize > 64 {
+		// Preserve ParseUint's handling of non-SQL widths and the
+		// original formatting rules for exceptional metadata.
+		magnitude = func(D) (uint64, bool) { return 0, false }
+	}
 	for i := 0; i < length; i++ {
 		v, null := from.GetValue(uint64(i))
-		if null {
-			if err := to.Append(uint64(0), true); err != nil {
-				return err
+		var value uint64
+		if !null {
+			var ok bool
+			if !v.Sign() {
+				value, ok = magnitude(v)
 			}
-		} else {
-			xStr := v.Format(from.GetType().Scale)
-			xStr, _, _ = strings.Cut(xStr, ".")
-			result, err := decimalStringToBit(ctx, proc, xStr, bitSize)
-			if err != nil {
-				return err
+			if !ok || value > limit {
+				// Preserve the original error text and IGNORE policy, including "-0".
+				text, _, _ := strings.Cut(v.Format(scale), ".")
+				var err error
+				value, err = decimalStringToBit(ctx, proc, text, bitSize)
+				if err != nil {
+					return err
+				}
 			}
-			if err = to.Append(result, false); err != nil {
-				return err
-			}
+		}
+		if err := to.Append(value, null); err != nil {
+			return err
 		}
 	}
 	return nil
