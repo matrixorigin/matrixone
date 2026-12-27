@@ -246,9 +246,9 @@ var (
  JOIN mo_catalog.mo_columns c ON c.att_relname_id = t.rel_id AND c.account_id = t.account_id
   AND c.att_database = t.reldatabase AND c.att_relname = t.relname AND c.attname = i.column_name
  WHERE t.account_id = current_account_id() AND i.type IN ('PRIMARY', 'UNIQUE')
-  AND c.att_is_hidden = 0 AND t.relname NOT LIKE '%s' AND %s
+  AND c.att_is_hidden = 0 AND left(t.relname, %d) <> '%s' AND %s
   AND t.relname != '%s' AND t.relkind != '%s'`,
-		catalog.IndexTableNamePrefix+"%", catalog.NonTemporaryTableSQLPredicate("t"),
+		len(catalog.IndexTableNamePrefix), catalog.IndexTableNamePrefix, catalog.NonTemporaryTableSQLPredicate("t"),
 		catalog.MO_ACCOUNT_LOCK, catalog.SystemPartitionRel)
 
 	InformationSchemaColumnsDDL = fmt.Sprintf("CREATE VIEW information_schema.COLUMNS AS select "+

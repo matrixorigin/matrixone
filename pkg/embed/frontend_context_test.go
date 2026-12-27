@@ -1509,8 +1509,21 @@ func TestKeyColumnUsageReportsDeclaredKeyOrder(t *testing.T) {
 		exec("CREATE TABLE par(a INT,b INT,c VARCHAR(50),PRIMARY KEY(b,a),UNIQUE KEY uq_a(a,b),UNIQUE KEY prefix_c(c(10)),KEY regular_a(a))")
 		exec("CREATE TABLE ch(id INT PRIMARY KEY,x INT,y INT,CONSTRAINT named_fk FOREIGN KEY(x,y) REFERENCES par(a,b))")
 		exec("CREATE TABLE loose(x INT,y INT,KEY ix(x),UNIQUE KEY ux(y))")
+		exec("CREATE TABLE demo_index_data(id INT PRIMARY KEY,u INT,UNIQUE KEY uq_demo(u))")
+		exec("CREATE TABLE __mo_index_kcu_control(id INT PRIMARY KEY)")
 		exec("CREATE TEMPORARY TABLE ephemeral(a INT PRIMARY KEY,b INT UNIQUE)")
 		defer exec("DROP TEMPORARY TABLE ephemeral")
+
+		// The control has a cataloged key, so its absence from KEY_COLUMN_USAGE
+		// exercises the literal internal-table prefix filter.
+		var internalKeys int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM mo_catalog.mo_indexes i "+
+			"JOIN mo_catalog.mo_tables t ON i.table_id=t.rel_id "+
+			"JOIN mo_catalog.mo_columns c ON c.att_relname_id=t.rel_id AND c.attname=i.column_name "+
+			"WHERE t.account_id=current_account_id() AND c.account_id=t.account_id "+
+			"AND t.reldatabase=database() AND t.relname='__mo_index_kcu_control' "+
+			"AND i.type='PRIMARY' AND c.att_is_hidden=0").Scan(&internalKeys))
+		require.Equal(t, 1, internalKeys)
 
 		rows, err := db.QueryContext(ctx, "SELECT table_name,constraint_name,column_name,ordinal_position,"+
 			"position_in_unique_constraint,referenced_column_name FROM information_schema.key_column_usage "+
@@ -1534,6 +1547,7 @@ func TestKeyColumnUsageReportsDeclaredKeyOrder(t *testing.T) {
 		require.NoError(t, rows.Err())
 		require.ElementsMatch(t, []string{
 			"ch.named_fk.x:1:1:a", "ch.named_fk.y:2:2:b", "ch.PRIMARY.id:1",
+			"demo_index_data.PRIMARY.id:1", "demo_index_data.uq_demo.u:1",
 			"loose.ux.y:1", "par.prefix_c.c:1", "par.PRIMARY.b:1", "par.PRIMARY.a:2",
 			"par.uq_a.a:1", "par.uq_a.b:2",
 		}, actual)

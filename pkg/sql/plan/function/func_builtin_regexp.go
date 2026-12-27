@@ -1148,7 +1148,8 @@ func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, ma
 	if err != nil {
 		return "", false, err
 	}
-	if wideMultiline || strings.Contains(body, `\Q`) || strings.Contains(body, `\X`) {
+	if wideMultiline || strings.Contains(body, `\Q`) || strings.Contains(body, `\X`) ||
+		strings.Contains(body, "(?<") || strings.Contains(body, "(?'") || strings.Contains(body, "(?P<") {
 		body, err = rewriteRegexp2Pattern(body, wideMultiline, bodyLimit, maxBytes, clusters)
 		if err != nil {
 			return "", false, err
@@ -1167,7 +1168,9 @@ func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, ma
 func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes int, clusters *regexpClusterPattern) (string, error) {
 	var b strings.Builder
 	b.Grow(min(len(pat), bodyLimit))
-	type mode struct{ multiline, freeSpacing bool }
+	type mode struct{ multiline, freeSpacing, explicitCapture bool }
+	captures := 0
+	seenNamed := false
 	current := mode{multiline: wideMultiline}
 	var scopes []mode
 	for i := 0; i < len(pat); {
@@ -1223,10 +1226,36 @@ func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes i
 					if scoped {
 						scopes = append(scopes, current)
 					}
-					current = mode{multiline: nextM, freeSpacing: nextX}
+					current.multiline, current.freeSpacing = nextM, nextX
+					neg := false
+					for _, option := range pat[i+2 : next-1] {
+						switch option {
+						case '-', '+':
+							neg = option == '-'
+						case 'n', 'N':
+							current.explicitCapture = !neg
+						}
+					}
 					end = next
 				} else {
 					scopes = append(scopes, current)
+					// ICU numbers all captures in opening-parenthesis order.
+					// regexp2 assigns unnamed groups first. Reserve the SQL
+					// slot for each ordinary capture after the first named
+					// one so both pattern and replacement references agree.
+					switch {
+					case strings.HasPrefix(pat[i:], "(?<="), strings.HasPrefix(pat[i:], "(?<!"):
+						// Neither lookbehind assertion introduces a capture.
+					case strings.HasPrefix(pat[i:], "(?<"), strings.HasPrefix(pat[i:], "(?'"),
+						strings.HasPrefix(pat[i:], "(?P<"):
+						captures++
+						seenNamed = true
+					case !current.explicitCapture && !strings.HasPrefix(pat[i:], "(?"):
+						captures++
+						if seenNamed {
+							replacement = fmt.Sprintf("(?<%d>", captures)
+						}
+					}
 				}
 			case ')':
 				if n := len(scopes); n > 0 {

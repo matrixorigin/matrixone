@@ -119,3 +119,27 @@ func TestRegexpGraphemeSubjectIsolation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 }
+
+func TestRegexpExtendedMixedCaptureOrder(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct{ subject, pattern, replacement, want string }{
+		{"ab", `(?<first>a)(b)(?=$)`, `$1-$2`, "a-b"},
+		{"ab", `(?<first>a)(b)(?=$)`, `${first}-$2`, "a-b"},
+		{"abcde", `(a)(?<mid>b)(c)(?<last>d)(e)(?=$)`, `$1$2$3$4$5`, "abcde"},
+		{"ab", `(?=(?<first>a))(a)(b)`, `$1-$2-$3`, "a-a-b"},
+		{"ab", `(?<=a)(?<first>b)()`, `$1-$2`, "ab-"},
+		{"aba", `(?<first>a)(b)\1`, `$1-$2`, "a-b"},
+		{"abb", `(?<first>a)(b)\2`, `$1-$2`, "a-b"},
+		{"(ab", `[(](?<first>a)(b)(?=$)`, `$2-$1`, "b-a"},
+		{"(ab", `\Q(\E(?<first>a)(b)(?=$)`, `$2-$1`, "b-a"},
+		{"ab", "(?x)(?<first>a) # (text)\n (b)(?=$)", `$2-$1`, "b-a"},
+		{"a", `(?<first>a)(b)?(?=$)`, `$1-$2`, "a-"},
+	} {
+		got, err := rs.regularReplace(tc.pattern, tc.subject, tc.replacement, 1, 0)
+		require.NoError(t, err, tc.pattern)
+		require.Equal(t, tc.want, got, tc.pattern)
+	}
+	const pat = `(?<first>a)(b)(?=$)`
+	_, _, err := rs.compilePredicateMatcherWithLimit(pat, "i", len(pat)+4)
+	require.ErrorContains(t, err, "maximum supported size")
+}
