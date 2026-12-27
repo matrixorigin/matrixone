@@ -313,11 +313,10 @@ func (op *opOperatorIntegerIn[T]) free() error {
 
 func newIntegerIn[T constraints.Integer](negate bool) Execution {
 	op := newOpOperatorIntegerIn[T]()
-	eval := op.operatorIn
 	if negate {
-		eval = op.operatorNotIn
+		return Execution{Eval: op.operatorNotIn, Free: op.free}
 	}
-	return Execution{Eval: eval, Free: op.free}
+	return Execution{Eval: op.operatorIn, Free: op.free}
 }
 
 // initBitmap builds the bitmap from mp, or reports false to use the map.
