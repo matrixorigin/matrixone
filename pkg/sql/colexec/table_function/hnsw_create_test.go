@@ -41,9 +41,10 @@ import (
 // hnswSource is the source table an hnsw_create test reads: the rows its streamed SELECT
 // returns, with the type of their vector column.
 type hnswSource struct {
-	typ  types.T
-	dim  int32
-	rows [][]float64
+	typ    types.T
+	dim    int32
+	rows   [][]float64
+	sample [][]float64 // when set, SAMPLE returns just these rows
 	// streamErr fails the streamed SELECT after its rows.
 	streamErr error
 	// untilCanceled streams the rows until the SELECT is canceled, then fails it as the SQL
@@ -133,7 +134,12 @@ func runHnswCreate(t *testing.T, params, cfg string, src hnswSource) (*hnswCreat
 		case strings.HasPrefix(sql, "SELECT count(*)"):
 			return int64Result(t, mp, int64(len(src.rows))), nil
 		case strings.HasPrefix(sql, "SELECT SAMPLE("):
-			bat := src.batch(t, mp)
+			sample := src
+			if src.sample != nil {
+				sample.rows = src.sample
+			}
+			bat := sample.batch(t, mp)
+			bat.Vecs[0].Free(mp)
 			bat.Vecs = bat.Vecs[1:]
 			return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
 		}
@@ -268,6 +274,42 @@ func TestHnswCreateDict(t *testing.T) {
 	dict = run.find("INSERT INTO `db`.`__dict`")
 	require.Len(t, dict, 1)
 	require.Contains(t, dict[0], "('quantize_min', '-128'), ('quantize_max', '127')")
+}
+
+// A row left out of the index must not contribute even its finite coordinates to the range.
+func TestHnswCreateQuantizedIgnoredRows(t *testing.T) {
+	for _, kind := range []string{"int8", "uint8"} {
+		for _, tc := range []struct {
+			name   string
+			rows   [][]float64
+			sample [][]float64
+			max    float64
+		}{
+			{"tiny", [][]float64{{0, 0, 0}, {1e100, 1e-38, 1e-38}}, nil, 1},
+			{"outlier", [][]float64{{100000, -1e100, 100000}, {1, 0, 0}, {255, 255, 0}}, nil, 255},
+			{"miss", [][]float64{{1e100, 0, 0}, {7, 7, 0}}, [][]float64{{1e100, 0, 0}}, 7},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				src := hnswSource{typ: types.T_array_float64, dim: 3, rows: tc.rows, sample: tc.sample}
+				var cfg vectorindex.IndexTableConfig
+				require.NoError(t, json.Unmarshal([]byte(hnswCfg(src, true)), &cfg))
+				cfg.IgnoredTable, cfg.MaxBadRecords = "__ignored", 1
+				b, err := json.Marshal(cfg)
+				require.NoError(t, err)
+				params := fmt.Sprintf(`{"op_type":"vector_l2_ops","quantization":%q}`, kind)
+				run, err := runHnswCreate(t, params, string(b), src)
+				require.NoError(t, err)
+				want := hnsw.QuantizeBounds{Min: 0, Max: tc.max, Set: true}
+				require.Equal(t, want, run.state.bounds)
+				require.Len(t, run.find("REPLACE INTO `db`.`__ignored`"), 1)
+				require.Contains(t, run.sqls, hnsw.DictBoundsSql("db", "__dict", want))
+				require.NotEmpty(t, run.models())
+				for _, model := range run.models() {
+					require.Equal(t, want, model.bounds)
+				}
+			})
+		}
+	}
 }
 
 // An empty source still clears every hidden table and builds nothing.
