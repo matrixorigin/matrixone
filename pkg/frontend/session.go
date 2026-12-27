@@ -2595,8 +2595,8 @@ func (ses *Session) invalidateStaticSelectLimitSpecializations() {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	for _, stmt := range ses.prepareStmts {
-		if stmt.runtimeCompile != nil && stmt.runtimePlan.GetQuery().GetApplySqlSelectLimit() {
-			stmt.runtimeSpecializationKey = ""
+		if stmt.runtime.compile != nil && stmt.runtime.plan.GetQuery().GetApplySqlSelectLimit() {
+			stmt.runtime.key = ""
 		}
 	}
 }
