@@ -2431,5 +2431,128 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			requireMySQLErr(t, execErr("insert into r11c_sv values (2, 20, 2, 20)"), 1471, "HY000")
 			requireMySQLErr(t, execErr("create view r11c_sv_chk as select *, sample(id, x, 1 rows) from r11c_st with check option"), 1368, "HY000")
 		})
+
+		t.Run("r11d_sp_dml_scope_and_unicode_star_boundaries", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			queryPairs := func(tb testing.TB, q string) [][2]int {
+				tb.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(tb, err, q)
+				defer rows.Close()
+				var out [][2]int
+				for rows.Next() {
+					var a, b int
+					require.NoError(tb, rows.Scan(&a, &b), q)
+					out = append(out, [2]int{a, b})
+				}
+				require.NoError(tb, rows.Err(), q)
+				return out
+			}
+
+			// C1 Direction 1: Caller SP parameter / DECLARE local precedence in view DML,
+			// matching ordinary base-table behavior across DELETE, UPDATE, multi-table, INSERT, REPLACE, and ODKU.
+			exec(t, "create table r11d_t_base (id int primary key, x int default 42)")
+			exec(t, "insert into r11d_t_base values (1, 10), (2, 20)")
+			exec(t, "create procedure r11d_del_base(in id int) 'begin delete from r11d_t_base where r11d_t_base.id = id; end'")
+			exec(t, "call r11d_del_base(1)")
+			baseAfterDel := queryPairs(t, "select id, x from r11d_t_base order by id")
+			require.Equal(t, [][2]int{{2, 20}}, baseAfterDel)
+
+			exec(t, "create table r11d_t (id int primary key, x int default 42)")
+			exec(t, "insert into r11d_t values (1, 10), (2, 20)")
+			exec(t, "create view r11d_v (cid, cx) as select * from r11d_t")
+
+			// Exact C1 repro: DELETE FROM v WHERE v.cid = cid must delete ONLY id=1 (matching base-table control).
+			exec(t, "create procedure r11d_del_one(in cid int) 'begin delete from r11d_v where r11d_v.cid = cid; end'")
+			exec(t, "call r11d_del_one(1)")
+			require.Equal(t, baseAfterDel, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			// Non-column SP parameter name (p_id) must not fail with unknown column.
+			exec(t, "insert into r11d_t values (1, 10)")
+			exec(t, "create procedure r11d_del_param(in p_id int) 'begin delete from r11d_v where r11d_v.cid = p_id; end'")
+			exec(t, "call r11d_del_param(2)")
+			require.Equal(t, [][2]int{{1, 10}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			// Nested block DECLARE shadowing parameter cid must use innermost local (2).
+			exec(t, "insert into r11d_t values (2, 20)")
+			exec(t, "create procedure r11d_del_shadow(in cid int) 'begin begin declare cid int default 2; delete from r11d_v where r11d_v.cid = cid; end; end'")
+			exec(t, "call r11d_del_shadow(1)")
+			require.Equal(t, [][2]int{{1, 10}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			// UPDATE SET LHS retains column semantics while RHS & WHERE bind SP locals.
+			exec(t, "insert into r11d_t values (2, 20)")
+			exec(t, "create procedure r11d_upd_zero(in cid int) 'begin update r11d_v set cx = 0 where r11d_v.cid = cid; end'")
+			exec(t, "call r11d_upd_zero(1)")
+			require.Equal(t, [][2]int{{1, 0}, {2, 20}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			exec(t, "create procedure r11d_upd_add(in cid int, in cx int) 'begin update r11d_v set cx = r11d_v.cx + cx where r11d_v.cid = cid; end'")
+			exec(t, "call r11d_upd_add(1, 15)")
+			require.Equal(t, [][2]int{{1, 15}, {2, 20}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			exec(t, "create procedure r11d_upd_set(in cid int, in cx int) 'begin update r11d_v set cx = cx where r11d_v.cid = cid; end'")
+			exec(t, "call r11d_upd_set(1, 77)")
+			require.Equal(t, [][2]int{{1, 77}, {2, 20}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			// Multi-table UPDATE through two views sharing cid/cx inside SP with IN cid, IN cx.
+			exec(t, "create table r11d_t2 (id int primary key, x int)")
+			exec(t, "insert into r11d_t2 values (1, 100), (2, 200)")
+			exec(t, "create view r11d_v2 (cid, cx) as select * from r11d_t2")
+			exec(t, "create procedure r11d_multi_upd(in cid int, in cx int) 'begin update r11d_v a join r11d_v2 b on a.cid = b.cid set a.cx = cx where b.cid = cid; end'")
+			exec(t, "call r11d_multi_upd(2, 88)")
+			require.Equal(t, [][2]int{{1, 77}, {2, 88}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			// INSERT VALUES, REPLACE VALUES, DEFAULT(cx), and ODKU combining qualified view column, VALUES(cx), and SP locals.
+			exec(t, "create procedure r11d_ins_vals(in cid int, in cx int) 'begin insert into r11d_v (cid, cx) values (cid, cx); end'")
+			exec(t, "call r11d_ins_vals(3, 30)")
+			exec(t, "create procedure r11d_rep_vals(in cid int, in cx int) 'begin replace into r11d_v (cid, cx) values (cid, cx); end'")
+			exec(t, "call r11d_rep_vals(3, 35)")
+			exec(t, "create procedure r11d_ins_def(in p_id int, in cx int) 'begin insert into r11d_v (cid, cx) values (p_id, default(cx)); end'")
+			exec(t, "call r11d_ins_def(4, 999)")
+			require.Equal(t, [][2]int{{1, 77}, {2, 88}, {3, 35}, {4, 42}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			exec(t, "create procedure r11d_odku(in cid int, in cx int, in x int) 'begin insert into r11d_v (cid, cx) values (cid, 100) on duplicate key update cx = r11d_v.cx + values(cx) + cx + x; end'")
+			// Existing row (1, 77): 77 (r11d_v.cx) + 100 (values(cx)) + 3 (SP cx) + 5 (SP x) = 185.
+			exec(t, "call r11d_odku(1, 3, 5)")
+			require.Equal(t, [][2]int{{1, 185}, {2, 88}, {3, 35}, {4, 42}}, queryPairs(t, "select id, x from r11d_t order by id"))
+
+			// C1 Direction 2: Stored view SELECT, WHERE, and WITH CHECK OPTION (scalar and subquery)
+			// must NEVER bind caller SP locals.
+			exec(t, "create table r11d_wt (id int primary key, x int)")
+			exec(t, "insert into r11d_wt values (1, -10), (2, 20)")
+			exec(t, "create view r11d_w as select * from r11d_wt where x > 0 with check option")
+			exec(t, "create table r11d_out (id int, x int)")
+			exec(t, "create procedure r11d_view_iso() 'begin declare x int default -1; insert into r11d_out select r11d_w.id, r11d_w.x from r11d_w; insert into r11d_w values (3, 30); delete from r11d_w; end'")
+			exec(t, "call r11d_view_iso()")
+			require.Equal(t, [][2]int{{2, 20}}, queryPairs(t, "select id, x from r11d_out order by id"))
+			require.Equal(t, [][2]int{{1, -10}}, queryPairs(t, "select id, x from r11d_wt order by id"))
+
+			// CHECK OPTION must still reject (4, -5) even when caller SP has DECLARE x INT DEFAULT 999.
+			exec(t, "create procedure r11d_view_chk_fail() 'begin declare x int default 999; insert into r11d_w values (4, -5); end'")
+			requireMySQLErr(t, execErr("call r11d_view_chk_fail()"), 1369, "HY000")
+			require.Equal(t, [][2]int{{1, -10}}, queryPairs(t, "select id, x from r11d_wt order by id"))
+
+			// Subquery view WHERE / CHECK OPTION isolation when caller SP declares allow_col.
+			exec(t, "create table r11d_allow (aid int primary key, allow_col int)")
+			exec(t, "insert into r11d_allow values (1, 1)")
+			exec(t, "create view r11d_w_sub as select * from r11d_wt where exists (select 1 from r11d_allow where allow_col > 0) with check option")
+			exec(t, "delete from r11d_out")
+			exec(t, "create procedure r11d_sub_iso() 'begin declare allow_col int default -1; insert into r11d_out select id, x from r11d_w_sub; insert into r11d_w_sub values (5, 50); end'")
+			exec(t, "call r11d_sub_iso()")
+			require.Equal(t, [][2]int{{1, -10}}, queryPairs(t, "select id, x from r11d_out order by id"))
+			require.Equal(t, [][2]int{{1, -10}, {5, 50}}, queryPairs(t, "select id, x from r11d_wt order by id"))
+
+			// C2: Legal Unicode dotted-I column alias in chained star view works for SELECT, UPDATE, and INSERT.
+			exec(t, "create table r11d_u (id int primary key, x int)")
+			exec(t, "insert into r11d_u values (1, 17)")
+			exec(t, "create view r11d_u1 as select id, x as `İ` from r11d_u")
+			exec(t, "create view r11d_u2 as select * from r11d_u1")
+			require.Equal(t, [][2]int{{1, 17}}, queryPairs(t, "select * from r11d_u2"))
+			exec(t, "update r11d_u2 set i = 18 where id = 1")
+			require.Equal(t, [][2]int{{1, 18}}, queryPairs(t, "select id, x from r11d_u order by id"))
+			exec(t, "update r11d_u2 set `İ` = 19 where id = 1")
+			require.Equal(t, [][2]int{{1, 19}}, queryPairs(t, "select * from r11d_u2"))
+			exec(t, "insert into r11d_u2 values (2, 22)")
+			require.Equal(t, [][2]int{{1, 19}, {2, 22}}, queryPairs(t, "select id, x from r11d_u order by id"))
+		})
 	})
 }

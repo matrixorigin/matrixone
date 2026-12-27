@@ -4469,3 +4469,322 @@ func TestUpdatableViewR11cFrozenStarBoundaries(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "inconsistent repeated star segments must fail ErrBadView: %v", err)
 	})
 }
+
+func TestUpdatableViewR11dSPLocalAndUnicodeColumnBoundaries(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable bool, defVal *int64) *plan.ColDef {
+		col := &plan.ColDef{
+			Name:       name,
+			OriginName: name,
+			Primary:    pk,
+			Typ:        plan.Type{Id: int32(types.T_int32), Width: 32, NotNullable: !nullable},
+			Default:    &plan.Default{NullAbility: nullable},
+		}
+		if defVal != nil {
+			col.Default.Expr = makePlan2Int64ConstExprWithType(*defVal)
+		}
+		return col
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Hidden: true,
+		Typ:    plan.Type{Id: int32(types.T_Rowid), Width: 24, NotNullable: true},
+	}
+	registerObj := func(name string, tblID uint64, td *plan.TableDef) {
+		td.DbName = db
+		ref := &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(tblID)}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+	registerTable := func(name string, tblID uint64, cols []*plan.ColDef) {
+		n2i := make(map[string]int32, len(cols))
+		for i, c := range cols {
+			c.ColId = uint64(i)
+			n2i[c.Name] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         tblID,
+			Name:          name,
+			DbName:        db,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: n2i,
+			Pkey: &plan.PrimaryKeyDef{
+				PkeyColName: cols[0].Name,
+				Names:       []string{cols[0].Name},
+			},
+		}
+		registerObj(name, tblID, td)
+	}
+	registerStarView := func(name, ddl string, tblID uint64, colNames []string, starCols []string) {
+		vdMap := map[string]any{"Stmt": ddl, "DefaultDatabase": db}
+		if starCols != nil {
+			vdMap["star_source_cols"] = starCols
+		}
+		raw, err := json.Marshal(vdMap)
+		require.NoError(t, err)
+		cols := make([]*plan.ColDef, len(colNames))
+		n2i := make(map[string]int32, len(colNames))
+		for i, cn := range colNames {
+			cols[i] = intCol(cn, false, true, nil)
+			cols[i].ColId = uint64(i)
+			n2i[cn] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         tblID,
+			Name:          name,
+			DbName:        db,
+			TableType:     catalog.SystemViewRel,
+			Cols:          cols,
+			Name2ColIndex: n2i,
+			ViewSql:       &plan.ViewDef{View: string(raw)},
+		}
+		registerObj(name, tblID, td)
+	}
+
+	collectVarRefNames := func(q *plan.Query) []string {
+		var names []string
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil {
+				return
+			}
+			if v := e.GetV(); v != nil {
+				names = append(names, v.Name)
+			}
+			if fn := e.GetF(); fn != nil {
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+			if list := e.GetList(); list != nil {
+				for _, item := range list.List {
+					walk(item)
+				}
+			}
+		}
+		for _, n := range q.Nodes {
+			if n == nil {
+				continue
+			}
+			for _, e := range n.ProjectList {
+				walk(e)
+			}
+			for _, e := range n.FilterList {
+				walk(e)
+			}
+			for _, e := range n.OnList {
+				walk(e)
+			}
+			for _, ob := range n.OrderBy {
+				if ob != nil {
+					walk(ob.Expr)
+				}
+			}
+			if n.RowsetData != nil {
+				for _, col := range n.RowsetData.Cols {
+					for _, row := range col.Data {
+						walk(row.Expr)
+					}
+				}
+			}
+			if actions := n.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+				for _, e := range actions.UpdateExprs {
+					walk(e)
+				}
+				for _, e := range actions.InsertChecks {
+					walk(e)
+				}
+				for _, e := range actions.UpdateChecks {
+					walk(e)
+				}
+			}
+		}
+		return names
+	}
+
+	t.Run("C1 caller SP local precedence in view DML and column semantics preservation", func(t *testing.T) {
+		def42 := int64(42)
+		registerTable("r11d_t", 997001, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("x", false, true, &def42),
+			rowIDCol,
+		})
+		registerTable("r11d_t2", 997002, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("x", false, true, nil),
+			rowIDCol,
+		})
+		registerStarView("r11d_v", "create view r11d_v (cid, cx) as select * from r11d_t", 997101, []string{"cid", "cx"}, []string{"id", "x"})
+		registerStarView("r11d_v2", "create view r11d_v2 (cid, cx) as select * from r11d_t2", 997102, []string{"cid", "cx"}, []string{"id", "x"})
+
+		scopes := []map[string]interface{}{{"cid": int64(1), "cx": int64(77), "x": int64(5), "p_id": int64(2)}}
+		spCtx := context.WithValue(context.WithValue(ctx.GetContext(), defines.InSp{}, true), defines.VarScopeKey{}, &scopes)
+		savedCtx := ctx.GetContext()
+		ctx.SetContext(spCtx)
+		defer ctx.SetContext(savedCtx)
+
+		// DELETE WHERE v.cid = cid must keep RHS cid as SP VarRef (NOT v.id = v.id).
+		pDel, err := buildMockPlanForSQL(t, ctx, "delete from r11d_v where r11d_v.cid = cid", false)
+		require.NoError(t, err)
+		require.Contains(t, collectVarRefNames(pDel.GetQuery()), "cid", "DELETE WHERE v.cid = cid must bind RHS cid to SP local")
+
+		// Non-column SP parameter p_id must not fail with unknown column.
+		pDelParam, err := buildMockPlanForSQL(t, ctx, "delete from r11d_v where r11d_v.cid = p_id", false)
+		require.NoError(t, err)
+		require.Contains(t, collectVarRefNames(pDelParam.GetQuery()), "p_id")
+
+		// UPDATE SET cx = r11d_v.cx + cx WHERE r11d_v.cid = cid: LHS cx is column, r11d_v.cx is column, bare cx & cid are SP locals.
+		pUpd, err := buildMockPlanForSQL(t, ctx, "update r11d_v set cx = r11d_v.cx + cx where r11d_v.cid = cid", false)
+		require.NoError(t, err)
+		updVars := collectVarRefNames(pUpd.GetQuery())
+		require.Contains(t, updVars, "cid")
+		require.Contains(t, updVars, "cx")
+
+		// Multi-table UPDATE where both views share cid/cx must NOT raise ambiguity for bare SP locals cid/cx.
+		pMultiUpd, err := buildMockPlanForSQL(t, ctx, "update r11d_v a join r11d_v2 b on a.cid = b.cid set a.cx = cx where b.cid = cid", false)
+		require.NoError(t, err)
+		multiVars := collectVarRefNames(pMultiUpd.GetQuery())
+		require.Contains(t, multiVars, "cid")
+		require.Contains(t, multiVars, "cx")
+
+		// INSERT VALUES(cid, cx), REPLACE VALUES(cid, cx), and INSERT VALUES(p_id, DEFAULT(cx))
+		// must bind bare SP locals while keeping DEFAULT(cx) as column semantics.
+		pIns, err := buildMockPlanForSQL(t, ctx, "insert into r11d_v (cid, cx) values (cid, cx)", false)
+		require.NoError(t, err)
+		insVars := collectVarRefNames(pIns.GetQuery())
+		require.Contains(t, insVars, "cid")
+		require.Contains(t, insVars, "cx")
+
+		pRep, err := buildMockPlanForSQL(t, ctx, "replace into r11d_v (cid, cx) values (cid, cx)", false)
+		require.NoError(t, err)
+		repVars := collectVarRefNames(pRep.GetQuery())
+		require.Contains(t, repVars, "cid")
+		require.Contains(t, repVars, "cx")
+
+		pInsDef, err := buildMockPlanForSQL(t, ctx, "insert into r11d_v (cid, cx) values (p_id, default(cx))", false)
+		require.NoError(t, err)
+		defVars := collectVarRefNames(pInsDef.GetQuery())
+		require.Contains(t, defVars, "p_id")
+		require.NotContains(t, defVars, "cx", "DEFAULT(cx) must resolve column default, not SP local cx")
+
+		// ODKU: r11d_v.cx must stay base table column t.x (NOT hijacked by SP local x),
+		// VALUES(cx) must stay offered column (NOT SP local cx), while bare cx & x bind SP locals.
+		pOdkuNoX, err := buildMockPlanForSQL(t, ctx, "insert into r11d_v (cid, cx) values (cid, 100) on duplicate key update cx = r11d_v.cx + values(cx) + cx", false)
+		require.NoError(t, err)
+		odkuNoXVars := collectVarRefNames(pOdkuNoX.GetQuery())
+		require.Contains(t, odkuNoXVars, "cid")
+		require.Contains(t, odkuNoXVars, "cx")
+		require.NotContains(t, odkuNoXVars, "x", "r11d_v.cx must bind base column r11d_t.x, not SP local x")
+
+		pOdkuWithX, err := buildMockPlanForSQL(t, ctx, "insert into r11d_v (cid, cx) values (cid, 100) on duplicate key update cx = r11d_v.cx + values(cx) + cx + x", false)
+		require.NoError(t, err)
+		odkuWithXVars := collectVarRefNames(pOdkuWithX.GetQuery())
+		require.Contains(t, odkuWithXVars, "cid")
+		require.Contains(t, odkuWithXVars, "cx")
+		require.Contains(t, odkuWithXVars, "x")
+
+		// Correlated subquery alias shadowing in SP must fail closed instead of dropping qualifier into SP local id.
+		registerTable("r11d_inner", 997007, []*plan.ColDef{
+			intCol("k", true, false, nil),
+			intCol("y", false, true, nil),
+			rowIDCol,
+		})
+		ctx.SetContext(savedCtx)
+		_, err = buildMockPlanForSQL(t, ctx, "delete from r11d_v where exists (select 1 from r11d_inner as r11d_v where r11d_v.y = cid)", false)
+		require.NoError(t, err, "without SP local id, dropping shadowed alias qualifier safely binds outer id")
+		scopesWithID := []map[string]interface{}{{"id": int64(99)}}
+		spCtxID := context.WithValue(context.WithValue(savedCtx, defines.InSp{}, true), defines.VarScopeKey{}, &scopesWithID)
+		ctx.SetContext(spCtxID)
+		shadowSQL := "delete from r11d_v where exists (select 1 from r11d_inner as r11d_v where r11d_v.y = cid)"
+		shadowStmt, parseErr := parsers.ParseOne(spCtxID, dialect.MYSQL, shadowSQL, 1)
+		require.NoError(t, parseErr)
+		defer shadowStmt.Free()
+		_, _, rwErr := rewriteDeleteForUpdatableView(ctx, shadowStmt.(*tree.Delete), nil)
+		require.True(t, moerr.IsMoErrCode(rwErr, moerr.ErrUnsupportedDML), "rewriteDeleteForUpdatableView must fail closed with ErrUnsupportedDML when shadowed alias collides with SP local id: %v", rwErr)
+		_, err = buildMockPlanForSQL(t, ctx, shadowSQL, false)
+		require.Error(t, err, "BuildPlan must reject shadowed subquery alias colliding with SP local id")
+	})
+
+	t.Run("C1 reverse isolation strips caller SP locals when binding stored view SELECT, WHERE, and CHECK OPTION", func(t *testing.T) {
+		registerTable("r11d_wt", 997003, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("x", false, true, nil),
+			rowIDCol,
+		})
+		registerTable("r11d_allow", 997004, []*plan.ColDef{
+			intCol("aid", true, false, nil),
+			intCol("allow_col", false, true, nil),
+			rowIDCol,
+		})
+		registerStarView("r11d_w", "create view r11d_w as select * from r11d_wt where x > 0 with check option", 997103, []string{"id", "x"}, []string{"id", "x"})
+		registerStarView("r11d_w_sub", "create view r11d_w_sub as select * from r11d_wt where exists (select 1 from r11d_allow where allow_col > 0) with check option", 997104, []string{"id", "x"}, []string{"id", "x"})
+
+		scopes := []map[string]interface{}{{"x": int64(-1), "allow_col": int64(-1)}}
+		spCtx := context.WithValue(context.WithValue(ctx.GetContext(), defines.InSp{}, true), defines.VarScopeKey{}, &scopes)
+		savedCtx := ctx.GetContext()
+		ctx.SetContext(spCtx)
+		defer ctx.SetContext(savedCtx)
+
+		for _, sql := range []string{
+			"select r11d_w.id from r11d_w",
+			"delete from r11d_w",
+			"insert into r11d_w values (3, 30)",
+			"select r11d_w_sub.id from r11d_w_sub",
+			"delete from r11d_w_sub",
+			"insert into r11d_w_sub values (3, 30)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			require.Empty(t, collectVarRefNames(p.GetQuery()), "stored view definition/WHERE/CHECK OPTION must NOT bind caller SP locals in %s", sql)
+		}
+	})
+
+	t.Run("C2 Unicode SameColumnName accepts dotted-I star view and rejects s vs long-s swapped duplicate stars", func(t *testing.T) {
+		registerTable("r11d_u", 997005, []*plan.ColDef{
+			intCol("id", true, false, nil),
+			intCol("x", false, true, nil),
+			rowIDCol,
+		})
+		u1DDL := "create view r11d_u1 as select id, x as `İ` from r11d_u"
+		pU1, err := buildMockPlanForSQL(t, &r11RootSQLMockContext{crossDBMockContext: ctx, rootSQL: u1DDL}, u1DDL, false)
+		require.NoError(t, err)
+		u1TD := pU1.GetDdl().GetCreateView().GetTableDef()
+		u1TD.TblId = 997201
+		u1TD.TableType = catalog.SystemViewRel
+		registerObj("r11d_u1", 997201, u1TD)
+
+		u2DDL := "create view r11d_u2 as select * from r11d_u1"
+		pU2, err := buildMockPlanForSQL(t, &r11RootSQLMockContext{crossDBMockContext: ctx, rootSQL: u2DDL}, u2DDL, false)
+		require.NoError(t, err)
+		u2TD := pU2.GetDdl().GetCreateView().GetTableDef()
+		u2TD.TblId = 997202
+		u2TD.TableType = catalog.SystemViewRel
+		registerObj("r11d_u2", 997202, u2TD)
+
+		// SELECT * and UPDATE SET i=18 must succeed on u2 despite StarSourceCols=["id","İ"] vs catalog ColDef.Name="i".
+		_, err = buildMockPlanForSQL(t, ctx, "select * from r11d_u2", false)
+		require.NoError(t, err, "SELECT * FROM u2 with dotted-I column alias must succeed")
+		_, err = buildMockPlanForSQL(t, ctx, "update r11d_u2 set i = 18 where id = 1", false)
+		require.NoError(t, err, "UPDATE u2 SET i = 18 with dotted-I column alias must succeed")
+
+		// Opposite direction: distinct Unicode columns `s` and `ſ` (U+017F) swapped in duplicate star metadata must fail ErrBadView.
+		registerTable("r11d_z", 997006, []*plan.ColDef{
+			intCol("s", true, false, nil),
+			intCol("ſ", false, true, nil),
+			rowIDCol,
+		})
+		registerStarView("r11d_zd", "create view r11d_zd (a, b, c, d) as select *, * from r11d_z", 997203, []string{"a", "b", "c", "d"}, []string{"s", "ſ", "ſ", "s"})
+		_, err = buildMockPlanForSQL(t, ctx, "select * from r11d_zd", false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "swapped s vs long-s duplicate stars must fail ErrBadView: %v", err)
+	})
+}

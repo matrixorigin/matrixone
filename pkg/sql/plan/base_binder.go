@@ -75,6 +75,35 @@ func procedureLocal(ctx context.Context, ref *tree.UnresolvedName) (string, int,
 	return "", 0, false
 }
 
+func procedureLocalName(ctx context.Context, name string) bool {
+	if ctx == nil || name == "" || ctx.Value(defines.InSp{}) != true {
+		return false
+	}
+	scopes, _ := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
+	if scopes != nil {
+		lowerName := sqlcompat.ToLower(name)
+		for i := len(*scopes) - 1; i >= 0; i-- {
+			if _, found := (*scopes)[i][lowerName]; found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// withoutProcedureLocalScope strips caller stored-procedure local variable
+// bindings while binding a stored view definition or view predicate so stored
+// view SQL never captures caller IN/OUT parameters or DECLARE locals.
+func withoutProcedureLocalScope(ctx context.Context) context.Context {
+	if ctx == nil || ctx.Value(defines.InSp{}) != true {
+		return ctx
+	}
+	ctx = context.WithValue(ctx, defines.InSp{}, false)
+	ctx = context.WithValue(ctx, defines.VarScopeKey{}, (*[]map[string]interface{})(nil))
+	ctx = context.WithValue(ctx, defines.VarScopeTypeKey{}, (*[]map[string]plan.Type)(nil))
+	return ctx
+}
+
 // BindPredicate preserves the value until the truth test, including when
 // the predicate is a bare expression without a comparison operator.
 func (b *baseBinder) BindPredicate(ast tree.Expr, depth int32, isRoot bool) (*Expr, error) {

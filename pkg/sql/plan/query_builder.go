@@ -11201,8 +11201,8 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		builder.viewBindingMode = savedMode
 	}()
 	previousWarningContext := builder.compCtx.GetContext()
-	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
-		previousWarningContext, JSONMergeWarningStoredView))
+	builder.compCtx.SetContext(withoutProcedureLocalScope(WithJSONMergeWarningOrigin(
+		previousWarningContext, JSONMergeWarningStoredView)))
 	defer builder.compCtx.SetContext(previousWarningContext)
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
@@ -11212,7 +11212,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	defer cleanup()
 	hasQueryPublicationSource := source != viewStmt.AsSource
 	if !hasQueryPublicationSource {
-		source, err = freezeStoredViewStarSelect(builder.GetContext(), source, viewStmt.ColNames, tableDef, viewData, schema, table, builder.compCtx.GetLowerCaseTableNames())
+		source, err = freezeStoredViewStarSelect(builder.GetContext(), source, viewStmt.ColNames, tableDef, viewData, schema, table, viewCtx.lower)
 		if err != nil {
 			return 0, err
 		}

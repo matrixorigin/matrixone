@@ -1737,10 +1737,10 @@ func resolveFrozenStarSourceNames(
 					if strings.TrimSpace(colName) == "" {
 						return nil, 0, false, moerr.NewBadView(ctx, db, name)
 					}
-					if len(colNames) == 0 && len(storedCols) > 0 && !sqlcompat.EqualFold(colName, storedCols[outIdx+i].Name) {
+					if len(colNames) == 0 && len(storedCols) > 0 && !SameColumnName(colName, storedCols[outIdx+i].Name) {
 						return nil, 0, false, moerr.NewBadView(ctx, db, name)
 					}
-					if firstStarStart >= 0 && !sqlcompat.EqualFold(colName, starSourceCols[firstStarStart+i]) {
+					if firstStarStart >= 0 && !SameColumnName(colName, starSourceCols[firstStarStart+i]) {
 						return nil, 0, false, moerr.NewBadView(ctx, db, name)
 					}
 				}
@@ -2347,6 +2347,7 @@ type viewExprRewriter struct {
 	collectedModeReq       *exprModeRequirement
 	inSubquery             bool
 	strictTargetQualifier  bool // true for INSERT VALUES / ODKU where lowered target is unaliased base table
+	allowProcedureLocals   bool // true for caller DML expressions so bare SP locals/params keep binder precedence
 	shadowedTables         map[string]shadowedTableScope
 	subqueryCols           map[string]bool
 	cteSchemas             map[string]subquerySourceSchema
@@ -2406,7 +2407,7 @@ func (rw *viewExprRewriter) rewriteExpr(e tree.Expr) (tree.Expr, error) {
 			if ((rw.allowValuesFunc && fnName == "values") || fnName == "default") && len(n.Exprs) == 1 {
 				if u, ok := unwrapParenExpr(n.Exprs[0]).(*tree.UnresolvedName); ok && !u.Star {
 					outerColl := explicitLikeCollation(n.Exprs[0])
-					repl, err := rw.rewriteColRef(u)
+					repl, err := rw.rewriteColRefWithSP(u, false)
 					if err != nil {
 						return nil, true, err
 					}
@@ -2803,7 +2804,7 @@ func (rw *viewExprRewriter) substituteMapping(m viewColumnMapping, outAlias stri
 		if singleSource && !rw.hasUnknownSubqueryCols {
 			collides := false
 			for _, baseCol := range exprBaseRowColNames(m.baseExpr) {
-				if rw.subqueryCols[baseCol] {
+				if rw.subqueryCols[baseCol] || (rw.allowProcedureLocals && procedureLocalName(rw.ctx.GetContext(), baseCol)) {
 					collides = true
 					break
 				}
@@ -2821,14 +2822,18 @@ func (rw *viewExprRewriter) substituteMapping(m viewColumnMapping, outAlias stri
 }
 
 func (rw *viewExprRewriter) rewriteColRef(u *tree.UnresolvedName) (tree.Expr, error) {
-	repl, err := rw.rewriteColRefInner(u)
+	return rw.rewriteColRefWithSP(u, true)
+}
+
+func (rw *viewExprRewriter) rewriteColRefWithSP(u *tree.UnresolvedName, allowSP bool) (tree.Expr, error) {
+	repl, err := rw.rewriteColRefInner(u, allowSP)
 	if err != nil {
 		return nil, err
 	}
 	return applyExplicitCollation(repl, u.ExplicitCollation), nil
 }
 
-func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName) (tree.Expr, error) {
+func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName, allowSP bool) (tree.Expr, error) {
 	if u.ViewBaseRow {
 		return u, nil
 	}
@@ -2869,6 +2874,10 @@ func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName) (tree.Exp
 			outAlias := rw.targetAliasOut
 			if outAlias == "" && (len(rw.viewTargets) > 1 || rw.singleTarget == nil) {
 				outAlias = target.aliasOrigin
+			} else if outAlias == "" && !rw.inSubquery && rw.allowValuesFunc && target.baseName != "" {
+				// Qualify lowered ODKU base-column references with the base table
+				// name so caller SP locals or row aliases cannot shadow them.
+				outAlias = target.baseName
 			}
 			return rw.substituteMapping(m, outAlias)
 		}
@@ -2896,6 +2905,15 @@ func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName) (tree.Exp
 	}
 
 	// Unqualified column reference.
+	// In caller DML inside a stored procedure, visible local variables and
+	// parameters take precedence over unqualified column references (matching
+	// base_binder.go / bind_context.go). Qualified names, SET LHS, VALUES(col),
+	// DEFAULT(col), and stored view definitions retain column semantics.
+	if allowSP && rw.allowProcedureLocals {
+		if _, _, local := procedureLocal(rw.ctx.GetContext(), u); local {
+			return u, nil
+		}
+	}
 	if rw.inSubquery && rw.subqueryCols[colLower] {
 		return u, nil
 	}
@@ -2991,6 +3009,8 @@ func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName) (tree.Exp
 		outAlias := rw.targetAliasOut
 		if outAlias == "" && (len(rw.viewTargets) > 1 || len(rw.otherTables) > 0) {
 			outAlias = matchedTarget.aliasOrigin
+		} else if outAlias == "" && !rw.inSubquery && rw.allowValuesFunc && matchedTarget.baseName != "" {
+			outAlias = matchedTarget.baseName
 		}
 		return rw.substituteMapping(matchedMapping, outAlias)
 	}
@@ -3119,6 +3139,7 @@ func rewriteInsertValuesClause(
 		singleTarget:          targetScope,
 		targetAliasOut:        "",
 		strictTargetQualifier: true,
+		allowProcedureLocals:  true,
 	}
 	for r := range vc.Rows {
 		for c := range vc.Rows[r] {
@@ -3198,6 +3219,7 @@ func rewriteInsertForUpdatableView(
 			targetAliasOut:        "",
 			allowValuesFunc:       true,
 			strictTargetQualifier: true,
+			allowProcedureLocals:  true,
 		}
 		if rewritten.RowAlias != nil {
 			rw.rowAlias = viewLookupKey(string(rewritten.RowAlias.Alias), lower)
@@ -4060,13 +4082,14 @@ func rewriteUpdateForUpdatableView(
 	}
 	cteSchemas := collectWithCTESchemas(ctx, stmt.With, snapshot, ctx.DefaultDatabase(), nil)
 	rw := &viewExprRewriter{
-		ctx:            ctx,
-		snapshot:       snapshot,
-		viewTargets:    viewTargets,
-		otherTables:    otherTables,
-		singleTarget:   singleTarget,
-		targetAliasOut: targetAliasOut,
-		cteSchemas:     cteSchemas,
+		ctx:                  ctx,
+		snapshot:             snapshot,
+		viewTargets:          viewTargets,
+		otherTables:          otherTables,
+		singleTarget:         singleTarget,
+		targetAliasOut:       targetAliasOut,
+		cteSchemas:           cteSchemas,
+		allowProcedureLocals: true,
 	}
 
 	// Replace view targets in stmt.Tables first (also lowering USING/NATURAL joins
@@ -4080,9 +4103,10 @@ func rewriteUpdateForUpdatableView(
 			fromByAlias[fe.aliasKey] = fe
 		}
 		fromRW := &viewExprRewriter{
-			ctx:        ctx,
-			snapshot:   snapshot,
-			cteSchemas: cteSchemas,
+			ctx:                  ctx,
+			snapshot:             snapshot,
+			cteSchemas:           cteSchemas,
+			allowProcedureLocals: true,
 		}
 		if err := replaceViewTableExprs(ctx, rewritten.From.Tables, nil, fromByAlias, fromRW); err != nil {
 			return nil, nil, err
@@ -4325,13 +4349,14 @@ func rewriteDeleteForUpdatableView(
 	}
 	cteSchemas := collectWithCTESchemas(ctx, stmt.With, snapshot, ctx.DefaultDatabase(), nil)
 	rw := &viewExprRewriter{
-		ctx:            ctx,
-		snapshot:       snapshot,
-		viewTargets:    viewTargets,
-		otherTables:    otherTables,
-		singleTarget:   singleTarget,
-		targetAliasOut: targetAliasOut,
-		cteSchemas:     cteSchemas,
+		ctx:                  ctx,
+		snapshot:             snapshot,
+		viewTargets:          viewTargets,
+		otherTables:          otherTables,
+		singleTarget:         singleTarget,
+		targetAliasOut:       targetAliasOut,
+		cteSchemas:           cteSchemas,
+		allowProcedureLocals: true,
 	}
 
 	if len(rewritten.TableRefs) > 0 {
@@ -4392,7 +4417,10 @@ func bindViewCheckExprAgainstTable(
 ) (*plan.Expr, error) {
 	savedMode := builder.viewBindingMode
 	builder.viewBindingMode = spec.bindingMode
+	prevCtx := builder.compCtx.GetContext()
+	builder.compCtx.SetContext(withoutProcedureLocalScope(prevCtx))
 	defer func() {
+		builder.compCtx.SetContext(prevCtx)
 		builder.viewBindingMode = savedMode
 	}()
 
@@ -4458,7 +4486,10 @@ func bindViewCheckExprOnNode(
 ) (int32, *plan.Expr, error) {
 	savedMode := builder.viewBindingMode
 	builder.viewBindingMode = spec.bindingMode
+	prevCtx := builder.compCtx.GetContext()
+	builder.compCtx.SetContext(withoutProcedureLocalScope(prevCtx))
 	defer func() {
+		builder.compCtx.SetContext(prevCtx)
 		builder.viewBindingMode = savedMode
 	}()
 
@@ -4839,6 +4870,10 @@ func (builder *QueryBuilder) applyViewDMLTargetOccurrence(nodeID int32, alias st
 		colTypes[i] = &t
 		defaults[i] = col.Default
 	}
+
+	prevCtx := builder.compCtx.GetContext()
+	builder.compCtx.SetContext(withoutProcedureLocalScope(prevCtx))
+	defer builder.compCtx.SetContext(prevCtx)
 
 	curNodeID := nodeID
 	for _, wp := range rv.layerPredicates {
