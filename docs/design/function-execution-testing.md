@@ -65,9 +65,9 @@ without the race detector, plus actual plan and expression consumers.
 
 ## Compact declarations and expression construction
 
-`strictBuiltin` describes a strict standard call. Each function still declares
-its identifier, checker and ordered slots. Keep the full declaration for any
-other layout, additional flags or integer binding policy. The registry check
+Declare each function's identifier, flags, layout, checker and ordered slots
+in a static literal. This lets the compiler place the backing arrays in
+static storage during initialization. The registry check
 follows a resolver through a wrapper only when it receives the original
 argument unchanged. A different input expression or resolver body must be
 visible to the check.
