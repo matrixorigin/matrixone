@@ -64,7 +64,7 @@ func TestPreparedTimeArithmeticUsesNumericParameterContext(t *testing.T) {
 		{name: "integer divide time right", op: "div", left: "?", right: "n_nationkey"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["nation"].Cols[0].Typ = planpb.Type{
 				Id: int32(types.T_time), Width: 6, Scale: 3,
 			}
@@ -98,7 +98,7 @@ func TestPreparedTimeArithmeticKeepsBoundaries(t *testing.T) {
 		{name: "geometry remains unsupported", time: types.T_geometry, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["nation"].Cols[0].Typ = planpb.Type{
 				Id: int32(tc.time), Width: 6, Scale: tc.scale,
 			}
@@ -114,7 +114,7 @@ func TestPreparedTimeArithmeticKeepsBoundaries(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticCoversModAndNestedParameters(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[0].Typ = planpb.Type{
 		Id: int32(types.T_time), Width: 6, Scale: 3,
 	}
@@ -139,13 +139,11 @@ func TestPreparedTimeArithmeticCoversModAndNestedParameters(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticRespectsExplicitStringCast(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[0].Typ = planpb.Type{
 		Id: int32(types.T_time), Width: 6, Scale: 3,
 	}
-	p, err := runOneStmt(mock, t,
-		"prepare stmt_char from 'select n_nationkey * cast(? as char) from nation'")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "prepare stmt_char from 'select n_nationkey * cast(? as char) from nation'")
 	multiply := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, "*")
 	require.NotNil(t, multiply)
 	require.Equal(t, int32(types.T_float64), multiply.Typ.Id)
@@ -161,9 +159,7 @@ func TestPreparedTimeArithmeticRespectsExplicitStringCast(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticFillsAndExecutes(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_runtime from 'select cast(''03:04:05.123456'' as time(6)) * ?'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_runtime from 'select cast(''03:04:05.123456'' as time(6)) * ?'")
 	preparePlan := prepared.GetDcl().GetPrepare().Plan
 
 	for _, tc := range []struct {
@@ -183,8 +179,7 @@ func TestPreparedTimeArithmeticFillsAndExecutes(t *testing.T) {
 			proc := testutil.NewProc(t)
 			defer proc.Free()
 			expr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -205,9 +200,7 @@ func TestPreparedTimeArithmeticAsIntegerArgument(t *testing.T) {
 		{"explicit text uses prefix", "cast(cast(''00:00:01.5'' as time(6)) + ? as char)", "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare time_integer_consumer from 'select substring_index(''a.b.c.d'',''.'',"+tc.source+")'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare time_integer_consumer from 'select substring_index(''a.b.c.d'',''.'',"+tc.source+")'")
 			cached := prepared.GetDcl().GetPrepare().Plan
 			before, err := cached.Marshal()
 			require.NoError(t, err)
@@ -227,8 +220,7 @@ func TestPreparedTimeArithmeticAsIntegerArgument(t *testing.T) {
 					defer proc.Free()
 					query := filled.GetQuery()
 					expr := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[0]
-					executor, err := colexec.NewExpressionExecutor(proc, expr)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, expr)
 					defer executor.Free()
 					result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					require.NoError(t, err)
@@ -248,14 +240,10 @@ func TestPreparedTimeArithmeticAsIntegerArgument(t *testing.T) {
 func TestPreparedTimeArithmeticPreservesTemporalIntegerDomain(t *testing.T) {
 	for _, op := range []string{"+", "-", "%"} {
 		t.Run(op, func(t *testing.T) {
-			ordinary, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"select cast('00:00:01' as time(0)) "+op+" 10")
-			require.NoError(t, err)
+			ordinary := mustPlanSQL(t, "select cast('00:00:01' as time(0)) "+op+" 10")
 			ordinaryExpr := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
 
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare stmt_runtime from 'select cast(''00:00:01'' as time(0)) "+op+" ?'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare stmt_runtime from 'select cast(''00:00:01'' as time(0)) "+op+" ?'")
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
 					sqlIntParam(10),
@@ -276,13 +264,10 @@ func TestPreparedTimeArithmeticPreservesTemporalIntegerDomain(t *testing.T) {
 			if op != "+" {
 				return
 			}
-			ordinaryMax, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"select cast('00:00:01' as time(0)) + 9223372036854775807")
-			require.NoError(t, err)
+			ordinaryMax := mustPlanSQL(t, "select cast('00:00:01' as time(0)) + 9223372036854775807")
 			ordinaryMaxExpr := ordinaryMax.GetQuery().Nodes[len(ordinaryMax.GetQuery().Nodes)-1].ProjectList[0]
 			proc := testutil.NewProc(t)
-			executor, err := colexec.NewExpressionExecutor(proc, ordinaryMaxExpr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, ordinaryMaxExpr)
 			ordinaryResult, ordinaryErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			ordinaryValue := ""
 			if ordinaryErr == nil {
@@ -300,8 +285,7 @@ func TestPreparedTimeArithmeticPreservesTemporalIntegerDomain(t *testing.T) {
 			require.NoError(t, err)
 			preparedMaxExpr := preparedMax.GetQuery().Nodes[len(preparedMax.GetQuery().Nodes)-1].ProjectList[0]
 			proc = testutil.NewProc(t)
-			executor, err = colexec.NewExpressionExecutor(proc, preparedMaxExpr)
-			require.NoError(t, err)
+			executor = mustNewExecutor(t, proc, preparedMaxExpr)
 			preparedResult, preparedErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			preparedValue := ""
 			if preparedErr == nil {
@@ -314,18 +298,15 @@ func TestPreparedTimeArithmeticPreservesTemporalIntegerDomain(t *testing.T) {
 		})
 	}
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[0].Typ = planpb.Type{
 		Id: int32(types.T_time), Width: 6, Scale: 0,
 	}
 	for _, op := range []string{"+", "-", "%"} {
 		t.Run("column/"+op, func(t *testing.T) {
-			ordinary, err := runOneStmt(mock, t, "select n_nationkey "+op+" 10 from nation")
-			require.NoError(t, err)
+			ordinary := mustPlan(t, mock, "select n_nationkey "+op+" 10 from nation")
 			ordinaryExpr := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
-			prepared, err := runOneStmt(mock, t,
-				"prepare stmt_runtime from 'select n_nationkey "+op+" ? from nation'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, mock, "prepare stmt_runtime from 'select n_nationkey "+op+" ? from nation'")
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
 					sqlIntParam(10),
@@ -359,9 +340,7 @@ func TestPreparedTimeArithmeticFallbackPreservesIntegerBoundary(t *testing.T) {
 	} {
 		for _, binary := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/binary=%t", tc.name, binary), func(t *testing.T) {
-				prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-					"prepare fallback_time from 'select "+strings.ReplaceAll(tc.expression, "'", "''")+"'")
-				require.NoError(t, err)
+				prepared := mustPlanSQL(t, "prepare fallback_time from 'select "+strings.ReplaceAll(tc.expression, "'", "''")+"'")
 				template := prepared.GetDcl().GetPrepare().Plan
 				before, err := template.Marshal()
 				require.NoError(t, err)
@@ -403,8 +382,7 @@ func TestPreparedTimeArithmeticFallbackPreservesIntegerBoundary(t *testing.T) {
 						actual := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
 						proc := testutil.NewProc(t)
 						eval := func(expr *planpb.Expr) (*vector.Vector, error) {
-							executor, err := colexec.NewExpressionExecutor(proc, expr)
-							require.NoError(t, err)
+							executor := mustNewExecutor(t, proc, expr)
 							t.Cleanup(executor.Free)
 							return executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 						}
@@ -414,9 +392,8 @@ func TestPreparedTimeArithmeticFallbackPreservesIntegerBoundary(t *testing.T) {
 							require.True(t, result.IsNull(0))
 							return
 						}
-						ordinary, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+
+						ordinary := mustPlanSQL(t, "select "+
 							strings.ReplaceAll(tc.expression, "?", "cast("+value+" as "+castType+")"))
-						require.NoError(t, err)
 						expected := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
 						require.Equal(t, expected.Typ.Id, actual.Typ.Id, "expected=%s actual=%s", expected.String(), actual.String())
 						require.Equal(t, expected.Typ.Width, actual.Typ.Width)
@@ -467,13 +444,11 @@ func TestPreparedTimeArithmeticPreservesFractionalTemporalIntegerDomain(t *testi
 
 	for _, op := range []string{"+", "-", "%"} {
 		t.Run(op, func(t *testing.T) {
-			ordinary, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, fmt.Sprintf(
+			ordinary := mustPlanSQL(t, fmt.Sprintf(
 				"select cast('%s' as time(6)) %s 10", timeLiteral, op))
-			require.NoError(t, err)
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, fmt.Sprintf(
+			prepared := mustPlanSQL(t, fmt.Sprintf(
 				"prepare stmt_fractional_time from 'select cast(''%s'' as time(6)) %s ?'",
 				timeLiteral, op))
-			require.NoError(t, err)
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
 					sqlIntParam(10),
@@ -498,12 +473,8 @@ func TestPreparedTimeArithmeticPreservesFractionalTemporalIntegerDomain(t *testi
 		})
 	}
 
-	ordinaryMax, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"select cast('03:04:05.123456' as time(6)) + 9223372036854775807")
-	require.NoError(t, err)
-	preparedMax, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_fractional_time_max from 'select cast(''03:04:05.123456'' as time(6)) + ?'")
-	require.NoError(t, err)
+	ordinaryMax := mustPlanSQL(t, "select cast('03:04:05.123456' as time(6)) + 9223372036854775807")
+	preparedMax := mustPlanSQL(t, "prepare stmt_fractional_time_max from 'select cast(''03:04:05.123456'' as time(6)) + ?'")
 	filledMax, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 		preparedMax.GetDcl().GetPrepare().Plan, []any{
 			sqlIntParam(9223372036854775807),
@@ -521,12 +492,9 @@ func TestPreparedTimeArithmeticPreservesFractionalTemporalIntegerDomain(t *testi
 
 func TestPreparedTimeArithmeticCoercesNestedIntegerAtBoundary(t *testing.T) {
 	const ordinarySQL = "select cast('00:00:01.000000' as time(6)) + (10000000000000 - 9999999999999)"
-	ordinary, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, ordinarySQL)
-	require.NoError(t, err)
+	ordinary := mustPlanSQL(t, ordinarySQL)
 
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_nested_scale from 'select cast(''00:00:01.000000'' as time(6)) + (? - ?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_nested_scale from 'select cast(''00:00:01.000000'' as time(6)) + (? - ?)'")
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 		prepared.GetDcl().GetPrepare().Plan, []any{
 			sqlIntParam(10000000000000),
@@ -537,8 +505,7 @@ func TestPreparedTimeArithmeticCoercesNestedIntegerAtBoundary(t *testing.T) {
 	evaluate := func(expr *planpb.Expr) (types.Type, string) {
 		proc := testutil.NewProc(t)
 		defer proc.Free()
-		executor, err := colexec.NewExpressionExecutor(proc, expr)
-		require.NoError(t, err)
+		executor := mustNewExecutor(t, proc, expr)
 		defer executor.Free()
 		result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 		require.NoError(t, err)
@@ -559,12 +526,8 @@ func TestPreparedTimeArithmeticCoercesNestedIntegerAtBoundary(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticPreservesUnsignedDomain(t *testing.T) {
-	ordinary, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"select cast('00:00:01' as time(0)) + cast(10 as unsigned)")
-	require.NoError(t, err)
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_unsigned from 'select cast(''00:00:01'' as time(0)) + ?'")
-	require.NoError(t, err)
+	ordinary := mustPlanSQL(t, "select cast('00:00:01' as time(0)) + cast(10 as unsigned)")
+	prepared := mustPlanSQL(t, "prepare stmt_unsigned from 'select cast(''00:00:01'' as time(0)) + ?'")
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 		prepared.GetDcl().GetPrepare().Plan, []any{
 			ParamValue{
@@ -587,8 +550,7 @@ func TestPreparedTimeArithmeticPreservesUnsignedDomain(t *testing.T) {
 
 	proc := testutil.NewProc(t)
 	defer proc.Free()
-	executor, err := colexec.NewExpressionExecutor(proc, preparedExpr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, preparedExpr)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 	require.NoError(t, err)
@@ -597,9 +559,7 @@ func TestPreparedTimeArithmeticPreservesUnsignedDomain(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticPreservesNullEnvelope(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_null_envelope from 'select cast(''00:00:01'' as time(0)) + (? + ?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_null_envelope from 'select cast(''00:00:01'' as time(0)) + (? + ?)'")
 	preparePlan := prepared.GetDcl().GetPrepare().Plan
 	cachedPlan, err := preparePlan.Marshal()
 	require.NoError(t, err)
@@ -646,9 +606,7 @@ func TestPreparedTimeArithmeticPreservesNullEnvelope(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticPreservesNullEnvelopeThroughAbs(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_null_envelope_abs from 'select abs(cast(''00:00:01'' as time(0)) + (? + ?))'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_null_envelope_abs from 'select abs(cast(''00:00:01'' as time(0)) + (? + ?))'")
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{
 			ParamValue{Value: nil},
@@ -663,9 +621,7 @@ func TestPreparedTimeArithmeticPreservesNullEnvelopeThroughAbs(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticPreservesExplicitIntegerBoundary(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_null_envelope_signed from 'select cast(''00:00:01'' as time(0)) + cast((? + ?) as signed)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_null_envelope_signed from 'select cast(''00:00:01'' as time(0)) + cast((? + ?) as signed)'")
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{
 			ParamValue{Value: nil},
@@ -697,8 +653,7 @@ func TestPreparedTimeArithmeticPreservesExplicitIntegerBoundary(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			folded, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.query)
-			require.NoError(t, err)
+			folded := mustPlanSQL(t, tc.query)
 			foldedPlan, _, err := FillValuesOfParamsInPlanWithSpecialization(
 				context.Background(), folded.GetDcl().GetPrepare().Plan, []any{
 					sqlIntParam(2),
@@ -714,8 +669,7 @@ func TestPreparedTimeArithmeticPreservesExplicitIntegerBoundary(t *testing.T) {
 
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, foldedExpr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, foldedExpr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -726,9 +680,7 @@ func TestPreparedTimeArithmeticPreservesExplicitIntegerBoundary(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticPositionScopeKeepsUnselectedMarkers(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_position_scope from 'select ? as direct, cast(''00:00:01'' as time(0)) + (? + ?) as nested'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_position_scope from 'select ? as direct, cast(''00:00:01'' as time(0)) + (? + ?) as nested'")
 	preparePlan := prepared.GetDcl().GetPrepare().Plan
 	originalRoot := preparePlan.GetQuery().Nodes[len(preparePlan.GetQuery().Nodes)-1]
 	originalNested := originalRoot.ProjectList[1].String()
@@ -747,21 +699,17 @@ func TestPreparedTimeArithmeticPositionScopeKeepsUnselectedMarkers(t *testing.T)
 }
 
 func TestPreparedTimeArithmeticPreservesExplicitDecimalAndNestedDomains(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[0].Typ = planpb.Type{
 		Id: int32(types.T_time), Width: 6, Scale: 0,
 	}
-	ordinary, err := runOneStmt(mock, t,
-		"select cast(n_nationkey as decimal(10,2)) + 10 from nation")
-	require.NoError(t, err)
+	ordinary := mustPlan(t, mock, "select cast(n_nationkey as decimal(10,2)) + 10 from nation")
 	ordinaryExpr := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
 	require.Equal(t, int32(types.T_decimal128), ordinaryExpr.Typ.Id)
 	require.Equal(t, int32(22), ordinaryExpr.Typ.Width)
 	require.Equal(t, int32(2), ordinaryExpr.Typ.Scale)
 
-	prepared, err := runOneStmt(mock, t,
-		"prepare stmt_decimal from 'select cast(n_nationkey as decimal(10,2)) + ? from nation'")
-	require.NoError(t, err)
+	prepared := mustPlan(t, mock, "prepare stmt_decimal from 'select cast(n_nationkey as decimal(10,2)) + ? from nation'")
 	for _, value := range []string{"10", "9223372036854775807"} {
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 			prepared.GetDcl().GetPrepare().Plan, []any{
@@ -783,15 +731,12 @@ func TestPreparedTimeArithmeticPreservesExplicitDecimalAndNestedDomains(t *testi
 		{name: "nested modulo", op: "%"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ordinary, err := runOneStmt(mock, t,
-				"select n_nationkey "+tc.op+" (10 "+tc.op+" 10) from nation")
-			require.NoError(t, err)
+			ordinary := mustPlan(t, mock, "select n_nationkey "+tc.op+" (10 "+tc.op+" 10) from nation")
 			ordinaryExpr := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
 
-			prepared, err := runOneStmt(mock, t, fmt.Sprintf(
+			prepared := mustPlan(t, mock, fmt.Sprintf(
 				"prepare stmt_nested from 'select n_nationkey %s (? %s ?) from nation'",
 				tc.op, tc.op))
-			require.NoError(t, err)
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
 					sqlIntParam(1),
@@ -808,9 +753,7 @@ func TestPreparedTimeArithmeticPreservesExplicitDecimalAndNestedDomains(t *testi
 }
 
 func TestPreparedTimeArithmeticTimeZeroFractionalParameter(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_runtime from 'select cast(''00:00:01'' as time(0)) * ?'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_runtime from 'select cast(''00:00:01'' as time(0)) * ?'")
 
 	for _, tc := range []struct {
 		name  string
@@ -857,8 +800,7 @@ func TestPreparedTimeArithmeticTimeZeroFractionalParameter(t *testing.T) {
 			proc := testutil.NewProc(t)
 			defer proc.Free()
 			expr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -869,14 +811,11 @@ func TestPreparedTimeArithmeticTimeZeroFractionalParameter(t *testing.T) {
 }
 
 func TestOrdinaryTimeZeroFractionalLiteral(t *testing.T) {
-	query, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"select cast('00:00:01' as time(0)) * 1.25")
-	require.NoError(t, err)
+	query := mustPlanSQL(t, "select cast('00:00:01' as time(0)) * 1.25")
 	proc := testutil.NewProc(t)
 	defer proc.Free()
 	expr := query.GetQuery().Nodes[len(query.GetQuery().Nodes)-1].ProjectList[0]
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 	require.NoError(t, err)
@@ -886,21 +825,18 @@ func TestOrdinaryTimeZeroFractionalLiteral(t *testing.T) {
 }
 
 func TestPreparedTimeArithmeticOrdinaryLiteralControl(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[0].Typ = planpb.Type{
 		Id: int32(types.T_time), Width: 6, Scale: 3,
 	}
-	_, err := runOneStmt(mock, t, "select n_nationkey * 10 from nation")
-	require.NoError(t, err)
+	mustPlan(t, mock, "select n_nationkey * 10 from nation")
 }
 
 func TestTimeArithmeticDecimalResultFSPIsCapped(t *testing.T) {
 	for _, name := range []string{"addtime", "subtime"} {
 		for _, precision := range []string{"decimal(10,7)", "decimal(30,18)"} {
 			t.Run(name+"/"+precision, func(t *testing.T) {
-				query, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-					"select "+name+"(time '00:00:00', cast(0.0000005 as "+precision+"))")
-				require.NoError(t, err)
+				query := mustPlanSQL(t, "select "+name+"(time '00:00:00', cast(0.0000005 as "+precision+"))")
 				call := findPlanFunctionExpr(query, name)
 				require.NotNil(t, call)
 				require.Equal(t, int32(6), call.Typ.Scale)

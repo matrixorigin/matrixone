@@ -31,8 +31,7 @@ func TestThresholdMembershipRequiresExistenceAndExactBound(t *testing.T) {
 			declared := &pb.TableDef{Cols: cols, Pkey: &pb.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName, Names: []string{"device", "seq"}}}
 			ref := func(rel, col int32) *pb.Expr { return GetColExpr(key, rel, col) }
 			bind := func(name string, args ...*pb.Expr) *pb.Expr {
-				f, e := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-				require.NoError(t, e)
+				f := mustBindFunction(t, context.Background(), name, args)
 				return f
 			}
 			fact := &pb.Node{NodeType: pb.Node_TABLE_SCAN, ObjRef: &pb.ObjectRef{SchemaName: "s"}, TableDef: declared, ProjectList: []*pb.Expr{ref(0, 0), ref(0, 2)}}

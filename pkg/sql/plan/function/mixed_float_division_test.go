@@ -33,8 +33,7 @@ func TestMixedFloatDivisionBinding(t *testing.T) {
 				if op == "/" {
 					wantArgs, wantResult = []types.Type{d, d}, types.T_float64
 				}
-				resolved, err := GetFunctionByName(t.Context(), op, pair)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, t.Context(), op, pair)
 				speculative, ok := GetFunctionByNameWithoutError(op, pair)
 				require.True(t, ok)
 				for _, got := range []FuncGetResult{resolved, speculative} {
@@ -58,8 +57,7 @@ func TestLowPrecisionDivWithDouble(t *testing.T) {
 	for _, oid := range lowPrecFloatOids {
 		d, f := types.T_float64.ToType(), types.T_float32.ToType()
 		for _, args := range [][]types.Type{{oid.ToType(), d}, {d, oid.ToType()}} {
-			div, err := GetFunctionByName(t.Context(), "div", args)
-			require.NoError(t, err)
+			div := mustResolveFunction(t, t.Context(), "div", args)
 			targets, cast := div.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
 			if args[0].Oid == oid {
@@ -67,8 +65,7 @@ func TestLowPrecisionDivWithDouble(t *testing.T) {
 			} else {
 				require.Equal(t, []types.Type{d, f}, targets)
 			}
-			slash, err := GetFunctionByName(t.Context(), "/", args)
-			require.NoError(t, err)
+			slash := mustResolveFunction(t, t.Context(), "/", args)
 			targets, cast = slash.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
 			require.Equal(t, []types.Type{d, d}, targets)

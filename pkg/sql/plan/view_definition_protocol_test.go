@@ -63,7 +63,7 @@ func TestViewDefinitionFunctionsPersistAndEnforceProtocol(t *testing.T) {
 		runtime.SetGlobalVariables(
 			moruntime.PersistedExpressionProtocolAuthoringFloor, authoringFloor)
 		ctx := &rootSQLCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             rootSQL,
 		}
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
@@ -110,7 +110,7 @@ func TestViewDefinitionFunctionsPersistAndEnforceProtocol(t *testing.T) {
 		runtime.SetGlobalVariables(moruntime.PersistedExpressionProtocolFloor, readFloor)
 		runtime.SetGlobalVariables(
 			moruntime.PersistedExpressionProtocolAuthoringFloor, int64(defines.MORPCVersion126))
-		bindCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		bindCtx := newTestCompiler(t, false)
 		builder := NewQueryBuilder(planpb.Query_SELECT, bindCtx, true, false)
 		_, err := builder.bindView(
 			NewBindContext(builder, nil),
@@ -219,7 +219,7 @@ func TestViewDefinitionProtocolSurvivesConstantFolding(t *testing.T) {
 		runtime.SetGlobalVariables(
 			moruntime.PersistedExpressionProtocolAuthoringFloor, authoringFloor)
 		ctx := &rootSQLCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             rootSQL,
 		}
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
@@ -234,22 +234,13 @@ func TestViewDefinitionProtocolSurvivesConstantFolding(t *testing.T) {
 		return built.GetDdl().GetCreateView().GetTableDef(), nil
 	}
 
-	cases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "between",
-			sql:  `create view v_view_definition_between as select 5 between length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) and 10 as folded`,
-		},
-		{
-			name: "arithmetic",
-			sql:  `create view v_view_definition_arithmetic as select length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) + 1 as folded`,
-		},
-		{
-			name: "cast",
-			sql:  `create view v_view_definition_cast as select cast(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}') as char) as folded`,
-		},
+	cases := []namedSQL{
+		{"between",
+			`create view v_view_definition_between as select 5 between length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) and 10 as folded`},
+		{"arithmetic",
+			`create view v_view_definition_arithmetic as select length(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}')) + 1 as folded`},
+		{"cast",
+			`create view v_view_definition_cast as select cast(mo_view_check_option('{"Stmt":"CREATE VIEW old AS SELECT 1"}') as char) as folded`},
 	}
 
 	for _, test := range cases {

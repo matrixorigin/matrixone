@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/stretchr/testify/require"
 
@@ -1309,7 +1310,7 @@ func TestCloneSQLUdfPreservesPowerDefinition(t *testing.T) {
 			require.Contains(t, text, "`tpch`.`nation`")
 
 			compiler := &clonedPowerUdfCompiler{
-				MockCompilerContext: sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t)),
+				MockCompilerContext: sqlplan.NewMockCompilerContext(true, testutil.NewPlanProcess(t)),
 				definition:          function.Udf{Body: text, Language: "sql", LegacyPower: !current},
 			}
 			const call = "select cloned_pow(cast(? as double))"
@@ -1383,7 +1384,7 @@ func TestCloneScalarSQLUdfRemapsPowerSubquery(t *testing.T) {
 
 			mode := sqlMode
 			compiler := &clonedPowerUdfCompiler{
-				MockCompilerContext: sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t)),
+				MockCompilerContext: sqlplan.NewMockCompilerContext(true, testutil.NewPlanProcess(t)),
 				definition:          function.Udf{Body: text, Language: "sql", LegacyPower: legacy, SQLMode: &mode},
 			}
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select cloned_pow(cast(? as signed))", 1)

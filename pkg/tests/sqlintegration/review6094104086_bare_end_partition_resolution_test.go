@@ -16,13 +16,13 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,14 +37,11 @@ func TestReview6094BareEndPartitionNamedResolution(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rootCtx, rootCancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rootCancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6094_part_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port)
-		setupDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		setupDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer setupDB.Close()
-		_, err = setupDB.ExecContext(rootCtx, "create database if not exists r6094_part_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create database if not exists r6094_part_db")
 		// Bounded, error-surfacing cleanup is registered right after the
 		// database exists, so a later stall cannot leave teardown waiting
 		// on an unbounded deadline; setup uses the pooled database handle -
@@ -53,11 +50,9 @@ func TestReview6094BareEndPartitionNamedResolution(t *testing.T) {
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6094_part_db")
 
 		execStmt := func(stmt string, why string) {
-			pdb, pdbErr := sql.Open("mysql", dsn)
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, dsn)
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
 			defer pcancel()
@@ -65,11 +60,9 @@ func TestReview6094BareEndPartitionNamedResolution(t *testing.T) {
 			require.NoErrorf(t, execErr, "%s must execute: %s", why, stmt)
 		}
 		countIs := func(stmt string, want int, why string) {
-			pdb, pdbErr := sql.Open("mysql", dsn)
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, dsn)
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
 			defer pcancel()

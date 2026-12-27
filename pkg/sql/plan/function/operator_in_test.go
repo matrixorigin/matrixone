@@ -233,12 +233,9 @@ func TestOperatorBitInAndNotInUseUnsignedThreeValuedLogic(t *testing.T) {
 				{name: "not_in", values: test.notValues, nulls: test.notNulls},
 			} {
 				func() {
-					resolved, err := GetFunctionByName(
-						proc.Ctx,
+					resolved := mustResolveFunction(t, proc.Ctx,
 						registered.name,
-						[]types.Type{bitType, bitType},
-					)
-					require.NoError(t, err, registered.name)
+						[]types.Type{bitType, bitType})
 					_, shouldCast := resolved.ShouldDoImplicitTypeCast()
 					require.False(t, shouldCast, registered.name)
 

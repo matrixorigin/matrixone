@@ -75,7 +75,7 @@ func TestDependentIcebergInsert(t *testing.T) {
 			stmts, err := mysql.Parse(proc.Ctx, "SELECT (SELECT (SELECT n.N_NATIONKEY)) FROM NATION n", 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			optimizer := plan2.NewMockOptimizer(true, proc)
+			optimizer := plan2.NewMockOptimizer(proc)
 			bound, err := plan2.BuildPlan(optimizer.CurrentContext(), stmts[0], false, nil)
 			require.NoError(t, err)
 			q := bound.GetQuery()

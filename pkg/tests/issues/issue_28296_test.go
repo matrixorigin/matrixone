@@ -31,16 +31,13 @@ func TestIssue28296CorrelatedPaginationForms(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
@@ -162,8 +159,7 @@ INSERT INTO i VALUES (10,1,5),(11,1,NULL),(12,2,8),(13,2,10),(14,4,NULL);
 
 func execIssue28296(t *testing.T, ctx context.Context, conn *sql.Conn, stmt string) {
 	t.Helper()
-	_, err := conn.ExecContext(ctx, stmt)
-	require.NoError(t, err, stmt)
+	testutils.RequireExec(t, ctx, conn, stmt)
 }
 
 func queryIssue28296(ctx context.Context, conn *sql.Conn, t *testing.T, stmt string) []string {

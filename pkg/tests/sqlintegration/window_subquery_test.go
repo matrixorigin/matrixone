@@ -17,12 +17,12 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,14 +30,12 @@ func TestWindowScalarSubqueryInputs(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists window_subquery_inputs")
-		exec := func(s string) { t.Helper(); execSQLRequire(t, ctx, db, s) }
+		exec := func(s string) { t.Helper(); testutils.RequireExec(t, ctx, db, s) }
 		exec("drop database if exists window_subquery_inputs")
 		exec("create database window_subquery_inputs")
 		exec("use window_subquery_inputs")
@@ -145,8 +143,7 @@ func TestWindowScalarSubqueryInputs(t *testing.T) {
 			})
 		}
 		// Prepared reuse keeps the producer's values per execution, not per plan.
-		stmt, err := db.PrepareContext(ctx, "select count(*),coalesce(sum(rn),0) from (select row_number() over(order by (select 1)) rn from src where id>?) w")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "select count(*),coalesce(sum(rn),0) from (select row_number() over(order by (select 1)) rn from src where id>?) w")
 		defer stmt.Close()
 		for _, tc := range []struct{ min, count, sum int }{{0, 3, 6}, {1, 1, 1}, {2, 0, 0}, {0, 3, 6}} {
 			var n, sum int

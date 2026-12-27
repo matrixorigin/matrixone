@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/buffer"
@@ -38,10 +38,8 @@ func TestMixedSnapshotBinaryPrepare(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -56,8 +54,7 @@ func TestMixedSnapshotBinaryPrepare(t *testing.T) {
 				"drop snapshot if exists " + s1,
 				"drop database if exists " + database,
 			} {
-				_, err := conn.ExecContext(cleanup, query)
-				require.NoError(t, err, query)
+				testutils.RequireExec(t, cleanup, conn, query)
 			}
 		}()
 		for _, query := range []string{
@@ -81,8 +78,7 @@ func TestMixedSnapshotBinaryPrepare(t *testing.T) {
 			"create snapshot " + s2 + " for account sys",
 			"update t set x=3",
 		} {
-			_, err = conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		for _, tc := range []struct {
 			name, query string
@@ -97,8 +93,7 @@ func TestMixedSnapshotBinaryPrepare(t *testing.T) {
 				require.NoError(t, conn.QueryRowContext(ctx, tc.query).Scan(&actual[0], &actual[1]))
 				require.Equal(t, tc.want, actual, "COM_QUERY")
 				// 显式 PrepareContext 使用真正的 COM_STMT_PREPARE，而非客户端插值。
-				stmt, err := conn.PrepareContext(ctx, tc.query)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, tc.query)
 				defer stmt.Close()
 				for execution := 0; execution < 2; execution++ {
 					require.NoError(t, stmt.QueryRowContext(ctx).Scan(&actual[0], &actual[1]))
@@ -110,8 +105,7 @@ func TestMixedSnapshotBinaryPrepare(t *testing.T) {
 			})
 		}
 		t.Run("remote-pipeline", func(t *testing.T) {
-			peer, err := cluster.GetCNService(1)
-			require.NoError(t, err)
+			peer := testutils.RequireCN(t, cluster, 1)
 			coordinator := cn.RawService().(cnservice.Service)
 			peerID := peer.RawService().(cnservice.Service).ID()
 			// SQL ready 不代表另一 CN 已进入协调者的 query worker 集合。
@@ -176,10 +170,8 @@ func TestMixedSnapshotBinaryPrepare(t *testing.T) {
 		})
 		// 从另一个 CN 的前端重开相同历史关系，不能继承协调者的单槽快照。
 		t.Run("peer-coordinator", func(t *testing.T) {
-			peer, err := cluster.GetCNService(1)
-			require.NoError(t, err)
-			peerDB, err := sql.Open("mysql", issue27487DSN(peer.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			peer := testutils.RequireCN(t, cluster, 1)
+			peerDB := testutils.OpenMySQL(t, issue27487DSN(peer.GetServiceConfig().CN.Frontend.Port))
 			defer peerDB.Close()
 			query := fmt.Sprintf("select a.x,b.x from %s.t{snapshot='%s'} a cross join %s.t{snapshot='%s'} b", database, s1, database, s2)
 			var actual [2]int

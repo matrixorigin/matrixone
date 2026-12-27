@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,11 +36,9 @@ func TestSingleJoinPushdownPreservesCardinalityErrorScope(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const database = "single_join_cardinality_scope"
@@ -50,23 +48,23 @@ func TestSingleJoinPushdownPreservesCardinalityErrorScope(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+database)
-		execSQLRequire(t, ctx, db, "use "+database)
-		execSQLRequire(t, ctx, db, "create table outer_rows (id int)")
-		execSQLRequire(t, ctx, db, "create table eliminating_rows (id int)")
-		execSQLRequire(t, ctx, db, "create table matching_rows (id int)")
-		execSQLRequire(t, ctx, db, "create table scalar_rows (id int)")
-		execSQLRequire(t, ctx, db, "create table scalar_empty (id int)")
-		execSQLRequire(t, ctx, db, "create table scalar_null (id int)")
-		execSQLRequire(t, ctx, db, "create table scalar_no_match (id int)")
-		execSQLRequire(t, ctx, db, "create table fallible_rows (id int, payload varchar(20))")
-		execSQLRequire(t, ctx, db, "insert into outer_rows values (1)")
-		execSQLRequire(t, ctx, db, "insert into eliminating_rows values (2)")
-		execSQLRequire(t, ctx, db, "insert into matching_rows values (1)")
-		execSQLRequire(t, ctx, db, "insert into scalar_rows values (1), (2)")
-		execSQLRequire(t, ctx, db, "insert into scalar_null values (null)")
-		execSQLRequire(t, ctx, db, "insert into scalar_no_match values (2)")
-		execSQLRequire(t, ctx, db, "insert into fallible_rows values (1, 'bad')")
+		testutils.RequireExec(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "use "+database)
+		testutils.RequireExec(t, ctx, db, "create table outer_rows (id int)")
+		testutils.RequireExec(t, ctx, db, "create table eliminating_rows (id int)")
+		testutils.RequireExec(t, ctx, db, "create table matching_rows (id int)")
+		testutils.RequireExec(t, ctx, db, "create table scalar_rows (id int)")
+		testutils.RequireExec(t, ctx, db, "create table scalar_empty (id int)")
+		testutils.RequireExec(t, ctx, db, "create table scalar_null (id int)")
+		testutils.RequireExec(t, ctx, db, "create table scalar_no_match (id int)")
+		testutils.RequireExec(t, ctx, db, "create table fallible_rows (id int, payload varchar(20))")
+		testutils.RequireExec(t, ctx, db, "insert into outer_rows values (1)")
+		testutils.RequireExec(t, ctx, db, "insert into eliminating_rows values (2)")
+		testutils.RequireExec(t, ctx, db, "insert into matching_rows values (1)")
+		testutils.RequireExec(t, ctx, db, "insert into scalar_rows values (1), (2)")
+		testutils.RequireExec(t, ctx, db, "insert into scalar_null values (null)")
+		testutils.RequireExec(t, ctx, db, "insert into scalar_no_match values (2)")
+		testutils.RequireExec(t, ctx, db, "insert into fallible_rows values (1, 'bad')")
 
 		emptyQueries := []struct {
 			name  string

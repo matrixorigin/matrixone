@@ -38,9 +38,7 @@ func requireJSONNumericAggregateBindingForColumn(
 	t *testing.T, name string, column *planpb.Expr,
 ) *planpb.Expr {
 	t.Helper()
-	expr, err := BindFuncExprImplByPlanExpr(
-		context.Background(), name, []*planpb.Expr{column})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{column})
 	require.Equal(t, int32(types.T_float64), expr.Typ.Id)
 	require.NotNil(t, expr.GetF())
 	require.Len(t, expr.GetF().Args, 1)
@@ -73,9 +71,7 @@ func TestJSONNumericAggregateBindingUsesDoubleDomain(t *testing.T) {
 func TestJSONNumericAggregateCastDoesNotInheritJSONNotNull(t *testing.T) {
 	for _, name := range []string{"sum", "avg"} {
 		t.Run(name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(
-				context.Background(), name, []*planpb.Expr{jsonNumericAggregateNotNullPlanColumn()})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{jsonNumericAggregateNotNullPlanColumn()})
 			require.Len(t, expr.GetF().Args, 1)
 			cast := expr.GetF().Args[0]
 			require.True(t, isCastOverload(cast, 0))
@@ -122,8 +118,7 @@ func TestNumericAggregateBindingPreservesExistingDomains(t *testing.T) {
 		"sum", "avg", "var_pop", "var_samp", "stddev_pop", "stddev_samp",
 	} {
 		t.Run(name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{int64Column()})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, name, []*planpb.Expr{int64Column()})
 			require.Len(t, expr.GetF().Args, 1)
 			require.Equal(t, int32(types.T_int64), expr.GetF().Args[0].Typ.Id)
 			require.False(t, isCastOverload(expr.GetF().Args[0], 0))
@@ -213,14 +208,12 @@ func TestJSONNumericAggregateWindowUsesDoubleDomain(t *testing.T) {
 		"variance", "std", "stddev",
 	} {
 		t.Run(name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := DeepCopyTableDef(optimizer.ctxt.tables["nation"], true)
 			table.Cols[1].Typ = planpb.Type{Id: int32(types.T_json)}
 			optimizer.ctxt.tables["nation"] = table
 
-			logicPlan, err := runOneStmt(optimizer, t,
-				"select "+name+"(n_name) over (partition by n_regionkey order by n_nationkey rows between unbounded preceding and current row) from nation")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, optimizer, "select "+name+"(n_name) over (partition by n_regionkey order by n_nationkey rows between unbounded preceding and current row) from nation")
 			var found bool
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_WINDOW {
@@ -256,12 +249,11 @@ func TestJSONNumericAggregateWindowUsesDoubleDomain(t *testing.T) {
 func TestJSONNumericAggregateSQLAliases(t *testing.T) {
 	for _, name := range []string{"var_pop", "variance", "stddev_pop", "std", "stddev"} {
 		t.Run(name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := DeepCopyTableDef(optimizer.ctxt.tables["nation"], true)
 			table.Cols[1].Typ = planpb.Type{Id: int32(types.T_json)}
 			optimizer.ctxt.tables["nation"] = table
-			logicPlan, err := runOneStmt(optimizer, t, "select "+name+"(n_name) from nation")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, optimizer, "select "+name+"(n_name) from nation")
 			found := false
 			for _, node := range logicPlan.GetQuery().Nodes {
 				for _, agg := range node.AggList {

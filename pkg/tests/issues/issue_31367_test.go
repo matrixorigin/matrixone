@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,8 +45,7 @@ const (
 // the session being tested and break the ownership this test relies on.
 func issue31367Session(t *testing.T, ctx context.Context, db *sql.DB) *sql.Conn {
 	t.Helper()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	t.Cleanup(func() { conn.Close() })
 	return conn
 }
@@ -168,24 +168,19 @@ func TestIssue31367ShowTableStatusHidesSessionTemporaryRows(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port)
-		ownerPool, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		ownerPool := testutils.OpenMySQL(t, dsn)
 		defer ownerPool.Close()
-		otherPool, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		otherPool := testutils.OpenMySQL(t, dsn)
 		defer otherPool.Close()
 		owner := issue31367Session(t, ctx, ownerPool)
 		other := issue31367Session(t, ctx, otherPool)
-		_, err = owner.ExecContext(ctx, "set role moadmin")
+		testutils.RequireExec(t, ctx, owner, "set role moadmin")
+		_, err := other.ExecContext(ctx, "set role moadmin")
 		require.NoError(t, err)
-		_, err = other.ExecContext(ctx, "set role moadmin")
-		require.NoError(t, err)
-		_, err = owner.ExecContext(ctx, "drop database if exists `"+issue31367DB+"`")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, owner, "drop database if exists `"+issue31367DB+"`")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cleanupCancel()
@@ -193,8 +188,7 @@ func TestIssue31367ShowTableStatusHidesSessionTemporaryRows(t *testing.T) {
 		}()
 
 		exec := func(sqlText string) {
-			_, err := owner.ExecContext(ctx, sqlText)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, owner, sqlText)
 		}
 		exec("create database `" + issue31367DB + "`")
 		exec("create table `" + issue31367DB + "`.`tp1`(id int primary key)")

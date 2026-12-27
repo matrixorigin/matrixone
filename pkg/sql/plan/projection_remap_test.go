@@ -29,7 +29,7 @@ func projectionRemapFixture(
 	t testing.TB, kind pb.Node_NodeType, inputWidth int, slots ...int32,
 ) (*QueryBuilder, *pb.Node, map[[2]int32]int) {
 	t.Helper()
-	b := NewQueryBuilder(pb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	b := NewQueryBuilder(pb.Query_SELECT, newTestCompiler(t, true), false, false)
 	child := &pb.Node{NodeType: pb.Node_PROJECT, Children: []int32{0}, BindingTags: []int32{10}}
 	for i := range inputWidth {
 		typ := pb.Type{Id: int32(types.T_int64), NotNullable: i%2 == 0}

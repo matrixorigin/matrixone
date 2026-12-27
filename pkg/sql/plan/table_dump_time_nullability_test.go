@@ -34,15 +34,14 @@ import (
 // deliberately keeps fraction-free to avoid preexisting precision rebind
 // differences of the column-referencing form.
 func TestTableDumpTimeStringNullabilityEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["gtime"] = &plan.TableDef{Name: "gtime"}
 	const ddl = "create table gtime(a varchar(25) not null,g time(0) generated always as (time(a)) stored)"
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	build := func(ctx context.Context) *plan.TableDef {
-		built, err := BuildPlan(tableDumpBindContext{CompilerContext: compiler, ctx: ctx, increment: 4}, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, tableDumpBindContext{CompilerContext: compiler, ctx: ctx, increment: 4}, stmt)
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}
 	generated := func(def *plan.TableDef) *plan.Expr {
@@ -55,39 +54,35 @@ func TestTableDumpTimeStringNullabilityEra(t *testing.T) {
 
 	// The production dump flow re-verifies the current catalog def against
 	// itself through the current binding era.
-	_, err = AnalyzeTableDumpBindings(compiler, current, current)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, current, current)
 }
 
 // TestTableDumpTimeLiteralNullabilityEra covers the exact released shape from
 // review 5688430687: the fraction-free TIME('12:00:00') generated expression
 // that the 9ebefa5bc1 catalog persisted with NOT NULL metadata.
 func TestTableDumpTimeLiteralNullabilityEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["ltime"] = &plan.TableDef{Name: "ltime"}
 	const ddl = "create table ltime(g time(0) generated always as (time('12:00:00')) stored)"
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	bind := func() *plan.TableDef {
-		built, err := BuildPlan(tableDumpBindContext{CompilerContext: compiler, ctx: compiler.GetContext(), increment: 4}, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, tableDumpBindContext{CompilerContext: compiler, ctx: compiler.GetContext(), increment: 4}, stmt)
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}
 	literal := bind()
 	gen := literal.Cols[0].GetGeneratedCol().GetExpr()
 	require.NotNil(t, gen.GetF(), "catalog generated expressions keep the bound function node")
 	require.False(t, gen.Typ.NotNullable)
-	_, err = AnalyzeTableDumpBindings(compiler, literal, literal)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, literal, literal)
 
 	// An old persisted catalog shipped this function node with the pre-8dd
 	// NOT NULL metadata. The dump consumer must re-bind it through the
 	// historical era instead of rejecting a legitimate generated expression.
 	persisted := proto.Clone(literal).(*plan.TableDef)
 	persisted.Cols[0].GetGeneratedCol().GetExpr().Typ.NotNullable = true
-	_, err = AnalyzeTableDumpBindings(compiler, persisted, persisted)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, persisted, persisted)
 
 	// Exact-tree comparison still rejects forged mixed metadata: a stored
 	// tree whose argument nullability no binding era ever produced.
@@ -105,14 +100,12 @@ func TestTableDumpTimeLiteralNullabilityEra(t *testing.T) {
 // pre-8dd era reproduces that mixed tree; the dump consumer must re-verify it
 // through an independent intermediate era.
 func TestTableDumpTimeIntermediateEraCombined(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["ck"] = &plan.TableDef{Name: "ck"}
 	const ddl = "create table ck(a int,check(time('12:00:00') is not null and date('2024-01-01') is not null))"
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), ddl)
 	defer stmt.Free()
-	built, err := BuildPlan(tableDumpBindContext{CompilerContext: compiler, ctx: compiler.GetContext(), increment: 4}, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, tableDumpBindContext{CompilerContext: compiler, ctx: compiler.GetContext(), increment: 4}, stmt)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotEmpty(t, def.Checks)
 
@@ -143,28 +136,25 @@ func TestTableDumpTimeIntermediateEraCombined(t *testing.T) {
 	// synthesis contract.
 	require.False(t, timeNode.Typ.NotNullable)
 	require.False(t, dateNode.Typ.NotNullable)
-	_, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 
 	// The post-8dd published tree kept the TIME node NOT NULL while the
 	// DATE conversion was already nullable.
 	stored := proto.Clone(def).(*plan.TableDef)
 	find(stored.Checks[0].Check, function.TIME).Typ.NotNullable = true
-	_, err = AnalyzeTableDumpBindings(compiler, stored, stored)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, stored, stored)
 
 	// The pre-8dd published tree kept both nodes NOT NULL.
 	oldest := proto.Clone(def).(*plan.TableDef)
 	find(oldest.Checks[0].Check, function.TIME).Typ.NotNullable = true
 	find(oldest.Checks[0].Check, function.DATE).Typ.NotNullable = true
-	_, err = AnalyzeTableDumpBindings(compiler, oldest, oldest)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, oldest, oldest)
 
 	// Forged mixed metadata stays rejected: a stored argument nullability
 	// that no binding era ever produced.
 	forged := proto.Clone(stored).(*plan.TableDef)
 	forgedArg := find(forged.Checks[0].Check, function.TIME).GetF().Args[0]
 	forgedArg.Typ.NotNullable = !forgedArg.Typ.NotNullable
-	_, err = AnalyzeTableDumpBindings(compiler, forged, forged)
+	_, err := AnalyzeTableDumpBindings(compiler, forged, forged)
 	require.ErrorContains(t, err, "table dump cannot verify bound")
 }

@@ -47,8 +47,7 @@ func TestIsUnrestrictedDelete(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
 			defer stmt.Free()
 			deleteStmt, ok := stmt.(*tree.Delete)
 			require.True(t, ok)
@@ -86,7 +85,7 @@ func TestDeleteCTETargetScope(t *testing.T) {
 				route = "legacy/"
 			}
 			t.Run(route+tc.name, func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
@@ -369,12 +368,7 @@ func TestNormalizeDeleteOldValueProjectionAcceptsRawScan(t *testing.T) {
 }
 
 func TestIrregularIndexDeleteJoinIsRowScoped(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(true, newPlanTestProcess(t)),
-		t,
-		"delete d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "delete d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -414,7 +408,7 @@ func TestIrregularIndexDeleteJoinIsRowScoped(t *testing.T) {
 }
 
 func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := &updateIndexBuildTestContext{
 		MockCompilerContext: &mock.ctxt,
 		statsCache:          NewStatsCache(),
@@ -433,12 +427,10 @@ func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
 		ctx.statsByID[table.TblId] = stats
 		ctx.statsCache.Set(table.TblId, stats)
 	}
-	stmt, err := mysql.ParseOne(t.Context(),
-		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(),
+		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 	t.Cleanup(stmt.Free)
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 
@@ -460,7 +452,7 @@ func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
 }
 
 func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	dept := mock.ctxt.tables["dept"]
 	for _, col := range dept.Cols {
 		if col.Name == "dname" {
@@ -474,12 +466,7 @@ func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
 		}
 	}
 
-	logicPlan, err := runOneStmt(
-		mock,
-		t,
-		"delete s,d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "delete s,d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 
 	query := logicPlan.GetQuery()
 	var enumExpr, setExpr *planpb.Expr
@@ -533,7 +520,7 @@ func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
 }
 
 func TestLegacyDeleteRejectsUnmaintainedSyncIrregularIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, idx := range mock.ctxt.tables["docs_ft"].Indexes {
 		if !catalog.IsRegularIndexAlgo(idx.IndexAlgo) {
 			idx.IndexAlgo = "unknown_algo"

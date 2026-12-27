@@ -20,12 +20,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
 )
 
 func TestShowEventsWireMetadata(t *testing.T) {
-	base := plan.NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := plan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	ddl, err := mysql.ParseOne(t.Context(), sysview.InformationSchemaEventsDDL, 1)
 	require.NoError(t, err)
 	defer ddl.Free()

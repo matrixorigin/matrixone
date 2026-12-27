@@ -26,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -41,7 +40,7 @@ func TestMigrationFallbackPeerDisconnectMonitor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server, client := tcpConnectionPair(t)
 			t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			routine := NewRoutine(context.Background(), ses.GetResponser().MysqlRrWr(), getPu("").SV)
 			routine.setSession(ses)
 			conn := &Conn{id: 34317, conn: server, remoteAddr: "loopback", livenessProbe: newSocketLivenessProbe(server)}

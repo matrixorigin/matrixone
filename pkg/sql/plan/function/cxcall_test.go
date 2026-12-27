@@ -39,8 +39,7 @@ type boundOp struct {
 
 func bindOp(t *testing.T, name string, args []types.Type) boundOp {
 	t.Helper()
-	bound, err := GetFunctionByName(context.Background(), name, args)
-	require.NoError(t, err)
+	bound := mustResolveFunction(t, context.Background(), name, args)
 	ov, err := GetFunctionById(context.Background(), bound.GetEncodedOverloadID())
 	require.NoError(t, err)
 	op := boundOp{ret: bound.GetReturnType()}

@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -272,8 +270,7 @@ func TestFullTextProjectedMatchStopsAtDerivedPagination(t *testing.T) {
 			}
 			cc.tables["ft"], cc.objects["ft"] = def, &planpb.ObjectRef{SchemaName: "test", ObjName: "ft"}
 			cc.tables["base"], cc.objects["base"] = makeFullTextJoinTestTableDef("base", false), &planpb.ObjectRef{SchemaName: "test", ObjName: "base"}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, q.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), q.sql)
 			p, err := BuildPlan(cc, stmt, false, nil)
 			stmt.Free()
 			require.NoError(t, err)

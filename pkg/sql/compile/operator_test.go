@@ -788,7 +788,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 		{name: "discrete descending", fn: plan2.NamePercentileDisc, desc: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			direction := ""
 			if tc.desc {
 				direction = " desc"
@@ -831,7 +831,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 }
 
 func TestConstructAggregateConfigApproxPercentileNormalizesStaticCast(t *testing.T) {
-	ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	stmt, err := parsers.ParseOne(
 		context.Background(), dialect.MYSQL,
 		"select approx_percentile(0.5) within group (order by n_nationkey) from nation", 1)

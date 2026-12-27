@@ -26,7 +26,7 @@ import (
 // only group by that reads a Sink Scan, with that scan.
 func sinkScanGroupBy(t *testing.T, sql string) (group, scan *planpb.Node) {
 	t.Helper()
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	cache := NewStatsCache()
 	cache.Set(mock.tables["partsupp"].TblId, &statsinfo.StatsInfo{
 		TableCnt: 80_000_000,

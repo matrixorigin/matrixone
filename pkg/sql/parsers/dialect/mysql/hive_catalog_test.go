@@ -33,11 +33,9 @@ func TestHiveCatalogSQL(t *testing.T) {
 		"select hive from hive",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), sql)
 			text := tree.String(stmt, dialect.MYSQL)
-			next, err := ParseOne(t.Context(), text, 1)
-			require.NoError(t, err, text)
+			next := mustParseStatement(t, t.Context(), text)
 			require.Equal(t, text, tree.String(next, dialect.MYSQL))
 			if s, ok := stmt.(*tree.CreateTable); ok {
 				require.Equal(t, &tree.HiveTableRef{Catalog: "wh", Database: "sales", Table: "orders"}, s.Param.HiveTable)

@@ -107,7 +107,7 @@ func TestPromoteRuneArguments(t *testing.T) {
 // that have no RuneX kernel on the CHAR / VARCHAR text, and a comparison with
 // a number on the string.
 func TestRuneFunctionsBindAsStrings(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"select c1 + c3 from runes",
 		"select c1 & 1 from runes",
@@ -119,11 +119,9 @@ func TestRuneFunctionsBindAsStrings(t *testing.T) {
 		"select r_id from runes where c1 = 1",
 		"select * from runes cross apply unnest(runes.c3, '$') u",
 	} {
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustPlan(t, mock, sql)
 	}
-	p, err := runOneStmt(mock, t, "select r_id from runes where c1 = 1")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select r_id from runes where c1 = 1")
 	_, args := funcArgs(t, scanFilters(t, p, "runes")[0])
 	for _, a := range args {
 		require.False(t, types.T(a.Typ.Id).IsRune(), a.String())
@@ -143,9 +141,8 @@ func TestRuneCharDomainKey(t *testing.T) {
 	_, changed = sqlEqualStringLiteral(varTyp, lit)
 	require.False(t, changed)
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	p, err := runOneStmt(mock, t, "select r_id from runes where c1 = 'a' and c1 = 'a '")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	p := mustPlan(t, mock, "select r_id from runes where c1 = 'a' and c1 = 'a '")
 	for _, f := range scanFilters(t, p, "runes") {
 		require.Nil(t, f.GetLit(), "the conjunction must not fold to a constant: %s", f)
 	}

@@ -21,20 +21,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func groupedMeasureTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(newPlanTestProcess(t)), false, false)
+	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(testutil.NewPlanProcess(t)), false, false)
 	k := plan.Type{Id: int32(types.T_int32), NotNullable: true}
 	v := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	label := plan.Type{Id: int32(types.T_varchar), Width: 20}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		e, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, b.GetContext(), name, args)
 		return e
 	}
 	facts := make([]*plan.Node, 0, 2)
@@ -171,7 +170,7 @@ func TestGroupedMeasureReuseRejectsDifferentBagsAndMultiplicity(t *testing.T) {
 
 func TestGroupedMeasureSQLReachability(t *testing.T) {
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for _, name := range []string{"customer", "orders", "lineitem"} {
 		table := ctx.tables[name]
@@ -194,11 +193,9 @@ func TestGroupedMeasureSQLReachability(t *testing.T) {
 		and c_custkey=o_custkey and o_orderkey=l_orderkey
 		group by c_name,c_custkey,o_orderkey,o_orderdate,o_totalprice
 		order by o_totalprice desc,o_orderdate limit 100`
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	t.Cleanup(stmt.Free)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	query := p.GetQuery()
 	seen := make(map[int32]bool)
 	facts := 0

@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -68,8 +67,7 @@ func TestLegacyFloatStringRefinements(t *testing.T) {
 			expr, err := builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(execution.Cols[gpos].GeneratedCol.Expr), false)
 			require.NoError(t, err)
 			proc := compiler.GetProcess()
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			t.Cleanup(exec.Free)
 			bat := batch.NewWithSize(inputs)
 			t.Cleanup(func() { bat.Clean(proc.Mp()) })

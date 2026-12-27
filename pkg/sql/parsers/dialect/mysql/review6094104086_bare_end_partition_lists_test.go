@@ -88,8 +88,7 @@ func TestReview6094BareEndPartitionNameLists(t *testing.T) {
 	// share a substring with the table body.
 	partitionFragment := func(t *testing.T, sql string) string {
 		t.Helper()
-		stmt, perr := ParseOne(ctx, sql, 1)
-		require.NoError(t, perr)
+		stmt := mustParseStatement(t, ctx, sql)
 		part := stmt.(*tree.CreateTable).PartitionOption
 		require.NotNil(t, part, "the partitioned create must carry a PartitionBy")
 		fc := tree.NewFmtCtx(dialect.MYSQL)

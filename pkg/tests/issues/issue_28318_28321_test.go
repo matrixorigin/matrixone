@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -33,11 +32,9 @@ func TestIssues28318And28321CreateTableValidation(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
 		conn, err := db.Conn(ctx)
@@ -58,16 +55,16 @@ func TestIssues28318And28321CreateTableValidation(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, db, fmt.Sprintf("drop database if exists `%s`", targetDB))
 		}()
 
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", sourceDB))
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", targetDB))
-		mustExec(t, ctx, conn, fmt.Sprintf("create table `%s`.`parent_a` (id int primary key)", sourceDB))
-		mustExec(t, ctx, conn, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", sourceDB))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", targetDB))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table `%s`.`parent_a` (id int primary key)", sourceDB))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 			"create table `%s`.`child` (parent_id int, constraint fk_parent foreign key (parent_id) references `%s`.`parent_a` (id))",
 			sourceDB, sourceDB))
 
 		// #28318: the current database is unrelated to the fully-qualified LIKE source.
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", targetDB))
-		mustExec(t, ctx, conn, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", targetDB))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 			"create table `%s`.`child_copy` like `%s`.`child`", sourceDB, sourceDB))
 
 		var copiedTableName, copiedCreateSQL string
@@ -95,7 +92,7 @@ where db_name = ? and table_name = ? and constraint_name = 'fk_parent'`,
 		} {
 			tableName := "duplicate_column_case_" + tc.name
 			if tc.inTransaction {
-				mustExec(t, ctx, conn, "begin")
+				testutils.RequireExec(t, ctx, conn, "begin")
 			}
 			_, err = conn.ExecContext(ctx, fmt.Sprintf(
 				"create table `%s`.`%s` (`Id` int, `id` int)", targetDB, tableName))
@@ -104,7 +101,7 @@ where db_name = ? and table_name = ? and constraint_name = 'fk_parent'`,
 			require.ErrorAs(t, err, &mysqlErr)
 			require.Equal(t, uint16(1060), mysqlErr.Number)
 			if tc.inTransaction {
-				mustExec(t, ctx, conn, "rollback")
+				testutils.RequireExec(t, ctx, conn, "rollback")
 			}
 
 			var tableCount int

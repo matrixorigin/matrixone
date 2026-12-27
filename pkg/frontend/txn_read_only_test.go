@@ -18,7 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
@@ -113,9 +112,8 @@ func TestTransactionReadOnlyValueEnabled(t *testing.T) {
 }
 
 func TestResolveTxnReadOnlyAccessMode(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := context.Background()
 
 	mustBool := func(execCtx *ExecCtx) bool {
@@ -157,9 +155,8 @@ func TestResolveTxnReadOnlyAccessMode(t *testing.T) {
 }
 
 func TestStatementRequiresPersistentWriteAccess(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	stubUpdateSourceColumns(t)
 
@@ -271,9 +268,8 @@ func TestStatementRequiresPersistentWriteAccess(t *testing.T) {
 }
 
 func TestStatementRequiresPersistentWriteAccessTemporaryTables(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	stubUpdateSourceColumns(t)
 	// Session-local temporary aliases shadow any persistent table of the
@@ -357,7 +353,7 @@ func TestStatementRequiresPersistentWriteAccessTemporaryTables(t *testing.T) {
 }
 
 func TestDeleteReadOnlyClassificationReusesAST(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	stmt := parseSingleStatement(t, "delete otherdb.x from t as x")
 	defer stmt.Free()
@@ -384,9 +380,8 @@ func readOnlyGateExecCtx(ses FeSession, stmt tree.Statement, input *UserInput) *
 }
 
 func TestEnforceReadOnlyTxnAccessMode(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ctx := context.Background()
 	insert := parseSingleStatement(t, "insert into t values (1)")
@@ -445,9 +440,8 @@ func TestEnforceReadOnlyTxnAccessMode(t *testing.T) {
 }
 
 func TestUpdateOwnershipDeferral(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ses.AddTempTable("testdb", "tt", "temp_tt_real_name")
 
@@ -493,7 +487,7 @@ func TestUpdateOwnershipDeferral(t *testing.T) {
 }
 
 func TestUpdateReadOnlyOwnershipLookupLifetime(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ses.AddTempTable("testdb", "tt", "temp_tt")
 	stmt := parseSingleStatement(t, "update tt join t on tt.a=t.a set b=1,c=2")
@@ -543,9 +537,8 @@ func TestUpdateReadOnlyOwnershipLookupLifetime(t *testing.T) {
 }
 
 func TestEnforceReadOnlyTxnAccessModeBackSessionOrigin(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ctx := context.Background()
 	insert := parseSingleStatement(t, "insert into t values (1)")
@@ -597,9 +590,8 @@ func parseProcedureBody(t *testing.T, body string) []tree.Statement {
 }
 
 func TestCallerTxnReadOnly(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := context.Background()
 
 	// Back executions without a user origin are trusted maintenance work.
@@ -625,9 +617,8 @@ func TestCallerTxnReadOnly(t *testing.T) {
 }
 
 func TestEnforceReadOnlyOnProcedureBody(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ctx := context.Background()
 
@@ -688,9 +679,8 @@ func TestEnforceReadOnlyOnProcedureBody(t *testing.T) {
 }
 
 func TestReadOnlyGateRemapEffectiveDatabase(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("r7_src")
 	ctx := context.Background()
 
@@ -760,9 +750,8 @@ func TestReadOnlyGateRemapEffectiveDatabase(t *testing.T) {
 }
 
 func TestSequenceMutationClassification(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ctx := context.Background()
 
@@ -830,9 +819,8 @@ func TestSequenceMutationClassification(t *testing.T) {
 }
 
 func TestReadOnlyGateStampsProcessAccessMode(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ctx := context.Background()
 	sel := parseSingleStatement(t, "select a from t")
@@ -873,9 +861,8 @@ func TestDeleteReadOnlyMissingSourceDisposition(t *testing.T) {
 }
 
 func TestMCAPReadOnlyChecksAllTargets(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetDatabaseName("testdb")
 	ses.AddTempTable("testdb", "tt", "temp_tt_real_name")
 	ses.AddTempTable("testdb", "tt2", "temp_tt2_real_name")

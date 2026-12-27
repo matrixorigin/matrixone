@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -132,8 +131,8 @@ func TestInterpretCallRecursion(t *testing.T) {
 		}, 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			ctx := context.Background()
 			require.NoError(t, ses.SetSessionSysVar(ctx, "max_sp_recursion_depth", tc.limit))
@@ -201,7 +200,7 @@ if err:
 }
 
 func TestInterpretCallRecursionBodyErrorAndCancelReuse(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	var entered []string
 	wantErr := errors.New("body failed")

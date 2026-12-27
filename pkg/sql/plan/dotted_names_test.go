@@ -21,7 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
@@ -56,7 +55,7 @@ func TestGetColumnMapFindsDottedNames(t *testing.T) {
 // TestScanColumnNamesResolve checks the names that the planner gives to the
 // columns of a scan. The readers must find the right column by them.
 func TestScanColumnNamesResolve(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	typ := planpb.Type{Id: int32(types.T_int64)}
 	for i, def := range []*planpb.TableDef{
 		{Name: "dotted_probe", Cols: []*planpb.ColDef{{Name: "pad", Typ: typ}, {Name: "v", Typ: typ}, {Name: "x.v", Typ: typ}}},
@@ -84,11 +83,7 @@ func TestScanColumnNamesResolve(t *testing.T) {
 		{"select pad from plain_probe as `e_1.1` where `e_1.1`.v = 1", "e_1.1.v", "v"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			scans := 0
 			for _, node := range built.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_TABLE_SCAN {
@@ -128,11 +123,7 @@ func TestIcebergDMLFilterKeepsDottedColumn(t *testing.T) {
 					Default: &planpb.Default{NullAbility: true},
 				})
 			}
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			scans := 0
 			for _, node := range built.GetQuery().Nodes {
 				if node.ExternScan == nil || node.ExternScan.Type != int32(planpb.ExternType_ICEBERG_TB) {

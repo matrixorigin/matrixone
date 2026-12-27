@@ -19,7 +19,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -281,12 +280,10 @@ func TestRecordLastAffectedRowsForPerform(t *testing.T) {
 
 func TestFailedPerformRequestMarksRowCount(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.txnHandler = &TxnHandler{}
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	setRowCount(ses, ses.GetProc(), 7)
 

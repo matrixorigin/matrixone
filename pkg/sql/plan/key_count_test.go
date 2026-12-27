@@ -62,8 +62,7 @@ func TestKeyedLookupAfterCount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b, root := groupedSumTestBuilder(t)
 			dim, join, agg := b.qry.Nodes[1], b.qry.Nodes[2], b.qry.Nodes[3]
-			m, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-			require.NoError(t, err)
+			m := mustBindFunction(t, b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
 			agg.AggList = []*plan.Expr{m}
 			join.Stats = &plan.Stats{Outcnt: 10000}
 			agg.Stats = &plan.Stats{Outcnt: 1, HashmapStats: &plan.HashMapStats{HashmapSize: tc.oldGroups}}
@@ -106,8 +105,7 @@ func TestKeyedLookupAfterCountGeneralRewrite(t *testing.T) {
 			fact, dim, join, agg := b.qry.Nodes[0], b.qry.Nodes[1], b.qry.Nodes[2], b.qry.Nodes[3]
 			b.syntheticNDVCols = map[[2]int32]struct{}{{fact.BindingTags[0], 0}: {}}
 			join.OnList[0].GetF().Args[0].Ndv = 5
-			m, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-			require.NoError(t, err)
+			m := mustBindFunction(t, b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
 			agg.AggList = []*plan.Expr{m}
 			join.Stats = &plan.Stats{Outcnt: 10000}
 			agg.Stats = &plan.Stats{Outcnt: 1, HashmapStats: &plan.HashMapStats{HashmapSize: tc.oldGroups}}

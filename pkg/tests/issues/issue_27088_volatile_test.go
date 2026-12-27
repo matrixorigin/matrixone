@@ -32,15 +32,12 @@ func TestIssue27088VolatilePreparedINEvaluatesLeftOnce(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
@@ -108,8 +105,7 @@ func TestIssue27088VolatilePreparedINEvaluatesLeftOnce(t *testing.T) {
 					args = []any{"0", "2"}
 				}
 
-				stmt, err := conn.PrepareContext(ctx, query)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, query)
 				defer stmt.Close()
 				var got int
 				require.NoError(t, stmt.QueryRowContext(ctx, args...).Scan(&got))
@@ -263,6 +259,5 @@ func TestIssue27088VolatilePreparedINEvaluatesLeftOnce(t *testing.T) {
 
 func execIssue27088VolatileSQL(t *testing.T, ctx context.Context, conn *sql.Conn, stmt string) {
 	t.Helper()
-	_, err := conn.ExecContext(ctx, stmt)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, stmt)
 }

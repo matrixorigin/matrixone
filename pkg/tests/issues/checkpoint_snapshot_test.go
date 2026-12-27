@@ -16,11 +16,11 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,12 +28,9 @@ func TestCheckpointColdSnapshotSurvivesDatabaseDrop(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		defer db0.Close()
 		conn0, err := db0.Conn(ctx)
 		require.NoError(t, err)
@@ -78,18 +75,15 @@ func TestCheckpointColdSnapshotSurvivesDatabaseDrop(t *testing.T) {
 		require.NoError(t, conn0.QueryRowContext(ctx, "select count(*) from "+database+".baseline{snapshot='"+snapshot+"'} where id=1 and v=7").Scan(&historical))
 		require.Equal(t, 1, historical, "snapshot must contain the row before DROP")
 		// CN1 has not opened this database: load checkpoint-backed catalog cold.
-		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		defer db1.Close()
 		var value int
 		require.NoError(t, db1.QueryRowContext(ctx, "select v from "+database+".baseline where id=1").Scan(&value))
 		require.Equal(t, 9, value)
 		// Warm the checkpoint definition, then publish additional DDL via other CN.
 		createIncremental := "create table " + database + ".incremental(id int primary key,v int unique)"
-		_, err = conn0.ExecContext(ctx, createIncremental)
-		require.NoError(t, err)
-		_, err = conn0.ExecContext(ctx, "insert into "+database+".incremental values(2,8)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn0, createIncremental)
+		testutils.RequireExec(t, ctx, conn0, "insert into "+database+".incremental values(2,8)")
 		require.NoError(t, db1.QueryRowContext(ctx, "select count(*) from "+database+".baseline{snapshot='"+snapshot+"'} where id=1 and v=7").Scan(&historical))
 		require.Equal(t, 1, historical, "cold CN history after second checkpoint")
 		require.NoError(t, db1.QueryRowContext(ctx, "select count(*) from "+database+".baseline{snapshot='"+snapshot+"'}").Scan(&historical))
@@ -109,8 +103,7 @@ func TestCheckpointColdSnapshotSurvivesDatabaseDrop(t *testing.T) {
 		require.Equal(t, 1, historical, "first cold historical open after DROP must retain persisted rows")
 		// Exercise own uncommitted definitions through the same DROP owner.
 		for _, q := range []string{"begin", "create database " + database, "create table " + database + ".own(id int primary key,v int unique)", "drop database " + database, "commit"} {
-			_, err = conn0.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn0, q)
 		}
 		require.NoError(t, conn0.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_database where datname=? and account_id=0", database).Scan(&remaining))
 		require.Zero(t, remaining)

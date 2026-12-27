@@ -201,11 +201,10 @@ func TestTSToTimestampPrecisionMustBeConstantOrNull(t *testing.T) {
 	})
 
 	t.Run("untyped-null-resolves", func(t *testing.T) {
-		_, err := GetFunctionByName(context.Background(), "ts_to_time", []types.Type{
+		mustResolveFunction(t, context.Background(), "ts_to_time", []types.Type{
 			types.T_TS.ToType(),
 			types.T_any.ToType(),
 		})
-		require.NoError(t, err)
 	})
 }
 

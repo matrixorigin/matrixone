@@ -18,8 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,8 +31,7 @@ func TestAlterCopyReplayIgnoresQuotedIndexFragmentInColumnComment(t *testing.T) 
 	ddl := "CREATE TABLE t_collide (g POINT NOT NULL, id INT PRIMARY KEY, note VARCHAR(64) DEFAULT NULL COMMENT '  SPATIAL KEY `idx_g` (`g`)', KEY idx_g USING RTREE(g))"
 	mock := newCheckAlterOptimizer(t, ddl)
 
-	p, err := runOneStmt(mock, t, "ALTER TABLE t_collide ADD COLUMN marker INT DEFAULT 7 FIRST")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "ALTER TABLE t_collide ADD COLUMN marker INT DEFAULT 7 FIRST")
 	alter := p.GetDdl().GetAlterTable()
 	require.NotNil(t, alter)
 
@@ -46,7 +43,6 @@ func TestAlterCopyReplayIgnoresQuotedIndexFragmentInColumnComment(t *testing.T) 
 		"COMMENT '  KEY `idx_g` USING rtree (`g`)'")
 	require.NotContains(t, alter.CreateTmpTableSql, "SPATIAL KEY `idx_g` (`g`)\n)")
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, alter.CreateTmpTableSql, 1)
-	require.NoError(t, err, alter.CreateTmpTableSql)
+	stmt := mustParseStmt(t, context.Background(), alter.CreateTmpTableSql)
 	require.NotNil(t, stmt)
 }

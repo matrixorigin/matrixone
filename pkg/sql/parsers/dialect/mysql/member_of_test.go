@@ -43,14 +43,12 @@ func TestMemberOfSyntaxAndFormatting(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		stmt, err := ParseOne(context.Background(), test.input, 1)
-		require.NoError(t, err, test.input)
+		stmt := mustParseStatement(t, context.Background(), test.input)
 		formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
 		require.Equal(t, test.output, formatted)
 		stmt.Free()
 
-		roundTrip, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTrip := mustParseStatement(t, context.Background(), formatted)
 		require.Equal(t, formatted, tree.StringWithOpts(roundTrip, dialect.MYSQL, tree.WithSingleQuoteString()))
 		roundTrip.Free()
 	}
@@ -62,8 +60,7 @@ func TestMemberRemainsNonReservedIdentifier(t *testing.T) {
 		"select member as member from member",
 		"select member.member from member.member",
 	} {
-		stmt, err := ParseOne(context.Background(), input, 1)
-		require.NoError(t, err, input)
+		stmt := mustParseStatement(t, context.Background(), input)
 		stmt.Free()
 	}
 }
