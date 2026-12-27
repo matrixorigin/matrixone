@@ -1487,6 +1487,59 @@ func TestShowGrantsIncludesDirectAndRolePrivileges(t *testing.T) {
 	})
 }
 
+func TestKeyColumnUsageReportsDeclaredKeyOrder(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(stmt string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+
+		exec("CREATE DATABASE key_usage_order")
+		defer exec("DROP DATABASE key_usage_order")
+		exec("USE key_usage_order")
+		exec("CREATE TABLE par(a INT,b INT,c VARCHAR(50),PRIMARY KEY(b,a),UNIQUE KEY uq_a(a,b),UNIQUE KEY prefix_c(c(10)),KEY regular_a(a))")
+		exec("CREATE TABLE ch(id INT PRIMARY KEY,x INT,y INT,CONSTRAINT named_fk FOREIGN KEY(x,y) REFERENCES par(a,b))")
+		exec("CREATE TABLE loose(x INT,y INT,KEY ix(x),UNIQUE KEY ux(y))")
+		exec("CREATE TEMPORARY TABLE ephemeral(a INT PRIMARY KEY,b INT UNIQUE)")
+		defer exec("DROP TEMPORARY TABLE ephemeral")
+
+		rows, err := db.QueryContext(ctx, "SELECT table_name,constraint_name,column_name,ordinal_position,"+
+			"position_in_unique_constraint,referenced_column_name FROM information_schema.key_column_usage "+
+			"WHERE table_schema=database() ORDER BY table_name,constraint_name,ordinal_position")
+		require.NoError(t, err)
+		defer rows.Close()
+		var actual []string
+		for rows.Next() {
+			var table, key, column string
+			var ordinal int
+			var referencedOrdinal sql.NullInt64
+			var referencedColumn sql.NullString
+			require.NoError(t, rows.Scan(&table, &key, &column, &ordinal, &referencedOrdinal, &referencedColumn))
+			prefix := fmt.Sprintf("%s.%s.%s:%d", table, key, column, ordinal)
+			require.Equal(t, referencedOrdinal.Valid, referencedColumn.Valid, prefix)
+			if referencedOrdinal.Valid {
+				prefix += fmt.Sprintf(":%d:%s", referencedOrdinal.Int64, referencedColumn.String)
+			}
+			actual = append(actual, prefix)
+		}
+		require.NoError(t, rows.Err())
+		require.ElementsMatch(t, []string{
+			"ch.named_fk.x:1:1:a", "ch.named_fk.y:2:2:b", "ch.PRIMARY.id:1",
+			"loose.ux.y:1", "par.prefix_c.c:1", "par.PRIMARY.b:1", "par.PRIMARY.a:2",
+			"par.uq_a.a:1", "par.uq_a.b:2",
+		}, actual)
+	})
+}
+
 func TestSchemataMatchesShowCreateDatabase(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
@@ -1527,5 +1580,63 @@ func TestSchemataMatchesShowCreateDatabase(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func TestPreparedSelectIntoUserVariableMySQLProtocol(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		readAmount := func(expected string) {
+			t.Helper()
+			var amount string
+			require.NoError(t, conn.QueryRowContext(ctx, "select @amount").Scan(&amount))
+			require.Equal(t, expected, amount)
+		}
+		exec("create database prepared_select_into")
+		defer exec("drop database prepared_select_into")
+		exec("use prepared_select_into")
+		exec("create table bills(id int primary key, amount decimal(8,2))")
+		exec("insert into bills values (1,19.50),(2,22.50)")
+
+		stmt, err := conn.PrepareContext(ctx, "select amount into @amount from bills where id <= ?")
+		require.NoError(t, err)
+		defer stmt.Close()
+		result, err := stmt.ExecContext(ctx, 1)
+		require.NoError(t, err)
+		affected, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, affected)
+		readAmount("19.50")
+
+		result, err = stmt.ExecContext(ctx, 0)
+		require.NoError(t, err)
+		affected, err = result.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 0, affected)
+		readAmount("19.50")
+
+		_, err = stmt.ExecContext(ctx, 2)
+		require.ErrorContains(t, err, "1172")
+		readAmount("19.50")
+
+		exec("prepare select_amount from 'select amount into @amount from bills where id = ?'")
+		defer exec("deallocate prepare select_amount")
+		exec("set @id=2")
+		exec("execute select_amount using @id")
+		readAmount("22.50")
 	})
 }

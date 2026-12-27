@@ -104,7 +104,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, versions.MODIFY_VIEW, columnsDataType.UpgType)
 	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), columnsDataType.UpgSql)
 	require.Equal(t, sysview.InformationSchemaTablesDDL, tenantUpgEntries[16].UpgSql)
-	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[17].UpgSql)
+	require.Equal(t, strings.Replace(sysview.InformationSchemaKeyColumnUsageDDL, "CREATE VIEW", "CREATE OR REPLACE VIEW", 1), tenantUpgEntries[17].UpgSql)
 	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[18].UpgSql)
 	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[19].UpgSql)
 	require.Equal(t, "schemata", tenantUpgEntries[20].TableName)
@@ -417,7 +417,7 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
 		sysview.InformationSchemaColumnsDataTypeDDL(),
 		"DROP VIEW IF EXISTS information_schema.tables", sysview.InformationSchemaTablesDDL,
-		"DROP TABLE IF EXISTS information_schema.key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL,
+		"DROP TABLE IF EXISTS information_schema.key_column_usage", tenantUpgEntries[17].UpgSql,
 		"DROP VIEW IF EXISTS information_schema.views",
 		sysview.InformationSchemaViewsDDL,
 		"DROP VIEW IF EXISTS information_schema.partitions",
@@ -434,6 +434,15 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	}
 	require.Equal(t, []string{"DROP VIEW IF EXISTS information_schema.schemata", sysview.InformationSchemaSchemataDDL}, mutations)
 	require.Equal(t, sysview.InformationSchemaSchemataDDL, views["schemata"])
+
+	// Refresh an existing foreign-key-only view while retaining the same upgrade entry.
+	views["key_column_usage"] = "CREATE VIEW information_schema.KEY_COLUMN_USAGE AS SELECT 1"
+	mutations = nil
+	for _, entry := range entries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Equal(t, []string{"DROP TABLE IF EXISTS information_schema.key_column_usage", tenantUpgEntries[17].UpgSql}, mutations)
+	require.Equal(t, tenantUpgEntries[17].UpgSql, views["key_column_usage"])
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).
 	mutations = nil

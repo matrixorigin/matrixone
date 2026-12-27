@@ -229,14 +229,24 @@ func InformationSchemaColumnsDeclaredMetadataDDL() string {
 }
 
 var (
-	InformationSchemaKeyColumnUsageDDL = `CREATE VIEW information_schema.KEY_COLUMN_USAGE AS
+	InformationSchemaKeyColumnUsageDDL = fmt.Sprintf(`CREATE VIEW information_schema.KEY_COLUMN_USAGE AS
  SELECT 'def' AS CONSTRAINT_CATALOG, db_name AS CONSTRAINT_SCHEMA,
  constraint_name AS CONSTRAINT_NAME, 'def' AS TABLE_CATALOG,
  db_name AS TABLE_SCHEMA, table_name AS TABLE_NAME, column_name AS COLUMN_NAME,
  row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS ORDINAL_POSITION,
  row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
  refer_db_name AS REFERENCED_TABLE_SCHEMA, refer_table_name AS REFERENCED_TABLE_NAME,
- refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys`
+ refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys
+ UNION ALL
+ SELECT 'def', t.reldatabase, i.name, 'def', t.reldatabase, t.relname, i.column_name,
+ i.ordinal_position, CAST(NULL AS UNSIGNED), CAST(NULL AS CHAR(64)),
+ CAST(NULL AS CHAR(64)), CAST(NULL AS CHAR(64))
+ FROM mo_catalog.mo_indexes i
+ JOIN mo_catalog.mo_tables t ON i.table_id = t.rel_id
+ JOIN mo_catalog.mo_columns c ON c.att_relname_id = t.rel_id AND c.account_id = t.account_id
+  AND c.att_database = t.reldatabase AND c.att_relname = t.relname AND c.attname = i.column_name
+ WHERE t.account_id = current_account_id() AND i.type IN ('PRIMARY', 'UNIQUE')
+  AND c.att_is_hidden = 0 AND %s`, catalog.NonTemporaryTableSQLPredicate("t"))
 
 	InformationSchemaColumnsDDL = fmt.Sprintf("CREATE VIEW information_schema.COLUMNS AS select "+
 		"'def' as TABLE_CATALOG,"+
