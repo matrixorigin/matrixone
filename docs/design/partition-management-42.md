@@ -71,8 +71,14 @@ CREATE publishes the layout to its own transaction after installing all
 children. Subsequent opens and handle resets use the same combined reader
 for new and committed parents and their logical indexes. COMMENT and RENAME
 reuse the existing parent ID. During ADD INDEX the new hidden table opens
-directly until the parent and every child have installed the index slot.
-A missing slot on a committed index fails the read.
+directly until the parent and every child have published the index.
+
+Physical CREATE replays the parent index order and moves each definition
+with its backing table. Older children can have a different order. Reads
+and writes match the logical index name and backing-table role, then check
+the key definition and physical owner. A missing or ambiguous mapping for
+a committed index fails the operation. This prevents new misrouting. An
+index that already contains incorrect keys needs rebuilding from base rows.
 
 ## Reading a subset
 

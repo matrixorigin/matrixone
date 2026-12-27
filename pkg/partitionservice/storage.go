@@ -543,7 +543,7 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
-				partitionCreateOptions(stmt, replacement),
+				partitionCreateOptions(stmt, replacement).WithPartitionIndexOrder(def.Indexes),
 			)
 			if err != nil {
 				return err
@@ -1234,7 +1234,7 @@ func (s *storage) createPartitionTable(
 			partitionCreateOptions(stmt, executor.StatementOption{}.
 				WithDisableLock().
 				WithIgnoreForeignKey().
-				WithIgnorePublish()),
+				WithIgnorePublish()).WithPartitionIndexOrder(def.Indexes),
 		)
 		if err != nil {
 			return err

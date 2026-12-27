@@ -1441,7 +1441,7 @@ func (tbl *txnTableDelegate) getReadRequest(
 	}, nil
 }
 
-// A nil slice reports an unpublished slot. Never expose a prefix of the
+// A nil slice reports an unpublished index mapping. Never expose a prefix of the
 // child indexes, even when some partitions have already replayed the DDL.
 func (tbl *txnTableDelegate) getPartitionIndexesTables(
 	ctx context.Context, proc *process.Process, metadata partition.PartitionMetadata,
@@ -1450,10 +1450,19 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 		ctx = proc.Ctx
 	}
 	e := tbl.origin.db.getEng()
-	idx := slices.Index(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId)
-	if idx < 0 {
-		return nil, nil
+	// ADD INDEX opens its new hidden table to get its ID before all
+	// mappings are published. Only that transaction may open it directly.
+	missing := func(id uint64, name string) ([]engine.Relation, error) {
+		if tbl.origin.db.getTxn().IsTableCreatedInTxn(tbl.origin.tableId) {
+			return nil, nil
+		}
+		return nil, moerr.NewInternalErrorf(ctx, "incomplete partition mapping for index %d (%s): missing backing index %q on table %d",
+			tbl.origin.tableId, tbl.origin.tableName, name, id)
 	}
+	if !slices.Contains(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId) {
+		return missing(tbl.origin.extraInfo.ParentTableID, tbl.origin.tableName)
+	}
+	parentDef := tbl.parent.GetTableDef(ctx)
 
 	relations := make([]engine.Relation, 0, len(metadata.Partitions))
 	for _, p := range metadata.Partitions {
@@ -1466,19 +1475,32 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 			return nil, err
 		}
 
-		indexes := r.GetExtraInfo().GetIndexTables()
-		if idx >= len(indexes) || indexes[idx] == 0 {
-			return nil, nil
+		if r == nil {
+			return nil, moerr.NewInternalErrorf(ctx, "missing partition table %d for index %s", p.PartitionID, tbl.origin.tableName)
 		}
-		_, _, r, err = e.GetRelationById(
-			ctx,
-			tbl.origin.db.op,
-			indexes[idx],
-		)
+		// The ID list belongs to the physical child. Its order may differ
+		// from the parent's, for example when replaying a mixed index layout.
+		// Resolve the logical identity first, then verify the actual relation
+		// belongs to this partition before exposing it as an index reader.
+		index, err := catalog.FindPartitionIndex(parentDef, r.GetTableDef(ctx), tbl.origin.tableName)
 		if err != nil {
 			return nil, err
 		}
-		relations = append(relations, r)
+		if index == nil {
+			return missing(p.PartitionID, tbl.origin.tableName)
+		}
+		indexRel, err := tbl.origin.db.relation(ctx, index.IndexTableName, proc)
+		if err != nil {
+			return nil, err
+		}
+		if indexRel == nil || !slices.Contains(r.GetExtraInfo().GetIndexTables(), indexRel.GetTableID(ctx)) {
+			return missing(p.PartitionID, index.IndexTableName)
+		}
+		extra := indexRel.GetExtraInfo()
+		if !features.IsIndexTable(extra.GetFeatureFlag()) || extra.GetParentTableID() != p.PartitionID {
+			return nil, moerr.NewInternalErrorf(ctx, "invalid physical index %s for partition table %d", index.IndexTableName, p.PartitionID)
+		}
+		relations = append(relations, indexRel)
 	}
 	return relations, nil
 }

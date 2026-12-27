@@ -233,12 +233,8 @@ func openTxnTable(ctx context.Context, origin *txnTable, process *process.Proces
 					return nil, err
 				}
 				if relations == nil {
-					// ADD INDEX opens the new hidden table to obtain its ID
-					// before installing the slot on the parent and children.
-					if db.getTxn().IsTableCreatedInTxn(origin.tableId) {
-						return origin, nil
-					}
-					return nil, moerr.NewInternalErrorf(ctx, "incomplete partition mapping for index %d", origin.tableId)
+					// The creating transaction is still publishing ADD INDEX.
+					return origin, nil
 				}
 				combined = newCombinedTxnTable(
 					tbl.origin,

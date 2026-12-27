@@ -3886,6 +3886,27 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 	dropOpts = dropOpts.WithReplacementTable(identity)
 	sourceExtra := rel.GetExtraInfo()
+	if features.IsPartitioned(source.FeatureFlag) {
+		createOpts = createOpts.WithPartitionIndexOrder(tableDef.Indexes)
+	} else if features.IsPartition(source.FeatureFlag) && (len(tableDef.Indexes) != 0 || len(sourceExtra.GetIndexTables()) != 0) {
+		// An indexless partition has no order to restore. For an indexed
+		// child, the local order may differ from the logical parent's.
+		if sourceExtra.GetParentTableID() == 0 {
+			return moerr.NewInternalErrorf(c.proc.Ctx, "missing logical parent for partition %q", source.Name)
+		}
+		_, _, parent, err := c.e.GetRelationById(c.proc.Ctx, c.proc.GetTxnOperator(), sourceExtra.ParentTableID)
+		if err != nil {
+			return err
+		}
+		if parent == nil {
+			return moerr.NewInternalErrorf(c.proc.Ctx, "missing logical parent for partition %q", source.Name)
+		}
+		order := parent.GetTableDef(c.proc.Ctx).GetIndexes()
+		if len(order) == 0 || len(order) != len(tableDef.Indexes) {
+			return moerr.NewInternalErrorf(c.proc.Ctx, "partition index count mismatch on %q", source.Name)
+		}
+		createOpts = createOpts.WithPartitionIndexOrder(order)
+	}
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity
 	if protectQueryPublication && identity.LogicalID != 0 {

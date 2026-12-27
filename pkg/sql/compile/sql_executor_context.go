@@ -50,7 +50,12 @@ type compilerContext struct {
 	sql                  string
 	mu                   sync.Mutex
 
-	lower int64
+	lower               int64
+	partitionIndexOrder []*plan.IndexDef
+}
+
+func (c *compilerContext) PartitionIndexOrder() []*plan.IndexDef {
+	return c.partitionIndexOrder
 }
 
 func (c *compilerContext) GetLowerCaseTableNames() int64 {

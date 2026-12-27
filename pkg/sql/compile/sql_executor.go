@@ -546,7 +546,12 @@ func (exec *txnExecutor) Exec(
 		proc.Free()
 	}()
 
-	compileContext := exec.s.getCompileContext(exec.ctx, proc, exec.getDatabase(), lower)
+	newCompileContext := func(ctx context.Context) *compilerContext {
+		cc := exec.s.getCompileContext(ctx, proc, exec.getDatabase(), lower)
+		cc.partitionIndexOrder = statementOption.PartitionIndexOrder()
+		return cc
+	}
+	compileContext := newCompileContext(exec.ctx)
 	compileContext.SetRootSql(sql)
 
 	var pn *plan.Plan
@@ -625,7 +630,7 @@ func (exec *txnExecutor) Exec(
 	if prepared {
 		c.SetBuildPlanFunc(func(ctx context.Context) (*plan.Plan, error) {
 			pn, err := plan.BuildPlan(
-				exec.s.getCompileContext(ctx, proc, exec.getDatabase(), lower),
+				newCompileContext(ctx),
 				stmts[0], true,
 			)
 			if err != nil {
@@ -640,7 +645,7 @@ func (exec *txnExecutor) Exec(
 	} else {
 		c.SetBuildPlanFunc(func(ctx context.Context) (*plan.Plan, error) {
 			return plan.BuildPlan(
-				exec.s.getCompileContext(ctx, proc, exec.getDatabase(), lower),
+				newCompileContext(ctx),
 				stmts[0], false)
 		})
 	}

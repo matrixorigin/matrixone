@@ -17,7 +17,9 @@ package multi_update
 import (
 	"bytes"
 	"context"
+	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -44,8 +46,9 @@ type PartitionMultiUpdate struct {
 	affectedRows     uint64
 	tableID          uint64
 	meta             partition.PartitionMetadata
-	mainIndexes      []uint64
-	partitionIndexes map[uint64][]engine.Relation
+	mainTableDef     *sqlplan.TableDef
+	mainIndexes      []*MultiUpdateCtx
+	partitionIndexes map[uint64]map[uint64]engine.Relation
 	writers          map[partitionWriterKey]*s3WriterDelegate
 	freeWriters      []*s3WriterDelegate
 }
@@ -118,9 +121,25 @@ func (op *PartitionMultiUpdate) Prepare(
 	if err != nil {
 		return err
 	}
-	if len(r.GetExtraInfo().IndexTables) > 0 {
-		op.mainIndexes = r.GetExtraInfo().IndexTables
-		op.partitionIndexes = make(map[uint64][]engine.Relation, len(op.meta.Partitions))
+	if r == nil {
+		return moerr.NewInternalErrorf(proc.Ctx, "missing partitioned table %d", op.tableID)
+	}
+	op.mainTableDef = nil
+	op.mainIndexes = op.mainIndexes[:0]
+	for _, c := range op.raw.MultiUpdateCtx {
+		if !features.IsIndexTable(c.TableDef.FeatureFlag) {
+			continue
+		}
+		if !slices.Contains(r.GetExtraInfo().GetIndexTables(), c.TableDef.TblId) {
+			return moerr.NewInternalErrorf(proc.Ctx, "index table %s (%d) not published by partitioned table %d", c.TableDef.Name, c.TableDef.TblId, op.tableID)
+		}
+		op.mainIndexes = append(op.mainIndexes, c)
+	}
+	if len(op.mainIndexes) > 0 {
+		op.mainTableDef = r.GetTableDef(proc.Ctx)
+		op.partitionIndexes = make(map[uint64]map[uint64]engine.Relation, len(op.meta.Partitions))
+	} else {
+		op.partitionIndexes = nil
 	}
 
 	op.raw.OperatorBase = op.OperatorBase
@@ -218,6 +237,10 @@ func (op *PartitionMultiUpdate) writeImage(proc *process.Process, input *batch.B
 		var rel engine.Relation
 		_, _, rel, err = raw.Engine.GetRelationById(proc.Ctx, proc.GetTxnOperator(), pt.PartitionID)
 		if err != nil {
+			return false
+		}
+		if rel == nil {
+			err = moerr.NewInternalErrorf(proc.Ctx, "missing partition table %d", pt.PartitionID)
 			return false
 		}
 		cloned := make([]*MultiUpdateCtx, len(original))
@@ -385,32 +408,57 @@ func (op *PartitionMultiUpdate) getPartitionIndex(
 	partitionID uint64,
 	partitionRel engine.Relation,
 ) (engine.Relation, error) {
-	for i, id := range op.mainIndexes {
-		if id == tableID {
-			indexes, ok := op.partitionIndexes[partitionID]
-			if ok {
-				return indexes[i], nil
+	indexes, ok := op.partitionIndexes[partitionID]
+	if !ok {
+		// The child may have been built with a different ordering of its
+		// logical index definitions. Keep its backing IDs paired with their
+		// actual relation names and never carry a parent ordinal across.
+		physical := make(map[string]engine.Relation)
+		for _, id := range partitionRel.GetExtraInfo().GetIndexTables() {
+			if id == 0 {
+				continue
 			}
-
-			relations := make([]engine.Relation, 0, len(op.meta.Partitions))
-			for _, index := range partitionRel.GetExtraInfo().IndexTables {
-				_, _, rel, err := op.raw.Engine.GetRelationById(
-					proc.Ctx,
-					proc.GetTxnOperator(),
-					index,
-				)
-				if err != nil {
-					return nil, err
-				}
-				relations = append(relations, rel)
+			_, _, rel, err := op.raw.Engine.GetRelationById(proc.Ctx, proc.GetTxnOperator(), id)
+			if err != nil {
+				return nil, err
 			}
-			op.partitionIndexes[partitionID] = relations
-
-			return relations[i], nil
+			if rel == nil {
+				return nil, moerr.NewInternalErrorf(proc.Ctx, "missing backing index table %d for partition %d", id, partitionID)
+			}
+			name := rel.GetTableName()
+			if _, exists := physical[name]; exists {
+				return nil, moerr.NewInternalErrorf(proc.Ctx, "duplicate backing index table %s for partition %d", name, partitionID)
+			}
+			physical[name] = rel
 		}
-	}
 
-	panic("BUG")
+		childDef := partitionRel.GetTableDef(proc.Ctx)
+		indexes = make(map[uint64]engine.Relation, len(op.mainIndexes))
+		for _, c := range op.mainIndexes {
+			def, err := catalog.FindPartitionIndex(op.mainTableDef, childDef, c.TableDef.Name)
+			if err != nil {
+				return nil, err
+			}
+			if def == nil {
+				return nil, moerr.NewInternalErrorf(proc.Ctx, "missing logical index for %s on partition %d", c.TableDef.Name, partitionID)
+			}
+			rel := physical[def.IndexTableName]
+			if rel == nil {
+				return nil, moerr.NewInternalErrorf(proc.Ctx, "missing backing index table %s for partition %d", def.IndexTableName, partitionID)
+			}
+			extra := rel.GetExtraInfo()
+			if !features.IsIndexTable(extra.GetFeatureFlag()) || extra.GetParentTableID() != partitionID {
+				return nil, moerr.NewInternalErrorf(proc.Ctx, "invalid backing index table %s for partition %d", def.IndexTableName, partitionID)
+			}
+			indexes[c.TableDef.TblId] = rel
+		}
+		// Publish only a complete mapping for the projections this DML uses.
+		op.partitionIndexes[partitionID] = indexes
+	}
+	if rel := indexes[tableID]; rel != nil {
+		return rel, nil
+	}
+	return nil, moerr.NewInternalErrorf(proc.Ctx, "missing logical index table %d for partition %d", tableID, partitionID)
 }
 
 func (op *PartitionMultiUpdate) reclaimSiblingWriters(

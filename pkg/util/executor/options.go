@@ -556,6 +556,18 @@ func (opts StatementOption) WithInheritedTableDefault(tableDefault *tree.Inherit
 	return opts
 }
 
+// PartitionIndexOrder carries the source index definitions for partition schema
+// replay. The planner keeps its newly allocated physical tables paired with the
+// catalog's logical index order.
+func (opts StatementOption) PartitionIndexOrder() []*plan.IndexDef {
+	return opts.partitionIndexOrder
+}
+
+func (opts StatementOption) WithPartitionIndexOrder(indexes []*plan.IndexDef) StatementOption {
+	opts.partitionIndexOrder = indexes
+	return opts
+}
+
 func (opts StatementOption) InheritedEnumSetTypes() map[string]plan.Type {
 	return opts.inheritedEnumSetTypes
 }

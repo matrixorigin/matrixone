@@ -1161,6 +1161,11 @@ func buildCreateTable(
 			if err := preserveIndexSessionVars(p, tableDef); err != nil {
 				return nil, err
 			}
+			if isPartitionedTableDef(tableDef) {
+				if err := orderPartitionCreateIndexes(ctx.GetContext(), p.GetDdl().GetCreateTable(), tableDef.Indexes, false); err != nil {
+					return nil, err
+				}
+			}
 			if !includeChecks {
 				if err := preserveChecksForCreateLike(ctx.GetContext(), p.GetDdl().GetCreateTable().TableDef, tableDef); err != nil {
 					return nil, err
@@ -1228,6 +1233,16 @@ func buildCreateTable(
 
 	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
+	}
+	// The per-algorithm builders collect indexes in groups. Replay must keep
+	// the catalog's logical order, including multi-table index roles, before
+	// compile allocates the corresponding SchemaExtra.IndexTables IDs.
+	if replay, ok := ctx.(interface{ PartitionIndexOrder() []*plan.IndexDef }); ok {
+		if order := replay.PartitionIndexOrder(); order != nil {
+			if err = orderPartitionCreateIndexes(ctx.GetContext(), createTable, order, stmt.PartitionOption == nil); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if inherited := stmt.InheritedTableDefault; inherited != nil && len(inherited.IndexNames) != 0 {
 		for _, idx := range createTable.TableDef.Indexes {
@@ -2401,6 +2416,66 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	return nil
+}
+
+// orderPartitionCreateIndexes reorders the freshly built definitions and their
+// backing tables together. Index names survive physical recreation, whereas
+// randomly generated backing table names only identify members of this CREATE.
+func orderPartitionCreateIndexes(ctx context.Context, create *plan.CreateTable, source []*plan.IndexDef, physical bool) error {
+	indexes := create.TableDef.Indexes
+	if len(indexes) != len(source) || len(indexes) != len(create.IndexTables) {
+		return moerr.NewInternalErrorf(ctx, "partition index count mismatch on %q", create.TableDef.Name)
+	}
+	backing := make(map[string]*plan.TableDef, len(create.IndexTables))
+	for _, table := range create.IndexTables {
+		if table == nil || table.Name == "" || backing[table.Name] != nil {
+			return moerr.NewInternalErrorf(ctx, "invalid partition backing index table on %q", create.TableDef.Name)
+		}
+		backing[table.Name] = table
+	}
+	ordered := make([]*plan.IndexDef, 0, len(indexes))
+	tables := make([]*plan.TableDef, 0, len(indexes))
+	parent := &plan.TableDef{Indexes: source}
+	for _, logical := range source {
+		if logical == nil {
+			return moerr.NewInternalErrorf(ctx, "invalid logical partition index on %q", create.TableDef.Name)
+		}
+		var match *plan.IndexDef
+		var err error
+		if physical {
+			match, err = catalog.FindPartitionIndex(parent, create.TableDef, logical.IndexTableName)
+		} else {
+			match, err = catalog.MatchPartitionIndex(logical, create.TableDef)
+		}
+		if err != nil {
+			return err
+		}
+		if match == nil || match.Unique != logical.Unique || catalog.ToLower(match.IndexAlgo) != catalog.ToLower(logical.IndexAlgo) ||
+			!match.TableExist || backing[match.IndexTableName] == nil {
+			return moerr.NewInternalErrorf(ctx, "missing or incompatible partition index %q (role %q) on %q", logical.IndexName, logical.IndexAlgoTableType, create.TableDef.Name)
+		}
+		match.IndexName = logical.IndexName
+		if physical {
+			// Preserve catalog metadata which cannot be expressed in the replay
+			// SQL (e.g. a plugin's captured session variables). Visibility is
+			// already rendered from the authoritative mo_indexes catalog.
+			match.Comment = logical.Comment
+			match.IndexAlgoParams = logical.IndexAlgoParams
+			match.IndexAlgo = logical.IndexAlgo
+			match.IndexAlgoTableType = logical.IndexAlgoTableType
+			if logical.Option != nil {
+				match.Option = proto.Clone(logical.Option).(*plan.IndexOption)
+			} else {
+				match.Option = nil
+			}
+		}
+		ordered = append(ordered, match)
+		tables = append(tables, backing[match.IndexTableName])
+		delete(backing, match.IndexTableName)
+	}
+	create.TableDef.Indexes = ordered
+	create.IndexTables = tables
 	return nil
 }
 
@@ -4334,6 +4409,29 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 		}
 	default:
 		return nil, moerr.NewNotSupportedf(ctx.GetContext(), "statement: '%v'", tree.String(stmt, dialect.MYSQL))
+	}
+	// The logical parent must own the index identity before each child
+	// receives its physical backing table. Use the same replay and locking
+	// path as ALTER TABLE ADD INDEX, as for standalone DROP INDEX.
+	if isPartitionedTableDef(tableDef) {
+		var def tree.TableDef
+		switch {
+		case uIdx != nil:
+			uIdx.Empty = true
+			def = uIdx
+		case ftIdx != nil:
+			ftIdx.Empty = true
+			def = ftIdx
+		default:
+			def = sIdx
+		}
+		alter := &tree.AlterTable{
+			Table: stmt.Table,
+			Options: tree.AlterTableOptions{
+				&tree.AlterOptionAdd{Def: def},
+			},
+		}
+		return buildAlterTable(alter, ctx)
 	}
 	colMap := make(map[string]*ColDef)
 	for _, col := range tableDef.Cols {

@@ -2116,6 +2116,9 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		WithInheritedGenerated(tree.InheritedGeneratedForReplay(qry.GetCopyTableDef())).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
+	if features.IsPartitioned(qry.GetCopyTableDef().GetFeatureFlag()) {
+		createTmpOpts = createTmpOpts.WithPartitionIndexOrder(qry.GetCopyTableDef().Indexes)
+	}
 	originalCtx := c.proc.Ctx
 	oldDef := originRel.GetTableDef(originalCtx)
 	if queryPublicationDependencySource(dbName, tblName, oldDef) &&
@@ -3152,13 +3155,14 @@ func (c *Compile) populateAlterCopyPartitionMasters(dbName string, db engine.Dat
 			if !catalog.IsMasterIndexAlgo(master.IndexAlgo) {
 				continue
 			}
-			i := slices.IndexFunc(physical.GetIndexes(), func(index *plan.IndexDef) bool {
-				return index.IndexName == master.IndexName && index.TableExist && catalog.IsMasterIndexAlgo(index.IndexAlgo)
-			})
-			if i < 0 || !slices.Equal(physical.Indexes[i].Parts, master.Parts) || !masterIndexSeqnumsMatch(master, replica, physical) {
+			index, err := catalog.FindPartitionIndex(replica, physical, master.IndexTableName)
+			if err != nil {
+				return err
+			}
+			if index == nil || !masterIndexSeqnumsMatch(master, replica, physical) {
 				return moerr.NewInternalErrorf(ctx, "ALTER COPY MASTER index %q does not match partition %q", master.IndexName, part.PartitionTableName)
 			}
-			if err = c.populateMasterIndexTable(dbName, physical, physical.Indexes[i], physical.TblId); err != nil {
+			if err = c.populateMasterIndexTable(dbName, physical, index, physical.TblId); err != nil {
 				return err
 			}
 		}

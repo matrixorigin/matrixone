@@ -168,6 +168,7 @@ type StatementOption struct {
 	keepAutoIncrementEpoch             uint32
 	replacementTable                   defines.TableIdentity
 	inheritedTableDefault              *tree.InheritedTableDefault
+	partitionIndexOrder                []*plan.IndexDef
 	inheritedEnumSetTypes              map[string]plan.Type
 	inheritedDefaults                  map[string]*plan.Default
 	inheritedChecks                    map[string]tree.InheritedSchemaExpr

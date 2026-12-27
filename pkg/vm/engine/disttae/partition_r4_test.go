@@ -81,6 +81,8 @@ func TestPartitionDDLR4Relation(t *testing.T) {
 	idx.extraInfo.ParentTableID = 100
 	txn.tableOps.addCreatedInTxn(200, 2)
 	first, second := add(101, "a", features.Partition), add(102, "b", features.Partition)
+	parent.tableDef = &plan.TableDef{Indexes: []*plan.IndexDef{r8PartitionIndex("k", "k", false, "a")}}
+	first.tableDef = &plan.TableDef{Indexes: []*plan.IndexDef{r8PartitionIndex("k", "ka", false, "a")}}
 	first.extraInfo.IndexTables = []uint64{201}
 	add(201, "ka", features.IndexTable).extraInfo.ParentTableID = 101
 	add(202, "kb", features.IndexTable).extraInfo.ParentTableID = 102
@@ -96,6 +98,7 @@ func TestPartitionDDLR4Relation(t *testing.T) {
 	t.Run("before_parent_slot", raw)
 	parent.extraInfo.IndexTables = []uint64{200}
 	t.Run("before_last_child_slot", raw)
+	second.tableDef = &plan.TableDef{Indexes: []*plan.IndexDef{r8PartitionIndex("k", "kb", false, "a")}}
 	second.extraInfo.IndexTables = []uint64{202}
 	t.Run("published", func(t *testing.T) {
 		h := idx.NewRelationHandle().(*txnTableDelegate)
@@ -141,6 +144,9 @@ func TestPartitionDDLR5SlotReuse(t *testing.T) {
 	// the dropped index IDs at slot 0.
 	parent.extraInfo.IndexTables = []uint64{200}
 	first, second := add(101, "a", features.Partition), add(102, "b", features.Partition)
+	parent.tableDef = &plan.TableDef{Indexes: []*plan.IndexDef{r8PartitionIndex("k1", "k1", false, "a")}}
+	first.tableDef = &plan.TableDef{Indexes: []*plan.IndexDef{r8PartitionIndex("k0", "k0a", false, "a")}}
+	second.tableDef = &plan.TableDef{Indexes: []*plan.IndexDef{r8PartitionIndex("k0", "k0b", false, "a")}}
 	first.extraInfo.IndexTables = []uint64{201}
 	second.extraInfo.IndexTables = []uint64{202}
 	add(201, "k0a", features.IndexTable).extraInfo.ParentTableID = 101
@@ -168,6 +174,13 @@ func TestPartitionDDLR5SlotReuse(t *testing.T) {
 		require.True(t, pdel.combined.is)
 	})
 
+	// The replay publishes the replacement index identity and backing IDs.
+	add(211, "k1a", features.IndexTable).extraInfo.ParentTableID = 101
+	add(212, "k1b", features.IndexTable).extraInfo.ParentTableID = 102
+	first.tableDef.Indexes = []*plan.IndexDef{r8PartitionIndex("k1", "k1a", false, "a")}
+	second.tableDef.Indexes = []*plan.IndexDef{r8PartitionIndex("k1", "k1b", false, "a")}
+	first.extraInfo.IndexTables = []uint64{211}
+	second.extraInfo.IndexTables = []uint64{212}
 	t.Run("unrelated_parent_marker_keeps_combined", func(t *testing.T) {
 		op.Set(otherKey, true)
 		defer op.Delete(otherKey)
@@ -195,6 +208,126 @@ func TestPartitionDDLR5SlotReuse(t *testing.T) {
 		del, ok := r.(*txnTableDelegate)
 		require.True(t, ok)
 		require.True(t, del.combined.is)
+	})
+}
+
+func r8PartitionIndex(name, hidden string, unique bool, parts ...string) *plan.IndexDef {
+	return &plan.IndexDef{
+		IndexName: name, IndexTableName: hidden, Unique: unique,
+		TableExist: true, Parts: parts,
+	}
+}
+
+func newPartitionTestEngine() *Engine {
+	eng := &Engine{}
+	cc := cache.NewCatalog()
+	cc.UpdateDuration(types.TS{}, types.MaxTs())
+	eng.catalog.Store(cc)
+	return eng
+}
+
+func TestPartitionDDLR8IndexIdentity(t *testing.T) {
+	eng := newPartitionTestEngine()
+	op, txn := newResetTxnForTest(t, eng)
+	txn.proc.Base.PartitionService = &r4PartitionService{}
+	txn.proc.Base.TxnOperator = op
+	txn.proc.Ctx = defines.AttachAccountId(t.Context(), 0)
+	ctx := txn.proc.Ctx
+	db := &txnDatabase{op: op, databaseId: 10, databaseName: "db"}
+	txn.databaseOps.addCreateDatabase(genDatabaseKey(0, "db"), 1, db)
+	add := func(id uint64, name string, flags uint64, parentID uint64, indexes ...*plan.IndexDef) *txnTable {
+		obj := &txnTable{
+			db: db, tableId: id, tableName: name, eng: eng,
+			extraInfo: &api.SchemaExtra{FeatureFlag: flags, ParentTableID: parentID},
+			tableDef:  &plan.TableDef{TblId: id, Name: name, Indexes: indexes},
+		}
+		txn.tableOps.addCreateTable(genTableKey(0, name, 10, "db"), 1, obj)
+		return obj
+	}
+	parent := add(100, "t", features.Partitioned, 0,
+		r8PartitionIndex("k-0", "k", false, "a"), r8PartitionIndex("uk", "u", true, "b", "id"))
+	first := add(101, "a", features.Partition, 0,
+		r8PartitionIndex("k-0", "ka", false, "a"), r8PartitionIndex("uk", "ua", true, "b", "id"))
+	second := add(102, "b", features.Partition, 0,
+		r8PartitionIndex("UK", "ub", true, "b", "id"), r8PartitionIndex("k-0", "kb", false, "a"))
+	parent.extraInfo.IndexTables = []uint64{200, 210}
+	first.extraInfo.IndexTables = []uint64{201, 211}
+	second.extraInfo.IndexTables = []uint64{212, 202}
+	regular := add(200, "k", features.IndexTable, 100)
+	unique := add(210, "u", features.IndexTable, 100)
+	add(201, "ka", features.IndexTable, 101)
+	add(211, "ua", features.IndexTable, 101)
+	add(202, "kb", features.IndexTable, 102)
+	uniqueChild := add(212, "ub", features.IndexTable, 102)
+	add(222, "other_b", features.IndexTable, 102)
+
+	// Open both logical index handles with the same published parent. A
+	// historical child may already have the reverse physical index order.
+	for _, tc := range []struct {
+		index *txnTable
+		ids   []uint64
+	}{
+		{regular, []uint64{201, 202}},
+		{unique, []uint64{211, 212}},
+	} {
+		t.Run(tc.index.tableName, func(t *testing.T) {
+			rel, err := openTxnTable(ctx, tc.index, txn.proc, false, true)
+			require.NoError(t, err)
+			handle, ok := rel.(*txnTableDelegate)
+			require.True(t, ok)
+			require.True(t, handle.combined.is)
+			children, err := handle.combined.tbl.tablesFunc()
+			require.NoError(t, err)
+			require.Len(t, children, 2)
+			for i, child := range children {
+				require.Equal(t, tc.ids[i], child.GetTableID(ctx))
+			}
+		})
+	}
+
+	// These states must reject a committed index open. Neither a partial
+	// combined relation nor another index at the old ordinal is acceptable.
+	badMapping := func(t *testing.T) {
+		rel, err := openTxnTable(ctx, unique, txn.proc, false, true)
+		require.Error(t, err)
+		require.Nil(t, rel)
+	}
+	indexes, ids := second.tableDef.Indexes, second.extraInfo.IndexTables
+	t.Run("missing_logical_index", func(t *testing.T) {
+		defer func() {
+			second.tableDef.Indexes = indexes
+			second.extraInfo.IndexTables = ids
+		}()
+		second.tableDef.Indexes = []*plan.IndexDef{indexes[1], r8PartitionIndex("other", "other_b", true, "b", "id")}
+		second.extraInfo.IndexTables = []uint64{202, 222}
+		badMapping(t)
+	})
+	t.Run("wrong_parts", func(t *testing.T) {
+		defer func() { second.tableDef.Indexes = indexes }()
+		second.tableDef.Indexes = []*plan.IndexDef{r8PartitionIndex("uk", "ub", true, "a", "id"), indexes[1]}
+		badMapping(t)
+	})
+	t.Run("ambiguous_identity", func(t *testing.T) {
+		defer func() { second.tableDef.Indexes = indexes }()
+		second.tableDef.Indexes = []*plan.IndexDef{indexes[0], indexes[1], r8PartitionIndex("uk", "other_b", true, "b", "id")}
+		badMapping(t)
+	})
+	t.Run("missing_backing_relation", func(t *testing.T) {
+		defer func() { second.tableDef.Indexes = indexes }()
+		second.tableDef.Indexes = []*plan.IndexDef{r8PartitionIndex("uk", "absent", true, "b", "id"), indexes[1]}
+		rel, err := openTxnTable(ctx, unique, txn.proc, false, true)
+		require.ErrorContains(t, err, `missing backing index "absent" on table 102`)
+		require.Nil(t, rel)
+	})
+	t.Run("missing_published_id", func(t *testing.T) {
+		defer func() { second.extraInfo.IndexTables = ids }()
+		second.extraInfo.IndexTables = []uint64{222, 202}
+		badMapping(t)
+	})
+	t.Run("wrong_owner", func(t *testing.T) {
+		defer func() { uniqueChild.extraInfo.ParentTableID = 102 }()
+		uniqueChild.extraInfo.ParentTableID = 101
+		badMapping(t)
 	})
 }
 
@@ -320,16 +453,8 @@ func TestPartitionDDLR7CombinedRelationsCtxAndRace(t *testing.T) {
 		CombinedRelations(context.Context) ([]engine.Relation, bool, error)
 	}
 
-	newServableEngine := func() *Engine {
-		eng := &Engine{}
-		cc := cache.NewCatalog()
-		cc.UpdateDuration(types.TS{}, types.MaxTs())
-		eng.catalog.Store(cc)
-		return eng
-	}
-
 	t.Run("account_switched_ctx_and_missing_child_error", func(t *testing.T) {
-		eng := newServableEngine()
+		eng := newPartitionTestEngine()
 		op, txn := newResetTxnForTest(t, eng)
 		ps := &r4PartitionService{}
 		txn.proc.Base.PartitionService = ps
@@ -367,7 +492,7 @@ func TestPartitionDDLR7CombinedRelationsCtxAndRace(t *testing.T) {
 	})
 
 	t.Run("concurrent_first_read_race_and_complete_slice", func(t *testing.T) {
-		eng := newServableEngine()
+		eng := newPartitionTestEngine()
 		op, txn := newResetTxnForTest(t, eng)
 		ps := &r4PartitionService{}
 		txn.proc.Base.PartitionService = ps
@@ -410,7 +535,7 @@ func TestPartitionDDLR7CombinedRelationsCtxAndRace(t *testing.T) {
 	})
 
 	t.Run("second_child_failure_retry_and_cancel_isolation", func(t *testing.T) {
-		eng := newServableEngine()
+		eng := newPartitionTestEngine()
 		op, txn := newResetTxnForTest(t, eng)
 		ps := &r4PartitionService{}
 		txn.proc.Base.PartitionService = ps
