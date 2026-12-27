@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
+	hnswrt "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/indexfile"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -231,13 +232,11 @@ func NewHnswSync[T types.ArrayElement](sqlproc *sqlexec.SqlProcess,
 		return nil, err
 	}
 
-	if len(param.M) > 0 {
-		val, err := strconv.Atoi(param.M)
-		if err != nil {
-			return nil, err
-		}
-		idxcfg.Usearch.Connectivity = uint(val)
+	connectivity, err := hnswrt.ParseConnectivity(param.M)
+	if err != nil {
+		return nil, err
 	}
+	idxcfg.Usearch.Connectivity = connectivity
 
 	// default L2Sq
 	metrictype, ok := metric.OpTypeToUsearchMetric[param.OpType]

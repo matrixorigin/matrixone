@@ -192,6 +192,7 @@ const (
 
 	ErrParseErrorInDigestFn            uint16 = 20372
 	ErrUndisclosedParseErrorInDigestFn uint16 = 20373
+	ErrInvalidHNSWConnectivity         uint16 = 20374
 
 	// Match the 4.2-dev codes without changing legacy ErrInvalidTypeForJSON callers.
 	ErrInvalidJSONTextInParam  uint16 = 20366
@@ -596,6 +597,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrIndexAllRowsBad:              {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the index cannot store any of the %d rows; row %s: %s"},
 	ErrIndexInvalidJSON:             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the text the index parses as JSON is not valid JSON: %s"},
 	ErrIndexDatalink:                {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the index cannot read the datalink: %s"},
+	ErrInvalidHNSWConnectivity:      {ER_INTERNAL_ERROR, []string{MySQLDefaultSqlState}, "Connectivity must be at least 2, otherwise the index degenerates into ropes"},
 	// Truncating/dropping an FK-referenced parent is a defined user error, not
 	// an internal failure. Texts, SQLSTATEs and MySQL numbers mirror the
 	// upstream table in mysql_error_define.go (ER_TRUNCATE_ILLEGAL_FK 1701
