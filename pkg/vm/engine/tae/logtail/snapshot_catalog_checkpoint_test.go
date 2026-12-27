@@ -1,0 +1,228 @@
+package logtail
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/stretchr/testify/require"
+)
+
+// A checkpoint records object creation and retirement, not each append.
+type catalogCheckpointReader struct {
+	t               *testing.T
+	data, tombstone objectio.ObjectStats
+	drop            types.TS
+	done            bool
+}
+
+func (r *catalogCheckpointReader) Reset(context.Context) { r.done = false }
+
+func (r *catalogCheckpointReader) Read(_ context.Context, b *batch.Batch, mp *mpool.MPool) (bool, error) {
+	if r.done || r.data.BlkCnt() == 0 {
+		return true, nil
+	}
+	r.done = true
+	for i, stats := range []objectio.ObjectStats{r.data, r.tombstone} {
+		kind := ckputil.ObjectType_Data
+		if i == 1 {
+			kind = ckputil.ObjectType_Tombstone
+		}
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_Accout_Idx], uint32(0), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_DB_Idx], uint64(catalog.MO_CATALOG_ID), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_Table_Idx], uint64(catalog.MO_TABLES_ID), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_ObjectType_Idx], kind, false, mp))
+		require.NoError(r.t, vector.AppendBytes(b.Vecs[ckputil.TableObjectsAttr_ID_Idx], stats[:], false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx], types.BuildTS(1, 0), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], r.drop, false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_PhysicalAddr_Idx], types.Rowid{}, false, mp))
+	}
+	b.SetRowCount(2)
+	return false, nil
+}
+
+func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	write := func(b *batch.Batch, tombstone bool, commits ...int64) objectio.ObjectStats {
+		t.Helper()
+		defer b.Clean(mp)
+		seq := make([]uint16, len(b.Vecs))
+		for i := range seq {
+			seq[i] = uint16(i)
+		}
+		commit := vector.NewVec(objectio.TSType)
+		b.Vecs = append(b.Vecs, commit)
+		for _, n := range commits {
+			require.NoError(t, vector.AppendFixed(commit, ts(n), false, mp))
+		}
+		writer := ioutil.ConstructWriter(0, append(seq, objectio.SEQNUM_COMMITTS), -1, false, tombstone, fs)
+		writer.SetAppendable()
+		_, err := writer.WriteBatch(b)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		return writer.GetObjectStats(objectio.WithAppendable())
+	}
+	row := func(id uint64) *batch.Batch {
+		b, err := catalog.GenCreateTableTuple(catalog.Table{
+			TableId: id, DatabaseId: 50, DatabaseName: "db", TableName: "t",
+		}, mp, packer)
+		require.NoError(t, err)
+		return b
+	}
+	makeTombstones := func(rows ...*batch.Batch) *batch.Batch {
+		b := batch.NewWithSize(2)
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+		b.Vecs[1] = vector.NewVec(catalog.MoTablesTypes[catalog.MO_TABLES_CPKEY_IDX])
+		for _, r := range rows {
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], types.Rowid{}, false, mp))
+			require.NoError(t, vector.AppendBytes(b.Vecs[1], r.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0), false, mp))
+		}
+		b.SetRowCount(len(rows))
+		return b
+	}
+	data := row(100)
+	next := row(101)
+	_, err := data.AppendWithCopy(ctx, mp, next)
+	require.NoError(t, err)
+	next.Clean(mp)
+	tomb := makeTombstones(data)
+	carrier := &catalogCheckpointReader{t: t, data: write(data, false, 11, 20), tombstone: write(tomb, true, 20)}
+	apply := func(sm *SnapshotMeta, from, to int64, reader ckpDataReader) error {
+		t.Helper()
+		return sm.Update(ctx, fs, &CKPReader{mp: mp, ckpDataReader: reader}, ts(from), ts(to), "catalog-span")
+	}
+	applyWindow := func(sm *SnapshotMeta, from, to int64, reader ckpDataReader) error {
+		t.Helper()
+		return sm.ApplyScan(func(next *SnapshotMeta) error {
+			return apply(next, from, to, reader)
+		})
+	}
+
+	// Keep active appendable objects after their current rows are consumed.
+	// They can receive more rows before the next object event, which may be retirement.
+	active := NewSnapshotMeta()
+	activeData := row(100)
+	activeTombstone := makeTombstones(activeData)
+	activeDataStats := write(activeData, false, 11)
+	activeTombstoneStats := write(activeTombstone, true, 20)
+	require.NoError(t, applyWindow(active, 1, 10, &catalogCheckpointReader{
+		t: t, data: activeDataStats, tombstone: activeTombstoneStats,
+	}))
+	require.NoError(t, applyWindow(active, 11, 20, &catalogCheckpointReader{t: t}))
+	require.NotEmpty(t, active.pendingCatalog.objects)
+	require.NotEmpty(t, active.pendingCatalog.tombstones)
+	_, err = active.SaveMeta("active-catalog", fs)
+	require.NoError(t, err)
+	restoredActive := NewSnapshotMeta()
+	require.NoError(t, restoredActive.ReadMeta(ctx, "active-catalog", fs))
+	require.Equal(t, active.pendingCatalog, restoredActive.pendingCatalog)
+	active = restoredActive
+	require.NoError(t, applyWindow(active, 21, 30, &catalogCheckpointReader{t: t}))
+	require.NotEmpty(t, active.pendingCatalog.objects)
+	require.NotEmpty(t, active.pendingCatalog.tombstones)
+	updatedDataStats := activeDataStats
+	updatedTombstoneStats := activeTombstoneStats
+	require.NoError(t, objectio.SetObjectStatsRowCnt(&updatedDataStats, activeDataStats.Rows()+1))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(&updatedTombstoneStats, activeTombstoneStats.Rows()+1))
+	require.NoError(t, applyWindow(active, 21, 30, &catalogCheckpointReader{
+		t: t, data: updatedDataStats, tombstone: updatedTombstoneStats,
+	}))
+	require.Equal(t, updatedDataStats.Rows(), active.pendingCatalog.objects[activeDataStats.ObjectName().SegmentId()].stats.Rows())
+	require.Equal(t, updatedTombstoneStats.Rows(), active.pendingCatalog.tombstones[activeTombstoneStats.ObjectName().SegmentId()].stats.Rows())
+	require.NoError(t, applyWindow(active, 31, 40, &catalogCheckpointReader{
+		t: t, data: updatedDataStats, tombstone: updatedTombstoneStats, drop: ts(40),
+	}))
+	require.Empty(t, active.pendingCatalog.objects)
+	require.Empty(t, active.pendingCatalog.tombstones)
+
+	// Change only the checkpoint boundaries. Keep the physical blocks and policy identical.
+	p := NewPitrInfo()
+	p.database[50] = []types.TS{ts(12)}
+	testProtection := func(m *SnapshotMeta, phase string) bool {
+		drop, found := m.GetTableDropAt(100)
+		snaps, bounds := m.AccountToTableSnapshots(NewSnapshotInfo(), p)
+		created, deleted := ts(13), ts(20)
+		pinned := ObjectIsSnapshotRefers(&carrier.data, bounds[100], &created, &deleted, snaps[100])
+		t.Logf("%s ids=%v oldFound=%t oldDrop=%s policy=%v bound=%v pinned=%t", phase, m.GetAllTableIDs(), found, drop.ToString(), p.database[50], bounds[100], pinned)
+		return found && drop.EQ(&deleted) && pinned
+	}
+
+	mono := NewSnapshotMeta()
+	require.NoError(t, applyWindow(mono, 1, 20, carrier))
+	require.True(t, testProtection(mono, "control [1,20]"))
+
+	split := NewSnapshotMeta()
+	require.NoError(t, applyWindow(split, 1, 10, carrier))
+	require.Empty(t, split.GetAllTableIDs())
+
+	// Either kind of catalog object can be the only pending reference.
+	for _, tc := range []struct {
+		name     string
+		keepData bool
+	}{
+		{name: "pending-data-only", keepData: true},
+		{name: "pending-tombstone-only"},
+	} {
+		pending := NewSnapshotMeta()
+		require.NoError(t, applyWindow(pending, 1, 10, carrier))
+		if tc.keepData {
+			clear(pending.pendingCatalog.tombstones)
+		} else {
+			clear(pending.pendingCatalog.objects)
+		}
+		_, err := pending.SaveMeta(tc.name, fs)
+		require.NoError(t, err)
+		reloaded := NewSnapshotMeta()
+		require.NoError(t, reloaded.ReadMeta(ctx, tc.name, fs))
+		require.Equal(t, pending.pendingCatalog, reloaded.pendingCatalog)
+	}
+
+	require.NotEmpty(t, split.pendingCatalog.objects)
+	require.NotEmpty(t, split.pendingCatalog.tombstones)
+	_, err = split.SaveMeta("pending-catalog", fs)
+	require.NoError(t, err)
+	replay := NewSnapshotMeta()
+	require.NoError(t, replay.ReadMeta(ctx, "pending-catalog", fs))
+	require.Equal(t, split.pendingCatalog, replay.pendingCatalog)
+
+	// A failed scan after processing the rows must publish no partial state.
+	failure := errors.New("snapshot metadata write failed")
+	err = replay.ApplyScan(func(next *SnapshotMeta) error {
+		require.NoError(t, apply(next, 11, 20, &catalogCheckpointReader{t: t}))
+		return failure
+	})
+	require.ErrorIs(t, err, failure)
+	require.Empty(t, replay.GetAllTableIDs())
+	require.Equal(t, split.pendingCatalog, replay.pendingCatalog)
+
+	require.NoError(t, applyWindow(replay, 11, 20, &catalogCheckpointReader{t: t}))
+	mid := testProtection(replay, "replay and retry [11,20]")
+	carrier.drop = ts(30)
+	require.NoError(t, applyWindow(replay, 21, 30, carrier))
+	end := testProtection(replay, "split [21,30]")
+	require.True(t, mid && end, "every historical generation covered by PITR must remain protected")
+	require.Empty(t, replay.pendingCatalog.objects)
+	require.Empty(t, replay.pendingCatalog.tombstones)
+
+	// Once the one-hour PITR expires, the old generation can be collected.
+	require.NoError(t, replay.MergeTableInfo(NewSnapshotInfo(), p))
+	require.True(t, replay.GetAllTableIDs()[100])
+	require.NoError(t, replay.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
+	require.Equal(t, map[uint64]bool{101: true}, replay.GetAllTableIDs())
+}

@@ -17,6 +17,7 @@ package gc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -2043,76 +2044,57 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 			zap.String("snapshot-detail", c.mutation.snapshotMeta.String()))
 	}()
 
+	start, end := ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd()
 	var snapshotFile, accountFile ioutil.TSRangeFile
-	newFiles = make([]string, 0, 3)
-	saveSnapshot := func() (err2 error) {
-		select {
-		case <-ctx.Done():
-			err2 = context.Cause(ctx)
-			return
-		default:
-		}
-		name := ioutil.EncodeSnapshotMetadataName(
-			ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd(),
-		)
-		if snapSize, err2 = c.mutation.snapshotMeta.SaveMeta(
-			ioutil.MakeGCFullName(name),
-			c.fs,
-		); err2 != nil {
-			logutil.Error(
-				"GC-SAVE-SNAPSHOT-META-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err2),
-			)
-			return
-		}
-		newFiles = append(newFiles, ioutil.MakeGCFullName(name))
-		snapshotFile = ioutil.NewTSRangeFile(
-			name,
-			ioutil.SnapshotExt,
-			ckps[0].GetStart(),
-			ckps[len(ckps)-1].GetEnd(),
-		)
-		name = ioutil.EncodeAcctMetadataName(
-			ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd(),
-		)
-		if tableSize, err2 = c.mutation.snapshotMeta.SaveTableInfo(
-			ioutil.MakeGCFullName(name),
-			c.fs,
-		); err2 != nil {
-			logutil.Error(
-				"GC-SAVE-TABLE-META-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err2),
-			)
-		}
-		newFiles = append(newFiles, ioutil.MakeGCFullName(name))
-		accountFile = ioutil.NewTSRangeFile(
-			name,
-			ioutil.AcctExt,
-			ckps[0].GetStart(),
-			ckps[len(ckps)-1].GetEnd(),
-		)
-		return
-	}
-
-	gcWindow = NewGCWindow(c.mp, c.fs)
 	var gcMetaFile string
-	if gcMetaFile, err = gcWindow.ScanCheckpoints(
-		ctx,
-		ckps,
-		c.getCkpReader,
-		c.mutUpdateSnapshotMetaLocked,
-		saveSnapshot,
-		memoryBuffer,
-	); err != nil {
+	newFiles = make([]string, 0, 3)
+	gcWindow = NewGCWindow(c.mp, c.fs)
+	err = c.mutation.snapshotMeta.ApplyScan(func(next *logtail.SnapshotMeta) error {
+		update := func(ckp *checkpoint.CheckpointEntry, data *logtail.CKPReader) error {
+			return next.Update(ctx, c.fs, data, ckp.GetStart(), ckp.GetEnd(), c.TaskNameLocked())
+		}
+		save := func() error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			var saveErr error
+			name := ioutil.EncodeSnapshotMetadataName(start, end)
+			if snapSize, saveErr = next.SaveMeta(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
+				return fmt.Errorf("save GC snapshot metadata: %w", saveErr)
+			}
+			if snapSize > 0 {
+				newFiles = append(newFiles, ioutil.MakeGCFullName(name))
+				snapshotFile = ioutil.NewTSRangeFile(name, ioutil.SnapshotExt, start, end)
+			}
+			name = ioutil.EncodeAcctMetadataName(start, end)
+			if tableSize, saveErr = next.SaveTableInfo(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
+				return fmt.Errorf("save GC table metadata: %w", saveErr)
+			}
+			if tableSize > 0 {
+				newFiles = append(newFiles, ioutil.MakeGCFullName(name))
+				accountFile = ioutil.NewTSRangeFile(name, ioutil.AcctExt, start, end)
+			}
+			return nil
+		}
+		var scanErr error
+		gcMetaFile, scanErr = gcWindow.ScanCheckpoints(ctx, ckps, c.getCkpReader, update, save, memoryBuffer)
+		return scanErr
+	})
+	if err != nil {
 		gcWindow.Close()
-		gcWindow = nil
-		return
+		// A failed window must not leave newer snapshot metadata for replay.
+		if len(newFiles) > 0 {
+			err = errors.Join(err, c.fs.Delete(context.WithoutCancel(ctx), newFiles...))
+		}
+		return nil, nil, err
 	}
 	newFiles = append(newFiles, ioutil.MakeFullName(gcWindow.dir, gcMetaFile))
-	c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
-	c.mutAddMetaFileLocked(accountFile.GetName(), accountFile)
+	if snapSize > 0 {
+		c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
+	}
+	if tableSize > 0 {
+		c.mutAddMetaFileLocked(accountFile.GetName(), accountFile)
+	}
 	c.mutAddMetaFileLocked(
 		gcMetaFile,
 		ioutil.NewTSRangeFile(
@@ -2123,20 +2105,6 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 		),
 	)
 	return
-}
-
-func (c *checkpointCleaner) mutUpdateSnapshotMetaLocked(
-	ckp *checkpoint.CheckpointEntry,
-	data *logtail.CKPReader,
-) error {
-	return c.mutation.snapshotMeta.Update(
-		c.ctx,
-		c.fs,
-		data,
-		ckp.GetStart(),
-		ckp.GetEnd(),
-		c.TaskNameLocked(),
-	)
 }
 
 // checkGCDelitionAlert checks if GC has not deleted any files in 4 hours
