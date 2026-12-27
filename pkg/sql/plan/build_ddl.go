@@ -5984,7 +5984,13 @@ func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.In
 			// (BuildSecondaryIndexDefs). Any KeyType registered with the
 			// plugin registry is supported; anything else is rejected.
 			if p, ok := indexplugin.Get(indexInfo.KeyType.ToString()); ok {
-				indexDef, tableDef, err = p.Plan().BuildSecondaryIndexDefs(ctx, indexInfo, colMap, existedIndexes, pkeyName)
+				// CREATE TABLE builds indexes in this loop. ALTER and CREATE INDEX
+				// supply the current table's indexes separately.
+				priorIndexes := existedIndexes
+				if priorIndexes == nil {
+					priorIndexes = createTable.TableDef.Indexes
+				}
+				indexDef, tableDef, err = p.Plan().BuildSecondaryIndexDefs(ctx, indexInfo, colMap, priorIndexes, pkeyName)
 			} else {
 				return moerr.NewInvalidInputNoCtxf("unsupported index type: %s", indexInfo.KeyType.ToString())
 			}

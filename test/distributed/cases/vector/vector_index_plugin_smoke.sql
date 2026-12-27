@@ -9,6 +9,20 @@ create database vector_plugin_smoke;
 use vector_plugin_smoke;
 
 -- ---------------- HNSW (gated by the plugin's ExperimentalFlag hook) --------
+set experimental_hnsw_index = 1;
+create table dup (id bigint primary key, v vecf32(2), key ix using hnsw(v), key iy using hnsw(v));
+select count(*) as remaining_tables from mo_catalog.mo_tables where reldatabase = 'vector_plugin_smoke';
+select count(*) as remaining_indexes from mo_catalog.mo_indexes where database_id = (select dat_id from mo_catalog.mo_database where datname = 'vector_plugin_smoke');
+create table separate_cols (id bigint primary key, v vecf32(2), w vecf32(2), key ix using hnsw(v), key iy using hnsw(w));
+select count(distinct name) as hnsw_indexes from mo_catalog.mo_indexes where algo = 'hnsw' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = 'vector_plugin_smoke' and relname = 'separate_cols');
+
+-- Use two apostrophes so mo-tester splits the statements correctly.
+create table `o'brien's` (id bigint primary key, v vecf32(2), k int);
+insert into `o'brien's` values (1,'[1,0]',1),(2,'[2,0]',2);
+create index reg on `o'brien's` (k);
+create index ix using hnsw on `o'brien's` (v);
+select count(distinct name) as hnsw_indexes from mo_catalog.mo_indexes where algo = 'hnsw' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = 'vector_plugin_smoke' and relname = 'o''brien''s');
+
 set experimental_hnsw_index = 0;
 create table h (a bigint primary key, v vecf32(3));
 insert into h values (1, '[1,1,1]'), (2, '[2,2,2]'), (3, '[3,3,3]'), (4, '[8,8,8]');
