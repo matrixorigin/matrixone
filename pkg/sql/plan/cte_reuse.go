@@ -16,6 +16,7 @@ package plan
 
 import (
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -141,15 +142,7 @@ func (builder *QueryBuilder) cteProducerCost(nodeID int32, seen map[int32]bool) 
 }
 
 func sameCTEOutput(left, right cteOccurrence) bool {
-	if len(left.headings) != len(right.headings) || len(left.types) != len(right.types) {
-		return false
-	}
-	for i := range left.headings {
-		if left.headings[i] != right.headings[i] || !samePlanType(left.types[i], right.types[i]) {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(left.headings, right.headings) && slices.EqualFunc(left.types, right.types, samePlanType)
 }
 
 func samePlanType(left, right planpb.Type) bool {
@@ -309,7 +302,11 @@ func (builder *QueryBuilder) appendSharedCTEScan(cteRef *CTERef, occurrence cteO
 				ColPos: int32(i),
 			}},
 		}
-		cols[i] = &planpb.ColDef{Name: occurrence.headings[i], Typ: occurrence.types[i]}
+		// Internal scale slots travel in the row but have no SQL name.
+		cols[i] = &planpb.ColDef{Typ: occurrence.types[i]}
+		if i < len(occurrence.headings) {
+			cols[i].Name = occurrence.headings[i]
+		}
 	}
 	node := &planpb.Node{
 		NodeType:    planpb.Node_SINK_SCAN,

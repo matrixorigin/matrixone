@@ -15179,6 +15179,12 @@ var supportedOthersBuiltIns = []FuncNew{
 					}
 				},
 			},
+			{
+				overloadId:       DroppedDefaultOverload,
+				sessionDependent: true,
+				retType:          func(args []types.Type) types.Type { return args[1] },
+				newOp:            func() executeLogicOfOverload { return droppedDefault },
+			},
 		},
 	},
 
