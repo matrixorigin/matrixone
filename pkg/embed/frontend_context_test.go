@@ -648,11 +648,21 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from denominators where
  (n+1/4)/cast(d as decimal(20,4)) <> (n+1/4)/if(id=2,1/2,cast(d as decimal(20,4)))`).Scan(&changed))
 			require.Equal(t, 1, changed)
+			// Only two fractional operands require a second nine-digit
+			// group here. Check the selected rows against a fixed bound.
+			var ids string
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id)
+ from denominators where abs(1.0/if(id%2=0,cast(d as decimal(12,1)),d))>0.333333333`).Scan(&ids))
+			require.Equal(t, "2,4", ids)
+			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id)
+ from denominators where abs(if(id<=2,1.0,1)/if(id%2=0,cast(d as decimal(12,1)),d))>0.333333333`).Scan(&ids))
+			require.Equal(t, "2", ids)
+
 			// Read the affected keys inside the transaction. Counts alone
 			// cannot tell whether the condition selected the right row.
 			exec(t, "begin")
+			exec(t, "delete from denominators where 1.0/cast(d as decimal(12,1)) <> 1.0/cast(d as decimal(12,5))")
 			exec(t, "delete from denominators where (n+1/4)/abs(d) <> (n+1/4)/(select if(false,1/2,3))")
-			var ids string
 			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
 			require.Equal(t, "1,2,3,4", ids)
 			for _, divisor := range []string{

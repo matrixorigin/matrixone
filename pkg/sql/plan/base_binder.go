@@ -1188,12 +1188,6 @@ func (b *baseBinder) divisionIncrement() int32 {
 	return 4
 }
 
-const decimalGroupDigits = 9
-
-func decimalGroupScale(scale int32) int32 {
-	return (scale + decimalGroupDigits - 1) / decimalGroupDigits * decimalGroupDigits
-}
-
 func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castType *Type) (*Expr, error) {
 	// Exact integer literals have zero input scale. Preserve DECIMAL metadata
 	// in the text and prepared statement protocols.
@@ -1206,7 +1200,7 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 		// explicit DECIMAL cast. Round once at the requested scale, or
 		// truncate at the last available group and let CAST pad zeros.
 		displayScale := scale
-		available := decimalGroupScale(scale)
+		available := function.DecimalDivisionScale(0, 0, scale)
 		if castType != nil {
 			scale = min(castType.Scale, available)
 		} else if b.division.working {
@@ -3817,7 +3811,7 @@ func (b *baseBinder) bindExactDivision(x, y *Expr) (*Expr, error) {
 	}
 	limit := min(function.MaxWorkingScale, max(uint64Scale, needed))
 	increment := b.divisionIncrement()
-	scale := min(limit, decimalGroupScale(ls+rs+increment))
+	scale := min(limit, function.DecimalDivisionScale(ls, rs, increment))
 	width := max(1, lw-ls+rs+scale)
 	output := Type{Id: int32(types.T_decimal128), Width: min(function.MaxWorkingScale, width), Scale: scale}
 	if width > 38 || lw > 38 || rw > 38 {
@@ -3832,7 +3826,7 @@ func (b *baseBinder) bindExactDivision(x, y *Expr) (*Expr, error) {
 		declared.Scale = min(30, left.display+increment)
 	}
 	display := divisionDisplay{typ: declared}
-	minimum := decimalGroupScale(left.minimum + right.minimum + increment)
+	minimum := function.DecimalDivisionScale(left.minimum, right.minimum, increment)
 	if minimum < scale {
 		digits, err := b.quotientScaleExpr(left.scaleExpr(), right.scaleExpr(), increment)
 		if err != nil {
@@ -3854,11 +3848,8 @@ func (b *baseBinder) bindExactDivision(x, y *Expr) (*Expr, error) {
 	return result, nil
 }
 
-// Vector counterpart of decimalGroupScale. This expression is needed
-// only while the selected arms can end in different nine-digit groups.
 func (b *baseBinder) quotientScaleExpr(left, right *Expr, increment int32) (*Expr, error) {
-	// The common case is one selector over fixed scales. Resolve its
-	// constant branches once instead of doing four operations per row.
+	// Resolve a single selector over fixed scales at bind time.
 	if left.GetLit() != nil {
 		left, right = right, left
 	}
@@ -3867,25 +3858,22 @@ func (b *baseBinder) quotientScaleExpr(left, right *Expr, increment int32) (*Exp
 		if len(indexes) > 0 && slices.IndexFunc(indexes, func(i int) bool { return f.Args[i].GetLit() == nil }) < 0 {
 			args := slices.Clone(f.Args)
 			for _, i := range indexes {
-				total := int32(args[i].GetLit().GetI64Val()+right.GetLit().GetI64Val()) + increment
-				args[i] = makePlan2Int64ConstExprWithType(int64(decimalGroupScale(total)))
+				scale := function.DecimalDivisionScale(int32(args[i].GetLit().GetI64Val()), int32(right.GetLit().GetI64Val()), increment)
+				args[i] = makePlan2Int64ConstExprWithType(int64(scale))
 			}
 			return b.bindFunction(f.Func.ObjName, args)
 		}
 	}
-	total, err := b.bindFunction("+", []*Expr{left, right})
-	if err != nil {
-		return nil, err
-	}
-	padded, err := b.bindFunction("+", []*Expr{total, makePlan2Int64ConstExprWithType(int64(increment) + decimalGroupDigits - 1)})
-	if err != nil {
-		return nil, err
-	}
-	groups, err := b.bindFunction("div", []*Expr{padded, makePlan2Int64ConstExprWithType(decimalGroupDigits)})
-	if err != nil {
-		return nil, err
-	}
-	return b.bindFunction("*", []*Expr{groups, makePlan2Int64ConstExprWithType(decimalGroupDigits)})
+	// Keep one copy of each scale expression even when both inputs vary.
+	// Expanding both rounding bounds here would duplicate nested selectors.
+	ref := getFunctionObjRef(function.EncodeOverloadID(function.DECIMAL_DIV_SCALE, 0), "_decimal_div_scale")
+	return &Expr{
+		Typ: Type{Id: int32(types.T_int64), NotNullable: left.Typ.NotNullable && right.Typ.NotNullable},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: ref,
+			Args: []*Expr{left, right, makePlan2Int64ConstExprWithType(int64(increment))},
+		}},
+	}, nil
 }
 
 // Resolve the ordinary overload for expressions containing a quotient.

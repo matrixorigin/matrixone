@@ -488,6 +488,22 @@ const WorkingDivideOverload = 3
 // MaxWorkingScale is the precision limit used for exact SQL division.
 const MaxWorkingScale = 65
 
+// DecimalDivisionScale returns the fractional digits available before display
+// rounding. MySQL pads each operand to a group of nine independently. Those
+// padding digits count towards div_precision_increment.
+func DecimalDivisionScale(left, right, increment int32) int32 {
+	pad := func(scale int32) int32 { return (scale + 8) / 9 * 9 }
+	return max(pad(left)+pad(right), pad(left+right+increment))
+}
+
+func decimalDivScale(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *FunctionSelectList) error {
+	// The binder supplies the session increment as a non-null literal.
+	increment := int32(vector.GetFixedAtNoTypeCheck[int64](parameters[2], 0))
+	return opBinaryFixedFixedToFixed(parameters[:2], result, proc, length, func(left, right int64) int64 {
+		return int64(DecimalDivisionScale(int32(left), int32(right), increment))
+	}, rows)
+}
+
 func workingDivide(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *FunctionSelectList) error {
 	left, right := parameters[0].GetType(), parameters[1].GetType()
 	out := result.GetResultVector().GetType()

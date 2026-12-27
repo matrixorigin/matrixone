@@ -2073,6 +2073,18 @@ var supportedOperators = []FuncNew{
 		},
 	},
 
+	{
+		functionId: DECIMAL_DIV_SCALE,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_int64, types.T_int64, types.T_int64},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return decimalDivScale },
+		}},
+	},
+
 	// operator `div`
 	// return integer part of a / b if b was not zero.
 	// return null if any of parameters was null.
