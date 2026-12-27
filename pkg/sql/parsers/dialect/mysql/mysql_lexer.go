@@ -581,7 +581,14 @@ func (l *Lexer) advanceLateralContext(typ int) {
 		return
 	}
 	if f.clause == lateralClauseFuncFrom {
-		return
+		// A function name can also be a table target, as in INSERT INTO
+		// trim (SELECT ...). Only a query term in this frame disambiguates
+		// it. VALUES(col) is a scalar expression, unlike VALUES ROW(...).
+		if typ == SELECT || typ == WITH || typ == TABLE || (typ == VALUES && l.nextTokenIs(ROW)) {
+			f.clause = lateralClauseExpr
+		} else {
+			return
+		}
 	}
 
 	switch typ {

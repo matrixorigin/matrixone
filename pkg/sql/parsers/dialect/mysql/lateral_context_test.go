@@ -15,6 +15,7 @@
 package mysql
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -209,6 +210,8 @@ func TestLateralContextExpressions(t *testing.T) {
 }
 
 func TestLateralContextUpdateAndTables(t *testing.T) {
+	t.Run("func_from_table_names", testFuncFromTableNames)
+
 	for _, sql := range []string{
 		"update lateral (select 7 as k) x join u on true set u.k = x.k",
 		"update low_priority lateral (select 7 as k) x join u on true set u.k = x.k",
@@ -1082,44 +1085,6 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 		})
 
 		t.Run("typecast_set_preserves_join_on_and_oj_lateral", func(t *testing.T) {
-			assertLateralDerivedSelect := func(t *testing.T, tables tree.TableExprs) {
-				t.Helper()
-				var find func(tree.TableExpr) *tree.AliasedTableExpr
-				find = func(expr tree.TableExpr) *tree.AliasedTableExpr {
-					switch n := expr.(type) {
-					case *tree.AliasedTableExpr:
-						if n.Lateral {
-							return n
-						}
-						return find(n.Expr)
-					case *tree.JoinTableExpr:
-						if a := find(n.Left); a != nil {
-							return a
-						}
-						return find(n.Right)
-					case *tree.ParenTableExpr:
-						return find(n.Expr)
-					}
-					return nil
-				}
-				var found *tree.AliasedTableExpr
-				for _, tbl := range tables {
-					if a := find(tbl); a != nil {
-						found = a
-						break
-					}
-				}
-				require.NotNil(t, found, "expected AliasedTableExpr with Lateral=true")
-				innerExpr := found.Expr
-				for p, ok := innerExpr.(*tree.ParenTableExpr); ok; p, ok = innerExpr.(*tree.ParenTableExpr) {
-					innerExpr = p.Expr
-				}
-				_, isTableFunc := innerExpr.(*tree.TableFunction)
-				require.False(t, isTableFunc, "expected derived table, not *tree.TableFunction")
-				_, isSel := innerExpr.(*tree.Select)
-				require.True(t, isSel, "expected *tree.Select inside Lateral, got %T", innerExpr)
-			}
-
 			for _, tc := range []struct {
 				name string
 				sql  string
@@ -1335,4 +1300,239 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 			))
 		})
 	})
+}
+
+// Check the actual alias in the FROM list. With double parentheses, the
+// same input can also parse as a call to a table function named lateral.
+func assertLateralDerivedSelect(t *testing.T, tables tree.TableExprs) {
+	t.Helper()
+	var findAlias func(tree.TableExpr) *tree.AliasedTableExpr
+	findAlias = func(expr tree.TableExpr) *tree.AliasedTableExpr {
+		switch n := expr.(type) {
+		case *tree.AliasedTableExpr:
+			if n.As.Alias == "x" {
+				return n
+			}
+			return findAlias(n.Expr)
+		case *tree.JoinTableExpr:
+			if a := findAlias(n.Left); a != nil {
+				return a
+			}
+			return findAlias(n.Right)
+		case *tree.ParenTableExpr:
+			return findAlias(n.Expr)
+		}
+		return nil
+	}
+	var aliased *tree.AliasedTableExpr
+	for _, tbl := range tables {
+		if a := findAlias(tbl); a != nil {
+			aliased = a
+			break
+		}
+	}
+	require.NotNil(t, aliased, "expected table alias x")
+	inner := aliased.Expr
+	for p, ok := inner.(*tree.ParenTableExpr); ok; p, ok = inner.(*tree.ParenTableExpr) {
+		inner = p.Expr
+	}
+	require.IsType(t, &tree.Select{}, inner, "expected derived SELECT at x")
+	require.True(t, aliased.Lateral, "expected Lateral=true at x")
+}
+
+// A non-reserved function name can also be the target of a parenthesized query.
+func testFuncFromTableNames(t *testing.T) {
+	// Check the first token itself: a later SELECT in a CTE or UNION could
+	// otherwise mask failure to recognize the initial query term.
+	for _, term := range []string{"select 1", "with c as (select 1) select * from c", "table p", "values row(1)"} {
+		t.Run("query_start/"+term, func(t *testing.T) {
+			l := NewLexer(dialect.MYSQL, "insert into trim ("+term+")", 1)
+			var v yySymType
+			for _, tok := range []int{INSERT, INTO, TRIM, '('} {
+				require.Equal(t, tok, l.Lex(&v))
+			}
+			l.Lex(&v)
+			require.Equal(t, lateralClauseExpr, l.lateralFrame.clause)
+		})
+	}
+
+	assertDerivedSelect := func(t *testing.T, query tree.SelectStatement) {
+		t.Helper()
+		// The LATERAL is in the main query's rightmost SELECT, which may
+		// follow a WITH clause or a parenthesized/set-operation query term.
+		for {
+			switch q := query.(type) {
+			case *tree.Select:
+				query = q.Select
+			case *tree.ParenSelect:
+				query = q.Select
+			case *tree.UnionClause:
+				query = q.Right
+			case *tree.SelectClause:
+				require.NotNil(t, q.From)
+				assertLateralDerivedSelect(t, q.From.Tables)
+				return
+			default:
+				t.Fatalf("unexpected query type %T", q)
+			}
+		}
+	}
+
+	statements := []struct {
+		name   string
+		prefix string
+	}{
+		{"insert_into", "insert into"},
+		{"insert", "insert"},
+		{"insert_ignore", "insert ignore into"},
+		{"insert_overwrite", "insert overwrite into"},
+		{"replace_into", "replace into"},
+		{"replace", "replace"},
+		{"replace_low_priority", "replace low_priority into"},
+		{"create_table", "create table"},
+		{"create_temporary_table", "create temporary table if not exists"},
+	}
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{"comma", "select 1 from p, lateral %sselect 7%s x"},
+		{"correlated", "select x.z from (select 7 as u) p, lateral %sselect p.u as z%s x"},
+		{"typecast_set_oj", "select 1 from p join q on null::set('a') is null, {oj r join s using(k)}, lateral %sselect 7%s x"},
+		{"with_join", "with c as (select 1 as k) select 1 from c join lateral %sselect 7%s x on true"},
+		{"union", "(select 1) union all select 1 from p, lateral %sselect 7%s x"},
+		{"first_table", "select 1 from lateral %sselect 7%s x"},
+		{"inside_oj", "select 1 from {oj lateral %sselect 7%s x}"},
+		{"table_union", "table p union all select 1 from p, lateral %sselect 7%s x"},
+		{"values_union", "values row(1) union all select 1 from p, lateral %sselect 7%s x"},
+	}
+	parens := []struct {
+		name  string
+		left  string
+		right string
+	}{
+		{"single", "(", ")"},
+		{"double", "((", "))"},
+	}
+	for _, keyword := range []string{"trim", "substring", "substr", "mid", "extract"} {
+		for _, target := range []string{keyword, "db." + keyword} {
+			for _, statement := range statements {
+				for _, query := range queries {
+					for _, p := range parens {
+						name := statement.name + "/" + target + "/" + query.name + "/" + p.name
+						t.Run(name, func(t *testing.T) {
+							sql := statement.prefix + " " + target + " (" + fmt.Sprintf(query.sql, p.left, p.right) + ")"
+							stmt, err := ParseOne(t.Context(), sql, 1)
+							require.NoError(t, err, sql)
+							defer stmt.Free()
+							switch s := stmt.(type) {
+							case *tree.Insert:
+								assertDerivedSelect(t, s.Rows)
+							case *tree.Replace:
+								assertDerivedSelect(t, s.Rows)
+							case *tree.CreateTable:
+								require.True(t, s.IsAsSelect)
+								assertDerivedSelect(t, s.AsSource)
+							default:
+								t.Fatalf("unexpected statement %T", stmt)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+
+	for _, prefix := range []string{"insert into", "replace into"} {
+		t.Run(prefix+"_returning_udf", func(t *testing.T) {
+			sql := prefix + " db.trim (select 1 from p join q on null::set('a') is null, {oj r join s using(k)}, lateral ((select 7)) x) returning 1, lateral((select 7))"
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err, sql)
+			defer stmt.Free()
+			var returning tree.SelectExprs
+			switch s := stmt.(type) {
+			case *tree.Insert:
+				assertDerivedSelect(t, s.Rows)
+				returning = s.Returning
+			case *tree.Replace:
+				assertDerivedSelect(t, s.Rows)
+				returning = s.Returning
+			default:
+				t.Fatalf("unexpected statement %T", stmt)
+			}
+			require.Len(t, returning, 2)
+			fn, ok := returning[1].Expr.(*tree.FuncExpr)
+			require.True(t, ok)
+			require.Equal(t, "lateral", fn.FuncName.Compare())
+		})
+	}
+
+	for _, p := range parens {
+		t.Run("procedure_if_0/"+p.name, func(t *testing.T) {
+			sql := "begin if 0 then insert into db.trim (select 1 from p, lateral " + p.left + "select 7" + p.right + " x); end if; select 7; end"
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err, sql)
+			defer stmt.Free()
+			cs := stmt.(*tree.CompoundStmt)
+			ifStmt := cs.Stmts[0].(*tree.IfStmt)
+			insert := ifStmt.Body[0].(*tree.Insert)
+			assertDerivedSelect(t, insert.Rows)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"quoted_target", "insert into db.`trim` (select 1 from p, lateral (select 7) x)"},
+		{"ordinary_target", "insert into db.dst (select 1 from p, lateral (select 7) x)"},
+		{"target_columns", "insert into db.trim(k) (select 1 from p, lateral (select 7) x)"},
+		{"unparenthesized_query", "insert into db.trim select 1 from p, lateral (select 7) x"},
+		{"nested_query", "insert into db.trim ((select 1 from p, lateral (select 7) x))"},
+		{"ctas", "create table db.trim as (select 1 from p, lateral (select 7) x)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err, tc.sql)
+			defer stmt.Free()
+			switch s := stmt.(type) {
+			case *tree.Insert:
+				assertDerivedSelect(t, s.Rows)
+			case *tree.CreateTable:
+				require.True(t, s.IsAsSelect)
+				assertDerivedSelect(t, s.AsSource)
+			default:
+				t.Fatalf("unexpected statement %T", stmt)
+			}
+		})
+	}
+
+	// A real function's FROM introduces an expression. The inner scalar
+	// subquery opens its own frame and must not change that classification.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"trim", "select trim(a from lateral((select 7)))"},
+		{"substring", "select substring(a from lateral((select 7)))"},
+		{"substr", "select substr(a from lateral((select 7)))"},
+		{"mid", "select mid(a from lateral((select 7)))"},
+		{"extract", "select extract(day from lateral((select 7)))"},
+		{"trim_subquery", "select trim((select 1) from lateral((select 7)))"},
+		{"trim_values", "select trim(values(v) from lateral((select 7)))"},
+		{"substring_values", "select substring(values(v) from lateral((select 7)))"},
+	} {
+		t.Run(tc.name+"_from_udf", func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err, tc.sql)
+			defer stmt.Free()
+			sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
+			outer, ok := sc.Exprs[0].Expr.(*tree.FuncExpr)
+			require.True(t, ok)
+			require.NotEmpty(t, outer.Exprs)
+			inner, ok := outer.Exprs[len(outer.Exprs)-1].(*tree.FuncExpr)
+			require.True(t, ok)
+			require.Equal(t, "lateral", inner.FuncName.Compare())
+		})
+	}
 }

@@ -144,6 +144,11 @@ func TestLateralGuardMySQL(t *testing.T) {
 			{"like_0900_nested_subquery", "select q.id, x.m1 from qc q join lateral (select (select q.v like 'a') m1) x on true where q.id = 1", []string{"1,1"}},
 			{"like_0900_explicit_override", "select q.id, x.m1 from qc q join lateral (select q.v like ('a' collate utf8mb4_0900_as_cs) m1) x on true where q.id = 1", []string{"1,0"}},
 			{"substring_from_udf", "select substring('abcdef' from lateral((select 2)))", []string{"bcdef"}},
+			{"substr_from_udf", "select substr('abcdef' from lateral((select 2)))", []string{"bcdef"}},
+			{"mid_from_udf", "select mid('abcdef' from lateral((select 2)))", []string{"bcdef"}},
+			{"trim_from_udf", "select trim('7' from lateral((select 717)))", []string{"1"}},
+			{"trim_subquery_from_udf", "select trim((select '7') from lateral((select 717)))", []string{"1"}},
+			{"extract_from_udf", "select extract(day from lateral((select 20261227))::varchar)", []string{"27"}},
 			{"straight_join_select_udf", "select straight_join 0, lateral((select 7))", []string{"0,7"}},
 			{"index_hint_order_by_lateral", "select pidx.k, x.z from pidx use index for order by (ix), lateral (select pidx.k z) x order by pidx.k", []string{"10,10", "20,20"}},
 			{"index_hint_group_by_lateral", "select pidx.k, x.z from pidx force index for group by (ix), lateral (select pidx.k z) x order by pidx.k", []string{"10,10", "20,20"}},
@@ -289,6 +294,90 @@ func TestLateralGuardMySQL(t *testing.T) {
 			got, err := query(t, "call r12_set_oj()")
 			require.NoError(t, err)
 			require.Equal(t, []string{"7"}, got)
+		})
+
+		// All five function keywords are also legal table names. A query
+		// immediately following such a target in parentheses must retain its
+		// LATERAL derived table semantics at the MySQL protocol entry point.
+		t.Run("parenthesized_write_query_func_name_target", func(t *testing.T) {
+			type sourceQuery struct {
+				name, query, lateralSelect string
+				want                       []string
+			}
+			sources := []sourceQuery{
+				{"select", "select x.z from q, %s", "select 7 as z", []string{"7"}},
+				{"with", "with c as (select 7 as u) select x.z from c join %s on true", "select c.u as z", []string{"7"}},
+				{"union", "(select 1 as z) union all select x.z from q, %s", "select 7 as z", []string{"1", "7"}},
+			}
+			for _, keyword := range []string{"trim", "substring", "substr", "mid", "extract"} {
+				for _, qualified := range []bool{false, true} {
+					target, qualification := keyword, "bare"
+					if qualified {
+						target, qualification = database+"."+keyword, "qualified"
+					}
+					for _, op := range []struct {
+						name, prefix string
+					}{
+						{"insert", "insert into "},
+						{"replace", "replace into "},
+						{"create", "create table "},
+					} {
+						t.Run(keyword+"/"+qualification+"/"+op.name, func(t *testing.T) {
+							execOK := func(t *testing.T, stmt string) {
+								t.Helper()
+								_, err := conn.ExecContext(ctx, stmt)
+								require.NoError(t, err, stmt)
+							}
+							// Reuse a target for this group of INSERT/REPLACE cases.
+							// Quote setup and cleanup so they cannot share the bug
+							// under test; the write statement uses the raw keyword.
+							quotedTarget := database + ".`" + keyword + "`"
+							drop := "drop table if exists " + quotedTarget
+							if op.name != "create" {
+								execOK(t, "create table "+quotedTarget+"(z int primary key)")
+								defer execOK(t, drop)
+							}
+							groupSources := append([]sourceQuery(nil), sources...)
+							if keyword == "trim" {
+								groupSources = append(groupSources, sourceQuery{
+									"typecast_set_oj", "select x.z from (select 1 as u) p join (select 2 as v) q on null::set('a') is null, {oj (select 1 as k) r left join (select 1 as k) s using(k)}, %s", "select p.u as z", []string{"1"},
+								})
+								if qualified && op.name == "insert" {
+									groupSources = append(groupSources,
+										sourceQuery{"correlated", "select x.z from (select 7 as u) p, %s", "select p.u as z", []string{"7"}},
+										sourceQuery{"first_table", "select x.z from %s", "select 7 as z", []string{"7"}},
+										sourceQuery{"oj_inner", "select x.z from {oj %s}", "select 7 as z", []string{"7"}},
+										sourceQuery{"table_union", "table q union all select x.z from q, %s", "select 7 as z", []string{"1", "7"}},
+										sourceQuery{"values_union", "values row(1) union all select x.z from q, %s", "select 7 as z", []string{"1", "7"}},
+									)
+								}
+							}
+							for _, source := range groupSources {
+								for _, parens := range []struct{ name, format string }{
+									{"single", "lateral (%s) x"},
+									{"double", "lateral ((%s)) x"},
+								} {
+									t.Run(source.name+"/"+parens.name, func(t *testing.T) {
+										if op.name == "create" {
+											// CTAS owns this target even if execution fails
+											// after the table creation step.
+											defer execOK(t, drop)
+										} else {
+											execOK(t, "delete from "+quotedTarget)
+										}
+										lateral := fmt.Sprintf(parens.format, source.lateralSelect)
+										sql := op.prefix + target + " (" + fmt.Sprintf(source.query, lateral) + ")"
+										execOK(t, sql)
+										got, err := query(t, "select * from "+quotedTarget)
+										require.NoError(t, err, sql)
+										require.ElementsMatch(t, source.want, got, sql)
+									})
+								}
+							}
+						})
+					}
+				}
+			}
 		})
 
 		t.Run("like_0900_prepared_param", func(t *testing.T) {
