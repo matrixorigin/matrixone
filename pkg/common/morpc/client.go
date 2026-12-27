@@ -276,7 +276,7 @@ func WithClientAutoCreateQueueWaitTimeout(timeout time.Duration) ClientOption {
 
 // WithClientParallelStreamExpansion allows concurrent exclusive streams to
 // expand a busy pool in parallel. Cold starts and shared requests still
-// coalesce. All claims use the normal queue, deadlines and pool wakeups.
+// coalesce. All claims use the same deadlines and pool wakeups.
 func WithClientParallelStreamExpansion() ClientOption {
 	return func(c *client) {
 		c.options.parallelStreamExpansion = true
@@ -1525,6 +1525,7 @@ type backendCreateState struct {
 	// lookups for balancing, not live waiters.
 	next        *backendCreateState
 	assignments uint64
+	burst       bool // owned by the dedicated stream worker, not a shared worker
 
 	generation *backendGeneration
 	queuedAt   time.Time

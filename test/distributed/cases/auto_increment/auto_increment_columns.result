@@ -856,4 +856,20 @@ select new_id from issue_23143_copy_auto_increment order by new_id;
 new_id
 7
 500
+set @retired_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'issue_23143_copy_auto_increment');
+begin;
+drop table issue_23143_copy_auto_increment;
+select count(*) as pending from mo_catalog.mo_increment_gc where table_id = @retired_id;
+pending
+1
+rollback;
+select count(*) as pending from mo_catalog.mo_increment_gc where table_id = @retired_id;
+pending
+0
+insert into issue_23143_copy_auto_increment(payload) values (6);
+select new_id from issue_23143_copy_auto_increment order by new_id;
+new_id
+7
+500
+501
 drop table issue_23143_copy_auto_increment;

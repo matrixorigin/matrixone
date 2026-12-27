@@ -58,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -2764,13 +2765,24 @@ func createPrepareStmtInSession(
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)
 	if ok {
-		columns := getPreparedResultColumns(prepareStmt, sessionTxnHaveDDL(executionSes))
 		resper := execCtx.resper
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, preparePlan)); err != nil {
-			logutil.Errorf("Error make column def data for prepare statement: %v", err)
+		writer := resper.MysqlRrWr()
+		if showMetaColumns(saveStmt) != nil {
+			// SQL PREPARE publishes no columns. Defer catalog checks to EXECUTE.
+			if mp, ok := writer.(*MysqlProtocolImpl); ok && owner.GetCmd() == COM_STMT_PREPARE {
+				prepareStmt.ColDefData, err = mp.prepareShowMeta(execCtx.reqCtx, owner, saveStmt)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			columns := getPreparedResultColumns(prepareStmt, sessionTxnHaveDDL(executionSes))
+			if prepareStmt.ColDefData, err = writer.MakeColumnDefData(execCtx.reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, preparePlan)); err != nil {
+				logutil.Errorf("Error make column def data for prepare statement: %v", err)
+			}
 		}
 	}
 	prepareStmt.IsCloudNonuser = nonuser
@@ -4974,6 +4986,9 @@ func executeStmtWithResponse(ses *Session,
 	defer ses.SetQueryInProgress(false)
 
 	err = executeStmtWithTxn(ses, nil, execCtx)
+	if _, ok := execCtx.stmt.(*tree.Select); ok && err == nil && execCtx.proc != nil && execCtx.proc.HasExplicitInsertID() {
+		ses.SetLastInsertID(execCtx.proc.GetLastInsertID())
+	}
 	// Deferred Kafka scan progress is OWNED BY THE TRANSACTION terminal
 	// (TxnHandler.Commit/Rollback): a successful statement inside BEGIN /
 	// autocommit=0 must not publish until the enclosing transaction commits,
@@ -5067,6 +5082,17 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
+			if held := execCtx.txnOpt.pendingLocks; held != nil {
+				execCtx.txnOpt.pendingLocks = nil
+				if err != nil {
+					err = errors.Join(err, held.release(execCtx.reqCtx, timestamp.Timestamp{}))
+				} else {
+					ses.(*Session).tableLocks.Store(held)
+				}
+			}
+			if _, unlock := execCtx.stmt.(*tree.UnLockTableStmt); unlock && err == nil && execCtx.txnOpt.byCommit {
+				err = ses.(*Session).releaseTableLocks(execCtx.reqCtx)
+			}
 			if err == nil {
 				th.publishNextCharacteristics(execCtx.txnOpt.nextAccessMode, execCtx.txnOpt.nextTxnIsolation)
 			}
@@ -5968,6 +5994,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				effective = prepared.PrepareStmt
 			}
 		}
+		if held := ses.tableLocks.Load(); held != nil {
+			if err = held.checkDDL(ses, effective); err != nil {
+				return err
+			}
+		}
 		execCtx.implicitCommit = requiresClientDDLCommit(ses, effective) && isTopLevelClientStatement(ses, execCtx, currentInput) && !ses.GetIsInternal()
 		th := ses.GetTxnHandler()
 		explicit := execCtx.implicitCommit && th != nil && th.InMultiStmtTransactionMode()
@@ -6512,6 +6543,12 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 		return resp, nil
 
+	case COM_STMT_FETCH:
+		ses.SetCmd(COM_STMT_FETCH)
+		if err := fetchPreparedRows(ses, execCtx, req.GetData().([]byte)); err != nil {
+			return NewGeneralErrorResponse(COM_STMT_FETCH, ses.GetTxnHandler().GetServerStatus(), err), nil
+		}
+		return nil, nil
 	case COM_STMT_EXECUTE:
 		ses.SetCmd(COM_STMT_EXECUTE)
 		var prepareStmt *PrepareStmt
@@ -6528,7 +6565,14 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			return NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(), err), nil
 		}
 		execCtx.prepareColDef = prepareStmt.ColDefData
-		err = doComQuery(ses, execCtx, &UserInput{sql: sql, stmtName: prepareStmt.Name, stmt: prepareStmt.PrepareStmt, preparePlan: prepareStmt.PreparePlan, isBinaryProtExecute: true, remapDb: prepareStmt.remapDb})
+		execute := func() error {
+			return doComQuery(ses, execCtx, &UserInput{sql: sql, stmtName: prepareStmt.Name, stmt: prepareStmt.PrepareStmt, preparePlan: prepareStmt.PreparePlan, isBinaryProtExecute: true, remapDb: prepareStmt.remapDb})
+		}
+		if query, ok := prepareStmt.PrepareStmt.(*tree.Select); ok && req.GetData().([]byte)[4] == 1 && query.Ep == nil && !query.IsPerform {
+			err = prepareStmt.executeWithCursor(ses, execCtx, execute)
+		} else {
+			err = execute()
+		}
 		if err != nil {
 			markRowCountFailed(ses, ses.GetProc())
 			resp = NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(), err)
@@ -6598,6 +6642,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			markRowCountFailed(ses, ses.GetProc())
 			return NewGeneralErrorResponse(COM_STMT_RESET, ses.GetTxnHandler().GetServerStatus(), err), nil
 		}
+		preStmt.closeCursor()
 		prefix := ""
 		if preStmt.IsCloudNonuser {
 			prefix = "/* cloud_nonuser */"
@@ -6642,6 +6687,7 @@ func parseStmtExecute(reqCtx context.Context, ses *Session, data []byte) (string
 		return "", nil, err
 	}
 
+	preStmt.closeCursor()
 	var sql string
 	if preStmt.IsCloudNonuser {
 		var buf [128]byte

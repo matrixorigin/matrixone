@@ -280,3 +280,95 @@ func TestPhraseTopKBM25SQL(t *testing.T) {
 	require.False(t, ok)
 	require.Empty(t, sql)
 }
+
+func TestBooleanDefaultWordLookup(t *testing.T) {
+	mode := int64(tree.FULLTEXT_BOOLEAN)
+	for _, term := range []string{"+xy", "+Àb", "+the", "+xy +database", "+database +the", "+xy +(<popular >database)"} {
+		ps, err := ParsePattern(term, mode, "")
+		require.NoError(t, err)
+		sql, err := PatternToSql(ps, mode, "idx", "", ALGO_TFIDF)
+		require.NoError(t, err)
+		require.Contains(t, sql, "WHERE false")
+	}
+	for _, term := range []string{"+t*", "+must +t*", "+must -t*"} {
+		ps, err := ParsePattern(term, mode, "default")
+		require.NoError(t, err)
+		sql, err := PatternToSql(ps, mode, "idx", "default", ALGO_TFIDF)
+		require.NoError(t, err)
+		require.Contains(t, sql, "prefix_eq(")
+		require.Contains(t, sql, "char_length(")
+		require.Contains(t, sql, "word) >= 3")
+		require.Contains(t, sql, "word <> 'that'")
+		require.Contains(t, sql, "word <> 'the'")
+		require.NotContains(t, sql, "word <> 'with'")
+	}
+	require.Equal(t, " AND word <> 'the'", skipIgnoredPrefix("", "word", "the", false))
+	require.Empty(t, skipIgnoredPrefix("ngram", "word", "the", false))
+	require.Empty(t, skipIgnoredPrefix("json_value", "word", "th", false))
+	require.Empty(t, skipIgnoredPrefix("", "word", "中文", false))
+	require.False(t, shortBooleanWord("中文"))
+	require.False(t, shortBooleanWord("àbc"))
+	words := []*Pattern{{Text: "no_prefix", Operator: TEXT}}
+	SetLike0900(words)
+	require.Contains(t, tokenPredicate(words[0]), "LIKE 'no!_prefix' ESCAPE '!'")
+}
+
+func TestPrefixPredicate0900AiCI(t *testing.T) {
+	p := &Pattern{Text: "malag*", Operator: STAR}
+	SetLike0900([]*Pattern{p})
+	assert.Equal(t,
+		"word COLLATE utf8mb4_0900_ai_ci LIKE 'malag%' ESCAPE '!'",
+		prefixPredicate(p, "word"))
+
+	p = &Pattern{Text: "a_%!*", Operator: STAR}
+	SetLike0900([]*Pattern{p})
+	assert.Equal(t,
+		"word COLLATE utf8mb4_0900_ai_ci LIKE 'a!_!%!!%' ESCAPE '!'",
+		prefixPredicate(p, "word"))
+}
+
+// Classic BOOLEAN treats only a whole quoted query as a phrase (#29289).
+func TestClassicBooleanQuoteScope(t *testing.T) {
+	for _, pattern := range []string{`+"exact phrase"`, `+must -exclude +"exact phrase" +prefix*`} {
+		ps, err := ParsePatternInBooleanMode(pattern, "")
+		require.NoError(t, err)
+		require.Greater(t, len(ps), 1)
+		for _, p := range ps {
+			require.NotEqual(t, PHRASE, p.Operator)
+			for _, child := range p.Children {
+				require.NotEqual(t, "exact phrase", child.Text)
+			}
+		}
+	}
+	ps, err := ParsePatternInBooleanMode(`"exact phrase"`, "")
+	require.NoError(t, err)
+	require.Len(t, ps, 1)
+	require.Equal(t, PHRASE, ps[0].Operator)
+}
+
+func TestBooleanStopwordLookup0900(t *testing.T) {
+	mode := int64(tree.FULLTEXT_BOOLEAN)
+	generate := func(term string, ai bool) string {
+		t.Helper()
+		ps, err := ParsePattern(term, mode, "default")
+		require.NoError(t, err)
+		if ai {
+			SetLike0900(ps)
+		}
+		sql, err := PatternToSql(ps, mode, "idx", "default", ALGO_TFIDF)
+		require.NoError(t, err)
+		return sql
+	}
+	for _, term := range []string{"+the", "+thé", "+the*", "+thé*", "+ocean +thé", "+ocean +thé*", "+ocean -thé*"} {
+		sql := generate(term, true)
+		require.Contains(t, sql, "word <> 'the'", term)
+		require.NotContains(t, sql, "WHERE false", term)
+	}
+	require.Contains(t, generate("+thé", true), "LIKE 'thé' ESCAPE '!'")
+	require.Contains(t, generate("+thé*", true), "LIKE 'thé%' ESCAPE '!'")
+	require.Contains(t, generate("+whére*", true), "word <> 'where'")
+	require.NotContains(t, generate("+theatre", true), "word <> 'the'")
+	require.NotContains(t, generate("+thé", false), "WHERE false")
+	require.NotContains(t, generate("+thé*", false), "word <> 'the'")
+	require.Contains(t, generate("+the", false), "WHERE false")
+}

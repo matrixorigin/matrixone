@@ -386,7 +386,7 @@ type QueryBuilder struct {
 	// write policy. Legacy DML also starts with a Query_SELECT plan.
 	collectSelectWarnings bool
 
-	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
+	deleteStreams map[uint64]deleteStream
 
 	// spill memory for aggregate function
 	aggSpillMem int64
@@ -417,6 +417,8 @@ type QueryBuilder struct {
 	// for plain INSERT/LOAD where no old rows exist.
 	irregularMaintSourceStep int32
 	irregularMaintDeleteStep int32
+	// Applies only to new entries. The same source can carry delete-only rows.
+	irregularMaintInsertFilter *plan.Expr
 	// The tagged original-PK reference survives pruning until the source SINK
 	// resolves it to its child's physical output position. SINK's own projection
 	// is metadata; the compiler dispatches the child batch unchanged.
@@ -424,6 +426,7 @@ type QueryBuilder struct {
 	irregularMaintDeletePkPos int32
 	irregularMaintDeletePkTyp plan.Type
 	irregularMaintIndexes     []*plan.IndexDef
+	fkWriters                 []dmlPlanCtx
 	irregularMaintTableDef    *plan.TableDef
 	irregularMaintObjRef      *plan.ObjectRef
 	irregularMaintSkipInsert  bool
@@ -552,7 +555,13 @@ const (
 )
 
 type BindContext struct {
-	insertAlias *insertRowAlias
+	// Working projections retain their declared scale for consumers that
+	// materialize a value, including text conversion and client output.
+	division           divisionContext
+	quotients          projectedQuotients
+	decimalOrderKeys   map[*Expr]*Expr
+	materializedWindow bool
+	insertAlias        *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
 	queryBlockOwner  *BindContext
 	queryPublication bool
@@ -758,6 +767,7 @@ type BindingTreeNode struct {
 }
 
 type Binder interface {
+	BindPredicate(tree.Expr, int32, bool) (*plan.Expr, error)
 	BindExpr(tree.Expr, int32, bool) (*plan.Expr, error)
 	BindColRef(*tree.UnresolvedName, int32, bool) (*plan.Expr, error)
 	BindAggFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
@@ -765,6 +775,27 @@ type Binder interface {
 	BindSubquery(*tree.Subquery, bool) (*plan.Expr, error)
 	BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
 	GetContext() context.Context
+}
+
+// A standalone quotient has its declared scale. Inside an expression the
+// binder retains guard digits and the declared result type.
+type divisionContext struct {
+	working bool
+	display map[*Expr]divisionDisplay
+}
+
+type divisionDisplay struct {
+	typ Type
+	// Only IF and CASE expose the selected arm's own scale to a string
+	// consumer. Keep their bound operands before common-type coercion.
+	arms []*Expr
+}
+
+// A derived binding shares the projection's sparse type map. Slot numbers
+// are stable even when flattening rewrites a subquery into a column.
+type projectedQuotients struct {
+	display    map[int32]Type
+	filterOnly bool
 }
 
 type baseBinder struct {
@@ -779,6 +810,7 @@ type baseBinder struct {
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
+	division                         divisionContext
 }
 
 type boundColumn struct {
@@ -831,6 +863,7 @@ type WhereBinder struct {
 }
 
 type GroupBinder struct {
+	groupByOrdinal bool
 	baseBinder
 	selectList        tree.SelectExprs
 	projectionExprPos int32
@@ -845,6 +878,7 @@ type HavingBinder struct {
 
 type ProjectionBinder struct {
 	baseBinder
+	clientProjection  bool
 	orderAggregates   map[*tree.FuncExpr]int32
 	havingBinder      *HavingBinder
 	numericTargetType *Type
@@ -906,6 +940,7 @@ type Binding struct {
 	// the string column is a pure display of the recorded ENUM/SET storage
 	// type, and may therefore use definition-order semantics when ordered.
 	mysqlSpecialOrderTypes []*plan.Type
+	quotients              projectedQuotients
 	refCnts                []uint
 	// lower case
 	colIdByName    map[string]int32

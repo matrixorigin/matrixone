@@ -67,7 +67,10 @@ func (o *objectStorageHTTPTrace) List(ctx context.Context, prefix string) iter.S
 }
 
 func (o *objectStorageHTTPTrace) Read(ctx context.Context, key string, min *int64, max *int64) (r io.ReadCloser, err error) {
-	ctx = withHTTPTrace(ctx)
+	// S3FS can supply its own trace marker to observe HTTP capacity.
+	if ctx.Value(httpTraceKey{}) == nil {
+		ctx = withHTTPTrace(ctx)
+	}
 	return o.upstream.Read(ctx, key, min, max)
 }
 

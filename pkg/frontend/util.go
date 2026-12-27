@@ -1135,6 +1135,16 @@ func isPositionedParseError(err error) bool {
 	return errors.As(err, &posPtr) && posPtr != nil
 }
 
+func mysqlWireErrorCode(err *moerr.Error) uint16 {
+	if err.ErrorCode() == moerr.ErrFileAlreadyExists {
+		return moerr.ER_FILE_EXISTS_ERROR
+	}
+	if err.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
+		return err.MySQLCode()
+	}
+	return err.ErrorCode()
+}
+
 func RewriteError(err error, username string) (uint16, string, string) {
 	if err == nil {
 		return moerr.ER_INTERNAL_ERROR, "", ""
@@ -1146,9 +1156,12 @@ func RewriteError(err error, username string) (uint16, string, string) {
 	if isPositionedParseError(err) {
 		return moerr.ER_PARSE_ERROR, "42000", err.Error()
 	}
-	var parseMoErr *moerr.Error
-	if errors.As(err, &parseMoErr) && parseMoErr.ErrorCode() == moerr.ErrParseError {
-		return parseMoErr.MySQLCode(), parseMoErr.SqlState(), err.Error()
+	// A quoted object name (for example, 'suspended') is not a login error.
+	var diagnostic *moerr.Error
+	if errors.As(err, &diagnostic) && (diagnostic.ErrorCode() == moerr.ErrParseError ||
+		diagnostic.MySQLCode() == moerr.ER_CANNOT_USER || diagnostic.MySQLCode() == moerr.ER_SP_DOES_NOT_EXIST ||
+		diagnostic.MySQLCode() == moerr.ER_DBACCESS_DENIED_ERROR) {
+		return diagnostic.MySQLCode(), diagnostic.SqlState(), err.Error()
 	}
 
 	errMsg := strings.ToLower(err.Error())
@@ -1166,11 +1179,7 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
 		var moErr *moerr.Error
 		if errors.As(err, &moErr) {
-			if moErr.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
-				errorCode = moErr.MySQLCode()
-			} else {
-				errorCode = moErr.ErrorCode()
-			}
+			errorCode = mysqlWireErrorCode(moErr)
 			msg = err.Error()
 			sqlState = moErr.SqlState()
 		} else {

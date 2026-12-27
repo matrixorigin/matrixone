@@ -15,12 +15,14 @@
 package fileservice
 
 import (
+	"io"
 	"math"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
 
@@ -56,17 +58,17 @@ func TestIOVectorReleaseReadResultOnErrorSkipsUndoneReleaseData(t *testing.T) {
 		Entries: []IOEntry{
 			{
 				CachedData: &releaseCountingData{releases: &cacheReleases},
-				releaseData: func() {
+				resources: newReadBuffer(malloc.FuncDeallocator(func() {
 					doneReleaseData.Add(1)
-				},
+				})),
 				done:      true,
 				fromCache: &MemCache{},
 			},
 			{
 				CachedData: &releaseCountingData{releases: &cacheReleases},
-				releaseData: func() {
+				resources: newReadBuffer(malloc.FuncDeallocator(func() {
 					undoneReleaseData.Add(1)
-				},
+				})),
 				fromCache: &MemCache{},
 			},
 		},
@@ -78,13 +80,51 @@ func TestIOVectorReleaseReadResultOnErrorSkipsUndoneReleaseData(t *testing.T) {
 	require.Equal(t, int32(1), doneReleaseData.Load())
 	require.Equal(t, int32(0), undoneReleaseData.Load())
 	require.Nil(t, vector.Entries[0].CachedData)
-	require.Nil(t, vector.Entries[0].releaseData)
+	require.Nil(t, vector.Entries[0].resources)
 	require.False(t, vector.Entries[0].done)
 	require.Nil(t, vector.Entries[0].fromCache)
 	require.Nil(t, vector.Entries[1].CachedData)
-	require.NotNil(t, vector.Entries[1].releaseData)
+	require.NotNil(t, vector.Entries[1].resources)
 	require.False(t, vector.Entries[1].done)
 	require.Nil(t, vector.Entries[1].fromCache)
+}
+
+func TestIOVectorReadToEndRestoresSizeAfterError(t *testing.T) {
+	ctx := t.Context()
+	shortFS, err := NewMemoryFS("memory", CacheConfig{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { shortFS.Close(ctx) })
+	require.NoError(t, shortFS.Write(ctx, IOVector{
+		FilePath: "object",
+		Entries:  []IOEntry{{Size: 3, Data: []byte("abc")}},
+	}))
+
+	vector := &IOVector{
+		FilePath: "object",
+		Entries: []IOEntry{
+			{Offset: 0, Size: -1},
+			{Offset: 0, Size: 3, WriterForRead: writerFunc(func([]byte) (int, error) {
+				return 0, io.ErrClosedPipe
+			})},
+		},
+	}
+	require.ErrorIs(t, shortFS.Read(ctx, vector), io.ErrClosedPipe)
+	vector.ReleaseReadResultOnError()
+	require.Equal(t, int64(-1), vector.Entries[0].Size)
+
+	longFS, err := NewMemoryFS("memory", CacheConfig{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { longFS.Close(ctx) })
+	require.NoError(t, longFS.Write(ctx, IOVector{
+		FilePath: "object",
+		Entries:  []IOEntry{{Size: 6, Data: []byte("abcdef")}},
+	}))
+	vector.Entries[1].WriterForRead = io.Discard
+	require.NoError(t, longFS.Read(ctx, vector))
+	require.Equal(t, []byte("abcdef"), vector.Entries[0].Data)
+	require.Equal(t, int64(6), vector.Entries[0].Size)
+	vector.Release()
+	require.False(t, vector.Entries[0].resolvedReadToEnd)
 }
 
 func TestIOVectorReadRangeDoesNotMutateReadToEndEntry(t *testing.T) {

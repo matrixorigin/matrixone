@@ -504,6 +504,11 @@ func (t *tunnel) trackServerResponse(msg []byte) trackedReply {
 		if !ok {
 			return trackedReply{}
 		}
+		// A cursor EXECUTE ends at the metadata EOF. Its rows belong to FETCH.
+		if s.command == frontend.COM_STMT_EXECUTE && status&frontend.SERVER_STATUS_CURSOR_EXISTS != 0 {
+			t.finishTrackedResponseLocked(status)
+			return trackedReply{}
+		}
 		if !s.legacyResultEOFSeen {
 			s.legacyResultEOFSeen = true
 			return trackedReply{}
@@ -525,11 +530,23 @@ func (t *tunnel) trackServerResponse(msg []byte) trackedReply {
 		}
 		return trackedReply{}
 	}
+	// FETCH starts directly with binary rows. Their 0x00 prefix and data
+	// can look like an OK packet, including spurious transaction flags.
+	if s.command == frontend.COM_STMT_FETCH {
+		if status, ok := legacyEOFPacketStatus(msg); ok {
+			t.finishTrackedResponseLocked(status)
+		} else if status, ok := eofOKPacketStatus(msg); ok {
+			t.finishTrackedResponseLocked(status)
+		} else {
+			return trackedReply{preserveTxnStatus: true}
+		}
+		return trackedReply{}
+	}
 	if status, ok := okPacketStatus(msg); ok {
 		t.finishTrackedResponseLocked(status)
 		return trackedReply{}
 	}
-	if s.command == frontend.COM_FIELD_LIST || s.command == frontend.COM_STMT_FETCH {
+	if s.command == frontend.COM_FIELD_LIST {
 		if status, ok := legacyEOFPacketStatus(msg); ok {
 			t.finishTrackedResponseLocked(status)
 		} else if status, ok := eofOKPacketStatus(msg); ok {

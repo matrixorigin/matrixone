@@ -423,6 +423,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		Limit:   stmt.Limit,
 		With:    stmt.With,
 	}
+	bindCtx.division.working = true
 	bindCtx.numericProjectionTypes = make([]Type, len(selectList))
 	for pos, typ := range updateNumericTargets {
 		bindCtx.numericProjectionTypes[pos] = typ
@@ -1686,7 +1687,7 @@ func classifyIrregularIndexesForUpdate(
 	return inline, false, nil
 }
 
-func primaryKeyUpdated(tableDef *plan.TableDef, updateCols map[string]tree.Expr) bool {
+func primaryKeyUpdated[T any](tableDef *plan.TableDef, updateCols map[string]T) bool {
 	if tableDef == nil || tableDef.Pkey == nil || len(updateCols) == 0 {
 		return false
 	}

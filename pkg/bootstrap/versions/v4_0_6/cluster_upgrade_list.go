@@ -31,6 +31,15 @@ const retiredKafkaSinkTaskCode = 4
 var clusterUpgEntries = []versions.UpgradeEntry{
 	retireKafkaSinkDaemonTasks,
 	createBranchRestoreOrigins,
+	{
+		Schema:    catalog.MO_CATALOG,
+		TableName: catalog.MOAutoIncrGC,
+		UpgType:   versions.CREATE_NEW_TABLE,
+		UpgSql:    frontend.MoCatalogAutoIncrGCDDL,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			return versions.CheckTableDefinition(txn, accountID, catalog.MO_CATALOG, catalog.MOAutoIncrGC)
+		},
+	},
 }
 
 var createBranchRestoreOrigins = versions.UpgradeEntry{

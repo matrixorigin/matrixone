@@ -87,7 +87,7 @@ func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (
 		})
 	}
 	if !isNumericAssignmentTarget(target) {
-		return b.BindExpr(astExpr, 0, true)
+		return b.bindWorkingExpr(astExpr, 0, true)
 	}
 	if subquery, ok := scalarSubqueryExpr(astExpr); ok && !subquery.Exists {
 		previousSubqueryTarget := b.numericSubqueryTarget

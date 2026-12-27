@@ -130,6 +130,23 @@ type CacheDataConstructor struct {
 	Validate CacheDataValidator
 }
 
+// A failed batch must detach borrowed extents and preserve explicit raw
+// requests, including those that needed a larger disk read buffer.
+type dataReset uint8
+
+const (
+	keepData dataReset = iota
+	discardBorrowed
+	restoreRawRequest
+)
+
+// readResources is immutable once published. Copies of an IOEntry can
+// publish different readers even when they share the original record.
+type readResources struct {
+	buffer *readBuffer
+	reader io.ReadCloser
+}
+
 type IOEntry struct {
 	// offset in file
 	// when writing or mutating, offset can be arbitrary value, gaps between provided data are zero-filled
@@ -142,8 +159,8 @@ type IOEntry struct {
 
 	// Raw content. With no stream destination, a non-nil slice requests the
 	// file bytes even when ToCacheData is set. Read grows it as needed.
-	Data        []byte
-	releaseData func()
+	Data      []byte
+	resources *readResources
 
 	// Write the raw extent synchronously. A reader requested on the same entry
 	// replays the bytes delivered to the writer.
@@ -182,6 +199,12 @@ type IOEntry struct {
 
 	// readAtMost allows a raw reader to end cleanly before Size at file EOF.
 	readAtMost bool
+
+	// resolvedReadToEnd remembers that Size was derived from a successful
+	// read-to-end response. A failed batch must restore the caller's -1
+	// request before retrying against a different response.
+	resolvedReadToEnd bool
+	dataReset         dataReset
 
 	// done indicates whether the entry is filled with data
 	// for implementing cascade cache

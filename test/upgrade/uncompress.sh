@@ -78,20 +78,7 @@ check_keys() {
 # Every phase except seed writes to the upgraded cluster, including verify.
 case $phase in
     upgrade|stable|reencode|verify)
-        # SQL accepts connections before the 4.2 catalog upgrade finishes.
-        # Wait for the target (v4_0_6 offset 11) before changing any rows.
-        deadline=$((SECONDS + 120))
-        while [[ $SECONDS -lt $deadline ]]; do
-            state=$(sql "SELECT state FROM mo_catalog.mo_version
-                         WHERE version='4.0.6' AND version_offset>=11
-                         ORDER BY version_offset DESC LIMIT 1")
-            [[ $state == 2 ]] && break
-            sleep 1
-        done
-        if [[ ${state:-} != 2 ]]; then
-            echo "4.2 catalog upgrade not ready (state=${state:-missing})" >&2
-            exit 1
-        fi
+        bash "$(dirname "$0")/wait_for_catalog.sh" "$@"
         ;;
 esac
 

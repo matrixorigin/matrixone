@@ -160,7 +160,7 @@ INSERT INTO encoded_stored (id,s) VALUES (2,'Hello');
 脚本创建专用库 `uncompress_upgrade`，已有同名库时建库失败。每次切换构建都要完整停机。
 使用有权读取 `mo_catalog.mo_version` 的系统账号，将连接参数传给 mysql 客户端。
 SQL 可连接时，集群目录可能仍在升级。除 `seed` 外，每个阶段在首次写入前最多等待 120 秒，
-确认 4.0.6 目录的目标偏移（至少 11）已就绪（state=2）。等待超时后先排查目录升级，再重试。
+确认 4.2.10 的目录升级已完成（version=4.0.6，version_offset=6，state=2）。等待超时后先排查目录升级，再重试。
 
 ```bash
 # v4.2.9

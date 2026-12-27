@@ -36,10 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
 
-var (
-	lazyDeleteInterval    = time.Second * 10
-	errColdBuildAbandoned = moerr.NewInternalErrorNoCtx("auto-increment build has no allocation waiters")
-)
+var errColdBuildAbandoned = moerr.NewInternalErrorNoCtx("auto-increment build has no allocation waiters")
 
 type privateResetKey struct {
 	txnID   string
@@ -241,7 +238,10 @@ func NewIncrService(
 	s.mu.creatorReloads = make(map[uint64]uint64)
 	s.mu.creates = make(map[string][]uint64, 1024)
 	s.mu.deletes = make(map[string][]deleteCtx, 1024)
-	if err := s.stopper.RunTask(s.destroyTables); err != nil {
+	journal, _ := store.(deleteJournal)
+	if err := s.stopper.RunTask(func(ctx context.Context) {
+		s.destroyTables(ctx, journal)
+	}); err != nil {
 		panic(err)
 	}
 	return s
@@ -381,24 +381,25 @@ func (s *service) Delete(
 	ctx context.Context,
 	tableID uint64,
 	txnOp client.TxnOperator) error {
-	s.checkpointStatement(tableID, txnOp, true)
-	txnMeta := txnOp.Txn()
-	s.logger.Info("delete auto increment table",
-		zap.Uint64("table-id", tableID),
-		zap.String("txn", txnMeta.DebugString()))
-
-	txnOp.AppendEventCallback(
-		client.ClosedEvent,
-		client.NewTxnEventCallback(s.txnClosed))
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delCtx, err := newDeleteCtx(ctx, tableID)
+	if txnOp == nil {
+		return moerr.NewInvalidState(ctx, "retiring an auto-increment table requires a DDL transaction")
+	}
+	dc, err := newDeleteCtx(ctx, tableID)
 	if err != nil {
 		return err
 	}
+	s.checkpointStatement(tableID, txnOp, true)
+	if journal, ok := s.store.(deleteJournal); ok {
+		if err := journal.recordDelete(ctx, dc, txnOp); err != nil {
+			return err
+		}
+	}
+	txnMeta := txnOp.Txn()
+	txnOp.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(s.txnClosed))
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	key := string(txnMeta.ID)
-	s.mu.deletes[key] = append(s.mu.deletes[key], delCtx)
+	s.mu.deletes[key] = append(s.mu.deletes[key], dc)
 	if s.logger.Enabled(zap.InfoLevel) {
 		s.logger.Info("ready to delete auto increment table cache",
 			zap.Uint64("table-id", tableID),
@@ -1804,9 +1805,10 @@ func (s *service) Close() {
 
 	s.allocator.close()
 
-	// A canceled caller can leave an accepted action behind. Any cleanup
-	// skipped while it was active must get a final opportunity after drain.
-	ctx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second, moerr.CauseDestroyTables)
+	// Give work skipped for in-flight allocations one final pass after drain.
+	// Dependencies may already be stopping. Committed retirements survive
+	// shutdown, so bound the whole pass rather than waiting a full SQL timeout.
+	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second, moerr.CauseDestroyTables)
 	defer cancel()
 	s.destroyTablesOnce(ctx)
 	s.mu.Lock()
@@ -2623,43 +2625,46 @@ func (s *service) handleDeletesLocked(txnMeta txn.TxnMeta) {
 	}
 
 	if txnMeta.Status == txn.TxnStatus_Committed {
-		for _, ctx := range tables {
-			// A prior ALTER callback may already have retired the old range.
-			// An admitted builder may outlive the lazy deletion marker.
-			// Fence its publication even after the store confirms deletion.
-			s.bumpGenerationLocked(ctx.tableID)
-			if _, exists := s.mu.destroyed[ctx.tableID]; !exists {
-				s.mu.destroyed[ctx.tableID] = ctx
-			}
-			if tc := s.mu.tables[ctx.tableID]; tc != nil {
-				tc.retire()
-				delete(s.mu.tables, ctx.tableID)
-				s.logger.Info(
-					"incrservice.cache.deleted",
-					zap.Uint64("table-id", ctx.tableID),
-					zap.String("txn", hex.EncodeToString(txnMeta.ID)),
-				)
-			}
-			for key := range s.mu.private {
-				if key.tableID == ctx.tableID {
-					s.removePrivateLocked(key).retire()
-					for _, previous := range s.takeSupersededPrivateLocked(key) {
-						previous.retire()
-					}
-				}
-			}
-			for key, cache := range s.mu.createdResets {
-				if key.tableID == ctx.tableID {
-					if cache != nil {
-						cache.retire()
-					}
-					delete(s.mu.createdResets, key)
-				}
-			}
-
+		for _, dc := range tables {
+			s.retireTableLocked(dc)
 		}
 	}
 	delete(s.mu.deletes, key)
+}
+
+func (s *service) retireTableLocked(dc deleteCtx) {
+	// A prior ALTER callback may already have retired the old range.
+	// An admitted builder may outlive the lazy deletion marker.
+	// Fence its publication even after the store confirms deletion.
+	s.bumpGenerationLocked(dc.tableID)
+	if _, exists := s.mu.destroyed[dc.tableID]; !exists {
+		s.mu.destroyed[dc.tableID] = dc
+	}
+	if tc := s.mu.tables[dc.tableID]; tc != nil {
+		tc.retire()
+		delete(s.mu.tables, dc.tableID)
+		s.logger.Info(
+			"incrservice.cache.deleted",
+			zap.Uint64("table-id", dc.tableID),
+			zap.Uint32("account-id", dc.accountID),
+		)
+	}
+	for key := range s.mu.private {
+		if key.tableID == dc.tableID {
+			s.removePrivateLocked(key).retire()
+			for _, previous := range s.takeSupersededPrivateLocked(key) {
+				previous.retire()
+			}
+		}
+	}
+	for key, cache := range s.mu.createdResets {
+		if key.tableID == dc.tableID {
+			if cache != nil {
+				cache.retire()
+			}
+			delete(s.mu.createdResets, key)
+		}
+	}
 }
 
 func (s *service) getTableCache(tableID uint64) incrTableCache {
@@ -2669,15 +2674,61 @@ func (s *service) getTableCache(tableID uint64) incrTableCache {
 	return s.mu.tables[tableID]
 }
 
-func (s *service) destroyTables(ctx context.Context) {
+// The SQL store records the intent with the DDL. The in-memory store has
+// no state to recover after a restart.
+type deleteJournal interface {
+	recordDelete(context.Context, deleteCtx, client.TxnOperator) error
+	pendingDeletes(context.Context, uint64) ([]deleteCtx, error)
+}
+
+const (
+	lazyDeleteInterval = 10 * time.Second
+	deletePageSize     = 256
+)
+
+func (s *service) destroyTables(ctx context.Context, journal deleteJournal) {
+	var before uint64
+	var nextScan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(lazyDeleteInterval):
+		case now := <-time.After(lazyDeleteInterval):
+			if journal != nil && !now.Before(nextScan) {
+				before = s.recoverDeletes(ctx, journal, before)
+				if before == 0 {
+					nextScan = now.Add(time.Minute)
+				}
+			}
 			s.destroyTablesOnce(ctx)
 		}
 	}
+}
+
+// Recover one page per pass. Walk towards smaller IDs so continuous new
+// allocations cannot extend a sweep. Restart at the top after the last page
+// because the order of DROP commits is independent of table ID.
+func (s *service) recoverDeletes(ctx context.Context, journal deleteJournal, before uint64) uint64 {
+	ctx, cancel := context.WithTimeout(ctx, lazyDeleteInterval)
+	defer cancel()
+	pending, err := journal.pendingDeletes(ctx, before)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.logger.Warn("read retired auto increment tables", zap.Error(err))
+		}
+		return before
+	}
+	s.mu.Lock()
+	for _, dc := range pending {
+		if _, ok := s.mu.destroyed[dc.tableID]; !ok {
+			s.retireTableLocked(dc)
+		}
+	}
+	s.mu.Unlock()
+	if len(pending) == deletePageSize {
+		return pending[len(pending)-1].tableID
+	}
+	return 0
 }
 
 func (s *service) destroyTablesOnce(ctx context.Context) {

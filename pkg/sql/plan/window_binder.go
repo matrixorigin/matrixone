@@ -38,7 +38,7 @@ import (
 type windowFuncExprBinder interface {
 	BindExpr(tree.Expr, int32, bool) (*plan.Expr, error)
 	bindFuncExprImplByAstExpr(string, []tree.Expr, int32) (*plan.Expr, error)
-	bindPreparedNumericAggregateFuncExpr(string, []tree.Expr, int32) (*plan.Expr, error)
+	bindAggregateCall(string, *tree.FuncExpr, int32) (*plan.Expr, error)
 	bindPreparedRowsFrameBound(tree.Expr) (*plan.Expr, error)
 	makeFrameConstValue(tree.Expr, *plan.Type) (*plan.Expr, error)
 	GetContext() context.Context
@@ -46,9 +46,16 @@ type windowFuncExprBinder interface {
 
 const maxWindowsPerQueryBlock = 127
 
-func validateQueryBlockWindowCount(ctx context.Context, clause *tree.SelectClause, orderBy tree.OrderBy) error {
+type blockFunctions struct {
+	aggregate, window bool
+}
+
+// Collect both facts during window validation. Looking only at slots
+// already bound would make precision depend on SELECT-list order.
+func inspectBlockFunctions(ctx context.Context, clause *tree.SelectClause, orderBy tree.OrderBy) (blockFunctions, error) {
+	var block blockFunctions
 	if clause.SkipWindowCountCheck {
-		return nil
+		return block, nil
 	}
 	count := len(clause.Windows)
 	countExpr := func(expr tree.Expr) {
@@ -62,10 +69,15 @@ func validateQueryBlockWindowCount(ctx context.Context, clause *tree.SelectClaus
 			if _, subquery := candidate.(*tree.Subquery); subquery {
 				return false
 			}
-			if function, ok := candidate.(*tree.FuncExpr); ok && function.WindowSpec != nil {
+			if fn, ok := candidate.(*tree.FuncExpr); ok {
+				if fn.WindowSpec == nil {
+					block.aggregate = block.aggregate || requiresGrouping(fn)
+					return true
+				}
+				block.window = true
 				// OVER name reuses a named window. OVER (...) defines an
 				// additional implicit window, including OVER (name ...).
-				if function.WindowSpec.RefName == nil || !function.WindowSpec.ReferencedOnly {
+				if fn.WindowSpec.RefName == nil || !fn.WindowSpec.ReferencedOnly {
 					count++
 				}
 			}
@@ -96,9 +108,9 @@ func validateQueryBlockWindowCount(ctx context.Context, clause *tree.SelectClaus
 	}
 
 	if count > maxWindowsPerQueryBlock {
-		return moerr.NewErrTooManyWindows(ctx, count, maxWindowsPerQueryBlock)
+		return block, moerr.NewErrTooManyWindows(ctx, count, maxWindowsPerQueryBlock)
 	}
-	return nil
+	return block, nil
 }
 
 func windowExprAstKey(astExpr tree.Expr) string {
@@ -1175,7 +1187,7 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	astStr := windowExprAstKey(&resolvedAstExpr)
 
 	// window function
-	windowFunc, err := b.bindPreparedNumericAggregateFuncExpr(funcName, astExpr.Exprs, depth)
+	windowFunc, err := b.bindAggregateCall(funcName, astExpr, depth)
 	if err != nil {
 		return nil, err
 	}

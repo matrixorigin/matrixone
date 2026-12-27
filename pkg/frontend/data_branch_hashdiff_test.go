@@ -3202,7 +3202,10 @@ func TestLCAProbeJoinCastType(t *testing.T) {
 		{name: "varbinary", typ: types.T_varbinary.ToType(), want: "VARBINARY", ok: true},
 		{name: "decimal64", typ: types.New(types.T_decimal64, 12, 2), want: types.New(types.T_decimal64, 12, 2).DescString(), ok: true},
 		{name: "decimal256", typ: types.New(types.T_decimal256, 39, 4), want: types.New(types.T_decimal256, 39, 4).DescString(), ok: true},
-		{name: "timestamp", typ: types.New(types.T_timestamp, 0, 6), want: types.New(types.T_timestamp, 0, 6).String(), ok: true},
+		{name: "datetime", typ: types.New(types.T_datetime, 0, 3), want: "DATETIME(3)", ok: true},
+		{name: "timestamp", typ: types.New(types.T_timestamp, 0, 6), want: "TIMESTAMP(6)", ok: true},
+		{name: "time", typ: types.New(types.T_time, 0, 1), want: "TIME(1)", ok: true},
+		{name: "whole second", typ: types.New(types.T_time, 0, 0), want: "TIME(0)", ok: true},
 		{name: "unsupported", typ: types.T_bool.ToType(), want: "", ok: false},
 	}
 

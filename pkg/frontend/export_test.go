@@ -18,10 +18,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
 	"github.com/prashantv/gostub"
 	"github.com/smartystreets/goconvey/convey"
 
@@ -950,12 +954,12 @@ func Test_vectorValueToParquet(t *testing.T) {
 			convey.So(val, convey.ShouldEqual, int32(100000))
 		})
 
-		// Test uint64 type (converted to int64 for parquet)
+		// Unsigned BIGINT uses decimal text across the entire domain.
 		convey.Convey("uint64 type", func() {
-			vec := testutil.NewVector(1, types.T_uint64.ToType(), mp, false, []uint64{1234567890})
+			vec := testutil.NewVector(1, types.T_uint64.ToType(), mp, false, []uint64{^uint64(0)})
 			val, err := vectorValueToParquet(vec, 0, nil)
 			convey.So(err, convey.ShouldBeNil)
-			convey.So(val, convey.ShouldEqual, int64(1234567890))
+			convey.So(val, convey.ShouldEqual, "18446744073709551615")
 		})
 
 		// Test float32 type
@@ -1285,4 +1289,239 @@ func TestJSONLineBinaryWideBlob(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(data, &tag))
 	require.Equal(t, raw, string(tag.Bytes))
+}
+
+func TestOptionalExportEscapes(t *testing.T) {
+	newExport := func(fields *tree.Fields, lines string) *ExportConfig {
+		return &ExportConfig{userConfig: &tree.ExportParam{
+			Fields: fields,
+			Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: lines}},
+		}}
+	}
+
+	// With a non-empty enclosure, field separators remain protected by the
+	// quotes, while line separators, enclosure bytes, backslashes and NUL use
+	// MySQL's default backslash escape.
+	ep := newExport(&tree.Fields{
+		Optionally: true,
+		Terminated: &tree.Terminated{Value: ","},
+		EnclosedBy: &tree.EnclosedBy{Value: '"'},
+	}, "\n")
+	require.Equal(t, []byte("a,b\\\nc\\\"d\\\\e\\0"), ep.escapeField([]byte("a,b\nc\"d\\e\x00"), '"'))
+
+	// With OPTIONALLY ENCLOSED BY '', separators cannot be protected by
+	// quoting and must be escaped. MySQL uses the first byte of a multi-byte
+	// separator, not the complete separator string.
+	ep = newExport(&tree.Fields{
+		Optionally: true,
+		Terminated: &tree.Terminated{Value: "||"},
+		EnclosedBy: &tree.EnclosedBy{Value: 0},
+	}, "::")
+	require.Equal(t, []byte("a\\|b\\:c"), ep.escapeField([]byte("a|b:c"), 0))
+	require.Equal(t, []byte("a\\|b\\:\\:c"), ep.escapeField([]byte("a|b::c"), 0))
+
+	// The ordinary MO CSV path keeps its historical doubled-enclosure behavior.
+	ep.userConfig.Fields.Optionally = false
+	require.Equal(t, []byte("a\"\"b"), ep.escapeField([]byte("a\"b"), '"'))
+}
+
+func TestOptionalOutfileResultSet(t *testing.T) {
+	clock := types.TimeFromClock(false, 12, 34, 56, 0)
+	for _, tc := range []struct {
+		name, field, line string
+		quote             byte
+		want              string
+	}{
+		{"empty enclosure", ":", "\n", 0, "a\\:b:12\\:34\\:56:-7:\\N\n"},
+		{"empty field separator", "", "\n", '"', "\"a:b\"\"12:34:56\"\"-7\"\\N\n"},
+		{"protected separator", ":", "\n", '"', "\"a:b\":\"12:34:56\":-7:\\N\n"},
+		{"line inside quotes", ",", ":", '"', "\"a\\:b\",\"12\\:34\\:56\",-7,\\N:"},
+		{"empty line terminator", ":", "", 0, "a\\:b:12\\:34\\:56:-7:\\N:"},
+		{"numeric field terminator", "-", "\n", 0, "a:b-12:34:56--7-\\N\n"},
+		{"distinct numeric line terminator", "+", "-", 0, "a:b+12:34:56+\\-7+\\N-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep := &ExportConfig{ctx: t.Context(), mrs: &MysqlResultSet{}, userConfig: &tree.ExportParam{
+				Fields: &tree.Fields{Optionally: true, Terminated: &tree.Terminated{Value: tc.field}, EnclosedBy: &tree.EnclosedBy{Value: tc.quote}},
+				Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: tc.line}},
+			}}
+			for _, typ := range []defines.MysqlType{defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_TIME, defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_VARCHAR} {
+				col := new(MysqlColumn)
+				col.SetColumnType(typ)
+				ep.mrs.AddColumn(col)
+			}
+			ep.mrs.AddRow([]any{[]byte("a:b"), clock, -7, nil})
+			initExportFileParam(ep, ep.mrs)
+			var got string
+			stub := gostub.Stub(&writeDataToCSVFile, func(_ *ExportConfig, row []byte) error {
+				got = string(row)
+				return nil
+			})
+			defer stub.Reset()
+			require.NoError(t, exportDataFromResultSetToCSVFile(ep))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestExistingOutfileWireCode(t *testing.T) {
+	err := moerr.NewFileAlreadyExistsNoCtx("export.csv")
+	code, state, _ := RewriteError(err, "")
+	require.Equal(t, moerr.ER_FILE_EXISTS_ERROR, code)
+	require.Equal(t, "HY000", state)
+	require.Equal(t, moerr.ErrFileAlreadyExists, err.ErrorCode())
+}
+
+func TestOptionalExportEscapesTerminators(t *testing.T) {
+	ep := &ExportConfig{userConfig: &tree.ExportParam{
+		Fields: &tree.Fields{Optionally: true, Terminated: &tree.Terminated{Value: ","}},
+		Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: "\n"}},
+	}}
+	require.Equal(t, []byte("a\\,b\\\nc"), ep.escapeField([]byte("a,b\nc"), 0))
+	require.Equal(t, []byte("a,b\\\nc"), ep.escapeField([]byte("a,b\nc"), '"'))
+	ep.userConfig.Lines.TerminatedBy.Value = "!!"
+	require.Equal(t, []byte("a\\!b\\,c"), ep.escapeField([]byte("a!b,c"), 0))
+}
+
+func TestOptionalOutfileEmptySeparator(t *testing.T) {
+	ep := &ExportConfig{ctx: t.Context(), proc: sysFileAccessTestProcess(), mrs: &MysqlResultSet{}, userConfig: &tree.ExportParam{
+		Fields: &tree.Fields{Optionally: true, Terminated: &tree.Terminated{}, EnclosedBy: &tree.EnclosedBy{Value: '"'}},
+		Lines:  &tree.Lines{TerminatedBy: &tree.Terminated{Value: "\n"}},
+	}}
+	for i := 0; i < 2; i++ {
+		col := new(MysqlColumn)
+		col.SetColumnType(defines.MYSQL_TYPE_LONG)
+		ep.mrs.AddColumn(col)
+	}
+	initExportFileParam(ep, ep.mrs)
+	const want = "\"1\"\"23\"\n\"12\"\"3\"\n\\N\"7\"\n"
+	var got string
+	stub := gostub.Stub(&writeDataToCSVFile, func(_ *ExportConfig, row []byte) error { got += string(row); return nil })
+	defer stub.Reset()
+	for _, row := range [][]any{{1, 23}, {12, 3}, {nil, 7}} {
+		ep.mrs.Data = [][]any{row}
+		require.NoError(t, exportDataFromResultSetToCSVFile(ep))
+	}
+	require.Equal(t, want, got)
+	mp := mpool.MustNewZero()
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = testutil.NewVector(3, types.T_int32.ToType(), mp, false, []int32{1, 12, 0})
+	bat.Vecs[0].GetNulls().Add(2)
+	bat.Vecs[1] = testutil.NewVector(3, types.T_int32.ToType(), mp, false, []int32{23, 3, 7})
+	bat.SetRowCount(3)
+	ch := make(chan *BatchByte, 1)
+	constructByte(t.Context(), &backSession{feSessionImpl: feSessionImpl{pool: mp}}, bat, 0, ch, ep)
+	result := <-ch
+	require.NoError(t, result.err)
+	require.Equal(t, want, string(result.writeByte))
+}
+
+func TestParquetReleasedColumnNames(t *testing.T) {
+	// The 4.2 reader treats these as distinct under Unicode 15.
+	mrs := &MysqlResultSet{}
+	for _, name := range []string{"Ɤ", "ɤ"} {
+		col := new(MysqlColumn)
+		col.SetName(name)
+		col.SetColumnType(defines.MYSQL_TYPE_LONG)
+		mrs.AddColumn(col)
+	}
+	writer, err := NewParquetWriter(t.Context(), mrs)
+	require.NoError(t, err)
+	data, err := writer.Close()
+	require.NoError(t, err)
+	file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.ElementsMatch(t, [][]string{{"Ɤ"}, {"ɤ"}}, file.Schema().Columns())
+}
+
+func TestParquetEmptyExport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.parquet")
+	ep := &ExportConfig{ctx: t.Context(), proc: sysFileAccessTestProcess(), userConfig: &tree.ExportParam{FilePath: path, ExportFormat: "parquet"}}
+	require.Error(t, exportAllDataFromBatches(ep))
+	ep.mrs = &MysqlResultSet{}
+	id, n := new(MysqlColumn), new(MysqlColumn)
+	id.SetName("id")
+	id.SetColumnType(defines.MYSQL_TYPE_LONG)
+	n.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	n.SetFlag(uint16(defines.UNSIGNED_FLAG))
+	ep.mrs.AddColumn(id)
+	ep.mrs.AddColumn(n)
+	for _, alias := range []string{"id", "ID"} {
+		n.SetName(alias)
+		require.ErrorContains(t, exportAllDataFromBatches(ep), "duplicate column name")
+		require.NoFileExists(t, path)
+	}
+	n.SetName("n")
+	require.NoError(t, exportAllDataFromBatches(ep))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.Zero(t, f.NumRows())
+	require.Equal(t, [][]string{{"id"}, {"n"}}, f.Schema().Columns())
+	fields := f.Schema().Fields()
+	require.Equal(t, parquet.Int32, fields[0].Type().Kind())
+	require.NotNil(t, fields[1].Type().LogicalType().UTF8)
+	// A failed output write must not leave a closed writer attached.
+	ep.userConfig.FilePath = filepath.Join(path, "invalid.parquet")
+	require.Error(t, exportAllDataFromBatches(ep))
+	require.Nil(t, ep.parquetWriter)
+}
+
+func TestParquetUnsignedAndTimestamp(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	mrs := &MysqlResultSet{}
+	n, stamp := new(MysqlColumn), new(MysqlColumn)
+	n.SetName("n")
+	n.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	n.SetFlag(uint16(defines.UNSIGNED_FLAG))
+	stamp.SetName("stamp")
+	stamp.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
+	mrs.AddColumn(n)
+	mrs.AddColumn(stamp)
+	pw, err := NewParquetWriter(t.Context(), mrs)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
+	bat.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_timestamp.ToType())
+	for i, v := range []uint64{0, 1<<63 - 1, 1 << 63, 1<<64 - 1, 0} {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], v, i == 4, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.UnixMicroToTimestamp(1234567), i == 4, mp))
+	}
+	bat.SetRowCount(5)
+	zone := time.FixedZone("UTC+8", 8*3600)
+	// Reject the entire batch, even when the zero timestamp follows valid rows.
+	require.NoError(t, vector.SetFixedAtNoTypeCheck(bat.Vecs[1], 4, types.ZeroTimestamp))
+	bat.Vecs[1].UnsetNull(4)
+	require.ErrorContains(t, pw.WriteBatch(bat, mp, zone), "cannot export zero TIMESTAMP to Parquet")
+	// The same payload under a SQL NULL must not be interpreted as an instant.
+	bat.Vecs[1].SetNull(4)
+	require.NoError(t, pw.WriteBatch(bat, mp, zone))
+	data, err := pw.Close()
+	require.NoError(t, err)
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.Equal(t, int64(5), f.NumRows())
+	ts := f.Schema().Fields()[1].Type().LogicalType().Timestamp
+	require.NotNil(t, ts)
+	require.True(t, ts.IsAdjustedToUTC)
+	require.NotNil(t, ts.Unit.Micros)
+	r := f.RowGroups()[0].Rows()
+	defer r.Close()
+	rows := make([]parquet.Row, 5)
+	count, err := r.ReadRows(rows)
+	if err != io.EOF {
+		require.NoError(t, err)
+	}
+	require.Equal(t, 5, count)
+	for i, want := range []string{"0", "9223372036854775807", "9223372036854775808", "18446744073709551615"} {
+		require.Equal(t, want, rows[i][0].String())
+		require.Equal(t, int64(1234567), rows[i][1].Int64())
+	}
+	require.True(t, rows[4][0].IsNull())
+	require.True(t, rows[4][1].IsNull())
+	require.Equal(t, parquet.Int64, buildParquetNode(defines.MYSQL_TYPE_LONGLONG, 0).Type().Kind())
+	require.NotNil(t, buildParquetNode(defines.MYSQL_TYPE_DATETIME, 0).Type().LogicalType().UTF8)
 }

@@ -294,9 +294,13 @@ func constructCreateTableSQLWithAutoIncrement(
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
 
 	// col.Name -> col.OriginName
+	expressions := make(map[string]string)
 	colNameToOriginName := make(map[string]string)
 	colIdToOriginName := make(map[uint64]string)
 	for _, col := range tableDef.Cols {
+		if isLowerIndexColumn(col) {
+			expressions[col.Name] = "(" + col.GeneratedCol.OriginString + ")"
+		}
 		if col.Hidden {
 			continue
 		}
@@ -414,7 +418,9 @@ func constructCreateTableSQLWithAutoIncrement(
 					if col.Typ.Id == int32(types.T_timestamp) {
 						buf.WriteString(" NULL")
 					}
-					buf.WriteString(" DEFAULT NULL")
+					if !col.Default.DefaultDropped {
+						buf.WriteString(" DEFAULT NULL")
+					}
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
@@ -625,6 +631,12 @@ func constructCreateTableSQLWithAutoIncrement(
 						rewriteIndexStr += ","
 					}
 
+					if expr, ok := expressions[part]; ok {
+						indexStr += expr
+						rewriteIndexStr += expr
+						i++
+						continue
+					}
 					originPart := colNameToOriginName[part]
 					indexStr += sqlquote.Ident(originPart)
 					rewriteIndexStr += sqlquote.Ident(originPart)

@@ -35,33 +35,61 @@ func (i *IOVector) Release() {
 	for idx := range entries {
 		// Snapshot the owned resources, not the entire IOEntry. In particular,
 		// none of the read/converter inputs are needed on this hot release path.
-		data, releaseData, lease := entries[idx].CachedData, entries[idx].releaseData, entries[idx].decodeLease
+		entry := &entries[idx]
+		data, owner, lease := entry.CachedData, entry.resources, entry.decodeLease
+		// A subsequent read may install a different caller-owned destination.
+		entry.resolvedReadToEnd = false
+		entry.dataReset = keepData
+		entry.resources = nil
 		if data != nil {
 			data.Release()
 		}
-		if releaseData != nil {
-			releaseData()
+		if owner != nil && owner.buffer != nil {
+			owner.buffer.release()
 		}
 		lease.release()
 	}
 }
 
+// ReleaseReadResultOnError discards a failed batch before retry. Closing a
+// reader can finish a conversion, so close it before releasing the result.
 func (i *IOVector) ReleaseReadResultOnError() {
 	for idx := range i.Entries {
 		entry := &i.Entries[idx]
+		if owner := entry.resources; owner != nil && owner.reader != nil {
+			reader := owner.reader
+			entry.resources = nil
+			if owner.buffer != nil {
+				entry.resources = &owner.buffer.owner
+			}
+			if out := entry.ReadCloserForRead; out != nil && *out == reader {
+				*out = nil
+			}
+			_ = reader.Close()
+		}
 		if entry.CachedData != nil {
 			entry.CachedData.Release()
 			entry.CachedData = nil
 		}
-		if release := entry.releaseData; entry.done && release != nil {
-			// A retry must not reuse aliases to the released buffer.
-			entry.releaseData = nil
-			entry.Data = nil
-			if entry.ReadCloserForRead != nil {
-				*entry.ReadCloserForRead = nil
-			}
-			release()
+		if entry.resolvedReadToEnd {
+			entry.Size = -1
+			entry.resolvedReadToEnd = false
 		}
+		if owner := entry.resources; entry.done && owner != nil && owner.buffer != nil {
+			// A retry must not reuse aliases to the released buffer.
+			entry.resources = nil
+			entry.Data = nil
+			owner.buffer.release()
+		}
+		// Drop borrowed extents and never retry into a released buffer.
+		// A non-nil empty slice still requests raw bytes alongside CachedData.
+		switch entry.dataReset {
+		case discardBorrowed:
+			entry.Data = nil
+		case restoreRawRequest:
+			entry.Data = []byte{}
+		}
+		entry.dataReset = keepData
 		entry.decodeLease.release()
 		entry.decodeLease = nil
 		entry.done = false
