@@ -26,7 +26,6 @@ from matrixone.sqlalchemy_ext import (
     Vectorf32,
     Vectorf64,
     VectorTypeDecorator,
-    MatrixOneDialect,
     VectorTableBuilder,
 )
 from sqlalchemy.orm import declarative_base
@@ -102,23 +101,6 @@ class TestSQLAlchemyVectorIntegration:
         assert isinstance(vector_col.type, VectorTypeDecorator)
         assert vector_col.type.dimension == 64
         assert vector_col.type.precision == "f32"
-
-    def test_matrixone_dialect_type_handling(self):
-        """Test MatrixOneDialect type handling."""
-        dialect = MatrixOneDialect()
-
-        # Test vector type creation from strings
-        test_cases = [
-            ("vecf32(128)", "f32", 128),
-            ("VECF32(256)", "f32", 256),
-            ("vecf64(512)", "f64", 512),
-            ("VECF64(1024)", "f64", 1024),
-        ]
-
-        for type_str, precision, expected_dim in test_cases:
-            vector_type = dialect._create_vector_type(precision, type_str)
-            assert vector_type.precision == precision
-            assert vector_type.dimension == expected_dim
 
     def test_vector_table_builder_integration(self):
         """Test VectorTableBuilder integration with SQLAlchemy."""

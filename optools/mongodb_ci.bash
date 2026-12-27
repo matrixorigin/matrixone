@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${1:-e2e-local}"
-REPORT_DIR="${MO_MONGODB_REPORT_DIR:-${ROOT_DIR}/test/mongodb/reports/ci_$(date -u +%Y%m%dT%H%M%SZ)}"
+REPORT_DIR="${MO_MONGODB_REPORT_DIR:-}"
 TMP_DIR=""
 MO_PID=""
 PORT_LEASE_PID=""
@@ -302,7 +302,14 @@ generate_mo_config() {
 
 run_e2e() {
   require docker; require go; require python3; require openssl
-  mkdir -p "$REPORT_DIR"
+  if [[ -n "$REPORT_DIR" ]]; then
+    mkdir -p "$REPORT_DIR"
+  else
+    # Runs launched in the same second must not overwrite each other's logs.
+    local report_root="$ROOT_DIR/test/mongodb/reports"
+    mkdir -p "$report_root"
+    REPORT_DIR="$(mktemp -d "$report_root/ci_$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
+  fi
   # Keep test-owned build and service artifacts out of the worktree.
   local tmp_root
   tmp_root="$(e2e_tmp_root)"

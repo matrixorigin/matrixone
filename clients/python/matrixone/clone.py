@@ -21,7 +21,7 @@ Unified clone management supporting sync/async and client/session executors.
 import asyncio
 from typing import Optional
 
-from .exceptions import CloneError, ConnectionError
+from .exceptions import CloneError, ConnectionError, metadata_readback
 from .version import requires_version
 from ._sql_literals import sql_object_name, sql_string_token, identifier_parts, sql_literal
 from ._utils import rows_from_result
@@ -244,10 +244,8 @@ class CloneManager(BaseCloneManager):
             executor.execute(sql)
         except Exception as error:
             raise CloneError('Failed to clone ' + object_type.lower() + ': ' + str(error)) from error
-        try:
+        with metadata_readback(CloneError, "CLONE"):
             self._verify_result(executor.execute(self._verification_sql(object_type, target)))
-        except Exception as error:
-            raise CloneError('CLONE acknowledged but target existence verification failed') from error
 
     @requires_version(
         min_version="1.0.0",
@@ -435,7 +433,10 @@ class AsyncCloneManager(BaseCloneManager):
         sql = self._build_clone_sql(object_type, target, source, snapshot)
         executor = self._get_executor()
 
+        acknowledged = False
+
         async def operation():
+            nonlocal acknowledged
             try:
                 if if_not_exists and self._has_rows(await executor.execute(self._existence_sql(object_type, target))):
                     return
@@ -443,14 +444,27 @@ class AsyncCloneManager(BaseCloneManager):
                     if not self._has_rows(await executor.execute(self._verification_sql(object_type, source))):
                         raise CloneError('Source database does not exist')
                 await executor.execute(sql)
+                acknowledged = True
             except Exception as error:
                 raise CloneError('Failed to clone ' + object_type.lower() + ': ' + str(error)) from error
-            try:
+            with metadata_readback(CloneError, "CLONE"):
                 self._verify_result(await executor.execute(self._verification_sql(object_type, target)))
-            except Exception as error:
-                raise CloneError('CLONE acknowledged but target existence verification failed') from error
 
-        await asyncio.wait_for(operation(), timeout)
+        try:
+            await asyncio.wait_for(operation(), timeout)
+        except asyncio.TimeoutError as error:
+            if not acknowledged:
+                raise
+            raise CloneError(
+                "CLONE acknowledged but target existence verification timed out",
+                phase="metadata_readback",
+                statement_acknowledged=True,
+            ) from error
+        except asyncio.CancelledError as error:
+            if acknowledged:
+                error.statement_acknowledged = True
+                error.phase = "metadata_readback"
+            raise
 
     @requires_version(
         min_version="1.0.0",

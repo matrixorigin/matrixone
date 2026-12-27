@@ -71,276 +71,100 @@ func TestJsonLengthOperator(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	// json_length with object: {"a":1,"b":2} → 2
-	{
-		tc := tcTemp{
-			info: "json_length with object: {\"a\":1,\"b\":2} -> 2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1,"b":2}`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{2},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with object: {\"a\":1,\"b\":2} -> 2",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1,"b":2}`}, nil),
+	)
 
 	// json_length with empty object: {} → 0
-	{
-		tc := tcTemp{
-			info: "json_length with empty object: {} -> 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{}`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with empty object: {} -> 0",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{}`}, nil),
+	)
 
 	// json_length with array: [1,2,3] → 3
-	{
-		tc := tcTemp{
-			info: "json_length with array: [1,2,3] -> 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,2,3]`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with array: [1,2,3] -> 3",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`[1,2,3]`}, nil),
+	)
 
 	// json_length with empty array: [] → 0
-	{
-		tc := tcTemp{
-			info: "json_length with empty array: [] -> 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[]`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with empty array: [] -> 0",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`[]`}, nil),
+	)
 
 	// json_length with scalar string: "hello" → 1
-	{
-		tc := tcTemp{
-			info: "json_length with scalar string: \"hello\" -> 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`"hello"`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with scalar string: \"hello\" -> 1",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`"hello"`}, nil),
+	)
 
 	// json_length with scalar number: 42 → 1
-	{
-		tc := tcTemp{
-			info: "json_length with scalar number: 42 -> 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`42`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with scalar number: 42 -> 1",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`42`}, nil),
+	)
 
 	// json_length with boolean true: true → 1
-	{
-		tc := tcTemp{
-			info: "json_length with boolean true: true -> 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`true`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with boolean true: true -> 1",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`true`}, nil),
+	)
 
 	// json_length with boolean false: false → 1
-	{
-		tc := tcTemp{
-			info: "json_length with boolean false: false -> 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`false`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with boolean false: false -> 1",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`false`}, nil),
+	)
 
 	// json_length with JSON null: null → 1 (#30781: literal null is a scalar)
-	{
-		tc := tcTemp{
-			info: "json_length with JSON null: null -> 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`null`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with JSON null: null -> 1",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`null`}, nil),
+	)
 
 	// json_length with SQL NULL → NULL
-	{
-		tc := tcTemp{
-			info: "json_length with SQL NULL -> NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with SQL NULL -> NULL",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+	)
 
 	// json_length with path extraction: {"a":{"b":[1,2,3]}}, $.a.b → 3
-	{
-		tc := tcTemp{
-			info: "json_length with path extraction: {\"a\":{\"b\":[1,2,3]}}, $.a.b -> 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":{"b":[1,2,3]}}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a.b`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with path extraction: {\"a\":{\"b\":[1,2,3]}}, $.a.b -> 3",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":{"b":[1,2,3]}}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.a.b`}, nil),
+	)
 
 	// json_length with path not found: {"a":1}, $.x → NULL
-	{
-		tc := tcTemp{
-			info: "json_length with path not found: {\"a\":1}, $.x -> NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.x`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with path not found: {\"a\":1}, $.x -> NULL",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.x`}, nil),
+	)
 
 	// json_length with invalid JSON string → error
-	{
-		tc := tcTemp{
-			info: "json_length with invalid JSON string -> error",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not-json`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				nil,
-				nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with invalid JSON string -> error",
+		wantFunctionError(types.T_int64.ToType()),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`not-json`}, nil),
+	)
 	// json_length with wildcard path: {"a":{"x":1,"y":2}}, $.a.* → 2
-	{
-		tc := tcTemp{
-			info: "json_length with wildcard path: {\"a\":{\"x\":1,\"y\":2}}, $.a.* -> 2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":{"x":1,"y":2}}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a.*`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{2},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, jsonLength)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, jsonLength, "json_length with wildcard path: {\"a\":{\"x\":1,\"y\":2}}, $.a.* -> 2",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":{"x":1,"y":2}}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.a.*`}, nil),
+	)
 }
 
 func TestJsonTypeUnsignedInteger(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	run := func(t *testing.T, typ types.T, value string, null bool, want string, wantErr bool) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc, []FunctionTestInput{
+		checkFunction(t, proc, newOpBuiltInJsonType().jsonType,
+			NewFunctionTestResult(types.T_varchar.ToType(), wantErr, []string{want}, []bool{null}),
 			NewFunctionTestInput(typ.ToType(), []string{value}, []bool{null}),
-		}, NewFunctionTestResult(types.T_varchar.ToType(), wantErr, []string{want}, []bool{null}),
-			newOpBuiltInJsonType().jsonType)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		)
 	}
 
 	for _, tc := range []struct {
@@ -438,11 +262,10 @@ func TestJsonTypeOverloadCompatibility(t *testing.T) {
 					t.Run(source.name+"/"+binding.name, func(t *testing.T) {
 						registered, err := GetFunctionById(t.Context(), EncodeOverloadID(JSON_TYPE, binding.overload))
 						require.NoError(t, err)
-						testCase := NewFunctionTestCase(proc, []FunctionTestInput{
-							NewFunctionTestInput(source.typ.ToType(), []string{source.value}, []bool{false}),
-						}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{binding.want}, []bool{false}), registered.newOp())
-						ok, info := testCase.RunAndFree()
-						require.True(t, ok, info)
+						checkFunction(t, proc, registered.testEval(t),
+							NewFunctionTestResult(types.T_varchar.ToType(), false, []string{binding.want}, nil),
+							NewFunctionTestInput(source.typ.ToType(), []string{source.value}, nil),
+						)
 					})
 				}
 			}
@@ -452,11 +275,10 @@ func TestJsonTypeOverloadCompatibility(t *testing.T) {
 	for _, overload := range []int32{0, 1} {
 		registered, err := GetFunctionById(t.Context(), EncodeOverloadID(JSON_TYPE, overload))
 		require.NoError(t, err)
-		testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+		checkFunction(t, proc, registered.testEval(t),
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), registered.newOp())
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		)
 	}
 }
 

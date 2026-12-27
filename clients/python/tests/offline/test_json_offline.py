@@ -315,5 +315,58 @@ class TestComplexQueries:
         assert "json_extract_string(test_json_all.data, '$.field3')" in sql
 
 
+@pytest.mark.parametrize(
+    'function,expected',
+    [
+        (
+            json_set,
+            [
+                {'existing': 11, 'keep': 1, 'new': 21},
+                {'existing': 42, 'keep': 32},
+            ],
+        ),
+        (
+            json_insert,
+            [
+                {'existing': 0, 'keep': 1, 'new': 21},
+                {'existing': 0, 'keep': 1},
+            ],
+        ),
+        (
+            json_replace,
+            [
+                {'existing': 11, 'keep': 1},
+                {'existing': 42, 'keep': 32},
+            ],
+        ),
+    ],
+)
+def test_json_multi_path_updates_rebind_every_pair_on_cached_execution(function, expected):
+    engine = create_engine('sqlite://')
+    table = Table('json_cache_updates', MetaData(), Column('id', Integer), Column('data', String))
+    cache = {}
+    try:
+        table.create(engine)
+        with engine.begin() as connection:
+            initial = json.dumps({'existing': 0, 'keep': 1})
+            connection.execute(table.insert(), [{'id': 1, 'data': initial}, {'id': 2, 'data': initial}])
+            connection = connection.execution_options(compiled_cache=cache)
+            updates = [
+                (1, '$.existing', 11, '$.new', 21),
+                (2, '$.keep', 32, '$.existing', 42),
+            ]
+            for row_id, first_path, first_value, second_path, second_value in updates:
+                expression = function(table.c.data, first_path, first_value, second_path, second_value)
+                connection.execute(update(table).where(table.c.id == row_id).values(data=expression))
+                # Both UPDATEs must reuse the same shape; differing paths and
+                # values must come from fresh bound parameters.
+                assert len(cache) == 1
+
+            rows = connection.execute(select(table.c.data).order_by(table.c.id)).scalars().all()
+            assert [json.loads(row) for row in rows] == expected
+    finally:
+        engine.dispose()
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

@@ -14,8 +14,6 @@
 
 package geo
 
-import "math"
-
 // Simplify returns g with its vertices reduced using the Ramer-Douglas-Peucker
 // algorithm with the given distance tolerance (planar units). Points and
 // multipoints are returned unchanged. Rings that would degenerate below a
@@ -80,10 +78,11 @@ func douglasPeucker(pts []Coord, tol float64) []Coord {
 		return append([]Coord(nil), pts...)
 	}
 	end := len(pts) - 1
+	segment := newSegmentMetric(pts[0], pts[end])
 	maxD := 0.0
 	idx := 0
 	for i := 1; i < end; i++ {
-		d := perpDistance(pts[i], pts[0], pts[end])
+		d := segment.distanceAbove(pts[i], tol)
 		if d > maxD {
 			maxD = d
 			idx = i
@@ -95,14 +94,4 @@ func douglasPeucker(pts []Coord, tol float64) []Coord {
 		return append(left[:len(left)-1], right...)
 	}
 	return []Coord{pts[0], pts[end]}
-}
-
-// perpDistance is the perpendicular distance from p to the infinite line
-// through a and b; when a == b it degrades to the distance from p to that point.
-func perpDistance(p, a, b Coord) float64 {
-	dx, dy := b.X-a.X, b.Y-a.Y
-	if dx == 0 && dy == 0 {
-		return math.Hypot(p.X-a.X, p.Y-a.Y)
-	}
-	return math.Abs(dx*(a.Y-p.Y)-(a.X-p.X)*dy) / math.Hypot(dx, dy)
 }

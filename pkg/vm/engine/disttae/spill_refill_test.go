@@ -68,8 +68,11 @@ func TestWorkspaceSpillReplenishesCompletedWriters(t *testing.T) {
 		want[name] = value
 	}
 	fs := &spillRefillFS{FileService: base, first: make(chan struct{}), third: make(chan struct{}), release: make(chan struct{})}
-	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 1), 5*time.Second)
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 1), time.Minute)
 	defer cancel()
+	// Keep the admission bound independent of the real LocalFS publication.
+	admission, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
 	var release sync.Once
 	unblock := func() { release.Do(func() { close(fs.release) }) }
 	done := make(chan error, 1)
@@ -89,12 +92,12 @@ func TestWorkspaceSpillReplenishesCompletedWriters(t *testing.T) {
 	}()
 	select {
 	case <-fs.first:
-	case <-ctx.Done():
+	case <-admission.Done():
 		t.Fatal("the first upload did not enter storage")
 	}
 	select {
 	case <-fs.third:
-	case <-ctx.Done():
+	case <-admission.Done():
 		t.Fatal("a completed peer did not admit the next table while the first upload was blocked")
 	}
 	unblock()

@@ -17,8 +17,10 @@ package plan
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +40,17 @@ func lateGroupFetchTPCHPlan(t *testing.T, sql string, sf float64, hints string) 
 
 // lateGroupFetchTPCHPlanVars also resolves the session variables in vars.
 func lateGroupFetchTPCHPlanVars(t *testing.T, sql string, sf float64, hints string, vars map[string]any) *planpb.Query {
+	t.Helper()
+	ctx := lateGroupFetchTPCHContext(t, sf, hints, vars)
+	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	query, err := NewBaseOptimizer(ctx).Optimize(stmts[0], false, nil)
+	require.NoError(t, err)
+	return query
+}
+
+func lateGroupFetchTPCHContext(t *testing.T, sf float64, hints string, vars map[string]any) *fixedStatsCompilerContext {
 	t.Helper()
 	rows := map[string]float64{"nation": 25, "region": 5, "part": 200000 * sf, "supplier": 10000 * sf,
 		"partsupp": 800000 * sf, "customer": 150000 * sf, "orders": 1500000 * sf, "lineitem": 6000379 * sf}
@@ -102,13 +116,7 @@ func lateGroupFetchTPCHPlanVars(t *testing.T, sql string, sf float64, hints stri
 		}
 		cache.Set(table.TblId, stats)
 	}
-	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{MockCompilerContext: mock, statsCache: cache}}
-	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
-	defer stmts[0].Free()
-	query, err := NewBaseOptimizer(ctx).Optimize(stmts[0], false, nil)
-	require.NoError(t, err)
-	return query
+	return &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{MockCompilerContext: mock, statsCache: cache}}
 }
 
 // lateGroupFetchPlanText writes a plan twice: its shape alone, then with the estimated rows.
@@ -363,6 +371,38 @@ func TestLateGroupFetchNeedsTheExactFilter(t *testing.T) {
 	late := lateGroupFetchTPCHPlan(t, q10, 10, "runtimeFilter=1")
 	require.False(t, lateGroupFetchApplied(late))
 	require.Equal(t, lateGroupFetchPlanText(main), lateGroupFetchPlanText(late))
+}
+
+func TestLateGroupFetchAliasRollback(t *testing.T) {
+	const sql = "SELECT c.c_custkey, c.c_comment AS x FROM customer c JOIN orders o ON c.c_custkey = o.o_custkey " +
+		"GROUP BY c.c_comment, c.c_custkey ORDER BY c.c_custkey LIMIT 1"
+	require.True(t, lateGroupFetchApplied(lateGroupFetchTPCHPlan(t, sql, 10, "")))
+
+	planWithHints := func(hints string) (*planpb.Query, *QueryBuilder) {
+		ctx := lateGroupFetchTPCHContext(t, 10, hints, nil)
+		stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		var builder *QueryBuilder
+		p, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(planpb.Query_SELECT, ctx, stmt.(*tree.Select), false, false,
+			nil, func(bindCtx *BindContext) { builder = bindCtx.builder }, false, "", zeroScalarExecutable, nil, true, nil)
+		require.NoError(t, err)
+		require.NotNil(t, builder)
+		return p.GetQuery(), builder
+	}
+	main, mainBuilder := planWithHints("runtimeFilter=1," + lateGroupFetchOff)
+	late, lateBuilder := planWithHints("runtimeFilter=1")
+	require.False(t, lateGroupFetchApplied(late))
+	require.Equal(t, lateGroupFetchPlanText(main), lateGroupFetchPlanText(late))
+	// The enabled rule allocated a scan tag before discovering the exact
+	// runtime filter was disabled. Its alias must disappear along with the scan.
+	fetchTag := lateBuilder.nextBindTag
+	require.Equal(t, mainBuilder.nextBindTag+1, fetchTag)
+	require.Contains(t, slices.Collect(maps.Values(mainBuilder.scanTableAliasByTag)), "c")
+	require.Equal(t, mainBuilder.scanTableAliasByTag, lateBuilder.scanTableAliasByTag)
+	require.NotContains(t, lateBuilder.scanTableAliasByTag, fetchTag)
+	require.NotContains(t, lateBuilder.tag2NodeID, fetchTag)
+	require.NotContains(t, lateBuilder.tag2Table, fetchTag)
 }
 
 // The sort above the fetch keeps the session's sort spill threshold.

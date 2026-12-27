@@ -31,9 +31,7 @@ import (
 func runJSONMemberOfCase(t *testing.T, inputs []FunctionTestInput, expected FunctionTestResult) {
 	t.Helper()
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(proc, inputs, expected, jsonMemberOf)
-	succeed, message := testCase.RunAndFree()
-	require.True(t, succeed, message)
+	checkFunction(t, proc, jsonMemberOf, expected, inputs...)
 }
 
 func TestJSONMemberOfScalarAndNullSemantics(t *testing.T) {
@@ -115,17 +113,11 @@ func TestJSONMemberOfStaticBinaryLeftMatchesBinarySubtype(t *testing.T) {
 	encoded, err := array.Marshal()
 	require.NoError(t, err)
 
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_binary.ToType(), []string{raw}, nil),
-			NewFunctionTestConstInput(types.T_json.ToType(), []string{string(encoded)}, nil),
-		},
+	checkFunction(t, proc, jsonMemberOf,
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
-		jsonMemberOf,
+		NewFunctionTestInput(types.T_binary.ToType(), []string{raw}, nil),
+		NewFunctionTestConstInput(types.T_json.ToType(), []string{string(encoded)}, nil),
 	)
-	succeed, message := testCase.RunAndFree()
-	require.True(t, succeed, message)
 }
 
 func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
@@ -337,17 +329,11 @@ func TestJSONMemberOfNullLeftSkipsRightValidation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 0, 0}, []bool{true, true, true}),
-					test.right,
-				},
+			checkFunction(t, proc, jsonMemberOf,
 				NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0}, []bool{true, true, true}),
-				jsonMemberOf,
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 0, 0}, []bool{true, true, true}),
+				test.right,
 			)
-			succeed, message := testCase.RunAndFree()
-			require.True(t, succeed, message)
 		})
 	}
 }

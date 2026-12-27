@@ -241,6 +241,23 @@ func (ps *PipelineSpool) Abort(cause error) {
 	})
 }
 
+// WaitForCapacity waits for a free slot without taking ownership of it.
+// Only the single sender may call it. A cancelled consumer can release its
+// last slot during cleanup, so cancellation takes priority over that release.
+func (ps *PipelineSpool) WaitForCapacity(ctx context.Context) bool {
+	done, id := ps.getFreeIdFromSharedPool(ctx)
+	if done {
+		return false
+	}
+	ps.freeShardPool <- id
+	select {
+	case <-ps.abortDone:
+		return false
+	default:
+		return ctx.Err() == nil
+	}
+}
+
 func (ps *PipelineSpool) getFreeIdFromSharedPool(
 	ctx context.Context) (queryDone bool, id uint32) {
 	select {

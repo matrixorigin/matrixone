@@ -89,8 +89,8 @@ if [[ "$1" == tool && "$2" == test2json ]]; then
  fi
  if [[ "$MODE" == execute-cancel-resistant && "$leaf" == a ]]; then
   ps -o pgid= -p $$ | tr -d ' ' > "$CASE_DIR/pgid-execute-resistant-a"
-  printf 'ready\n' >&8
   trap '' TERM
+  printf 'ready\n' >&8
   while :; do read -r _ <&9 || true; done
  fi
  if [[ "$MODE" == test-failure && "$leaf" == b ]]; then
@@ -158,6 +158,20 @@ UT_RACE_COST_PROFILE="$CASE_DIR/absent.tsv"
 	}
 }
 
+// Each case can start an embedded pool with parallel builds, tests
+// and watchdogs. Bound concurrent pools, leaving unrelated fixtures and the
+// parallelism inside each runner unchanged.
+var embeddedPoolSlots = make(chan struct{}, 4)
+
+func runEmbeddedPoolCase(t *testing.T, mode, script, mock string) {
+	t.Helper()
+	embeddedPoolSlots <- struct{}{}
+	defer func() { <-embeddedPoolSlots }()
+	if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {
+		t.Fatalf("embedded pool %s: %v\n%s", mode, err, out)
+	}
+}
+
 func TestEmbeddedOrdinaryPoolKeepsEveryPackage(t *testing.T) {
 	t.Parallel()
 	mock := `#!/bin/bash
@@ -200,7 +214,7 @@ case "$1" in
    [[ " $* " == *' -p 1 '* && -z "${MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:-}" ]] || exit 110
    root=github.com/matrixorigin/matrixone/pkg/tests
    [[ "$*" == *" -timeout 17m $root/unknown $root/other" ]] || exit 111
-   [[ $(wc -l < "$CASE_DIR/events") == 6 ]] || exit 112
+   [[ $(wc -l < "$CASE_DIR/events") -eq 6 ]] || exit 112
    mkdir "$CASE_DIR/exclusive" || exit 113
    [[ "$MODE" != unknown-failure ]] || exit 7
   else
@@ -344,10 +358,7 @@ if [[ "$MODE" == success ]]; then
 fi
 [[ -z "$CURRENT_UT_PID$CLUSTER_PREBUILD_JOB_PID$PREBUILT_RACE_REPORT$CLUSTER_PREBUILD_DIR" ]] || exit 103
 `
-			out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode)
-			if err != nil {
-				t.Fatalf("ordinary pool %s: %v\n%s", mode, err, out)
-			}
+			runEmbeddedPoolCase(t, mode, script, mock)
 		})
 	}
 }
@@ -385,16 +396,17 @@ cleanup_embedded_prebuild || exit 92
 	}
 }
 
+func TestEmbeddedPrebuildDefaultsIgnoreHostSettings(t *testing.T) {
+	t.Setenv("UT_PREBUILD_EMBEDDED", "0")
+	t.Setenv("UT_HARD_TIMEOUT", "1s")
+	if out, err := scheduleHarness(t, `source ./run_ut.sh UT
+[[ "$UT_PREBUILD_EMBEDDED" == 1 && "$UT_HARD_TIMEOUT" == 120m ]]`); err != nil {
+		t.Fatalf("inherited runner settings leaked into the fixture: %v\n%s", err, out)
+	}
+}
+
 func TestEmbeddedPrebuildAuthoritativeExecution(t *testing.T) {
 	t.Parallel()
-	defaultScript := `unset UT_PREBUILD_EMBEDDED
-source ./run_ut.sh UT
-	[[ "$UT_PREBUILD_EMBEDDED" == 1 ]] || exit 80
-`
-	if out, err := scheduleHarness(t, defaultScript); err != nil {
-		t.Fatalf("embedded prebuild default-on control: %v\n%s", err, out)
-	}
-
 	for _, mode := range []string{"success", "reclaim", "build-failure", "no-binary", "metadata-failure", "low-disk", "off", "test-failure", "execution-undrained"} {
 		t.Run(mode, func(t *testing.T) {
 			script := embeddedSetup + `
@@ -564,15 +576,13 @@ cat "$UT_REPORT"
 // Exercise preparation and consumption as well as admission. Compilation
 // indices intentionally differ from execution indices after pkg/embed moves.
 func TestEmbeddedPrebuiltAdmission(t *testing.T) {
-	t.Setenv("UT_PREBUILD_EMBEDDED", "0")
-	t.Setenv("UT_HARD_TIMEOUT", "1s")
+	t.Parallel()
 	for _, tc := range []struct {
 		name, parallel, mode string
 	}{
 		{"serial", "1", "success"},
 		{"pool", "2", "success"},
 		{"heavy-failure", "2", "heavy-failure"},
-		{"slow-prebuild", "1", "slow-prebuild"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := embeddedSetup + `
@@ -593,11 +603,9 @@ artifact_dir=$CLUSTER_PREBUILD_DIR
 (
  trap release_children EXIT
  trap 'exit 143' TERM INT
- # The harness deadline bounds the fixture, including prebuild and metadata
- # discovery. FIFO reads assert event ordering, not preparation latency.
- # Model expiry of any readiness-local clock without a wall-clock sleep.
- # This override belongs only to the controller; dispatcher and child reads
- # stay real. Untimed reads must consume all five real readiness messages.
+ # Reject a per-event timeout deterministically, even on a fast prebuild.
+ # Only the controller overrides read. All five messages must arrive on
+ # the real FIFO within the harness deadline.
  ready_observations=0
  function read() {
   local argument
@@ -678,8 +686,6 @@ fi
 if [[ "$1" == test ]]; then
  package=${!#}; leaf=${package##*/}
  [[ " $* " == *' -c '* ]] || exit 120
- # Exceed the old per-event timeout before execution can publish any event.
- if [[ "$MODE" == slow-prebuild && "$leaf" == bootstrap ]]; then sleep 6; fi
  while [[ "$1" != -o ]]; do shift; done
  output=$2
  printf '%s\n' "$output" > "$CASE_DIR/binary-$leaf"
@@ -1231,17 +1237,23 @@ func TestEmbeddedPrebuiltOuterCancellationKillsResistantGroup(t *testing.T) {
 			t.Run("parallel="+parallel+"/drain="+drain, func(t *testing.T) {
 				script := embeddedSetup + `
 scope=$'example/a\nexample/b'
-if [[ "$DRAIN" != complete ]]; then
- original_stop=$(declare -f terminate_ut_process_groups)
- eval "${original_stop/terminate_ut_process_groups/real_terminate_ut_process_groups}"
- function terminate_ut_process_groups() {
+function logger() { printf '%s\n' "$*" >> "$CASE_DIR/messages"; }
+original_stop=$(declare -f terminate_ut_process_groups)
+eval "${original_stop/terminate_ut_process_groups/real_terminate_ut_process_groups}"
+function terminate_ut_process_groups() {
+  if [[ "$DRAIN" == complete ]]; then
+   # The child already ignores TERM. Exercise the real TERM and KILL sweep
+   # with one grace tick instead of waiting out the production grace period.
+   shift
+   real_terminate_ut_process_groups 1 "$@"
+   return $?
+  fi
   real_terminate_ut_process_groups "$@" || return $?
   # Drain the fixture before modeling loss of its ownership acknowledgement.
   # A killed helper cannot prove independently admitted groups were stopped.
   if [[ "$DRAIN" == helper-killed ]]; then fixture_self_pid fixture_pid; kill -KILL "$fixture_pid"; fi
   return 125
- }
-fi
+}
 cleanup_check() {
  status=$?
  if [[ "$DRAIN" != complete ]]; then
@@ -1249,7 +1261,9 @@ cleanup_check() {
   [[ "$status" == 125 ]] || status=93
   [[ -d "$artifact_dir" && -f "$PREBUILT_RACE_REPORT.00" ]] || status=94
  else
-  ! kill -0 -- "-$(<"$CASE_DIR/pgid-execute-resistant-a")" 2>/dev/null || status=90
+  pgid=$(<"$CASE_DIR/pgid-execute-resistant-a")
+  grep -Fqx "ERR UT cancellation: force stopping process group $pgid" "$CASE_DIR/messages" || status=95
+  ! kill -0 -- "-$pgid" 2>/dev/null || status=90
   [[ ! -d "$artifact_dir" ]] || status=91
  fi
  [[ -z "$CLUSTER_PREBUILD_JOB_PID$CURRENT_UT_PID" ]] || status=92

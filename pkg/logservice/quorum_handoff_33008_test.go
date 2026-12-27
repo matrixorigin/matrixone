@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/lni/dragonboat/v4"
-	"github.com/lni/vfs"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/stretchr/testify/require"
@@ -58,7 +57,7 @@ func TestDeliveredExistingHAKeeperStartRestoresQuorum(t *testing.T) {
 		configs[i].RTTMillisecond = recoveryRTTMillis
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "exported-snapshot")
-		configs[i].FS = vfs.Default
+		configs[i].FS = recoveryFS()
 		configs[i].LogDBDisablePrealloc = true
 		configs[i].RPC.MaxMessageSize = DefaultConfig().RPC.MaxMessageSize
 		seeds = append(seeds, getTestGossipAddress(configs[i].GossipPort))

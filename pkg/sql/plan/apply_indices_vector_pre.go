@@ -295,6 +295,8 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 		// Don't set Limit/Offset on JOIN - they should be applied after SORT
 	}, in.ctx)
 
+	builder.markVectorMembershipScans(membershipProducerID)
+
 	// Every surviving PK passed the complete predicate on the copied scan.
 	// Commit this only after both exact PK joins have been built, so a declined
 	// rewrite retains its MATCH filters. The membership producer keeps them.
@@ -311,6 +313,21 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 
 	// Outer join doesn't add extra project, let global column pruning optimizer handle it
 	return outerJoinNodeID, true, nil
+}
+
+// The late index pass revisits both the copied scan and any SEMI join input.
+// Keep ordinary index planning enabled there, without adding generated JSON probes.
+func (builder *QueryBuilder) markVectorMembershipScans(id int32) {
+	node := builder.qry.Nodes[id]
+	if node.NodeType == plan.Node_TABLE_SCAN {
+		if builder.vectorMembershipScans == nil {
+			builder.vectorMembershipScans = make(map[int32]struct{})
+		}
+		builder.vectorMembershipScans[id] = struct{}{}
+	}
+	for _, child := range node.Children {
+		builder.markVectorMembershipScans(child)
+	}
 }
 
 // maxApproximateProbeKeys is the most probe rows a bloom membership is sized for.

@@ -16,7 +16,9 @@ package bloomfilter
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -314,6 +316,59 @@ func TestBlockedFilterProbeMatchesScalar(t *testing.T) {
 	}
 }
 
+// The one-pass loop gives the scalar loop's answers for every batch length
+// around its hand-over from the first chunk, and for the limits of each width.
+func TestBlockedFilterTestKeysMatchesScalar(t *testing.T) {
+	lengths := []int{0, 1, 2, 7, 8, 9, 15, 16, 17, 33, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193}
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	require.Len(t, newTestBlockedFilter(t, 1).blocks, 1)
+	for _, size := range []int64{1, 20_000} {
+		f := newTestBlockedFilter(t, size)
+		blockedFilterAddScalar(f.blocks, []int64{math.MinInt64, math.MaxInt64, math.MinInt32, math.MaxInt32,
+			math.MinInt16, math.MaxInt16, math.MinInt8, math.MaxInt8, -1, 0}, nil)
+		for _, n := range lengths {
+			checkTestKeysMatchesScalar[int64](t, mp, f, types.T_int64, n, math.MinInt64, math.MaxInt64)
+			checkTestKeysMatchesScalar[int32](t, mp, f, types.T_int32, n, math.MinInt32, math.MaxInt32)
+			checkTestKeysMatchesScalar[int16](t, mp, f, types.T_int16, n, math.MinInt16, math.MaxInt16)
+			checkTestKeysMatchesScalar[int8](t, mp, f, types.T_int8, n, math.MinInt8, math.MaxInt8)
+		}
+	}
+}
+
+func checkTestKeysMatchesScalar[T blockedFilterInt](t *testing.T, mp *mpool.MPool, f *BlockedFilter, oid types.T, n int, lowest, highest T) {
+	t.Helper()
+	present := []T{lowest, highest, 0}
+	mixed, all, null := make([]T, n), make([]T, n), func(i int) bool { return i%7 == 3 }
+	for i := range n {
+		mixed[i], all[i] = T(i*2654435761), present[i%len(present)]
+		if i%5 == 0 {
+			mixed[i] = all[i]
+		}
+	}
+	for _, keys := range [][]T{mixed, all} {
+		want, got := make([]uint8, n), make([]uint8, n)
+		unset := func() []uint8 { // every answer must be written
+			for i := range got {
+				got[i] = 9
+			}
+			return got
+		}
+		blockedFilterTestKeysScalar(f.blocks, keys, want)
+		blockedFilterTestKeys(f.blocks, keys, unset())
+		require.Equal(t, want, got)
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, nil), unset()))
+		require.Equal(t, want, got)
+		for i := range want {
+			if null(i) {
+				want[i] = 0
+			}
+		}
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, null), unset()))
+		require.Equal(t, want, got)
+	}
+}
+
 func convertKeys[T blockedFilterInt](keys []int64) []T {
 	out := make([]T, len(keys))
 	for i, k := range keys {
@@ -421,9 +476,10 @@ func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
 
 // Striped adds from several writers set exactly the bits serial adds do,
 // whatever the order: in a filter of many blocks per stripe and in one of
-// fewer blocks than stripes, over several chunks of rows with NULLs.
+// fewer blocks than stripes, with both full and partial buffers and NULLs.
 func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	// One type of each key width, and an unsigned one.
 	for _, oid := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint64} {
 		for _, size := range []int64{8 * 5000, 40} {
@@ -435,6 +491,10 @@ func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 				for i := 0; i < perWriter; i++ {
 					// Writers overlap on a third of their keys, and some rows are NULL.
 					key := int64(w*perWriter*2/3 + i)
+					if i < blockedFilterStripeKeys+4 {
+						// Fill a stripe even in the larger, unsaturated filter.
+						key = int64(-1 - w)
+					}
 					require.NoError(t, vector.AppendAny(vecs[w], castTestKey(oid, key), i%97 == 0, mp))
 				}
 				require.True(t, serial.AddVector(vecs[w]))
@@ -458,13 +518,40 @@ func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 	unsupported := vector.NewVec(types.T_varchar.ToType(), mp)
 	defer unsupported.Free(mp)
 	require.False(t, newTestBlockedFilter(t, 40).AddVectorStriped(unsupported, &BlockedFilterLocks{}, new(BlockedFilterScratch)))
+	require.Equal(t, uintptr(BlockedFilterScratchBytes), reflect.TypeFor[BlockedFilterScratch]().Size())
+}
+
+// A writer can fill a stripe across short vectors.
+// Flush must publish the tails once, even after a NULL or invalid input.
+func TestBlockedFilterBufferedAdds(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	// A one-block filter forces every key into the same stripe.
+	f := newTestBlockedFilter(t, 1)
+	var locks BlockedFilterLocks
 	var scratch BlockedFilterScratch
-	require.Equal(t, BlockedFilterScratchBytes, 8*(len(scratch.hashes)+len(scratch.sorted)))
+	first := make([]int64, blockedFilterStripeKeys)
+	first[0] = 77 // ignored NULL
+	v := blockedFilterVector(t, mp, types.T_int64, first, func(i int) bool { return i == 0 })
+	require.True(t, scratch.AddVector(f, v, &locks))
+	require.Zero(t, f.blocks[0], "short inputs stay in the writer's scratch")
+	require.False(t, scratch.AddVector(f, nil, &locks))
+	require.True(t, scratch.AddVector(f, blockedFilterVector(t, mp, types.T_int64, []int64{1, 2}, nil), &locks))
+
+	want := make([][8]uint32, 1)
+	blockedFilterAddScalar(want, []int64{0, 1}, nil)
+	require.Equal(t, want, f.blocks, "a full buffer is added before Flush")
+	scratch.Flush(f, &locks)
+	blockedFilterAddScalar(want, []int64{2}, nil)
+	require.Equal(t, want, f.blocks)
+	clear(f.blocks)
+	scratch.Flush(f, &locks)
+	require.Zero(t, f.blocks[0], "Flush leaves no pending hashes")
 }
 
 // BenchmarkBlockedFilterAddWriters fills a filter of TPC-H Q7's size (10
 // sources of 1.2M orders keys) from 8192-row batches: by one writer, and by 10
-// writers sharing a mutex (AddVector) or the stripe locks (AddVectorStriped).
+// writers sharing a mutex (AddVector) or the stripe locks (buffered adds).
 func BenchmarkBlockedFilterAddWriters(b *testing.B) {
 	const perWriter, batch = 1_200_000, 8192
 	mp := mpool.MustNewZero()
@@ -502,12 +589,15 @@ func BenchmarkBlockedFilterAddWriters(b *testing.B) {
 					wg.Go(func() {
 						for _, vec := range vecs[w] {
 							if c.striped {
-								f.AddVectorStriped(vec, &locks, &scratch[w])
+								scratch[w].AddVector(f, vec, &locks)
 								continue
 							}
 							mu.Lock()
 							f.AddVector(vec)
 							mu.Unlock()
+						}
+						if c.striped {
+							scratch[w].Flush(f, &locks)
 						}
 					})
 				}

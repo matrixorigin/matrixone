@@ -80,58 +80,33 @@ class Pitr:
         return f"<Pitr(name='{self.name}', level='{self.level}', " f"range={self.range_value}{self.range_unit})>"
 
 
+def _validate_range(range_value: int, range_unit: str) -> None:
+    """Validate PITR range parameters"""
+    if type(range_value) is not int or not (1 <= range_value <= 100):
+        raise PitrError("Range value must be between 1 and 100")
+
+    valid_units = ["h", "d", "mo", "y"]
+    if range_unit not in valid_units:
+        raise PitrError(f"Range unit must be one of: {', '.join(valid_units)}")
+
+
 class PitrManager:
-    """
-    Manager for Point-in-Time Recovery (PITR) operations in MatrixOne.
+    """Manage MatrixOne point-in-time recovery (PITR) policies.
 
-    This class provides comprehensive PITR functionality for recovering data
-    to specific points in time. PITR allows you to restore databases or
-    tables to their state at any point in time, providing granular recovery
-    capabilities for data protection and disaster recovery.
+    Create retention policies at cluster, account, database, or table scope.
+    Use :meth:`get` and :meth:`list` to inspect configured policies,
+    :meth:`alter` to change a policy's retention range, and :meth:`delete`
+    to remove a policy.
 
-    Key Features:
+    For example, outside an explicit transaction::
 
-    - Point-in-time recovery for databases and tables
-    - Recovery to specific timestamps
-    - Integration with backup and snapshot systems
-    - Transaction-aware recovery operations
-    - Support for both cluster and table-level recovery
-
-    Supported Recovery Levels:
-    - CLUSTER: Full cluster recovery to a specific point in time
-    - DATABASE: Database-level recovery to a specific point in time
-    - TABLE: Table-level recovery to a specific point in time
-
-    Usage Examples::
-
-        # Initialize PITR manager
         pitr = client.pitr
+        policy = pitr.create_database_pitr("daily_history", "my_database", 7, "d")
+        current_policy = pitr.get(policy.name)
 
-        # Recover database to specific timestamp
-        pitr.recover_database(
-            database='my_database',
-            timestamp='2024-01-15 10:30:00',
-            target_database='recovered_database'
-        )
-
-        # Recover table to specific timestamp
-        pitr.recover_table(
-            database='my_database',
-            table='users',
-            timestamp='2024-01-15 10:30:00',
-            target_database='recovered_database',
-            target_table='recovered_users'
-        )
-
-        # List available recovery points
-        recovery_points = pitr.list_recovery_points('my_database')
-
-        # Get recovery status
-        status = pitr.get_recovery_status('recovery_job_id')
-
-    Note: PITR functionality requires MatrixOne version 1.0.0 or higher and
-    appropriate backup infrastructure. Recovery operations may take significant
-    time depending on the amount of data and the target timestamp.
+    This manager does not execute a restore to a timestamp or track recovery
+    jobs. In particular, :meth:`get` and :meth:`list` return policy metadata,
+    not a list of available recovery timestamps.
     """
 
     def __init__(self, client, executor=None):
@@ -179,7 +154,7 @@ class PitrManager:
         >>> pitr = client.pitr.create_cluster_pitr("cluster_pitr1", 1, "d")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -234,7 +209,7 @@ class PitrManager:
                 >>> pitr = client.pitr.create_account_pitr("account_pitr1", "acc1", 1, "d")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             if account_name:
                 sql = (
@@ -284,7 +259,7 @@ class PitrManager:
         >>> pitr = client.pitr.create_database_pitr("db_pitr1", "db1", 1, "y")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -336,7 +311,7 @@ class PitrManager:
         >>> pitr = client.pitr.create_table_pitr("tab_pitr1", "db1", "t1", 1, "y")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -451,7 +426,7 @@ class PitrManager:
             PitrError: If PITR alteration fails
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = f"ALTER PITR {self._client._escape_identifier(name)} " f"RANGE {range_value} '{range_unit}'"
 
@@ -491,14 +466,7 @@ class PitrManager:
         except Exception as e:
             raise PitrError(f"Failed to delete PITR '{name}': {e}") from e
 
-    def _validate_range(self, range_value: int, range_unit: str) -> None:
-        """Validate PITR range parameters"""
-        if not (1 <= range_value <= 100):
-            raise PitrError("Range value must be between 1 and 100")
 
-        valid_units = ["h", "d", "mo", "y"]
-        if range_unit not in valid_units:
-            raise PitrError(f"Range unit must be one of: {', '.join(valid_units)}")
 
     def _row_to_pitr(self, row: tuple) -> Pitr:
         """Convert database row to Pitr object"""
@@ -541,14 +509,7 @@ class AsyncPitrManager:
         """Get the executor for SQL execution (session or client)"""
         return self.executor if self.executor else self._client
 
-    def _validate_range(self, range_value: int, range_unit: str) -> None:
-        """Validate PITR range parameters"""
-        if not (1 <= range_value <= 100):
-            raise PitrError("Range value must be between 1 and 100")
 
-        valid_units = ["h", "d", "mo", "y"]
-        if range_unit not in valid_units:
-            raise PitrError(f"Range unit must be one of: {', '.join(valid_units)}")
 
     def _row_to_pitr(self, row: tuple) -> Pitr:
         """Convert database row to Pitr object"""
@@ -573,7 +534,7 @@ class AsyncPitrManager:
     async def create_cluster_pitr(self, name: str, range_value: int = 1, range_unit: str = "d") -> Pitr:
         """Create cluster-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = f"CREATE PITR {self._client._escape_identifier(name)} FOR CLUSTER RANGE {range_value} '{range_unit}'"
 
@@ -598,7 +559,7 @@ class AsyncPitrManager:
     ) -> Pitr:
         """Create account-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             if account_name:
                 sql = (
@@ -626,7 +587,7 @@ class AsyncPitrManager:
     ) -> Pitr:
         """Create database-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -656,7 +617,7 @@ class AsyncPitrManager:
     ) -> Pitr:
         """Create table-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -728,7 +689,7 @@ class AsyncPitrManager:
     async def alter(self, name: str, range_value: int, range_unit: str) -> Pitr:
         """Alter PITR configuration asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = f"ALTER PITR {self._client._escape_identifier(name)} RANGE {range_value} '{range_unit}'"
 

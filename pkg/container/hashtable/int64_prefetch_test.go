@@ -109,13 +109,27 @@ func TestInt64HashMapPrefetchedFindSegmentLayouts(t *testing.T) {
 	before := append([]Int64HashMapCell(nil), cells...)
 	ht := Int64HashMap{mp: mp, blockCellCntBits: 3, cellCntMask: 15, cellCnt: 16, elemCnt: 5}
 	ht.cells = [][]Int64HashMapCell{cells[:8], cells[8:]}
-	hashes := []uint64{15, 31, 47, 63, 7, 23, 39, 15, 1}
+	hashes := []uint64{15, 31, 47, 63, 7, 23, 39, 15, 1, 0, 16}
 	for _, group := range []int{1, 2, 3, maxProbeGroup} {
 		got := make([]uint64, len(hashes))
 		ht.findBatchPrefetched(hashes, got, group)
-		require.Equal(t, []uint64{1, 2, 3, 0, 4, 5, 0, 1, 0}, got, "group %d", group)
+		require.Equal(t, []uint64{1, 2, 3, 0, 4, 5, 0, 1, 0, 0, 0}, got, "group %d", group)
 	}
 	require.Equal(t, before, cells)
+
+	// The single-block loop must also walk past occupied, unequal keys
+	// after wrapping, including when the sought hash itself is zero.
+	ht.blockCellCntBits = 4
+	ht.cells = [][]Int64HashMapCell{cells}
+	want, got := make([]uint64, len(hashes)), make([]uint64, len(hashes))
+	for _, mapped := range []uint64{0, 6} {
+		cells[2] = Int64HashMapCell{Key: 0, Mapped: mapped}
+		copy(before, cells)
+		ht.findBatchByCell(hashes, want)
+		ht.FindBatch(len(hashes), hashes, nil, got)
+		require.Equal(t, want, got)
+		require.Equal(t, before, cells)
+	}
 }
 
 // BenchmarkInt64HashMapProbe looks up present keys in random order, 256 at

@@ -62,6 +62,7 @@ type operator struct {
 
 	reset struct {
 		svc        service
+		cancelCN   context.CancelFunc
 		shutdownC  chan struct{}
 		stopper    *stopper.Stopper
 		rt         runtime.Runtime
@@ -141,11 +142,7 @@ func (op *operator) Close() error {
 	op.Lock()
 	defer op.Unlock()
 
-	if op.state == stopped &&
-		op.reset.svc == nil &&
-		op.reset.stopper == nil &&
-		op.reset.fs == nil &&
-		op.reset.rt == nil {
+	if op.state == stopped && !op.needsCleanupLocked() {
 		return nil
 	}
 
@@ -160,6 +157,10 @@ func (op *operator) Close() error {
 			return errors.Join(err, moerr.NewInvalidStateNoCtx("service cleanup is incomplete"))
 		}
 		op.reset.svc = nil
+	}
+	if op.reset.cancelCN != nil {
+		op.reset.cancelCN()
+		op.reset.cancelCN = nil
 	}
 	if op.reset.stopper != nil {
 		op.reset.stopper.Stop()
@@ -195,6 +196,7 @@ func (op *operator) needsCleanup() bool {
 
 func (op *operator) needsCleanupLocked() bool {
 	return op.reset.svc != nil ||
+		op.reset.cancelCN != nil ||
 		op.reset.stopper != nil ||
 		op.reset.fs != nil ||
 		op.reset.rt != nil
@@ -393,21 +395,27 @@ func (op *operator) startCNServiceLocked(
 		// testing choice after those defaults, before frontend listeners exist.
 		options = append(options, cnservice.WithFrontendUnixSocketAddress(c.Frontend.UnixSocketAddress))
 	}
+	// NewService also uses its context for engine workers such as logtail.
+	// Allow shutdown to interrupt construction, then let Service.Close drain
+	// SQL producers before cancelling those dependencies. StartContext still
+	// receives the interruptible startup context.
+	startCtx := op.startup.context()
+	cnCtx, cancel := context.WithCancel(context.WithoutCancel(startCtx))
+	op.reset.cancelCN = cancel
+	stopCancel := context.AfterFunc(startCtx, cancel)
 	s, err := cnservice.NewService(
 		&c,
-		op.startup.context(),
+		cnCtx,
 		fs,
 		op.reset.gossipNode,
 		func(owner cnservice.Service) { op.reset.svc = owner },
 		options...,
 	)
+	stopCancel()
 	if err != nil {
 		return err
 	}
-	if err := op.startConstructedServiceLocked(s); err != nil {
-		return err
-	}
-	return nil
+	return op.startConstructedServiceLocked(s)
 }
 
 func (op *operator) startConstructedServiceLocked(s service) error {

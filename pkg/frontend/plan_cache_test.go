@@ -122,7 +122,7 @@ func TestGraphPlanCache(t *testing.T) {
 	incomplete := plan.DeepCopyPlan(p)
 	incomplete.GetQuery().CatalogDependencies = incomplete.GetQuery().CatalogDependencies[1:]
 	require.False(t, checkNodeCanCache(incomplete))
-	require.False(t, pc.updatePlanGeneration("sql", 0, p, incomplete, timestamp.Timestamp{}, nil))
+	require.False(t, pc.updatePlanGeneration("sql", 0, p, incomplete, timestamp.Timestamp{}, planStatsDependencies{}))
 	require.False(t, pc.isCached("sql"))
 }
 
@@ -221,20 +221,20 @@ func TestPlanCacheUpdatesPlanAndSnapshotAsOneGeneration(t *testing.T) {
 		[]tree.Statement{firstStmt, secondStmt},
 		[]*plan.Plan{firstPlan, oldPlan},
 		[]timestamp.Timestamp{firstTS, oldTS},
-		[]map[optimizerStatsTableKey]uint64{
-			{firstStats: 1},
-			{secondStats: 2},
+		[]planStatsDependencies{
+			{versions: map[optimizerStatsTableKey]uint64{firstStats: 1}, domains: []plan.JoinDomainDependency{{}}},
+			{versions: map[optimizerStatsTableKey]uint64{secondStats: 2}, domains: []plan.JoinDomainDependency{{}}},
 		},
 	)
 
-	require.False(t, pc.updatePlanGeneration("sql", 1, firstPlan, newPlan, newTS, nil))
+	require.False(t, pc.updatePlanGeneration("sql", 1, firstPlan, newPlan, newTS, planStatsDependencies{}))
 	require.False(t, pc.updatePlanGeneration(
 		"sql", 1, oldPlan, newPlan, newTS,
-		map[optimizerStatsTableKey]uint64{firstStats: 3}),
+		planStatsDependencies{versions: map[optimizerStatsTableKey]uint64{firstStats: 3}}),
 		"a replacement cannot combine two versions of one dependency")
 	require.True(t, pc.updatePlanGeneration(
 		"sql", 1, oldPlan, newPlan, newTS,
-		map[optimizerStatsTableKey]uint64{rebuiltStats: 3}))
+		planStatsDependencies{versions: map[optimizerStatsTableKey]uint64{rebuiltStats: 3}}))
 	cached := pc.get("sql")
 	require.Same(t, firstPlan, cached.plans[0])
 	require.Equal(t, firstTS, cached.planSnapshotTS[0])
@@ -244,8 +244,10 @@ func TestPlanCacheUpdatesPlanAndSnapshotAsOneGeneration(t *testing.T) {
 		firstStats:   1,
 		rebuiltStats: 3,
 	}, cached.statsVersions)
-	require.Equal(t, map[optimizerStatsTableKey]uint64{firstStats: 1}, cached.planStatsVersions[0])
-	require.Equal(t, map[optimizerStatsTableKey]uint64{rebuiltStats: 3}, cached.planStatsVersions[1])
+	require.Len(t, cached.planStatsVersions[0].domains, 1)
+	require.Empty(t, cached.planStatsVersions[1].domains, "the replacement owns only its own observations")
+	require.Equal(t, map[optimizerStatsTableKey]uint64{firstStats: 1}, cached.planStatsVersions[0].versions)
+	require.Equal(t, map[optimizerStatsTableKey]uint64{rebuiltStats: 3}, cached.planStatsVersions[1].versions)
 
 	pc.invalidatePlanGeneration("sql", 1, oldPlan)
 	require.True(t, pc.isCached("sql"), "an obsolete generation cannot invalidate its replacement")
@@ -642,6 +644,10 @@ func TestSessionPlanDependenciesInvalidatePreparedAndCachedPlans(t *testing.T) {
 		{"agg_spill_mem", int64(0), int64(100000)},
 		{"agg_spill_mem", int64(100000), int64(100001)},
 		{"sort_spill_mem", int64(0), int64(1)},
+		// max_dop is copied into Query.MaxDop, which caps the number of
+		// threads the compiled plan uses.
+		{"max_dop", int64(0), int64(1)},
+		{"max_dop", int64(1), int64(10)},
 	} {
 		t.Run(fmt.Sprintf("%s/%v", tc.name, tc.b), func(t *testing.T) {
 			ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
@@ -964,7 +970,7 @@ func TestPlanCacheMalformedGenerationRejected(t *testing.T) {
 	old := &pbplan.Plan{Plan: &pbplan.Plan_Query{Query: &pbplan.Query{}}}
 	pc.cache("q", []tree.Statement{&trackedStatement{}}, []*pbplan.Plan{old})
 	malformed := &pbplan.Plan{Plan: (*pbplan.Plan_Query)(nil)}
-	require.False(t, pc.updatePlanGeneration("q", 0, old, malformed, timestamp.Timestamp{}, nil))
+	require.False(t, pc.updatePlanGeneration("q", 0, old, malformed, timestamp.Timestamp{}, planStatsDependencies{}))
 	require.Same(t, old, pc.get("q").plans[0])
 	require.False(t, pc.get("q").invalid)
 }
@@ -1005,7 +1011,7 @@ func TestPlanCacheRejectsExecutionDependentReplacement(t *testing.T) {
 	cached := pc.get("query")
 	snapshot := cached.planSnapshotTS[0]
 	marked := &pbplan.Plan{Plan: &pbplan.Plan_Query{Query: &pbplan.Query{StmtType: pbplan.Query_SELECT, ExecutionDependentAccess: true}}}
-	require.False(t, pc.updatePlanGeneration("query", 0, old, marked, timestamp.Timestamp{PhysicalTime: 42}, nil))
+	require.False(t, pc.updatePlanGeneration("query", 0, old, marked, timestamp.Timestamp{PhysicalTime: 42}, planStatsDependencies{}))
 	require.True(t, cached.invalid)
 	require.Same(t, old, cached.plans[0])
 	require.Equal(t, snapshot, cached.planSnapshotTS[0])

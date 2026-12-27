@@ -838,6 +838,9 @@ func (ndesc *NodeDescribeImpl) GetJoinTypeInfo(ctx context.Context, options *Exp
 	if ndesc.Node.Stats.HashmapStats != nil && ndesc.Node.Stats.HashmapStats.HashOnPK {
 		result += "   hashOnPK"
 	}
+	if ndesc.Node.NullAwareOuter || ndesc.Node.NullAwareList {
+		result += "   null-aware"
+	}
 	return result, nil
 }
 

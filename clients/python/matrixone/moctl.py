@@ -36,7 +36,7 @@ from typing import Any, Dict
 
 from ._sql_literals import sql_literal
 
-from .exceptions import MatrixOneError
+from .exceptions import MoCtlError
 
 
 def _build_moctl_sql(method, target, params=''):
@@ -44,22 +44,23 @@ def _build_moctl_sql(method, target, params=''):
     return 'SELECT mo_ctl(' + ', '.join(sql_literal(value) for value in (method, target, params or '')) + ')'
 
 
-class MoCtlError(MatrixOneError):
-    """Raised when mo_ctl operations fail"""
-
 
 _RAW_OUTPUT_PREVIEW = 500
 
 
-def _decode_moctl_result(raw_output, error_type=MoCtlError):
+def _decode_moctl_result(raw_output):
     """Decode mo_ctl's JSON reply; a non-JSON reply keeps its raw text on the error."""
     try:
-        return json.loads(raw_output)
+        parsed = json.loads(raw_output)
     except (json.JSONDecodeError, TypeError) as e:
         preview = str(raw_output)[:_RAW_OUTPUT_PREVIEW]
-        error = error_type(f"Failed to parse mo_ctl result: {e}; raw output: {preview!r}")
+        error = MoCtlError(f"Failed to parse mo_ctl result: {e}; raw output: {preview!r}")
         error.raw_output = raw_output
         raise error from e
+    for item in parsed.get("result") or ():
+        if isinstance(item, dict) and "returnStr" in item and item["returnStr"] != "OK":
+            raise MoCtlError(f"mo_ctl operation failed: {item['returnStr']}")
+    return parsed
 
 
 class MoCtlManager:
@@ -156,15 +157,7 @@ class MoCtlManager:
 
             # Parse the JSON result
             result_str = result.rows[0][0]
-            parsed_result = _decode_moctl_result(result_str)
-
-            # Check for errors in the result
-            if "result" in parsed_result and parsed_result["result"]:
-                first_result = parsed_result["result"][0]
-                if "returnStr" in first_result and first_result["returnStr"] != "OK":
-                    raise MoCtlError(f"mo_ctl operation failed: {first_result['returnStr']}")
-
-            return parsed_result
+            return _decode_moctl_result(result_str)
 
         except MoCtlError:
             raise

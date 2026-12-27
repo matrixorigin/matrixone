@@ -171,7 +171,8 @@ async def test_cancel_at_statement_completion_stops_caller(monkeypatch, owner):
 
 
 @pytest.mark.asyncio
-async def test_full_model_loads_deferred_columns_without_lazy_io():
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_full_model_loads_deferred_columns_without_lazy_io(mixed):
     client = AsyncClient()
     client._engine = create_async_engine('sqlite+aiosqlite://')
 
@@ -187,7 +188,10 @@ async def test_full_model_loads_deferred_columns_without_lazy_io():
         async with client.session() as session:
             obj = (await session.execute(sa.select(Document))).scalar_one()
             assert 'body' in sa.inspect(obj).unloaded
-            assert await session.query(Document).first() is obj
+            if mixed:
+                assert (await session.query("documents.*", Document).first())[-1] is obj
+            else:
+                assert await session.query(Document).first() is obj
             assert 'body' not in sa.inspect(obj).unloaded
             assert obj.body == 'original'
             obj.body = 'changed'

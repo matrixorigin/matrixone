@@ -619,7 +619,7 @@ func TestDAATPhraseDFPositionBudget(t *testing.T) {
 		{`+gate +"hot 热"`, false},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {
-			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, tc.exact)
+			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, true)
 			slots := q.must[1].phrase
 			require.Len(t, slots, 2)
 			require.Equal(t, tc.exact, exactPhraseSlots(slots))

@@ -33,6 +33,6 @@ select user_name,status from mo_catalog.mo_user where user_name='admin';
 alter user admin unlock;
 select user_name,status from mo_catalog.mo_user where user_name='admin';
 -- @session
-drop account if exists issue21685_restore_acc;
 drop snapshot if exists issue21685_user_lock_acc_sp;
 drop snapshot if exists issue21685_admin_lock_acc_sp;
+drop account if exists issue21685_restore_acc;

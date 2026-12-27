@@ -25,7 +25,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/lni/dragonboat/v4"
 	sm "github.com/lni/dragonboat/v4/statemachine"
-	"github.com/lni/vfs"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper/checkers"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper/checkers/util"
@@ -48,7 +47,7 @@ func TestDynamicBootstrapRecoversLostRepliesWithTwoRaftVoters(t *testing.T) {
 		configs[i].RTTMillisecond = recoveryRTTMillis
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "export")
-		configs[i].FS = vfs.Default
+		configs[i].FS = recoveryFS()
 		configs[i].LogDBDisablePrealloc = true
 		configs[i].RPC.MaxMessageSize = DefaultConfig().RPC.MaxMessageSize
 		seeds = append(seeds, getTestGossipAddress(configs[i].GossipPort))

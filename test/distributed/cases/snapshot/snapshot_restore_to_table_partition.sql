@@ -52,9 +52,9 @@ select count(*) from acc_test04.index03;
 select count(*) from acc_test04.index03;
 -- @session
 
+drop snapshot if exists sp04;
 drop account if exists acc01;
 drop account if exists acc02;
-drop snapshot if exists sp04;
 
 
 drop account if exists acc01;

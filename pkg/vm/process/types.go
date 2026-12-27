@@ -639,6 +639,12 @@ type ODKUResultSummary struct {
 	HasSuccessfulAction   bool
 	LastSuccessfulOrdinal uint64
 	LastSuccessfulID      uint64
+	// UnknownSetNumber is a number with bits that have no label, stored in a SET
+	// column, and UnknownEnumNumber one without a label in an ENUM column; 0 if
+	// there is none. They fail the statement at its end, so that an error of any
+	// pipeline is reported instead.
+	UnknownSetNumber  uint64
+	UnknownEnumNumber uint64
 }
 
 func (summary *ODKUResultSummary) RecordGenerated(ordinal, id uint64) {
@@ -688,6 +694,12 @@ func (summary *ODKUResultSummary) Merge(other ODKUResultSummary) {
 			summary.LastSuccessfulOrdinal = other.LastSuccessfulOrdinal
 			summary.LastSuccessfulID = other.LastSuccessfulID
 		}
+	}
+	if summary.UnknownSetNumber == 0 {
+		summary.UnknownSetNumber = other.UnknownSetNumber
+	}
+	if summary.UnknownEnumNumber == 0 {
+		summary.UnknownEnumNumber = other.UnknownEnumNumber
 	}
 }
 

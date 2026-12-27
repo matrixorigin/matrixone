@@ -34,6 +34,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testEval binds an overload for tests that only need its evaluator.
+func (ov *overload) testEval(t testing.TB) executeLogicOfOverload {
+	t.Helper()
+	eval, reset, free, _ := ov.GetExecuteMethod()
+	if free != nil {
+		t.Cleanup(func() { require.NoError(t, free()) })
+	}
+	if reset != nil {
+		t.Cleanup(func() { require.NoError(t, reset()) })
+	}
+	return eval
+}
+
 // newMemoryFunctionTestProcess binds memory-backed dependencies to the test lifetime.
 func newMemoryFunctionTestProcess(t testing.TB) *process.Process {
 	t.Helper()
@@ -125,6 +138,47 @@ func NewFunctionTestResult(typ types.Type, wantErr bool, wanted any, nullList []
 		wantErr:  wantErr,
 		wanted:   wanted,
 		nullList: nullList,
+	}
+}
+
+type scalarCase struct {
+	typ    types.T
+	info   string
+	inputs []FunctionTestInput
+	expect FunctionTestResult
+}
+
+func namedCase(name string, want FunctionTestResult, inputs ...FunctionTestInput) scalarCase {
+	return scalarCase{info: name, inputs: inputs, expect: want}
+}
+
+func checkFunctionCases(t testing.TB, fn executeLogicOfOverload, cases []scalarCase) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	for _, tc := range cases {
+		checkNamedFunction(t, proc, fn, tc.info, tc.expect, tc.inputs...)
+	}
+}
+
+func wantFunctionError(typ types.Type) FunctionTestResult {
+	return FunctionTestResult{typ: typ, wantErr: true}
+}
+
+func checkFunction(t testing.TB, proc *process.Process, fn executeLogicOfOverload, want FunctionTestResult, inputs ...FunctionTestInput) {
+	t.Helper()
+	checkNamedFunction(t, proc, fn, "", want, inputs...)
+}
+
+// checkNamedFunction owns the vectors for one terminal assertion. Keep the
+// case alive explicitly when inspecting its error or borrowing its output.
+func checkNamedFunction(t testing.TB, proc *process.Process, fn executeLogicOfOverload, name string, want FunctionTestResult, inputs ...FunctionTestInput) {
+	t.Helper()
+	fc := NewFunctionTestCase(proc, inputs, want, fn)
+	if ok, reason := fc.RunAndFree(); !ok {
+		if name != "" {
+			t.Fatalf("%s: %s", name, reason)
+		}
+		t.Fatal(reason)
 	}
 }
 

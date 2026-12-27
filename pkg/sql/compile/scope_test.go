@@ -393,26 +393,19 @@ func BenchmarkCompileTableScanOrdinaryFilterInlineOnly(b *testing.B) {
 
 func makeOrdinaryTableScanFilterNode() *plan.Node {
 	return &plan.Node{
-		FilterList: []*plan.Expr{{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Bval{Bval: true},
-		}}}},
+		FilterList:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}})},
 		ProjectList: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
 	}
 }
 
 func makeUserLevelLockExpr(fid int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(fid) << 32},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "concat"},
-					Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
-				}}},
-				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: 0}}}},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(fid) << 32}, []*plan.Expr{
+		{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: "concat"},
+			Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
+		}}},
+		{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: 0}}}},
+	})
 }
 
 func TestScopeSerialization(t *testing.T) {
@@ -1114,10 +1107,7 @@ func TestNewParallelScopeConsolidatesOrderedTopStreams(t *testing.T) {
 	external.OrderedStream = true
 	limitExpr := plan2.MakePlan2Uint64ConstExprWithType(100000)
 	orderBy := []*plan.OrderBySpec{{
-		Expr: &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-		},
+		Expr: plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, ""),
 	}}
 	localTop := top.NewArgument().WithLimit(limitExpr).WithFs(orderBy).WithOrderedOutput()
 	localTop.AppendChild(table_scan.NewArgument())
@@ -1508,22 +1498,39 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	filePath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt", GetFilePath())
 	filePath = path.Clean("/" + filePath)
 	fileSize := []int64{int64(colexec.WriteS3Threshold) * 2}
-	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
+	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	param.Strict = false
-	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	// This fixture is shorter than the nominal split, so the fast probe
 	// reaches EOF. The compiler must pass on only the remaining whole range.
 	require.NotEmpty(t, ss)
 	ext := ss[0].RootOp.(*external.External)
 	require.Equal(t, []int64{0, -1}, ext.Es.FileOffsetTotal[0].Offset)
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 3}
-	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
-	require.NoError(t, err)
-	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
 	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
+	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
+	shared, err := fileservice.NewLocalETLFS(defines.SharedFileServiceName, path.Dir(filePath))
+	require.NoError(t, err)
+	t.Cleanup(func() { shared.Close(t.Context()) })
+	param.FileService = shared
+	param.Filepath = fileservice.JoinPath(shared.Name(), path.Base(filePath))
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{param.Filepath}, fileSize, false, -1)
+	require.NoError(t, err)
+	for _, scope := range ss {
+		t.Cleanup(scope.release)
+	}
 	require.Len(t, ss, 2)
 	require.Equal(t, []int64{0, -1}, ss[0].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
 	require.Empty(t, ss[1].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
@@ -3551,12 +3558,10 @@ func TestIVFFlatPreservesMembershipBuildFailure(t *testing.T) {
 	scan := &plan.IndexSearchScan{
 		Index:       &plan.IndexDef{IndexAlgo: "ivfflat"},
 		SourceTable: &plan.ObjectRef{},
-		QueryPayload: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))},
-			}},
-		},
+		QueryPayload: plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_array_float32), Width: 2},
+			&plan.Literal{Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))}},
+		),
 		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
 	}
 	scope := &Scope{Proc: proc, DataSource: &Source{
@@ -3763,12 +3768,10 @@ func TestBuildVectorIndexReadersRejectsIncompleteRuntimeState(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, readers, 1)
 
-	query := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))},
-		}},
-	}
+	query := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_array_float32), Width: 2},
+		&plan.Literal{Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))}},
+	)
 	nullLimit := &plan.IndexSearchScan{
 		Index:          &plan.IndexDef{IndexAlgo: "ivfflat"},
 		QueryPayload:   query,

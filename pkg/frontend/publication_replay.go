@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"go.uber.org/zap"
@@ -194,8 +195,21 @@ func (batch *publicationReplayBatch) add(meta *plan2.SubscriptionMeta, def *pubs
 	batch.writes = append(batch.writes, write)
 }
 
-func (batch *publicationReplayBatch) write(ctx context.Context, bh BackgroundExec) error {
-	slices.SortFunc(batch.sources, func(a, b queryPublicationRestoreSource) int {
+func publicationMemberSources(ctx context.Context, dbName, tablesStr string) ([]queryPublicationRestoreSource, error) {
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := compile.SchemaEvolutionMemberLockNames(splitPublicationPersistedTableList(tablesStr))
+	sources := make([]queryPublicationRestoreSource, 0, len(names))
+	for _, name := range names {
+		sources = append(sources, queryPublicationRestoreSource{account: account, db: dbName, table: name})
+	}
+	return sources, nil
+}
+
+func lockPublicationMemberSources(ctx context.Context, bh BackgroundExec, sources []queryPublicationRestoreSource) error {
+	slices.SortFunc(sources, func(a, b queryPublicationRestoreSource) int {
 		if a.account != b.account {
 			return cmp.Compare(a.account, b.account)
 		}
@@ -204,12 +218,20 @@ func (batch *publicationReplayBatch) write(ctx context.Context, bh BackgroundExe
 		}
 		return strings.Compare(a.table, b.table)
 	})
-	for _, source := range slices.Compact(batch.sources) {
+	for _, source := range slices.Compact(sources) {
 		sourceCtx := defines.AttachAccountId(ctx, source.account)
 		if err := lockQueryPublicationSourceRow(sourceCtx, bh, source.account, source.db, source.table); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+func (batch *publicationReplayBatch) write(ctx context.Context, bh BackgroundExec) error {
+	if err := lockPublicationMemberSources(ctx, bh, batch.sources); err != nil {
+		return err
+	}
+
 	for _, write := range batch.writes {
 		if err := write(); err != nil {
 			return err

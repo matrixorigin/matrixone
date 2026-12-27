@@ -178,6 +178,35 @@ func TestPolicy_Do_CircuitOpenStops(t *testing.T) {
 	}
 }
 
+func TestPolicyKeepsWaitingAfterBackoffOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := Policy{
+			MaxAttempts: 38,
+			Classifier:  AlwaysRetryClassifier{},
+			Backoff: ExponentialBackoff{
+				Base: 200 * time.Millisecond, Factor: 2, Max: 30 * time.Second,
+			},
+		}
+		transient := errors.New("retry")
+		attempt := 0
+		var previous time.Time
+		err := p.Do(context.Background(), func() error {
+			attempt++
+			if attempt == p.MaxAttempts {
+				if waited := time.Since(previous); waited != 30*time.Second {
+					t.Fatalf("wait after attempt 37 = %s, want 30s", waited)
+				}
+				return nil
+			}
+			previous = time.Now()
+			return transient
+		})
+		if err != nil || attempt != p.MaxAttempts {
+			t.Fatalf("attempts = %d, err = %v", attempt, err)
+		}
+	})
+}
+
 func TestExponentialBackoffDefaultsCapAndJitter(t *testing.T) {
 	calls := 0
 	b := ExponentialBackoff{

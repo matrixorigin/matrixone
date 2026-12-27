@@ -367,7 +367,9 @@ func (f *CbitmapFilter) Share() MembershipFilter { return f.SharePointer() }
 func (f *CbitmapFilter) Free() {
 	if f != nil && f.buf != nil {
 		if f.refcnt.TryRelease() {
-			f.dealloc.Deallocate()
+			if f.dealloc != nil { // nil in borrowed memory: NewCbitmapFilterIn
+				f.dealloc.Deallocate()
+			}
 			f.buf, f.words, f.dealloc = nil, nil, nil
 			if f.memoryRelease != nil {
 				f.memoryRelease()

@@ -22,12 +22,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -57,6 +59,8 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 	scans := make(map[int32][]localDomainScan)
 	// Hash builds by join node: a join-build domain's sources.
 	builds := make(map[int32][]localDomainBuild)
+	// Hash joins by join node: a bound join-build domain changes them too.
+	joins := make(map[int32][]*hashjoin.HashJoin)
 	visited := make(map[*Scope]bool)
 	// Only these independently scheduled build receivers can close a local
 	// source's bounded connector edge. Ambiguous registers remain inadmissible.
@@ -92,6 +96,10 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 				}
 				id := int32(build.GetIdx())
 				builds[id] = append(builds[id], localDomainBuild{build: build, workers: workers})
+			}
+			if join, ok := op.(*hashjoin.HashJoin); ok {
+				id := int32(join.GetIdx())
+				joins[id] = append(joins[id], join)
 			}
 			if scan, ok := op.(*table_scan.TableScan); ok {
 				workers := 1
@@ -129,7 +137,7 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		}
 	}
 	prepare := func(descriptor *plan.LocalRuntimeFilterDomain) localDomainAdmission {
-		return prepareLocalDomain(q, descriptor, scans, builds, receivers)
+		return prepareLocalDomain(q, descriptor, scans, builds, joins, receivers)
 	}
 	var reserved uint64
 	// fit returns the admissions to make if they fit once freed bytes return
@@ -223,6 +231,10 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		}
 	}
 	for _, f := range fallbacks {
+		// The fallback takes over when this filter rejects too few rows. An
+		// exact bitmap rejects a few more than the bloom filter, so near that
+		// limit the fallback, which may reject far more, would stay out.
+		f.build.DeclineBitmap()
 		probes := scans[f.target.ScanNodeId][0].scan.LocalDomainProbes
 		for i := range probes {
 			if probes[i].Domain == f.shared && probes[i].Column == f.target.ColumnName {
@@ -316,7 +328,7 @@ func fitLocalDomains(room uint64, admissions ...localDomainAdmission) ([]localDo
 // prepareLocalDomain checks that a planned domain can run on the compiled
 // scopes and sizes it, without binding it to any operator.
 func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan,
-	builds map[int32][]localDomainBuild, receivers map[*process.WaitRegister]*Scope) localDomainAdmission {
+	builds map[int32][]localDomainBuild, joins map[int32][]*hashjoin.HashJoin, receivers map[*process.WaitRegister]*Scope) localDomainAdmission {
 	probes, maxProbeNDV, ok := localDomainTargets(q, descriptor, scans)
 	if !ok {
 		return localDomainAdmission{}
@@ -331,6 +343,9 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		rows := joinBuildDomainRows(q, descriptor)
 		admit := func(domain *runtimefilter.LocalDomain, peak uint64) localDomainAdmission {
 			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
+			if descriptor.KeyBitmap {
+				domain.PlanBitmap()
+			}
 			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
 				for i, source := range sources {
 					// A single build identifies its runtime copies by parallelism;
@@ -340,10 +355,17 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 						id, count = i, len(sources)
 					}
 					source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
+					// The domain filters the list of a null-aware RIGHT ANTI
+					// join by its outer keys: NULL outer keys are then handled
+					// as on main (see clearOuterFactUnderListFilter).
+					source.build.NullAwareOuter = false
 					// The domain reads the key of every input batch of the build.
 					if source.build.MembershipGroup != nil {
 						source.build.MembershipGroup.PassBatches()
 					}
+				}
+				for _, join := range joins[descriptor.SourceScanNodeId] {
+					join.NullAwareOuter = false
 				}
 				bindLocalDomainProbes(descriptor, scans, domain)
 			}}
@@ -548,4 +570,33 @@ func joinBuildDomainFittingRows(typ types.T, rows float64, sources, probes int, 
 		}
 	}
 	return float64(lo)
+}
+
+// addLocalDomainProbeRows tells the domains this scan probes how many rows its
+// block list holds. Rows in memory are not in the list and deleted rows are
+// not taken off: it is what is known about the rows to come, not their number.
+func (s *Scope) addLocalDomainProbeRows() {
+	scan, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan)
+	if !ok || !slices.ContainsFunc(scan.LocalDomainProbes, func(b runtimefilter.LocalDomainBinding) bool {
+		return b.Domain.WantsProbeRows()
+	}) {
+		return
+	}
+	rows := int64(0)
+	switch data := s.NodeInfo.Data.(type) {
+	case *readutil.ObjListRelData:
+		for i := range data.Objlist {
+			rows += int64(data.Objlist[i].Rows())
+		}
+	case *readutil.BlockListRelData:
+		blocks := data.GetBlockInfoSlice()
+		for i := range blocks.Len() {
+			rows += int64(blocks.Get(i).MetaLocation().Rows())
+		}
+	default:
+		return
+	}
+	for _, binding := range scan.LocalDomainProbes {
+		binding.Domain.AddProbeRows(rows)
+	}
 }

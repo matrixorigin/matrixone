@@ -17,6 +17,7 @@ Fulltext index support for SQLAlchemy integration with MatrixOne.
 """
 
 from .._sql_literals import string_grammar_token
+from ._ordering import pagination, sort_direction
 from typing import Any, List, Union
 
 from sqlalchemy import Index, text
@@ -555,7 +556,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self.order_clause = f"{column} {direction}"
+        self.order_clause = f"{column} {sort_direction(direction)}"
         return self
 
     def limit(self, count: int) -> "FulltextSearchBuilder":
@@ -570,7 +571,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self.limit_value = count
+        self.limit_value = pagination(count)
         return self
 
     def offset(self, count: int) -> "FulltextSearchBuilder":
@@ -585,7 +586,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self.offset_value = count
+        self.offset_value = pagination(count)
         return self
 
     def build_sql(self) -> str:

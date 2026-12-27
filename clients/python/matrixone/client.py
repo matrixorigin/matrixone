@@ -596,6 +596,7 @@ class Client(BaseMatrixOneClient):
 
         except BaseException as e:
             engine, self._engine = self._engine, None
+            self._login_info = None
             if engine is not None:
                 try:
                     engine.dispose()
@@ -860,6 +861,7 @@ class Client(BaseMatrixOneClient):
 
         assert_not_in_hook(self)
         self._reset_compatibility()
+        self._login_info = None
         if self._engine:
             try:
                 engine, self._engine = self._engine, None
@@ -2158,7 +2160,7 @@ class Client(BaseMatrixOneClient):
 
         Returns::
 
-            True if backend is development version (999.x.x), False otherwise
+            True if backend is development version (999.x.x or a two-component branch), False otherwise
         """
         return self._version_manager.is_development_version()
 
@@ -2387,34 +2389,13 @@ class Client(BaseMatrixOneClient):
             ], primary_key='id')
         """
 
-        self.create_table(table_name, columns, **kwargs)
+        from .sqlalchemy_ext.table_builder import indexed_table
 
-        # Create indexes if specified
-        if indexes:
-            for index_def in indexes:
-                index_name = index_def["name"]
-                column_name = index_def["column"]
-                index_type = index_def["type"]
-                params = index_def.get("params", {})
-
-                # Convert index type and enable indexing
-                if index_type == "hnsw":
-                    # Enable HNSW indexing
-                    self.vector_index.enable_hnsw()
-                elif index_type == "ivfflat":
-                    # Enable IVF indexing
-                    self.vector_index.enable_ivf()
-                else:
-                    raise ValueError(f"Unsupported index type: {index_type}")
-
-                # Create the index using separated APIs
-                if index_type == "ivfflat":
-                    self.vector_index.create_ivf(table_name=table_name, name=index_name, column=column_name, **params)
-                elif index_type == "hnsw":
-                    self.vector_index.create_hnsw(table_name=table_name, name=index_name, column=column_name, **params)
-                else:
-                    raise ValueError(f"Unsupported index type: {index_type}")
-
+        table, statements = indexed_table(table_name, columns, indexes, **kwargs)
+        with self.get_sqlalchemy_engine().begin() as connection:
+            table.create(connection)
+            for sql in statements:
+                connection.exec_driver_sql(sql)
         return self
 
     def create_table_orm(self, table_name: str, *columns, **kwargs) -> "Client":
@@ -3087,24 +3068,13 @@ class Session(SQLAlchemySession):
 
             Session: Self for chaining
         """
-        self.create_table(table_name, columns, **kwargs)
+        from sqlalchemy.schema import CreateTable
+        from .sqlalchemy_ext.table_builder import indexed_table
 
-        # Create indexes if specified
-        if indexes:
-            for index_def in indexes:
-                index_name = index_def["name"]
-                column_name = index_def["column"]
-                index_type = index_def["type"]
-                params = index_def.get("params", {})
-
-                # Create the index using transaction wrapper's vector_index with separated APIs
-                if index_type == "ivfflat":
-                    self.vector_index.create_ivf(table_name=table_name, name=index_name, column=column_name, **params)
-                elif index_type == "hnsw":
-                    self.vector_index.create_hnsw(table_name=table_name, name=index_name, column=column_name, **params)
-                else:
-                    raise ValueError(f"Unsupported index type: {index_type}")
-
+        table, statements = indexed_table(table_name, columns, indexes, **kwargs)
+        self.execute(CreateTable(table))
+        for sql in statements:
+            self.execute(sql)
         return self
 
     def create_table_orm(self, table_name: str, *columns, **kwargs) -> "Session":

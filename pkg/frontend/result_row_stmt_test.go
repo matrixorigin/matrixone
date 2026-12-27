@@ -377,7 +377,7 @@ func TestGetSelectColumnsAfterPreparedExecuteReuse(t *testing.T) {
 	cached := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	prepareStmt.compile = cached
+	prepareStmt.compiles.first = cached
 
 	ret, err := cw.Compile(execCtx, nil)
 	require.NoError(t, err)

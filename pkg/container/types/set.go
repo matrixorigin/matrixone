@@ -175,6 +175,16 @@ func ParseSetIndex(setStr string, bits uint64) (string, error) {
 	return descriptor.bitsToString(bits)
 }
 
+// SetIndexParser returns ParseSetIndex for one definition. A caller with many
+// values then looks up the definition only once.
+func SetIndexParser(setStr string) (func(bits uint64) (string, error), error) {
+	descriptor, err := getSetDescriptor(setStr)
+	if err != nil {
+		return nil, err
+	}
+	return descriptor.bitsToString, nil
+}
+
 type setDescriptor struct {
 	values          []string
 	normalizedToBit map[string]uint64

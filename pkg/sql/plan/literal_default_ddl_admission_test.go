@@ -379,12 +379,10 @@ func TestTableDumpVerifiesLegacyNumericWidthLiteralDefault(t *testing.T) {
 			forged := proto.Clone(&source).(*plan.TableDef)
 			for _, col := range forged.Cols {
 				if col.Name == "v" {
-					col.Default.Expr = &plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_varchar), Width: 3},
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-							Value: &plan.Literal_Sval{Sval: "77"},
-						}},
-					}
+					col.Default.Expr = plan.NewLiteralExpr(
+						plan.Type{Id: int32(types.T_varchar), Width: 3},
+						&plan.Literal{Value: &plan.Literal_Sval{Sval: "77"}},
+					)
 				}
 			}
 			_, err = AnalyzeTableDumpBindings(compiler, forged, forged)
@@ -447,10 +445,10 @@ func TestTableDumpVerifiesNewSignedDecimalLiteralDefault(t *testing.T) {
 	forged := proto.Clone(source).(*plan.TableDef)
 	for _, c := range forged.Cols {
 		if c.Name == "v" {
-			c.Default.Expr = &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_varchar), Width: 5},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "-9.9"}}},
-			}
+			c.Default.Expr = plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_varchar), Width: 5},
+				&plan.Literal{Value: &plan.Literal_Sval{Sval: "-9.9"}},
+			)
 		}
 	}
 	_, err = AnalyzeTableDumpBindings(compiler, forged, forged)
@@ -514,10 +512,7 @@ func TestTableDumpVerifiesAdmittedParenthesizedSignedDecimalExpressionDefault(t 
 	forged := proto.Clone(source).(*plan.TableDef)
 	for _, c := range forged.Cols {
 		if c.Name == "v" {
-			c.Default.Expr = &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_varchar), Width: 1},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "7"}}},
-			}
+			c.Default.Expr = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar), Width: 1}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "7"}})
 		}
 	}
 	_, err = AnalyzeTableDumpBindings(compiler, forged, forged)
@@ -582,10 +577,10 @@ func TestTableDumpVerifiesLeadingZeroBareSignedDecimalDefault(t *testing.T) {
 	forgedZero := proto.Clone(source).(*plan.TableDef)
 	for _, c := range forgedZero.Cols {
 		if c.Name == "v" {
-			c.Default.Expr = &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_varchar), Width: 5},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "999"}}},
-			}
+			c.Default.Expr = plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_varchar), Width: 5},
+				&plan.Literal{Value: &plan.Literal_Sval{Sval: "999"}},
+			)
 		}
 	}
 	_, err = AnalyzeTableDumpBindings(compiler, forgedZero, forgedZero)

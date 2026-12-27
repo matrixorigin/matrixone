@@ -821,16 +821,7 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		secondProjectTag := builder.genNewBindTag()
 		secondPkExpr := builder.buildPkExprFromNode(secondScanNodeID, pkType, scanNode.TableDef.Pkey.PkeyColName)
 		if secondPkExpr == nil {
-			secondPkExpr = &plan.Expr{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: baseSecondScan.BindingTags[0],
-						ColPos: pkPos,
-						Name:   scanNode.TableDef.Cols[pkPos].Name,
-					},
-				},
-			}
+			secondPkExpr = plan.NewColExpr(pkType, baseSecondScan.BindingTags[0], pkPos, scanNode.TableDef.Cols[pkPos].Name)
 		}
 		secondProjectNodeID := builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
@@ -841,24 +832,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 
 		// Inner join: (ft_func_chain JOIN secondScanProject)
 		innerJoinOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: last_ftnode_pkcol.GetCol().RelPos,
-						ColPos: 0,
-					},
-				},
-			},
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: secondProjectTag,
-						ColPos: 0,
-					},
-				},
-			},
+			GetColExpr(pkType, last_ftnode_pkcol.GetCol().RelPos, 0),
+			GetColExpr(pkType, secondProjectTag, 0),
 		})
 
 		innerJoinNodeID := builder.appendNode(&plan.Node{
@@ -891,53 +866,32 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 			tag := builder.genNewMsgTag()
 			ftNode := builder.qry.Nodes[ftNodeID]
 
-			bExpr := &plan.Expr{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: secondProjectTag,
-						ColPos: 0,
-					},
-				},
-			}
+			bExpr := GetColExpr(pkType, secondProjectTag, 0)
 			bSpec := MakeRuntimeFilter(tag, false, 0, bExpr, false)
 			bSpec.UseMembershipFilter = true
 			innerJoinNode.RuntimeFilterBuildList = append(innerJoinNode.RuntimeFilterBuildList, bSpec)
 
-			pExpr := &plan.Expr{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: ftNode.BindingTags[0],
-						ColPos: 0,
-					},
-				},
-			}
+			pExpr := GetColExpr(pkType, ftNode.BindingTags[0], 0)
 			pSpec := MakeRuntimeFilter(tag, false, 0, pExpr, false)
 			pSpec.UseMembershipFilter = true
 			ftNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{pSpec}
 		}
 
+		if secondScanNode == baseSecondScan && len(wrappedMatchFilters) == 0 &&
+			len(filterids) == 1 && len(projids) == 1 && len(eqmap) == 1 && len(indexDefs) == 1 &&
+			catalog.IsFullTextIndexAlgo(indexDefs[0].IndexAlgo) &&
+			builder.classicFulltextPKPage(projNode, scanNode, projids[0]) {
+			// The exact inner join already checked the residuals and membership.
+			// Return its base PK, never the potentially stale index doc_id.
+			projNode.ProjectList[1-projids[0]] = GetColExpr(pkType, secondProjectTag, 0)
+			err := builder.recordPreparedPluginDependencies(scanNode)
+			return innerJoinNodeID, ret_filter_node_ids, ret_proj_node_ids, served, err
+		}
+
 		// Outer join: (scanNode JOIN innerJoin)
 		outerOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: scanNode.BindingTags[0],
-						ColPos: pkPos,
-					},
-				},
-			},
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: last_ftnode_pkcol.GetCol().RelPos,
-						ColPos: 0,
-					},
-				},
-			},
+			GetColExpr(pkType, scanNode.BindingTags[0], pkPos),
+			GetColExpr(pkType, last_ftnode_pkcol.GetCol().RelPos, 0),
 		})
 
 		// The join reads only the candidate rows of the base table; the copied scan
@@ -953,24 +907,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		// IN-list runtime filter: innerJoin(build) -> scanNode(probe)
 		rfTag2 := builder.genNewMsgTag()
 
-		probeExpr2 := &plan.Expr{
-			Typ: pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: scanNode.BindingTags[0],
-					ColPos: pkPos,
-				},
-			},
-		}
-		buildExpr2 := &plan.Expr{
-			Typ: pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: -1,
-					ColPos: 0,
-				},
-			},
-		}
+		probeExpr2 := GetColExpr(pkType, scanNode.BindingTags[0], pkPos)
+		buildExpr2 := GetColExpr(pkType, -1, 0)
 		const unlimitedInFilterCard = int32(1<<31 - 1)
 		outerJoinNode := builder.qry.Nodes[outerJoinNodeID]
 		probeSpec2, buildSpec2, hasRuntimeFilter := builder.makeExactRuntimeFilterPair(
@@ -1077,6 +1015,36 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		return -1, nil, nil, nil, err
 	}
 	return joinnodeID, ret_filter_node_ids, ret_proj_node_ids, served, nil
+}
+
+// classicFulltextPKPage accepts only SORT -> PROJECT(pk, shared score) -> SCAN.
+// The outer score sort owns the whole page, including OFFSET.
+func (builder *QueryBuilder) classicFulltextPKPage(project, scan *plan.Node, scorePos int32) bool {
+	if project == nil || builder.sqlCalcFoundRows || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
+		len(project.Children) != 1 || project.Children[0] != scan.NodeId ||
+		len(project.ProjectList) != 2 || len(project.BindingTags) != 1 || len(project.FilterList) != 0 ||
+		project.RankOption != nil || project.Limit != nil || project.Offset != nil ||
+		scan.RankOption != nil || scan.Limit != nil || scan.Offset != nil || len(scan.BindingTags) != 1 {
+		return false
+	}
+	guard := builder.projectSpecialGuards[project.NodeId]
+	if guard == nil || guard.fulltextPage == nil {
+		return false
+	}
+	page := guard.fulltextPage
+	if len(page.FilterList) != 0 || len(page.OrderBy) != 1 || page.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return false
+	}
+	key := page.OrderBy[0].GetExpr().GetCol()
+	pk := project.ProjectList[1-scorePos].GetCol()
+	pkPos, ok := scan.TableDef.Name2ColIndex[scan.TableDef.Pkey.PkeyColName]
+	if !ok || key == nil || key.RelPos != project.BindingTags[0] || key.ColPos != scorePos ||
+		pk == nil || pk.RelPos != scan.BindingTags[0] || pk.ColPos != pkPos {
+		return false
+	}
+	bound, ok := buildCandidateLimit(page.Limit, page.Offset)
+	k, literal := getLiteralUint64(bound)
+	return ok && literal && k <= math.MaxInt32
 }
 
 // fullTextCandidateLimitRule reports whether the fulltext search may be bounded by the
@@ -1322,10 +1290,7 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	//     those TVF outputs. Verified live: ORDER BY <include col> — even unprojected, even with
 	//     base/TVF ordinals differing — returns correct rows on this 0-JOIN plan.
 	scoreOrderBy := []*OrderBySpec{{
-		Expr: &Expr{
-			Typ:  ftnode.TableDef.Cols[1].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: ftTag, ColPos: 1}},
-		},
+		Expr: GetColExpr(ftnode.TableDef.Cols[1].Typ, ftTag, 1),
 		Flag: plan.OrderBySpec_DESC,
 	}}
 	if sortNode != nil {
@@ -1370,10 +1335,7 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	wrappedRewriter := builder.fullTextScoreRewriter([]fulltextServedMatch{{fn: fn, nodeID: ftnodeID}})
 	for i := range projNode.ProjectList {
 		if isProjIndexPosition(projids, int32(i)) {
-			projNode.ProjectList[i] = &Expr{
-				Typ:  scoreType,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: ftTag, ColPos: 1}},
-			}
+			projNode.ProjectList[i] = GetColExpr(scoreType, ftTag, 1)
 			continue
 		}
 		projNode.ProjectList[i] = replaceScoreFnInExprBy(projNode.ProjectList[i], wrappedRewriter)
@@ -3387,15 +3349,7 @@ func (builder *QueryBuilder) getFullTextMatchScoreExpr(expr *plan.Expr) *plan.Ex
 	returnType = fGet.GetReturnType()
 	exprType := makePlan2Type(&returnType)
 	exprType.NotNullable = function.DeduceNotNullable(funcID, fn.Args)
-	newExpr := &Expr{
-		Typ: exprType,
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: getFunctionObjRef(funcID, funcname),
-				Args: fn.Args,
-			},
-		},
-	}
+	newExpr := plan.NewFunctionExpr(exprType, getFunctionObjRef(funcID, funcname), fn.Args)
 
 	return newExpr
 }

@@ -108,7 +108,10 @@ Basic Usage
 Transaction Management (Recommended)
 ------------------------------------
 
-Use ``client.session()`` for atomic transactions. All operations within a session succeed or fail together with automatic commit/rollback.
+Use ``client.session()`` for transactional DML. If migrating from older
+examples, replace ``transaction()`` with ``session()`` in both sync and async
+context managers. Normal exit commits and an exception rolls back. Keep
+DDL outside the transaction because it may commit implicitly.
 
 .. code-block:: python
 
@@ -760,7 +763,7 @@ Transaction Management
        }, primary_key="id")
 
        # Use transaction for atomic operations
-       with client.transaction() as tx:
+       with client.session() as tx:
            # Insert order
            tx.insert("orders", {
                "id": 1,

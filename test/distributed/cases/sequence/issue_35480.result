@@ -1,0 +1,62 @@
+drop database if exists issue35480;
+create database issue35480;
+use issue35480;
+create sequence s as bigint start with 1 no cycle;
+create sequence direct_s as bigint start with 1 no cycle;
+explain select nextval('s');
+-- @regex("Project", true)
+-- @regex("Values Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Values Scan "*VALUES*"
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  0
+select currval('s');
+internal error: Currvalue of s in current session is not initialized
+select lastval();
+internal error: Last value of current session is not initialized.
+explain analyze select nextval('s');
+-- @regex("Project", true)
+-- @regex("Analyze:", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=9ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=8 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+  ->  Values Scan "*VALUES*"   𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=0 bytes OutputSize=8 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+1  ¦  1
+select nextval('s') as n;
+➤ n[12,65535,0]  𝄀
+2
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+2  ¦  2
+explain select nextval('s');
+-- @regex("Project", true)
+-- @regex("Values Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Values Scan "*VALUES*"
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+2  ¦  2
+select nextval('direct_s') as n;
+➤ n[12,65535,0]  𝄀
+1
+select currval('direct_s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+1  ¦  1
+use issue35480;
+select currval('s');
+internal error: Currvalue of s in current session is not initialized
+select lastval();
+internal error: Last value of current session is not initialized.
+drop database issue35480;

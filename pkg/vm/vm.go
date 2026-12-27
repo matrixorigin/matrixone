@@ -57,6 +57,7 @@ func Prepare(op Operator, proc *process.Process) error {
 		return err
 	}
 	configureSelectionChildren(op)
+	configureHeldRows(op)
 	return nil
 }
 

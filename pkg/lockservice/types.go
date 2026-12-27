@@ -221,6 +221,7 @@ type CommitSequenceProvider interface {
 type CommitRequestMeta struct {
 	DeadlineUnixNano int64
 	Sequence         uint64
+	ClockOffset      time.Duration
 }
 
 type ResumeLockService interface {

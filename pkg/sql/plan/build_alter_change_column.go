@@ -66,10 +66,7 @@ func ChangeColumn(
 
 	// If renaming the column, check if any generated column depends on it
 	if newColName != oldColName {
-		if err := renameFunctionalColumnDependencies(ctx, tableDef, oldColName, newColNameOrigin); err != nil {
-			return false, err
-		}
-		if err := checkColumnWithDefaultDependency(ctx, tableDef, oldColName); err != nil {
+		if err := prepareColumnRenameDependencies(ctx, tableDef, oldColName, newColNameOrigin); err != nil {
 			return false, err
 		}
 		// CHANGE COLUMN renames through the COPY path. Rewrite the CHECK
@@ -277,6 +274,15 @@ func buildColumnAndConstraint(
 					targetTableDef.Cols,
 					ctx.GetProcess(),
 				)
+				// Repeating the definition for a comment or position change must
+				// preserve its bound session settings. COPY checks the final
+				// DEFAULT dependencies after all ALTER clauses have been applied.
+				if old := oldCol.GeneratedCol; err == nil && old != nil && old.Expr != nil &&
+					oldCol.Name == newColName && old.IsStored == generatedCol.IsStored &&
+					old.OriginString == generatedCol.OriginString && sameGeneratedBindingType(oldCol.Typ, colType) &&
+					astContainsDefaultFunc(attribute.Expr) {
+					generatedCol.Expr = DeepCopyExpr(old.Expr)
+				}
 				if err == nil {
 					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol)
 				}
@@ -389,8 +395,7 @@ func buildColumnAndConstraint(
 	if targetTableDef.Pkey != nil {
 		for _, partCol := range targetTableDef.Pkey.Names {
 			if partCol == newColName {
-				newCol.Default.NullAbility = false
-				newCol.NotNull = true
+				markPrimaryKeyNotNull(newCol)
 				break
 			}
 		}

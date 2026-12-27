@@ -39,6 +39,7 @@ func sessionTemporaryDDLOwner(c *Compile) (process.TemporaryTableDDL, bool) {
 // user session. One generation also names every hidden index consistently.
 type temporaryDDLSession struct {
 	process.Session
+	service    string
 	sessionID  uuid.UUID
 	generation string
 	aliases    map[temporaryTableAlias]string
@@ -53,7 +54,7 @@ type temporaryTableAlias struct {
 func (s *temporaryDDLSession) GetSessId() uuid.UUID { return s.sessionID }
 
 func (s *temporaryDDLSession) TemporaryTableName(db, alias string) string {
-	return defines.GenTempTableName(s.sessionID, db, s.generation+"_"+alias)
+	return defines.GenTempTableNameForCN(s.service, s.sessionID, db, s.generation+"_"+alias)
 }
 func (s *temporaryDDLSession) GetTempTable(db, alias string) (string, bool) {
 	if name, ok := s.aliases[temporaryTableAlias{db, alias}]; ok {
@@ -153,7 +154,7 @@ func (s *Scope) createSessionTemporaryTable(c *Compile, owner process.TemporaryT
 	}
 	parentID := parentDB.GetDatabaseId(c.proc.Ctx)
 
-	stage := &temporaryDDLSession{Session: c.proc.GetSession(), sessionID: c.proc.GetSessionInfo().SessionId,
+	stage := &temporaryDDLSession{service: c.proc.GetService(), Session: c.proc.GetSession(), sessionID: c.proc.GetSessionInfo().SessionId,
 		generation: uuid.NewString(), aliases: make(map[temporaryTableAlias]string)}
 	physical := stage.TemporaryTableName(db, alias)
 	schemaPlan := planutil.DeepCopyPlan(s.Plan)

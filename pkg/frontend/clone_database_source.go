@@ -1182,6 +1182,7 @@ func rewriteCloneSQLRoutineBody(
 		tree.WithSingleQuoteString(),
 		tree.WithQuoteIdentifier(),
 		tree.WithPreserveBinaryHexLiterals(),
+		tree.WithPreserveIndexType(),
 	}
 	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
 		options = append(options, tree.WithNoBackslashEscape())

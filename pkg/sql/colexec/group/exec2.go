@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -439,6 +440,24 @@ func GetKeyWidth(id types.T, width0 int32, nullable bool) (width int) {
 	return width
 }
 
+// Only a directly consuming MIN/MAX can admit probe keys in its own
+// insert preview. Recheck eligibility after each flush.
+func (group *Group) nextInput(proc *process.Process) (vm.CallResult, *hashjoin.ExtremumProbe, error) {
+	child := group.GetChildren(0)
+	if j, ok := child.(*hashjoin.HashJoin); ok && group.ctr.mtyp == H8 && !group.ctr.keyNullable &&
+		!group.ctr.isSpilling() && len(group.ctr.spillBkts) == 0 &&
+		group.membership == nil && len(group.GroupBy) == 1 &&
+		len(group.GroupByHashKey) == 0 && !group.ProducesGroupingSets() && len(group.Aggs) == 1 {
+		a := &group.Aggs[0]
+		if (a.GetAggID() == aggexec.AggIdOfMin || a.GetAggID() == aggexec.AggIdOfMax) && !a.IsDistinct() &&
+			len(a.GetExtraConfig()) == 0 && len(a.GetArgExpressions()) == 1 {
+			return j.CallForExtremum(proc, group.OpAnalyzer, group.GroupBy[0], a.GetArgExpressions()[0])
+		}
+	}
+	r, err := vm.ChildrenCall(child, proc, group.OpAnalyzer)
+	return r, nil, err
+}
+
 // main entry of the group operator.
 func (group *Group) Call(
 	proc *process.Process,
@@ -468,13 +487,16 @@ func (group *Group) Call(
 
 		// receive all data, loop till exhuasted.
 		for !group.ctr.inputDone {
-			var r vm.CallResult
-			r, err = vm.ChildrenCall(group.GetChildren(0), proc, group.OpAnalyzer)
+			r, probe, err := group.nextInput(proc)
 			if err != nil {
 				return vm.CancelResult, err
 			}
 			if r.Status == vm.ExecYield {
 				return r, nil
+			}
+
+			if probe != nil {
+				r.Batch = probe.Input
 			}
 
 			// all handled, going to eval mode.
@@ -491,7 +513,6 @@ func (group *Group) Call(
 				group.ctr.inputDone = true
 			}
 
-			// empty batch, skip.
 			if r.Batch == nil || r.Batch.IsEmpty() {
 				continue
 			}
@@ -517,7 +538,7 @@ func (group *Group) Call(
 					continue
 				}
 			}
-			needSpill, err = group.buildOneBatch(proc, input)
+			needSpill, err = group.buildInput(proc, input, probe)
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -662,6 +683,10 @@ func (ctr *container) previewGroups(start, count int, keys []*vector.Vector, has
 }
 
 func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool, error) {
+	return group.buildInput(proc, bat, nil)
+}
+
+func (group *Group) buildInput(proc *process.Process, bat *batch.Batch, probe *hashjoin.ExtremumProbe) (bool, error) {
 	var err error
 	inputRowBase := group.ctr.inputRowCount
 	if group.hasGroupConcat() && bat != nil && bat.RowCount() > 0 {
@@ -742,6 +767,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// here is a strange loop.   our hash table exposed something called
 		// hashmap.UnitLimit -- which limits per iteration insert mini batch size.
 		count := bat.RowCount()
+		accepted := count
 		var hashes []uint64
 		if group.NumChildren() == 1 {
 			if child, ok := group.GetChildren(0).(*shuffle.Shuffle); ok {
@@ -784,6 +810,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						hashBytesBefore = group.ctr.hr.Hash.Size()
 					}
 				}
+				missed := 0
 				if err == nil {
 					hashKeyVecs := group.ctr.hashKeyVectors(
 						group.ctr.groupByEvaluate.Vec)
@@ -792,7 +819,12 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						preview, compact, err = group.ctr.previewCompactGroups(hashKeyVecs, i, n)
 					}
 					if err == nil && !compact {
-						err = group.ctr.previewGroups(i, n, hashKeyVecs, hashes)
+						if probe != nil {
+							hr := &group.ctr.hr
+							missed, err = probe.Preview(hr.TxnItr, i, n, hashKeyVecs, hr.Hash.GroupCount(), &hr.insertPlan)
+						} else {
+							err = group.ctr.previewGroups(i, n, hashKeyVecs, hashes)
+						}
 						if err == nil {
 							preview.values = group.ctr.hr.insertPlan.Values()
 							preview.inserted = group.ctr.hr.insertPlan.Inserted()
@@ -896,6 +928,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						if group.membership != nil {
 							group.observeMembership(i, aggregateGroups)
 						}
+						accepted -= missed
 						if preview.existingOnly {
 							compactHitRows += int64(n)
 						} else {
@@ -946,7 +979,16 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// Spill replay may split one logical batch into dozens of tiny
 		// records. Use the existing chunk check between normal-sized input
 		// boundaries: growth and the hard ledger still check every allocation.
-		refresh := uint64(bat.RowCount()) >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
+		// The child returned an empty batch to the VM. Account only rows
+		// actually admitted, once, after all retries and commits.
+		if probe != nil {
+			stats := group.OpAnalyzer.GetOpStats()
+			stats.InputRows += int64(accepted)
+			stats.AddExtraStat("GroupMatchedExtremumRows", int64(accepted))
+			group.GetChildren(0).GetOperatorBase().OpAnalyzer.GetOpStats().OutputRows += int64(accepted)
+		}
+		rows := uint64(accepted)
+		refresh := rows >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
 		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh, group.NeedEval)
 		if err != nil {
 			return false, err
@@ -967,7 +1009,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 				}
 			}
 		}
-		group.ctr.inputRowCount += uint64(bat.RowCount())
+		group.ctr.inputRowCount += rows
 		return needSpill, nil
 	}
 }
@@ -1534,4 +1576,44 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 	res := vm.NewCallResult()
 	res.Batch = batch
 	return res, hasMore, nil
+}
+
+// ReadsWholeInput implements vm.WholeInputReader for these aggregates over all
+// rows; without a GROUP BY there is one group, so nothing is spilled or returned
+// before the end:
+//   - COUNT adds the number of rows, which is the same in any batches.
+//   - SUM of DECIMAL up to 38 digits adds integers in a type with at least 22 more digits than the
+//     argument, so no partial sum overflows and their order does not matter.
+//
+// Nothing else is proven. A SUM of floats, for example, first adds up each batch by
+// itself, and so depends on the batches.
+func (group *Group) ReadsWholeInput(child int) bool {
+	if child != 0 || group.SortRollup || group.DynamicGrouping || len(group.GroupBy) != 0 {
+		return false
+	}
+	var all []*plan.Expr // together, as the memory for a batch is that of all
+	for i := range group.Aggs {
+		agg := &group.Aggs[i]
+		args := agg.GetArgExpressions()
+		all = append(all, args...)
+		if agg.IsDistinct() {
+			return false
+		}
+		switch agg.GetAggID() {
+		case aggexec.AggIdOfCountStar, aggexec.AggIdOfCountColumn:
+		case aggexec.AggIdOfSum:
+			if len(args) != 1 {
+				return false
+			}
+			// typeswitch:partial a DECIMAL256 argument leaves a partial sum fewer spare digits
+			switch types.T(args[0].Typ.Id) {
+			case types.T_decimal64, types.T_decimal128:
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(group.Aggs) > 0 && colexec.CanRegroupRows(all)
 }

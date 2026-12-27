@@ -3064,6 +3064,38 @@ func TestHandleSetVar(t *testing.T) {
 	require.Equal(t, []string{"set autocommit = 0", "set autocommit = 1"}, cc.migration.systemSetVarStmts)
 }
 
+type mismatchRouter35754 struct {
+	testTimeoutRouter
+	attempts []string
+}
+
+func (r *mismatchRouter35754) Connect(c *CNServer, _ *frontend.Packet, _ *tunnel) (ServerConn, []byte, error) {
+	r.attempts = append(r.attempts, c.addr)
+	if len(r.attempts) <= 2 {
+		return nil, nil, &connectErr{idMismatch: true, cause: fmt.Errorf("wrong greeting ID")}
+	}
+	return &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}, makeOKPacket(8), nil
+}
+
+func TestGreetingRetryAfterBothCNsMismatch(t *testing.T) {
+	cc, cleanup := createNewClientConn(t)
+	defer cleanup()
+	client := cc.(*clientConn)
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	writer := &writeCountingConn{Conn: local}
+	client.mysqlProto.UseConn(writer)
+	r := &mismatchRouter35754{}
+	r.servers = []*CNServer{{addr: "cn1"}, {addr: "cn2"}}
+	client.router = r
+	got, err := client.connectToBackend("")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, []string{"cn1", "cn2", "cn1"}, r.attempts)
+	require.Equal(t, 1, writer.writeCount)
+}
+
 // testTimeoutRouter is a router that simulates timeout errors for all CN servers.
 type testTimeoutRouter struct {
 	servers   []*CNServer

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -197,4 +198,68 @@ func TestIsBinaryLiteralResultIdentity(t *testing.T) {
 	require.False(t, isBinaryLiteralResult(executor, nil))
 	memo := &memoExpressionExecutor{state: &memoExpressionState{executor: executor}}
 	require.True(t, isBinaryLiteralResult(memo, vec))
+}
+
+func TestGuardedRuntimeBinaryLiteral(t *testing.T) {
+	proc := testutil.NewProcess(t, testutil.WithFileService(nil))
+	state := proc.DetachPrepareParams()
+	defer proc.RestorePrepareParams(state)
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+	defer params.Free(proc.Mp())
+	require.NoError(t, vector.AppendBytes(params, []byte("5"), false, proc.Mp()))
+	defer proc.SetPrepareParams(nil)
+	isBin := true
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return "5", nil })
+	proc.SetResolveVariableIsBinFunc(func(string, bool, bool) (bool, error) { return isBin, nil })
+	for _, tc := range []struct {
+		name   string
+		source *plan.Expr
+	}{
+		{"variable", &plan.Expr{Typ: types.T_text.ToType().PlanType(), Expr: &plan.Expr_V{V: &plan.VarRef{Name: "v"}}}},
+		{"parameter", &plan.Expr{Typ: types.T_text.ToType().PlanType(), Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := func(body *plan.Expr) *plan.Expr {
+				expr := bindTestFunction(t, proc, "case", makePlan2BoolConstExprWithType(true), body)
+				expr.GetF().Func.Obj = function.EncodeOverloadID(function.CASE, plan.GuardedLiteralCaseOverload)
+				return expr
+			}
+			ordinary := bindTestFunction(t, proc, "case", makePlan2BoolConstExprWithType(true), tc.source)
+			for _, shape := range []struct {
+				name        string
+				expr        *plan.Expr
+				transparent bool
+			}{
+				{"guard", guard(tc.source), true},
+				{"nested", guard(guard(tc.source)), true},
+				{"ordinary", ordinary, false},
+			} {
+				t.Run(shape.name, func(t *testing.T) {
+					executor, err := NewExpressionExecutor(proc, binaryLiteralTestCast(t, proc, shape.expr, types.T_float64.ToType()))
+					require.NoError(t, err)
+					defer executor.Free()
+					input := batch.NewWithSize(0)
+					input.SetRowCount(3)
+					for _, binary := range []bool{true, false, true} {
+						isBin = binary
+						proc.SetPrepareParamsWithIsBin(params, []bool{binary})
+						executor.ResetForNextQuery()
+						want := float64(5)
+						if binary && shape.transparent {
+							want = 53
+						}
+						for _, selection := range [][]bool{nil, {true, false, true}} {
+							result, err := executor.Eval(proc, []*batch.Batch{input}, boolSelection(selection))
+							require.NoError(t, err)
+							require.False(t, result.IsNull(0))
+							require.Equal(t, want, vector.GetFixedAtNoTypeCheck[float64](result, 0))
+						}
+						flag, err := ExprIsBinLiteral(proc, shape.expr)
+						require.NoError(t, err)
+						require.Equal(t, binary && shape.transparent, flag)
+					}
+				})
+			}
+		})
+	}
 }

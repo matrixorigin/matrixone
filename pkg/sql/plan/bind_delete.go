@@ -372,19 +372,10 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		selectNodeTag = selectNode.BindingTags[0]
 	}
 
-	makeDeleteIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
-		partName = catalog.ResolveAlias(partName)
-		inputExpr := &plan.Expr{
-			Typ: selectNode.ProjectList[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectNodeTag,
-					ColPos: colPos,
-					Name:   partName,
-				},
-			},
-		}
-		return builder.makeIndexPartExprFromInputExpr(inputExpr, partName, prefixLengths)
+	makeDeleteIndexPartExpr := func(tableDef *plan.TableDef, colPos int32, rawPart string, prefixLengths map[string]int, idxDef *plan.IndexDef) (*plan.Expr, error) {
+		partName := catalog.ResolveAlias(rawPart)
+		inputExpr := plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos, partName)
+		return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, rawPart, prefixLengths, idxDef)
 	}
 
 	idxScanNodes := make([][]*plan.Node, len(dmlCtx.tableDefs))
@@ -429,45 +420,30 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 			rightPkPos := idxTableDef.Name2ColIndex[lookupColName]
 			pkTyp := idxTableDef.Cols[rightPkPos].Typ
 
-			rightExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxTag,
-						ColPos: rightPkPos,
-					},
-				},
-			}
+			rightExpr := GetColExpr(pkTyp, idxTag, rightPkPos)
 
 			var leftExpr *plan.Expr
 
 			argsLen := len(idxDef.Parts)
 			if isSpatialIndexDef(idxDef) {
 				pkPos := colName2Idx[i][tableDef.Pkey.PkeyColName]
-				leftExpr = &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: selectNodeTag,
-							ColPos: int32(pkPos),
-						},
-					},
-				}
+				leftExpr = GetColExpr(pkTyp, selectNodeTag, int32(pkPos))
 			} else if !indexTableStoresSerializedKey(idxDef) {
 				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
 				if err != nil {
 					return 0, err
 				}
-				partName := indexPrimaryPartName(idxDef)
+				rawPart := indexPrimaryRawPart(idxDef)
+				partName := catalog.ResolveAlias(rawPart)
 				colPos, ok := colName2Idx[i][partName]
 				if !ok {
 					return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind delete err, can not find colName = %s", partName)
 				}
-				leftExpr, err = makeDeleteIndexPartExpr(colPos, partName, prefixLengths)
+				leftExpr, err = makeDeleteIndexPartExpr(tableDef, colPos, rawPart, prefixLengths, idxDef)
 				if err != nil {
 					return 0, err
 				}
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{leftExpr})
 					if err != nil {
 						return 0, err
@@ -481,29 +457,25 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				}
 				var colPos int32
 				var ok bool
-				for k, colName := range idxDef.Parts {
-					colName = catalog.ResolveAlias(colName)
+				for k, rawPart := range idxDef.Parts {
+					colName := catalog.ResolveAlias(rawPart)
 					if colPos, ok = colName2Idx[i][colName]; !ok {
 						errMsg := fmt.Sprintf("bind delete err, can not find colName = %s", colName)
 						return 0, moerr.NewInternalError(builder.GetContext(), errMsg)
 					}
-					args[k], err = makeDeleteIndexPartExpr(colPos, colName, prefixLengths)
+					args[k], err = makeDeleteIndexPartExpr(tableDef, colPos, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
 				}
 
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 					if err != nil {
 						return 0, err
 					}
 				} else {
-					fnName := "serial"
-					if !idxDef.Unique {
-						fnName = "serial_full"
-					}
-					leftExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), fnName, args)
+					leftExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
 					if err != nil {
 						return 0, err
 					}

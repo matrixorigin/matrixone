@@ -296,3 +296,21 @@ func TestSplitColumnFrameDoesNotOutliveItsContent(t *testing.T) {
 	require.Same(t, data, data.Slice(len(encoded)))
 	data.Release()
 }
+
+func TestCloneCachedVectorSplit(t *testing.T) {
+	mp := newDictTestPool(t)
+	pool := vector.NewVectorPool(t.Name(), 4, vector.WithMPool(mp))
+	defer pool.Close()
+	src := newTestInlineVarcharColumn(t, mp, 8192)
+	defer src.Free(mp)
+	encoded := encodeTestColumn(t, src)
+	data, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
+		t.Context(), nil, encoded, newSizeClassAllocator())
+	require.NoError(t, err)
+	require.True(t, isSplitColumn(data))
+	cloned, err := CloneCachedVector(data, pool)
+	data.Release()
+	require.NoError(t, err)
+	defer vector.ReleaseVector(cloned)
+	requireSameDictColumn(t, src, cloned)
+}

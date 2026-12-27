@@ -46,7 +46,11 @@ func (offset *Offset) Prepare(proc *process.Process) error {
 	}
 
 	if offset.ctr.offsetExecutor == nil {
-		offset.ctr.offsetExecutor, err = colexec.NewExpressionExecutor(proc, offset.OffsetExpr)
+		if offset.PaginationShare != nil {
+			offset.ctr.offsetExecutor, err = offset.PaginationShare.NewExpressionExecutor(proc, offset.OffsetExpr)
+		} else {
+			offset.ctr.offsetExecutor, err = colexec.NewExpressionExecutor(proc, offset.OffsetExpr)
+		}
 		if err != nil {
 			return err
 		}

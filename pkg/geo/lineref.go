@@ -38,17 +38,20 @@ func pointAtLength(pts []Coord, target float64) Point {
 	acc := 0.0
 	for i := 1; i < len(pts); i++ {
 		seg := math.Hypot(pts[i].X-pts[i-1].X, pts[i].Y-pts[i-1].Y)
-		if acc+seg >= target {
-			t := 0.0
-			if seg > 0 {
-				t = (target - acc) / seg
-			}
+		end := acc + seg
+		// A short positive segment may not advance the accumulated length.
+		// Return the first vertex at an exact interior boundary.
+		if target == end {
+			return Point{X: pts[i].X, Y: pts[i].Y}
+		}
+		if target < end {
+			t := (target - acc) / seg
 			return Point{
 				X: pts[i-1].X + t*(pts[i].X-pts[i-1].X),
 				Y: pts[i-1].Y + t*(pts[i].Y-pts[i-1].Y),
 			}
 		}
-		acc += seg
+		acc = end
 	}
 	last := pts[len(pts)-1]
 	return Point{X: last.X, Y: last.Y}
@@ -71,14 +74,11 @@ func InterpolatePoint(l LineString, f float64) (Point, error) {
 	if n == 0 {
 		return Point{}, moerr.NewInvalidInputNoCtx("ST_LineInterpolatePoint: empty line")
 	}
-	if n == 1 {
+	if n == 1 || f <= 0 {
 		return Point{X: l.Points[0].X, Y: l.Points[0].Y}, nil
 	}
-	if f < 0 {
-		f = 0
-	}
-	if f > 1 {
-		f = 1
+	if f >= 1 {
+		return Point{X: l.Points[n-1].X, Y: l.Points[n-1].Y}, nil
 	}
 	return pointAtLength(l.Points, f*planarLineLength(l.Points)), nil
 }
@@ -129,6 +129,10 @@ func PointAtDistance(l LineString, dist float64) (Point, error) {
 	total := planarLineLength(l.Points)
 	if dist < 0 || dist > total {
 		return Point{}, moerr.NewInvalidInputNoCtx("ST_PointAtDistance: distance is out of range")
+	}
+	// A rounded-away final segment still ends at the stored last point.
+	if dist == total && dist > 0 {
+		return Point{X: l.Points[n-1].X, Y: l.Points[n-1].Y}, nil
 	}
 	return pointAtLength(l.Points, dist), nil
 }

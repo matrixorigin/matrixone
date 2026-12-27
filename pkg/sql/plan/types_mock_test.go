@@ -780,6 +780,21 @@ func (mr *MockBinderMockRecorder) BindTimeWindowFunc(arg0, arg1, arg2, arg3 inte
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BindTimeWindowFunc", reflect.TypeOf((*MockBinder)(nil).BindTimeWindowFunc), arg0, arg1, arg2, arg3)
 }
 
+// BindDefaultFunc mocks base method.
+func (m *MockBinder) BindDefaultFunc(arg0 *tree.UnresolvedName, arg1 int32) (*plan.Expr, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BindDefaultFunc", arg0, arg1)
+	ret0, _ := ret[0].(*plan.Expr)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// BindDefaultFunc indicates an expected call of BindDefaultFunc.
+func (mr *MockBinderMockRecorder) BindDefaultFunc(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BindDefaultFunc", reflect.TypeOf((*MockBinder)(nil).BindDefaultFunc), arg0, arg1)
+}
+
 // BindWinFunc mocks base method.
 func (m *MockBinder) BindWinFunc(arg0 string, arg1 *tree.FuncExpr, arg2 int32, arg3 bool) (*plan.Expr, error) {
 	m.ctrl.T.Helper()

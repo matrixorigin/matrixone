@@ -90,15 +90,7 @@ class AsyncMoCtlManager:
 
             # Parse the JSON result
             result_str = result.rows[0][0]
-            parsed_result = _decode_moctl_result(result_str, MoCtlError)
-
-            # Check for errors in the result
-            if "result" in parsed_result and parsed_result["result"]:
-                first_result = parsed_result["result"][0]
-                if "returnStr" in first_result and first_result["returnStr"] != "OK":
-                    raise MoCtlError(f"mo_ctl operation failed: {first_result['returnStr']}")
-
-            return parsed_result
+            return _decode_moctl_result(result_str)
 
         except MoCtlError:
             raise
@@ -476,6 +468,7 @@ class AsyncClient(BaseMatrixOneClient):
             if self._analytics is not None:
                 self._analytics._workers.set_open(False)
             engine, self._engine = self._engine, None
+            self._login_info = None
             if engine is not None:
                 try:
                     await engine.dispose()
@@ -703,6 +696,7 @@ class AsyncClient(BaseMatrixOneClient):
 
         assert_not_in_hook(self)
         self._reset_compatibility()
+        self._login_info = None
         import asyncio
         import inspect
 
@@ -735,6 +729,7 @@ class AsyncClient(BaseMatrixOneClient):
         if self._analytics is not None:
             self._analytics._workers.set_open(False)
         self._reset_compatibility()
+        self._login_info = None
         if self._engine:
             try:
                 # Try to close the connection pool synchronously

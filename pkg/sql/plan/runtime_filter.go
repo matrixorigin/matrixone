@@ -103,9 +103,14 @@ func analyzeRuntimeFilterJoinPolicy(node *plan.Node) runtimeFilterJoinPolicy {
 		}
 
 	case plan.Node_ANTI:
+		// A RIGHT ANTI join's filter drops list rows whose key the outer side
+		// lacks, NULL keys included. A null-aware join must see a NULL list
+		// key (x NOT IN (list) is then never TRUE), so a list key that is not
+		// proven NOT NULL gets no filter; the local domains follow this policy.
+		eligible := node.IsRightJoin && !node.NullAwareList
 		return runtimeFilterJoinPolicy{
-			eligible:              node.IsRightJoin,
-			requiresLocalDelivery: node.IsRightJoin,
+			eligible:              eligible,
+			requiresLocalDelivery: eligible,
 		}
 
 	case plan.Node_DEDUP:
@@ -792,10 +797,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 				return
 			}
 			componentProbeExprs[i] = probeComponents[slot]
-			serialArg := &plan.Expr{
-				Typ:  buildExprs[slot].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: int32(slot)}},
-			}
+			serialArg := GetColExpr(buildExprs[slot].Typ, -1, int32(slot))
 			if makeTypeByPlan2Expr(serialArg) != makeTypeByPlan2Expr(componentProbeExprs[i]) {
 				var err error
 				serialArg, err = appendCastBeforeExpr(builder.GetContext(), serialArg, componentProbeExprs[i].Typ)
@@ -963,15 +965,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		if !builder.rightSingleLocalDeliveryIsSafe(node, rightChild, inLimit) {
 			return
 		}
-		buildExpr := &plan.Expr{
-			Typ: buildExprs[0].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: -1,
-					ColPos: int32(buildSlot),
-				},
-			},
-		}
+		buildExpr := GetColExpr(buildExprs[0].Typ, -1, int32(buildSlot))
 		rfTag := builder.genNewMsgTag()
 		probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(
 			rfTag, false, inLimit, probeExprs[0], buildExpr, notOnPk)

@@ -274,6 +274,52 @@ func signedIntegerMagnitude(value int64) (bool, uint64) {
 	return false, uint64(value)
 }
 
+// asksSqlModeLate reports whether the conversion of an assignment needs the SQL
+// mode only for a number out of range. ON DUPLICATE KEY UPDATE converts one row
+// at a time, and there the mode costs more than the conversion.
+func asksSqlModeLate(parameters []*vector.Vector) bool {
+	if !isStorageIntegerOid(parameters[1].GetType().Oid) {
+		return false
+	}
+	// typeswitch:partial the sources of the two functions with assignmentStrictness
+	switch parameters[0].GetType().Oid {
+	case types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return true
+	}
+	return false
+}
+
+// isOneFittingText reports whether the assignment converts one text that has no
+// more bytes than the column has bytes or characters. The SQL mode matters only for
+// a text that is too long. A batch asks for the mode only once, so it is not checked.
+func isOneFittingText(parameters []*vector.Vector, length int) bool {
+	from, target := parameters[0], parameters[1].GetType()
+	if length != 1 || !from.GetType().Oid.IsMySQLString() || !target.Oid.IsMySQLString() && !target.Oid.IsRune() {
+		return false
+	}
+	width, isBytes := stringFamilyByteWidth(*target)
+	if !isBytes {
+		width = int(target.Width)
+	}
+	return from.IsNull(0) || len(from.GetBytesAt(0)) <= width
+}
+
+// assignmentStrictness asks for the SQL mode at most once per batch.
+type assignmentStrictness struct {
+	mode  castMode
+	known bool
+}
+
+func (s *assignmentStrictness) isStrict(proc *process.Process) bool {
+	if s.mode == castModeAssignment && !s.known {
+		s.known = true
+		if isStrictSqlMode(proc) {
+			s.mode = castModeStrictStringWidth
+		}
+	}
+	return s.mode == castModeStrictStringWidth
+}
+
 // Keep ordinary decimal casts unchanged: assignment alone adjusts the exact
 // rounded integer to the destination column range.
 func decimalToIntegerAssignment[D types.Decimal64 | types.Decimal128 | types.Decimal256](
@@ -317,8 +363,7 @@ func roundDecimalAssignment[D types.Decimal64 | types.Decimal128 | types.Decimal
 		// Keep the established signed DECIMAL error text.
 		rangeType, rangeValueFormat = fmt.Sprintf("%T", zero), "value '%s'"
 	}
-	strict := mode == castModeStrictStringWidth ||
-		(mode == castModeAssignment && isStrictSqlMode(proc))
+	strict := assignmentStrictness{mode: mode}
 	for i := 0; i < length; i++ {
 		value, isNull := source.GetValue(uint64(i))
 		if isNull {
@@ -346,7 +391,7 @@ func roundDecimalAssignment[D types.Decimal64 | types.Decimal128 | types.Decimal
 			converted, outOfRange = I(integer), err != nil
 		}
 		if outOfRange {
-			if strict {
+			if strict.isStrict(proc) {
 				return moerr.NewOutOfRangef(proc.Ctx, rangeType, rangeValueFormat, rounded)
 			}
 			appendIntegerAssignmentRangeWarning(proc, result.GetType(), uint64(i))
@@ -390,6 +435,7 @@ func roundFloatAssignment[F constraints.Float, I constraints.Integer](proc *proc
 		upper = math.Ldexp(1, bits-1)
 		lower = -upper
 	}
+	strict := assignmentStrictness{mode: mode}
 	for i := 0; i < length; i++ {
 		value, isNull := source.GetValue(uint64(i))
 		if isNull {
@@ -405,7 +451,7 @@ func roundFloatAssignment[F constraints.Float, I constraints.Integer](proc *proc
 			return moerr.NewOutOfRangef(proc.Ctx, result.GetType().String(), "value %v", value)
 		}
 		if rounded < lower || rounded >= upper {
-			if mode == castModeStrictStringWidth {
+			if strict.isStrict(proc) {
 				if result.GetType().IsMediumInt() {
 					return moerr.NewOutOfRangef(proc.Ctx, mediumIntAssignmentTypeName(result.GetType()), "value '%v'", rounded)
 				}

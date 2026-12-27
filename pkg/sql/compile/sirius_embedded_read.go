@@ -37,6 +37,20 @@ func (c *Compile) compileEmbeddedSiriusRead(ctx context.Context, queryPlan *plan
 	if queryPlan == nil || queryPlan.GetQuery() == nil || !siriusPlanEligible(queryPlan) {
 		return false, moerr.NewNotSupported(ctx, "statement is not eligible for embedded Sirius")
 	}
+	// Compile already admitted ordinary queries and decorated ctx. Direct
+	// callers own cleanup here if preparation fails before transfer.
+	if c.adaptiveMarker == nil {
+		qry := queryPlan.GetQuery()
+		c.admitAdaptiveDOP(ctx, qry, c.classifyQueryExecType(qry))
+		if c.adaptiveWrappedCtx != nil {
+			ctx = c.adaptiveWrappedCtx
+		}
+		defer func() {
+			if c.siriusRead == nil {
+				c.releaseAdaptiveDOPSlot()
+			}
+		}()
+	}
 	capabilities := runtime.Engine.Capabilities()
 	query := queryPlan.GetQuery()
 	profile := substrait.NewEmbeddedExportProfile(capabilities)
@@ -84,7 +98,7 @@ func (c *Compile) compileEmbeddedSiriusRead(ctx context.Context, queryPlan *plan
 		spec := siriusReaderSpec{
 			parent: c.proc, e: c.e, addr: c.addr, db: c.db, sql: c.sql,
 			tenant: c.tenant, uid: c.uid, txnOffset: c.TxnOffset,
-			ncpu: max(1, c.ncpu), node: plan2.DeepCopyNode(query.Nodes[read.NodeID]),
+			ncpu: max(1, int(c.effectiveNCPU())), physicalNCPU: int32(c.ncpu), queryNCPU: c.queryNCPU, node: plan2.DeepCopyNode(query.Nodes[read.NodeID]),
 			columns: columns, stringOffsets: capabilities&siriusStringOffsetsCapability != 0,
 			dict: capabilities&siriusStringOffsetsCapability != 0 && capabilities&siriusDictCapability != 0,
 		}
@@ -132,6 +146,7 @@ type siriusReaderSpec struct {
 	e                          engine.Engine
 	addr, db, sql, tenant, uid string
 	txnOffset, ncpu            int
+	physicalNCPU, queryNCPU    int32
 	node                       *planpb.Node
 	columns                    []SiriusReadColumn
 	stringOffsets              bool
@@ -163,7 +178,11 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 	defer c.Release()
 	defer c.FreeOperator()
 	c.e, c.addr, c.db, c.sql, c.tenant, c.uid = s.e, s.addr, s.db, s.sql, s.tenant, s.uid
-	c.TxnOffset, c.ncpu, c.disableRetry = s.txnOffset, s.ncpu, true
+	c.TxnOffset, c.queryNCPU, c.disableRetry = s.txnOffset, s.queryNCPU, true
+	c.ncpu = int(s.physicalNCPU)
+	if c.ncpu <= 0 {
+		c.ncpu = s.ncpu
+	}
 	c.lockMeta = NewLockMeta()
 	proc.SetMessageBoard(c.MessageBoard)
 	c.planSnapshotTS, c.hasPlanSnapshotTS = proc.GetPlanSnapshotTS()
@@ -178,12 +197,12 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 	query := &planpb.Query{StmtType: planpb.Query_SELECT, Nodes: []*planpb.Node{node}, Steps: []int32{0}}
 	c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: query}}
 	c.execType = plan2.ExecTypeAP_ONECN
-	plan2.CalcQueryDOP(c.pn, int32(c.ncpu), 1, c.execType)
+	plan2.CalcQueryDOP(c.pn, c.effectiveNCPU(), 1, c.execType)
 	c.initAnalyzeModule(query)
 	c.setAnalyzeCurrent(nil, 0)
 	dop := 1
 	if node.Stats != nil {
-		dop = max(1, min(c.ncpu, int(node.Stats.Dop)))
+		dop = max(1, min(int(c.effectiveNCPU()), int(node.Stats.Dop)))
 	}
 	scope, err := c.compileTableScanWithNode(node, engine.Node{Addr: c.addr, Mcpu: dop, CNCNT: 1, CNIDX: 0}, true)
 	if err != nil {

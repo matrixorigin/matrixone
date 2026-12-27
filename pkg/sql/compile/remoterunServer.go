@@ -735,12 +735,11 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		receiver.colexecServer.RecordBuiltPipeline(receiver.clientSession, receiver.messageId, runCompile.proc)
 
 		// running pipeline.
-		if runErr = TryMarkQueryRunning(runCompile, runCompile.proc.GetTxnOperator()); runErr != nil {
+		owner := runCompile.proc.GetTxnOperator()
+		if runErr = TryMarkQueryRunning(runCompile, owner); runErr != nil {
 			return runErr
 		}
-		defer func() {
-			MarkQueryDone(runCompile, runCompile.proc.GetTxnOperator())
-		}()
+		defer finishQuery(runCompile, owner, &err)
 
 		runErr = s.MergeRun(runCompile)
 		if runErr == nil {

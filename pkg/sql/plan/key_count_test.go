@@ -88,3 +88,45 @@ func TestKeyedLookupAfterCount(t *testing.T) {
 		})
 	}
 }
+
+// TestKeyedLookupAfterCountGeneralRewrite repeats the shapes the keyed lookup
+// rejects with a known fact join-key NDV. The general rewrite then keeps the
+// final grouping and merges partial counts with SUM.
+func TestKeyedLookupAfterCountGeneralRewrite(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		primaryKey bool
+		oldGroups  float64
+	}{
+		{"labels-can-collide", false, 10000},
+		{"tiny-pre-having-state", true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, root := groupedSumTestBuilder(t)
+			fact, dim, join, agg := b.qry.Nodes[0], b.qry.Nodes[1], b.qry.Nodes[2], b.qry.Nodes[3]
+			b.syntheticNDVCols = map[[2]int32]struct{}{{fact.BindingTags[0], 0}: {}}
+			join.OnList[0].GetF().Args[0].Ndv = 5
+			m, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
+			require.NoError(t, err)
+			agg.AggList = []*plan.Expr{m}
+			join.Stats = &plan.Stats{Outcnt: 10000}
+			agg.Stats = &plan.Stats{Outcnt: 1, HashmapStats: &plan.HashMapStats{HashmapSize: tc.oldGroups}}
+			b.qry.Nodes[root].ProjectList[1].Typ = m.Typ
+			if tc.primaryKey {
+				agg.GroupBy = append(agg.GroupBy, GetColExpr(dim.TableDef.Cols[0].Typ, dim.BindingTags[0], 0))
+				agg.GroupingFlag = append(agg.GroupingFlag, true)
+			}
+			b.pushDownGroupedMeasures(root)
+			top := b.qry.Nodes[b.qry.Nodes[root].Children[0]]
+			require.Equal(t, plan.Node_PROJECT, top.NodeType)
+			require.Same(t, agg, b.qry.Nodes[top.Children[0]])
+			require.Equal(t, "sum", agg.AggList[0].GetF().Func.ObjName)
+			partial := b.qry.Nodes[join.Children[0]]
+			require.Equal(t, plan.Node_AGG, partial.NodeType)
+			require.Equal(t, "starcount", partial.AggList[0].GetF().Func.ObjName)
+			require.Same(t, fact, b.qry.Nodes[partial.Children[0]])
+			require.Len(t, partial.GroupBy, 1, "group facts by the join key")
+			require.Equal(t, m.Typ, top.ProjectList[len(agg.GroupBy)].Typ)
+		})
+	}
+}

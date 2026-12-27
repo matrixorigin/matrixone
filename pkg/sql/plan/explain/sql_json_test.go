@@ -75,7 +75,11 @@ func TestBuildSQLJSONPlanHasCoreShapeAndFiniteStats(t *testing.T) {
 	require.Len(t, matrixone["edges"], 1)
 
 	table := decoded["query_block"].(map[string]any)["table"].(map[string]any)
-	require.Equal(t, "db.t", table["table_name"])
+	require.Equal(t, "t", table["table_name"])
+	require.Equal(t, "ALL", table["access_type"])
+	require.NotContains(t, table, "key")
+	scanNode := matrixone["nodes"].([]any)[1].(map[string]any)
+	require.Equal(t, "db.t", scanNode["table_name"])
 	require.NotContains(t, string(data), "NaN")
 	require.NotContains(t, string(data), "Inf")
 	statsAfter := query.Nodes[0].Stats
@@ -167,13 +171,10 @@ func TestBuildSQLJSONPlanDoesNotTreatQualifiedPhysicalNameAsAlias(t *testing.T) 
 		StmtType: plan.Query_SELECT,
 		Steps:    []int32{0},
 		Nodes: []*plan.Node{{
-			NodeId:   7,
-			NodeType: plan.Node_TABLE_SCAN,
-			TableDef: &plan.TableDef{DbName: "db", Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
-			ProjectList: []*plan.Expr{{
-				Typ:  plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "db.source.id"}},
-			}},
+			NodeId:      7,
+			NodeType:    plan.Node_TABLE_SCAN,
+			TableDef:    &plan.TableDef{DbName: "db", Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
+			ProjectList: []*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, "db.source.id")},
 		}},
 	})
 	require.NoError(t, err)
@@ -181,9 +182,13 @@ func TestBuildSQLJSONPlanDoesNotTreatQualifiedPhysicalNameAsAlias(t *testing.T) 
 		QueryBlock struct {
 			Table *sqlJSONTable `json:"table"`
 		} `json:"query_block"`
+		MatrixOne struct {
+			Nodes []sqlJSONNode `json:"nodes"`
+		} `json:"matrixone"`
 	}
 	require.NoError(t, json.Unmarshal(data, &decoded))
-	require.Equal(t, "db.source", decoded.QueryBlock.Table.TableName)
+	require.Equal(t, "source", decoded.QueryBlock.Table.TableName)
+	require.Equal(t, "db.source", decoded.MatrixOne.Nodes[0].TableName)
 }
 
 func TestBuildSQLJSONPlanPreservesCommonNodeSemantics(t *testing.T) {
@@ -191,13 +196,10 @@ func TestBuildSQLJSONPlanPreservesCommonNodeSemantics(t *testing.T) {
 		StmtType: plan.Query_SELECT,
 		Steps:    []int32{0},
 		Nodes: []*plan.Node{{
-			NodeId:   1,
-			NodeType: plan.Node_TABLE_SCAN,
-			TableDef: &plan.TableDef{DbName: "db", Name: "t", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
-			ProjectList: []*plan.Expr{{
-				Typ:  plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "t.id"}},
-			}},
+			NodeId:          1,
+			NodeType:        plan.Node_TABLE_SCAN,
+			TableDef:        &plan.TableDef{DbName: "db", Name: "t", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
+			ProjectList:     []*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, "t.id")},
 			FilterList:      []*plan.Expr{sqlJSONTestInt32(1)},
 			BlockFilterList: []*plan.Expr{sqlJSONTestInt32(2)},
 			Limit:           sqlJSONTestInt32(3),
@@ -637,13 +639,10 @@ func TestResolveUpdateProducerOutputs(t *testing.T) {
 func TestBuildSQLJSONPlanUsesBoundAliasesForSelfJoin(t *testing.T) {
 	newScan := func(id int32, alias string) *plan.Node {
 		return &plan.Node{
-			NodeId:   id,
-			NodeType: plan.Node_TABLE_SCAN,
-			TableDef: &plan.TableDef{Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
-			ProjectList: []*plan.Expr{{
-				Typ:  plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: alias + ".id"}},
-			}},
+			NodeId:      id,
+			NodeType:    plan.Node_TABLE_SCAN,
+			TableDef:    &plan.TableDef{Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
+			ProjectList: []*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, alias+".id")},
 		}
 	}
 	data, err := BuildSQLJSONPlan(context.Background(), &plan.Query{
@@ -672,12 +671,7 @@ func TestBuildSQLJSONPlanUsesBoundAliasesForSelfJoin(t *testing.T) {
 }
 
 func sqlJSONTestInt32(value int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_I32Val{I32Val: value},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: value}})
 }
 
 func TestBuildSQLJSONPlanRejectsInvalidReachability(t *testing.T) {
@@ -784,10 +778,8 @@ func TestBuildSQLJSONPlanCoversOperatorDetails(t *testing.T) {
 	data, err := BuildSQLJSONPlan(context.Background(), query)
 	require.NoError(t, err)
 	var decoded struct {
-		QueryBlock struct {
-			Table *sqlJSONTable `json:"table"`
-		} `json:"query_block"`
-		MatrixOne struct {
+		QueryBlock sqlJSONQueryBlock `json:"query_block"`
+		MatrixOne  struct {
 			Nodes []sqlJSONNode `json:"nodes"`
 		} `json:"matrixone"`
 	}
@@ -818,7 +810,9 @@ func TestBuildSQLJSONPlanCoversOperatorDetails(t *testing.T) {
 	require.Equal(t, []string{"30", "31"}, byID["22"].Expressions)
 	require.Len(t, byID["23"].Assignments, 2)
 	require.Equal(t, "db.target", byID["24"].TableName)
-	require.Equal(t, "db.target", decoded.QueryBlock.Table.TableName)
+	// The graph contains set operators, so a flat table summary is incomplete.
+	require.Nil(t, decoded.QueryBlock.Table)
+	require.Empty(t, decoded.QueryBlock.NestedLoop)
 }
 
 func TestBuildSQLJSONPlanPreservesVectorIndexPayload(t *testing.T) {

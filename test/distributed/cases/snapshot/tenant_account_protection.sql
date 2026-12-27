@@ -4,8 +4,11 @@ drop snapshot if exists ccpr_hidden;
 drop pitr if exists managed_policy;
 drop account if exists protected_a;
 drop account if exists protected_b;
-create account protected_a admin_name 'adm' identified by '111';
 create account protected_b admin_name 'adm' identified by '111';
+-- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
+drop snapshot if exists before_protected_a;
+create snapshot before_protected_a for cluster;
+create account protected_a admin_name 'adm' identified by '111';
 -- @session:id=1&user=protected_a:adm&password=111
 drop database if exists protected_db;
 create database protected_db;
@@ -63,7 +66,8 @@ select id from protected_db.t order by id;
 drop database protected_db;
 -- @session
 
-drop account protected_a;
+restore cluster{snapshot='before_protected_a'};
+drop snapshot before_protected_a;
 create account protected_a admin_name 'adm' identified by '111';
 -- @session:id=4&user=protected_a:adm&password=111
 show pitr;

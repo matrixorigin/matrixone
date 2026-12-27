@@ -155,9 +155,8 @@ show tables;
 show create table EmployeeDepartmentView;
 -- @session
 
+drop snapshot if exists sp01_restore_lower;
+drop snapshot if exists sp02_restore_lower;
 drop account if exists acc01;
 drop account if exists acc02;
 drop account if exists acc04;
-
-drop snapshot if exists sp01_restore_lower;
-drop snapshot if exists sp02_restore_lower;

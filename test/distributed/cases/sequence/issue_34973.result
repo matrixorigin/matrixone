@@ -82,7 +82,7 @@ rollback;
 deallocate prepare qualified_rename;
 begin;
 execute missing_stmt;
-invalid state prepared statement 'missing_stmt' does not exist
+Unknown prepared statement handler (missing_stmt) given to EXECUTE
 rollback;
 use issue34973_prepare_a;
 create sequence mapped_seq;

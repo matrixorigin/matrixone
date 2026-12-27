@@ -1222,6 +1222,23 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	return min(g.cap-used, b.aggregateCap-aggregateUsed), nil
 }
 
+// HalfMemoryFree reports whether at least half of the statement's memory limit
+// and half of the memory that all statements on this CN share are free. Like
+// AvailableMemory it is a hint, not a reservation.
+func (g *ExecutionResourceGeneration) HalfMemoryFree() bool {
+	if g == nil || g.budget == nil {
+		return false
+	}
+	b := g.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if g.closed || b.closed {
+		return false
+	}
+	used, aggregateUsed := g.advisoryCommittedLocked()
+	return used <= g.cap/2 && aggregateUsed <= b.aggregateCap/2
+}
+
 // AvailableSpillResources is a planning hint across the query and CN budgets.
 // Spill reservations still enforce the live limits when resources are used.
 func (g *ExecutionResourceGeneration) AvailableSpillResources() (uint64, uint64, error) {

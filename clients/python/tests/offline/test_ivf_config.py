@@ -17,8 +17,7 @@ Offline tests for IVF configuration functionality.
 """
 
 import pytest
-from unittest.mock import Mock, patch, patch
-from sqlalchemy import text
+from unittest.mock import Mock, patch
 
 from matrixone.sqlalchemy_ext import (
     IVFConfig,
@@ -217,3 +216,82 @@ class TestIVFConfigOffline:
         probes.fetchone.return_value = ('probe_limit', '10')
         connection.exec_driver_sql.side_effect = [enabled, probes]
         assert get_ivf_status(engine)['probe_limit'] == 10
+
+
+@pytest.mark.parametrize(
+    "enabled,probe,expected_enabled,expected_probe,expected_error,expected_queries",
+    [
+        ("on", "5", True, 5, None, 2),
+        ("off", "9", False, 9, None, 2),
+        (None, None, None, None, None, 2),
+        ("unknown", "5", None, None, "Unrecognized server boolean setting", 1),
+        ("on", "unknown", True, None, "invalid literal for int", 2),
+    ],
+)
+def test_ivf_status_closes_each_result_before_next_query(
+    enabled, probe, expected_enabled, expected_probe, expected_error, expected_queries
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite://")
+    results = []
+    statements = {
+        "SHOW VARIABLES LIKE 'experimental_ivf_index'": ("experimental_ivf_index", enabled),
+        "SHOW VARIABLES LIKE 'probe_limit'": ("probe_limit", probe),
+    }
+
+    @contextmanager
+    def begin():
+        with engine.begin() as connection:
+            def execute(sql):
+                # Model a driver that requires the previous cursor to be
+                # closed before issuing the next statement. Use real
+                # SQLAlchemy CursorResults for the fixture rows/lifecycle.
+                if results and not results[-1].closed:
+                    raise RuntimeError("previous status cursor still open")
+                key, value = statements[sql]
+                query = "SELECT ?, ?" if value is not None else "SELECT ?, ? WHERE 0"
+                result = connection.exec_driver_sql(query, (key, value))
+                results.append(result)
+                return result
+
+            yield SimpleNamespace(exec_driver_sql=execute)
+
+    try:
+        status = IVFConfig(SimpleNamespace(begin=begin)).get_ivf_status()
+        assert status["ivf_enabled"] is expected_enabled
+        assert status["probe_limit"] == expected_probe
+        if expected_error is None:
+            assert status["error"] is None
+        else:
+            assert expected_error in status["error"]
+        assert len(results) == expected_queries
+        assert all(result.closed for result in results)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("fail_query", [0, 1])
+def test_ivf_status_closes_result_after_fetch_failure(fail_query):
+    from unittest.mock import MagicMock
+
+    engine = MagicMock()
+    connection = engine.begin.return_value.__enter__.return_value
+    enabled, probe = Mock(), Mock()
+    enabled.fetchone.return_value = ("experimental_ivf_index", "on")
+    probe.fetchone.return_value = ("probe_limit", "5")
+    results = [enabled, probe]
+    results[fail_query].fetchone.side_effect = RuntimeError("status read failed")
+    connection.exec_driver_sql.side_effect = results
+
+    status = IVFConfig(engine).get_ivf_status()
+    assert status["error"] == "status read failed"
+    assert status["ivf_enabled"] is (True if fail_query == 1 else None)
+    assert status["probe_limit"] is None
+    for result in results[:fail_query + 1]:
+        result.close.assert_called_once_with()
+    for result in results[fail_query + 1:]:
+        result.close.assert_not_called()

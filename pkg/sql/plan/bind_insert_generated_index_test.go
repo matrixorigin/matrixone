@@ -25,16 +25,7 @@ import (
 )
 
 func generatedColumnRefExpr(typ planpb.Type, pos int32, name string) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: typ,
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: pos,
-				Name:   name,
-			},
-		},
-	}
+	return planpb.NewColExpr(typ, 0, pos, name)
 }
 
 func generatedDependencyTestTable() *planpb.TableDef {

@@ -111,6 +111,7 @@ func (ctr *container) probeInnerPayload(join *HashJoin, proc *process.Process, r
 				if err != nil {
 					return err
 				}
+				ctr.uniqueResidual.valid = false
 				ctr.vsIdx, ctr.probeState = 0, psBatchRow
 			}
 			position := ctr.vsIdx

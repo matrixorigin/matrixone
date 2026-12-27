@@ -188,7 +188,7 @@ Load from Local Stage
    client.disconnect()
 
 Transactions Using Existing Stages
----------------------------------
+----------------------------------
 
 Create/configure stages before beginning data transactions. Stage manager
 availability on a Session does not make catalog DDL transactional. In particular,

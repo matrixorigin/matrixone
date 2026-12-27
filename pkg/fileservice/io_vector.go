@@ -16,8 +16,11 @@ package fileservice
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"slices"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -50,9 +53,130 @@ func (i *IOVector) streams() bool {
 	return false
 }
 
+// Local backends transfer streams to the caller only after the whole read,
+// including deferred cache updates, succeeds. S3 performs the same cleanup
+// inside its stream admission and shutdown accounting.
+func readWithStreamCleanup(ctx context.Context, vector *IOVector, read func(context.Context, *IOVector) error) (err error) {
+	if !clearStreams(vector) {
+		return read(ctx, vector)
+	}
+	returned := false
+	defer func() {
+		if !returned || err != nil {
+			closeStreams(vector)
+		}
+	}()
+	err = read(ctx, vector)
+	returned = true
+	return err
+}
+
+// clearStreams empties the stream slots of the entries of vector, so a stream an entry
+// holds afterwards is one the read gave it. A stream a slot held before is not closed.
+func clearStreams(vector *IOVector) (hasStreams bool) {
+	for i := range vector.Entries {
+		if r := vector.Entries[i].ReadCloserForRead; r != nil {
+			*r = nil
+			hasStreams = true
+		}
+	}
+	return hasStreams
+}
+
+// closeStreams closes the streams the read gave the entries of vector, clears them, and
+// releases the entry buffers they read or leaves them to the streams that hold them.
+func closeStreams(vector *IOVector) {
+	for i := range vector.Entries {
+		e := &vector.Entries[i]
+		r := e.ReadCloserForRead
+		if r == nil || *r == nil {
+			continue
+		}
+		_ = (*r).Close()
+		*r = nil
+		if e.releaseData != nil {
+			e.releaseData()
+			e.releaseData = nil
+		}
+		e.Data = nil
+	}
+}
+
+// maxPooledEntries bounds the entry slices that the pool keeps, about 300 bytes
+// per entry. A read of more columns allocates its own slice.
+const maxPooledEntries = 64
+
+// ioEntryBox is an entry slice of a block read, kept between two reads.
+// gen changes whenever the slice changes hands, so that a copy of a vector
+// that has given it back cannot give it back again. It is atomic because such a
+// copy may look at it while another reader already has the slice. A vector and its
+// copies must still be released by one goroutine, or one after the other.
+type ioEntryBox struct {
+	entries []IOEntry
+	gen     atomic.Uint64
+}
+
+var ioEntryPool sync.Pool
+
+// UsePooledEntries sets Entries to an empty slice with room for exactly n
+// entries, from the pool if it has one that is large enough. The owner calls
+// RecycleEntries when the vector has been released and nothing reads its
+// entries any more; without that call the slice is ordinary garbage.
+func (i *IOVector) UsePooledEntries(n int) {
+	if n > maxPooledEntries {
+		i.entryBox, i.Entries = nil, make([]IOEntry, 0, n)
+		return
+	}
+	box, _ := ioEntryPool.Get().(*ioEntryBox)
+	if box == nil || cap(box.entries) < n {
+		box = &ioEntryBox{entries: make([]IOEntry, 0, n)}
+	}
+	i.takeEntries(box, n)
+}
+
+// takeEntries makes the vector the owner of box, with room for n entries.
+func (i *IOVector) takeEntries(box *ioEntryBox, n int) {
+	gen := box.gen.Add(1)
+	// The capacity ends at n, so this read cannot write behind it, and
+	// RecycleEntries has only n entries to clear.
+	i.entryBox, i.entryGen, i.entryCap, i.Entries = box, gen, n, box.entries[:0:n]
+}
+
+// ownsEntries reports whether Entries is still this vector's: false for a copy
+// of a vector whose pooled entry slice has been given back since, by the
+// original or by another copy.
+func (i *IOVector) ownsEntries() bool {
+	return i.entryBox == nil || i.entryBox.gen.Load() == i.entryGen
+}
+
+// RecycleEntries gives a pooled entry slice back, cleared. The vector has no
+// entries afterwards. It releases nothing that the entries hold: call Release
+// first, or keep copies of the entries. It does nothing for other vectors, and
+// nothing the second time, also through a copy of the vector.
+func (i *IOVector) RecycleEntries() {
+	box := i.entryBox
+	if box == nil {
+		return
+	}
+	i.entryBox, i.Entries = nil, nil
+	if !box.gen.CompareAndSwap(i.entryGen, i.entryGen+1) {
+		return
+	}
+	used := box.entries[:i.entryCap]
+	if poisonRecycledEntries {
+		// Test build: no other read ever gets this slice.
+		for idx := range used {
+			used[idx] = poisonedEntry()
+		}
+		return
+	}
+	clear(used)
+	ioEntryPool.Put(box)
+}
+
 func (i *IOVector) allDone() bool {
-	for _, entry := range i.Entries {
-		if !entry.done {
+	for idx := range i.Entries {
+		if !i.Entries[idx].done {
 			return false
 		}
 	}
@@ -60,12 +184,20 @@ func (i *IOVector) allDone() bool {
 }
 
 func (i *IOVector) Release() {
+	if !i.ownsEntries() {
+		// A copy of a vector that already gave its pooled entries back: they
+		// are another read's now, and what they held has been released.
+		i.Entries = nil
+		return
+	}
 	entries := i.Entries
 	for idx := range entries {
 		// Snapshot the owned resources, not the entire IOEntry. In particular,
 		// none of the read/converter inputs are needed on this hot release path.
 		entry := &entries[idx]
 		data, releaseCachedData, releaseData, lease := entry.CachedData, entry.releaseCachedData, entry.releaseData, entry.decodeLease
+		entry.dataReset = keepData
+		entry.resolvedReadToEnd = false
 		if data != nil {
 			data.Release()
 		}
@@ -90,6 +222,10 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.releaseCachedData()
 			entry.releaseCachedData = nil
 		}
+		if entry.resolvedReadToEnd {
+			entry.Size = -1
+			entry.resolvedReadToEnd = false
+		}
 		if entry.done && entry.releaseData != nil {
 			entry.releaseData()
 			entry.releaseData = nil
@@ -98,6 +234,15 @@ func (i *IOVector) ReleaseReadResultOnError() {
 				*entry.ReadCloserForRead = nil
 			}
 		}
+		// Drop borrowed extents and never retry into a released buffer.
+		// A non-nil empty slice still requests raw bytes alongside CachedData.
+		switch entry.dataReset {
+		case discardBorrowed:
+			entry.Data = nil
+		case restoreRawRequest:
+			entry.Data = []byte{}
+		}
+		entry.dataReset = keepData
 		entry.decodeLease.release()
 		entry.decodeLease = nil
 		entry.done = false
@@ -121,6 +266,7 @@ func (i *IOVector) ReleaseReadBuffers() {
 			e.releaseData = nil
 		}
 		e.Data = nil
+		e.dataReset = keepData
 	}
 }
 

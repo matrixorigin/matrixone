@@ -21,6 +21,8 @@ insert into t2 values (11, "aa"),(22, "bb");
 (select a from t1 limit 1) limit 1;
 (((select a from t1 limit 1))) limit 1;
 (((select a from t1) limit 1)) limit 1;
+select a from t1 order by a order by a;
+select a from t1 limit 1 limit 1;
 (select a from t1 union select aa from t2) order by aa;
 select a from t1 union select a from t1;
 drop table if exists t3;

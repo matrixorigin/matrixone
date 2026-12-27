@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -229,7 +230,7 @@ func (rule *ResetParamRefRule) rebindIntegerArgumentCast(expr *Expr) (*Expr, err
 		// CAST7 accepts only text. An aggregate can expose a provisional TEXT
 		// input at PREPARE and a numeric source at EXECUTE; choose the numeric
 		// integer conversion instead of retaining the text-only overload.
-		target := function.IntegerBitSourceTarget(types.T(rewritten.Typ.Id), rewritten.GetLit().GetIsBin())
+		target := function.IntegerBitSourceTarget(types.T(rewritten.Typ.Id), plan.NumericLiteralSource(rewritten).GetIsBin())
 		bound, err := appendIntegerArgument(rule.ctx, rewritten, target, false)
 		if err == nil {
 			rule.specialized = true
@@ -505,7 +506,7 @@ func appendSourceDependentIntegerArgument(ctx context.Context, source *Expr, nam
 		}
 		return bindIntegerSelector(ctx, args, true)
 	}
-	target, applies := function.IntegerArgumentTargetForSource(name, position, types.T(source.Typ.Id), source.GetLit().GetIsBin())
+	target, applies := function.IntegerArgumentTargetForSource(name, position, types.T(source.Typ.Id), plan.NumericLiteralSource(source).GetIsBin())
 	if !applies {
 		return source, nil
 	}

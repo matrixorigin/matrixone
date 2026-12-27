@@ -91,9 +91,7 @@ func TestDecimalIntegerAssignmentClipsOnlyWhenAllowed(t *testing.T) {
 						NewFunctionTestInput(tc.target, tc.want, nil),
 					}
 					expect := NewFunctionTestResult(tc.target, tc.outOfRange && mode.strict, tc.want, nil)
-					fc := NewFunctionTestCase(proc, input, expect, fn)
-					ok, info := fc.RunAndFree()
-					require.True(t, ok, info)
+					checkFunction(t, proc, fn, expect, input...)
 					if tc.outOfRange && !mode.strict {
 						require.Len(t, session.warnings, 1)
 						require.Equal(t, moerr.ER_WARN_DATA_OUT_OF_RANGE, session.warnings[0].code)

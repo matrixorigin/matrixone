@@ -47,13 +47,7 @@ func parameterizedScanTemplate(t *testing.T) *plan.IndexSearchScan {
 	})
 	require.NoError(t, err)
 	filter, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				ColPos: 2,
-				Name:   "__mo_index_include_category",
-			}},
-		},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 2, "__mo_index_include_category"),
 		concat,
 	})
 	require.NoError(t, err)
@@ -144,12 +138,7 @@ func TestPrepareScalarKeepsTemplateImmutableAcrossParameters(t *testing.T) {
 	require.NoError(t, err)
 	firstParamDone()
 	require.Equal(t, "x", foldedFilterValue(t, first))
-	first.PreFilters[0] = &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Bval{Bval: true},
-		}},
-	}
+	first.PreFilters[0] = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}})
 
 	secondParamDone := installStringParam(t, proc, "y")
 	second, err := PrepareScalar(template, proc)
@@ -269,13 +258,10 @@ func TestExecutionRejectsInvalidRuntimeState(t *testing.T) {
 	execution.Close()
 
 	nullQuery := base()
-	nullQuery.QueryPayload = &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Isnull: true,
-			Value:  &plan.Literal_VecVal{},
-		}},
-	}
+	nullQuery.QueryPayload = plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_array_float32), Width: 2},
+		&plan.Literal{Isnull: true, Value: &plan.Literal_VecVal{}},
+	)
 	execution, err = PrepareCorrelatedExecution(nullQuery, proc)
 	require.NoError(t, err)
 	require.NoError(t, execution.EvalBatch(batch.EmptyForConstFoldBatch, proc))
@@ -325,9 +311,7 @@ func TestRequestFromScalarRejectsMalformedBoundExpressions(t *testing.T) {
 	_, _, err = RequestFromScalar(nonLiteralQuery, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "query vector did not fold")
 
-	nullQuery := &plan.IndexSearchScan{QueryPayload: &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}}
+	nullQuery := &plan.IndexSearchScan{QueryPayload: plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Isnull: true})}
 	_, hasQuery, err := RequestFromScalar(nullQuery, identity, nil, 0, false, false)
 	require.NoError(t, err)
 	require.False(t, hasQuery)
@@ -363,10 +347,8 @@ func TestRequestFromScalarRejectsMalformedBoundExpressions(t *testing.T) {
 	}, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "neither a vector nor a string")
 	_, _, err = RequestFromScalar(&plan.IndexSearchScan{
-		QueryPayload: query,
-		CandidateLimit: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Isnull: true,
-		}}},
+		QueryPayload:   query,
+		CandidateLimit: plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Isnull: true}),
 	}, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "result limit did not fold")
 	_, _, err = RequestFromScalar(&plan.IndexSearchScan{

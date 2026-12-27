@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -248,6 +249,12 @@ type Scope struct {
 	// roleRuleRenameAdmissionChecked certifies that a complete RENAME TABLE
 	// batch passed admission before any child rename mutates catalog state.
 	roleRuleRenameAdmissionChecked bool
+	// renamedEvolvedTarget records an evolved table renamed by alterTableInplace
+	// so doAlterTable / RenameTable verifies I1 after all D/T/physical locks.
+	renamedEvolvedTarget *SchemaEvolutionTarget
+	// renamedEvolvedBatch collects evolved targets across a multi-table
+	// RENAME TABLE statement so A is acquired once after all child renames.
+	renamedEvolvedBatch *[]SchemaEvolutionTarget
 
 	// resourceExecutedLocally distinguishes a planned remote scope that fell
 	// back to MergeRun from a scope that was actually dispatched. It is
@@ -257,6 +264,11 @@ type Scope struct {
 	// buildFailed is set by MergeRun when a join build of the scope failed, or
 	// one below a pre-scope that it reads.
 	buildFailed bool
+
+	// Immutable per-compilation / per-parallel-derivation flags for recursive
+	// producer isolation and single-stream FIFO prefix preservation.
+	recursiveProducer           *recursiveGroup
+	preserveParentPrefixOnError bool
 
 	RemoteReceivRegInfos []RemoteReceivRegInfo
 }
@@ -307,6 +319,11 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
+	// Consumer decisions for this compilation only. The cached query retains
+	// its null-aware facts even while physical operators are being built.
+	nullAwarePlain map[*plan.Node]struct{}
+	// nullAwareLimit: see NullAwareSessionLimit.
+	nullAwareLimit nullAwareLimit
 	// Unprepared source metadata owners, never scheduled or run.
 	dependentSourceScopes []*Scope
 	scopes                []*Scope
@@ -315,6 +332,7 @@ type Compile struct {
 	// Non-owning producer regions: true marks an independent auxiliary job;
 	// false marks its result owner for original-error arbitration.
 	auxiliaryProductScopes map[*Scope]bool
+	recursiveRetirement    *recursiveRetirementState
 	// siriusRead is the single terminal owner for a hinted offload. It remains
 	// nil for every native statement.
 	siriusRead *siriusReadOwner
@@ -456,6 +474,9 @@ type Compile struct {
 	// Protect both the registry and its mutable executors for the whole operation.
 	filterExprMu   sync.Mutex
 	filterExprExes []colexec.ExpressionExecutor
+	// recursivePaginationShare is execution-local memo state for a recursive
+	// CTE's volatile OFFSET and its non-feedback result consumer.
+	recursivePaginationShare *colexec.PaginationExpressionShare
 
 	// compiledLocalRuntimeFilterNodes records SINGLE nodes with current-CN
 	// runtime-filter producers which were actually visited by compilePlanScope.
@@ -500,6 +521,13 @@ type Compile struct {
 
 	// ncpu set as system.GoRoutines() while NewCompile, instead of global static value.
 	ncpu int
+	// queryNCPU is an execution-local budget. ncpu remains the immutable
+	// physical CN capacity used for placement and identity metadata.
+	queryNCPU           int32
+	adaptiveMarker      *moruntime.QueryConcurrencyMarker
+	dopReleased         atomic.Bool
+	adaptiveWrappedCtx  context.Context
+	adaptivePreviousTop context.Context
 
 	adjustTableExtraFunc     func(*api.SchemaExtra) error
 	disableDropAutoIncrement bool

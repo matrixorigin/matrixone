@@ -68,10 +68,7 @@ func TestGroupingSetStatsIgnoreInactiveKeys(t *testing.T) {
 }
 
 func groupHashKeyTestCol(tag, pos int32) *pbplan.Expr {
-	return &pbplan.Expr{
-		Typ:  pbplan.Type{Id: int32(types.T_int64)},
-		Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{RelPos: tag, ColPos: pos}},
-	}
+	return GetColExpr(pbplan.Type{Id: int32(types.T_int64)}, tag, pos)
 }
 
 func groupHashKeyTestTable(pkName string, pkNames ...string) *pbplan.TableDef {
@@ -378,17 +375,11 @@ func TestAggPullupRequiresGroupingCompatiblePrimaryKey(t *testing.T) {
 				NodeId: 2, NodeType: pbplan.Node_TABLE_SCAN, BindingTags: []int32{30},
 				TableDef: rightTable, Stats: &pbplan.Stats{Outcnt: 1},
 			}
-			joinCondition := &pbplan.Expr{
-				Typ: pbplan.Type{Id: int32(types.T_bool), NotNullable: true},
-				Expr: &pbplan.Expr_F{F: &pbplan.Function{
-					Func: getFunctionObjRef(
-						function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-					Args: []*pbplan.Expr{
-						GetColExpr(leftType, 20, 0),
-						GetColExpr(test.typ, 30, test.rightJoinPos),
-					},
-				}},
-			}
+			joinCondition := pbplan.NewFunctionExpr(pbplan.Type{Id: int32(types.T_bool), NotNullable: true}, getFunctionObjRef(
+				function.EncodeOverloadID(int32(function.EQUAL), 0), "="), []*pbplan.Expr{
+				GetColExpr(leftType, 20, 0),
+				GetColExpr(test.typ, 30, test.rightJoinPos),
+			})
 			join := &pbplan.Node{
 				NodeId: 3, NodeType: pbplan.Node_JOIN, JoinType: pbplan.Node_INNER,
 				Children: []int32{1, 2}, OnList: []*pbplan.Expr{joinCondition},
@@ -441,17 +432,11 @@ func TestAggPullupRequiresGroupOutputBijection(t *testing.T) {
 			}
 			joinConditions := make([]*pbplan.Expr, 2)
 			for i := range joinConditions {
-				joinConditions[i] = &pbplan.Expr{
-					Typ: pbplan.Type{Id: int32(types.T_bool), NotNullable: true},
-					Expr: &pbplan.Expr_F{F: &pbplan.Function{
-						Func: getFunctionObjRef(
-							function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-						Args: []*pbplan.Expr{
-							GetColExpr(intType, 20, test.leftOutputByJoin[i]),
-							GetColExpr(intType, 30, int32(i)),
-						},
-					}},
-				}
+				joinConditions[i] = pbplan.NewFunctionExpr(pbplan.Type{Id: int32(types.T_bool), NotNullable: true}, getFunctionObjRef(
+					function.EncodeOverloadID(int32(function.EQUAL), 0), "="), []*pbplan.Expr{
+					GetColExpr(intType, 20, test.leftOutputByJoin[i]),
+					GetColExpr(intType, 30, int32(i)),
+				})
 			}
 			join := &pbplan.Node{
 				NodeId: 3, NodeType: pbplan.Node_JOIN, JoinType: pbplan.Node_INNER,
@@ -530,17 +515,11 @@ func TestAggPullupRequiresTypeMetadataToMatchReferencedColumns(t *testing.T) {
 				NodeId: 2, NodeType: pbplan.Node_TABLE_SCAN, BindingTags: []int32{30},
 				TableDef: rightTable, Stats: &pbplan.Stats{Outcnt: 1},
 			}
-			joinCondition := &pbplan.Expr{
-				Typ: pbplan.Type{Id: int32(types.T_bool), NotNullable: true},
-				Expr: &pbplan.Expr_F{F: &pbplan.Function{
-					Func: getFunctionObjRef(
-						function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-					Args: []*pbplan.Expr{
-						GetColExpr(intType, 20, 0),
-						GetColExpr(intType, 30, 0),
-					},
-				}},
-			}
+			joinCondition := pbplan.NewFunctionExpr(pbplan.Type{Id: int32(types.T_bool), NotNullable: true}, getFunctionObjRef(
+				function.EncodeOverloadID(int32(function.EQUAL), 0), "="), []*pbplan.Expr{
+				GetColExpr(intType, 20, 0),
+				GetColExpr(intType, 30, 0),
+			})
 			join := &pbplan.Node{
 				NodeId: 3, NodeType: pbplan.Node_JOIN, JoinType: pbplan.Node_INNER,
 				Children: []int32{1, 2}, OnList: []*pbplan.Expr{joinCondition},

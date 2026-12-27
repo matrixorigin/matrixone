@@ -29,20 +29,11 @@ func jsonDepthTypeSupported(typ types.Type) bool {
 		typ.Oid.IsMySQLString()
 }
 
-func jsonDepthInvalidType(proc *process.Process) error {
-	ctx := context.Background()
+func jsonDepthContext(proc *process.Process) context.Context {
 	if proc != nil && proc.Ctx != nil {
-		ctx = proc.Ctx
+		return proc.Ctx
 	}
-	return moerr.NewInvalidTypeForJSON(ctx, 1, "json_depth")
-}
-
-func jsonDepthInvalidBinary(proc *process.Process) error {
-	ctx := context.Background()
-	if proc != nil && proc.Ctx != nil {
-		ctx = proc.Ctx
-	}
-	return moerr.NewInvalidJSONCharset(ctx, "binary")
+	return context.Background()
 }
 
 func jsonDepthCheckFn(_ []overload, inputs []types.Type) checkResult {
@@ -83,10 +74,10 @@ func jsonDepthCheckPreparedInput(
 		}
 
 		if isBinaryStringVector(input, inputIsBin) {
-			return jsonDepthInvalidBinary(proc)
+			return moerr.NewInvalidJSONCharset(jsonDepthContext(proc), "binary")
 		}
 		if !jsonDepthTypeSupported(*input.GetType()) {
-			return jsonDepthInvalidType(proc)
+			return moerr.NewInvalidTypeForJSONParam(jsonDepthContext(proc), 1, "json_depth")
 		}
 	}
 	return nil
@@ -138,7 +129,10 @@ func JsonDepth(
 			if bytejson.IsJSONDocumentDepthError(err) {
 				return 0, err
 			}
-			return 0, jsonStorageInvalidArg(proc, "json_depth")
+			if ivecs[0].GetType().Oid == types.T_json {
+				return 0, jsonStorageInvalidArg(proc, "json_depth")
+			}
+			return 0, moerr.NewInvalidJSONTextInParam(jsonDepthContext(proc), 1, "json_depth")
 		}
 		valueDepth, err := document.DepthWithCheck(checkCancelled)
 		if err != nil {

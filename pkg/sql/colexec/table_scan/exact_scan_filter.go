@@ -16,6 +16,7 @@ package table_scan
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -28,20 +29,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+func isBetween(e *pb.Expr) bool {
+	call := e.GetF()
+	if call == nil || call.Func == nil {
+		return false
+	}
+	fid, _ := function.DecodeOverloadID(call.Func.Obj)
+	return fid == function.BETWEEN && call.Func.ObjName == "between"
+}
+
 func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.ExactScanFilter {
 	if len(exprs) == 0 {
 		return nil
-	}
-	if len(exprs) == 1 && exprs[0] != nil {
-		if call := exprs[0].GetF(); call != nil && call.Func != nil {
-			fid, _ := function.DecodeOverloadID(call.Func.Obj)
-			if fid == function.BETWEEN && call.Func.ObjName == "between" {
-				// A lone BETWEEN already has one fused native value pass.
-				// Keep that path rather than adding selection/gather work;
-				// compound filters can amortize cached exact materialization.
-				return nil
-			}
-		}
 	}
 	var predicates []objectio.ExactScanPredicate
 	var add func(*pb.Expr) bool
@@ -273,12 +272,25 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	tableScan.ctr.domainOnlyReader = false
 	tableScan.closeExactScan()
 	var program *objectio.ExactScanFilter
+	selectable := tableScan.OutputAllocation != nil && !tableScan.ctr.padCharToFullLength
+	// Only this filter's ordinary read tests all bounds in one pass too, so it
+	// stays the better one for blocks with deleted rows.
+	oneBetween := len(tableScan.FilterExprs) == 1 && isBetween(tableScan.FilterExprs[0])
 	// The exact loader reads every column before it filters; a scan that
 	// defers wide columns (TEXT, BLOB, JSON, wide VARCHAR) keeps its deferred
 	// schedule, which reads them only for blocks with surviving rows.
 	if len(tableScan.RuntimeFilterExprs) == 0 && !tableScan.ctr.padCharToFullLength &&
-		len(tableScan.ctr.lateColumns) == 0 {
+		len(tableScan.ctr.lateColumns) == 0 &&
+		(!oneBetween || selectable && len(tableScan.Attrs) == len(tableScan.Types)) {
 		program = compileExactScanFilter(tableScan.FilterExprs, tableScan.Types)
+	}
+	if program != nil && oneBetween && slices.ContainsFunc(tableScan.Types, func(typ pb.Type) bool {
+		return types.T(typ.Id).ToType().IsVarlen()
+	}) {
+		// The ordinary read tests both bounds in one pass too, and strings
+		// take most of its time and memory. Leave the reading and copying to
+		// it, so that both stay as they are, and only select the rows here.
+		tableScan.ctr.between, program = objectio.NewExactScanState(program), nil
 	}
 	if program != nil && len(tableScan.ctr.earlyColumns) == 0 {
 		tableScan.ctr.earlyColumns = make([]int, len(tableScan.Types))
@@ -290,7 +302,6 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	// or a selection callback; an Apply-only request must leave late columns.
 	// PAD_CHAR_TO_FULL_LENGTH pads before filtering, so it gets neither and
 	// stays on the eager path, which pads and filters the whole batch.
-	selectable := tableScan.OutputAllocation != nil && !tableScan.ctr.padCharToFullLength
 	if len(tableScan.ctr.earlyColumns) == 0 && selectable && len(tableScan.ctr.allFilterExecutors) > 0 &&
 		len(tableScan.Attrs) == len(tableScan.Types) {
 		// Keep the eager path's all-column schedule. Scoped filtering may
@@ -305,6 +316,7 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 		return
 	}
 	tableScan.ctr.readerFilter = tableScan.newReaderFilter(proc, tableScan.OutputAllocation, program)
+	tableScan.ctr.readerFilter.ExactWholeBlocks = oneBetween
 	if selectable {
 		tableScan.setReaderSelect(proc)
 	}
@@ -354,4 +366,6 @@ func (tableScan *TableScan) closeExactScan() {
 	}
 	tableScan.ctr.parkedExact.Close()
 	tableScan.ctr.parkedExact = nil
+	tableScan.ctr.between.Close()
+	tableScan.ctr.between = nil
 }

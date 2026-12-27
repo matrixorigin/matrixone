@@ -72,6 +72,7 @@ func newAccountDropTest(t *testing.T) (context.Context, *Session, *accountDropTe
 	bh.sql2result[getSubsSql+" and sub_account_id = 1"] = newMrsForSqlForGetSubs(nil)
 	bh.sql2result["show databases;"] = newMrsForSqlForShowDatabases([][]interface{}{{"db1"}})
 	bh.sql2result["show tables from mo_catalog;"] = newMrsForShowTables(nil)
+	bh.sql2result[getSqlForAccountRecoveryObjects(1)] = newMrsForRestoreStringRows([]string{"1"}, nil)
 	registerEmptyBranchMetadataResult(bh.sql2result)
 	return ctx, ses, bh, check
 }
@@ -209,4 +210,24 @@ func TestDropAccountRetryCancellation(t *testing.T) {
 		require.ErrorIs(t, doDropAccount(ctx, bh, ses, &dropAccount{Name: "acc"}), context.Canceled)
 		require.Equal(t, 1, begins)
 	})
+}
+
+func TestDropAccountRecoveryGuard(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("recovery catalog unavailable")} {
+		ctx, ses, bh, check := newAccountDropTest(t)
+		query := getSqlForAccountRecoveryObjects(1)
+		bh.sql2result[query] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
+		bh.sql2err[query] = failure
+		err := doDropAccount(ctx, bh, ses, &dropAccount{Name: "acc", IfExists: true})
+		if failure == nil {
+			require.ErrorContains(t, err, "drop account-level snapshots and PITR policies first")
+		} else {
+			require.ErrorIs(t, err, failure)
+		}
+		i := slices.Index(bh.executedSQLs, check)
+		require.GreaterOrEqual(t, i, 0)
+		require.Equal(t, []string{query, "rollback;"}, bh.executedSQLs[i+1:])
+		require.Equal(t, uint32(0), bh.executionAccountIDs[i+1])
+		require.Empty(t, ses.rm.accountRoutine.deepCopyKillQueue())
+	}
 }

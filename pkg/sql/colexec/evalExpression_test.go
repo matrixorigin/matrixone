@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -35,26 +36,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// bindTestFunction builds a typed test plan through the production registry.
-// It owns no executor state and does not calculate expected results.
 func bindTestFunction(t testing.TB, proc *process.Process, name string, args ...*plan.Expr) *plan.Expr {
 	t.Helper()
-	argTypes := make([]types.Type, len(args))
-	var err error
-	for i, arg := range args {
-		argTypes[i], err = types.TypeFromPlan(arg.Typ)
-		require.NoError(t, err)
-		argTypes[i].SetNotNull(arg.Typ.NotNullable)
-	}
-	resolved, err := function.GetFunctionByName(proc.Ctx, name, argTypes)
-	require.NoError(t, err)
-	typ := resolved.GetReturnType()
-	planType := typ.PlanType()
-	planType.NotNullable = typ.GetNotNull()
-	return &plan.Expr{
-		Typ:  planType,
-		Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: resolved.GetEncodedOverloadID(), ObjName: name}, Args: args}},
-	}
+	// Executor tests supply physical operands, including deliberately
+	// uncoerced inputs for decimal errors and lazy evaluation.
+	expr, _ := testexpr.Resolve(t, proc.Ctx, name, args...)
+	return expr
 }
 
 // bindTestCast retains the requested registered identity, including private casts.
@@ -414,17 +401,11 @@ func TestConstantExpressionMaterialization(t *testing.T) {
 			func(t *testing.T, v *vector.Vector, i int) {
 				require.Equal(t, types.Decimal64(0xfffffffffffffff1), vector.GetFixedAtNoTypeCheck[types.Decimal64](v, i))
 			}},
-		{"int64_literal", &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: -42}}},
-		}, types.Type{Oid: types.T_int64, Size: 8}, 1, false,
+		{"int64_literal", plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: -42}}), types.Type{Oid: types.T_int64, Size: 8}, 1, false,
 			func(t *testing.T, v *vector.Vector, i int) {
 				require.Equal(t, int64(-42), vector.GetFixedAtNoTypeCheck[int64](v, i))
 			}},
-		{"year_literal", &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_year)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 2026}}},
-		}, types.Type{Oid: types.T_year, Size: 2}, 1, false,
+		{"year_literal", plan.NewLiteralExpr(plan.Type{Id: int32(types.T_year)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 2026}}), types.Type{Oid: types.T_year, Size: 2}, 1, false,
 			func(t *testing.T, v *vector.Vector, i int) {
 				require.Equal(t, types.MoYear(2026), vector.GetFixedAtNoTypeCheck[types.MoYear](v, i))
 			}},
@@ -626,12 +607,10 @@ func TestLiteralMaterialization(t *testing.T) {
 		for _, scale := range []int32{-1, 0, 1, 2, 3, 4, 5, 6, 7} {
 			t.Run(fmt.Sprintf("scale_%d", scale), func(t *testing.T) {
 				checkExpressionStorageAfterCleanup(t, proc)
-				expr := &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_timestamp), Scale: scale, NotNullable: true},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Timestampval{
-						Timestampval: 1609459200000000,
-					}}},
-				}
+				expr := plan.NewLiteralExpr(
+					plan.Type{Id: int32(types.T_timestamp), Scale: scale, NotNullable: true},
+					&plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: 1609459200000000}},
+				)
 				executor, err := NewExpressionExecutor(proc, expr)
 				if executor != nil {
 					t.Cleanup(executor.Free)
@@ -691,16 +670,8 @@ func TestStringSourceConsumerTotality(t *testing.T) {
 	}
 	input.SetRowCount(len(sources))
 
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
-	literal := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "x"},
-		}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0, "")
+	literal := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "x"}})
 
 	castTo := func(targetType types.Type) *plan.Expr {
 		return bindTestFunction(t, proc, "cast", column, &plan.Expr{
@@ -852,10 +823,7 @@ func TestFlowControlBranchPreparation(t *testing.T) {
 		largeBatch := newConditionBatch([]bool{true, true, true})
 		smallBatch := newConditionBatch([]bool{false})
 
-		conditionExecutor, err := NewExpressionExecutor(proc, &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-			Typ:  plan.Type{Id: int32(types.T_bool), NotNullable: true},
-		})
+		conditionExecutor, err := NewExpressionExecutor(proc, plan.NewColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, 0, 0, ""))
 		require.NoError(t, err)
 		expr.SetParameter(0, conditionExecutor)
 		thenValue, err := vector.NewConstFixed(types.T_int64.ToType(), int64(11), 1, proc.Mp())
@@ -1440,21 +1408,16 @@ func TestFlowControlPreparedParamOnPartialSelection(t *testing.T) {
 	proc.SetPrepareParams(params)
 	defer proc.SetPrepareParams(nil)
 
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, 0, 0, "")
 	parameter := &plan.Expr{
 		Typ:  plan.Type{Id: int32(types.T_text)},
 		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
 	}
 	stringConst := func(value string) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_varchar), NotNullable: true},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: value},
-			}},
-		}
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar), NotNullable: true},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: value}},
+		)
 	}
 
 	input := testutil.NewBatchWithVectors([]*vector.Vector{
@@ -1507,10 +1470,7 @@ func TestFlowControlPreparedParamOnPartialSelection(t *testing.T) {
 		})
 	}
 
-	maskedBranchColumn := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+	maskedBranchColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 1, "")
 	maskedBranchInput := testutil.NewBatchWithVectors([]*vector.Vector{
 		testutil.NewVector(2, types.T_bool.ToType(), proc.Mp(), false, []bool{true, false}),
 		testutil.MakeVarcharVector([]string{"", "outside-selection"}, []uint64{0}, proc.Mp()),
@@ -1531,10 +1491,7 @@ func TestFlowControlPreparedParamOnPartialSelection(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, maskedResult.Length())
 
-	coalesceColumn := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+	coalesceColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 1, "")
 	coalesceInput := testutil.NewBatchWithVectors([]*vector.Vector{
 		testutil.NewVector(2, types.T_bool.ToType(), proc.Mp(), false, []bool{true, true}),
 		testutil.MakeVarcharVector([]string{"", "ordinary"}, []uint64{0}, proc.Mp()),
@@ -2089,10 +2046,7 @@ func TestColumnExpressionLifecycle(t *testing.T) {
 		bat.Vecs[2] = testutil.MakeInt32Vector([]int32{17, -3, 0, 42, 8, 99, -11, 5, 2, 31}, nil, proc.Mp())
 		bat.Vecs[3] = testutil.MakeInt64Vector([]int64{11, 12, 13, 14, 15, 16, 17, 18, 19, 20}, nil, proc.Mp())
 		bat.SetRowCount(10)
-		executor, err := NewExpressionExecutor(proc, &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 2}},
-			Typ:  plan.Type{Id: int32(types.T_int32), NotNullable: true},
-		})
+		executor, err := NewExpressionExecutor(proc, plan.NewColExpr(plan.Type{Id: int32(types.T_int32), NotNullable: true}, 0, 2, ""))
 		if executor != nil {
 			t.Cleanup(func() {
 				if executor != nil {
@@ -2133,10 +2087,7 @@ func TestColumnExpressionLifecycle(t *testing.T) {
 		t.Cleanup(func() { input.Clean(proc.Mp()) })
 		input.Vecs[0] = vector.NewConstNull(types.T_int32.ToType(), 3, proc.Mp())
 		input.SetRowCount(3)
-		executor, err := NewExpressionExecutor(proc, &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-			Typ:  plan.Type{Id: int32(types.T_int32)},
-		})
+		executor, err := NewExpressionExecutor(proc, plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""))
 		if executor != nil {
 			t.Cleanup(func() {
 				if executor != nil {
@@ -2193,10 +2144,7 @@ func TestColumnExpressionLifecycle(t *testing.T) {
 		t.Cleanup(func() { bat.Clean(proc.Mp()) })
 		bat.Vecs[0] = testutil.MakeInt32Vector([]int32{5, -7, 0, 19, 42}, nil, proc.Mp())
 		bat.SetRowCount(5)
-		executor, err := NewExpressionExecutor(proc, &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 2, ColPos: 0}},
-			Typ:  plan.Type{Id: int32(types.T_int32), NotNullable: true},
-		})
+		executor, err := NewExpressionExecutor(proc, plan.NewColExpr(plan.Type{Id: int32(types.T_int32), NotNullable: true}, 2, 0, ""))
 		if executor != nil {
 			t.Cleanup(executor.Free)
 		}
@@ -2381,20 +2329,16 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 	proc := testutil.NewProcess(t, testutil.WithFileService(nil))
 
 	stringConst := func(value string) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_varchar), NotNullable: true},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: value},
-			}},
-		}
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar), NotNullable: true},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: value}},
+		)
 	}
 	uint8Const := func(value uint8) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_uint8), NotNullable: true},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_U8Val{U8Val: uint32(value)},
-			}},
-		}
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_uint8), NotNullable: true},
+			&plan.Literal{Value: &plan.Literal_U8Val{U8Val: uint32(value)}},
+		)
 	}
 
 	invalidCast := func() *plan.Expr {
@@ -2459,10 +2403,7 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 	})
 
 	t.Run("coalesce evaluates remaining argument", func(t *testing.T) {
-		nullInt64 := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		nullInt64 := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: true})
 		expr := bindTestFunction(t, proc, "coalesce", nullInt64, invalidCast())
 		executor, err := NewExpressionExecutor(proc, expr)
 		require.NoError(t, err)
@@ -2488,10 +2429,7 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 	})
 
 	column := func(pos int32, typ types.Type) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, 0, pos, "")
 	}
 	castTo := func(source *plan.Expr, typ types.Type) *plan.Expr {
 		target := &plan.Expr{
@@ -2504,10 +2442,7 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 		return castTo(source, types.T_int64.ToType())
 	}
 	typedNull := func(typ types.Type) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, &plan.Literal{Isnull: true})
 	}
 
 	t.Run("case null else selection and reuse", func(t *testing.T) {
@@ -3299,17 +3234,11 @@ func BenchmarkConstantFlowControlExpression(b *testing.B) {
 		types.T_int64.ToType(),
 	})
 	require.NoError(b, err)
-	expr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "if"},
-			Args: []*plan.Expr{
-				makePlan2BoolConstExprWithType(true),
-				makePlan2Int64ConstExprWithType(7),
-				makePlan2Int64ConstExprWithType(9),
-			},
-		}},
-	}
+	expr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int64)}, &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "if"}, []*plan.Expr{
+		makePlan2BoolConstExprWithType(true),
+		makePlan2Int64ConstExprWithType(7),
+		makePlan2Int64ConstExprWithType(9),
+	})
 	executor, err := NewExpressionExecutor(proc, expr)
 	require.NoError(b, err)
 	defer executor.Free()
@@ -4026,13 +3955,11 @@ func TestRegisteredXorSelectionAndFolding(t *testing.T) {
 	require.Equal(t, types.T_bool.ToType(), resolved.GetReturnType())
 	left := &plan.Expr{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
 	right := &plan.Expr{Typ: left.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
-	expr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: resolved.GetEncodedOverloadID(), ObjName: "xor"},
-			Args: []*plan.Expr{left, right},
-		}},
-	}
+	expr := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: resolved.GetEncodedOverloadID(), ObjName: "xor"},
+		[]*plan.Expr{left, right},
+	)
 	t.Run("selected rows and reuse", func(t *testing.T) {
 		executor, err := NewExpressionExecutor(proc, expr)
 		require.NoError(t, err)

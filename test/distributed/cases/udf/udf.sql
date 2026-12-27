@@ -45,6 +45,51 @@ create function udf_lookup(p_id int) returns int language sql as 'select v from 
 select udf_lookup(2) as lookup_2;
 select id, udf_lookup(id) as lookup_v from udf_lookup_base order by id;
 select id from udf_lookup_base where udf_lookup(id) >= 15 order by id;
+drop function if exists udf_keep_second(int, int);
+drop function if exists udf_lookup_const(int);
+create function udf_keep_second(x int, y int) returns int language sql as '$2';
+create function udf_lookup_const(x int) returns int language sql as 'select v from udf_lookup_base where id = 1';
+-- @regex("Subquery returns more than 1 row", true)
+select udf_keep_second((select v from udf_lookup_base), 7);
+-- @regex("Subquery returns more than 1 row", true)
+select udf_lookup_const((select v from udf_lookup_base));
+select udf_keep_second((select v from udf_lookup_base where id = 0), 7) as empty_arg, udf_lookup_const(null) as null_arg;
+select exists(select udf_keep_second((select v from udf_lookup_base), 7) from udf_lookup_base) as has_rows;
+select exists(select udf_lookup_const((select v from udf_lookup_base)) from udf_lookup_base where id = 0) as no_rows;
+select if(id < 0, udf_keep_second((select v from udf_lookup_base), 7), id) as branch_value from udf_lookup_base where id <= 2 order by id;
+-- @regex("Subquery returns more than 1 row", true)
+select if(id = 1, udf_keep_second((select v from udf_lookup_base), 7), id) from udf_lookup_base;
+-- @metacmp(true)
+select iff(id < 0, udf_keep_second((select v from udf_lookup_base), 7), id) as branch_value from udf_lookup_base where id <= 2 order by id;
+-- @regex("Subquery returns more than 1 row", true)
+select iff(id = 1, udf_keep_second((select v from udf_lookup_base), 7), id) from udf_lookup_base;
+-- Conditional expressions within an omitted argument have their own demand boundary.
+-- @metacmp(true)
+select udf_keep_second(if(id < 0, (select v from udf_lookup_base), id), id) as nested_if,
+       udf_keep_second(iff(id < 0, (select v from udf_lookup_base), id), id) as nested_iff,
+       udf_keep_second(case when id < 0 then (select v from udf_lookup_base) else id end, id) as nested_case,
+       udf_keep_second(if(id = 1, (select v from udf_lookup_base where id = 0), id), id) as nested_empty,
+       udf_keep_second(ifnull(v, (select v from udf_lookup_base)), id) as nested_ifnull
+from udf_lookup_base where id <= 2 order by id;
+-- @regex("Subquery returns more than 1 row", true)
+select udf_keep_second(if(id = 1, (select v from udf_lookup_base), id), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+select udf_keep_second(iff(id = 1, (select v from udf_lookup_base), id), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+select udf_keep_second(case when id = 1 then (select v from udf_lookup_base) else id end, id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+select udf_keep_second(ifnull(v, (select v from udf_lookup_base)), id) from udf_lookup_base;
+drop sequence if exists udf_arg_seq;
+create sequence udf_arg_seq start with 1;
+select udf_keep_second(nextval('udf_arg_seq'), id) as kept from udf_lookup_base where id <= 2 order by id;
+select exists(select udf_keep_second(nextval('udf_arg_seq'), 7) from udf_lookup_base) as skipped;
+select nextval('udf_arg_seq') as after_calls;
+-- The lowered IFNULL condition and result share the first scalar argument.
+select udf_keep_second(ifnull((select nextval('udf_arg_seq')), 0), 7) as kept_once;
+select nextval('udf_arg_seq') as after_ifnull;
+drop sequence udf_arg_seq;
+drop function udf_keep_second(int, int);
+drop function udf_lookup_const(int);
 drop function udf_lookup(int);
 drop table udf_lookup_base;
 

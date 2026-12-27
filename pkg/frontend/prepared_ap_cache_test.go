@@ -48,7 +48,7 @@ func TestPreparedRuntimeAPCacheReusesPlanNotTopology(t *testing.T) {
 			prepared.ParamTypes = []byte{byte(defines.MYSQL_TYPE_LONGLONG), 0}
 			_, runtimePlan, _, _, _, err := initExecuteStmtParam(ec, ses, cw, nil, prepared.Name)
 			require.NoError(t, err)
-			require.Same(t, runtimePlan, cw.runtimeCachePlan)
+			require.Same(t, runtimePlan, cw.pendingRuntime.plan)
 			// Select real AP compilation without a large data fixture or global
 			// force-multi-CN injection that could affect unrelated tests.
 			for _, node := range runtimePlan.GetQuery().Nodes {
@@ -59,8 +59,7 @@ func TestPreparedRuntimeAPCacheReusesPlanNotTopology(t *testing.T) {
 			cw.proc.Base.TxnOperator = op
 			oldTP := compile.NewCompile("", "", prepared.Sql, "", "", nil,
 				cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-			prepared.installRuntimeSpecializationCache("previous-category",
-				prepared.PreparePlan.GetDcl().GetPrepare().Plan, oldTP, nil, nil, nil)
+			prepared.installRuntimeSpecializationCache(preparedSpecialization{key: "previous-category", plan: prepared.PreparePlan.GetDcl().GetPrepare().Plan}, oldTP)
 			newCompiler := func() (*compile.Compile, func()) {
 				c := compile.NewCompile("ingress:6001", "", prepared.Sql, "", "",
 					&successfulSchedulingPreviewEngine{}, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
@@ -84,9 +83,9 @@ func TestPreparedRuntimeAPCacheReusesPlanNotTopology(t *testing.T) {
 			require.Len(t, cw.runtimeCacheRetiredCompiles, 1)
 			require.Same(t, oldTP, cw.runtimeCacheRetiredCompiles[0].compile)
 			require.Same(t, board, cw.proc.GetMessageBoard(), "retiring TP must not clear the running AP generation")
-			require.Nil(t, prepared.runtimeCompile, "AP physical state must remain statement-owned")
-			require.Same(t, runtimePlan, prepared.runtimePlan)
-			key := prepared.runtimeSpecializationKey
+			require.Nil(t, prepared.runtime.compile, "AP physical state must remain statement-owned")
+			require.Same(t, runtimePlan, prepared.runtime.plan)
+			key := prepared.runtime.key
 			require.NotEmpty(t, key)
 			// Release through the ordinary statement owner. A cached prepare
 			// compile would ignore Release and retain this process state.
@@ -95,16 +94,16 @@ func TestPreparedRuntimeAPCacheReusesPlanNotTopology(t *testing.T) {
 			require.Nil(t, cw.proc.GetMessageBoard())
 
 			// A prepare-time TP cache must not override a plan-only AP hit.
-			prepared.compile = compile.NewCompile("", "", prepared.Sql, "", "", nil,
+			prepared.compiles.first = compile.NewCompile("", "", prepared.Sql, "", "", nil,
 				cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-			prepared.compile.SetIsPrepare(true)
+			prepared.compiles.first.SetIsPrepare(true)
 			for _, writable := range []bool{false, true} {
 				op.wp.readonly = !writable
 				retained, nextPlan, _, _, _, err := initExecuteStmtParam(ec, ses, cw, nil, prepared.Name)
 				require.NoError(t, err)
 				require.Nil(t, retained, "each AP execution must schedule again, writable=%v", writable)
 				require.Same(t, runtimePlan, nextPlan, "the type-specialization cache must still hit")
-				require.Nil(t, cw.runtimeCachePlan, "a hit must not specialize or publish another category")
+				require.Nil(t, cw.pendingRuntime.plan, "a hit must not specialize or publish another category")
 				require.Same(t, prepared.params, cw.proc.GetPrepareParams())
 				next, releaseNext := newCompiler()
 				err = next.Compile(ec.reqCtx, nextPlan, nil)
@@ -115,8 +114,8 @@ func TestPreparedRuntimeAPCacheReusesPlanNotTopology(t *testing.T) {
 					require.NoError(t, err)
 				}
 				releaseNext()
-				require.Equal(t, key, prepared.runtimeSpecializationKey)
-				require.Same(t, runtimePlan, prepared.runtimePlan, "compile failure must not destroy the valid logical cache")
+				require.Equal(t, key, prepared.runtime.key)
+				require.Same(t, runtimePlan, prepared.runtime.plan, "compile failure must not destroy the valid logical cache")
 			}
 		})
 	}

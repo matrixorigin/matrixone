@@ -286,17 +286,12 @@ func TestAESCBCInvalidIVInNullRowIsIgnored(t *testing.T) {
 	wantCiphertext, err := encryptCBC([]byte(plain), aesKey, []byte(validIV))
 	require.NoError(t, err)
 
-	caseData := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"masked row", plain}, []bool{true, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{key, key}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"short", validIV}, nil),
-		},
-		NewFunctionTestResult(types.T_blob.ToType(), false,
-			[]string{"", string(wantCiphertext)}, []bool{true, false}),
-		AESEncrypt)
-	ok, info := caseData.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, AESEncrypt,
+		NewFunctionTestResult(types.T_blob.ToType(), false, []string{"", string(wantCiphertext)}, []bool{true, false}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"masked row", plain}, []bool{true, false}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{key, key}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"short", validIV}, nil),
+	)
 }
 
 func TestGenerateAESKeyEdgeCases(t *testing.T) {

@@ -395,14 +395,23 @@ func (w *objectWriterV1) GetMaxSeqnum() uint16 {
 }
 
 func (w *objectWriterV1) Write(batch *batch.Batch) (BlockObject, error) {
-	if col := len(w.seqnums.Seqs); col == 0 {
-		w.seqnums.InitWithColCnt(len(batch.Vecs))
+	w.Lock()
+	defer w.Unlock()
+
+	// A rejected first block must not fix the schema of an untyped writer.
+	seqnums := w.seqnums
+	if col := len(seqnums.Seqs); col == 0 {
+		seqnums = &Seqnums{}
+		seqnums.InitWithColCnt(len(batch.Vecs))
 	} else if col != len(batch.Vecs) {
 		panic(fmt.Sprintf("Unmatched Write Batch, expect %d, get %d", col, len(batch.Vecs)))
 	}
-	block := NewBlock(w.seqnums)
-	if _, err := w.AddBlock(block, batch, w.seqnums); err != nil {
+	block := NewBlock(seqnums)
+	if _, err := w.addBlock(&w.blocks[SchemaData], block, batch, seqnums, w.dictColumns); err != nil {
 		return nil, err
+	}
+	if seqnums != w.seqnums {
+		w.seqnums = seqnums
 	}
 	return block, nil
 }
@@ -416,7 +425,10 @@ func (w *objectWriterV1) WriteSubBlock(batch *batch.Batch, dataType DataMetaType
 	denseSeqnums.InitWithColCnt(len(batch.Vecs))
 	block := NewBlock(denseSeqnums)
 	size, err := w.AddSubBlock(block, batch, denseSeqnums, dataType)
-	return block, size, err
+	if err != nil {
+		return nil, 0, err
+	}
+	return block, size, nil
 }
 
 func (w *objectWriterV1) WriteWithoutSeqnum(batch *batch.Batch) (BlockObject, error) {
@@ -914,14 +926,36 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 			return 0, moerr.NewNotSupportedNoCtxf("object column %d has unresolved ANY type", i)
 		}
 	}
-	// CHANGE ME
-	// block.BlockHeader()return w.WriteWithCompress(offset, buf.Bytes()).SetBlockID(w.lastId)
+	// Only a committed block may consume arena space or affect writer
+	// accounting. A later column can fail after earlier columns have already
+	// serialized and compressed successfully.
+	committed := false
+	if a := w.arena; a != nil {
+		usedOffset, totalRequested, serialPeak := a.usedOffset, a.totalRequested, a.serialPeak
+		serialCap, compressLen := a.serialBuf.Cap(), len(a.compressBuf)
+		defer func() {
+			if committed {
+				return
+			}
+			// Release a serialization buffer grown only by this rejected
+			// attempt. Keep an existing buffer for the next write.
+			a.resetSerialBuf(a.serialBuf.Cap() > serialCap)
+			a.usedOffset = usedOffset
+			a.totalRequested = totalRequested
+			a.serialPeak = serialPeak
+			if len(a.compressBuf) > compressLen {
+				arenaMPool.Free(a.compressBuf)
+				a.compressBuf = nil
+			}
+		}()
+	}
 	blockMeta.BlockHeader().SetSequence(uint16(w.lastId))
 
 	block := blockData{meta: blockMeta, seqnums: seqnums}
 	var data []byte
 	var rows int
 	var size int
+	var blockOriginSize uint32
 	var chunkedPolicyChecked bool
 	var chunkedColumnAllowed bool
 	// dictVec is the current column dictionary-coded, until it is marshaled.
@@ -1034,11 +1068,13 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setLocation(ext)
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setDataType(uint8(vec.GetType().Oid))
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).SetNullCnt(uint32(vec.GetNulls().Count()))
-		w.originSize += originSize
+		blockOriginSize += originSize
 	}
 	blockMeta.BlockHeader().SetRows(uint32(rows))
 	*blocks = append(*blocks, block)
+	w.originSize += blockOriginSize
 	w.lastId++
+	committed = true
 	return size, nil
 }
 
@@ -1055,13 +1091,19 @@ func (w *objectWriterV1) AddSubBlock(blockMeta BlockObject, bat *batch.Batch, se
 	if dataType < CkpMetaStart {
 		panic("invalid data type")
 	}
-	for i := int(CkpMetaStart); i <= int(CkpMetaEnd); i++ {
-		if len(w.blocks) <= i {
-			blocks := make([]blockData, 0)
-			w.blocks = append(w.blocks, blocks)
-		}
+	// WriteEnd derives the sub-schema count from len(w.blocks). Publish the
+	// extra slots only after the first sub-block is successfully written.
+	blocks := w.blocks
+	if len(blocks) <= int(CkpMetaEnd) {
+		blocks = make([][]blockData, int(CkpMetaEnd)+1)
+		copy(blocks, w.blocks)
 	}
-	return w.addBlock(&w.blocks[dataType], blockMeta, bat, seqnums, false)
+	size, err := w.addBlock(&blocks[dataType], blockMeta, bat, seqnums, false)
+	if err != nil {
+		return 0, err
+	}
+	w.blocks = blocks
+	return size, nil
 }
 
 func (w *objectWriterV1) GetBlock(id uint32) BlockObject {

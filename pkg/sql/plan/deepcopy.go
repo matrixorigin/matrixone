@@ -285,6 +285,7 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		UpdateColExprList:     DeepCopyExprList(ctx.UpdateColExprList),
 		UpdateRowChecks:       DeepCopyExprList(ctx.UpdateRowChecks),
 		CheckInsertFk:         ctx.CheckInsertFk,
+		CheckLabels:           ctx.CheckLabels,
 		OldColCaptureList:     slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast:    ctx.DedupBuildKeepLast,
 		UpdateCheckColIdxList: slices.Clone(ctx.UpdateCheckColIdxList),
@@ -367,6 +368,8 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		Children:            slices.Clone(node.Children),
 		JoinType:            node.JoinType,
 		MarkExistenceOnly:   node.MarkExistenceOnly,
+		NullAwareOuter:      node.NullAwareOuter,
+		NullAwareList:       node.NullAwareList,
 		StatementSharedCte:  node.StatementSharedCte,
 		InvocationSharedCte: node.InvocationSharedCte,
 		IsRightJoin:         node.IsRightJoin,
@@ -945,7 +948,7 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 			continue
 		}
 		copy := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: domain.SourceScanNodeId,
-			SourceColumnName: domain.SourceColumnName, KeyType: domain.KeyType, BuildRows: domain.BuildRows}
+			SourceColumnName: domain.SourceColumnName, KeyType: domain.KeyType, BuildRows: domain.BuildRows, KeyBitmap: domain.KeyBitmap}
 		if domain.Targets != nil {
 			copy.Targets = make([]*plan.LocalRuntimeFilterTarget, len(domain.Targets))
 		}

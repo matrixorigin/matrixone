@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/tidwall/btree"
 	"go.uber.org/zap"
@@ -824,21 +826,7 @@ func (iter *atomicBatchRowIter) Next() bool {
 
 func (iter *atomicBatchRowIter) Row(ctx context.Context, row []any) error {
 	batchRow := iter.iter.Item()
-	if iter.srcIdx != nil {
-		return extractProjectedRowFromEveryVector(
-			ctx,
-			batchRow.Src,
-			batchRow.Offset,
-			row,
-			iter.srcIdx,
-		)
-	}
-	return extractRowFromEveryVector(
-		ctx,
-		batchRow.Src,
-		batchRow.Offset,
-		row,
-	)
+	return changebatch.ReadRow(ctx, batchRow.Src, batchRow.Offset, row, iter.srcIdx)
 }
 
 func (iter *atomicBatchRowIter) Close() {
@@ -1021,6 +1009,38 @@ func CDCSourceNameMatches(name, pattern string, lowerCaseTableNames int64) bool 
 // scan.
 func CDCSourceNameNeedsCatalogSuperset(name string, lowerCaseTableNames int64) bool {
 	return lowerCaseTableNames == 2 && !utf8.ValidString(name)
+}
+
+// CoversSource reports whether this CDC source specification covers dbName.tableName
+// after applying the persisted SourceCaseMode and optional exclude regexp.
+func (pts *PatternTuples) CoversSource(dbName, tableName, excludePattern string) (bool, error) {
+	if pts == nil {
+		return false, nil
+	}
+	matched := false
+	for _, pt := range pts.Pts {
+		if pt == nil {
+			continue
+		}
+		if CDCSourceNameMatches(dbName, pt.Source.Database, pts.SourceCaseMode) &&
+			CDCSourceNameMatches(tableName, pt.Source.Table, pts.SourceCaseMode) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false, nil
+	}
+	if excludePattern != "" {
+		excluded, err := regexp.MatchString(excludePattern, dbName+"."+tableName)
+		if err != nil {
+			return false, err
+		}
+		if excluded {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (pts *PatternTuples) String() string {

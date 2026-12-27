@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -184,4 +185,62 @@ func TestLimitBinder_StarInLimit(t *testing.T) {
 	_, err := binder.BindExpr(&tree.UnqualifiedStar{}, 0, true)
 	require.Error(t, err)
 	require.True(t, strings.Contains(err.Error(), "unsupported expr in limit clause"))
+}
+
+func TestLimitBinder_NestedNextvalArgumentKeepsSequenceName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "direct", sql: "SELECT 1 LIMIT NEXTVAL('s')"},
+		{name: "nested_cast", sql: "SELECT 1 LIMIT CAST(NEXTVAL('s') AS SIGNED)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			astLimit := parseLimit(t, tc.sql)
+			expr, err := bindLimitExpr(t, astLimit.Count, false)
+			require.NoError(t, err)
+			require.Equal(t, int32(types.T_uint64), expr.Typ.Id)
+
+			var nextval *plan.Expr
+			_ = plan.VisitExprTree(expr, func(part *plan.Expr) error {
+				fn := part.GetF()
+				if fn != nil && fn.Func != nil {
+					id, _ := function.DecodeOverloadID(fn.Func.Obj)
+					if id == function.NEXTVAL {
+						nextval = part
+					}
+				}
+				return nil
+			})
+			require.NotNil(t, nextval)
+			require.Len(t, nextval.GetF().Args, 1)
+			name := nextval.GetF().Args[0].GetLit()
+			require.NotNil(t, name, "the sequence name must not be wrapped in a pagination cast")
+			require.Equal(t, "s", name.GetSval())
+		})
+	}
+}
+
+func TestLimitBinder_NestedNullAndNegativeControls(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		isOffset bool
+		want     string
+	}{
+		{name: "limit_null", sql: "SELECT 1 LIMIT CAST(NULL AS SIGNED)", want: "LIMIT cannot be NULL"},
+		{name: "offset_null", sql: "SELECT 1 LIMIT 1 OFFSET CAST(NULL AS SIGNED)", isOffset: true, want: "OFFSET cannot be NULL"},
+		{name: "limit_negative", sql: "SELECT 1 LIMIT CAST(-1 AS SIGNED)", want: "data out of range: data type uint64, value '-1'"},
+		{name: "offset_negative", sql: "SELECT 1 LIMIT 1 OFFSET CAST(-1 AS SIGNED)", isOffset: true, want: "data out of range: data type uint64, value '-1'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			astLimit := parseLimit(t, tc.sql)
+			astExpr := astLimit.Count
+			if tc.isOffset {
+				astExpr = astLimit.Offset
+			}
+			_, err := bindLimitExpr(t, astExpr, tc.isOffset)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }

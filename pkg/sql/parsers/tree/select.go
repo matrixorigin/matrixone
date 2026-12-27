@@ -769,8 +769,10 @@ func ValidateSelectIntoStatementRoot(stmt Statement) string {
 			}
 		}
 	case *Do:
-		if exprsHaveInto(node.Exprs) {
-			return MisplacedIntoClauseMessage
+		for _, item := range node.Exprs {
+			if exprHasNestedInto(item.Expr) {
+				return MisplacedIntoClauseMessage
+			}
 		}
 	case *CallStmt:
 		if exprsHaveInto(node.Args) {
@@ -1358,6 +1360,8 @@ func exprHasUserVariableInto(expr Expr) bool {
 		return exprHasUserVariableInto(node.Expr)
 	case *DefaultVal:
 		return exprHasUserVariableInto(node.Expr)
+	case *DefaultFunc:
+		return false
 	case *UpdateVal:
 		return false
 	case *SampleExpr:
@@ -1450,6 +1454,8 @@ func exprHasNestedInto(expr Expr) bool {
 		return exprHasNestedInto(node.Expr)
 	case *DefaultVal:
 		return exprHasNestedInto(node.Expr)
+	case *DefaultFunc:
+		return false
 	case *UpdateVal:
 		return false
 	case *SampleExpr:

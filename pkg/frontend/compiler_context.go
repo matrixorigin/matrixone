@@ -91,7 +91,10 @@ type TxnCompilerContext struct {
 	cachedBackExec BackgroundExec
 	// routineMemo keeps the routine reads of the statement being planned.
 	routineMemo *routineCatalogMemo
-	mu          sync.Mutex
+	// Only set during a synchronous prepared build. Admission reads on the
+	// executing wrapper must never relabel a retained plan.
+	preparedStats *planStatsDependencies
+	mu            sync.Mutex
 }
 
 // NewViewDescriptionCompilerContext returns an isolated mutable binder context
@@ -188,11 +191,14 @@ func (tcc *TxnCompilerContext) InitExecuteStmtParam(execPlan *plan.Execute) (*pl
 	if err != nil {
 		return nil, nil, err
 	}
+	// EXPLAIN consumes the bound plan without compiling it for this handle.
+	wrapper := tcc.tcw.(*TxnComputationWrapper)
+	defer wrapper.discardRuntimeCacheCandidate()
 	_, p, st, _, owned, err := initExecuteStmtParamInSession(
 		tcc.execCtx,
 		owner,
 		tcc.execCtx.ses,
-		tcc.tcw.(*TxnComputationWrapper),
+		wrapper,
 		execPlan,
 		"",
 	)
@@ -217,6 +223,33 @@ func (tcc *TxnCompilerContext) GetStatsCache() *plan2.StatsCache {
 	return tcc.execCtx.ses.GetStatsCache()
 }
 
+// RecordJoinDomain is called only after an exact-domain rewrite is accepted.
+// Capture the analyzed timestamp by value, never the cached domain bitmap.
+func (tcc *TxnCompilerContext) RecordJoinDomain(domain plan2.JoinDomainDependency) {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	if deps := tcc.preparedStats; deps != nil {
+		deps.domains = append(deps.domains, domain)
+	} else if wrapper, ok := tcc.tcw.(*TxnComputationWrapper); ok {
+		wrapper.statsDeps.domains = append(wrapper.statsDeps.domains, domain)
+	}
+}
+
+// PREPARE may run without an ordinary cached statement wrapper, or inside
+// another statement. Give each build its own dependencies and restore the
+// surrounding compiler scope even on failure.
+func (tcc *TxnCompilerContext) beginPreparedStats(versions *planStatsDependencies) func() {
+	tcc.mu.Lock()
+	previous := tcc.preparedStats
+	tcc.preparedStats = versions
+	tcc.mu.Unlock()
+	return func() {
+		tcc.mu.Lock()
+		tcc.preparedStats = previous
+		tcc.mu.Unlock()
+	}
+}
+
 func (tcc *TxnCompilerContext) getStatsCacheVersion(
 	key optimizerStatsTableKey,
 ) (*Session, *plan2.StatsCache, uint64) {
@@ -230,15 +263,25 @@ func (tcc *TxnCompilerContext) getStatsCacheForTableDefVersion(
 	tcc.mu.Lock()
 	feSes := tcc.execCtx.ses
 	txnWrapper, _ := tcc.tcw.(*TxnComputationWrapper)
+	preparedStats := tcc.preparedStats
 	tcc.mu.Unlock()
-	if ses, ok := feSes.(*Session); ok {
-		cache, version := ses.getStatsCacheForTableDefVersion(key, tableDefVersion)
-		if txnWrapper != nil {
-			txnWrapper.recordOptimizerStatsVersion(key, version)
+	ses, ok := feSes.(*Session)
+	if !ok {
+		// A procedure can publish a handle on its caller without owning a
+		// session stats cache. Record the same CN's version before storage I/O.
+		if preparedStats != nil {
+			preparedStats.record(key, currentOptimizerStatsVersion(feSes.GetService(), key))
 		}
-		return ses, cache, version
+		return nil, feSes.GetStatsCache(), 0
 	}
-	return nil, feSes.GetStatsCache(), 0
+	cache, version := ses.getStatsCacheForTableDefVersion(key, tableDefVersion)
+	if txnWrapper != nil {
+		txnWrapper.statsDeps.record(key, version)
+	}
+	if preparedStats != nil {
+		preparedStats.record(key, version)
+	}
+	return ses, cache, version
 }
 
 func InitTxnCompilerContext(db string) *TxnCompilerContext {
@@ -2030,7 +2073,7 @@ func pythonRevisionCatalogSQL(snapshot *plan2.Snapshot, functionID int64) string
 		where f.function_id = %d;`, userFunctionTable, revisionTable, functionID)
 }
 
-func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (varValue interface{}, err error) {
+func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 	stats := statistic.StatsInfoFromContext(tcc.execCtx.reqCtx)
 	start := time.Now()
 	defer func() {
@@ -2039,39 +2082,39 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 
 	ctx := tcc.execCtx.reqCtx
 
-	// Procedure locals share ordinary variable lookup, never the system namespace.
+	// The planner marks lexical references, including local EXECUTE USING arguments.
 	if !isSystemVar {
 		if val, ok := resolveStoredProcedureVariable(ctx, varName); ok {
 			return val, nil
 		}
 	}
 
+	session := tcc.GetSession()
 	if isSystemVar {
-		if isGlobalVar {
-			if varValue, err = tcc.GetSession().GetGlobalSysVar(varName); err != nil {
-				return
+		if !isGlobalVar {
+			if mode, ok := preparedSQLMode(ctx); ok && strings.EqualFold(varName, "sql_mode") {
+				return mode, nil
 			}
-		} else {
 			if value, ok := tcc.execCtx.diagnosticCountSnapshot(varName); ok {
 				return value, nil
 			}
-			if varValue, err = tcc.GetSession().GetSessionSysVar(varName); err != nil {
-				return
-			}
 		}
-	} else {
-		var udVar *UserDefinedVar
-		if udVar, err = tcc.GetSession().GetUserDefinedVar(varName); err != nil {
-			// MySQL creates user variables lazily.  Reading a variable that has
-			// not been assigned yet therefore evaluates to NULL rather than
-			// producing an unknown-variable error.
-			return nil, nil
+		if back, ok := session.(*backSession); ok {
+			return back.resolveSystemVariable(ctx, varName, isGlobalVar)
 		}
-
-		varValue = udVar.Value
+		if isGlobalVar {
+			return session.GetGlobalSysVar(varName)
+		}
+		return session.GetSessionSysVar(varName)
 	}
 
-	return
+	udVar, err := session.GetUserDefinedVar(varName)
+	if err != nil {
+		// MySQL creates user variables lazily. Reading an unassigned variable
+		// evaluates to NULL.
+		return nil, nil
+	}
+	return udVar.Value, nil
 }
 
 // ResolveVariableType returns the type fixed when a user variable was
@@ -2244,6 +2287,23 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 	return udVar.prepareParamKind(), nil
 }
 
+type doExplicitUserVarScopeKey struct{}
+
+func withDoExplicitUserVarScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, doExplicitUserVarScopeKey{}, true)
+}
+
+func isDoExplicitUserVarScope(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	scoped, _ := ctx.Value(doExplicitUserVarScopeKey{}).(bool)
+	return scoped
+}
+
 func resolveStoredProcedureVariable(ctx context.Context, varName string) (interface{}, bool) {
 	value, _, _, ok := resolveStoredProcedureVariableWithType(ctx, varName)
 	return value, ok
@@ -2252,19 +2312,26 @@ func resolveStoredProcedureVariable(ctx context.Context, varName string) (interf
 // resolveStoredProcedureVariableWithType resolves the value and its declared
 // type from the same lexical scope. A missing type in an inner scope must not
 // fall through to an outer declaration with the same name.
+// Inside DO expressions, only planner-marked bare identifiers resolve to
+// procedure locals so explicit @user variables read the session namespace;
+// outside DO, unmarked names keep the existing procedure lookup.
 func resolveStoredProcedureVariableWithType(
 	ctx context.Context, varName string,
 ) (value interface{}, declaredType plan.Type, hasDeclaredType, ok bool) {
+	local, marked := strings.CutPrefix(varName, plan2.StoredProcedureVariablePrefix)
+	if !marked && isDoExplicitUserVarScope(ctx) {
+		return nil, plan.Type{}, false, false
+	}
 	inSp, _ := ctx.Value(defines.InSp{}).(bool)
 	if !inSp {
 		return nil, plan.Type{}, false, false
 	}
 	tmpScope, ok := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
-	if !ok {
+	if !ok || tmpScope == nil {
 		return nil, plan.Type{}, false, false
 	}
 	typeScopes, hasTypeScopes := ctx.Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-	name := strings.ToLower(varName)
+	name := strings.ToLower(local)
 	for i := len(*tmpScope) - 1; i >= 0; i-- {
 		if val, ok := (*tmpScope)[i][name]; ok {
 			if hasTypeScopes && typeScopes != nil && i < len(*typeScopes) {

@@ -67,6 +67,81 @@ select id from udf_lookup_base where udf_lookup(id) >= 15 order by id;
 ➤ id[4,32,0]  𝄀
 2  𝄀
 3
+drop function if exists udf_keep_second(int, int);
+drop function if exists udf_lookup_const(int);
+create function udf_keep_second(x int, y int) returns int language sql as '$2';
+create function udf_lookup_const(x int) returns int language sql as 'select v from udf_lookup_base where id = 1';
+select udf_keep_second((select v from udf_lookup_base), 7);
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_lookup_const((select v from udf_lookup_base));
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second((select v from udf_lookup_base where id = 0), 7) as empty_arg, udf_lookup_const(null) as null_arg;
+➤ empty_arg[-5,64,0]  ¦  null_arg[4,32,0]  𝄀
+7  ¦  5
+select exists(select udf_keep_second((select v from udf_lookup_base), 7) from udf_lookup_base) as has_rows;
+➤ has_rows[-6,8,0]  𝄀
+1
+select exists(select udf_lookup_const((select v from udf_lookup_base)) from udf_lookup_base where id = 0) as no_rows;
+➤ no_rows[-6,8,0]  𝄀
+0
+select if(id < 0, udf_keep_second((select v from udf_lookup_base), 7), id) as branch_value from udf_lookup_base where id <= 2 order by id;
+➤ branch_value[-5,64,0]  𝄀
+1  𝄀
+2
+select if(id = 1, udf_keep_second((select v from udf_lookup_base), 7), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select iff(id < 0, udf_keep_second((select v from udf_lookup_base), 7), id) as branch_value from udf_lookup_base where id <= 2 order by id;
+➤ branch_value[-5,64,0]  𝄀
+1  𝄀
+2
+select iff(id = 1, udf_keep_second((select v from udf_lookup_base), 7), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(if(id < 0, (select v from udf_lookup_base), id), id) as nested_if,
+udf_keep_second(iff(id < 0, (select v from udf_lookup_base), id), id) as nested_iff,
+udf_keep_second(case when id < 0 then (select v from udf_lookup_base) else id end, id) as nested_case,
+udf_keep_second(if(id = 1, (select v from udf_lookup_base where id = 0), id), id) as nested_empty,
+udf_keep_second(ifnull(v, (select v from udf_lookup_base)), id) as nested_ifnull
+from udf_lookup_base where id <= 2 order by id;
+➤ nested_if[4,32,0]  ¦  nested_iff[4,32,0]  ¦  nested_case[4,32,0]  ¦  nested_empty[4,32,0]  ¦  nested_ifnull[4,32,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  2  ¦  2  ¦  2
+select udf_keep_second(if(id = 1, (select v from udf_lookup_base), id), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(iff(id = 1, (select v from udf_lookup_base), id), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(case when id = 1 then (select v from udf_lookup_base) else id end, id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(ifnull(v, (select v from udf_lookup_base)), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+drop sequence if exists udf_arg_seq;
+create sequence udf_arg_seq start with 1;
+select udf_keep_second(nextval('udf_arg_seq'), id) as kept from udf_lookup_base where id <= 2 order by id;
+➤ kept[4,32,0]  𝄀
+1  𝄀
+2
+select exists(select udf_keep_second(nextval('udf_arg_seq'), 7) from udf_lookup_base) as skipped;
+➤ skipped[-6,8,0]  𝄀
+1
+select nextval('udf_arg_seq') as after_calls;
+➤ after_calls[12,65535,0]  𝄀
+3
+select udf_keep_second(ifnull((select nextval('udf_arg_seq')), 0), 7) as kept_once;
+➤ kept_once[-5,64,0]  𝄀
+7
+select nextval('udf_arg_seq') as after_ifnull;
+➤ after_ifnull[12,65535,0]  𝄀
+5
+drop sequence udf_arg_seq;
+drop function udf_keep_second(int, int);
+drop function udf_lookup_const(int);
 drop function udf_lookup(int);
 drop table udf_lookup_base;
 drop table if exists udf_marker_collision_base;

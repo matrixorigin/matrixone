@@ -22,11 +22,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	analyzestats "github.com/matrixorigin/matrixone/pkg/statistics/analyze"
 )
 
-// pushDownOuterCounts replaces a grouped COUNT over a key-preserving outer join
-// with fact-side counts and a projection. The catalog proves multiplicity;
-// estimates only decide whether to pay for the earlier aggregation.
+// pushDownOuterCounts replaces a grouped COUNT, MIN or MAX over a
+// key-preserving outer join with a fact-side aggregate and a projection. The
+// catalog proves multiplicity; estimates only decide whether to pay for the
+// earlier aggregation.
 func (builder *QueryBuilder) pushDownOuterCounts(rootID int32) bool {
 	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || builder.qry.Correlation != nil ||
 		(builder.optimizerHints != nil && builder.optimizerHints.aggPushDown != 0) {
@@ -72,6 +74,11 @@ func (builder *QueryBuilder) pushDownOuterCounts(rootID int32) bool {
 	return len(outputs) != 0
 }
 
+// pushOuterCount rewrites one grouped COUNT/MIN/MAX of a nullable-side column
+// grouped by the preserved single-column PK. Each group is one preserved row
+// plus its matching fact rows, so the fact-side aggregate by the join key is
+// the group's value. Null extension yields NULL for unmatched rows, which is
+// MIN/MAX of an empty bag; COUNT restores 0 with COALESCE.
 func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int, outputs map[[2]int32]*plan.Expr) {
 	if len(agg.Children) != 1 || len(agg.BindingTags) != 2 || len(agg.GroupBy) != 1 || len(agg.AggList) != 1 ||
 		len(agg.FilterList) != 0 || len(agg.BlockFilterList) != 0 || slices.Contains(agg.GroupingFlag, false) ||
@@ -96,22 +103,33 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 		!sqlEqualityJoinUsesOneIdentityDomain(agg.GroupBy[0].Typ, left.TableDef.Cols[pk[0]].Typ) {
 		return
 	}
-	countExpr := agg.AggList[0]
-	fn := countExpr.GetF()
+	measure := agg.AggList[0]
+	fn := measure.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || uint64(fn.Func.Obj)&function.Distinct != 0 ||
-		fn.AggConfig != nil ||
-		!canonicalBoundFunction(builder.GetContext(), countExpr, "count") {
+		fn.AggConfig != nil {
 		return
 	}
-	countID, _ := function.DecodeOverloadID(fn.Func.Obj)
 	arg := fn.Args[0].GetCol()
-	if countID != function.COUNT || arg == nil || arg.RelPos != right.BindingTags[0] ||
-		arg.ColPos < 0 || int(arg.ColPos) >= len(right.TableDef.Cols) ||
-		types.T(countExpr.Typ.Id) != types.T_int64 || !countExpr.Typ.NotNullable {
+	if arg == nil || arg.RelPos != right.BindingTags[0] || arg.ColPos < 0 || int(arg.ColPos) >= len(right.TableDef.Cols) {
 		return
+	}
+	// MIN/MAX of the same bag of rows is the same value for every type and
+	// collation: nothing is merged.
+	extremum := IsBuiltinFunction(fn, function.MIN, function.MAX)
+	if extremum {
+		if !canonicalBoundFunction(builder.GetContext(), measure, fn.Func.ObjName) {
+			return
+		}
+	} else {
+		countID, _ := function.DecodeOverloadID(fn.Func.Obj)
+		if !canonicalBoundFunction(builder.GetContext(), measure, "count") || countID != function.COUNT ||
+			types.T(measure.Typ.Id) != types.T_int64 || !measure.Typ.NotNullable {
+			return
+		}
 	}
 	var key *plan.Expr
 	var equality *plan.Expr
+	var leftJoinKey, rightJoinKey *plan.ColRef
 	var filters []*plan.Expr
 	rightTags := map[int32]bool{right.BindingTags[0]: true}
 	for _, pred := range splitPlanConjunctions(join.OnList) {
@@ -124,6 +142,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 				return
 			}
 			equality = pred
+			leftJoinKey, rightJoinKey = l.Col, r.Col
 			key = GetColExpr(right.TableDef.Cols[r.Col.ColPos].Typ, right.BindingTags[0], r.Col.ColPos)
 			continue
 		}
@@ -136,19 +155,25 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 		!sqlEqualityJoinUsesOneIdentityDomain(key.Typ, agg.GroupBy[0].Typ) {
 		return
 	}
-	groups := estimateNDVAfterSelection(getExprNdv(key, builder), right.Stats)
-	if w := builder.getStatsInfoByCol(key.GetCol()); w != nil && w.GetStats() != nil {
-		stats := w.GetStats()
-		name := key.GetCol().Name
-		lo, hasLo := stats.MinValMap[name]
-		hi, hasHi := stats.MaxValMap[name]
-		oid, hasType := stats.DataTypeMap[name]
-		if hasLo && hasHi && hasType && oid == uint64(key.Typ.Id) {
-			groups = boundNDVByIntegerSpan(groups, types.T(key.Typ.Id), lo, hi, !key.Typ.NotNullable)
+	if extremum {
+		if len(filters) != 0 || !builder.outerExtremumWorthwhile(left, right, leftJoinKey, rightJoinKey) {
+			return
 		}
-	}
-	if !outerCountCostAllows(right.Stats, left.Stats, groups) {
-		return
+	} else {
+		groups := estimateNDVAfterSelection(getExprNdv(key, builder), right.Stats)
+		if w := builder.getStatsInfoByCol(key.GetCol()); w != nil && w.GetStats() != nil {
+			stats := w.GetStats()
+			name := key.GetCol().Name
+			lo, hasLo := stats.MinValMap[name]
+			hi, hasHi := stats.MaxValMap[name]
+			oid, hasType := stats.DataTypeMap[name]
+			if hasLo && hasHi && hasType && oid == uint64(key.Typ.Id) {
+				groups = boundNDVByIntegerSpan(groups, types.T(key.Typ.Id), lo, hi, !key.Typ.NotNullable)
+			}
+		}
+		if !outerCountCostAllows(right.Stats, left.Stats, groups) {
+			return
+		}
 	}
 
 	// Bind all fallible proposal expressions before publishing any nodes/edges.
@@ -159,17 +184,23 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	replaceColumnsForExprList([]*plan.Expr{newOn}, map[[2]int32]*plan.Expr{
 		{key.GetCol().RelPos, key.GetCol().ColPos}: partialKey,
 	})
-	nullableCount := countExpr.Typ
-	nullableCount.NotNullable = false
-	countRef := GetColExpr(nullableCount, partialTags[1], 0)
-	zero := makePlan2Int64ConstExprWithType(0)
-	restored, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*plan.Expr{countRef, zero})
-	if err != nil || !isSameColumnType(restored.Typ, countExpr.Typ) {
-		return
+	// The partial result is null-extended for unmatched preserved rows. A MIN
+	// of a NOT NULL column binds as NOT NULL even above an outer join, so the
+	// reference is always nullable; that NULL is MIN/MAX of an empty bag.
+	nullableMeasure := measure.Typ
+	nullableMeasure.NotNullable = false
+	restored := GetColExpr(nullableMeasure, partialTags[1], 0)
+	if !extremum {
+		zero := makePlan2Int64ConstExprWithType(0)
+		var err error
+		restored, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*plan.Expr{restored, zero})
+		if err != nil || !isSameColumnType(restored.Typ, measure.Typ) {
+			return
+		}
+		// Both COALESCE arguments have COUNT's exact int64 domain, and zero is
+		// non-NULL. This restores the original public COUNT metadata as well.
+		restored.Typ = measure.Typ
 	}
-	// Both COALESCE arguments have COUNT's exact int64 domain, and zero is
-	// non-NULL. This restores the original public COUNT metadata as well.
-	restored.Typ = countExpr.Typ
 	ctx := builder.ctxByNode[agg.NodeId]
 	factID := right.NodeId
 	if len(filters) != 0 {
@@ -177,7 +208,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	}
 	partialID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_AGG, Children: []int32{factID}, BindingTags: partialTags,
-		GroupBy: []*plan.Expr{key}, AggList: []*plan.Expr{DeepCopyExpr(countExpr)}, SpillMem: builder.aggSpillMem,
+		GroupBy: []*plan.Expr{key}, AggList: []*plan.Expr{DeepCopyExpr(measure)}, SpillMem: builder.aggSpillMem,
 	}, ctx)
 	join.Children[1], join.OnList, join.IsRightJoin = partialID, []*plan.Expr{newOn}, false
 	project := []*plan.Expr{DeepCopyExpr(agg.GroupBy[0]), restored}
@@ -198,6 +229,52 @@ func outerCountCostAllows(fact, preserved *plan.Stats, groups float64) bool {
 	valid := func(n float64) bool { return n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0) }
 	return fact != nil && preserved != nil && valid(fact.Outcnt) && valid(preserved.Outcnt) && valid(groups) &&
 		fact.Outcnt >= 4*hashmap.UnitLimit && groups <= fact.Outcnt/4 && groups <= preserved.Outcnt
+}
+
+// The caller has proved a single equality to the preserved primary key.
+// If every non-NULL fact key matches, each fact row joins once and each
+// preserved key absent from the fact contributes one null-extended row.
+// Without complete membership, even identical NDVs and bounds can hide a
+// selective join that should prune rows before computing MIN or MAX.
+func (builder *QueryBuilder) outerExtremumWorthwhile(left, right *plan.Node, leftKey, rightKey *plan.ColRef) bool {
+	pk := exactJoinDomain(left, leftKey, builder)
+	if pk == nil || pk.NullRows != 0 || pk.NonNullRows != pk.distinct {
+		return false
+	}
+	fact := exactJoinDomain(right, rightKey, builder)
+	if fact == nil || !analyzestats.IntegerDomainContains(pk.IntegerDomain, fact.IntegerDomain) {
+		return false
+	}
+	joined := float64(fact.NonNullRows) + float64(pk.distinct-fact.distinct)
+	groups := fact.distinct
+	if fact.NullRows > 0 {
+		groups++
+	}
+	if !outerExtremumCostAllows(right.Stats, left.Stats, float64(groups), joined) {
+		return false
+	}
+	// Only accepted rewrites depend on both exact key sets. A rejected
+	// proposal must not keep invalidating the join-first fallback.
+	if recorder, ok := builder.compCtx.(interface{ RecordJoinDomain(JoinDomainDependency) }); ok {
+		recorder.RecordJoinDomain(pk.dependency)
+		recorder.RecordJoinDomain(fact.dependency)
+	}
+	return true
+}
+
+const outerExtremumMinJoinAggregateFraction = 0.9
+
+// outerExtremumCostAllows admits the rewrite only when exact current
+// distributions show that the join-first aggregate processes nearly as many
+// rows as the fact-side partial aggregate. This avoids trading a selective
+// join for a full fact-table MIN/MAX pass based on guessed key overlap.
+func outerExtremumCostAllows(fact, preserved *plan.Stats, groups, joinAggregateRows float64) bool {
+	valid := func(n float64) bool { return n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0) }
+	if fact == nil || preserved == nil || !valid(fact.Outcnt) || !valid(preserved.Outcnt) || !valid(groups) ||
+		!valid(joinAggregateRows) || fact.Outcnt < 4*hashmap.UnitLimit {
+		return false
+	}
+	return joinAggregateRows >= outerExtremumMinJoinAggregateFraction*fact.Outcnt && 2*groups <= fact.Outcnt
 }
 
 func outerCountPlainScan(scan *plan.Node) bool {

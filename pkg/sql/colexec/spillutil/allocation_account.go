@@ -141,7 +141,9 @@ func newSpillBatch(size int) *batch.Batch {
 
 // GrowAccountedSlice grows an off-heap typed slice under the spill engine's
 // allocation owner. Growth admits the replacement while the old backing is
-// still live, then releases the old backing after the copy.
+// still live, then releases the old backing after the copy. On an error it
+// returns values unchanged, so a caller that assigns the result to the field
+// owning the slice keeps owning it and its release frees it.
 func GrowAccountedSlice[T any](
 	values []T,
 	length int,
@@ -150,13 +152,13 @@ func GrowAccountedSlice[T any](
 	site mpool.AllocationSite,
 ) ([]T, error) {
 	if length < 0 || mp == nil {
-		return nil, mpool.ErrAllocationAccountInvalid
+		return values, mpool.ErrAllocationAccountInvalid
 	}
 	if length <= cap(values) {
 		return values[:length], nil
 	}
 	if err := allocation.validate(); err != nil {
-		return nil, err
+		return values, err
 	}
 	newCapacity := cap(values)
 	if newCapacity == 0 {
@@ -178,7 +180,7 @@ func GrowAccountedSlice[T any](
 		allocation.capacityClass,
 	)
 	if err != nil {
-		return nil, err
+		return values, err
 	}
 	copy(next, values)
 	if cap(values) > 0 {

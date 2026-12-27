@@ -10,14 +10,17 @@ show accounts;
 acc01  ¦  test_account  ¦  2026-07-27 06:49:37  ¦  open  ¦  null  ¦  5  ¦  75  ¦  0.0  ¦  0.0  ¦    𝄀
 sys  ¦  root  ¦  2026-07-23 09:21:25  ¦  open  ¦  null  ¦  8  ¦  131  ¦  63.313232  ¦  0.0  ¦  system account
 drop account acc01;
+internal error: cannot drop account acc01: drop account-level snapshots and PITR policies first
 restore account acc01{snapshot="spsp01"};
 show accounts;
 ➤ account_name[12,-1,0]  ¦  admin_name[12,-1,0]  ¦  created_time[93,64,0]  ¦  status[12,-1,0]  ¦  suspended_time[93,64,0]  ¦  db_count[-5,64,0]  ¦  tbl_count[-5,64,0]  ¦  size[8,54,0]  ¦  snapshot_size[8,54,0]  ¦  comments[12,-1,0]  𝄀
 acc01  ¦  test_account  ¦  2026-07-27 06:49:37  ¦  open  ¦  null  ¦  5  ¦  75  ¦  0.0  ¦  0.0  ¦    𝄀
 sys  ¦  root  ¦  2026-07-23 09:21:25  ¦  open  ¦  null  ¦  8  ¦  131  ¦  63.313232  ¦  0.0  ¦  system account
-drop account acc01;
 drop snapshot spsp01;
+drop account acc01;
 drop account if exists acc02;
+drop snapshot if exists before_acc02;
+create snapshot before_acc02 for cluster;
 create account acc02 admin_name = 'test_account' identified by '111';
 drop database if exists test01;
 create database test01;
@@ -130,7 +133,8 @@ show create table v01;
 v01  ¦  create view `v01` as select `src`.`id` as `id`, `src`.`body` as `body`, `src`.`title` as `title` from `src`  ¦  utf8mb4  ¦  utf8mb4_general_ci
 drop snapshot if exists spsp02;
 create snapshot spsp02 for account acc02;
-drop account acc02;
+restore cluster{snapshot='before_acc02'};
+drop snapshot before_acc02;
 restore account acc02{snapshot="spsp02"};
 show accounts;
 ➤ account_name[12,-1,0]  ¦  admin_name[12,-1,0]  ¦  created_time[93,64,0]  ¦  status[12,-1,0]  ¦  suspended_time[93,64,0]  ¦  db_count[-5,64,0]  ¦  tbl_count[-5,64,0]  ¦  size[8,54,0]  ¦  snapshot_size[8,54,0]  ¦  comments[12,-1,0]  𝄀
@@ -200,6 +204,8 @@ truncate src;
 drop account acc02;
 drop snapshot spsp02;
 drop account if exists acc03;
+drop snapshot if exists before_acc03;
+create snapshot before_acc03 for cluster;
 create account acc03 admin_name = 'test_account' identified by '111';
 drop database if exists udf_db;
 create database udf_db;
@@ -274,9 +280,11 @@ call test_if_hit_second_elseif();
 1  ¦  a
 drop snapshot if exists spsp03;
 create snapshot spsp03 for account acc03;
-drop account acc03;
+restore cluster{snapshot='before_acc03'};
+drop snapshot before_acc03;
 create account acc03 admin_name = 'test_account' identified by '111';
 restore account acc03{snapshot="spsp03"};
+internal error: cannot restore account acc03: account identity changed
 drop account acc03;
 drop snapshot spsp03;
 drop account if exists acc04;
@@ -491,10 +499,13 @@ drop account acc05;
 drop account acc06;
 drop snapshot spsp06;
 drop account if exists acc07;
+drop snapshot if exists before_acc07;
+create snapshot before_acc07 for cluster;
 create account acc07 admin_name = 'test_account' identified by '111';
 drop snapshot if exists spsp07;
 create snapshot spsp07 for account acc07;
-drop account acc07;
+restore cluster{snapshot='before_acc07'};
+drop snapshot before_acc07;
 restore account acc07{snapshot="spsp07"};
 show databases;
 ➤ Database[12,-1,0]  𝄀

@@ -445,6 +445,7 @@ func (builder *QueryBuilder) cloneOuterDomainInput(id int32, tags map[int32]int3
 		})
 	}
 	if clone.NodeType == plan.Node_TABLE_SCAN {
+		builder.inheritScanTableAlias(n.BindingTags[0], clone.BindingTags[0])
 		builder.tag2Table[clone.BindingTags[0]] = clone.TableDef
 		builder.addNameByColRef(clone.BindingTags[0], clone.TableDef)
 	}

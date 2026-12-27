@@ -633,7 +633,7 @@ func TestUnknownCommitFencesSurviveSourceIncarnationInvalid(t *testing.T) {
 			time.Hour,
 		)
 
-		require.Equal(t, int32(1), client.resets.Load())
+		require.Zero(t, client.resets.Load(), "empty rejected state skips active-txn probing")
 		ctl := allocator.getCtl(service.serviceID)
 		require.NotZero(t, ctl.persistentFenceExpiry())
 		require.Zero(t, ctl.size(), "persistent fences are compacted per source CN")

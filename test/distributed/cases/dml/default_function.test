@@ -1,0 +1,399 @@
+# DEFAULT(col_name) across SELECT, WHERE, GROUP BY, DML, views and errors
+DROP VIEW IF EXISTS v_def_func;
+DROP TABLE IF EXISTS t_def_func;
+
+CREATE TABLE t_def_func (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  a INT DEFAULT 10,
+  b VARCHAR(20) DEFAULT 'mo',
+  c INT NULL,
+  d DECIMAL(10, 2) DEFAULT 3.14,
+  du DECIMAL(10, 2) UNSIGNED DEFAULT 3.14,
+  e ENUM('a', 'b') DEFAULT 'b',
+  s SET('x', 'y') DEFAULT 'x',
+  nn INT NOT NULL,
+  expr_col INT DEFAULT (1 + 2),
+  ts_col DATETIME DEFAULT CURRENT_TIMESTAMP,
+  ts_nn_col DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  ts_expr_col DATETIME DEFAULT (CURRENT_TIMESTAMP),
+  gen_col INT GENERATED ALWAYS AS (a + 1) STORED
+);
+
+INSERT INTO t_def_func (a, b, c, d, nn) VALUES (1, 'x', 5, 1.00, 100), (2, 'y', 6, 2.00, 200);
+
+# SELECT with unqualified, table-qualified, unsigned decimal, enum/set, and expression usage
+SELECT id, DEFAULT(a), DEFAULT(t_def_func.b), DEFAULT(c), DEFAULT(d), DEFAULT(du), DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s), DEFAULT(a) + 100 AS plus_hundred FROM t_def_func ORDER BY id;
+
+# WHERE, GROUP BY with ONLY_FULL_GROUP_BY, and WITH ROLLUP + window function
+SELECT DEFAULT(a), COUNT(*) FROM t_def_func WHERE a < DEFAULT(a);
+SELECT a, DEFAULT(b), ROW_NUMBER() OVER () FROM t_def_func GROUP BY a WITH ROLLUP;
+
+# INSERT VALUES and ON DUPLICATE KEY UPDATE
+INSERT INTO t_def_func (id, a, b, nn) VALUES (10, DEFAULT(a), CONCAT(DEFAULT(b), '_1'), 300);
+INSERT INTO t_def_func (id, a, b, nn) VALUES (10, 99, 'zz', 300) ON DUPLICATE KEY UPDATE a = DEFAULT(a), b = DEFAULT(b);
+SELECT id, a, b FROM t_def_func WHERE id = 10;
+
+# UPDATE and REPLACE
+UPDATE t_def_func SET a = DEFAULT(a) + 5, e = DEFAULT(e) WHERE id = 1;
+SELECT id, a, e FROM t_def_func WHERE id = 1;
+REPLACE INTO t_def_func SET id = 2, a = DEFAULT(a), nn = 222;
+SELECT id, a, b, nn FROM t_def_func WHERE id = 2;
+
+# Views: single-source passthrough vs expression / NOT NULL without default
+CREATE VIEW v_def_func AS SELECT a, b, nn, a + 1 AS calc_a FROM t_def_func;
+SELECT DEFAULT(a), DEFAULT(b) FROM v_def_func LIMIT 1;
+
+--error 1364
+SELECT DEFAULT(nn) FROM v_def_func;
+--error 1364
+SELECT DEFAULT(calc_a) FROM v_def_func;
+
+# Mergeable derived table and simple CTE resolve base column default
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt LIMIT 1;
+SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM t_def_func) d1) d2 LIMIT 1;
+WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte LIMIT 1;
+
+# A merged expression has no field. A materialized projection inherits an
+# ordinary source default or uses the new field's type and nullability.
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(x) FROM (SELECT 1 AS x FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(nn) FROM (SELECT nn FROM t_def_func LIMIT 1) dt;
+SELECT DEFAULT(col) AS result FROM (SELECT 1 AS col) AS t;
+SELECT DEFAULT(x), DEFAULT(y), LENGTH(DEFAULT(z)), DEFAULT(n) FROM (SELECT 1 AS x, 1.23 AS y, 'hi' AS z, NULL AS n) dt;
+SET @saved_default_mode = @@sql_mode;
+SET sql_mode = 'STRICT_TRANS_TABLES';
+SELECT DEFAULT(x) IS NULL, DEFAULT(y) IS NULL, DEFAULT(z) IS NULL, DEFAULT(k) IS NULL FROM (SELECT CONCAT('a','b') x, CAST('a' AS CHAR) y, 'a' z, IFNULL(NULL,'b') k) dt;
+SET sql_mode = '';
+SELECT DEFAULT(x) IS NULL, DEFAULT(y) IS NULL, DEFAULT(z) IS NULL, DEFAULT(k) IS NULL FROM (SELECT CONCAT('a','b') x, CAST('a' AS CHAR) y, 'a' z, IFNULL(NULL,'b') k) dt;
+SET sql_mode = @saved_default_mode;
+SELECT DEFAULT(a), DEFAULT(expr_col), DEFAULT(gen_col), DEFAULT(x), DEFAULT(y) FROM (SELECT a, expr_col, gen_col, a + 1 AS x, nn + 1 AS y FROM t_def_func LIMIT 1) dt;
+SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM t_def_func) dt;
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func GROUP BY a) dt;
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING a > 0) dt;
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING 1 = 1) dt;
+SELECT DEFAULT(a), DEFAULT(n), DEFAULT(x), DEFAULT(y) FROM (SELECT MAX(a) AS a, COUNT(*) AS n, SUM(nn) AS x, MAX(1) AS y FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(x) FROM (SELECT MIN(nn) AS x FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(x) FROM (SELECT nn AS x FROM t_def_func) dt;
+SELECT DEFAULT(a), DEFAULT(rn) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM t_def_func) dt;
+SELECT DEFAULT(a), DEFAULT(nn) FROM (SELECT a, nn FROM t_def_func UNION ALL SELECT a, nn FROM t_def_func) dt;
+SELECT DEFAULT(x) FROM (SELECT x FROM (SELECT 1 AS x) d1) d2;
+WITH RECURSIVE cte AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM cte WHERE x < 2) SELECT DEFAULT(x) FROM cte;
+PREPARE derived_def FROM 'SELECT DEFAULT(x) FROM (SELECT a AS x FROM t_def_func LIMIT 1) dt';
+EXECUTE derived_def;
+DEALLOCATE PREPARE derived_def;
+
+# Transparent view and derived wrappers retain the materialized field.
+CREATE VIEW v_dt_limit AS SELECT a FROM (SELECT a FROM t_def_func LIMIT 1) dt;
+SELECT DEFAULT(a) FROM v_dt_limit;
+CREATE VIEW v_limit AS SELECT a FROM t_def_func LIMIT 1;
+SELECT DEFAULT(a) FROM v_limit;
+SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt;
+DROP VIEW v_dt_limit;
+DROP VIEW v_limit;
+
+# Base table error cases: NOT NULL without default, GENERATED, expression default
+--error 1364
+SELECT DEFAULT(nn) FROM t_def_func;
+--error 1364
+SELECT DEFAULT(gen_col) FROM t_def_func;
+
+# AUTO_INCREMENT column returns implicit zero default while INSERT still auto-increments
+SELECT DEFAULT(id) FROM t_def_func;
+INSERT INTO t_def_func (nn) VALUES (99);
+SELECT id, nn FROM t_def_func ORDER BY id;
+--error 3773
+SELECT DEFAULT(expr_col) FROM t_def_func;
+--error 3773
+SELECT DEFAULT(ts_expr_col) FROM t_def_func;
+SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
+
+# A sign belongs to a numeric literal. Explicit parentheses declare an expression.
+DROP TABLE IF EXISTS t_signed;
+CREATE TABLE t_signed (a INT DEFAULT -1, b INT DEFAULT (-1), c INT DEFAULT +2,
+    d DECIMAL(6,2) DEFAULT -1.25, e DOUBLE DEFAULT -1e2);
+INSERT INTO t_signed (a) VALUES (DEFAULT);
+SELECT a, DEFAULT(a), DEFAULT(c), DEFAULT(d), DEFAULT(e) FROM t_signed;
+--error 3773
+SELECT DEFAULT(b) FROM t_signed;
+SELECT DEFAULT(x) FROM (SELECT a AS x FROM t_signed LIMIT 1) dt;
+ALTER TABLE t_signed MODIFY COLUMN c INT DEFAULT (+2), ALGORITHM=INPLACE;
+--error 3773
+SELECT DEFAULT(c) FROM t_signed;
+ALTER TABLE t_signed ADD g INT AS (DEFAULT(a)) STORED, ALGORITHM=COPY;
+UPDATE t_signed SET a = 42;
+SELECT a, g, DEFAULT(a) FROM t_signed;
+--error 3773
+SELECT DEFAULT(b) FROM t_signed;
+ALTER TABLE t_signed ALTER COLUMN a SET DEFAULT -3;
+SELECT a, g, DEFAULT(a) FROM t_signed;
+DROP TABLE t_signed;
+
+# PRIMARY KEY makes each part non-nullable before generated expressions bind.
+--error 1364
+CREATE TABLE t_gen_pk (a INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a));
+--error 1364
+CREATE TABLE t_gen_pk_pair (a INT, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a,b));
+CREATE TABLE t_gen_pk_defaults (a INT AUTO_INCREMENT, b INT DEFAULT 7, c INT,
+    ga INT AS (DEFAULT(a)) STORED, gb INT AS (DEFAULT(b)) STORED, gc INT AS (DEFAULT(c)) STORED, PRIMARY KEY (a,b));
+INSERT INTO t_gen_pk_defaults (a,b,c) VALUES (9,2,3);
+SELECT a,b,c,ga,gb,gc,DEFAULT(a),DEFAULT(b),DEFAULT(c) FROM t_gen_pk_defaults;
+DROP TABLE t_gen_pk_defaults;
+
+CREATE TABLE t_gen_pk_alter (a INT, b INT, g INT AS (DEFAULT(b)) STORED);
+INSERT INTO t_gen_pk_alter (a,b) VALUES (1,2);
+--error 1364
+ALTER TABLE t_gen_pk_alter ADD PRIMARY KEY (a,b);
+SELECT a,b,g,DEFAULT(b) FROM t_gen_pk_alter;
+DROP TABLE t_gen_pk_alter;
+
+# Adding a key without a default needs a value only for rows being copied.
+CREATE TABLE t_def_add_pk (a INT);
+INSERT INTO t_def_add_pk VALUES (1),(2);
+--error 1048
+ALTER TABLE t_def_add_pk ADD COLUMN b DATETIME PRIMARY KEY;
+SELECT a FROM t_def_add_pk ORDER BY a;
+DELETE FROM t_def_add_pk;
+ALTER TABLE t_def_add_pk ADD COLUMN b DATETIME PRIMARY KEY;
+INSERT INTO t_def_add_pk VALUES (3,'2025-01-02 03:04:05');
+--error 1364
+SELECT DEFAULT(b) FROM t_def_add_pk;
+DROP TABLE t_def_add_pk;
+
+# Generated column referencing DEFAULT(col) and rebinding/recomputing STORED rows on ALTER TABLE
+CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
+INSERT INTO t_gen_def (a) VALUES (1);
+SELECT a, g FROM t_gen_def;
+ALTER TABLE t_gen_def ALTER a SET DEFAULT 6;
+SELECT a, g FROM t_gen_def WHERE g = 7;
+DROP TABLE t_gen_def;
+
+CREATE TABLE t_gen_def_mod (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
+INSERT INTO t_gen_def_mod (a) VALUES (1);
+ALTER TABLE t_gen_def_mod MODIFY COLUMN a INT DEFAULT 6;
+SELECT a, g FROM t_gen_def_mod WHERE g = 7;
+DROP TABLE t_gen_def_mod;
+
+# CHANGE must protect a folded DEFAULT dependency and still allow a same-name change.
+CREATE TABLE t_gen_change (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, c INT);
+INSERT INTO t_gen_change (a) VALUES (7);
+--error 3108
+ALTER TABLE t_gen_change CHANGE COLUMN a b INT DEFAULT 9;
+--error 3108
+ALTER TABLE t_gen_change CHANGE COLUMN a b INT DEFAULT 5, ALGORITHM=COPY;
+SELECT a, g FROM t_gen_change;
+ALTER TABLE t_gen_change CHANGE COLUMN a a INT DEFAULT 9;
+ALTER TABLE t_gen_change CHANGE COLUMN c d INT;
+INSERT INTO t_gen_change (d) VALUES (2);
+SELECT a, g, d FROM t_gen_change ORDER BY a;
+DROP TABLE t_gen_change;
+
+# COLLATE over DEFAULT(col) in generated column: rebind and RENAME COLUMN guard
+CREATE TABLE t_gen_collate (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED);
+INSERT INTO t_gen_collate (a) VALUES ('k');
+SELECT a, g FROM t_gen_collate;
+ALTER TABLE t_gen_collate ALTER a SET DEFAULT 'y';
+SELECT a, g FROM t_gen_collate;
+--error 20103
+ALTER TABLE t_gen_collate RENAME COLUMN a TO b;
+DROP TABLE t_gen_collate;
+
+# Forward reference to DEFAULT(col) in generated column and RENAME COLUMN guard
+CREATE TABLE t_gen_fwd (g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, a INT NOT NULL DEFAULT 5);
+INSERT INTO t_gen_fwd (a) VALUES (10);
+SELECT a, g FROM t_gen_fwd;
+--error 20103
+ALTER TABLE t_gen_fwd RENAME COLUMN a TO b;
+DROP TABLE t_gen_fwd;
+
+# Reject SELECT alias
+--error 1054
+SELECT 1 AS alias_col, DEFAULT(alias_col) FROM t_def_func;
+
+DROP VIEW v_def_func;
+DROP TABLE t_def_func;
+
+# Generated column with BIT_CAST(DEFAULT(a) AS INT) rebinds on ALTER DEFAULT
+CREATE TABLE t_def_bitcast (id INT PRIMARY KEY, a BINARY(4) DEFAULT 0x05000000, g INT GENERATED ALWAYS AS (BIT_CAST(DEFAULT(a) AS INT)) STORED);
+INSERT INTO t_def_bitcast (id) VALUES (1);
+SELECT id, g FROM t_def_bitcast;
+ALTER TABLE t_def_bitcast ALTER a SET DEFAULT 0x08000000;
+INSERT INTO t_def_bitcast (id) VALUES (2);
+SELECT id, g FROM t_def_bitcast ORDER BY id;
+DROP TABLE t_def_bitcast;
+
+# Unrelated and semantics-preserving metadata-only MODIFY COLUMN remain eligible for INPLACE
+CREATE TABLE t_def_inplace (id INT PRIMARY KEY, a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED);
+INSERT INTO t_def_inplace (id, b) VALUES (1, 10);
+ALTER TABLE t_def_inplace MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE;
+--error 20103
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT COMMENT 'dropped default', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 9;
+SHOW CREATE TABLE t_def_inplace;
+SELECT id, a, b, g FROM t_def_inplace;
+DROP TABLE t_def_inplace;
+
+# Generated column using DEFAULT(col) inside LIKE ... ESCAPE rebinds after ALTER COLUMN SET DEFAULT
+CREATE TABLE t_def_like_escape (id INT PRIMARY KEY, a VARCHAR(20), e VARCHAR(4) DEFAULT '!', g BOOLEAN GENERATED ALWAYS AS (a LIKE '!_%' ESCAPE DEFAULT(e)) STORED);
+INSERT INTO t_def_like_escape (id, a) VALUES (1, '_x'), (2, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+ALTER TABLE t_def_like_escape ALTER COLUMN e SET DEFAULT '#';
+INSERT INTO t_def_like_escape (id, a) VALUES (3, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+DROP TABLE t_def_like_escape;
+
+CREATE TABLE t_def_set_empty_member (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1);
+INSERT INTO t_def_set_empty_member VALUES (1, 'a'), (2, 'a'), (3, 'a');
+UPDATE t_def_set_empty_member SET s = DEFAULT WHERE id = 1;
+UPDATE t_def_set_empty_member SET s = DEFAULT(s) WHERE id = 2;
+INSERT INTO t_def_set_empty_member VALUES (3, 'a') ON DUPLICATE KEY UPDATE s = DEFAULT(s);
+INSERT INTO t_def_set_empty_member (id, s) VALUES (4, DEFAULT(s));
+SELECT id, s, s + 0 FROM t_def_set_empty_member ORDER BY id;
+DROP TABLE t_def_set_empty_member;
+
+# DEFAULT(ENUM/SET) preserves ordinal/bitmap in numeric contexts and display string in string contexts
+CREATE TABLE t_def_enum_num (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17', n INT, n2 INT, u BIGINT UNSIGNED, str VARCHAR(20));
+INSERT INTO t_def_enum_num (id, n, n2, u, str) VALUES (1, DEFAULT(e), DEFAULT(s), DEFAULT(s), DEFAULT(e));
+SELECT id, n, n2, u, str, DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s) + 0, DEFAULT(e) = 2 FROM t_def_enum_num;
+INSERT INTO t_def_enum_num (id, n, n2, str) VALUES (2, DEFAULT(e) + 10, DEFAULT(s) + 10, DEFAULT(s));
+REPLACE INTO t_def_enum_num (id, n, n2, str) VALUES (3, DEFAULT(e), DEFAULT(s), DEFAULT(e));
+REPLACE INTO t_def_enum_num SET id = 4, n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e);
+SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
+UPDATE t_def_enum_num SET n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e) WHERE id = 2;
+SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
+INSERT INTO t_def_enum_num (id, n, n2) VALUES (1, 99, 99) ON DUPLICATE KEY UPDATE n = DEFAULT(e), n2 = DEFAULT(s);
+SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
+DROP TABLE t_def_enum_num;
+
+# Generated column with DEFAULT(quoted_col) preserves identifier quoting across ALTER COLUMN SET DEFAULT
+CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, `minus` INT DEFAULT 5, `a-b` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED, g_kw INT GENERATED ALWAYS AS (DEFAULT(`minus`)) STORED, g_mix INT GENERATED ALWAYS AS (`a-b` + DEFAULT(`a-b`)) STORED);
+INSERT INTO t_def_quoted_col (id) VALUES (1);
+SELECT id, `with space`, `minus`, `a-b`, g, g_kw, g_mix FROM t_def_quoted_col ORDER BY id;
+ALTER TABLE t_def_quoted_col ALTER COLUMN `with space` SET DEFAULT 6;
+ALTER TABLE t_def_quoted_col ALTER COLUMN `minus` SET DEFAULT 6;
+ALTER TABLE t_def_quoted_col ALTER COLUMN `a-b` SET DEFAULT 6;
+INSERT INTO t_def_quoted_col (id) VALUES (2);
+SELECT id, `with space`, `minus`, `a-b`, g, g_kw, g_mix FROM t_def_quoted_col ORDER BY id;
+DROP TABLE t_def_quoted_col;
+
+
+# Generated VARCHAR and INT columns using DEFAULT(ENUM/SET) constant default and ALTER COPY default update
+CREATE TABLE t_def_enum_gen (
+    id INT PRIMARY KEY,
+    e ENUM('a', '17', 'c') DEFAULT '17',
+    e_null ENUM('x', 'y') NULL,
+    s SET('a', 'b') DEFAULT 'a,b',
+    g VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(e)) STORED,
+    g_int INT GENERATED ALWAYS AS (DEFAULT(e)) STORED,
+    g_concat VARCHAR(20) GENERATED ALWAYS AS (CONCAT(DEFAULT(e), '!')) STORED,
+    g_null VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(e_null)) STORED,
+    g_set VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(s)) STORED
+);
+INSERT INTO t_def_enum_gen (id) VALUES (1);
+SELECT id, e, g, g_int, g_concat, g_null, g_set FROM t_def_enum_gen ORDER BY id;
+ALTER TABLE t_def_enum_gen ALTER COLUMN e SET DEFAULT 'c';
+INSERT INTO t_def_enum_gen (id) VALUES (2);
+SELECT id, e, g, g_int, g_concat, g_null, g_set FROM t_def_enum_gen ORDER BY id;
+--error 3105
+INSERT INTO t_def_enum_gen (id) VALUES (1) ON DUPLICATE KEY UPDATE g_int = DEFAULT(e);
+DROP TABLE t_def_enum_gen;
+
+
+# String 'null' vs SQL NULL default change forces COPY and recomputes STORED generated rows in both directions
+CREATE TABLE t_def_str_null (id INT PRIMARY KEY, a VARCHAR(20) DEFAULT 'null', g VARCHAR(20) GENERATED ALWAYS AS (COALESCE(DEFAULT(a), 'is_null')) STORED);
+INSERT INTO t_def_str_null (id) VALUES (1);
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT 'null' COMMENT 'keep', ALGORITHM=INPLACE;
+SELECT id, a, g FROM t_def_str_null ORDER BY id;
+--error 1846
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT NULL, ALGORITHM=INPLACE;
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT NULL;
+INSERT INTO t_def_str_null (id) VALUES (2);
+SELECT id, a, g FROM t_def_str_null ORDER BY id;
+--error 1846
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT 'null', ALGORITHM=INPLACE;
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT 'null';
+INSERT INTO t_def_str_null (id) VALUES (3);
+SELECT id, a, g FROM t_def_str_null ORDER BY id;
+DROP TABLE t_def_str_null;
+
+# Metadata-only INPLACE or COPY ALTER on an unrelated column preserves bound generated expression across div_precision_increment changes
+SET @saved_div_inc = @@div_precision_increment;
+SET div_precision_increment = 10;
+CREATE TABLE t_def_div_inplace (id INT PRIMARY KEY, a DECIMAL(10, 2) DEFAULT 1, b DECIMAL(10, 2), note INT, g VARCHAR(64) GENERATED ALWAYS AS (DEFAULT(a) / b) STORED);
+INSERT INTO t_def_div_inplace (id, b) VALUES (1, 3);
+SET div_precision_increment = 0;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN note INT COMMENT 'note', ALGORITHM=INPLACE;
+INSERT INTO t_def_div_inplace (id, b) VALUES (2, 3);
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN note INT COMMENT 'copy', ALGORITHM=COPY;
+INSERT INTO t_def_div_inplace (id, b) VALUES (3, 3);
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN a DECIMAL(10,2) DEFAULT 1 COMMENT 'same', ALGORITHM=COPY;
+ALTER TABLE t_def_div_inplace ALTER COLUMN a SET DEFAULT 1.00;
+ALTER TABLE t_def_div_inplace ADD COLUMN c INT FIRST, ALGORITHM=COPY;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN g VARCHAR(64) AS (DEFAULT(a) / b) STORED COMMENT 'same', ALGORITHM=COPY;
+INSERT INTO t_def_div_inplace (id, b) VALUES (4, 3);
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN g VARCHAR(64) AS (DEFAULT(a) + b) STORED, ALGORITHM=COPY;
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
+SET div_precision_increment = @saved_div_inc;
+DROP TABLE t_def_div_inplace;
+
+# INSERT IGNORE ... SELECT preserves empty-member SET('', 'a') DEFAULT 1 bitmap
+CREATE TABLE t_def_set_ign_sel (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1);
+INSERT INTO t_def_set_ign_sel (id) VALUES (1);
+INSERT IGNORE INTO t_def_set_ign_sel (id, s) SELECT 2, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1;
+INSERT IGNORE INTO t_def_set_ign_sel (id, s) SELECT 3, s FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 4, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 5, NULL;
+INSERT INTO t_def_set_ign_sel SELECT 6, x FROM (SELECT DEFAULT(s) AS x FROM t_def_set_ign_sel WHERE id = 1) d UNION ALL SELECT 7, NULL;
+INSERT INTO t_def_set_ign_sel SELECT 8, s FROM t_def_set_ign_sel WHERE id = 1 UNION ALL (SELECT 9, s FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 10, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1 LIMIT 2);
+SELECT id, s, s + 0 FROM t_def_set_ign_sel ORDER BY id;
+DROP TABLE t_def_set_ign_sel;
+
+# Mixed SET and integer branches use the common character type in either order
+CREATE TABLE t_def_set_mix (id INT PRIMARY KEY, s SET('a','1') DEFAULT 'a');
+INSERT INTO t_def_set_mix VALUES (1, 'a');
+INSERT IGNORE INTO t_def_set_mix (id, s) SELECT 2, s FROM t_def_set_mix WHERE id = 1 UNION ALL SELECT 3, CAST(1 AS UNSIGNED);
+INSERT IGNORE INTO t_def_set_mix (id, s) SELECT 4, CAST(1 AS UNSIGNED) UNION ALL SELECT 5, DEFAULT(s) FROM t_def_set_mix WHERE id = 1;
+INSERT INTO t_def_set_mix (id, s) SELECT 6, DEFAULT(s) FROM t_def_set_mix WHERE id = 1 UNION ALL SELECT 7, CAST(1 AS UNSIGNED);
+SELECT id, s, s + 0 FROM t_def_set_mix ORDER BY id;
+DROP TABLE t_def_set_mix;
+
+# Direct numeric assignments and arithmetic use stored values. Mixed UNION and scalar results expose labels.
+CREATE TABLE t_def_src (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17');
+INSERT INTO t_def_src (id) VALUES (1);
+CREATE TABLE t_def_num (id INT PRIMARY KEY, a INT, b INT);
+INSERT INTO t_def_num SELECT 1, e, s FROM t_def_src;
+INSERT INTO t_def_num SELECT 2, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+INSERT INTO t_def_num SELECT 3, e, s FROM t_def_src UNION ALL SELECT 4, 1, 1;
+INSERT INTO t_def_num SELECT 5, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 6, 1, 1;
+INSERT INTO t_def_num SELECT 7, 1, 1 UNION ALL SELECT 8, (DEFAULT(e)), (DEFAULT(s)) FROM t_def_src;
+INSERT IGNORE INTO t_def_num SELECT 9, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 10, 1, 1;
+INSERT INTO t_def_num SELECT 11, DEFAULT(e)+0, DEFAULT(s)+0 FROM t_def_src UNION ALL SELECT 12, 1, 1;
+INSERT INTO t_def_num SELECT 13, (SELECT e FROM t_def_src), (SELECT s FROM t_def_src);
+INSERT INTO t_def_num SELECT 14, (SELECT DEFAULT(e) FROM t_def_src LIMIT 1), (SELECT DEFAULT(s) FROM t_def_src LIMIT 1);
+INSERT INTO t_def_num SELECT * FROM (SELECT 15, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 16, 1, 1) d;
+REPLACE INTO t_def_num SELECT 17, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION SELECT 18, 1, 1;
+PREPARE def_mixed FROM 'INSERT INTO t_def_num SELECT 19, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 20, ?, ?';
+SET @def_digit = 1;
+EXECUTE def_mixed USING @def_digit, @def_digit;
+DEALLOCATE PREPARE def_mixed;
+INSERT INTO t_def_num SELECT 21, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 22, NULL, NULL;
+INSERT INTO t_def_num SELECT 23, e, s FROM t_def_src UNION ALL SELECT 24, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+INSERT INTO t_def_num SELECT 25, e, s FROM t_def_src UNION ALL SELECT 26, NULL, NULL;
+INSERT INTO t_def_num SELECT 27, NULL, NULL UNION SELECT 28, e, s FROM t_def_src;
+INSERT INTO t_def_num SELECT 29, DEFAULT(e), DEFAULT(s) FROM t_def_src GROUP BY DEFAULT(e), DEFAULT(s);
+INSERT INTO t_def_num SELECT 30, x, y FROM (SELECT e AS x, s AS y FROM t_def_src GROUP BY e, s) d;
+INSERT INTO t_def_num SELECT DISTINCT 31, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+INSERT INTO t_def_num SELECT 32, x, y FROM (SELECT DEFAULT(e) AS x, DEFAULT(s) AS y FROM t_def_src GROUP BY id) d;
+INSERT INTO t_def_num SELECT 33, e, s FROM t_def_src UNION ALL SELECT 34, e, s FROM t_def_src;
+INSERT INTO t_def_num SELECT 35, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 36, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+SELECT * FROM t_def_num ORDER BY id;
+UPDATE t_def_num SET a = (SELECT DEFAULT(e) FROM t_def_src), b = (SELECT DEFAULT(s) FROM t_def_src) WHERE id = 1;
+SELECT * FROM t_def_num WHERE id = 1;
+DROP TABLE t_def_num;
+DROP TABLE t_def_src;

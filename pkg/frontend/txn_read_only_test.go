@@ -871,3 +871,24 @@ func TestDeleteReadOnlyMissingSourceDisposition(t *testing.T) {
 		})
 	}
 }
+
+func TestMCAPReadOnlyChecksAllTargets(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	ses.SetDatabaseName("testdb")
+	ses.AddTempTable("testdb", "tt", "temp_tt_real_name")
+	ses.AddTempTable("testdb", "tt2", "temp_tt2_real_name")
+	const prefix = "load data infile {'filepath'='r.mcap','format'='mcap'} into table tt from '/a', into table "
+	for _, tc := range []struct {
+		target string
+		want   writeDisposition
+	}{
+		{"tt2", writeAllowed},
+		{"persistent", writePersistent},
+	} {
+		stmt := parseSingleStatement(t, prefix+tc.target+" from '/b'")
+		require.Equal(t, tc.want, classifyStatementWrite(ses, stmt, "testdb"))
+		require.Equal(t, tc.want, classifyStatementWrite(ses, tree.NewExplainAnalyze(stmt, "text"), "testdb"))
+	}
+}

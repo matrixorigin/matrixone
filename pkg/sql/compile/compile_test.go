@@ -22,6 +22,7 @@ import (
 	goruntime "runtime"
 	godebug "runtime/debug"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2419,14 +2420,7 @@ func TestFrozenResultMetadataAcceptsEquivalentVectorAccessPath(t *testing.T) {
 	}
 	scoreType := plan.Type{Id: int32(types.T_float64), Width: 8}
 	colExpr := func(tag, pos int32, typ plan.Type, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: tag,
-				ColPos: pos,
-				Name:   name,
-			}},
-		}
+		return plan.NewColExpr(typ, tag, pos, name)
 	}
 	makeTablePlan := func() *plan.Plan {
 		const scanTag = int32(20)
@@ -2593,6 +2587,194 @@ func TestMarkQueryRunningPreservesLegacyContract(t *testing.T) {
 
 	MarkQueryDone(c, txnOperator)
 	require.False(t, c.proc.GetBaseProcessRunningStatus())
+}
+
+func TestFinishQueryObservesLateFence(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		trigger, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		c := &Compile{proc: testutil.NewProcess(t), originSQL: "select 1"}
+		c.proc.Base.GetContextBase().BuildQueryCtx(ctx)
+		require.NoError(t, TryMarkQueryRunning(c, op))
+		query, _ := process.GetQueryCtxCauseCancelFromProc(c.proc)
+		require.NoError(t, query.Err())
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		trigger.(client.DeferredTxnRollback).RollbackAfterRunningSQL(reason)
+		<-query.Done()
+		finishQuery(c, op, &err)
+		require.ErrorIs(t, err, reason)
+		require.True(t, moerr.MustRollbackTxn(err))
+		require.False(t, c.proc.GetBaseProcessRunningStatus())
+		require.Zero(t, c.runSqlToken)
+	})
+}
+
+type blockingSiriusExecution struct {
+	started chan struct{}
+	ctxErr  error
+}
+
+func (e *blockingSiriusExecution) Run(
+	ctx context.Context,
+	_ *mpool.MPool,
+	_ *perfcounter.CounterSet,
+	_ func(*batch.Batch, *perfcounter.CounterSet) error,
+) error {
+	close(e.started)
+	<-ctx.Done()
+	e.ctxErr = context.Cause(ctx)
+	return e.ctxErr
+}
+
+func (e *blockingSiriusExecution) Cleanup(context.Context) error                { return nil }
+func (e *blockingSiriusExecution) CleanupAfterRun(context.Context, error) error { return nil }
+
+func TestCompileRunRetryAndSiriusCancelOnTxnFence(t *testing.T) {
+	t.Run("rc retry attempt cancels promptly on fence", func(t *testing.T) {
+		client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+			baseCtx, baseCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer baseCancel()
+			op, err := tc.New(baseCtx, timestamp.Timestamp{}, client.WithTxnIsolation(txn.TxnIsolation_RC))
+			require.NoError(t, err)
+			defer op.Rollback(baseCtx)
+			op.AddWorkspace(&Ws{})
+
+			trigger, err := tc.New(baseCtx, timestamp.Timestamp{})
+			require.NoError(t, err)
+
+			proc := testutil.NewProcess(t)
+			proc.Base.TxnClient = tc
+			proc.Base.TxnOperator = op
+			proc.Ctx = baseCtx
+			proc.ReplaceTopCtx(baseCtx)
+
+			compilerCtx := plan2.NewMockCompilerContext(true, proc)
+			stmts, err := mysql.Parse(baseCtx, "select 1", 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
+			require.NoError(t, err)
+			pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
+
+			attempt2Entered := make(chan struct{})
+			var attempt2Cause atomic.Value
+			var attempts atomic.Int32
+
+			c := NewCompile("test", "test", "select 1", "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
+			var runWG sync.WaitGroup
+			defer func() {
+				baseCancel()
+				runWG.Wait()
+				c.Release()
+			}()
+			require.NoError(t, c.Compile(baseCtx, pn, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+				if bat == nil {
+					return nil
+				}
+				if attempts.Add(1) == 1 {
+					return moerr.NewTxnNeedRetryNoCtx()
+				}
+				close(attempt2Entered)
+				qCtx, _ := process.GetQueryCtxFromProc(proc)
+				<-qCtx.Done()
+				attempt2Cause.Store(context.Cause(qCtx))
+				return context.Cause(qCtx)
+			}))
+
+			runDone := make(chan error, 1)
+			runWG.Add(1)
+			go func() {
+				defer runWG.Done()
+				_, runErr := c.Run(0)
+				runDone <- runErr
+			}()
+
+			select {
+			case <-attempt2Entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("retry attempt 2 did not start")
+			}
+
+			reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+			trigger.(client.DeferredTxnRollback).RollbackAfterRunningSQL(reason)
+
+			select {
+			case runErr := <-runDone:
+				require.True(t, moerr.IsMoErrCode(runErr, moerr.ErrCannotCommitOnInvalidCN))
+			case <-time.After(2 * time.Second):
+				t.Fatal("retry attempt 2 did not cancel promptly on CN fence")
+			}
+			cause, ok := attempt2Cause.Load().(error)
+			require.True(t, ok)
+			require.True(t, moerr.IsMoErrCode(cause, moerr.ErrCannotCommitOnInvalidCN))
+			require.Equal(t, int32(2), attempts.Load())
+			require.Equal(t, 1, c.retryTimes)
+			require.NoError(t, proc.GetTopContext().Err(), "restored top context must remain live after Run")
+		})
+	})
+
+	t.Run("sirius read cancels promptly on fence", func(t *testing.T) {
+		client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+			baseCtx, baseCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer baseCancel()
+			op, err := tc.New(baseCtx, timestamp.Timestamp{})
+			require.NoError(t, err)
+			defer op.Rollback(baseCtx)
+			op.AddWorkspace(&Ws{})
+
+			trigger, err := tc.New(baseCtx, timestamp.Timestamp{})
+			require.NoError(t, err)
+
+			proc := testutil.NewProcess(t)
+			proc.Base.TxnClient = tc
+			proc.Base.TxnOperator = op
+			proc.Ctx = baseCtx
+			proc.ReplaceTopCtx(baseCtx)
+
+			exec := &blockingSiriusExecution{started: make(chan struct{})}
+			c := NewCompile("test", "test", "select 1", "", "", newStubEngine(), proc, &tree.Select{}, false, nil, time.Now())
+			var runWG sync.WaitGroup
+			defer func() {
+				baseCancel()
+				runWG.Wait()
+				c.Release()
+			}()
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{}}}
+			c.siriusRead = newSiriusReadOwner(exec, &SiriusRuntime{CleanupTimeout: time.Second})
+
+			runDone := make(chan error, 1)
+			runWG.Add(1)
+			go func() {
+				defer runWG.Done()
+				_, runErr := c.Run(0)
+				runDone <- runErr
+			}()
+
+			select {
+			case <-exec.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("sirius read did not start")
+			}
+
+			reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+			trigger.(client.DeferredTxnRollback).RollbackAfterRunningSQL(reason)
+
+			select {
+			case runErr := <-runDone:
+				require.ErrorIs(t, runErr, reason)
+				require.True(t, moerr.MustRollbackTxn(runErr))
+			case <-time.After(2 * time.Second):
+				t.Fatal("sirius read did not cancel promptly on CN fence")
+			}
+			require.True(t, moerr.IsMoErrCode(exec.ctxErr, moerr.ErrCannotCommitOnInvalidCN))
+			require.NoError(t, proc.GetTopContext().Err(), "restored top context must remain live after Run")
+		})
+	})
 }
 
 func TestTryMarkQueryRunningRejectsSealedTransaction(t *testing.T) {
@@ -2977,10 +3159,7 @@ func TestCompilePreparedApproxPercentilePreflightsBeforeChildScope(t *testing.T)
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := newCompileForShuffleGroupTest(t)
-			value := &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			}
+			value := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 			percentile := &plan.Expr{
 				Typ:  plan.Type{Id: int32(types.T_text)},
 				Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
@@ -3322,18 +3501,10 @@ func TestCompileOrderedSetPercentileUsesSingleStageForNonShuffleMerge(t *testing
 	c := newCompileForShuffleGroupTest(t)
 	aggNode, nodes := newShuffleGroupTestNodes(16)
 	aggNode.Stats.HashmapStats = nil
-	aggNode.AggList = []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				ObjName: plan2.NamePercentileCont,
-				Obj:     aggexec.AggIdOfPercentileCont,
-			},
-			Args: []*plan.Expr{
-				aggNode.GroupBy[0],
-				plan2.MakePlan2Float64ConstExprWithType(0.5),
-			},
-		}},
-	}}
+	aggNode.AggList = []*plan.Expr{plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: plan2.NamePercentileCont, Obj: aggexec.AggIdOfPercentileCont}, []*plan.Expr{
+		aggNode.GroupBy[0],
+		plan2.MakePlan2Float64ConstExprWithType(0.5),
+	})}
 	scope1 := newShuffleGroupInputScope(t, 1)
 	scope2 := newShuffleGroupInputScope(t, 1)
 
@@ -3820,13 +3991,7 @@ func TestCompileMergeGroupDistinctTopology(t *testing.T) {
 		if distinct {
 			encoded = int64(uint64(encoded) | uint64(function.Distinct))
 		}
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: encoded, ObjName: name},
-				Args: []*plan.Expr{arg},
-			}},
-		}
+		return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int64)}, &plan.ObjectRef{Obj: encoded, ObjName: name}, []*plan.Expr{arg})
 	}
 
 	t.Run("mixed count distinct uses local parallel groups", func(t *testing.T) {
@@ -3881,9 +4046,7 @@ func TestCompileLocalPreAggregationKeepsEveryInputScope(t *testing.T) {
 	c := newCompileForShuffleGroupTest(t)
 	local, nodes := newShuffleGroupTestNodes(4)
 	local.Stats.HashmapStats.Shuffle = false
-	local.ProjectList = []*plan.Expr{{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}},
-	}}
+	local.ProjectList = []*plan.Expr{plan.NewColExpr(plan.Type{}, -1, 0, "")}
 	final := &plan.Node{
 		NodeType: plan.Node_AGG,
 		Stats: &plan.Stats{Dop: 4, HashmapStats: &plan.HashMapStats{
@@ -3892,9 +4055,7 @@ func TestCompileLocalPreAggregationKeepsEveryInputScope(t *testing.T) {
 			ShuffleType:   plan.ShuffleType_Hash,
 		}},
 		Children: []int32{1},
-		GroupBy: []*plan.Expr{{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-		}},
+		GroupBy:  []*plan.Expr{plan.NewColExpr(plan.Type{}, 0, 0, "")},
 	}
 	require.True(t, isLocalPreAggregationGroup(final, local))
 	final.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Reuse
@@ -3955,9 +4116,7 @@ func newLocalPreAggregationTestNodes() (*plan.Node, *plan.Node, []*plan.Node) {
 	}
 	local.NodeId = 1
 	local.GroupBy = []*plan.Expr{key}
-	local.ProjectList = []*plan.Expr{{
-		Typ: key.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}},
-	}}
+	local.ProjectList = []*plan.Expr{plan.NewColExpr(key.Typ, -1, 0, "")}
 	local.Stats.Outcnt = 2_000_000
 	local.Stats.HashmapStats.Shuffle = false
 	final := &plan.Node{
@@ -3965,9 +4124,7 @@ func newLocalPreAggregationTestNodes() (*plan.Node, *plan.Node, []*plan.Node) {
 		Stats: &plan.Stats{Dop: 4, HashmapStats: &plan.HashMapStats{
 			Shuffle: true, ShuffleColIdx: 0, ShuffleType: plan.ShuffleType_Hash,
 		}},
-		GroupBy: []*plan.Expr{{
-			Typ: key.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		}},
+		GroupBy: []*plan.Expr{plan.NewColExpr(key.Typ, 0, 0, "")},
 	}
 	return local, final, append(nodes, local)
 }
@@ -4483,12 +4640,7 @@ func TestCompilePreInsertUkMergesParallelOrderedArbitrationInput(t *testing.T) {
 }
 
 func newShuffleGroupTestNodes(dop int32) (*plan.Node, []*plan.Node) {
-	col := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0},
-		},
-	}
+	col := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	child := &plan.Node{
 		NodeId:   3,
 		NodeType: plan.Node_SORT,
@@ -4631,20 +4783,8 @@ func newShuffleJoinTestScope(t *testing.T, node engine.Node, mcpu int) *Scope {
 }
 
 func newShuffleJoinTestNode(dop int32) *plan.Node {
-	leftCol := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
-	rightCol := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
-			ColPos: 0,
-		}},
-	}
+	leftCol := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
+	rightCol := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0, "")
 	return &plan.Node{
 		NodeType: plan.Node_JOIN,
 		JoinType: plan.Node_INNER,
@@ -4658,13 +4798,11 @@ func newShuffleJoinTestNode(dop int32) *plan.Node {
 				ShuffleMethod: plan.ShuffleMethod_Reuse,
 			},
 		},
-		OnList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
-				Args: []*plan.Expr{leftCol, rightCol},
-			}},
-		}},
+		OnList: []*plan.Expr{plan.NewFunctionExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
+			[]*plan.Expr{leftCol, rightCol},
+		)},
 		SendMsgList: []plan.MsgHeader{{
 			MsgType: int32(message.MsgJoinMap),
 			MsgTag:  1,

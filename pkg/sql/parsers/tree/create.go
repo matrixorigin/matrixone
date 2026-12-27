@@ -1074,35 +1074,39 @@ func (node *CreateTable) Format(ctx *FmtCtx) {
 			} else {
 				ctx.WriteString(" infile ")
 			}
-			ctx.WriteString("{")
-			for i := 0; i < len(node.Param.Option); i += 2 {
-				switch strings.ToLower(node.Param.Option[i]) {
-				case "endpoint":
-					ctx.WriteString("'endpoint'='" + node.Param.Option[i+1] + "'")
-				case "region":
-					ctx.WriteString("'region'='" + node.Param.Option[i+1] + "'")
-				case "access_key_id":
-					ctx.WriteString("'access_key_id'='******'")
-				case "secret_access_key":
-					ctx.WriteString("'secret_access_key'='******'")
-				case "bucket":
-					ctx.WriteString("'bucket'='" + node.Param.Option[i+1] + "'")
-				case "filepath":
-					ctx.WriteString("'filepath'='" + node.Param.Option[i+1] + "'")
-				case "compression":
-					ctx.WriteString("'compression'='" + node.Param.Option[i+1] + "'")
-				case "format":
-					ctx.WriteString("'format'='" + node.Param.Option[i+1] + "'")
-				case "jsondata":
-					ctx.WriteString("'jsondata'='" + node.Param.Option[i+1] + "'")
-				case "json_binary":
-					ctx.WriteString("'json_binary'='" + node.Param.Option[i+1] + "'")
+			if node.Param.HasMCAPOptions() {
+				formatMCAPOptions(ctx, node.Param.Option)
+			} else {
+				ctx.WriteString("{")
+				for i := 0; i < len(node.Param.Option); i += 2 {
+					switch strings.ToLower(node.Param.Option[i]) {
+					case "endpoint":
+						ctx.WriteString("'endpoint'='" + node.Param.Option[i+1] + "'")
+					case "region":
+						ctx.WriteString("'region'='" + node.Param.Option[i+1] + "'")
+					case "access_key_id":
+						ctx.WriteString("'access_key_id'='******'")
+					case "secret_access_key":
+						ctx.WriteString("'secret_access_key'='******'")
+					case "bucket":
+						ctx.WriteString("'bucket'='" + node.Param.Option[i+1] + "'")
+					case "filepath":
+						ctx.WriteString("'filepath'='" + node.Param.Option[i+1] + "'")
+					case "compression":
+						ctx.WriteString("'compression'='" + node.Param.Option[i+1] + "'")
+					case "format":
+						ctx.WriteString("'format'='" + node.Param.Option[i+1] + "'")
+					case "jsondata":
+						ctx.WriteString("'jsondata'='" + node.Param.Option[i+1] + "'")
+					case "json_binary":
+						ctx.WriteString("'json_binary'='" + node.Param.Option[i+1] + "'")
+					}
+					if i != len(node.Param.Option)-2 {
+						ctx.WriteString(", ")
+					}
 				}
-				if i != len(node.Param.Option)-2 {
-					ctx.WriteString(", ")
-				}
+				ctx.WriteString("}")
 			}
-			ctx.WriteString("}")
 		}
 		if node.Param.Tail.Fields != nil {
 			ctx.WriteByte(' ')
@@ -2066,6 +2070,13 @@ func (it IndexType) ToString() string {
 	}
 }
 
+func (it IndexType) sqlKeyword() string {
+	if it == INDEX_TYPE_FULLTEXT2 {
+		return "bm25"
+	}
+	return it.ToString()
+}
+
 const (
 	INDEX_TYPE_INVALID IndexType = iota
 	INDEX_TYPE_BTREE
@@ -2416,11 +2427,12 @@ func NewPrimaryKeyIndex(k []*KeyPart, n string, e bool, io *IndexOption) *Primar
 
 type Index struct {
 	tableDefImpl
-	IfNotExists bool
-	KeyParts    []*KeyPart
-	Name        string
-	KeyType     IndexType
-	IndexOption *IndexOption
+	IfNotExists     bool
+	KeyParts        []*KeyPart
+	Name            string
+	KeyType         IndexType
+	TrailingKeyType IndexType
+	IndexOption     *IndexOption
 }
 
 func (node *Index) Format(ctx *FmtCtx) {
@@ -2444,6 +2456,10 @@ func (node *Index) Format(ctx *FmtCtx) {
 			prefix = ", "
 		}
 		ctx.WriteByte(')')
+	}
+	if ctx.preserveIndexType && node.TrailingKeyType != INDEX_TYPE_INVALID {
+		ctx.WriteString(" using ")
+		ctx.WriteString(node.TrailingKeyType.sqlKeyword())
 	}
 	if node.IndexOption != nil {
 		ctx.WriteByte(' ')
@@ -2485,6 +2501,7 @@ type UniqueIndex struct {
 	Name             string
 	ConstraintSymbol string
 	Empty            bool
+	KeyType          IndexType
 	IndexOption      *IndexOption
 }
 
@@ -2497,7 +2514,7 @@ func (node *UniqueIndex) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 		ctx.WriteIdentifier(Identifier(node.Name))
 	}
-	if !node.Empty {
+	if !node.Empty && (!ctx.preserveIndexType || node.KeyType == INDEX_TYPE_INVALID) {
 		ctx.WriteString(" using none")
 	}
 	if node.KeyParts != nil {
@@ -2508,6 +2525,10 @@ func (node *UniqueIndex) Format(ctx *FmtCtx) {
 			prefix = ", "
 		}
 		ctx.WriteByte(')')
+	}
+	if ctx.preserveIndexType && node.KeyType != INDEX_TYPE_INVALID {
+		ctx.WriteString(" using ")
+		ctx.WriteString(node.KeyType.sqlKeyword())
 	}
 	if node.IndexOption != nil {
 		ctx.WriteByte(' ')

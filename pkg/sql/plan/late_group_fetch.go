@@ -157,6 +157,7 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	nodeCount := len(builder.qry.Nodes)
 	// The second scan is named as the first, alias included.
 	scanTag := scan.BindingTags[0]
+	builder.inheritScanTableAlias(scanTag, fetchTag)
 	builder.tag2Table[fetchTag] = fetch.TableDef
 	for i := range fetch.TableDef.Cols {
 		if name, ok := builder.nameByColRef[[2]int32{scanTag, int32(i)}]; ok {
@@ -177,6 +178,7 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 		builder.ctxByNode = builder.ctxByNode[:nodeCount]
 		delete(builder.tag2NodeID, fetchTag)
 		delete(builder.tag2Table, fetchTag)
+		delete(builder.scanTableAliasByTag, fetchTag)
 		for i := range fetch.TableDef.Cols {
 			delete(builder.nameByColRef, [2]int32{fetchTag, int32(i)})
 		}
@@ -193,15 +195,9 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 		delete(builder.nameByColRef, key)
 		if newPos[i] < 0 {
 			col := expr.GetCol()
-			replace[key] = &plan.Expr{
-				Typ:  expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: fetchTag, ColPos: col.ColPos, Name: col.Name}},
-			}
+			replace[key] = plan.NewColExpr(expr.Typ, fetchTag, col.ColPos, col.Name)
 		} else if newPos[i] != int32(i) {
-			replace[key] = &plan.Expr{
-				Typ:  expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: groupTag, ColPos: newPos[i], Name: names[i]}},
-			}
+			replace[key] = plan.NewColExpr(expr.Typ, groupTag, newPos[i], names[i])
 		}
 	}
 	for i, name := range names {

@@ -89,8 +89,8 @@ select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_f
 -- @session
 
 
-drop account acc01;
 drop snapshot snapshot_01;
+drop account acc01;
 
 DROP DATABASE IF EXISTS Company;
 CREATE DATABASE Company;

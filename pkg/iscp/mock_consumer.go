@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 )
 
 const (
@@ -155,7 +156,7 @@ func NewInteralSqlConsumer(
 	// types
 	batchIdx := 0
 	for _, col := range tableDef.Cols {
-		if isRowIDCol(col) {
+		if changebatch.IsRowID(col) {
 			continue
 		}
 		srcIdx := batchIdx
@@ -356,17 +357,13 @@ func (s *interalSqlConsumer) sinkSnapshot(ctx context.Context, bat *AtomicBatch)
 	sqlBuffer := make([]byte, 0)
 
 	for _, bat := range bat.Batches {
-		for i := 0; i < batchRowCount(bat); i++ {
+		for i := range batchRowCount(bat) {
 			if len(sqlBuffer) == 0 {
 				sqlBuffer = append(sqlBuffer, s.upsertPrefix...)
 				s.preRowType = UpsertRow
 			}
 			// step1: get row from the batch
-			if s.insertColSrcIdx != nil {
-				err = extractProjectedRowFromEveryVector(ctx, bat, i, s.insertRow, s.insertColSrcIdx)
-			} else {
-				err = extractRowFromEveryVector(ctx, bat, i, s.insertRow)
-			}
+			err = changebatch.ReadRow(ctx, bat, i, s.insertRow, s.insertColSrcIdx)
 			if err != nil {
 				return err
 			}

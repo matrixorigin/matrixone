@@ -131,6 +131,27 @@ func (n *Bitmap) OwnedWords() []uint64 {
 	return n.data
 }
 
+// DirectWords is OwnedWords for a read-only bitmap too, when its words can be
+// read in place: it starts on a word boundary, references a word for every
+// row, and has no bit set at or beyond Len. Otherwise it returns nil and the
+// caller reads through Word. Nothing is copied, and the check reads one word.
+// The slice is valid until n, or the words a read-only n references, next
+// change, and must not be written.
+func (n *Bitmap) DirectWords() []uint64 {
+	if n.mp != nil {
+		return n.data
+	}
+	// Unsigned: a view without words may be of any length.
+	nw := (uint64(n.numBits) + 63) / 64
+	if n.shift != 0 || uint64(len(n.data)) < nw {
+		return nil
+	}
+	if rem := n.numBits % 64; rem != 0 && n.data[nw-1]>>uint(rem) != 0 {
+		return nil
+	}
+	return n.data[:nw]
+}
+
 func (n *Bitmap) ToArray() []uint64 {
 	rows := make([]uint64, 0, n.Count())
 	ToArray(n, &rows)

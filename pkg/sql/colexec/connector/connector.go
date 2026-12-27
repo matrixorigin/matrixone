@@ -45,7 +45,11 @@ func (connector *Connector) Prepare(proc *process.Process) error {
 		if err != nil {
 			return err
 		}
-		connector.ctr.sp = pSpool.InitMyPipelineSpool(spoolMP, 1)
+		if connector.WaitForConsumer {
+			connector.ctr.sp = pSpool.NewSingleSlotSpool(spoolMP)
+		} else {
+			connector.ctr.sp = pSpool.InitMyPipelineSpool(spoolMP, 1)
+		}
 	}
 
 	if connector.OpAnalyzer == nil {
@@ -57,7 +61,8 @@ func (connector *Connector) Prepare(proc *process.Process) error {
 }
 
 func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
-	if !process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) {
+	if !process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) ||
+		(connector.WaitForConsumer && !connector.ctr.sp.WaitForCapacity(proc.Ctx)) {
 		return vm.CancelResult, process.ResolvePipelineSendError(proc, connector.Reg)
 	}
 
@@ -79,7 +84,7 @@ func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
 		return result, nil
 	}
 	// batch with no data, no need to send.
-	if result.Batch.IsEmpty() {
+	if result.Batch.IsEmpty() && !result.Batch.IsListHasRowMark() { // the mark has no rows and is passed on
 		result.Batch = batch.EmptyBatch
 		return result, nil
 	}
@@ -123,7 +128,7 @@ func (connector *Connector) mergeSmallBatch(proc *process.Process, result vm.Cal
 	// A child may return its last rows with ExecStop: the pipeline then calls
 	// no more, so the merged rows go out now.
 	last := result.Status == vm.ExecStop
-	if bat.IsEmpty() {
+	if bat.IsEmpty() && !bat.IsListHasRowMark() { // the mark has no rows and is sent as it is below
 		result.Batch = batch.EmptyBatch
 		if last {
 			return result, connector.sendPending(proc)

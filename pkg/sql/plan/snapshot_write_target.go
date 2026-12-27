@@ -47,7 +47,7 @@ func rejectSnapshotQualifiedWriteTarget(ctx CompilerContext, stmt tree.Statement
 	case *tree.DropTable:
 		op, targets = "DROP TABLE", s.Names
 	case *tree.Load:
-		op, targets = "LOAD DATA", []*tree.TableName{s.Table}
+		op, targets = "LOAD DATA", s.TargetTables()
 	case *tree.MultiInsert:
 		op, targets = "INSERT ALL", multiInsertTargets(s)
 	case *tree.CreateIndex:

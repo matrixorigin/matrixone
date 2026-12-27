@@ -186,7 +186,11 @@ func (r *objectReaderV1) ReadSubBlock(
 		var ioVec fileservice.IOVector
 		ioVec, err = ReadOneBlockWithMeta(ctx, &meta, r.name, meta.BlockHeader().StartID()+uint16(i), idxs, typs, m, r.fs, columnCacheConstructorFactory, fileservice.Policy(0))
 		if err != nil {
-			return
+			// The caller gets nothing to release, so drop the blocks read before.
+			for j := range ioVecs {
+				ReleaseIOVector(&ioVecs[j])
+			}
+			return nil, err
 		}
 		ioVecs = append(ioVecs, ioVec)
 	}

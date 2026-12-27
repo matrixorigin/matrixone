@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
@@ -37,8 +38,9 @@ func (i *IOEntry) hasStreamDestination() bool {
 	return i.WriterForRead != nil || i.ReadCloserForRead != nil
 }
 
-// An exact peer lookup already carries the writer's representation.
-func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
+// cacheKeyClean returns the cache key of an entry, for a path that cleanObjectPath
+// has cleaned. An exact peer lookup already carries the writer's representation.
+func (i *IOVector) cacheKeyClean(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
 	e := &i.Entries[index]
 	// A value-cache hit completes only the converted output of a file read.
 	if !cacheOnly && (e.ToCacheData.Decode == nil || e.wantsRawOutput()) {
@@ -53,7 +55,7 @@ func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.Cac
 	} else if format == "" && e.ToCacheData.Decode == nil {
 		format = rawCacheFormat
 	}
-	return fscache.CacheKey{Path: cleanObjectPath(path), Offset: e.Offset, Sz: e.Size, Representation: format},
+	return fscache.CacheKey{Path: path, Offset: e.Offset, Sz: e.Size, Representation: format},
 		cacheableFormat(format)
 }
 
@@ -125,9 +127,58 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 			return &readDestinationError{err}
 		}
 	}
-	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
+	return nil
+}
+
+// A failed batch must detach borrowed extents and preserve explicit raw
+// requests, including those that needed a larger disk read buffer.
+type dataReset uint8
+
+const (
+	keepData dataReset = iota
+	discardBorrowed
+	restoreRawRequest
+)
+
+// Remember whether the caller requested raw output even if the original
+// destination was too small. A retry must not become a cache-only read.
+func (i *IOEntry) borrowData(data []byte) {
+	i.dataReset = discardBorrowed
+	if i.Data != nil {
+		i.dataReset = restoreRawRequest
 	}
+	i.Data = data[:len(data):len(data)]
+}
+
+// A subsequent entry may fail. Keep enough information to restore the
+// request so that a retry does not silently stop at the first response's EOF.
+func (i *IOEntry) resolveReadToEnd(n int) {
+	i.Size = int64(n)
+	i.resolvedReadToEnd = true
+}
+
+// Detach the extent on Close without resetting a reader still being used
+// by Read or io.Copy. Keep bytes.Reader's WriterTo fast path.
+type bytesReadCloser struct {
+	reader atomic.Pointer[bytes.Reader]
+}
+
+func (r *bytesReadCloser) Read(p []byte) (int, error) {
+	if reader := r.reader.Load(); reader != nil {
+		return reader.Read(p)
+	}
+	return 0, io.EOF
+}
+
+func (r *bytesReadCloser) WriteTo(w io.Writer) (int64, error) {
+	if reader := r.reader.Load(); reader != nil {
+		return reader.WriteTo(w)
+	}
+	return 0, nil
+}
+
+func (r *bytesReadCloser) Close() error {
+	r.reader.Store(nil)
 	return nil
 }
 
@@ -136,15 +187,19 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 	if err := i.deliverReadBytes(ctx, data, allocator); err != nil {
 		return unwrapReadDestinationError(err)
 	}
-	if !i.hasStreamDestination() {
+	if i.ReadCloserForRead != nil {
+		r := new(bytesReadCloser)
+		r.reader.Store(bytes.NewReader(data))
+		*i.ReadCloserForRead = r
+	} else if i.WriterForRead == nil {
 		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
 		} else {
-			i.Data = data[:len(data):len(data)]
+			i.borrowData(data)
 		}
 	}
 	if i.Size < 0 {
-		i.Size = int64(len(data))
+		i.resolveReadToEnd(len(data))
 	}
 	return nil
 }
@@ -422,6 +477,10 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 		i.Data = nil
 	}
 
+	if keepRaw && i.releaseData != nil && !i.hasStreamDestination() {
+		// A later failure will release this replacement, not the request.
+		i.dataReset = restoreRawRequest
+	}
 	i.done = true
 
 	return nil
@@ -457,10 +516,12 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 		if err != nil {
 			return nil, err
 		}
-		i.Data = slice
+		callerData := i.Data
 		if i.releaseData != nil {
 			i.releaseData()
+			callerData = nil // The previous backing allocation is no longer valid.
 		}
+		i.Data = slice
 		i.releaseData = func() {
 			dec.Deallocate()
 		}
@@ -470,7 +531,7 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 				return
 			}
 			released = true
-			i.Data = nil
+			i.Data = callerData
 			i.releaseData = nil
 			if i.ReadCloserForRead != nil {
 				*i.ReadCloserForRead = nil

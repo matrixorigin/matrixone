@@ -335,8 +335,8 @@ type PrepareStmt struct {
 	cursorRequested bool
 	cursor          *preparedStmtCursor
 
-	compile *compile.Compile
-	Ts      timestamp.Timestamp
+	compiles preparedCompiles
+	Ts       timestamp.Timestamp
 	// tempTableVersion is the session temporary-table mapping version used to
 	// build PreparePlan and compile.
 	tempTableVersion uint64
@@ -351,6 +351,8 @@ type PrepareStmt struct {
 	// protocolVersion is the cluster protocol used to build PreparePlan.
 	// A version change can alter internal function IDs in generated DML plans.
 	protocolVersion int64
+	// First versions read by PreparePlan, independent of the request wrapper.
+	statsDeps planStatsDependencies
 	// needsRebuild marks a stale prepared plan after execution-time retry or
 	// a session planning setting changes. EXECUTE owns the actual rebuild.
 	needsRebuild bool
@@ -391,7 +393,7 @@ type PrepareStmt struct {
 	// merely to classify a runtime parameter.
 	fixedIntegerParamPositions []int32
 	hasPaginationParams        bool
-	hasLagLeadParams           bool
+	hasNthValueVariable        bool
 	paramKinds                 []types.StringConversionKind
 	// jsonComparisonParamPositions is computed once per prepared-plan
 	// generation; the protocol type decides those parameters' binding kind.
@@ -412,9 +414,8 @@ type PrepareStmt struct {
 	// that marker's canonical numeric parameter category, matching MySQL's
 	// one-way parameter-type evolution without retaining source-width limits.
 	bitCountOverloadParamPositions []int32
-	// bitCountNumericParamTypes is bounded by the statement parameter count and
-	// belongs to the current prepared-plan generation. A zero entry means that
-	// the corresponding BIT_COUNT marker has not observed a numeric value.
+	// bitCountNumericParamTypes follows the marker's binding across optimizer
+	// rebuilds. It has one slot per parameter. A zero slot has no numeric history.
 	bitCountNumericParamTypes []types.Type
 	// conversionParamPositions identifies BIN/CONV value markers once per
 	// prepared-plan generation. SQL EXECUTE uses it to restore the variable's
@@ -424,21 +425,14 @@ type PrepareStmt struct {
 	// prepared-plan generation. SQL EXECUTE uses it to carry temporal/JSON
 	// provenance only to INET_NTOA, without changing unrelated expressions.
 	inetNtoaParamPositions []int32
-	// runtimePlan/runtimeCompile form a one-entry bounded cache keyed by the
-	// stable parameter semantic category. The cached runtime plan retains
-	// ParamRefs, so equivalent values reuse the compile without embedding the
-	// preceding execution's literal.
-	runtimeSpecializationKey    string
-	runtimePlan                 *plan.Plan
-	runtimeDiagnosticCandidates []*plan.Expr
-	runtimeDecimalFloatProofs   []plan2.PreparedDecimalFloatProof
-	runtimeColDefData           [][]byte
-	runtimeCompile              *compile.Compile
+	runtime                preparedRuntime
 
 	// schedulingSQLMode freezes the lexical mode used when Sql was prepared.
 	// EXECUTE must not reinterpret optimizer comments after session sql_mode
 	// changes.
 	schedulingSQLMode string
+	// A procedure's PREPARE also uses its creation mode when rebinding.
+	storedSQLMode bool
 }
 
 // preparedStmtCursor is the server-side result retained between
@@ -846,68 +840,8 @@ func getStatementType(stmt tree.Statement) tree.StatementType {
 	}
 }
 
-func (prepareStmt *PrepareStmt) releaseRuntimeCompile(runtimeCompile *compile.Compile) {
-	if runtimeCompile == nil || runtimeCompile == prepareStmt.compile {
-		return
-	}
-	// Compile/operator release resets execution-owned process state. Keep the
-	// current COM_STMT parameter generation detached while replacing an older
-	// runtime category, then restore it for the candidate that is about to run.
-	// Without this guard, a successful category replacement can publish the new
-	// compile but execute it with an empty prepare-parameter vector.
-	if prepareStmt.proc != nil {
-		prepareParams := prepareStmt.proc.DetachPrepareParams()
-		defer prepareStmt.proc.RestorePrepareParams(prepareParams)
-	}
-	runtimeCompile.FreeOperator()
-	runtimeCompile.SetIsPrepare(false)
-	runtimeCompile.Release()
-}
-
-func (prepareStmt *PrepareStmt) installRuntimeSpecializationCache(
-	key string,
-	runtimePlan *plan.Plan,
-	runtimeCompile *compile.Compile,
-	diagnosticCandidates []*plan.Expr,
-	decimalFloatProofs []plan2.PreparedDecimalFloatProof,
-	colDefData [][]byte,
-) *compile.Compile {
-	oldRuntimeCompile := prepareStmt.runtimeCompile
-	// AP scopes contain execution-specific placement and scan state. Cache only
-	// the specialized logical plan and leave the AP compile statement-owned.
-	if runtimeCompile != nil && !runtimeCompile.IsTpQuery() {
-		runtimeCompile = nil
-	}
-	if runtimeCompile != nil {
-		runtimeCompile.SetIsPrepare(true)
-	}
-	prepareStmt.runtimeSpecializationKey = key
-	prepareStmt.runtimePlan = runtimePlan
-	prepareStmt.runtimeDiagnosticCandidates = diagnosticCandidates
-	prepareStmt.runtimeDecimalFloatProofs = decimalFloatProofs
-	prepareStmt.runtimeColDefData = colDefData
-	prepareStmt.runtimeCompile = runtimeCompile
-	if oldRuntimeCompile == runtimeCompile {
-		return nil
-	}
-	// The caller must release the displaced compile only after the statement
-	// using runtimeCompile has finished. Both compiles share the session Process,
-	// and releasing the old one synchronously would clear the new one's state.
-	return oldRuntimeCompile
-}
-
-func (prepareStmt *PrepareStmt) clearRuntimeSpecializationCache() {
-	oldRuntimeCompile := prepareStmt.runtimeCompile
-	prepareStmt.runtimeSpecializationKey = ""
-	prepareStmt.runtimePlan = nil
-	prepareStmt.runtimeDiagnosticCandidates = nil
-	prepareStmt.runtimeDecimalFloatProofs = nil
-	prepareStmt.runtimeColDefData = nil
-	prepareStmt.runtimeCompile = nil
-	prepareStmt.releaseRuntimeCompile(oldRuntimeCompile)
-}
-
 func (prepareStmt *PrepareStmt) Close() {
+	prepareStmt.statsDeps = planStatsDependencies{}
 	prepareStmt.temporalTypes = nil
 	prepareStmt.temporalTypesResetPending = false
 	prepareStmt.fieldTypes = nil
@@ -931,16 +865,13 @@ func (prepareStmt *PrepareStmt) Close() {
 	prepareStmt.paramValues = plan2.ParamValueStore{}
 	prepareStmt.bindings = nil
 
-	if prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
-	}
+	prepareStmt.compiles.releaseAll()
 	if prepareStmt.PrepareStmt != nil {
 		prepareStmt.PrepareStmt.Free()
 	}
 	prepareStmt.integerArithmeticBindings = nil
+	prepareStmt.bitCountNumericParamTypes = nil
+	prepareStmt.bitCountOverloadParamPositions = nil
 	if prepareStmt.ParamTypes != nil {
 		prepareStmt.ParamTypes = nil
 	}
@@ -967,21 +898,67 @@ func (prepareStmt *PrepareStmt) checkRewritePolicy(ctx context.Context) error {
 	return nil
 }
 
-// invalidateCachedCompile detaches and returns the old cached topology. The
-// caller owns its one Release unless it is also the currently running Compile,
-// whose normal execution cleanup owns that Release.
-func (prepareStmt *PrepareStmt) invalidateCachedCompile() *compile.Compile {
+// invalidateCachedCompile detaches and returns the old cached topologies. The
+// caller owns their one Release each, except for the currently running
+// Compile, whose normal execution cleanup owns that Release.
+func (prepareStmt *PrepareStmt) invalidateCachedCompile() []*compile.Compile {
 	prepareStmt.needsRebuild = true
 	prepareStmt.compileNeedsRebuild = true
-	if prepareStmt.compile == nil {
-		return nil
+	return prepareStmt.compiles.detach()
+}
+
+// preparedCompiles is the compile a prepared statement caches across
+// executions, and a second one only when the first was built for one setting
+// of the session's sql_select_limit (Compile.NullAwareSessionLimit) and an
+// execution runs with the other. Every release goes through releaseAll or
+// detach, so none of the two can be forgotten.
+type preparedCompiles struct {
+	first, other *compile.Compile
+}
+
+// get returns the compile for an execution whose sql_select_limit is finite
+// (limited() reports it) or not, and true when a compile for that setting must
+// be built first (then setOther). limited is asked only for a compile that
+// depends on the setting: other statements make no session lookup and no
+// allocation for the choice, only a field read.
+func (p *preparedCompiles) get(limited func() bool) (*compile.Compile, bool) {
+	if p.first == nil {
+		return nil, false
 	}
-	invalidatedCompile := prepareStmt.compile
-	invalidatedCompile.FreeOperator()
-	invalidatedCompile.SetIsPrepare(false)
-	// Clear first so PrepareStmt.Close cannot release the detached owner.
-	prepareStmt.compile = nil
-	return invalidatedCompile
+	if sensitive, built := p.first.NullAwareSessionLimit(); !sensitive || built == limited() {
+		return p.first, false
+	}
+	return p.other, p.other == nil
+}
+
+func (p *preparedCompiles) setOther(c *compile.Compile) { p.other = c }
+
+func (p *preparedCompiles) owns(c *compile.Compile) bool {
+	return c != nil && (c == p.first || c == p.other)
+}
+
+// detach frees the operators of both and hands them to the caller, who
+// releases them; it clears them first so Close cannot release them again.
+func (p *preparedCompiles) detach() []*compile.Compile {
+	var detached []*compile.Compile
+	for _, c := range []*compile.Compile{p.first, p.other} {
+		if c != nil {
+			c.FreeOperator()
+			c.SetIsPrepare(false)
+			detached = append(detached, c)
+		}
+	}
+	p.first, p.other = nil, nil
+	return detached
+}
+
+// releaseAll frees and releases both; it reports whether there was one.
+func (p *preparedCompiles) releaseAll() bool {
+	detached := p.detach()
+	for _, c := range detached {
+		c.Release()
+	}
+	return len(detached) > 0
 }
 
 func (prepareStmt *PrepareStmt) resetBinaryParamState() {
@@ -1339,6 +1316,29 @@ func (execCtx *ExecCtx) diagnosticCountSnapshot(name string) (uint64, bool) {
 		return execCtx.diagnosticErrorCountSnapshot, true
 	default:
 		return 0, false
+	}
+}
+
+func (execCtx *ExecCtx) bindPreparedSQLMode(mode string) func() {
+	previous := execCtx.reqCtx
+	execCtx.reqCtx = context.WithValue(previous, preparedSQLModeKey{}, mode)
+	proc := execCtx.proc
+	if proc == nil || proc.Base == nil {
+		return func() { execCtx.reqCtx = previous }
+	}
+	previousTop := proc.GetTopContext()
+	info := proc.GetSessionInfo()
+	sqlMode, nativeMode := info.SqlMode, info.MatrixOneNativeMode
+	top := previousTop
+	if top == nil {
+		top = previous
+	}
+	proc.ReplaceTopCtx(context.WithValue(top, preparedSQLModeKey{}, mode))
+	refreshStatementScopedSessionInfoWithSQLMode(mode, proc)
+	return func() {
+		execCtx.reqCtx = previous
+		proc.ReplaceTopCtx(previousTop)
+		info.SqlMode, info.MatrixOneNativeMode = sqlMode, nativeMode
 	}
 }
 
@@ -2014,12 +2014,13 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 		}
 	}
 	// These values shape bound defaults, constant-folded expressions, LOAD validation, planned index scan options,
-	// or the join/aggregate/sort spill thresholds baked into Node.SpillMem at plan-build time.
+	// the join/aggregate/sort spill thresholds baked into Node.SpillMem, or the Query.MaxDop
+	// thread limit, all at plan-build time.
 	// Compare converted values so equivalent SET spellings retain warm plans.
 	planDependencyVariable := name == "sql_mode" || name == "optimizer_hints" || name == "lc_time_names" || name == "time_zone" || name == "explicit_defaults_for_timestamp" || name == "mo_pk_check_by_cn" ||
 		name == "fulltext2_search_df_cutoff" || name == "fulltext2_threads_search" || name == "fulltext_bloom_filter_pushdown" ||
 		name == "ivf_candidate_factor" || name == "vector_auto_exact_blocks" || name == "vector_membership_ratio" ||
-		name == "join_spill_mem" || name == "agg_spill_mem" || name == "sort_spill_mem"
+		name == "join_spill_mem" || name == "agg_spill_mem" || name == "sort_spill_mem" || name == "max_dop"
 	foreignKeyChecks := name == "foreign_key_checks"
 	selectLimit := name == plan2.SQLSelectLimitVariable
 	var oldPlanDependency interface{}

@@ -93,6 +93,7 @@ func (r *RemoteCache) readValues(ctx context.Context, vector *IOVector, cacheOnl
 		})
 	}()
 
+	file := cleanObjectPath(path.File) // once for all entries
 	targetCacheKeys := make(TargetCacheKeys, len(vector.Entries))
 	for i, entry := range vector.Entries {
 		// A stream entry takes its bytes as a stream, which the remote cache does not give.
@@ -100,7 +101,7 @@ func (r *RemoteCache) readValues(ctx context.Context, vector *IOVector, cacheOnl
 			continue
 		}
 
-		cacheKey, eligible := vector.cacheKey(path.File, i, cacheOnly)
+		cacheKey, eligible := vector.cacheKeyClean(file, i, cacheOnly)
 		if !eligible {
 			continue
 		}

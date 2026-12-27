@@ -551,11 +551,11 @@ select user_name,authentication_string from mo_catalog.mo_user order by user_nam
 -- @session
 
 
+drop snapshot snapshot1;
+drop snapshot snapshot2;
 drop account acc01;
 drop account acc02;
 drop account acc03;
-drop snapshot snapshot1;
-drop snapshot snapshot2;
 -- @ignore:1
 show snapshots;
 

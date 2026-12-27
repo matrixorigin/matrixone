@@ -108,6 +108,8 @@ class VersionManager:
     Supports semantic versioning format: major.minor.patch (e.g., 3.0.1)
     """
 
+    _DEVELOPMENT_PATCH = 99999
+
     # Version pattern for parsing
     VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
@@ -143,11 +145,6 @@ class VersionManager:
             )
 
         major, minor, patch = map(int, match.groups())
-
-        # Special handling for development version
-        if major == 999:
-            # This is a development version - it has highest priority
-            pass
 
         return VersionInfo(major, minor, patch)
 
@@ -271,7 +268,7 @@ class VersionManager:
 
         Returns:
 
-            True if it's a development version (999.x.x), False otherwise
+            True if it's a development version (999.x.x or a two-component branch), False otherwise
         """
         if version is None:
             version = self._current_backend_version
@@ -282,7 +279,7 @@ class VersionManager:
         if isinstance(version, str):
             version = self.parse_version(version)
 
-        return version.major == 999
+        return version.major == 999 or version.patch == self._DEVELOPMENT_PATCH
 
     def _parse_matrixone_version(self, version_string: str) -> Optional[str]:
         """
@@ -333,7 +330,7 @@ class VersionManager:
         if dev_branch_match:
             # Unreleased version - use 99999 as patch to indicate it's the latest in that branch
             major_minor = dev_branch_match.group(2)
-            return f"{major_minor}.99999"
+            return f"{major_minor}.{self._DEVELOPMENT_PATCH}"
 
         # Pattern 3: Fallback format "MatrixOne 3.0.1", "Version 2.5.0", or "3.0.1"
         # Match clean version strings or strings that start with common prefixes
@@ -570,6 +567,16 @@ def requires_version(
 # Initialize common feature requirements
 def _initialize_default_features():
     """Initialize default feature requirements for common MatrixOne features"""
+
+    for name, minimum in (("vector_search", "1.2.0"), ("fulltext_search", "2.0.0")):
+        _version_manager.register_feature_requirement(
+            FeatureRequirement(
+                feature_name=name,
+                min_version=_version_manager.parse_version(minimum),
+                description=name.replace("_", " ").capitalize(),
+                alternative="Use a supported backend",
+            )
+        )
 
     # Snapshot features
     _version_manager.register_feature_requirement(

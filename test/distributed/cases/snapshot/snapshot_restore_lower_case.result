@@ -205,8 +205,8 @@ Employees
 show create table EmployeeDepartmentView;
 View    Create View    character_set_client    collation_connection
 EmployeeDepartmentView    create view EmployeeDepartmentView as\nselect\ne.FirstName,\ne.LastName,\nd.DepartmentName\nfrom\nEmployees e\ninner join\nDepartments d ON e.DepartmentID = d.DepartmentID;    utf8mb4    utf8mb4_general_ci
+drop snapshot if exists sp01_restore_lower;
+drop snapshot if exists sp02_restore_lower;
 drop account if exists acc01;
 drop account if exists acc02;
 drop account if exists acc04;
-drop snapshot if exists sp01_restore_lower;
-drop snapshot if exists sp02_restore_lower;

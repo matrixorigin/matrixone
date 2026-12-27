@@ -15,12 +15,12 @@ select 1 as alive;
 prepare rejected_load from 'load some_ext';
 not supported: extension statements are not supported in MatrixOne
 execute rejected_load;
-invalid state prepared statement 'rejected_load' does not exist
+Unknown prepared statement handler (rejected_load) given to EXECUTE
 set @extension_sql = 'create extension pg as myext file ''/missing.so''';
 prepare rejected_create from @extension_sql;
 not supported: extension statements are not supported in MatrixOne
 execute rejected_create;
-invalid state prepared statement 'rejected_create' does not exist
+Unknown prepared statement handler (rejected_create) given to EXECUTE
 prepare extension_control from 'select 1 as alive';
 execute extension_control;
 ➤ alive[-5,64,0]  𝄀

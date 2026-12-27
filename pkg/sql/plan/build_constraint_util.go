@@ -162,16 +162,7 @@ func bindRowCheckPredicates(builder *QueryBuilder, tableDef *TableDef, inputTag 
 				col.Name,
 			)
 		}
-		tableColProjList[i] = &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: inputTag,
-					ColPos: colPos,
-					Name:   col.Name,
-				},
-			},
-		}
+		tableColProjList[i] = plan.NewColExpr(col.Typ, inputTag, colPos, col.Name)
 	}
 
 	filterList := make([]*plan.Expr, 0, len(tableDef.Checks))
@@ -548,7 +539,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 
 	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
+		subCtx.numericProjectionTypes, subCtx.assignmentTargets = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
 		info.rootId, err = builder.bindSelect(stmt.Rows, subCtx, false)
 		if err != nil {
 			return false, nil, nil, err
@@ -618,15 +609,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	insertColToExpr := make(map[string]*Expr)
 	for i, column := range insertColumns {
 		colIdx := colToIdx[column]
-		projExpr := &plan.Expr{
-			Typ: oldProject[i].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: int32(i),
-				},
-			},
-		}
+		projExpr := GetColExpr(oldProject[i].Typ, tag, int32(i))
 		if isEnumPlanType(&tableDef.Cols[colIdx].Typ) {
 			projExpr, err = funcCastForEnumType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
 			if err != nil {
@@ -759,15 +742,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 
 	info.projectList = make([]*Expr, 0, len(projectList))
 	for i, e := range projectList {
-		info.projectList = append(info.projectList, &plan.Expr{
-			Typ: e.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(i),
-				},
-			},
-		})
+		info.projectList = append(info.projectList, GetColExpr(e.Typ, lastTag, int32(i)))
 	}
 	info.idx = int32(len(info.projectList))
 
@@ -836,13 +811,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 						rowValues := make(map[int32]*plan.Expr, len(tableDef.Cols))
 						for colIdx, rowCol := range tableDef.Cols {
 							if colIdx < len(rightTableDef.Cols) {
-								rowValues[int32(colIdx)] = &plan.Expr{
-									Typ: rowCol.Typ,
-									Expr: &plan.Expr_Col{Col: &plan.ColRef{
-										RelPos: rightTag,
-										ColPos: int32(colIdx),
-									}},
-								}
+								rowValues[int32(colIdx)] = GetColExpr(rowCol.Typ, rightTag, int32(colIdx))
 							}
 						}
 						defExpr, err = expandDefaultExprWithColumnExprs(
@@ -856,8 +825,9 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 						if err != nil {
 							return false, nil, nil, err
 						}
-						if radix := boundDecimalRadixAssignmentSource(defExpr, col.Typ); radix != nil {
-							defExpr = radix
+						defExpr, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), defExpr, defExpr, col.Typ)
+						if err != nil {
+							return false, nil, nil, err
 						}
 					}
 					defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
@@ -866,15 +836,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 					}
 					updateExprs[col.Name] = defExpr
 				}
-				info.projectList = append(info.projectList, &plan.Expr{
-					Typ: col.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: rightTag,
-							ColPos: int32(i),
-						},
-					},
-				})
+				info.projectList = append(info.projectList, GetColExpr(col.Typ, rightTag, int32(i)))
 			}
 
 			// get join condition
@@ -885,24 +847,8 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				condIdx := int(0)
 				for _, colIdx := range uniqueColMap {
 					col := rightTableDef.Cols[colIdx]
-					leftExpr := &Expr{
-						Typ: col.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: baseNodeTag,
-								ColPos: int32(colIdx),
-							},
-						},
-					}
-					rightExpr := &plan.Expr{
-						Typ: col.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: rightTag,
-								ColPos: int32(colIdx),
-							},
-						},
-					}
+					leftExpr := GetColExpr(col.Typ, baseNodeTag, int32(colIdx))
+					rightExpr := GetColExpr(col.Typ, rightTag, int32(colIdx))
 					eqExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{leftExpr, rightExpr})
 					if err != nil {
 						return false, nil, nil, err
@@ -1205,18 +1151,11 @@ func forceUnsignedDecimalAdmissionExpr(
 				Args: []*Expr{expr, &plan.Expr{
 					Typ:  targetType,
 					Expr: &plan.Expr_T{T: &plan.TargetType{}},
-				}, {
-					Typ: plan.Type{
-						Id:          int32(types.T_varchar),
-						NotNullable: true,
-						Width:       int32(len(columnName)),
-					},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-						Isnull:      false,
-						LiteralForm: plan.StringLiteralForm_STRING_LITERAL_TEXT,
-						Value:       &plan.Literal_Sval{Sval: columnName},
-					}},
-				}},
+				}, plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar), NotNullable: true, Width: int32(len(columnName))}, &plan.Literal{
+					Isnull:      false,
+					LiteralForm: plan.StringLiteralForm_STRING_LITERAL_TEXT,
+					Value:       &plan.Literal_Sval{Sval: columnName},
+				})},
 			},
 		},
 		Typ: resultType,
@@ -1687,12 +1626,13 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	); err != nil {
 		return nil, err
 	}
-	if radix := boundDecimalRadixAssignmentSource(sourceExpr, targetType); radix != nil {
-		expr = radix
-	}
 	var err error
+	expr, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), expr, sourceExpr, targetType)
+	if err != nil {
+		return nil, err
+	}
 	var rewritten bool
-	expr, rewritten, err = builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr, targetType)
+	expr, rewritten, err = builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr, targetType, false)
 	if err != nil || rewritten {
 		return expr, err
 	}
@@ -1756,14 +1696,23 @@ func (builder *QueryBuilder) isStoredDecimalAssignmentSource(expr *Expr, target 
 	return false
 }
 
-func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr *Expr, targetType Type) (*Expr, bool, error) {
+func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr *Expr, targetType Type, explicitCast bool) (*Expr, bool, error) {
 	if builder == nil || expr == nil || sourceExpr == nil {
 		return expr, false, nil
 	}
 	if makeTypeByPlan2Type(targetType).IsNumeric() && !isSetPlanType(&targetType) {
+		var field *Type
 		if col := expr.GetCol(); col != nil {
 			if nodeID, ok := builder.tag2NodeID[col.RelPos]; ok && nodeID >= 0 && int(nodeID) < len(builder.ctxByNode) {
 				if owner := builder.ctxByNode[nodeID]; owner != nil {
+					// A flattened scalar UPDATE may point straight at the
+					// inner SELECT. Its field identity ends at that boundary.
+					if !explicitCast && owner.subqueryNestingDepth > 0 {
+						return expr, false, nil
+					}
+					if !explicitCast && types.T(expr.Typ.Id).IsMySQLString() && col.RelPos == owner.rootTag() {
+						field = enumSetResultTypeFromProvenance(owner.outputColumnProvenanceForProject(col.ColPos))
+					}
 					if typ := owner.mysqlSpecialCanonicalTypeForExpr(expr); isSetPlanType(typ) {
 						value, err := makeCanonicalSetValue(builder.GetContext(), expr, typ)
 						return value, false, err
@@ -1774,9 +1723,17 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 		if raw, ok := builder.materializeTransparentMySQLSpecialValue(expr); ok {
 			return raw, false, nil
 		}
+		// Grouping and deduplication may retain a field declaration even
+		// when no individual input slot survives. Decode only lossless labels.
+		if mysqlSpecialNumericTypeReversible(field) {
+			value, err := makeMySQLSpecialNumericValue(builder.GetContext(), expr, field)
+			return value, false, err
+		}
 	}
-	if types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
-		builder.isProjectedDisplayValueExpr(expr, isSetDisplayValueExpr, true, nil) {
+	// Explicit integer CAST can request a hidden SET bitmap. An assignment
+	// must use the result exposed by a scalar subquery or set operation.
+	if explicitCast && types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
+		builder.isProjectedDisplayValueExpr(expr, isSetDisplayValueExpr, projectedSetCast, nil) {
 		bitmap, ok := builder.materializeProjectedSetBitmap(expr, nil)
 		if !ok {
 			return nil, false, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven SET bitmap projection")
@@ -1794,13 +1751,21 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 }
 
 func (builder *QueryBuilder) isProjectedEnumOrSetDisplayValueExpr(expr *Expr, visited map[[2]int32]struct{}) bool {
-	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, false, visited)
+	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, projectedJSON, visited)
 }
+
+type displayProjectionUse uint8
+
+const (
+	projectedJSON displayProjectionUse = iota
+	projectedSetCast
+	projectedStorageAssignment
+)
 
 func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	expr *Expr,
 	isDisplayValue func(*Expr) bool,
-	requireAllSetInputs bool,
+	use displayProjectionUse,
 	visited map[[2]int32]struct{},
 ) bool {
 	if isDisplayValue(expr) {
@@ -1814,13 +1779,13 @@ func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	if !ok {
 		return false
 	}
-	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, requireAllSetInputs, visited)
+	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, use, visited)
 }
 
 func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 	nodeID, colPos int32,
 	isDisplayValue func(*Expr) bool,
-	requireAllSetInputs bool,
+	use displayProjectionUse,
 	visited map[[2]int32]struct{},
 ) bool {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
@@ -1840,29 +1805,38 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 	if colPos < 0 || int(colPos) >= len(node.ProjectList) {
 		return false
 	}
+	if use == projectedStorageAssignment {
+		// Carrying hidden storage must never change a DISTINCT/group key.
+		if node.NodeType != plan.Node_PROJECT && node.NodeType != plan.Node_UNION_ALL {
+			return false
+		}
+		if int(nodeID) < len(builder.ctxByNode) {
+			if owner := builder.ctxByNode[nodeID]; owner != nil && (owner.isDistinct || len(owner.groups) != 0 || owner.subqueryNestingDepth != 0) {
+				return false
+			}
+		}
+	}
 	switch node.NodeType {
 	case plan.Node_UNION, plan.Node_UNION_ALL,
 		plan.Node_MINUS, plan.Node_MINUS_ALL,
 		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
-		if !requireAllSetInputs && node.NodeType != plan.Node_UNION && node.NodeType != plan.Node_UNION_ALL {
+		if use == projectedJSON && node.NodeType != plan.Node_UNION && node.NodeType != plan.Node_UNION_ALL {
 			if len(node.Children) == 0 || node.Children[0] < 0 || int(node.Children[0]) >= len(builder.qry.Nodes) {
 				return false
 			}
-			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, requireAllSetInputs, visited)
+			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, use, visited)
 		}
 		if len(node.Children) == 0 {
 			return false
 		}
 		hasDisplayValue := false
 		for _, childID := range node.Children {
-			if builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, requireAllSetInputs, visited) {
+			if builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, use, visited) {
 				hasDisplayValue = true
 				continue
 			}
-			// A NULL branch is neutral only for a SET proof that has at least
-			// one real SET display branch. Do not let an all-NULL expression or
-			// an unrelated integer assignment enter the SET materializer.
-			if requireAllSetInputs && builder.isProjectedNullValueAtNode(childID, colPos, nil) {
+			// A bare NULL is neutral only alongside a proven storage value.
+			if use != projectedJSON && builder.isProjectedNullValueAtNode(childID, colPos, nil) {
 				continue
 			}
 			return false
@@ -1870,13 +1844,12 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 		return hasDisplayValue
 	}
 
-	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, requireAllSetInputs, visited)
+	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, use, visited)
 }
 
 // isProjectedNullValueAtNode follows a projection boundary to prove that an
-// output column is a NULL literal. It is used only to admit a neutral NULL
-// branch alongside a separately proven SET display branch; an all-NULL set
-// operation must not acquire SET provenance by itself.
+// output column is a NULL literal. An all-NULL set operation must not
+// acquire storage provenance by itself.
 func (builder *QueryBuilder) isProjectedNullValueAtNode(
 	nodeID, colPos int32,
 	visited map[[2]int32]struct{},
@@ -2040,16 +2013,18 @@ func (builder *QueryBuilder) materializeTransparentMySQLSpecialValueImpl(expr *E
 	return GetColExpr(raw.Typ, col.RelPos, pos)
 }
 
-// materializeProjectedSetBitmap carries a proven SET bitmap through projection
-// boundaries. Set-operation inputs are materialized at the same hidden position
-// so the node can expose one physical uint64 output. The proof phase above runs
-// first, therefore mixed SET/VARCHAR operations are never mutated here.
-func (builder *QueryBuilder) materializeProjectedSetBitmap(
-	expr *Expr,
-	visited map[[2]int32]struct{},
+func (builder *QueryBuilder) materializeProjectedSetBitmap(expr *Expr, visited map[[2]int32]struct{}) (*Expr, bool) {
+	return builder.materializeProjectedStorage(expr, Type{Id: int32(types.T_uint64)}, visited)
+}
+
+// After proving compatibility, carry one hidden slot at the same position in
+// every arm. Keep ENUM's declaration for conversion and SET's physical bitmap
+// for numeric consumers. Assignment restores the SET declaration at the edge.
+func (builder *QueryBuilder) materializeProjectedStorage(
+	expr *Expr, storageType Type, visited map[[2]int32]struct{},
 ) (*Expr, bool) {
-	if bitmap, ok := storedSetBitmapExpr(expr); ok {
-		return bitmap, true
+	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
+		return raw, true
 	}
 	col := expr.GetCol()
 	if col == nil {
@@ -2059,11 +2034,11 @@ func (builder *QueryBuilder) materializeProjectedSetBitmap(
 	if !ok {
 		return expr, false
 	}
-	return builder.materializeProjectedSetBitmapAtNode(nodeID, col.ColPos, col.RelPos, visited)
+	return builder.materializeProjectedStorageAtNode(nodeID, col.ColPos, col.RelPos, storageType, visited)
 }
 
-func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
-	nodeID, colPos, outputTag int32,
+func (builder *QueryBuilder) materializeProjectedStorageAtNode(
+	nodeID, colPos, outputTag int32, storageType Type,
 	visited map[[2]int32]struct{},
 ) (*Expr, bool) {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
@@ -2074,9 +2049,12 @@ func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
 	if colPos < 0 || int(colPos) >= len(node.ProjectList) {
 		return nil, false
 	}
-	bitmapType := plan.Type{Id: int32(types.T_uint64), NotNullable: node.ProjectList[colPos].Typ.NotNullable}
+	storageType.NotNullable = node.ProjectList[colPos].Typ.NotNullable
+	if isSetPlanType(&storageType) {
+		storageType.Enumvalues = ""
+	}
 	if pos, ok := builder.setBitmapByDisplayNode[key]; ok {
-		return GetColExpr(bitmapType, outputTag, pos), true
+		return GetColExpr(storageType, outputTag, pos), true
 	}
 	if visited == nil {
 		visited = make(map[[2]int32]struct{})
@@ -2102,42 +2080,41 @@ func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
 			if len(child.BindingTags) == 0 {
 				return nil, false
 			}
-			bitmap, found := builder.materializeProjectedSetBitmapAtNode(childID, colPos, child.BindingTags[0], visited)
-			if !found || bitmap.GetCol() == nil || bitmap.GetCol().ColPos != pos {
+			raw, found := builder.materializeProjectedStorageAtNode(childID, colPos, child.BindingTags[0], storageType, visited)
+			if !found || raw.GetCol() == nil || raw.GetCol().ColPos != pos {
 				return nil, false
 			}
 		}
 		leftTag := builder.qry.Nodes[node.Children[0]].BindingTags[0]
-		node.ProjectList = append(node.ProjectList, GetColExpr(bitmapType, leftTag, pos))
+		node.ProjectList = append(node.ProjectList, GetColExpr(storageType, leftTag, pos))
 		builder.setBitmapByDisplayNode[key] = pos
-		return GetColExpr(bitmapType, outputTag, pos), true
+		return GetColExpr(storageType, outputTag, pos), true
 	}
 
 	displayExpr := node.ProjectList[colPos]
-	// A pure NULL UNION branch has no stored SET bitmap, but it must still
-	// contribute a nullable hidden bitmap column so that the set operation keeps
-	// NULL rows NULL while non-NULL branches retain their original bitmaps.
+	var raw *Expr
 	if isNullLiteralExpr(displayExpr) {
-		bitmap := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_uint64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+		storageType.NotNullable = false
+		raw = plan.NewLiteralExpr(storageType, &plan.Literal{Isnull: true})
+	} else {
+		var found bool
+		raw, found = builder.materializeProjectedStorage(displayExpr, storageType, visited)
+		if !found {
+			return nil, false
 		}
-		pos := int32(len(node.ProjectList))
-		node.ProjectList = append(node.ProjectList, bitmap)
-		builder.setBitmapByDisplayNode[key] = pos
-		return GetColExpr(bitmap.Typ, outputTag, pos), true
-	}
-
-	bitmap, found := builder.materializeProjectedSetBitmap(displayExpr, visited)
-	if !found {
-		return nil, false
 	}
 	pos := int32(len(node.ProjectList))
-	node.ProjectList = append(node.ProjectList, bitmap)
-	bitmapType = bitmap.Typ
-	bitmapType.Enumvalues = ""
+	node.ProjectList = append(node.ProjectList, raw)
 	builder.setBitmapByDisplayNode[key] = pos
-	return GetColExpr(bitmapType, outputTag, pos), true
+	return GetColExpr(raw.Typ, outputTag, pos), true
+}
+
+func bindInsertValueExpr(binder Binder, astExpr tree.Expr, colTyp Type) (*plan.Expr, error) {
+	expr, err := binder.BindExpr(astExpr, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	return mysqlSpecialAssignmentValue(astExpr, expr, colTyp), nil
 }
 
 func forceCastExprWithName(ctx context.Context, expr *Expr, targetType Type, funcName string) (*Expr, error) {
@@ -2218,26 +2195,47 @@ func insertDecimalLiteralNeedsAdjustment(proc *process.Process, numVal *tree.Num
 	return err != nil || !canInsert
 }
 
-// boundDecimalRadixAssignmentSource normalizes only syntax-owned radix
+// normalizeBoundDecimalRadixAssignment normalizes only syntax-owned radix
 // literals. Binary data and persisted column expressions keep their decoding.
-func boundDecimalRadixAssignmentSource(source *Expr, target Type) *Expr {
+func normalizeBoundDecimalRadixAssignment(ctx context.Context, expr, source *Expr, target Type) (*Expr, error) {
 	if !types.T(target.Id).IsDecimal() || !isBinaryNumericLiteral(source) {
-		return nil
+		return expr, nil
 	}
-	lit := source.GetLit()
-	if lit.Isnull || lit.Src != nil {
-		return nil
+	lit := plan.NumericLiteralSource(source)
+	if lit == nil || lit.Isnull || lit.Src != nil {
+		return expr, nil
 	}
 	value, ok := lit.Value.(*plan.Literal_Sval)
 	if !ok {
-		return nil
+		return expr, nil
 	}
 	raw := strings.TrimLeft(value.Sval, "\x00")
-	if len(raw) > 32 {
-		return MakePlan2StringConstExprWithType("1e77")
+	digits := "1e77"
+	if len(raw) <= 32 {
+		var magnitude big.Int
+		digits = magnitude.SetBytes([]byte(raw)).String()
 	}
-	var magnitude big.Int
-	return MakePlan2StringConstExprWithType(magnitude.SetBytes([]byte(raw)).String())
+	radix := MakePlan2StringConstExprWithType(digits)
+	if !plan.IsGuardedLiteralCase(source.GetF()) {
+		return radix, nil
+	}
+	if expr == source {
+		return replaceGuardedLiteral(ctx, source, radix)
+	}
+	// The producer owns the guarded expression. Consume its projected value
+	// once, including its NULL and error behavior, without copying the guard.
+	return decimalRadixAssignmentWithNullCheck(ctx, expr, radix)
+}
+
+func decimalRadixAssignmentWithNullCheck(ctx context.Context, source, radix *Expr) (*Expr, error) {
+	isNull, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*Expr{source})
+	if err != nil {
+		return nil, err
+	}
+	nullValue := makePlan2NullConstExprWithType()
+	nullValue.Typ = radix.Typ
+	nullValue.Typ.NotNullable = false
+	return BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{isNull, nullValue, radix})
 }
 
 // decimalRadixAssignmentSource serves VALUES before binding their literals.
@@ -2591,6 +2589,7 @@ func buildValueScan(
 			}
 			binder := NewDefaultBinder(builder.GetContext(), nil, nil, sourceType, nil)
 			binder.builder = builder
+			binder.tableDef = tableDef
 			for _, r := range slt.Rows {
 				// Keep legacy implicit TIMESTAMP NULL semantics consistent with
 				// the main INSERT value-scan path. This must run before the
@@ -2655,7 +2654,7 @@ func buildValueScan(
 						return nil, err
 					}
 				} else {
-					defExpr, err = binder.BindExpr(r[i], 0, true)
+					defExpr, err = bindInsertValueExpr(binder, r[i], col.Typ)
 					if err != nil {
 						return nil, err
 					}
@@ -2692,15 +2691,7 @@ func buildValueScan(
 			Name:  colName,
 			Typ:   col.Typ,
 		}
-		expr := &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(i),
-				},
-			},
-		}
+		expr := GetColExpr(col.Typ, lastTag, int32(i))
 		projectList[i] = expr
 	}
 
@@ -2749,13 +2740,7 @@ func buildValueScan(
 				Name:  fmt.Sprintf("column_%d", len(valueScanTableDef.Cols)),
 				Typ:   col.Typ,
 			})
-			projectList = append(projectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(len(projectList)),
-				}},
-			})
+			projectList = append(projectList, GetColExpr(col.Typ, lastTag, int32(len(projectList))))
 		}
 		if err := expandDefaultExprsInValueScan(
 			builder.GetContext(), tableDef, effectiveColumns, rowsetData,
@@ -2882,15 +2867,7 @@ func appendPrimaryConstraintPlan(
 		if needCheck && !useFuzzyFilter {
 			// make plan: sink_scan -> group_by -> filter  //check if pk is unique in rows
 			lastNodeId = appendSinkScanNode(builder, bindCtx, sourceStep)
-			pkColExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(pkPos),
-						Name:   tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			pkColExpr := plan.NewColExpr(pkTyp, 0, int32(pkPos), tableDef.Pkey.PkeyColName)
 			pkColExpr, err = bindPrimaryKeyIdentityExpr(builder, pkColExpr, pkTyp)
 			if err != nil {
 				return err
@@ -2901,14 +2878,7 @@ func appendPrimaryConstraintPlan(
 			}
 
 			countType := types.T_int64.ToType()
-			countColExpr := &plan.Expr{
-				Typ: makePlan2TypeValue(&countType),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						Name: tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			countColExpr := plan.NewColExpr(makePlan2TypeValue(&countType), 0, 0, tableDef.Pkey.PkeyColName)
 
 			eqCheckExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{MakePlan2Int64ConstExprWithType(1), countColExpr})
 			if err != nil {
@@ -2918,12 +2888,7 @@ func appendPrimaryConstraintPlan(
 			// therefore arrive here as serial(...) bytes; recover the original
 			// value for the user-facing duplicate-entry message without changing
 			// the bit-preserving grouping semantics.
-			displayExpr := &Expr{
-				Typ: pkColExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{ColPos: 1, Name: tableDef.Cols[pkPos].Name},
-				},
-			}
+			displayExpr := plan.NewColExpr(pkColExpr.Typ, 0, 1, tableDef.Cols[pkPos].Name)
 			pkType := types.T(pkTyp.Id)
 			if pkType == types.T_float32 || pkType == types.T_float64 {
 				displayExpr, err = MakeSerialExtractExpr(builder.GetContext(), displayExpr, pkTyp, 0)
@@ -2960,28 +2925,12 @@ func appendPrimaryConstraintPlan(
 
 		if needCheck && useFuzzyFilter {
 			rfTag := builder.genNewMsgTag()
-			probeExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						Name:   tableDef.Pkey.PkeyColName,
-						ColPos: int32(pkPos),
-					},
-				},
-			}
+			probeExpr := plan.NewColExpr(pkTyp, 0, int32(pkPos), tableDef.Pkey.PkeyColName)
 			probeExpr, err = bindPrimaryKeyIdentityExpr(builder, probeExpr, pkTyp)
 			if err != nil {
 				return err
 			}
-			sourcePKExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(pkPos),
-						Name:   tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			sourcePKExpr := plan.NewColExpr(pkTyp, 0, int32(pkPos), tableDef.Pkey.PkeyColName)
 			sourcePKExpr, err = bindPrimaryKeyIdentityExpr(builder, sourcePKExpr, pkTyp)
 			if err != nil {
 				return err
@@ -3014,15 +2963,7 @@ func appendPrimaryConstraintPlan(
 				}
 			}
 
-			scanPKExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						ColPos: int32(len(scanTableDef.Cols) - 1),
-						Name:   tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			scanPKExpr := plan.NewColExpr(pkTyp, 0, int32(len(scanTableDef.Cols)-1), tableDef.Pkey.PkeyColName)
 			scanPKExpr, err = bindPrimaryKeyIdentityExpr(builder, scanPKExpr, pkTyp)
 			if err != nil {
 				return err
@@ -3072,15 +3013,7 @@ func appendPrimaryConstraintPlan(
 			}
 
 			if len(pkFilterExprs) == 0 {
-				buildExpr := &plan.Expr{
-					Typ: scanPKExpr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: 0,
-						},
-					},
-				}
+				buildExpr := GetColExpr(scanPKExpr.Typ, 0, 0)
 				probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(
 					rfTag,
 					false,
@@ -3117,32 +3050,10 @@ func appendPrimaryConstraintPlan(
 
 				scanTableDef.Cols = []*plan.ColDef{tableDef.Cols[pkPos], rowIdDef}
 
-				scanPkExpr := &Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							Name: tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
-				scanRowIdExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							ColPos: 1,
-							Name:   rowIdDef.Name,
-						},
-					},
-				}
+				scanPkExpr := plan.NewColExpr(pkTyp, 0, 0, tableDef.Pkey.PkeyColName)
+				scanRowIdExpr := plan.NewColExpr(rowIdDef.Typ, 0, 1, rowIdDef.Name)
 
-				probeExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							Name: tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
+				probeExpr := plan.NewColExpr(pkTyp, 0, 0, tableDef.Pkey.PkeyColName)
 				scanNode := &Node{
 					NodeType:    plan.Node_TABLE_SCAN,
 					Stats:       &plan.Stats{},
@@ -3152,57 +3063,16 @@ func appendPrimaryConstraintPlan(
 				}
 				rightId := builder.appendNode(scanNode, bindCtx)
 
-				pkColExpr := &Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							RelPos: 1,
-							ColPos: int32(pkPos),
-							Name:   tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
-				rightExpr := &Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							Name: tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
+				pkColExpr := plan.NewColExpr(pkTyp, 1, int32(pkPos), tableDef.Pkey.PkeyColName)
+				rightExpr := plan.NewColExpr(pkTyp, 0, 0, tableDef.Pkey.PkeyColName)
 				condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{pkColExpr, rightExpr})
 				if err != nil {
 					return err
 				}
-				rightRowIdExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							ColPos: 1,
-							Name:   rowIdDef.Name,
-						},
-					},
-				}
-				rowIdExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							RelPos: 1,
-							ColPos: int32(rowIdIdx),
-							Name:   rowIdDef.Name,
-						},
-					},
-				}
+				rightRowIdExpr := plan.NewColExpr(rowIdDef.Typ, 0, 1, rowIdDef.Name)
+				rowIdExpr := plan.NewColExpr(rowIdDef.Typ, 1, int32(rowIdIdx), rowIdDef.Name)
 
-				buildExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: 0,
-						},
-					},
-				}
+				buildExpr := GetColExpr(pkTyp, 0, 0)
 				probeSpec, buildSpec, hasRuntimeFilter := builder.makeExactRuntimeFilterPair(
 					rfTag,
 					false,
@@ -3232,59 +3102,14 @@ func appendPrimaryConstraintPlan(
 
 				// append agg node.
 				aggGroupBy := []*Expr{
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								ColPos: 0,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								ColPos: 1,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: pkColExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								ColPos: 2,
-								Name:   tableDef.Pkey.PkeyColName,
-							},
-						}},
+					plan.NewColExpr(rowIdExpr.Typ, 0, 0, catalog.Row_ID),
+					plan.NewColExpr(rowIdExpr.Typ, 0, 1, catalog.Row_ID),
+					plan.NewColExpr(pkColExpr.Typ, 0, 2, tableDef.Pkey.PkeyColName),
 				}
 				aggProject := []*Expr{
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								RelPos: -1,
-								ColPos: 0,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								RelPos: -1,
-								ColPos: 1,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: pkColExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								RelPos: -1,
-								ColPos: 2,
-								Name:   tableDef.Pkey.PkeyColName,
-							},
-						}},
+					plan.NewColExpr(rowIdExpr.Typ, -1, 0, catalog.Row_ID),
+					plan.NewColExpr(rowIdExpr.Typ, -1, 1, catalog.Row_ID),
+					plan.NewColExpr(pkColExpr.Typ, -1, 2, tableDef.Pkey.PkeyColName),
 				}
 				aggNode := &Node{
 					NodeType:    plan.Node_AGG,
@@ -3297,30 +3122,13 @@ func appendPrimaryConstraintPlan(
 
 				// append filter node
 				filterExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not_in_rows", []*Expr{
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{ColPos: 1, Name: catalog.Row_ID},
-						},
-					},
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{ColPos: 0, Name: catalog.Row_ID},
-						},
-					},
+					plan.NewColExpr(rowIdExpr.Typ, 0, 1, catalog.Row_ID),
+					plan.NewColExpr(rowIdExpr.Typ, 0, 0, catalog.Row_ID),
 				})
 				if err != nil {
 					return err
 				}
-				colExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							Name: rowIdDef.Name,
-						},
-					},
-				}
+				colExpr := plan.NewColExpr(rowIdDef.Typ, 0, 0, rowIdDef.Name)
 
 				lastNodeId = builder.appendNode(&Node{
 					NodeType:   plan.Node_FILTER,
@@ -3328,12 +3136,7 @@ func appendPrimaryConstraintPlan(
 					FilterList: []*Expr{filterExpr},
 					ProjectList: []*Expr{
 						colExpr,
-						{
-							Typ: tableDef.Cols[pkPos].Typ,
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{ColPos: 2, Name: tableDef.Cols[pkPos].Name},
-							},
-						},
+						plan.NewColExpr(tableDef.Cols[pkPos].Typ, 0, 2, tableDef.Cols[pkPos].Name),
 					},
 				}, bindCtx)
 
@@ -3344,12 +3147,11 @@ func appendPrimaryConstraintPlan(
 				}
 
 				varcharType := types.T_varchar.ToType()
-				varcharExpr, err := makePlan2CastExpr(builder.GetContext(), &Expr{
-					Typ: tableDef.Cols[pkPos].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{ColPos: 1, Name: tableDef.Cols[pkPos].Name},
-					},
-				}, makePlan2Type(&varcharType))
+				varcharExpr, err := makePlan2CastExpr(
+					builder.GetContext(),
+					plan.NewColExpr(tableDef.Cols[pkPos].Typ, 0, 1, tableDef.Cols[pkPos].Name),
+					makePlan2Type(&varcharType),
+				)
 				if err != nil {
 					return err
 				}

@@ -83,3 +83,30 @@ func executeStatusStmtInBack(backSes *backSession,
 
 	return
 }
+
+// Publish only after the procedure statement has completed successfully.
+// Internal background work can generate its own keys using a separate process.
+func publishProcedureInsertID(backSes *backSession, execCtx *ExecCtx) {
+	owner := upstreamUserSession(backSes)
+	if owner == nil {
+		return
+	}
+	switch stmt := execCtx.stmt.(type) {
+	case *tree.Insert:
+		if id, generated := insertStatementLastInsertID(execCtx, stmt); generated {
+			owner.SetLastInsertID(id)
+		}
+	case *tree.Replace:
+		if id := execCtx.proc.GetStatementLastInsertID(); id != 0 {
+			owner.SetLastInsertID(id)
+		}
+	case *tree.Load:
+		if id := execCtx.proc.GetStatementLastInsertID(); id != 0 && (len(stmt.MCAPMappings) <= 1 || multiInsertHasUniqueAutoIncrTarget(execCtx)) {
+			owner.SetLastInsertID(id)
+		}
+	case *tree.MultiInsert:
+		if id := execCtx.proc.GetStatementLastInsertID(); id != 0 && multiInsertHasUniqueAutoIncrTarget(execCtx) {
+			owner.SetLastInsertID(id)
+		}
+	}
+}

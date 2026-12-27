@@ -233,6 +233,9 @@ func TestAlterCopyDefaultWaitsForSequenceReplacement(t *testing.T) {
 		_, err := a.ExecContext(ctx, copySQL)
 		require.ErrorContains(t, err, "1205")
 		exec(b, "commit")
+		// Only the conflict probe needs a short timeout. The successful
+		// copy can wait for the remote commit and lock release.
+		exec(a, "set lock_wait_timeout=default")
 		exec(a, copySQL)
 		require.NoError(t, a.QueryRowContext(ctx, "select v from src").Scan(&n))
 		require.Equal(t, 4, n)

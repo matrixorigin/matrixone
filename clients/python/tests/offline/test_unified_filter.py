@@ -159,7 +159,7 @@ class TestUnifiedFilter(unittest.TestCase):
         query = self.user_query.filter_by(city="北京", age=25)
         sql, params = query._build_sql()
 
-        expected_sql = "SELECT users.id, users.name, users.email, users.age, users.city FROM users WHERE city = '北京' AND age = 25"
+        expected_sql = "SELECT users.id, users.name, users.email, users.age, users.city FROM users WHERE users.city = '北京' AND users.age = 25"
         self.assertEqual(sql, expected_sql)
         self.assertEqual(params, [])
 
@@ -169,7 +169,9 @@ class TestUnifiedFilter(unittest.TestCase):
         query._where_params.append(25)  # Simulate parameter
         sql, params = query._build_sql()
 
-        expected_sql = "SELECT users.id, users.name, users.email, users.age, users.city FROM users WHERE city = '北京'"
+        expected_sql = (
+            "SELECT users.id, users.name, users.email, users.age, users.city FROM users WHERE users.city = '北京'"
+        )
         self.assertEqual(sql, expected_sql)
         self.assertEqual(params, [25])
 

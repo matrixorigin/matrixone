@@ -88,7 +88,7 @@ func (m *MemCache) admitDecodes(v *IOVector) {
 	if !ok {
 		return
 	}
-	path, err := ParsePath(v.FilePath)
+	path, err := v.parsedFilePath()
 	if err != nil {
 		return
 	}
@@ -102,7 +102,7 @@ func (m *MemCache) admitDecodes(v *IOVector) {
 		if size <= 0 {
 			size = entry.Size
 		}
-		key, eligible := v.cacheKey(path.File, idx, true)
+		key, eligible := v.cacheKeyClean(path.File, idx, true)
 		if !eligible || size > 0 && !admitter.Admits(key, int64(m.BackingSize(int(size)))) {
 			entry.cacheAdmissionOwner = m
 			entry.cacheAllocationMode = cacheAllocationTransient

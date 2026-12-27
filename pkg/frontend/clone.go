@@ -1315,6 +1315,10 @@ func handleCloneDatabaseWithSource(
 	if reqCtx.Value(tree.CloneLevelCtxKey{}) == nil {
 		reqCtx = context.WithValue(reqCtx, tree.CloneLevelCtxKey{}, tree.NormalCloneLevelDatabase)
 	}
+	var ownedEvoBatch *compile.SchemaEvolutionDeferredBatch
+	if compile.SchemaEvolutionDeferredBatchFromContext(reqCtx) == nil {
+		reqCtx, ownedEvoBatch = compile.WithSchemaEvolutionDeferredBatch(reqCtx)
+	}
 
 	if bh == nil {
 		if hook := cloneSourceSnapshotHook.Load(); hook != nil {
@@ -1873,6 +1877,12 @@ func handleCloneDatabaseWithSource(
 		// clone must remain atomic. Mark view restoration so ResolveUdf uses the
 		// same clone transaction and can bind newly restored functions.
 		if err = restoreViews(withResolveUdfInCallerTxn(ctx1), ses, bh, "", rewrittenViewMap, source.toAccountId, rewrittenViews, true); err != nil {
+			return
+		}
+	}
+
+	if ownedEvoBatch != nil {
+		if err = flushSchemaEvolutionDeferredBatch(reqCtx, bh, ownedEvoBatch, parserLowerCaseTableNames(ses)); err != nil {
 			return
 		}
 	}

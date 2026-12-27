@@ -578,7 +578,7 @@ func explainSinglePlan(qry *plan.Query, ctx context.Context, buffer *ExplainData
 
 	for index, rootNodeID := range qry.Steps {
 		logutil.Debugf("------------------------------------Query Plan-%v ---------------------------------------------", index)
-		settings := FormatSettings{buffer: buffer}
+		settings := FormatSettings{buffer: buffer, domains: qry.LocalRuntimeFilterDomains}
 
 		if isForest {
 			title := fmt.Sprintf("Plan %v:", index)
@@ -652,6 +652,23 @@ func DebugPlan(pl *plan.Plan) string {
 	}
 }
 
+// keyBitmapColumns returns the columns that the scan scanID filters by a join's
+// build keys with a filter that may become an exact bitmap.
+func keyBitmapColumns(domains []*plan.LocalRuntimeFilterDomain, scanID int32) []string {
+	var columns []string
+	for _, d := range domains {
+		if d == nil || !d.KeyBitmap {
+			continue
+		}
+		for _, target := range d.Targets {
+			if target.ScanNodeId == scanID {
+				columns = append(columns, target.ColumnName)
+			}
+		}
+	}
+	return columns
+}
+
 func explainStep(ctx context.Context, step *plan.Node, nodes []*plan.Node, settings *FormatSettings, options *ExplainOptions) error {
 	nodedescImpl := NewNodeDescriptionImpl(step)
 
@@ -716,6 +733,10 @@ func explainStep(ctx context.Context, step *plan.Node, nodes []*plan.Node, setti
 					}
 					settings.buffer.PushNewLine(tableDef, false, settings.level)
 				}
+			}
+
+			if columns := keyBitmapColumns(settings.domains, step.NodeId); len(columns) != 0 {
+				settings.buffer.PushNewLine("Join Key Bitmap: "+strings.Join(columns, ", "), false, settings.level)
 			}
 
 			if nodedescImpl.Node.NodeType == plan.Node_VALUE_SCAN {

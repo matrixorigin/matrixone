@@ -150,3 +150,42 @@ exit 2
 		previous = index
 	}
 }
+
+// A tool can emit valid paths and then fail (for example, on an unreadable
+// directory). A partial list must never be handed to mo-tester as a full suite.
+func TestRunBVTGroupRejectsPartialDiscovery(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"find", "printf '%s\\n' \"$1/array/selected.sql\"\nexit 17\n"},
+		{"sort", "cat\nexit 17\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			cases := filepath.Join(root, "cases")
+			tester := filepath.Join(root, "tester")
+			bin := filepath.Join(root, "bin")
+			for _, dir := range []string{filepath.Join(cases, "array"), tester, bin} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(cases, "array", "selected.sql"), []byte("select 1;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bin, tc.name), []byte("#!/bin/sh\n"+tc.body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(root, "started")
+			if err := os.WriteFile(filepath.Join(tester, "run.sh"), []byte("#!/bin/sh\n: > \"$MARKER\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", "run_bvt_group.sh", tester, cases, "0")
+			cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "MARKER="+marker)
+			if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "Failed to enumerate BVT scripts") {
+				t.Fatalf("expected discovery failure; got %v:\n%s", err, out)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("tester should not have run: stat error = %v", err)
+			}
+		})
+	}
+}

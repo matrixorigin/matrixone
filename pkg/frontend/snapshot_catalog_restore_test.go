@@ -54,8 +54,7 @@ func TestRestoreRoleGrantsKeepsTargetCatalog(t *testing.T) {
 		{name: "insert failure", from: 7, to: 7, fail: insert, wantCommands: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := &backgroundExecTest{}
-			base.init()
+			base := newBackgroundExecTest()
 			injected := errors.New("restore failed")
 			if tc.fail != "" {
 				base.sql2err[tc.fail] = injected
@@ -87,8 +86,7 @@ func TestInsertRolePrivilegeRestoreRows(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 20)
 	for _, count := range []int{0, 255, 256, 257, 512} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			rows := make([]rolePrivilegeRestoreRow, count)
 			for i := range rows {
 				rows[i] = rolePrivilegeRestoreRow{
@@ -236,8 +234,7 @@ func TestLoadCatalogRestorePrincipalIdentityMap(t *testing.T) {
 	targetRoleSQL := "select cast(role_id as char), role_name from mo_catalog.mo_role order by role_id"
 
 	newBackgroundExec := func() *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[sourceUserSQL] = newMrsForRestoreStringRows(
 			[]string{"user_id", "user_name"},
 			[][]interface{}{{"7", "publisher_user"}},
@@ -286,8 +283,7 @@ func TestCreatePubsValidatesTargetAccount(t *testing.T) {
 	require.NoError(t, createPubs(t.Context(), "", nil, "snapshot", 42, nil, nil))
 
 	pubInfo := &pubsub.PubInfo{PubAccountName: "publisher", PubName: "orders_pub"}
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts(
 		[][]interface{}{{uint64(1), "another_account", "open", uint64(1), nil}},
 	)
@@ -474,8 +470,7 @@ func TestLoadRolePrivilegesAtSnapshotValidatesCatalogRows(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			row := slices.Clone(validRow)
 			row[test.column] = test.value
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[query] = newMrsForRestoreStringRows(
 				[]string{
 					"role_id", "role_name", "obj_type", "obj_id", "privilege_id",

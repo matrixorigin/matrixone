@@ -309,3 +309,62 @@ func pythonStdlibEnvironment() []string {
 	}
 	return env
 }
+
+func TestUTSetupSummaryKeepsValidPrefixBeforeTruncatedUTF8(t *testing.T) {
+	const valid = `{"Output":"MO_UT_SETUP fixture=shared-cluster phase=start duration=1s status=ready 完成"}`
+	const malformedTail = "{\"Output\": \"\xe4\xb8"
+	for _, tt := range []struct {
+		name    string
+		report  string
+		want    string
+		bad     bool
+		failure bool
+	}{
+		{"valid Unicode", valid, "count=1 total=1.00s", false, false},
+		{"truncated UTF-8 tail", valid + "\n" + malformedTail, "count=1 total=1.00s", true, false},
+		{"invalid bytes then valid record", valid + "\n" + malformedTail + "\n" + valid, "", false, true},
+		{"ordinary truncated JSON", valid + "\n{truncated", "count=1 total=1.00s", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "report.json")
+			if err := os.WriteFile(path, []byte(tt.report), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("python3", "summarize_ut_setup.py", path)
+			cmd.Env = pythonStdlibEnvironment()
+			out, err := cmd.CombinedOutput()
+			text := string(out)
+			if tt.failure {
+				if err == nil || !strings.Contains(text, "UnicodeDecodeError") {
+					t.Fatalf("non-tail corruption must still fail: %v\n%s", err, out)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(text, tt.want) ||
+				strings.Contains(text, "ignored malformed JSON lines=1") != tt.bad {
+				t.Fatalf("summary: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestUTAdmissionHolderHelperKeepsEvidenceBeforeTruncatedUTF8(t *testing.T) {
+	const start = `{"Time":"2026-09-16T00:00:00Z","Action":"start","Package":"example/dml"}`
+	const acquire = `{"Time":"2026-09-16T00:00:01Z","Action":"output","Package":"example/dml","Test":"TestFirst","Output":"MO_UT_SETUP fixture=embedded-cluster cluster_id=1 pid=10 phase=admission-acquire duration=1s status=ready wait=1s"}`
+	const release = `{"Time":"2026-09-16T00:00:04Z","Action":"output","Package":"example/dml","Output":"MO_UT_SETUP fixture=embedded-cluster cluster_id=1 pid=10 phase=admission-release duration=1ms status=ready admission_released=true"}`
+	path := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(path, []byte(strings.Join([]string{start, acquire, release, "\xe4\xb8"}, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `from pathlib import Path
+from summarize_ut_setup import admission_holders
+import sys
+lines = admission_holders(Path(sys.argv[1]))
+assert any("explicit=1 process-exit-inferred=0 unresolved=0" in line for line in lines), lines
+`
+	cmd := exec.Command("python3", "-c", script, path)
+	cmd.Env = pythonStdlibEnvironment()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("holder helper: %v\n%s", err, out)
+	}
+}

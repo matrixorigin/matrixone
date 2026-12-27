@@ -72,8 +72,7 @@ from issue_27660_alter_source publication issue_27660_alter_external_pub;
 create database issue_27660_alter_external_branch;
 data branch create table issue_27660_alter_external_branch.child
 from issue_27660_alter_external_sub.base;
-create snapshot issue_27660_alter_external_owner
-for account issue_27660_alter_external;
+create snapshot issue_27660_alter_external_owner for cluster;
 alter table issue_27660_alter_external_branch.child
 add column altered int default 7;
 set @issue_27660_alter_external_id = (

@@ -21,10 +21,10 @@ import (
 	"encoding/csv"
 	"fmt"
 	"math"
+	"math/big"
 	"path"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1137,10 +1137,18 @@ func PreparedPlanHasDeferredNumericFunction(preparePlan *Plan) bool {
 // decoded. In particular, this avoids scanning/deep-copying the entire plan
 // on every ordinary execution.
 func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
-	if preparePlan == nil || preparePlan.GetQuery() == nil {
-		return nil
+	numeric, _ := PreparedPlanNumericMarkers(preparePlan)
+	return numeric
+}
+
+// PreparedPlanNumericMarkers collects ordinary numeric conversions and the
+// independently evolving BIT_COUNT markers in one walk at PREPARE or rebind.
+func PreparedPlanNumericMarkers(preparePlan *Plan) (numeric, bitCount []int32) {
+	if preparePlan.GetQuery() == nil {
+		return nil, nil
 	}
 	positions := make(map[int32]struct{})
+	bitPositions := make(map[int32]struct{})
 	query := preparePlan.GetQuery()
 	for nodeID, node := range query.Nodes {
 		if node == nil {
@@ -1153,8 +1161,11 @@ func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
 				if nestedFn != nil && nestedFn.Func != nil &&
 					strings.EqualFold(nestedFn.Func.GetObjName(), "bit_count") &&
 					len(nestedFn.Args) == 1 && isPreparedNumericFallbackExpr(nestedFn.Args[0]) {
-					// BIT_COUNT's dedicated collector owns this fallback marker.
-					// Other consumers of the marker are still visited separately.
+					// A BIT_COUNT inside another expression has the same marker
+					// contract as a direct projection. Explicit casts have no fallback.
+					for pos := range preparedNumericValueParamPositions(nestedFn.Args[0]) {
+						bitPositions[pos] = struct{}{}
+					}
 					return nil
 				}
 				for _, source := range integerArgumentSources(nested) {
@@ -1177,6 +1188,10 @@ func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
 			return nil
 		})
 	}
+	return sortedParamPositions(positions), sortedParamPositions(bitPositions)
+}
+
+func sortedParamPositions(positions map[int32]struct{}) []int32 {
 	if len(positions) == 0 {
 		return nil
 	}
@@ -1184,7 +1199,7 @@ func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
 	for pos := range positions {
 		result = append(result, pos)
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	slices.Sort(result)
 	return result
 }
 
@@ -1447,7 +1462,8 @@ func preparedComparisonUsesResultMarker(positions map[int32]struct{}, result *pl
 // marker positions whose prepare-time binary-string default must be rebound
 // only when execution supplies a numeric domain.
 func PreparedPlanBitCountFallbackParamPositions(preparePlan *Plan) []int32 {
-	return preparedPlanFunctionFallbackParamPositions(preparePlan, "bit_count")
+	_, positions := PreparedPlanNumericMarkers(preparePlan)
+	return positions
 }
 
 // PreparedPlanConversionParamPositions returns the marker positions used as
@@ -1520,35 +1536,6 @@ func PreparedPlanInetNtoaParamPositions(preparePlan *Plan) []int32 {
 		result = append(result, position)
 	}
 	slices.Sort(result)
-	return result
-}
-
-func preparedPlanFunctionFallbackParamPositions(preparePlan *Plan, functionName string) []int32 {
-	if preparePlan == nil || preparePlan.GetQuery() == nil {
-		return nil
-	}
-	positions := make(map[int32]struct{})
-	_ = plan.VisitExpressionsInOwner(preparePlan, func(expr *plan.Expr) error {
-		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.GetObjName(), functionName) || len(fn.Args) != 1 {
-			return nil
-		}
-		if !isPreparedNumericFallbackExpr(fn.Args[0]) {
-			return nil
-		}
-		for pos := range preparedNumericValueParamPositions(fn.Args[0]) {
-			positions[pos] = struct{}{}
-		}
-		return nil
-	})
-	if len(positions) == 0 {
-		return nil
-	}
-	result := make([]int32, 0, len(positions))
-	for pos := range positions {
-		result = append(result, pos)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
 	return result
 }
 
@@ -1652,14 +1639,7 @@ func rejectsNull(filter *plan.Expr, proc *process.Process) bool {
 func replaceColRefWithNull(expr *plan.Expr) *plan.Expr {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		expr = &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: true,
-				},
-			},
-		}
+		expr = plan.NewLiteralExpr(expr.Typ, &plan.Literal{Isnull: true})
 
 	case *plan.Expr_F:
 		for i, arg := range exprImpl.F.Args {
@@ -2891,6 +2871,9 @@ func validateHiveOptionConsistency(param *tree.ExternParam) error {
 }
 
 func InitInfileParam(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
 		if handled, err := parseHiveOptionKV(param, key, param.Option[i+1]); handled {
@@ -2906,7 +2889,7 @@ func InitInfileParam(param *tree.ExternParam) error {
 			param.CompressType = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -2923,6 +2906,8 @@ func InitInfileParam(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -2931,6 +2916,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -2951,6 +2939,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 }
 
 func InitS3Param(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	param.S3Param = &tree.S3Parameter{}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
@@ -2983,7 +2974,7 @@ func InitS3Param(param *tree.ExternParam) error {
 			param.S3Param.ExternalId = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -3000,6 +2991,8 @@ func InitS3Param(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3008,6 +3001,9 @@ func InitS3Param(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -3135,6 +3131,9 @@ func GetCSVComment(param *tree.ExternParam) string {
 }
 
 func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	param.ScanType = tree.S3
 	param.S3Param = &tree.S3Parameter{}
@@ -3194,9 +3193,13 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			// InitInfileOrStageParam. Keep the raw option for show/serialization
 			// compatibility, but never let it override the resolved S3 prefix.
 			continue
+		case "compression":
+			if !param.HasMCAPOptions() {
+				return moerr.NewBadConfig(param.Ctx, "the keyword 'compression' is not support")
+			}
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -3213,6 +3216,8 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3223,6 +3228,12 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 		}
 	}
 
+	if param.Format == tree.MCAP {
+		if !validMCAPCompression(param.CompressType) {
+			return moerr.NewNotSupported(param.Ctx, "outer compression is not supported for MCAP")
+		}
+		param.CompressType = tree.NOCOMPRESS
+	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
 	}
@@ -3240,6 +3251,9 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 }
 
 func InitInfileOrStageParam(param *tree.ExternParam, proc *process.Process) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	fpath := GetFilePathFromParam(param)
 	if param.StageFilepath != "" {
@@ -3337,6 +3351,12 @@ func etlPathWithType(param *tree.ExternParam, prefix string) (string, error) {
 	return fileservice.JoinPath(buf.String(), prefix), nil
 }
 
+// IsSharedETLSource classifies the resolved source without opening it.
+func IsSharedETLSource(param *tree.ExternParam, file string) bool {
+	target, err := etlPathWithType(param, file)
+	return err == nil && fileservice.IsSharedETLPath(param.FileService, target)
+}
+
 func GetForETLWithType(param *tree.ExternParam, prefix string) (res fileservice.ETLFileService, readPath string, err error) {
 	target, err := etlPathWithType(param, prefix)
 	if err != nil {
@@ -3402,7 +3422,12 @@ func StatFile(param *tree.ExternParam) error {
 
 // readDirEntries pushes to l the paths of the entries of the directory prefix that match
 // pattern, files if last and directories otherwise, and to l2 the sizes of the files.
-func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List) error {
+func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List, mcapBudget *int) error {
+	if mcapBudget != nil {
+		if err := param.Ctx.Err(); err != nil {
+			return err
+		}
+	}
 	fs, readPath, err := GetForETLWithType(param, prefix)
 	if err != nil {
 		return err
@@ -3418,6 +3443,11 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 		if err != nil {
 			return err
 		}
+		if mcapBudget != nil {
+			if err := param.Ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if entry.IsDir != last {
 			matched, err := path.Match(pattern, entry.Name)
 			if err != nil {
@@ -3426,13 +3456,19 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 			if !matched {
 				continue
 			}
-			name := path.Join(prefix, entry.Name)
-			l.PushBack(name)
+			matchedPath := path.Join(prefix, entry.Name)
+			if mcapBudget != nil {
+				if l.Len() >= 65536 || len(matchedPath) > *mcapBudget {
+					return moerr.NewInvalidInput(param.Ctx, "MCAP file list limit")
+				}
+				*mcapBudget -= len(matchedPath)
+			}
+			l.PushBack(matchedPath)
 			if !entry.IsDir {
 				l2.PushBack(entry.Size)
 				if s3, ok := fs.(*fileservice.S3FS); ok && param.ParquetLoadIdentities != nil {
 					if id, ok := s3.ListedObjectIdentity(entry); ok {
-						param.ParquetLoadIdentities[name] = id
+						param.ParquetLoadIdentities[matchedPath] = id
 					}
 				}
 			}
@@ -3474,14 +3510,22 @@ func ReadDir(param *tree.ExternParam) (fileList []string, fileSize []int64, err 
 		l.PushBack(pathDir[0])
 	}
 
+	var mcapBudget *int
+	if param.Format == tree.MCAP {
+		remaining := 16<<20 - len(l.Front().Value.(string))
+		mcapBudget = &remaining
+	}
 	for i := 1; i < len(pathDir); i++ {
 		length := l.Len()
 		for j := 0; j < length; j++ {
 			prefix := l.Front().Value.(string)
-			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2); err != nil {
+			l.Remove(l.Front())
+			if mcapBudget != nil {
+				*mcapBudget += len(prefix)
+			}
+			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2, mcapBudget); err != nil {
 				return nil, nil, err
 			}
-			l.Remove(l.Front())
 		}
 	}
 	length := l.Len()
@@ -4087,17 +4131,7 @@ func IsFalseExpr(e *Expr) bool {
 	return false
 }
 func MakeFalseExpr() *Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value:  &plan.Literal_Bval{Bval: false},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Isnull: false, Value: &plan.Literal_Bval{Bval: false}})
 }
 
 func MakeRuntimeFilter(tag int32, matchPrefix bool, upperlimit int32, expr *Expr, notOnPk bool) *plan.RuntimeFilterSpec {
@@ -4126,30 +4160,13 @@ func MakeIntervalExpr(num int64, str string) *Expr {
 }
 
 func GetColExpr(typ Type, relpos int32, colpos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relpos,
-				ColPos: colpos,
-			},
-		},
-	}
+	return plan.NewColExpr(typ, relpos, colpos, "")
 }
 
 func MakeSerialExtractExpr(ctx context.Context, fromExpr *Expr, origType Type, serialIdx int64) (*Expr, error) {
 	return BindFuncExprImplByPlanExpr(ctx, "serial_extract", []*plan.Expr{
 		fromExpr,
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_int64),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: serialIdx},
-				},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: serialIdx}}),
 		{
 			Typ: origType,
 			Expr: &plan.Expr_T{
@@ -4220,11 +4237,7 @@ func FillValuesOfParamsInExpr(ctx context.Context, expr *Expr, paramVals []any) 
 			paramType = makePlan2Type(&stringDomainType)
 		}
 		if val == nil {
-			params[i] = &plan.Expr{
-				Typ: paramType,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Isnull: true, Value: &plan.Literal_Sval{Sval: ""}}},
-			}
+			params[i] = plan.NewLiteralExpr(paramType, &plan.Literal{Isnull: true, Value: &plan.Literal_Sval{Sval: ""}})
 		} else if hasRuntimeType || hasSourceType && sourceType.Oid != 0 && sourceType.Oid != types.T_any {
 			// Bind the slot's own source type, matching what
 			// preparedExecutionBindingsInto and bindPreparedSource installed,
@@ -4252,11 +4265,7 @@ func FillValuesOfParamsInExpr(ctx context.Context, expr *Expr, paramVals []any) 
 			default:
 				spelling = fmt.Sprintf("%v", v)
 			}
-			params[i] = &plan.Expr{
-				Typ: paramType,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					IsBin: isBin, Value: &plan.Literal_Sval{Sval: spelling}}},
-			}
+			params[i] = plan.NewLiteralExpr(paramType, &plan.Literal{IsBin: isBin, Value: &plan.Literal_Sval{Sval: spelling}})
 		}
 		setPreparedRuntimeStringDomain(params[i], runtimeStringDomain)
 	}
@@ -4396,10 +4405,9 @@ func fillValuesOfParamsInEscapeSubtree(e *Expr, params []*Expr) *Expr {
 	}
 }
 
-// ValidatePreparedWindowParams validates LAG/LEAD/NTH_VALUE markers before the
-// generic expression cast path can discard their protocol source type. This
-// is also called by the cached prepared-execution path, which does not replace
-// ParamRefs in the plan for each execution.
+// ValidatePreparedWindowParams validates original window argument domains before
+// the generic expression cast path can round away a fraction or a sign. This is
+// also called by cached prepared execution, which retains ParamRefs in the plan.
 func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramVals []any) error {
 	if preparePlan == nil || len(paramVals) == 0 {
 		return nil
@@ -4421,6 +4429,13 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 			if window == nil {
 				continue
 			}
+			if window.Frame != nil {
+				for _, bound := range []*plan.FrameBound{window.Frame.Start, window.Frame.End} {
+					if err := validatePreparedWindowFrameBound(ctx, window, bound, paramVals); err != nil {
+						return err
+					}
+				}
+			}
 			function := window.GetWindowFunc().GetF()
 			if function == nil || len(function.Args) < 2 {
 				continue
@@ -4433,9 +4448,15 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 				if position < 0 || int(position) >= len(paramVals) {
 					return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
 				}
-				valid := isNonNegativePreparedInteger(paramVals[position])
+				value := paramVals[position]
+				var valid bool
 				if name == "nth_value" {
-					valid = isPositivePreparedInteger(paramVals[position])
+					valid = preparedWindowParamIsNull(value) || isPositivePreparedInteger(value)
+					if !valid {
+						_, valid = preparedNativeNthValueOffset(value)
+					}
+				} else {
+					valid = isNonNegativePreparedInteger(value)
 				}
 				if !valid {
 					return moerr.NewWrongArguments(ctx, name)
@@ -4446,19 +4467,106 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 	return nil
 }
 
-// PreparedLagLeadParamPositions returns the zero-based parameter positions
-// used as prepared LAG/LEAD offsets.
-func PreparedLagLeadParamPositions(preparePlan *Plan) []int32 {
+func validatePreparedWindowFrameBound(
+	ctx context.Context,
+	window *plan.WindowSpec,
+	bound *plan.FrameBound,
+	paramVals []any,
+) error {
+	if bound == nil || bound.UnBounded || bound.Val == nil {
+		return nil
+	}
+	position, ok := preparedWindowArgumentParamPosition(bound.Val)
+	if !ok {
+		return nil
+	}
+	if position < 0 || int(position) >= len(paramVals) {
+		return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
+	}
+	value := paramVals[position]
+	if param, ok := AsParamValue(value); ok {
+		value = param.Value
+	}
+	if value == nil {
+		return moerr.NewInvalidInput(ctx, "window frame bound cannot be NULL")
+	}
+
+	// Read the original domain before an integer ORDER BY key can round
+	// away a negative fraction. RANGE permits positive fractions.
+	integer, negative := validatePreparedPaginationValue(value)
+	switch v := value.(type) {
+	case float32:
+		value = float64(v)
+	case []byte:
+		value = string(v)
+	}
+	switch v := value.(type) {
+	case float64:
+		negative = v < 0 || math.IsNaN(v) || math.IsInf(v, 0)
+		integer = v < 1<<64 && math.Trunc(v) == v
+	case string:
+		if number, ok := windowFrameDecimal(v); ok {
+			negative = number.Sign() < 0
+			integer = number.IsInt() && number.Num().IsUint64()
+		}
+	}
+	switch window.Frame.Type {
+	case plan.FrameClause_ROWS:
+		if negative || !integer {
+			return moerr.NewInvalidInput(ctx, "window frame bound must be a non-negative integer")
+		}
+	case plan.FrameClause_RANGE:
+		if negative {
+			return moerr.NewInvalidInput(ctx, "window RANGE frame bound must be a finite non-negative numeric value")
+		}
+	}
+	return nil
+}
+
+func preparedWindowParamIsNull(value any) bool {
+	if param, ok := AsParamValue(value); ok {
+		return param.Value == nil
+	}
+	return value == nil
+}
+
+// Normalize SQL decimal syntax before exact comparison. Rat.SetString
+// alone also accepts rational fractions and arbitrarily large exponents.
+func windowFrameDecimal(text string) (*big.Rat, bool) {
+	_, _, canonical, ok := PreparedDecimalRuntimeDomains(text)
+	if !ok {
+		return nil, false
+	}
+	return new(big.Rat).SetString(canonical)
+}
+
+// Only a COM_STMT string marker may supply an integer as decimal text.
+func preparedNativeNthValueOffset(value any) (int64, bool) {
+	param, ok := AsParamValue(value)
+	if !ok || !param.IsBinaryProtocol || ParamValueKind(param) != types.StringConversionString {
+		return 0, false
+	}
+	var text string
+	switch v := param.Value.(type) {
+	case string:
+		text = v
+	case []byte:
+		text = string(v)
+	default:
+		return 0, false
+	}
+	offset, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	return offset, err == nil && offset > 0
+}
+
+// PreparedWindowOffsets collects fixed LAG/LEAD markers and direct NTH_VALUE
+// user variables in one pass per prepared plan. Only the latter need the
+// current assignment type even when the statement has no markers.
+func PreparedWindowOffsets(preparePlan *Plan) (lagLeadPositions []int32, hasNthValueVariable bool) {
 	positions := make(map[int32]struct{})
-	if preparePlan == nil {
-		return nil
-	}
 	query := preparePlan.GetQuery()
-	if query == nil && preparePlan.GetDdl() != nil {
-		query = preparePlan.GetDdl().GetQuery()
-	}
 	if query == nil {
-		return nil
+		query = preparePlan.GetDdl().GetQuery()
 	}
 
 	for _, node := range query.GetNodes() {
@@ -4475,21 +4583,25 @@ func PreparedLagLeadParamPositions(preparePlan *Plan) []int32 {
 				continue
 			}
 			name := function.GetFunc().GetObjName()
-			if name != "lag" && name != "lead" {
-				continue
-			}
-			if position, ok := preparedWindowArgumentParamPosition(function.Args[1]); ok {
-				positions[position] = struct{}{}
+			switch name {
+			case "lag", "lead":
+				if position, ok := preparedWindowArgumentParamPosition(function.Args[1]); ok {
+					positions[position] = struct{}{}
+				}
+			case "nth_value":
+				if variable := function.Args[1].GetV(); variable != nil && !variable.System {
+					hasNthValueVariable = true
+				}
 			}
 		}
 	}
 
-	result := make([]int32, 0, len(positions))
+	lagLeadPositions = make([]int32, 0, len(positions))
 	for position := range positions {
-		result = append(result, position)
+		lagLeadPositions = append(lagLeadPositions, position)
 	}
-	slices.Sort(result)
-	return result
+	slices.Sort(lagLeadPositions)
+	return lagLeadPositions, hasNthValueVariable
 }
 
 func preparedNumericComparisonTextParamPositions(
@@ -6872,13 +6984,10 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			return castText()
 		}
 		paramType.Width, paramType.Scale = width, scale
-		return &Expr{
-			Typ: paramType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				IsBin: isBin,
-				Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(value)}},
-			}},
-		}, nil
+		return plan.NewLiteralExpr(paramType, &plan.Literal{
+			IsBin: isBin,
+			Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(value)}},
+		}), nil
 	case types.T_decimal128:
 		width, scale := runtimeType.Width, runtimeType.Scale
 		if width <= 0 || scale < 0 || scale > width {
@@ -6891,15 +7000,12 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			return castText()
 		}
 		paramType.Width, paramType.Scale = width, scale
-		return &Expr{
-			Typ: paramType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				IsBin: isBin,
-				Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{
-					A: int64(value.B0_63), B: int64(value.B64_127),
-				}},
+		return plan.NewLiteralExpr(paramType, &plan.Literal{
+			IsBin: isBin,
+			Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{
+				A: int64(value.B0_63), B: int64(value.B64_127),
 			}},
-		}, nil
+		}), nil
 	case types.T_decimal256:
 		// The plan literal protocol has no Decimal256 oneof.  Keep the
 		// conversion explicit so execution still materializes a Decimal256
@@ -7079,7 +7185,8 @@ func replaceParamValsWithSelection(
 	// result-domain specialization (for example SET @k = 2 may carry DECIMAL
 	// metadata while LIMIT still requires UINT64).
 	fixedIntegerPositions := PreparedPaginationParamPositions(plan0)
-	fixedIntegerPositions = append(fixedIntegerPositions, PreparedLagLeadParamPositions(plan0)...)
+	lagLeadPositions, _ := PreparedWindowOffsets(plan0)
+	fixedIntegerPositions = append(fixedIntegerPositions, lagLeadPositions...)
 	for _, position := range fixedIntegerPositions {
 		if position >= 0 && int(position) < len(sqlExecuteNumericParams) {
 			sqlExecuteNumericParams[position] = nil
@@ -7650,7 +7757,7 @@ func refreshPreparedPlanProjectionExprType(
 			// A projected aggregate can change from provisional TEXT to a
 			// numeric domain after its producer has been specialized. CAST7
 			// is text-only; select the numeric integer conversion here.
-			target := function.IntegerBitSourceTarget(types.T(rebindArgs[0].Typ.Id), rebindArgs[0].GetLit().GetIsBin())
+			target := function.IntegerBitSourceTarget(types.T(rebindArgs[0].Typ.Id), plan.NumericLiteralSource(rebindArgs[0]).GetIsBin())
 			rebound, err = appendIntegerArgument(ctx, rebindArgs[0], target, false)
 		}
 		if rebound == nil && err == nil {
@@ -8216,14 +8323,7 @@ func appendPreparedSetOperationBranchProjection(
 		if sourceCol := source.GetCol(); sourceCol != nil {
 			name = sourceCol.Name
 		}
-		expr := &plan.Expr{
-			Typ: source.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: int32(colPos),
-				Name:   name,
-			}},
-		}
+		expr := plan.NewColExpr(source.Typ, 0, int32(colPos), name)
 		if colPos < len(eligibleColumns) && eligibleColumns[colPos] &&
 			colPos < len(targetTypes) && colPos < len(targetValid) && targetValid[colPos] {
 			sourceType := makeTypeByPlan2Expr(source)
@@ -9153,11 +9253,7 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
 	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
 	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
-		utc := t.UTC()
-		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-			return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
-		}
-		return utc.UnixNano(), nil
+		return checkedUnixNano(t, timeStamp)
 	}
 	if loc == nil {
 		loc = time.Local
@@ -9169,12 +9265,39 @@ func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int6
 	if err != nil {
 		return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp format: %s", timeStamp)
 	}
-	utc := t.UTC()
-	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+	return checkedUnixNano(t, timeStamp)
+}
+
+// ParseTimeTravelTimestamp parses TIMESTAMP hints and PITR restore literals.
+// Only unqualified inputs use the caller's default location. Recovery windows
+// also emit offsets separated by a space during a repeated DST hour.
+func ParseTimeTravelTimestamp(input string, loc *time.Location) (int64, error) {
+	if loc == nil {
+		loc = time.Local
 	}
-	ts = utc.UnixNano()
-	return ts, nil
+	layout := "2006-01-02 15:04:05"
+	if i := strings.LastIndexAny(input, "+-Z"); i > 10 {
+		if input[i-1] == ' ' {
+			layout += " "
+		}
+		layout += "Z07:00"
+		// time.Parse accepts hour 24 and minute 60, normalizing malformed offsets.
+		if zone := input[i:]; len(zone) == 6 && (zone[1:3] > "23" || zone[4:] > "59") {
+			return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp offset: %s", zone)
+		}
+	}
+	t, err := time.ParseInLocation(layout, input, loc)
+	if err != nil {
+		return 0, err
+	}
+	return checkedUnixNano(t, input)
+}
+
+func checkedUnixNano(t time.Time, input string) (int64, error) {
+	if t.Before(time.Unix(0, math.MinInt64)) || t.After(time.Unix(0, math.MaxInt64)) {
+		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", input)
+	}
+	return t.UnixNano(), nil
 }
 
 func onlyHasHiddenPrimaryKey(tableDef *TableDef) bool {

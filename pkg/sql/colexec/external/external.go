@@ -150,6 +150,9 @@ func (external *External) Prepare(proc *process.Process) error {
 	if param.ForeignScan != nil && param.ForeignScan.Kind == foreignScanKindESQL {
 		param.ESQLTemporalUTC = true
 	}
+	if param.Extern.MCAPLoad != nil && param.Extern.Format != tree.MCAP {
+		return moerr.NewInvalidInput(proc.Ctx, "MCAP LOAD descriptor requires MCAP format")
+	}
 	if !loadFormatIsValid(param.Extern) {
 		return moerr.NewNYIf(proc.Ctx, "load format '%s'", param.Extern.Format)
 	}
@@ -176,9 +179,17 @@ func (external *External) Prepare(proc *process.Process) error {
 		param.LoadEmptyNumericAsZero = true
 	}
 
+	// MCAP presence belongs to one serial attempt, even if the operator
+	// is prepared again after a failed or completed execution.
+	if param.Extern.Format == tree.MCAP {
+		*param.Fileparam = ExFileparam{}
+	}
+
 	// File list check
 	if len(param.FileList) == 0 && param.Extern.ScanType != tree.INLINE {
-		logutil.Warnf("no such file '%s'", param.Extern.Filepath)
+		if param.Extern.Format != tree.MCAP {
+			logutil.Warnf("no such file '%s'", param.Extern.Filepath)
+		}
 		param.Fileparam.End = true
 	}
 	param.Fileparam.FileCnt = len(param.FileList)
@@ -222,9 +233,12 @@ func (external *External) Prepare(proc *process.Process) error {
 	// Defensive close old reader
 	if external.reader != nil {
 		logutil.Debugf("external Prepare: closing leftover reader from previous execution")
-		external.reader.Close()
+		err := external.reader.Close()
 		external.reader = nil
 		external.fileOpened = false
+		if err != nil && param.Extern.Format == tree.MCAP {
+			return err
+		}
 	}
 
 	// Error-mode columns are resolved from the pruned attribute list before any
@@ -241,6 +255,12 @@ func (external *External) Prepare(proc *process.Process) error {
 		external.reader = NewDataStreamReader(param)
 	case param.KafkaScan != nil:
 		external.reader = NewKafkaReader(param)
+	case param.Extern.Format == tree.MCAP:
+		reader, err := newMCAPReader(param, proc)
+		if err != nil {
+			return err
+		}
+		external.reader = reader
 	case param.Extern.ExternType == int32(plan.ExternType_RESULT_SCAN):
 		external.reader = NewZonemapReader(param, proc)
 	case param.Extern.Format == tree.PARQUET:
@@ -1938,7 +1958,7 @@ func jsonNumberBitLexeme(lexeme string, width int32) (string, bool) {
 
 func loadFormatIsValid(param *tree.ExternParam) bool {
 	switch param.Format {
-	case tree.JSONLINE, tree.CSV, tree.PARQUET, tree.ARROW:
+	case tree.JSONLINE, tree.CSV, tree.PARQUET, tree.ARROW, tree.MCAP:
 		return true
 	}
 	return false

@@ -279,4 +279,11 @@ explain phyplan format=json select * from t;
 -- @regex("EXPLAIN FORMAT=JSON does not support CHECK",true)
 explain (format json, check '["Table Scan"]') select * from t;
 
+-- #34337: forced unique-index lookup populates query_block.table before the MatrixOne graph.
+drop table t;
+create table t(id int primary key, email varchar(64), name varchar(64), unique key uq_email (email));
+insert into t values (1, 'a@x', 'alice'), (2, 'b@x', 'bob');
+-- @regex("(?s)"query_block"\s*:\s*\{[^{}]*"table"\s*:\s*\{[^{}]*"table_name"\s*:\s*"t"[^{}]*"key"\s*:\s*"uq_email"[^{}]*\}\s*\}\s*,\s*"matrixone"\s*:",true)
+explain format=json select id, name from t force index (uq_email) where email = 'a@x';
+
 drop database issue_28301;

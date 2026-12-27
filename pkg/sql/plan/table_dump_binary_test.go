@@ -209,6 +209,48 @@ func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
 		require.True(t, sensitive, "the dump must pin the verified legacy expression")
 	})
 
+	widened := DeepCopyTableDef(legacy, true)
+	FindColumn(widened.Cols, "src").Typ.Width = 384
+	legacyBinaryArgument := func(def *planpb.TableDef) *planpb.Expr {
+		var argument *planpb.Expr
+		_ = planpb.VisitExprTree(FindColumn(def.Cols, "g").GeneratedCol.Expr, func(node *planpb.Expr) error {
+			if fn := node.GetF(); legacyBinaryOverload(fn) {
+				require.Len(t, fn.Args, 1)
+				argument = fn.Args[0]
+			}
+			return nil
+		})
+		require.NotNil(t, argument)
+		return argument
+	}
+	require.Equal(t, int32(256), legacyBinaryArgument(widened).Typ.Width)
+
+	t.Run("released INPLACE leaves a verifiable narrower legacy argument", func(t *testing.T) {
+		sensitive, err := AnalyzeTableDumpBindings(compiler, widened, widened)
+		require.NoError(t, err)
+		require.True(t, sensitive, "the dump must pin the verified stale-width legacy expression")
+	})
+
+	for _, test := range []struct {
+		name   string
+		mutate func(*planpb.Expr)
+	}{
+		{name: "argument wider than current declaration", mutate: func(argument *planpb.Expr) {
+			argument.Typ.Width = 512
+		}},
+		{name: "argument collation change", mutate: func(argument *planpb.Expr) {
+			argument.Typ.CollationCoercibilitySet = true
+			argument.Typ.CollationCoercibility = 2
+		}},
+	} {
+		t.Run("stale argument rejects "+test.name, func(t *testing.T) {
+			tampered := DeepCopyTableDef(widened, true)
+			test.mutate(legacyBinaryArgument(tampered))
+			_, err := AnalyzeTableDumpBindings(compiler, tampered, tampered)
+			require.ErrorContains(t, err, "table dump cannot verify bound generated expression g")
+		})
+	}
+
 	t.Run("tampered expression metadata is rejected", func(t *testing.T) {
 		tampered := DeepCopyTableDef(legacy, true)
 		expr := FindColumn(tampered.Cols, "g").GeneratedCol.Expr

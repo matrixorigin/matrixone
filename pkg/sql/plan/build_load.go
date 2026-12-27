@@ -94,15 +94,12 @@ func getNormalExternalProject(stmt *tree.Load, ctx CompilerContext, tableDef *Ta
 	colToIndex := make(map[string]int32, 0)
 	for i, col := range tableDef.Cols {
 		if col.Name != catalog.FakePrimaryKeyColName {
-			colExpr := &plan.Expr{
-				Typ: loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(i),
-						Name:   tblName + "." + tableDef.Cols[i].Name,
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(
+				loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
+				0,
+				int32(i),
+				tblName+"."+tableDef.Cols[i].Name,
+			)
 			externalProject = append(externalProject, colExpr)
 			colToIndex[col.Name] = int32(i)
 		}
@@ -132,15 +129,7 @@ func getExternalWithColListProject(stmt *tree.Load, ctx CompilerContext, tableDe
 			if column == nil || column.Hidden {
 				return nil, nil, nil, nil, moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%s' does not exist", colName)
 			}
-			colExpr := &plan.Expr{
-				Typ: loadTimeInputType(stmt.Param.Format, column.Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(colPos),
-						Name:   tblName + "." + colName,
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(loadTimeInputType(stmt.Param.Format, column.Typ), 0, int32(colPos), tblName+"."+colName)
 			externalProject = append(externalProject, colExpr)
 			colToIndex[colName] = int32(colPos)
 			colPos++
@@ -412,8 +401,10 @@ func estimateLoadRowsize(param *tree.ExternParam, tableDef *TableDef, inputSize 
 			return clampLoadRowsize(rowSize, inputSize)
 		}
 	}
-	if rowSize := estimateLoadRowsizeFromFirstLine(param, inputSize, offset, ctx); rowSize > 0 {
-		return rowSize
+	if param == nil || param.Format != tree.MCAP {
+		if rowSize := estimateLoadRowsizeFromFirstLine(param, inputSize, offset, ctx); rowSize > 0 {
+			return rowSize
+		}
 	}
 	if tableDef != nil {
 		estimateDef := tableDef
@@ -577,7 +568,8 @@ func LoadFilepathHasGlob(param *tree.ExternParam) bool {
 // LOCAL names a client-side file the server cannot list.
 //
 // checkFileExist collapses a pattern that matched exactly one file back to that
-// plain path, so downstream a still-glob Filepath means "more than one file".
+// plain path for ordinary LOAD formats. MCAP retains the pattern so each
+// execution discovers the complete current file set.
 func LoadMayListFiles(param *tree.ExternParam) bool {
 	return param != nil &&
 		!param.Local &&
@@ -983,7 +975,7 @@ func checkFileExist(param *tree.ExternParam, ctx CompilerContext) (string, error
 		if len(fileList) == 0 {
 			return "", moerr.NewInvalidInput(ctx.GetContext(), "the file does not exist in load flow")
 		}
-		if len(fileList) == 1 {
+		if len(fileList) == 1 && param.Format != tree.MCAP {
 			// One match is not a fanout.  Rewriting the pattern to the file it
 			// resolved to keeps the single-file paths (byte-offset split and its
 			// IGNORE-lines prescan) reachable, and makes "Filepath is still a
@@ -1033,15 +1025,12 @@ func getProjectNode(
 			continue
 		}
 		if colListId, ok := colToIndex[tableDef.Cols[i].Name]; ok {
-			tmp = &plan.Expr{
-				Typ: loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(colListId),
-						Name:   tblName + "." + tableDef.Cols[i].Name,
-					},
-				},
-			}
+			tmp = plan.NewColExpr(
+				loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
+				0,
+				int32(colListId),
+				tblName+"."+tableDef.Cols[i].Name,
+			)
 			node.ProjectList[i] = tmp
 			continue
 		}

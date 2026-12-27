@@ -72,8 +72,7 @@ func newFeatureLimitTestSession(t *testing.T) *Session {
 
 func TestSnapshotQuotaUsageCountsPhysicalOwnerAndSysIncarnation(t *testing.T) {
 	ses := newFeatureLimitTestSession(t)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	name := "owner's"
 	localSQL := "select count(*) from mo_catalog.mo_snapshots where account_name = 'owner''s' and level = 'account' and kind != 'branch'"
 	sysSQL := localSQL + " and obj_id = 27"
@@ -287,8 +286,7 @@ func TestCheckBranchQuotaLocksFiniteQuota(t *testing.T) {
 	ses := newFeatureLimitTestSession(t)
 	ses.SetTenantInfo(&TenantInfo{Tenant: accountName, TenantID: accountID})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	registrySQL := fmt.Sprintf(
 		"select enabled, scope_spec from %s.%s where feature_code = '%s'",
@@ -328,8 +326,7 @@ func TestCheckBranchQuotaUsesLockedQuota(t *testing.T) {
 	)
 	lockedQuotaSQL := quotaSQL + " for update"
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[registrySQL] = newMrsForFeatureRegistry([][]interface{}{{int8(1), nil}})
 	bh.sql2result[quotaSQL] = newMrsForFeatureLimit([][]interface{}{{int64(1)}})
 	bh.sql2result[lockedQuotaSQL] = newMrsForFeatureLimit([][]interface{}{{int64(-1)}})
@@ -345,8 +342,7 @@ func TestCheckBranchQuotaDoesNotLockUnlimitedQuota(t *testing.T) {
 	ses := newFeatureLimitTestSession(t)
 	ses.SetTenantInfo(&TenantInfo{Tenant: "account-a", TenantID: accountID})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	registrySQL := fmt.Sprintf(
 		"select enabled, scope_spec from %s.%s where feature_code = '%s'",
 		catalog.MO_CATALOG, catalog.MO_FEATURE_REGISTRY, featureCodeBranch,
@@ -372,8 +368,7 @@ func TestCheckBranchQuotaForAccountUsesExplicitOwner(t *testing.T) {
 	ses := newFeatureLimitTestSession(t)
 	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	registrySQL := fmt.Sprintf(
 		"select enabled, scope_spec from %s.%s where feature_code = '%s'",
 		catalog.MO_CATALOG, catalog.MO_FEATURE_REGISTRY, featureCodeBranch,
@@ -398,8 +393,7 @@ func TestCheckBranchQuotaInitializesMissingQuotaWithBackExec(t *testing.T) {
 
 	ses := newFeatureLimitTestSession(t)
 	ses.SetTenantInfo(&TenantInfo{Tenant: "account-a", TenantID: accountID})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	registrySQL := fmt.Sprintf(
 		"select enabled, scope_spec from %s.%s where feature_code = '%s'",
@@ -432,8 +426,7 @@ func TestCheckBranchQuotaInitializesMissingQuotaWithBackExec(t *testing.T) {
 
 func TestRunSqlWithBackExecBypassesInternalExecutor(t *testing.T) {
 	ses := newFeatureLimitTestSession(t)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	const sql = "select quota from mo_catalog.mo_feature_limit for update"
 	bh.sql2result[sql] = newMrsForFeatureLimit([][]interface{}{{int64(1)}})

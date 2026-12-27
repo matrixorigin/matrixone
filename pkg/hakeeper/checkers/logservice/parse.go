@@ -147,6 +147,21 @@ func parseLogStores(cfg hakeeper.Config, infos pb.LogState, currentTick uint64) 
 			working[uuid] = storeInfo.Locality
 		}
 	}
+	// A member whose store never registered has sent no heartbeat, so it has
+	// no entry above. Measure it from tick 0; otherwise an initial HAKeeper
+	// member whose store never started would keep its slot forever.
+	for _, shard := range infos.Shards {
+		for _, members := range []map[uint64]string{shard.Replicas, shard.NonVotingReplicas} {
+			for _, uuid := range members {
+				if _, registered := infos.Stores[uuid]; registered || contains(expired, uuid) {
+					continue
+				}
+				if cfg.LogStoreExpired(0, currentTick) {
+					expired = append(expired, uuid)
+				}
+			}
+		}
+	}
 	return working, expired
 }
 

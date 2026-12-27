@@ -73,7 +73,7 @@ class TestFilterLogicalIn:
 
         assert "SELECT" in sql1
         assert "FROM users" in sql1
-        assert "WHERE users.id IN (1,2,3,4)" in sql1
+        assert "WHERE users.id IN (1, 2, 3, 4)" in sql1
 
         # Test with string list
         query2 = self.client.query(User).filter(logical_in("city", ["北京", "上海", "广州"]))
@@ -152,7 +152,7 @@ class TestFilterLogicalIn:
         query = self.client.query(User).filter(logical_in(User.department, ["Engineering", "Sales", "Marketing"]))
         sql = query.to_sql()
 
-        assert "WHERE users.department IN ('Engineering','Sales','Marketing')" in sql
+        assert "WHERE users.department IN ('Engineering', 'Sales', 'Marketing')" in sql
 
     def test_filter_logical_in_combined_with_other_conditions(self):
         """Test filter(logical_in(...)) combined with other filter conditions"""
@@ -177,7 +177,7 @@ class TestFilterLogicalIn:
         query = self.client.query(User).filter(logical_in(User.id, (1, 2, 3, 4, 5)))
         sql = query.to_sql()
 
-        assert "WHERE users.id IN (1,2,3,4,5)" in sql
+        assert "WHERE users.id IN (1, 2, 3, 4, 5)" in sql
 
     def test_filter_logical_in_edge_cases(self):
         """Test filter(logical_in(...)) with edge cases"""
@@ -206,8 +206,8 @@ class TestFilterLogicalIn:
 
         sql = query.to_sql()
 
-        assert "WHERE users.city IN ('北京','上海')" in sql
-        assert "AND users.department IN ('Engineering','Sales')" in sql
+        assert "WHERE users.city IN ('北京', '上海')" in sql
+        assert "AND users.department IN ('Engineering', 'Sales')" in sql
         assert "AND users.age > 25" in sql
         assert "ORDER BY users.name" in sql
         assert "LIMIT 10" in sql
@@ -231,8 +231,8 @@ class TestFilterLogicalIn:
 
         assert "SELECT" in sql
         assert "FROM users" in sql
-        assert "WHERE users.city IN ('北京','上海','广州','深圳')" in sql
-        assert "AND users.department IN ('Engineering','Sales','Marketing')" in sql
+        assert "WHERE users.city IN ('北京', '上海', '广州', '深圳')" in sql
+        assert "AND users.department IN ('Engineering', 'Sales', 'Marketing')" in sql
         assert "AND users.age > 25" in sql
         assert "GROUP BY users.department" in sql
         assert "HAVING count(users.id) > 1" in sql

@@ -103,7 +103,35 @@ func decimalBatchArith[TIn templateDec, TOut templateDecOut](parameters []*vecto
 	} else {
 		v2 = p2.UnSafeGetAllValue()
 	}
-	err := arithFn(v1, v2, rss, scale1, scale2, rsNull)
+	var err error
+	if c1 && c2 && length > 1 {
+		// A mask on logical row zero must not suppress a value needed elsewhere.
+		// Track kernel-generated NULLs independently from that existing mask.
+		var value [1]TOut
+		kernelNulls, nullErr := nulls.NewWithSize(1, proc.Mp())
+		if nullErr != nil {
+			return nullErr
+		}
+		defer kernelNulls.Free()
+		err = arithFn(v1, v2, value[:], scale1, scale2, kernelNulls)
+		if err == nil {
+			if kernelNulls.Contains(0) {
+				for row := 0; row < length; row++ {
+					if !rsNull.Contains(uint64(row)) {
+						rsNull.Add(uint64(row))
+					}
+				}
+			} else {
+				for row := 0; row < length; row++ {
+					if !rsNull.Contains(uint64(row)) {
+						rss[row] = value[0]
+					}
+				}
+			}
+		}
+	} else {
+		err = arithFn(v1, v2, rss, scale1, scale2, rsNull)
+	}
 	if err != nil {
 		if moerr.IsMoErrCode(err, moerr.ErrInvalidInput) {
 			return moerr.NewOutOfRange(proc.Ctx, "DECIMAL", err.Error())
@@ -1197,14 +1225,14 @@ func hasEvaluableRows(rsNull *nulls.Nulls, length int) bool {
 }
 
 func specialTemplateForDivFunction[
-	T constraints.Float, T2 constraints.Float | int64](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
-	divFn func(v1, v2 T) (T2, error)) error {
+	L, R constraints.Float, Out constraints.Float | int64](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
+	divFn func(v1 L, v2 R) (Out, error)) error {
 	result.UseOptFunctionParamFrame(2)
-	rs := vector.MustFunctionResult[T2](result)
-	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-	p2 := vector.OptGetParamFromWrapper[T](rs, 1, parameters[1])
+	rs := vector.MustFunctionResult[Out](result)
+	p1 := vector.OptGetParamFromWrapper[L](rs, 0, parameters[0])
+	p2 := vector.OptGetParamFromWrapper[R](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
-	rss := vector.MustFixedColNoTypeCheck[T2](rsVec)
+	rss := vector.MustFixedColNoTypeCheck[Out](rsVec)
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()

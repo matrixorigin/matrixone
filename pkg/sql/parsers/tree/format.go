@@ -41,6 +41,7 @@ type FmtCtx struct {
 	modeIndependentStringLiterals bool
 	hexTextLiterals               bool
 	preserveBinaryHexLiterals     bool
+	preserveIndexType             bool
 	viewDefinition                bool
 	paramExprOffset               bool
 	detectDateTimeFormat          bool
@@ -150,6 +151,15 @@ func (ctx *FmtCtx) NoBackslashEscape() bool { return ctx.noBackslashEscape }
 func WithPreserveBinaryHexLiterals() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.preserveBinaryHexLiterals = true
+	})
+}
+
+// WithPreserveIndexType retains parsed ALTER/CREATE index algorithms (including
+// trailing USING clauses and UNIQUE index algorithms) when serializing ASTs
+// back to executable SQL, without altering default Format output.
+func WithPreserveIndexType() FmtCtxOption {
+	return FmtCtxOption(func(ctx *FmtCtx) {
+		ctx.preserveIndexType = true
 	})
 }
 

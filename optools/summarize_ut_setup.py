@@ -67,6 +67,17 @@ def format_duration(seconds: float) -> str:
     return f"{seconds * 1e6:.2f}us"
 
 
+def decode_report_line(raw_line: bytes) -> str:
+    """Only tolerate an incomplete UTF-8 code point at end of the capture."""
+    try:
+        return raw_line.decode("utf-8")
+    except UnicodeDecodeError as error:
+        if error.reason == "unexpected end of data" and not raw_line.endswith(b"\n"):
+            # Let both JSON readers handle this as one malformed record.
+            return ""
+        raise
+
+
 def setup_records(
     report_path: Path,
     parse_errors: Optional[List[int]] = None,
@@ -78,8 +89,9 @@ def setup_records(
     cancelled.  Keep accepting the valid prefix, but expose the number of
     malformed lines so a summary cannot look complete by accident.
     """
-    with report_path.open(encoding="utf-8") as report:
-        for line in report:
+    with report_path.open("rb") as report:
+        for raw_line in report:
+            line = decode_report_line(raw_line)
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
@@ -264,8 +276,9 @@ def admission_holders(report_path: Path) -> List[str]:
     tracker = AdmissionHolders()
     # Keep the standalone helper's more permissive JSON error handling. The
     # main summary instead feeds the tracker during its setup-record scan.
-    with report_path.open(encoding="utf-8") as report:
-        for line in report:
+    with report_path.open("rb") as report:
+        for raw_line in report:
+            line = decode_report_line(raw_line)
             try:
                 event = json.loads(line)
             except (ValueError, KeyError, TypeError, AttributeError):

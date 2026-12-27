@@ -404,6 +404,7 @@ const (
 // IncompleteTemporalStrings requires MORPC v130 for raw-calendar string
 // overloads and incomplete-input rejection diagnostics.
 type RemoteExpressionFeatures struct {
+	GuardedLiteralCase            bool
 	SessionLastInsertIDBaseline   bool
 	ODKUStatementResult           bool
 	JSONMinMaxTypedComparison     bool
@@ -476,7 +477,7 @@ type RemoteExpressionFeatures struct {
 }
 
 func (features RemoteExpressionFeatures) Any() bool {
-	return features.FloatConversionSemantics || features.JSONStringConsumerOverload || features.JSONOpaqueTextContracts || features.JSONNumericComparisons || features.LoadFKIgnoreCheck || features.DependentPrograms || features.CalendarIntervalNormalization || features.ViewMetadataFunctions || features.JSONScalarLiteralContracts || features.JSONInputContracts || features.YearBitCast || features.NumericPrefix ||
+	return features.GuardedLiteralCase || features.FloatConversionSemantics || features.JSONStringConsumerOverload || features.JSONOpaqueTextContracts || features.JSONNumericComparisons || features.LoadFKIgnoreCheck || features.DependentPrograms || features.CalendarIntervalNormalization || features.ViewMetadataFunctions || features.JSONScalarLiteralContracts || features.JSONInputContracts || features.YearBitCast || features.NumericPrefix ||
 		features.ODKUStatementResult || features.SessionLastInsertIDBaseline || features.JSONMinMaxTypedComparison ||
 		features.JSONComparisonParam ||
 		features.MixedJSONBooleanEquality ||
@@ -1053,6 +1054,8 @@ func RequiredRemoteExpressionFeatures(owner any) (features RemoteExpressionFeatu
 			if fn.Func != nil {
 				features.JSONMinMaxTypedComparison = features.JSONMinMaxTypedComparison || IsJSONMinMaxAggregate(fn.Func.Obj, fn.Args)
 				id, overload := int32(fn.Func.Obj>>32), int32(fn.Func.Obj)
+				features.GuardedLiteralCase = features.GuardedLiteralCase ||
+					(id == caseFunctionID && overload == GuardedLiteralCaseOverload)
 				// LAST_INSERT_ID() is function237/overload0; remote evaluation
 				// needs the captured session baseline, not a worker-local zero.
 				features.SessionLastInsertIDBaseline = features.SessionLastInsertIDBaseline || (id == 237 && overload == 0)
@@ -2115,4 +2118,29 @@ func isFloatConversionContract(expr *Expr, id int32) bool {
 	}
 	return (floatTarget && isPlanStringType(source)) ||
 		((target == 32 || target == 33) && (floatSource || source == planJSONTypeID))
+}
+
+// GuardedLiteralCaseOverload is the internal CASE overload emitted for SQL UDF argument guards.
+const GuardedLiteralCaseOverload int32 = 1
+
+// IsGuardedLiteralCase identifies the internal, single-result CASE used to
+// evaluate omitted SQL UDF arguments while retaining the body's provenance.
+func IsGuardedLiteralCase(fn *Function) bool {
+	return fn != nil && fn.Func != nil && int32(fn.Func.Obj>>32) == caseFunctionID &&
+		int32(fn.Func.Obj) == GuardedLiteralCaseOverload && len(fn.Args) == 2
+}
+
+// GuardedValueSource returns the source value under any internal UDF argument
+// guards. Other value selectors and casts remain computed expressions.
+// Callers that replace a value must retain the guards' evaluation.
+func GuardedValueSource(expr *Expr) *Expr {
+	for expr != nil && IsGuardedLiteralCase(expr.GetF()) {
+		expr = expr.GetF().Args[1]
+	}
+	return expr
+}
+
+// NumericLiteralSource returns the literal behind a transparent UDF guard.
+func NumericLiteralSource(expr *Expr) *Literal {
+	return GuardedValueSource(expr).GetLit()
 }

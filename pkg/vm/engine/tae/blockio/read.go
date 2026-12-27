@@ -376,7 +376,7 @@ func blockDataRead(
 	// runs only when the schedule loads every column up front. A schedule
 	// that defers columns keeps the filtered read below, which reads deferred
 	// columns only for blocks with surviving rows.
-	if applyFilter != nil && applyFilter.Exact != nil && len(earlyColumns) == len(columns) &&
+	if applyFilter != nil && applyFilter.Exact != nil && !applyFilter.ExactWholeBlocks && len(earlyColumns) == len(columns) &&
 		orderByLimit == nil && !info.IsAppendable() && phyAddrColumnPos < 0 {
 		cacheBat.FreeColumns(mp)
 		applyFilter.FreeMembership(mp)
@@ -1173,6 +1173,12 @@ func blockDataReadWithFilter(
 			} else {
 				declineMembership(applyFilter, outputBat, mp)
 			}
+		}
+
+		if applyFilter.Exact != nil && applyFilter.ExactWholeBlocks && tombstones.IsEmpty() && len(earlyColumns) == len(columns) &&
+			orderByLimit == nil && !info.IsAppendable() && phyAddrColumnPos < 0 {
+			defer tombstones.Release()
+			return readExactRows(ctx, info, columns, colTypes, nil, policy, outputBat, mp, fs, applyFilter, preFilterRows)
 		}
 
 		// Without predicates there is nothing to select on borrowed columns:

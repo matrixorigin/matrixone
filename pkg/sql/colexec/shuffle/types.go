@@ -32,6 +32,17 @@ import (
 var _ vm.Operator = new(Shuffle)
 
 type Shuffle struct {
+	// CopyNullKey is set on the shuffle of the list of a null-aware ANTI join
+	// (x NOT IN (list)) whose list key may be NULL: each producer also sends
+	// its first row with a NULL key to every bucket, so that every bucket sees
+	// that the list has a NULL key. A NULL key enters no hash table, so the
+	// copy costs no probe.
+	CopyNullKey bool
+	// SendRowMark sends batch.NewListHasRowMark to bucket 0 once this producer
+	// has a row: "the list has a row" for a null-aware ANTI join whose outer
+	// key may be NULL and whose buckets do not share one hashjoin.ListFacts
+	// (a bucket on another CN). Outer rows with a NULL key go to bucket 0.
+	SendRowMark        bool
 	ctr                container
 	CurrentShuffleIdx  int32
 	ShuffleColIdx      int32
@@ -108,6 +119,9 @@ type container struct {
 	pendingOffset        int
 	shufflePool          *ShufflePool
 	runtimeFilterHandled bool
+	nullKeySent          bool // CopyNullKey: this producer sent its NULL-key row
+	rowMarkSent          bool // SendRowMark: the mark is queued or sent
+	rowMarkPending       bool
 	stableStringHash     bool
 	exprExec             colexec.ExpressionExecutor
 	held                 bool
@@ -325,6 +339,8 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 	shuffle.ctr.pendingOffset = 0
 	shuffle.ctr.pendingWholeBucket = false
 	shuffle.ctr.runtimeFilterHandled = false
+	shuffle.ctr.nullKeySent = false
+	shuffle.ctr.rowMarkSent, shuffle.ctr.rowMarkPending = false, false
 	shuffle.ctr.stableStringHash = false
 	shuffle.ctr.held = false
 	shuffle.ctr.writingStopped = false

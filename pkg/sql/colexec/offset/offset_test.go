@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -166,7 +167,7 @@ func TestSQLCalcFoundRowsRecordsInputAtEnd(t *testing.T) {
 			defer proc.Free()
 			proc.BeginFoundRowsStatement(true)
 
-			input := colexec.MakeMockBatchs(proc.Mp())
+			input := testbatch.Mixed(proc.Mp())
 			arg := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(0)).WithFoundRows(true)
 			child := colexec.NewMockOperator().WithBatchs(tt.batches(proc, input))
 			arg.AppendChild(child)
@@ -193,7 +194,7 @@ func TestNestedOffsetDoesNotPublishFoundRows(t *testing.T) {
 	defer proc.Free()
 	proc.BeginFoundRowsStatement(true)
 
-	input := colexec.MakeMockBatchs(proc.Mp())
+	input := testbatch.Mixed(proc.Mp())
 	arg := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(0))
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 	arg.AppendChild(child)

@@ -18,18 +18,9 @@ IVF (Inverted File) index configuration utilities for MatrixOne.
 
 from typing import Any, Dict, Optional
 
-from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-
-def _exec_sql_safe(connection, sql: str):
-    """Execute SQL safely, bypassing bind parameter parsing when possible."""
-    if hasattr(connection, 'exec_driver_sql'):
-        # Escape % to %% for pymysql's format string handling
-        escaped_sql = sql.replace('%', '%%')
-        return connection.exec_driver_sql(escaped_sql)
-    else:
-        return connection.execute(text(sql))
+from ._index_settings import decode_boolean_setting, fetch_setting
 
 
 class IVFConfig:
@@ -116,17 +107,11 @@ class IVFConfig:
 
         try:
             with self.engine.begin() as conn:
-                # Get IVF index setting
-                result = _exec_sql_safe(conn, "SHOW VARIABLES LIKE 'experimental_ivf_index'")
-                ivf_setting = result.fetchone()
+                ivf_setting = fetch_setting(conn, "SHOW VARIABLES LIKE 'experimental_ivf_index'")
                 if ivf_setting:
-                    from .hnsw_config import _decode_boolean_setting
+                    status["ivf_enabled"] = decode_boolean_setting(ivf_setting[1])
 
-                    status["ivf_enabled"] = _decode_boolean_setting(ivf_setting[1])
-
-                # Get probe limit setting
-                result = _exec_sql_safe(conn, "SHOW VARIABLES LIKE 'probe_limit'")
-                probe_setting = result.fetchone()
+                probe_setting = fetch_setting(conn, "SHOW VARIABLES LIKE 'probe_limit'")
                 if probe_setting:
                     status["probe_limit"] = int(probe_setting[1])
 
@@ -175,11 +160,7 @@ class IVFConfig:
         """
         try:
             with self.engine.begin() as conn:
-                result = _exec_sql_safe(conn, "SHOW VARIABLES LIKE 'experimental_ivf_index'")
-                try:
-                    return result.fetchone() is not None
-                finally:
-                    result.close()
+                return fetch_setting(conn, "SHOW VARIABLES LIKE 'experimental_ivf_index'") is not None
         except Exception:
             return False
 

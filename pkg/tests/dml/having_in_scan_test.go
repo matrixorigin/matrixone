@@ -58,13 +58,17 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 		execSQLDB(t, ctx, db, "create database "+name)
 		execSQLDB(t, ctx, db, "use "+name)
 		execSQLDB(t, ctx, db, "create table t(k bigint, l int, v int, big decimal(65,0), primary key(k,l))")
-		// Eight objects with separate keys, 1 to 7 rows per key, 73 blocks. The
-		// sum of big is out of range for one key.
+		// Each cycle has groups of sizes 1..7 and six more of size 4. This
+		// keeps the mean at four rows per key. COUNT(*) > 6 rejects 45/52
+		// rows and SUM(v) > 180 rejects about 84%, leaving room above the
+		// scan's 75% cutoff for sampling and incomplete boundary groups.
+		// Key 60000 has six rows, so its SUM(big) still overflows.
 		const rows, parts = 1048576, 8
 		for i := range parts {
 			execSQLDB(t, ctx, db, fmt.Sprintf("insert into t select result div 7, result %% 7, result %% 50, "+
 				"if(result div 7 = 60000, 99999999999999999999999999999999999999999999999999999999999999999, 1) "+
-				"from generate_series(%d, %d) g where result %% 7 <= (result div 7) %% 7", i*rows/parts, (i+1)*rows/parts-1))
+				"from generate_series(%d, %d) g "+
+				"where result %% 7 <= if((result div 7) %% 13 < 7, (result div 7) %% 13, 3)", i*rows/parts, (i+1)*rows/parts-1))
 			execSQLDB(t, ctx, db, fmt.Sprintf("select mo_ctl('dn','flush','%s.t')", name))
 		}
 
@@ -73,13 +77,11 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 			query := func(key string) string {
 				return fmt.Sprintf("select %s kk, %s from t %s group by %s having %s order by kk", key, sel, where, key, having)
 			}
-			got, gotErr := havingTestRows(ctx, db, query("k"))
-			want, wantErr := havingTestRows(ctx, db, query("k + 0"))
-			require.Equal(t, wantErr == nil, gotErr == nil, "%s: %v, want %v", name, gotErr, wantErr)
+			got, err := havingTestRows(ctx, db, query("k"))
+			require.NoError(t, err, name)
+			want, err := havingTestRows(ctx, db, query("k + 0"))
+			require.NoError(t, err, name)
 			require.Equal(t, want, got, name)
-			if gotErr != nil {
-				return ""
-			}
 			lines, err := havingTestRows(ctx, db, "explain phyplan analyze "+query("k"))
 			require.NoError(t, err)
 			plan = strings.Join(lines, "\n")
@@ -107,7 +109,11 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 		// The filter computes a later condition only for the groups that pass
 		// the first one, with and without the scan's help.
 		check("error behind the first condition", "count(*)", "", "count(*) > 6 and 9223372036854775807 + min(l) > 5", true)
-		check("error in a group that passes", "count(*)", "", "count(*) > 6 and 9223372036854775807 + max(l) > 5", true)
+		for _, key := range []string{"k", "k + 0"} {
+			_, err := havingTestRows(ctx, db, "select "+key+" kk, count(*) from t group by "+key+
+				" having count(*) > 6 and 9223372036854775807 + max(l) > 5 order by kk")
+			require.ErrorContains(t, err, "out of range", key)
+		}
 
 		// With statistics, a local shuffle sits between the scan and the
 		// aggregation, unless one thread does all the work. Statistics can also

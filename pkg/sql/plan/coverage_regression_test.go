@@ -36,18 +36,10 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*planpb.Expr{
-		{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "="},
-					Args: []*planpb.Expr{
-						{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-						makePlan2StringConstExprWithType("n2"),
-					},
-				},
-			},
-		},
+		planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+			{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		}),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
@@ -96,21 +88,13 @@ func TestApplyIndicesForSortUsingIvfflat_DistancePredicateOwnership(t *testing.T
 			vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, tc.mode, 0, 2)
 			setIvfIncludeModeTestPagination(vecCtx, 2, 1)
 			scanNode.FilterList = []*planpb.Expr{
-				{
-					Typ: planpb.Type{Id: int32(types.T_bool)},
-					Expr: &planpb.Expr_F{
-						F: &planpb.Function{
-							Func: &planpb.ObjectRef{ObjName: "<="},
-							Args: []*planpb.Expr{
-								{
-									Typ:  planpb.Type{Id: int32(types.T_float64)},
-									Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
-								},
-								MakePlan2Float64ConstExprWithType(0.5),
-							},
-						},
+				planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "<="}, []*planpb.Expr{
+					{
+						Typ:  planpb.Type{Id: int32(types.T_float64)},
+						Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
 					},
-				},
+					MakePlan2Float64ConstExprWithType(0.5),
+				}),
 			}
 
 			if tc.mode != "post" {
@@ -153,13 +137,11 @@ func TestApplyIndicesForSortUsingIvfflat_FallsBackOnResidualDistancePredicate(t 
 				Typ:  planpb.Type{Id: int32(types.T_float64)},
 				Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
 			}
-			scanNode.FilterList = []*planpb.Expr{{
-				Typ: planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "between"},
-					Args: []*planpb.Expr{distance, MakePlan2Float64ConstExprWithType(489.5), MakePlan2Float64ConstExprWithType(501.5)},
-				}},
-			}}
+			scanNode.FilterList = []*planpb.Expr{planpb.NewFunctionExpr(
+				planpb.Type{Id: int32(types.T_bool)},
+				&planpb.ObjectRef{ObjName: "between"},
+				[]*planpb.Expr{distance, MakePlan2Float64ConstExprWithType(489.5), MakePlan2Float64ConstExprWithType(501.5)},
+			)}
 			original := DeepCopyExprList(scanNode.FilterList)
 
 			root, err := builder.applyIndicesForSortUsingIvfflat(
@@ -583,6 +565,41 @@ func TestUpdateRenameColumnInTableDefRenamesPrefixLengthMetadata(t *testing.T) {
 	require.Contains(t, allSQL, "set algo_params = '{\"prefix_lengths\":\"headline:4\"}' where table_id = 42 and name = 'uq_title'")
 	require.Contains(t, allSQL, "set algo_params = '{\"comment\":\"keep\",\"prefix_lengths\":\"headline:4,note:2\"}' where table_id = 42 and name = 'idx_title_note'")
 	require.NotContains(t, allSQL, "name = 'idx_note'")
+
+	// Renaming a PK column that appears both as a declared prefix part and as an
+	// appended PK alias must rewrite both parts as well as prefix metadata.
+	pkPrefixParams, err := catalog.IndexParamsMapToJsonString(map[string]string{
+		catalog.IndexAlgoParamPrefixLengths: "id:2",
+	})
+	require.NoError(t, err)
+	pkTable := &planpb.TableDef{
+		TblId: 43,
+		Cols: []*ColDef{
+			{Name: "id", OriginName: "id", Typ: planpb.Type{Id: int32(types.T_binary), Width: 4}},
+			{Name: "n", OriginName: "n", Typ: planpb.Type{Id: int32(types.T_int32)}},
+		},
+		Pkey: &PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
+		Indexes: []*planpb.IndexDef{
+			{
+				IndexName:       "k",
+				IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
+				IndexAlgoParams: pkPrefixParams,
+				Parts:           []string{"id", "n", catalog.CreateAlias("id")},
+			},
+		},
+	}
+	_, err = updateRenameColumnInTableDef(
+		mock.CurrentContext(),
+		pkTable.Cols[0],
+		pkTable,
+		&tree.AlterTableRenameColumnClause{
+			OldColumnName: tree.NewUnresolvedColName("id"),
+			NewColumnName: tree.NewUnresolvedColName("pk_id"),
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pk_id", "n", catalog.CreateAlias("pk_id")}, pkTable.Indexes[0].Parts)
+	require.Equal(t, map[string]int{"pk_id": 2}, catalog.IndexPrefixLengthsFromParams(pkTable.Indexes[0].IndexAlgoParams))
 }
 
 func TestUpdateRenameColumnInTableDefEncodesDelimiterBearingPrefixName(t *testing.T) {

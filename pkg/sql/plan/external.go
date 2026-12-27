@@ -163,7 +163,7 @@ func getExternalStats(node *plan.Node, builder *QueryBuilder) *Stats {
 		return DefaultHugeStats()
 	}
 
-	if param.HivePartitioning {
+	if param.HivePartitioning || param.HasMCAPOptions() {
 		return DefaultHugeStats()
 	}
 

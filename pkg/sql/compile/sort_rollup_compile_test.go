@@ -107,10 +107,7 @@ func TestCompileSortRollupUsesOneCoordinatorAggregate(t *testing.T) {
 	c.anal = &AnalyzeModule{isFirst: true}
 	t.Cleanup(func() { c.proc.Free() })
 
-	key := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}},
-	}
+	key := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int32)}, 0, 0, "")
 	count := &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_int64)},
 		Expr: &planpb.Expr_F{F: &planpb.Function{
@@ -155,10 +152,7 @@ func TestCompileSortRollupCoordinatorRetainsAllOrderedInputs(t *testing.T) {
 	c.anal = &AnalyzeModule{}
 	t.Cleanup(c.proc.Free)
 
-	key := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}},
-	}
+	key := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int32)}, 0, 0, "")
 	count := &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_int64)},
 		Expr: &planpb.Expr_F{F: &planpb.Function{
@@ -229,10 +223,7 @@ func TestCompileSortRollupAfterCompileOrderUsesSingleMergeOrder(t *testing.T) {
 	c.anal = &AnalyzeModule{}
 	t.Cleanup(c.proc.Free)
 
-	key := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}},
-	}
+	key := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int32)}, 0, 0, "")
 	count := &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_int64)},
 		Expr: &planpb.Expr_F{F: &planpb.Function{

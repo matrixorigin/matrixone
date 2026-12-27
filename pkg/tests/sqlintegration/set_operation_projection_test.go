@@ -327,13 +327,19 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 		require.Zero(t, affected)
 		_, err = db.ExecContext(ctx, "replace into "+target+" (select 1) limit 1 by rank with option 'unknown_knob=1'")
 		require.ErrorContains(t, err, "unsupported rank option 'unknown_knob'")
-		// An ORDER BY without LIMIT still has to resolve its column, and
-		// duplicate bounds are rejected just as in an ordinary SELECT.
+		// An ORDER BY without LIMIT still has to resolve its column;
+		// parenthesized multi-LIMIT bounds compose inside out, whereas
+		// same-level unparenthesized duplicates are rejected by the parser.
 		_, err = db.ExecContext(ctx, "insert into "+target+" "+source+" order by missing_sort_column")
 		require.ErrorContains(t, err, "missing_sort_column")
-		const duplicate = "(select 1 union all select 2 limit 2) limit 0"
-		_, err = db.ExecContext(ctx, "insert into "+target+" "+duplicate)
-		require.ErrorContains(t, err, "multiple LIMIT clauses")
+		const composedZero = "(select 1 union all select 2 limit 2) limit 0"
+		result, err = db.ExecContext(ctx, "insert into "+target+" "+composedZero)
+		require.NoError(t, err)
+		affected, err = result.RowsAffected()
+		require.NoError(t, err)
+		require.Zero(t, affected)
+		_, err = db.ExecContext(ctx, "insert into "+target+" select 1 union all select 2 limit 2 limit 0")
+		require.ErrorContains(t, err, "syntax")
 		var count int
 		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+target).Scan(&count))
 		require.Zero(t, count)

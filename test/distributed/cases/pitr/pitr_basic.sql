@@ -152,6 +152,7 @@ drop pitr if exists pitr05;
 drop pitr if exists pitr10;
 drop pitr if exists pitr12;
 drop pitr if exists pitr14;
+drop account if exists acc01;
 -- @ignore:1,2
 show pitr;
 -- @ignore:0,2,3,4,6,7,10
@@ -233,7 +234,6 @@ drop pitr if exists pitr15;
 create pitr pitr15 for account acc01 range 1 'd';
 
 drop database if exists db01;
-drop account if exists acc01;
 drop pitr if exists pitr05;
 drop pitr if exists pitr06;
 drop pitr if exists pitr10;
@@ -242,6 +242,7 @@ drop pitr if exists pitr12;
 drop pitr if exists pitr13;
 drop pitr if exists pitr14;
 drop pitr if exists pitr15;
+drop account if exists acc01;
 -- @ignore:1,2
 show pitr;
 

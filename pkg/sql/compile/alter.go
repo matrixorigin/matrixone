@@ -2016,6 +2016,10 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	if err = prepareReplica(); err != nil {
 		return err
 	}
+	// A nil clone snapshot uses the same transaction. Only reuse indexes
+	// if its monotone snapshot stayed at the population frontier throughout.
+	canRefresh := !txnHasWorkspaceHistory && !lineagePlan.enabled && qry.Database != "" &&
+		copyReadTS == types.TimestampToTS(lineageTxnOp.SnapshotTS())
 	scopedCopy := false
 	var component databranchutils.BranchReclaimDag
 	var sourceAdmission dropLifecycleAdmission
@@ -2299,19 +2303,32 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			if population.localSetval {
 				return c.alterCopyPostPublicationConflict("cannot rebuild after transaction-local SETVAL")
 			}
-			// G and all source locks are held. Retire the entire stale private
-			// generation and prepare once at the fresh frontier; never enter the
-			// generic RC retry loop with retained publication locks.
-			var authority []dropLifecycleAdmission
-			if scopedCopy {
-				authority = []dropLifecycleAdmission{scopedAlterCopyReceipt(dbName, copyTblName, newRel, c.proc.Ctx)}
+			refreshed := false
+			if canRefresh && !lineagePlan.enabled && len(sourceForeignKeys) == 0 && len(sourceRefChildTbls) == 0 {
+				frontier := types.TimestampToTS(lineageTxnOp.SnapshotTS())
+				refreshed, err = c.refreshAlterCopyUpdates(qry, originRel, newRel, copyReadTS, frontier)
+				if err != nil {
+					return err
+				}
+				if refreshed {
+					copyReadTS = frontier
+				}
 			}
-			if err := c.retireAlterCopyReplica(dbSource, dbName, copyTblName, newRel, oldId, cleanup, authority...); err != nil {
-				return err
-			}
-			sourceTableDef = originRel.CopyTableDef(c.proc.Ctx)
-			if err := prepareReplica(); err != nil {
-				return err
+			if !refreshed {
+				// G and all source locks are held. Retire the entire stale private
+				// generation and prepare once at the fresh frontier; never enter the
+				// generic RC retry loop with retained publication locks.
+				var authority []dropLifecycleAdmission
+				if scopedCopy {
+					authority = []dropLifecycleAdmission{scopedAlterCopyReceipt(dbName, copyTblName, newRel, c.proc.Ctx)}
+				}
+				if err := c.retireAlterCopyReplica(dbSource, dbName, copyTblName, newRel, oldId, cleanup, authority...); err != nil {
+					return err
+				}
+				sourceTableDef = originRel.CopyTableDef(c.proc.Ctx)
+				if err := prepareReplica(); err != nil {
+					return err
+				}
 			}
 			if scopedCopy {
 				if err := c.validateScopedAlterCopyReplica(newRel, oldId, sourceDatabaseID, sourceLogicalID); err != nil {
@@ -2391,7 +2408,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	//6. drop original table.
-	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
+	// ISCP jobs are dropped with the original table. PITR follows its replacement.
 	// Internal SQL must quote identifiers: a legal db/table name may
 	// contain an embedded backtick (issue #30550).
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
@@ -2400,6 +2417,9 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 	drop := func() error {
 		opts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+		if !isTemp {
+			opts = opts.WithReplacementTable(originRel.GetTableIdentity())
+		}
 		if scopedCopy {
 			opts = opts.WithSkipDataBranchReclaim()
 		}
@@ -2439,6 +2459,8 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	if isTemp {
 		c.proc.GetSession().AddTempTable(dbName, qry.TableDef.Name, tblName)
+	} else if err = c.rebindTablePitr(pitrDrop{oldId, sourceLogicalID, dbName, tblName}, newId); err != nil {
+		return err
 	}
 
 	if !scopedCopy && !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
@@ -3063,16 +3085,27 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		return moerr.NewCCPRReadOnly(c.proc.Ctx)
 	}
 
+	finishRenamedEvolved := func(alterErr error) error {
+		if alterErr != nil || s.renamedEvolvedTarget == nil {
+			return alterErr
+		}
+		if s.renamedEvolvedBatch != nil {
+			upsertRenamedEvolvedTarget(s.renamedEvolvedBatch, *s.renamedEvolvedTarget)
+			return nil
+		}
+		return checkRenamedEvolvedTargets(c, []SchemaEvolutionTarget{*s.renamedEvolvedTarget})
+	}
+
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(qry.TableDef.FeatureFlag) {
-		return s.doAlterTable(c, cleanup)
+		return finishRenamedEvolved(s.doAlterTable(c, cleanup))
 	}
 
 	if qry.AlterPartition == nil {
 		switch qry.AlgorithmType {
 		case plan.AlterTable_COPY:
-			return s.doAlterTable(c, cleanup)
+			return finishRenamedEvolved(s.doAlterTable(c, cleanup))
 		default:
 			// alter primary table
 			if err := s.doAlterTable(c, cleanup); err != nil {
@@ -3084,13 +3117,13 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				for _, ac := range qry.Actions {
 					if _, ok := ac.Action.(*plan.AlterTable_Action_AlterName); ok {
 						value := ac.Action.(*plan.AlterTable_Action_AlterName)
-						return ps.Rename(
+						return finishRenamedEvolved(ps.Rename(
 							c.proc.Ctx,
 							qry.TableDef.TblId,
 							value.AlterName.OldName,
 							value.AlterName.NewName,
 							c.proc.GetTxnOperator(),
-						)
+						))
 					}
 				}
 
@@ -3122,12 +3155,12 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				return moerr.NewParseError(c.proc.Ctx,
 					fmt.Sprintf("not an ALTER TABLE statement: %s", qry.RawSQL))
 			}
-			return c.alterPartitionTables(
+			return finishRenamedEvolved(c.alterPartitionTables(
 				alterPartitionStmt,
 				metadata.Partitions,
 				hasAlterAutoIncrementReset(qry.Actions),
 				cleanup,
-			)
+			))
 		}
 	}
 
@@ -3208,12 +3241,15 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		)
 		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
 
-		return ps.Redefine(
+		if err := ps.Redefine(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
 			newOptions,
 			c.proc.GetTxnOperator(),
-		)
+		); err != nil {
+			return err
+		}
+		return c.rebindReplacedPitr(qry.Database, qry.TableDef.Name, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef))
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }
@@ -3322,6 +3358,7 @@ func (s *Scope) RenameTable(c *Compile) (err error) {
 	if err = checkRoleRuleRenameAdmissionBatch(c, qry.AlterTables); err != nil {
 		return err
 	}
+	var renamedEvolved []SchemaEvolutionTarget
 	for _, alterTable := range qry.AlterTables {
 		plan := &plan.Plan{
 			Plan: &plan.Plan_Ddl{
@@ -3335,13 +3372,14 @@ func (s *Scope) RenameTable(c *Compile) (err error) {
 		}
 		subScope := newScope(AlterTable).withPlan(plan)
 		subScope.roleRuleRenameAdmissionChecked = true
+		subScope.renamedEvolvedBatch = &renamedEvolved
 		defer subScope.release()
 		err = subScope.AlterTable(c)
 		if err != nil {
 			return err
 		}
 	}
-	return nil
+	return checkRenamedEvolvedTargets(c, renamedEvolved)
 }
 
 func reconcileAlterCopyChildForeignKeyReferences(

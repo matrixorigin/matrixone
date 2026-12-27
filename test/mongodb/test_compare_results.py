@@ -2,9 +2,14 @@
 # Licensed under the Apache License, Version 2.0.
 
 import importlib.util
+import io
+import json
 import pathlib
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("compare_results", ROOT / "test/mongodb/compare_results.py")
@@ -103,6 +108,56 @@ class CompareResultsTest(unittest.TestCase):
             source.flush()
             with self.assertRaisesRegex(ValueError, "rules array"):
                 MODULE.load_rules(source.name)
+
+    def test_cli_rejects_duplicate_json_members_before_comparison(self):
+        row = '{"id":1,"batch":{"v":"old"}}'
+        changed = '{"id":1,"batch":{"v":"new"}}'
+        conflict = ('{"rules":[{"key":[1],"column":"batch","expected":{"v":"old"},'
+                    '"actual":null,"actual":{"v":"new"},"rule":"batch update"}]}')
+        cases = [
+            ('\n{"id":2,"id":1,"batch":{"v":"old"}}', row, '{}', "id", "old:2"),
+            (row, r'{"id":1,"batch":{"v":"new","\u0076":"old"}}', '{}', "v", "new:1"),
+            (row, changed, conflict, "actual", "rules"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            expected, actual, rules = [pathlib.Path(directory) / name for name in ("old", "new", "rules")]
+            argv = ["compare_results.py", str(expected), str(actual), "--keys", "id",
+                    "--expected-differences", str(rules)]
+            for left, right, exceptions, field, location in cases:
+                with self.subTest(field=field):
+                    expected.write_text(left, encoding="utf-8")
+                    actual.write_text(right, encoding="utf-8")
+                    rules.write_text(exceptions, encoding="utf-8")
+                    with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(MODULE.main(), 2, output.getvalue())
+                    failure = json.loads(output.getvalue())["failures"][0]
+                    self.assertEqual(failure["class"], "invalid-input")
+                    self.assertIn(f"{location}: duplicate JSON member {field!r}", failure["error"])
+
+    def test_cli_only_accepts_exact_named_exceptions(self):
+        row = {"device_id": "a", "site_id": "b", "window_start": "c"}
+        rule = {"key": ["a", "b", "c"], "column": "source_batch", "expected": "old",
+                "actual": None, "rule": "missing-source-batch"}
+        with tempfile.TemporaryDirectory() as directory:
+            expected, actual, rules = [pathlib.Path(directory) / name for name in ("old", "new", "rules")]
+            expected.write_text(json.dumps(dict(row, source_batch="old")), encoding="utf-8")
+            actual.write_text(json.dumps(dict(row, source_batch=None)), encoding="utf-8")
+
+            def run(entries, status):
+                rules.write_text(json.dumps({"rules": entries}), encoding="utf-8")
+                argv = ["compare_results.py", str(expected), str(actual), "--expected-differences", str(rules)]
+                with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(MODULE.main(), status, output.getvalue())
+                return json.loads(output.getvalue())
+
+            self.assertEqual(run([rule], 0)["summary"]["expected-inconsistent"], 1)
+            self.assertEqual(run([], 1)["failures"][0]["class"], "must-equal")
+            for field, value in (("key", "abc"), ("key", {"a": 1, "b": 2, "c": 3}),
+                                 ("key", None), ("key", []), ("column", ["source_batch"]),
+                                 ("column", " "), ("rule", True), ("rule", "  ")):
+                with self.subTest(field=field, value=value):
+                    report = run([{**rule, field: value}], 2)
+                    self.assertEqual(report["failures"][0]["class"], "invalid-input")
 
 
 if __name__ == "__main__":

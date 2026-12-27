@@ -17,11 +17,27 @@ package util
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestExponentialBackoffOverflow(t *testing.T) {
+	const maxDelay = time.Duration(math.MaxInt64)
+	const capDelay = 30 * time.Second
+	jitter := func(time.Duration) time.Duration { return time.Millisecond }
+
+	require.Equal(t, maxDelay-1, ExponentialBackoff(1, maxDelay-1, 2, 0, 0, nil))
+	require.Equal(t, 2*time.Second, ExponentialBackoff(2, time.Second, math.NaN(), 0, 0, nil))
+	for _, attempt := range []int{36, 37, 1025} {
+		got := ExponentialBackoff(attempt, 200*time.Millisecond, 2, capDelay, 2*time.Millisecond, jitter)
+		require.Equal(t, capDelay+time.Millisecond, got, "attempt %d", attempt)
+	}
+	require.Equal(t, maxDelay, ExponentialBackoff(64, time.Nanosecond, 2, 0, 0, nil))
+	require.Equal(t, maxDelay, ExponentialBackoff(64, time.Nanosecond, 2, maxDelay-1, 2*time.Millisecond, jitter))
+}
 
 func TestRetryWithInterval(t *testing.T) {
 	ctx := context.Background()

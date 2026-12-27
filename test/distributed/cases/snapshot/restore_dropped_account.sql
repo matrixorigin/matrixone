@@ -1,7 +1,7 @@
 drop account if exists acc01;
 create account acc01 admin_name = 'test_account' identified by '111';
 
--- restore null dropped account
+-- Refuse standalone deletion but allow restoring the same account.
 drop snapshot if exists spsp01;
 create snapshot spsp01 for account acc01;
 -- @ignore:0,1
@@ -12,12 +12,15 @@ drop account acc01;
 restore account acc01{snapshot="spsp01"};
 -- @ignore:2,3,4,5,6,7,8,9
 show accounts;
-drop account acc01;
 drop snapshot spsp01;
+drop account acc01;
 
 
 -- sys level snapshot restore nonsys dropped account
 drop account if exists acc02;
+-- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
+drop snapshot if exists before_acc02;
+create snapshot before_acc02 for cluster;
 create account acc02 admin_name = 'test_account' identified by '111';
 -- @session:id=1&user=acc02:test_account&password=111
 drop database if exists test01;
@@ -113,7 +116,8 @@ show create table v01;
 
 drop snapshot if exists spsp02;
 create snapshot spsp02 for account acc02;
-drop account acc02;
+restore cluster{snapshot='before_acc02'};
+drop snapshot before_acc02;
 restore account acc02{snapshot="spsp02"};
 -- @ignore:2,3,4,5,6,7,8,9
 show accounts;
@@ -142,6 +146,9 @@ drop snapshot spsp02;
 
 -- abnormal test: drop account, create the same account name with dropped account, restore dropped account
 drop account if exists acc03;
+-- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
+drop snapshot if exists before_acc03;
+create snapshot before_acc03 for cluster;
 create account acc03 admin_name = 'test_account' identified by '111';
 -- @session:id=3&user=acc03:test_account&password=111
 drop database if exists udf_db;
@@ -212,7 +219,8 @@ call test_if_hit_second_elseif();
 drop snapshot if exists spsp03;
 create snapshot spsp03 for account acc03;
 
-drop account acc03;
+restore cluster{snapshot='before_acc03'};
+drop snapshot before_acc03;
 create account acc03 admin_name = 'test_account' identified by '111';
 
 restore account acc03{snapshot="spsp03"};
@@ -390,12 +398,16 @@ drop snapshot spsp06;
 
 -- abnormal test: nonsys restore the deleted account
 drop account if exists acc07;
+-- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
+drop snapshot if exists before_acc07;
+create snapshot before_acc07 for cluster;
 create account acc07 admin_name = 'test_account' identified by '111';
 
 drop snapshot if exists spsp07;
 create snapshot spsp07 for account acc07;
 
-drop account acc07;
+restore cluster{snapshot='before_acc07'};
+drop snapshot before_acc07;
 
 restore account acc07{snapshot="spsp07"};
 

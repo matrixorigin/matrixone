@@ -163,7 +163,8 @@ func isRowValueError(err error) bool {
 		moerr.ErrInvalidInput, moerr.ErrTruncatedWrongValue, moerr.ErrTruncatedWrongValueForField,
 		moerr.ErrEnumSetValueTruncated, moerr.ErrWrongDatetimeSpec, moerr.ErrRegexpIllegalArgument,
 		moerr.ErrCannotConvertString, moerr.ErrInvalidBitwiseOperandsSize,
-		moerr.ErrInvalidTypeForJSON, moerr.ErrInvalidJSONCharset, moerr.ErrInvalidJSONPathWildcard:
+		moerr.ErrInvalidTypeForJSON, moerr.ErrInvalidJSONCharset, moerr.ErrInvalidJSONTextInParam,
+		moerr.ErrInvalidJSONPathWildcard:
 		return true
 	}
 	return false

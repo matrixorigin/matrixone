@@ -1127,6 +1127,7 @@ func (c *clientConn) connectToBackendContext(
 	}
 skipConnCache:
 
+	var greetingRetry greetingRetry
 	badCNServers := make(map[string]struct{})
 	// timeoutCNServers tracks CN servers that failed due to timeout.
 	// This helps distinguish between "CN is busy" vs "CN is down".
@@ -1161,6 +1162,10 @@ skipConnCache:
 		if err != nil {
 			if isTransferRefusal(err) {
 				return nil, err
+			}
+			if prevAdd == "" && err == noCNServerErr && greetingRetry.reopen(badCNServers) {
+				// Re-enter normal routing, including the context and health checks.
+				continue
 			}
 			v2.ProxyConnectRouteFailCounter.Inc()
 			if cause := operationContextCause(ctx); cause != nil {
@@ -1218,6 +1223,7 @@ skipConnCache:
 			}
 			if isRetryableErr(err) {
 				v2.ProxyConnectRetryCounter.Inc()
+				greetingRetry.record(cn.addr, err)
 				badCNServers[cn.addr] = struct{}{}
 				// Track if this failure was due to timeout.
 				if isTimeoutErr(err) {

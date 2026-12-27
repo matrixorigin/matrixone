@@ -110,6 +110,8 @@ func isConnEndErr(err error) bool {
 // other servers.
 type connectErr struct {
 	cause error
+	// Only set when the initial greeting was rejected before sending auth.
+	idMismatch bool
 	// timeout indicates if the error is caused by timeout.
 	// This helps distinguish between CN being busy (timeout) vs CN being down.
 	timeout bool

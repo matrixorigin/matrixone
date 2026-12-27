@@ -262,3 +262,60 @@ def test_simple_log_fallback_contains_only_operation(statement):
 
     logger = MatrixOneLogger(logger=Mock(), sql_log_mode='simple')
     assert logger._format_sql_for_log(statement) == statement.split()[0]
+
+
+@pytest.mark.parametrize('observer_raises', [False, True])
+def test_nested_observer_does_not_replace_outer_execute_timing(monkeypatch, observer_raises):
+    import matrixone._telemetry as module
+
+    clock = [0.0]
+    monkeypatch.setattr(module.time, 'perf_counter', lambda: clock[0])
+    outer_events, inner_events, callback_values = [], [], []
+    outer = Client(logger=Mock(), sql_log_mode='off')
+    inner = Client(logger=Mock(), sql_log_mode='off')
+    outer._engine = sa.create_engine('sqlite://')
+    inner._engine = sa.create_engine('sqlite://')
+    try:
+        outer.set_query_observer(outer_events.append)
+        inner.set_query_observer(inner_events.append)
+        # Register the real engine timing listeners before our event handlers.
+        assert outer.execute('SELECT 0').scalar() == 0
+        assert inner.execute('SELECT 0').scalar() == 0
+        outer_events.clear()
+        inner_events.clear()
+
+        @sa.event.listens_for(inner._engine, 'before_cursor_execute')
+        def inner_delay(connection, cursor, statement, parameters, context, many):
+            if statement == 'SELECT 3':
+                clock[0] += 3
+
+        def observer(event):
+            inner_events.append(event)
+            clock[0] += 10
+            # Re-entrant work must be unobserved, even while the outer client
+            # has an unfinished measurement on another engine.
+            callback_values.append(inner.execute('SELECT 3').scalar())
+            if observer_raises:
+                raise RuntimeError('observer failed')
+
+        inner.set_query_observer(observer)
+
+        @sa.event.listens_for(outer._engine, 'before_cursor_execute')
+        def nested_query(connection, cursor, statement, parameters, context, many):
+            if statement == 'SELECT 1':
+                clock[0] += 10
+                assert inner.execute('SELECT 2').scalar() == 2
+                clock[0] += 5
+
+        assert outer.execute('SELECT 1').scalar() == 1
+        assert callback_values == [3]
+        assert len(inner_events) == len(outer_events) == 1
+        assert outer_events[0].execute_seconds == 28.0, outer_events[0].execute_seconds
+
+        # The following independent query gets a clean timing scope.
+        assert outer.execute('SELECT 4').scalar() == 4
+        assert len(outer_events) == 2
+        assert outer_events[1].execute_seconds == 0.0
+    finally:
+        outer._engine.dispose()
+        inner._engine.dispose()

@@ -1,7 +1,9 @@
-drop account if exists acc01;
-create account acc01 admin_name = 'test_account' identified by '111';
 drop account if exists acc02;
 create account acc02 admin_name = 'test_account' identified by '111';
+drop account if exists acc01;
+drop snapshot if exists before_clone_source;
+create snapshot before_clone_source for cluster;
+create account acc01 admin_name = 'test_account' identified by '111';
 show accounts;
 account_name    admin_name    created_time    status    suspended_time    db_count    tbl_count    size    snapshot_size    comments
 acc01    test_account    2025-07-19 05:49:02    open    null    5    65    0.0    0.0    
@@ -14,7 +16,8 @@ create table t01 (a int);
 insert into t01 values (1);
 drop snapshot if exists snapshot_acc01_dropped;
 create snapshot snapshot_acc01_dropped for account acc01;
-drop account if exists acc01;
+restore cluster{snapshot='before_clone_source'};
+drop snapshot before_clone_source;
 select * from db01.t01{snapshot='snapshot_acc01_dropped'};
 a
 1

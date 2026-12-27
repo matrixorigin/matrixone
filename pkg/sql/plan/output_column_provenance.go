@@ -17,6 +17,7 @@ package plan
 import (
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -50,9 +51,13 @@ const (
 // query boundaries can share it without retaining or repeatedly copying a
 // complete catalog ColDef.
 type SourceColumnMetadata struct {
-	Typ         plan.Type
-	Default     *plan.Default
-	NullAbility bool
+	Name              string
+	Typ               plan.Type
+	Default           *plan.Default
+	NullAbility       bool
+	SourceNotNullable bool
+	IsGenerated       bool
+	OwnerDb           string
 }
 
 type SourceColumn struct {
@@ -62,8 +67,47 @@ type SourceColumn struct {
 	Metadata SourceColumnMetadata
 }
 
+// A materialized result has a field even when the projection has no
+// catalog source. Keep its nullability across transparent outer projections.
+// CTAS has a separate policy for copying a default into a new table.
+type defaultFuncField uint8
+
+const (
+	defaultFuncNoField defaultFuncField = iota
+	defaultFuncNullableField
+	defaultFuncNotNullField
+	defaultFuncMissingDefault
+	defaultFuncStrictStringField
+)
+
+func materializedDefaultFuncField(expr *plan.Expr) defaultFuncField {
+	if !expr.Typ.NotNullable {
+		return defaultFuncNullableField
+	}
+	// In strict SQL mode string functions can produce NULL even with
+	// non-NULL arguments. String literals and conditional expressions keep
+	// their own nullability. Defer the mode lookup until DEFAULT is used.
+	if fn := expr.GetF(); fn != nil && fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() {
+		id, overload := planfunction.DecodeOverloadID(fn.Func.Obj)
+		switch id {
+		case planfunction.CAST:
+			// Character and binary CAST use the explicit overload. Implicit
+			// coercions must retain the source expression's nullability.
+			if overload == 1 || fn.GetSyntaxExplicitCast() {
+				return defaultFuncStrictStringField
+			}
+		case planfunction.CONCAT, planfunction.CONCAT_WS, planfunction.LOWER, planfunction.UPPER,
+			planfunction.LEFT, planfunction.RIGHT, planfunction.SUBSTRING, planfunction.SUBSTR,
+			planfunction.TRIM, planfunction.LTRIM, planfunction.RTRIM, planfunction.LPAD, planfunction.RPAD,
+			planfunction.REPLACE, planfunction.REPEAT, planfunction.REVERSE, planfunction.SPACE:
+			return defaultFuncStrictStringField
+		}
+	}
+	return defaultFuncNotNullField
+}
+
 type OutputColumnProvenance struct {
-	// Result-only field identity retained through internal ANY_VALUE lowering.
+	// Result-only ENUM/SET identity for a typed value without a schema source.
 	// This never restores schema/default source identity for an aggregate.
 	EnumSetResultType *plan.Type
 	// Publication provenance is independent of catalog identity and defaults.
@@ -75,13 +119,17 @@ type OutputColumnProvenance struct {
 	State                   ProvenanceState
 	Source                  *SourceColumn
 	CTASDefaultPolicy       CTASDefaultPolicy
+	DefaultFuncField        defaultFuncField
 }
 
 func snapshotSourceColumnMetadata(col *plan.ColDef) SourceColumnMetadata {
 	typ := col.Typ
 	metadata := SourceColumnMetadata{
-		NullAbility: col.Default == nil || col.Default.NullAbility,
-		Typ:         *DeepCopyType(&typ),
+		Name:              col.GetOriginCaseName(),
+		NullAbility:       col.Default == nil || col.Default.NullAbility,
+		SourceNotNullable: typ.NotNullable || (col.Default != nil && !col.Default.NullAbility),
+		IsGenerated:       col.GeneratedCol != nil,
+		Typ:               *DeepCopyType(&typ),
 	}
 	if col.Default == nil {
 		metadata.NullAbility = !typ.NotNullable
@@ -195,6 +243,10 @@ func (bc *BindContext) outputColumnProvenanceForExpr(expr *plan.Expr) (result Ou
 	if sourceExpr, ok := transparentOutputSourceExpr(expr); ok {
 		return bc.outputColumnProvenanceForExpr(sourceExpr)
 	}
+	// DEFAULT(col) carries its declaration but has no row-level lineage.
+	if fn := expr.GetF(); validMySQLSpecialDisplayCall(fn) && fn.Args[1].GetLit() != nil {
+		return OutputColumnProvenance{State: ProvenanceNone, EnumSetResultType: &fn.Args[1].Typ}
+	}
 
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {
 		id, _ := planfunction.DecodeOverloadID(fn.Func.Obj)
@@ -238,12 +290,27 @@ func (bc *BindContext) outputColumnProvenanceForExpr(expr *plan.Expr) (result Ou
 			fn := aggregate.GetF()
 			if fn != nil && fn.Func != nil {
 				overloadID := fn.Func.Obj & int64(planfunction.DistinctMask)
+				result.State = ProvenanceNone
 				if planfunction.HasExecutableCTASTypeDefault(overloadID) {
-					return OutputColumnProvenance{
-						State:             ProvenanceNone,
-						CTASDefaultPolicy: CTASDefaultUseTypeDefault,
+					result.CTASDefaultPolicy = CTASDefaultUseTypeDefault
+				}
+				// Aggregate inputs can be NOT NULL even when the aggregate
+				// itself yields NULL on an empty input.
+				if !planfunction.ProducesNoNull(overloadID) {
+					result.DefaultFuncField = defaultFuncNullableField
+				}
+				// MIN/MAX of a direct field preserve its no-default flag,
+				// but never copy a declared default into the result.
+				id, _ := planfunction.DecodeOverloadID(overloadID)
+				if (id == planfunction.MIN || id == planfunction.MAX) && len(fn.Args) == 1 && fn.Args[0].GetCol() != nil {
+					if src := bc.outputColumnProvenanceForExpr(fn.Args[0]).Source; src != nil {
+						meta := src.Metadata
+						if meta.SourceNotNullable && !meta.Typ.AutoIncr && !meta.IsGenerated && meta.Default == nil {
+							result.DefaultFuncField = defaultFuncMissingDefault
+						}
 					}
 				}
+				return result
 			}
 		}
 		return OutputColumnProvenance{State: ProvenanceNone}

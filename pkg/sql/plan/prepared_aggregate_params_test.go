@@ -926,7 +926,9 @@ func TestPreparedLagLeadOffsetParameter(t *testing.T) {
 			))
 			require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
 			require.Equal(t, []int32{0}, preparedParamPositions(prepare))
-			require.Equal(t, []int32{0}, PreparedLagLeadParamPositions(prepare.Plan))
+			positions, hasNthVariable := PreparedWindowOffsets(prepare.Plan)
+			require.Equal(t, []int32{0}, positions)
+			require.False(t, hasNthVariable)
 
 			originalTypes := preparedEffectiveParamTypes(t, prepare)
 			require.Equal(t, int32(types.T_int64), originalTypes[0].Id)

@@ -638,7 +638,7 @@ class BaseCDCManager:
 
     @staticmethod
     def _late_watermarks(tasks, watermarks, default_threshold, thresholds):
-        tasks_by_name = {task.task_name: task for task in tasks}
+        tasks_by_key = {(task.task_id, task.task_name): task for task in tasks}
         thresholds = thresholds or {}
         now = datetime.datetime.now(datetime.timezone.utc)
 
@@ -662,7 +662,7 @@ class BaseCDCManager:
 
         late_watermarks: List[CDCWatermarkInfo] = []
         for mark in watermarks:
-            task = tasks_by_name.get(mark.task_name or "")
+            task = tasks_by_key.get((mark.task_id, mark.task_name))
             if task is None:
                 continue
 

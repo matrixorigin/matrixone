@@ -175,8 +175,7 @@ func TestViewAdminRoleIsAccountQualified(t *testing.T) {
 		{0, 0, true}, {7, 2, true}, {7, 0, false}, {0, 2, false},
 	} {
 		ctx := defines.AttachAccountId(t.Context(), tc.account)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.resultSets = []interface{}{&MysqlResultSet{}}
 		allowed, err := verifyViewPrivilegeForRole(ctx, bh, nil, nil, tc.role, PrivilegeTypeSelect, "db", "v", false, false)
 		require.NoError(t, err)

@@ -29,6 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -46,60 +48,53 @@ func publicationCatalogProjection(ctx context.Context, bh BackgroundExec, sql st
 		"comment, all_table, "+scope+", "+definition+" from mo_catalog.mo_pubs", 1)
 }
 
+// Keep the historical SQL projection contract for replay. Admission consumes
+// the typed result directly so that unknown never becomes a legacy layout.
 func publicationCatalogColumns(ctx context.Context, bh BackgroundExec, restoreTS int64) (scope, definition string) {
-	back, ok := bh.(*backExec)
-	if !ok {
+	if _, ok := bh.(*backExec); !ok {
 		return "", ""
 	}
-	handler := back.backSes.GetTxnHandler()
-	txn := handler.GetTxn()
-	if txn == nil {
-		if restoreTS != 0 {
-			return "255", "null"
-		}
-		defer bh.ClearExecResultSet()
-		scopeExists, scopeErr := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "scope_kind")
-		definitionExists, definitionErr := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "query_definition")
-		switch {
-		case scopeErr != nil || definitionErr != nil || !scopeExists && definitionExists:
-			return "255", "null"
-		case !scopeExists:
-			return "", ""
-		case !definitionExists:
-			return "scope_kind", "null"
-		default:
-			return "scope_kind", "query_definition"
+	layout, err := publicationCatalogLayout(ctx, bh, restoreTS)
+	if err != nil {
+		return "255", "null"
+	}
+	switch layout {
+	case compile.PublicationCatalogLegacy:
+		return "", ""
+	case compile.PublicationCatalogScope:
+		return "scope_kind", "null"
+	case compile.PublicationCatalogQuery:
+		return "scope_kind", "query_definition"
+	default:
+		return "255", "null"
+	}
+}
+
+func publicationCatalogLayout(ctx context.Context, bh BackgroundExec, restoreTS int64) (compile.PublicationCatalogLayout, error) {
+	if back, ok := bh.(*backExec); ok {
+		if txn := back.getTxn(); txn != nil {
+			if restoreTS != 0 {
+				ts := timestamp.Timestamp{PhysicalTime: restoreTS}
+				if ts.Less(txn.Txn().SnapshotTS) {
+					txn = txn.CloneSnapshotOp(ts)
+				}
+			}
+			return compile.ReadPublicationCatalogLayout(ctx, back.backSes.GetTxnHandler().GetStorage(), txn)
 		}
 	}
 	if restoreTS != 0 {
-		ts := timestamp.Timestamp{PhysicalTime: restoreTS}
-		if ts.Less(txn.Txn().SnapshotTS) {
-			txn = txn.CloneSnapshotOp(ts)
-		}
+		return 0, moerr.NewInternalError(ctx, "historical mo_pubs lookup requires a transaction")
 	}
-	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
-	db, err := handler.GetStorage().Database(ctx, catalog.MO_CATALOG, txn)
+	defer bh.ClearExecResultSet()
+	scope, err := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "scope_kind")
 	if err != nil {
-		return "255", "null"
+		return 0, err
 	}
-	table, err := db.Relation(ctx, catalog.MO_PUBS, nil)
+	definition, err := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "query_definition")
 	if err != nil {
-		return "255", "null"
+		return 0, err
 	}
-	def := table.GetTableDef(ctx)
-	if def == nil {
-		return "255", "null"
-	}
-	if plan2.FindColumn(def.Cols, "scope_kind") == nil {
-		if plan2.FindColumn(def.Cols, "query_definition") != nil {
-			return "255", "null"
-		}
-		return "", ""
-	}
-	if plan2.FindColumn(def.Cols, "query_definition") == nil {
-		return "scope_kind", "null"
-	}
-	return "scope_kind", "query_definition"
+	return compile.ResolvePublicationCatalogLayout(ctx, scope, definition)
 }
 
 type queryPublicationSessionProvider interface {
@@ -228,6 +223,9 @@ func verifyQueryPublicationForCreate(
 		if uint64(obj.Obj) != source.PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
 			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
+		if features.IsSchemaEvolved(table.FeatureFlag) {
+			return moerr.NewNotSupportedf(ctx, "query publication cannot cover schema-evolved table %s.%s", meta.DbName, source.Name)
+		}
 	}
 	return nil
 }
@@ -268,6 +266,9 @@ func verifyQueryPublicationForReplay(
 		}
 		if uint64(obj.Obj) != source.PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
 			return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
+		}
+		if features.IsSchemaEvolved(table.FeatureFlag) {
+			return moerr.NewNotSupportedf(ctx, "query publication cannot cover schema-evolved table %s.%s", meta.DbName, source.Name)
 		}
 	}
 	return nil
@@ -372,6 +373,9 @@ func verifyQueryPublicationForAlter(
 		}
 		if preHealthy && prePhysicalIDs[source.Name] != uint64(obj.Obj) {
 			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		if features.IsSchemaEvolved(table.FeatureFlag) {
+			return moerr.NewNotSupportedf(ctx, "query publication cannot cover schema-evolved table %s.%s", meta.DbName, source.Name)
 		}
 	}
 	return nil

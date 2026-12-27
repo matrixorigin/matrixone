@@ -93,6 +93,7 @@ type container struct {
 	// valid until the next Eval call, so retaining this pointer prevents a split
 	// result batch from evaluating the same condition window again.
 	condVec      *vector.Vector
+	condMatcher  conditionMatcher
 	condProbeIdx int
 	condBatIdx   int
 	condStart    int
@@ -159,6 +160,10 @@ type LoopJoin struct {
 	ResultCols                    []colexec.ResultPos
 	JoinMapTag                    int32
 	JoinType                      plan.Node_JoinType
+	// NullAware, for ANTI: an UNKNOWN condition counts as a match, so a probe
+	// row stays only when the condition is FALSE for every build row (NOT IN,
+	// <op> ALL).
+	NullAware bool
 	// The workers of a parallel FULL OUTER JOIN send their matched build rows
 	// to the merger, which emits the unmatched ones. NumCPU is 0 otherwise.
 	Mailbox           *hashjoin.BitmapMailbox
@@ -350,6 +355,7 @@ func (ctr *container) clearConditionResult() {
 		ctr.condWindow.FreeWindow()
 	}
 	ctr.condVec = nil
+	ctr.condMatcher = conditionMatcher{}
 	ctr.condProbeIdx = 0
 	ctr.condBatIdx = 0
 	ctr.condStart = 0

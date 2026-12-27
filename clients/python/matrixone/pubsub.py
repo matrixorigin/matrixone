@@ -23,7 +23,7 @@ from typing import List, Optional
 
 from ._sql_literals import sql_identifier, sql_literal, string_grammar_token
 
-from .exceptions import PubSubError
+from .exceptions import PubSubError, metadata_readback
 from ._utils import rows_from_result
 
 
@@ -349,14 +349,8 @@ class PubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create database publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     def create_table_publication(self, name: str, database: str, table: str, account: str) -> Publication:
         """Create table-level publication"""
@@ -368,14 +362,8 @@ class PubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create table publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     def get_publication(self, name: str) -> Publication:
         """Get publication by name"""
@@ -418,10 +406,10 @@ class PubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to alter publication '{name}'")
 
-            return self.get_publication(name)
-
         except Exception as e:
             raise PubSubError(f"Failed to alter publication '{name}': {e}") from e
+        with metadata_readback(PubSubError, f"alter publication '{name}'"):
+            return self.get_publication(name)
 
     def drop_publication(self, name: str) -> bool:
         """Drop publication"""
@@ -458,10 +446,10 @@ class PubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to create subscription '{subscription_name}'")
 
-            return self.get_subscription(subscription_name)
-
         except Exception as e:
             raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}") from e
+        with metadata_readback(PubSubError, f"create subscription '{subscription_name}'"):
+            return self.get_subscription(subscription_name)
 
     def drop_subscription(self, name: str) -> bool:
         """Drop a subscription database, refusing ordinary databases."""
@@ -520,14 +508,8 @@ class AsyncPubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create database publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return await self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     async def create_table_publication(self, name: str, database: str, table: str, account: str) -> Publication:
         """Create table-level publication asynchronously"""
@@ -539,14 +521,8 @@ class AsyncPubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create table publication '{name}': {e}") from e
-        try:
+        with metadata_readback(PubSubError, f"Publication CREATE for '{name}'"):
             return await self.get_publication(name)
-        except Exception as e:
-            raise PubSubError(
-                f"Publication CREATE acknowledged for '{name}'; metadata readback failed: {e}",
-                phase='metadata_readback',
-                statement_acknowledged=True,
-            ) from e
 
     async def get_publication(self, name: str) -> Publication:
         """Get publication by name asynchronously"""
@@ -591,10 +567,10 @@ class AsyncPubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to alter publication '{name}'")
 
-            return await self.get_publication(name)
-
         except Exception as e:
-            raise PubSubError(f"Failed to alter publication '{name}': {e}")
+            raise PubSubError(f"Failed to alter publication '{name}': {e}") from e
+        with metadata_readback(PubSubError, f"alter publication '{name}'"):
+            return await self.get_publication(name)
 
     async def drop_publication(self, name: str) -> bool:
         """Drop publication asynchronously"""
@@ -631,10 +607,10 @@ class AsyncPubSubManager(BasePubSubManager):
             if result is None:
                 raise PubSubError(f"Failed to create subscription '{subscription_name}'")
 
-            return await self.get_subscription(subscription_name)
-
         except Exception as e:
-            raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}")
+            raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}") from e
+        with metadata_readback(PubSubError, f"create subscription '{subscription_name}'"):
+            return await self.get_subscription(subscription_name)
 
     async def drop_subscription(self, name: str) -> bool:
         """Drop a subscription database, refusing ordinary databases."""

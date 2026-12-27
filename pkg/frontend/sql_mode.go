@@ -14,7 +14,11 @@
 
 package frontend
 
-import "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+import (
+	"context"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+)
 
 func sqlModeHasMatrixOneNativeValue(value interface{}) (bool, bool) {
 	mode, ok := value.(string)
@@ -54,4 +58,22 @@ func sqlModeParserFlagsValue(value interface{}) (mysql.SQLModeFlags, bool) {
 		return 0, false
 	}
 	return mysql.ParseSQLModeFlags(mode), true
+}
+
+type preparedSQLModeKey struct{}
+
+// The presence of the override matters even when the stored mode is empty.
+func preparedSQLMode(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	mode, ok := ctx.Value(preparedSQLModeKey{}).(string)
+	return mode, ok
+}
+
+func preparedBindingSQLMode(ctx context.Context, ses FeSession) string {
+	if mode, ok := preparedSQLMode(ctx); ok {
+		return mode
+	}
+	return sessionSQLMode(ses)
 }

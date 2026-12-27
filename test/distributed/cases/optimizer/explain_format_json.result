@@ -270,4 +270,9 @@ deallocate prepare e28301;
 explain analyze format=json select * from t;
 explain phyplan format=json select * from t;
 explain (format json, check '["Table Scan"]') select * from t;
+drop table t;
+create table t(id int primary key, email varchar(64), name varchar(64), unique key uq_email (email));
+insert into t values (1, 'a@x', 'alice'), (2, 'b@x', 'bob');
+explain format=json select id, name from t force index (uq_email) where email = 'a@x';
+EXPLAIN
 drop database issue_28301;

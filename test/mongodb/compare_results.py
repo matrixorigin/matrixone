@@ -52,13 +52,28 @@ def exact_equal(left, right):
     return left == right
 
 
+def unique_object(pairs):
+    # The default JSON decoder silently keeps the last value, which can hide
+    # a changed column or alter an exact expected-difference rule.
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"duplicate JSON member {name!r}")
+        result[name] = value
+    return result
+
+
 def load_rows(path, keys):
     rows = {}
+    decoder = json.JSONDecoder(object_pairs_hook=unique_object)
     with open(path, encoding="utf-8") as source:
         for line_number, line in enumerate(source, 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = decoder.decode(line)
+            except ValueError as error:
+                raise ValueError(f"{path}:{line_number}: {error}") from error
             if not isinstance(row, dict):
                 raise ValueError("result row must be a JSON object at %s:%d" % (path, line_number))
             missing_keys = [key for key in keys if key not in row]
@@ -76,18 +91,26 @@ def load_rules(path):
     if not path:
         return {}
     with open(path, encoding="utf-8") as source:
-        document = json.load(source)
+        try:
+            document = json.load(source, object_pairs_hook=unique_object)
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
     if not isinstance(document, dict) or not isinstance(document.get("rules", []), list):
         raise ValueError("expected-difference document requires a rules array")
     rules = {}
-    for rule in document.get("rules", []):
+    for index, rule in enumerate(document.get("rules", [])):
         if not isinstance(rule, dict):
             raise ValueError("every expected-difference rule must be a JSON object")
-        key = canonical_values(rule.get("key", []))
-        column = rule.get("column")
-        if not key or not column or not rule.get("rule") or "expected" not in rule or "actual" not in rule:
-            raise ValueError("every expected-difference rule requires key, column, expected, actual, and rule")
-        identity = (key, column)
+        key = rule.get("key")
+        if not isinstance(key, list) or not key:
+            raise ValueError(f"rules[{index}].key must be a non-empty array")
+        for field in ("column", "rule"):
+            value = rule.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"rules[{index}].{field} must be a non-blank string")
+        if "expected" not in rule or "actual" not in rule:
+            raise ValueError(f"rules[{index}] requires expected and actual")
+        identity = (canonical_values(key), rule["column"])
         if identity in rules:
             raise ValueError("duplicate expected-difference rule for %r" % (identity,))
         rules[identity] = rule
@@ -192,7 +215,7 @@ def main():
         actual = load_rows(args.actual, keys)
         rules = load_rules(args.expected_differences)
         failures, comparisons, counts = compare(expected, actual, tolerant, args.abs_tolerance, rules)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
         json.dump({"contract": "mongodb-aggregate-v1", "failures": [{"class": "invalid-input", "error": str(error)}]}, sys.stdout, indent=2)
         print()
         return 2

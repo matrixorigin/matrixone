@@ -113,7 +113,7 @@ func maxExecutionTimeApplies(
 		return stmt.SelectLockInfo == nil ||
 			stmt.SelectLockInfo.LockType == tree.SelectLockNone, nil
 	case *tree.Execute:
-		prepared, err := ses.GetPrepareStmt(ctx, string(stmt.Name))
+		prepared, err := getSQLExecutePreparedStmt(ctx, ses, string(stmt.Name))
 		if err != nil {
 			return false, err
 		}

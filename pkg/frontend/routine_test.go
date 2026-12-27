@@ -54,6 +54,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	util "github.com/matrixorigin/matrixone/pkg/util"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -1212,8 +1213,7 @@ func TestClearPrivilegeCacheDefersActiveRoleValidation(t *testing.T) {
 			require.NoError(t, ses.SetSessionSysVar(ctx, "enable_privilege_cache", int8(1)))
 			ses.GetPrivilegeCache().setActiveRoleGrant(2, 3, true)
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			roleGrantSQL := getSqlForCheckUserGrantForAuthorization(3, 2)
 			if tc.catalogErr != nil {
 				bh.sql2err[roleGrantSQL] = tc.catalogErr
@@ -1278,8 +1278,7 @@ func TestEnablePrivilegeCacheInvalidatesDisabledModeRoleGrant(t *testing.T) {
 	_, cached := ses.GetPrivilegeCache().getActiveRoleGrant(2, 3)
 	require.False(t, cached)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	roleGrantSQL := getSqlForCheckUserGrantForAuthorization(3, 2)
 	bh.sql2result[roleGrantSQL] = newMrsForCheckUserGrant(nil)
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -1390,8 +1389,7 @@ func TestPreparedGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T) {
 	defer ctrl.Finish()
 	ses := newTestSession(t, ctrl)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "optimizer_hints")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1415,8 +1413,7 @@ func TestMultiStatementGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T)
 	defer ctrl.Finish()
 	ses := newTestSession(t, ctrl)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "runtime_filter_limit_in")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1444,8 +1441,7 @@ func TestRawGlobalScopeBothAssignmentIsMarkedUnreplayable(t *testing.T) {
 	defer ctrl.Finish()
 	ses := newTestSession(t, ctrl)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "autocommit")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1513,7 +1509,9 @@ func TestMigrateConnectionFromV20KeepsLegacyUserVariableReplay(t *testing.T) {
 			serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
 		}
 	})
-	require.NoError(t, ses.SetUserDefinedVar("ts0", "stable-value", "set @ts0 = now()"))
+	const assignment = "set @ts0 = 'stable-value'"
+	require.NoError(t, ses.setUserDefinedVarWithTypeAndReplayability(
+		"ts0", "stable-value", assignment, false, inferUserDefinedVarType("stable-value"), true))
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 
@@ -1521,6 +1519,16 @@ func TestMigrateConnectionFromV20KeepsLegacyUserVariableReplay(t *testing.T) {
 	require.NoError(t, rt.migrateConnectionFrom(resp))
 	require.False(t, resp.UserDefinedVarsExported)
 	require.Empty(t, resp.UserDefinedVars)
+}
+
+type resetObservingProtocol struct {
+	MysqlRrWr
+	beforeReset func()
+}
+
+func (p resetObservingProtocol) Reset(ses *Session) {
+	p.beforeReset()
+	p.MysqlRrWr.Reset(ses)
 }
 
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
@@ -1604,8 +1612,30 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.Same(t, newSession, registered[0])
 
 	firstReplacement := newSession
-	require.NoError(t, rm.Handler(conn, []byte{byte(COM_RESET_CONNECTION)}))
+	const collector = "cn-reset-gc"
+	owner := uuid.UUID(firstReplacement.GetUUID())
+	physicalName := defines.GenTempTableNameForCN(collector, owner, "db1", "reused")
+	exec := &stubExecutor{query: func() executor.Result {
+		// The catalog read can still return the old relation at this name.
+		return buildResult([]string{"db1"}, []string{physicalName})
+	}}
+	collectorRM := newTempGCRoutineManager(t, collector, exec)
+	collectorRM.sessionManager = rm.sessionManager
+	swept := false
+	routine.protocol.Store(&holder[MysqlRrWr]{value: resetObservingProtocol{
+		MysqlRrWr: protocol,
+		beforeReset: func() {
+			swept = true
+			require.NoError(t, collectorRM.cleanOrphanTempTables())
+		},
+	}})
+	require.NoError(t, routine.resetConnectionWithContext(t.Context(), oldSession.GetService(), &query.ResetSessionResponse{}))
+	routine.protocol.Store(&holder[MysqlRrWr]{value: protocol})
 	newSession = routine.getSession()
+	require.True(t, swept)
+	require.Empty(t, exec.drops, "a scan taken during reset must not schedule a DROP at the reusable name")
+	require.NoError(t, collectorRM.cleanOrphanTempTables())
+	require.Empty(t, exec.drops, "a replacement at the same name remains protected")
 	require.NotSame(t, firstReplacement, newSession)
 	require.Equal(t, connectionID, newSession.GetConnectionID())
 	registered = rm.sessionManager.GetAllSessions()
@@ -2664,8 +2694,7 @@ func TestDatabaseSelectionChecksCurrentSubscriptionMembership(t *testing.T) {
 	eng.EXPECT().Database(ctx, alias, op).Return(db, nil).Times(2)
 	db.EXPECT().IsSubscription(ctx).Return(true).Times(2)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	defer bh.Close()
 	bh.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_subs' and attname = 'sub_account_name'"] =
 		newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{int64(1)}})

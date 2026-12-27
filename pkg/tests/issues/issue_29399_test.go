@@ -603,7 +603,7 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 		execSQLRequire(t, ctx, adminDB,
 			"revoke select on table `"+databaseName+"`.orders from pitr_reader")
 		_, err = adminDB.ExecContext(ctx, "restore from pitr "+pitrName+" '2000-01-01 00:00:00'")
-		require.ErrorContains(t, err, "is less than the pitr valid time")
+		require.ErrorContains(t, err, "outside PITR valid window (")
 		var grantCount, rowCount int
 		require.NoError(t, adminDB.QueryRowContext(ctx,
 			"select count(*) from mo_catalog.mo_role_privs where role_name = 'pitr_reader' "+

@@ -595,11 +595,13 @@ func (s *Scope) checkTableWithValidIndexes(c *Compile, relation engine.Relation)
 
 func partsToIndexExprStr(parts []string, prefixLengths map[string]int) string {
 	var temp string
-	for i, part := range parts {
-		part = catalog.ResolveAlias(part)
+	for i, rawPart := range parts {
+		part := catalog.ResolveAlias(rawPart)
 		partExpr := quoteMySQLQualifiedIdent(part)
-		if length := prefixLengths[part]; length > 0 {
-			partExpr = fmt.Sprintf("substring(%s, 1, %d)", partExpr, length)
+		if !catalog.IsAlias(rawPart) {
+			if length := prefixLengths[part]; length > 0 {
+				partExpr = fmt.Sprintf("substring(%s, 1, %d)", partExpr, length)
+			}
 		}
 		if i == 0 {
 			temp += partExpr

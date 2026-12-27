@@ -101,6 +101,32 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 		blockOf[column{loc.Name().String(), int64(dataMeta.GetBlockMeta(0).ColumnMeta(0).Location().Offset())}] = i
 	}
 
+	if typ.Oid == types.T_int64 {
+		t.Run("parallel domains include unsampled rows", func(t *testing.T) {
+			// Two disjoint key ranges, each with a trailing NULL. Keep no
+			// ordinary samples so the only evidence comes from the scan.
+			ranges := append([]analyzeSelectedRange(nil), selected[:2]...)
+			var population uint64
+			for i := range ranges {
+				ranges[i].rowThresholdAll = false
+				population += uint64(ranges[i].block.MetaLocation().Rows())
+			}
+			state := []analyzeColumnState{{
+				name: "pk", typ: typ, zoneMap: index.NewZM(typ.Oid, 0),
+				ndv:    analyzestats.NewNDVAccumulator(defaultAnalyzeDistinctValues),
+				domain: analyzestats.NewIntegerDomain(typ.Oid),
+			}}
+			sampled, _, err := tbl.scanAnalyzeColumnParallel(ctx, tbl.proc.Load(), data.DataSlice(0, 2), ranges, state, [32]byte{}, 2, nil, nil)
+			require.NoError(t, err)
+			require.Zero(t, sampled)
+			d := state[0].domain.Distribution("pk", 0, population)
+			ndv, ok := analyzestats.IntegerDomainNDV(d, population)
+			require.True(t, ok)
+			require.Equal(t, uint64(2), d.NullRows)
+			require.Equal(t, population-2, ndv)
+		})
+	}
+
 	type result struct {
 		rows, bytes, nulls, size uint64
 		ndv                      analyzestats.NDVEstimate

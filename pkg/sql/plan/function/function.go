@@ -498,6 +498,9 @@ func RequiresRuntimeEvaluation(expr *plan.Expr) bool {
 	if fn == nil || fn.Func == nil {
 		return false
 	}
+	if plan.IsGuardedLiteralCase(fn) {
+		return true
+	}
 	fid, _ := DecodeOverloadID(fn.Func.GetObj())
 	return fid >= 0 && int(fid) < len(allSupportedFunctions) && allSupportedFunctions[fid].runtimeOnly
 }
@@ -801,6 +804,9 @@ func getFunctionByName(
 		(args[0].Oid == types.T_enum || args[0].Oid.IsMySQLString()) {
 		check = fixedTypeMatch(f.Overloads, args)
 	}
+	if r.fid == TRIM && (check.status == succeedMatched || check.status == succeedWithCast) {
+		check.idx = trimBindingOverload(ctx)
+	}
 	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
 		check = newCheckResultWithCast(3, integerDomainOperands(args))
 	}
@@ -843,6 +849,8 @@ func getFunctionByName(
 		if check.characterSetMismatch[0] != "" {
 			err = moerr.NewCharacterSetMismatch(
 				ctx, check.characterSetMismatch[0], check.characterSetMismatch[1], name)
+		} else if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
+			err = moerr.NewInvalidTypeForJSONParam(ctx, check.invalidJSONArgumentIndex, name)
 		} else if check.invalidJSONArgumentIndex != 0 {
 			err = moerr.NewInvalidTypeForJSON(ctx, check.invalidJSONArgumentIndex, name)
 		} else if f.isFunction() {
@@ -1517,6 +1525,43 @@ type CallableOp interface {
 	Strict() bool
 }
 
+// scalarOverload declares a stateless slot. Keep its persisted ordinal and
+// argument types explicit, even when adjacent slots share an evaluator.
+func scalarOverload(id int, args []types.T, result func([]types.Type) types.Type, eval executeLogicOfOverload) overload {
+	return overload{overloadId: id, args: args, retType: result, eval: eval}
+}
+
+// These resolvers return the default type without capturing per-slot state.
+// Parameter-dependent metadata belongs in a dedicated resolver.
+func returnsBlob([]types.Type) types.Type      { return types.T_blob.ToType() }
+func returnsBool([]types.Type) types.Type      { return types.T_bool.ToType() }
+func returnsDate([]types.Type) types.Type      { return types.T_date.ToType() }
+func returnsEnum([]types.Type) types.Type      { return types.T_enum.ToType() }
+func returnsFloat32([]types.Type) types.Type   { return types.T_float32.ToType() }
+func returnsFloat64([]types.Type) types.Type   { return types.T_float64.ToType() }
+func returnsGeometry([]types.Type) types.Type  { return types.T_geometry.ToType() }
+func returnsInt32([]types.Type) types.Type     { return types.T_int32.ToType() }
+func returnsInt64([]types.Type) types.Type     { return types.T_int64.ToType() }
+func returnsJSON([]types.Type) types.Type      { return types.T_json.ToType() }
+func returnsText([]types.Type) types.Type      { return types.T_text.ToType() }
+func returnsTime([]types.Type) types.Type      { return types.T_time.ToType() }
+func returnsTimestamp([]types.Type) types.Type { return types.T_timestamp.ToType() }
+func returnsUUID([]types.Type) types.Type      { return types.T_uuid.ToType() }
+func returnsUint32([]types.Type) types.Type    { return types.T_uint32.ToType() }
+func returnsUint64([]types.Type) types.Type    { return types.T_uint64.ToType() }
+func returnsUint8([]types.Type) types.Type     { return types.T_uint8.ToType() }
+func returnsVarbinary([]types.Type) types.Type { return types.T_varbinary.ToType() }
+func returnsVarchar([]types.Type) types.Type   { return types.T_varchar.ToType() }
+
+// scalarOp binds only the callbacks returned by GetExecuteMethod.
+// Output borrowing and row admission belong to the plan-level Execution.
+type scalarOp struct {
+	Eval     executeLogicOfOverload
+	Reset    executeResetOfOverload
+	Free     executeFreeOfOverload
+	Retained executeRetainedBytesOfOverload
+}
+
 // an overload of a function.
 // stores all information about execution logic.
 type overload struct {
@@ -1535,20 +1580,12 @@ type overload struct {
 	// parameters are the params actually received when the overload is executed.
 	retType func(parameters []types.Type) types.Type
 
-	// the execution logic.
-	newOp func() executeLogicOfOverload
+	// Use eval for a stateless function or newOp for expression-local state.
+	// The factory binds the evaluator and its lifecycle hooks to one instance.
+	eval  executeLogicOfOverload
+	newOp func() scalarOp
 
-	// the execution logic and free logic.
-	// NOTE: use either newOp or newOpWithFree.
-	newOpWithFree func() (
-		executeLogicOfOverload,
-		executeResetOfOverload,
-		executeFreeOfOverload,
-		executeRetainedBytesOfOverload,
-	)
-
-	// newCallableOp is the execution logic of a function that calls an
-	// xcall.Callable. NOTE: use one of newOp, newOpWithFree and newCallableOp.
+	// A callable also offers borrowed output for whole-batch evaluation.
 	newCallableOp func() CallableOp
 
 	// newMultiOp is the execution logic of a function that returns several
@@ -1618,16 +1655,15 @@ func (ov *overload) GetExecuteMethod() (
 	executeFreeOfOverload,
 	executeRetainedBytesOfOverload,
 ) {
-	if ov.newOpWithFree != nil {
-		return ov.newOpWithFree()
+	if ov.eval != nil {
+		return ov.eval, nil, nil, nil
 	}
 	if ov.newCallableOp != nil {
 		op := ov.newCallableOp()
 		return op.Eval, op.Reset, op.Free, op.RetainedBytes
 	}
-
-	fn := ov.newOp()
-	return fn, nil, nil, nil
+	e := ov.newOp()
+	return e.Eval, e.Reset, e.Free, e.Retained
 }
 
 // Execution is how an executor runs one bound call. Output is set only for
@@ -1666,6 +1702,9 @@ func (ov *overload) GetPlanExecution(f *plan.Function) (Execution, error) {
 	if f.GetValueIndex() == 0 && ov.newCallableOp != nil {
 		op := ov.newCallableOp()
 		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output, Strict: op.Strict()}, nil
+	}
+	if labels := newLabelReader(f); labels != nil {
+		return Execution{Eval: labels}, nil
 	}
 	var e Execution
 	var err error

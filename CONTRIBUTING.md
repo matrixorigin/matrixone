@@ -26,6 +26,15 @@ git pull upstream main
 git checkout -b topic-branch
 ```
 If you still have some trouble, please refer to [GitHub Docs](https://docs.github.com/en) for help.
+
+### CI for pull requests from forks
+
+When revision approval is enabled on `main`, CI runs automatically for
+maintainers submitting their own changes. For other forks, a maintainer
+can [authorize the reviewed commit](.github/ci/README.md#fork-ci-on-main)
+in a PR comment. New changes need another review. A verified Mergify merge
+of `main` reruns CI automatically while approval is valid.
+
 ### Code review
 When you open a pull request, you can assign some reviewers, or just leave it blank. And you can add some related labels so that it would be easier to recognize the PR's type/priority/etc. During reviewing, reviewers would comment on your code snippet, you could modify the code on your topic branch locally, commit the changes, and push to GitHub, the new commits would be attached to the PR automatically.
 

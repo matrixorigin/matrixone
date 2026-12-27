@@ -333,13 +333,11 @@ null bitmap it returns a clean copy. It adds no field to `Vector`.
   then `xcall_sdk.so` on the dynamic loader's search path, where the images install it
   (`/usr/local/lib`).
 - Loaded once per process in mo-service startup, before services start.
-- If the SDK is missing or fails to load (including a failed handshake), or lacks
-  `XCUsearch_FilteredSearch`, mo-service refuses to start ("xcall sdk not loaded:
-  <reason>", or "the loaded SDK has no XCUsearch_FilteredSearch"): filtered HNSW search
-  runs in the SDK. A process that does not go through
-  mo-service startup (an embedded cluster, a test) loads the SDK on first use and logs a
-  warning if it cannot; an XCall function or a filtered search then fails with the same
-  error.
+- At startup mo-service requires a compatible SDK with `XCUsearch_FilteredSearch`
+  and `XCPBitmap_V1`. If either binding is unavailable, `xcall.Ready` reports
+  the missing or incompatible symbol before the server starts. Deploy the
+  SDK together with the binary. A standalone caller loads the SDK on first
+  use and gets an error if the required operation is unavailable.
 - No environment variable is read.
 
 ### Builtins over XCall
@@ -397,19 +395,25 @@ helpers), `l2distance.c`, `l2distance_cuda.c` and
 - The cgo smoke fixture `optools/testdata/mo_cgo_native` called `Bitmap_Contains`. It went
   with libmo (below); the UT smoke step runs `pkg/vectorindex/usearchex` instead.
 
-## The doc_id filters (pure Go)
+## The doc_id filters
 
 `pkg/common/bloomfilter` and `pkg/common/docfilter` no longer use cgo. Benchmarked first
 (8192-row blocks, C plus the cgo call vs Go over the same bits), Go won everywhere: cbitmap
 about 5x (3 ns/row to 0.6), roaring and sorted64 about 1.6x, bloom 10 to 30%, and a
 single-key `Test` 28 to 36 ns (one cgo call) to 1 to 7 ns.
 
-- Go builds and probes every filter. Filters a vector-index search hands to C (usearch,
+- Go builds and probes the flat filters. Filters a vector-index search hands to C (usearch,
   cuVS) keep their probe structure in one native buffer from `malloc` (off the Go heap,
   so C may hold it across calls), laid out exactly as `cgo/membership.h` reads it:
   cbitmap `[base][nbits][words]`, sorted64 `[count][values]`, bloom the wire header and
   words. `CFilter.CBytes` returns that buffer; `docfilter/filter.go` is the one file that
   turns it into a pointer.
+- Paged bitmaps use the SDK's copy of libpbitmap for both construction and reads.
+  `XCPBitmap_V1` returns a versioned function table and checks the sizes of the table
+  and the fixed-column descriptor. The descriptor carries only lengths. A call
+  borrows the input, null and result buffers separately. The filter owns the native
+  handle until its last reference is released. See the [paged bitmap binding](../design/20261210-paged-bitmap.md#go-binding-through-xcall)
+  for the slot order, budget and compatibility rules.
 - `cgo/membership.h` is header-only readers. usearch has its own bloom reader in
   `cgo/xcall/usearch_search.c`; cuVS reads only the exact kinds.
 - The bloom wire format and hash are unchanged (seeded XXH3-128, 1/2/4-byte keys

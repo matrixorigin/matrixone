@@ -96,7 +96,7 @@ func (c *Compile) tryPartitionFinalMerge(
 	// Only the automatic spill mode splits. An explicit threshold would have to
 	// be divided among the owners, and a hot routing value can leave one owner
 	// with nearly every group and a fraction of the threshold.
-	if c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 || c.addr == "" || len(c.cnList) != 1 ||
+	if c.IsTpQuery() || c.isPrepare || c.effectiveNCPU() <= 1 || c.addr == "" || len(c.cnList) != 1 ||
 		c.cnList[0].Addr != c.addr || groupingAware || len(n.GroupBy) == 0 ||
 		(len(n.GroupingFlag) != 0 && (len(n.GroupingFlag) != len(n.GroupBy) || slices.Contains(n.GroupingFlag, false))) ||
 		len(n.GroupByHashKey) != 0 || n.SpillMem != 0 {

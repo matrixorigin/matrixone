@@ -1242,10 +1242,7 @@ func (rule *ResetParamRefRule) preparedGeometrySRIDParamExpr(pos int, sourceIsNu
 		// scalar SRID. Materialize a typed NULL here as well, otherwise the
 		// binder would reject an otherwise NULL result for an invalid SRID.
 		typ := types.T_int64.ToType()
-		return &Expr{
-			Typ:  makePlan2Type(&typ),
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}, true, nil
+		return plan.NewLiteralExpr(makePlan2Type(&typ), &plan.Literal{Isnull: true}), true, nil
 	}
 	if pos < len(rule.paramValues) {
 		if _, isParam := AsParamValue(rule.paramValues[pos]); isParam {
@@ -2541,12 +2538,7 @@ func (rule *ResetParamRefRule) NormalizePreparedLockRows(rewritten *Expr, target
 	if _, ok := rule.numericComparisonTextFallbackExprs[rewritten]; ok {
 		// The scan filter remains responsible for MySQL's DOUBLE comparison.
 		// A typed NULL disables only the unsafe parameter-derived pre-lock key.
-		return &Expr{
-			Typ: target,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Isnull: true,
-			}},
-		}, nil
+		return plan.NewLiteralExpr(target, &plan.Literal{Isnull: true}), nil
 	}
 	if reflect.DeepEqual(rewritten.Typ, target) {
 		return rewritten, nil
@@ -3440,6 +3432,30 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 				needResetFunction = true
 				compareArgTypes = true
 				rule.specialized = true
+			} else if functionName == "nth_value" && i == 1 && hasParamPos &&
+				paramPos >= 0 && paramPos < len(rule.paramValues) {
+				if offset, ok := preparedNativeNthValueOffset(rule.paramValues[paramPos]); ok {
+					// COM_STMT integer text is an integer source for NTH_VALUE. Limit
+					// the conversion to this argument so another use of the marker
+					// keeps its ordinary string domain.
+					rewrittenArg = makePlan2Int64ConstExprWithType(offset)
+					needResetFunction = true
+					compareArgTypes = true
+					rule.specialized = true
+				} else {
+					rewrittenArg, err = rule.ApplyExpr(arg)
+					if err != nil {
+						return nil, err
+					}
+				}
+				if preparedWindowParamIsNull(rule.paramValues[paramPos]) && rewrittenArg.GetLit() != nil {
+					// Distinguish a dynamic NULL from literal NULL when the prepared
+					// function is rebound after parameter materialization.
+					rewrittenArg.GetLit().Src = &plan.Expr{
+						Typ:  originalArgs[i].Typ,
+						Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: int32(paramPos)}},
+					}
+				}
 			} else {
 				var applyErr error
 				disablePrefix := sharedControlParam && paramPos >= 0 &&
@@ -5220,14 +5236,10 @@ func (rule *ResetParamRefRule) preparedRuntimeSourceExpr(pos int, preserveProtoc
 		// rule.params may hold a non-NULL placeholder from PREPARE. Never reuse
 		// its literal payload for a runtime NULL; type the fresh NULL from the
 		// execute-time metadata and leave the cached plan untouched.
-		source := &plan.Expr{
-			Typ: makePlan2Type(&sourceType),
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Isnull: true,
-				IsBin:  param.IsBin,
-				Value:  &plan.Literal_Sval{Sval: ""},
-			}},
-		}
+		source := plan.NewLiteralExpr(
+			makePlan2Type(&sourceType),
+			&plan.Literal{Isnull: true, IsBin: param.IsBin, Value: &plan.Literal_Sval{Sval: ""}},
+		)
 		setPreparedRuntimeStringDomain(source, param.RuntimeStringDomain)
 		rule.retainRuntimeParamRef(pos, source)
 		return source, true, nil
@@ -5402,6 +5414,9 @@ func preserveReboundFunctionMetadata(original, rebound *plan.Function) {
 	}
 	rebound.AggConfig = DeepCopyAggregateConfig(original.AggConfig)
 	if original.Func != nil && rebound.Func != nil {
+		if plan.IsGuardedLiteralCase(original) && rebound.Func.GetObjName() == "case" && len(rebound.Args) == 2 {
+			rebound.Func.Obj = original.Func.Obj
+		}
 		// DISTINCT is encoded in the high bit of the function object ID, not in
 		// the aggregate config. Binding from a name recreates only the base
 		// overload, so keep this semantic flag when a prepared expression is

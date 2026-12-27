@@ -1084,22 +1084,50 @@ func ancestorOwnsCorrelation(ctx *BindContext, corr *plan.CorrColRef) bool {
 }
 
 func (builder *QueryBuilder) bindDependentJoinCondition(e *plan.Expr) (*plan.Expr, error) {
+	return builder.bindGuardedSubqueries(e, true, nil)
+}
+
+// Bind subqueries in conditionally demanded expressions as dependent calls.
+// With guarded=false, the expression itself is demanded, but a later argument
+// of a short-circuit function may still be skipped.
+// A memo preserves the shared first operand of a lowered IFNULL when binding
+// an omitted UDF argument; its condition and result arm use the same value.
+func (builder *QueryBuilder) bindGuardedSubqueries(e *plan.Expr, guarded bool, memo map[int32]*plan.Expr) (bound *plan.Expr, err error) {
 	if e == nil {
 		return nil, nil
 	}
+	if memo != nil && e.AuxId < 0 {
+		id := e.AuxId
+		if previous, ok := memo[id]; ok {
+			return DeepCopyExpr(previous), nil
+		}
+		defer func() {
+			if err == nil {
+				bound.AuxId = id
+				memo[id] = DeepCopyExpr(bound)
+			}
+		}()
+	}
 	if sub := e.GetSub(); sub != nil {
 		if sub.Child != nil {
-			var err error
-			sub.Child, err = builder.bindDependentJoinCondition(sub.Child)
+			sub.Child, err = builder.bindGuardedSubqueries(sub.Child, guarded, memo)
 			if err != nil {
 				return nil, err
 			}
 		}
-		return builder.bindDependentSubquery(sub)
+		if guarded {
+			bound, err = builder.bindDependentSubquery(sub)
+			if err == nil && memo != nil {
+				bound.PreparedNumeric = copyPreparedNumericMetadata(e.PreparedNumeric)
+			}
+			return bound, err
+		}
+		return e, nil
 	}
 	if f := e.GetF(); f != nil {
 		for i, arg := range f.Args {
-			next, err := builder.bindDependentJoinCondition(arg)
+			childGuarded := guarded || i > 0 && conditionallyEvaluatesScalarArgument(f.Func)
+			next, err := builder.bindGuardedSubqueries(arg, childGuarded, memo)
 			if err != nil {
 				return nil, err
 			}
@@ -1108,7 +1136,7 @@ func (builder *QueryBuilder) bindDependentJoinCondition(e *plan.Expr) (*plan.Exp
 	}
 	if list := e.GetList(); list != nil {
 		for i, arg := range list.List {
-			next, err := builder.bindDependentJoinCondition(arg)
+			next, err := builder.bindGuardedSubqueries(arg, guarded, memo)
 			if err != nil {
 				return nil, err
 			}

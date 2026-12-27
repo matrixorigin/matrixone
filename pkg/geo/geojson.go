@@ -141,8 +141,12 @@ func gjWriteCoord(b *strings.Builder, c Coord, maxDec int64) {
 }
 
 func fmtGeoJSONNum(v float64, maxDec int64) string {
-	if maxDec < 0 {
-		return strconv.FormatFloat(v, 'f', -1, 64)
+	short := strconv.FormatFloat(v, 'f', -1, 64)
+	// A decimal limit that the shortest round-trip representation already
+	// satisfies is a no-op. Multiplying and dividing by a large power of ten
+	// can otherwise introduce a different floating-point coordinate.
+	if maxDec < 0 || maxDec >= int64(geoJSONFractionDigits(short)) {
+		return short
 	}
 
 	// Preserve the existing fast path and rounding behavior whenever scaling
@@ -157,15 +161,6 @@ func fmtGeoJSONNum(v float64, maxDec int64) string {
 		// If a finite coordinate overflows while scaled, its floating-point
 		// spacing is already much larger than the requested decimal unit, so
 		// rounding at this precision cannot change its shortest representation.
-		return strconv.FormatFloat(v, 'f', -1, 64)
-	}
-
-	// Do not construct 10^maxDec or pass an arbitrary SQL precision to
-	// FormatFloat. For ordinary values the shortest fixed representation
-	// already uses fewer fractional digits than requested.
-	short := strconv.FormatFloat(v, 'f', -1, 64)
-	fractionDigits := geoJSONFractionDigits(short)
-	if maxDec >= int64(fractionDigits) {
 		return short
 	}
 

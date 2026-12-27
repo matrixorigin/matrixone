@@ -80,8 +80,7 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 		{name: "fake primary key rejected", db: "db", table: "without_pk", count: false, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[query(tc.db, tc.table)] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), tc.table, uint64(1), tc.db, "", uint32(1), []byte{}, tc.count}}}
 			pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: tc.db, Table: tc.table}}}}
 			err := checkCDCSourcePrimaryKeys(ctx, bh, pts, "")
@@ -98,16 +97,14 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 			Fkeys: []*plan.ForeignKeyDef{{Name: "fk", Cols: []uint64{1}, ForeignTbl: 2, ForeignCols: []uint64{1}}},
 		}}}).MarshalBinary()
 		require.NoError(t, err)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[query("db", "child")] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), "child", uint64(1), "db", "", uint32(1), constraint, false}}}
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "child"}}}}
 		require.NoError(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 	})
 
 	t.Run("wildcard rejects discovered no primary key table", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{
 			{Source: cdc.PatternTable{Database: "db", Table: cdc.CDCPitrGranularity_All}},
 		}}
@@ -123,8 +120,7 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 	})
 
 	t.Run("wildcard applies raw exclude to discovered table", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{
 			{Source: cdc.PatternTable{Database: "db", Table: cdc.CDCPitrGranularity_All}},
 		}}
@@ -136,8 +132,7 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 	})
 
 	t.Run("mode two accepts mixed-case catalog source", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		pts := &cdc.PatternTuples{
 			SourceCaseMode: 2,
 			Pts: []*cdc.PatternTuple{{
@@ -155,8 +150,7 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 
 	t.Run("mode two malformed identifier filters catalog superset locally", func(t *testing.T) {
 		malformed := string([]byte{'1', 0xe9, 'A'})
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		pts := &cdc.PatternTuples{
 			SourceCaseMode: 2,
 			Pts: []*cdc.PatternTuple{{
@@ -175,8 +169,7 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 
 	t.Run("mode two malformed wildcard ignores unrelated catalog candidates", func(t *testing.T) {
 		malformed := string([]byte{'1', 0xe9, 'A'})
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		pts := &cdc.PatternTuples{
 			SourceCaseMode: 2,
 			Pts: []*cdc.PatternTuple{{
@@ -194,8 +187,7 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 	})
 
 	t.Run("catalog query error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := errors.New("catalog unavailable")
 		bh.sql2err[query("db", "broken")] = wantErr
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "broken"}}}}
@@ -203,15 +195,13 @@ func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 	})
 
 	t.Run("missing result is rejected", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "missing_result"}}}}
 		require.Error(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 	})
 
 	t.Run("malformed count is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[query("db", "malformed")] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), "malformed", uint64(1), "db", "", uint32(1), []byte{}, "not-a-bool"}}}
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "malformed"}}}}
 		require.Error(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
@@ -635,6 +625,7 @@ func Test_handleCreateCdc(t *testing.T) {
 			types.T_uint32.ToType(),
 			types.T_blob.ToType(),
 			types.T_bool.ToType(),
+			types.T_blob.ToType(),
 		}, mpool.MustNewZero())
 		res.NewBatchWithRowCount(1)
 		require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{relID}))
@@ -645,6 +636,7 @@ func Test_handleCreateCdc(t *testing.T) {
 		require.NoError(t, executor.AppendFixedRows(res, 5, []uint32{0}))
 		require.NoError(t, executor.AppendBytesRows(res, 6, [][]byte{nil}))
 		require.NoError(t, executor.AppendFixedRows(res, 7, []bool{true}))
+		require.NoError(t, executor.AppendBytesRows(res, 8, [][]byte{nil}))
 		return res.GetResult()
 	}
 	pitrResult := executor.NewMemResult([]types.Type{
@@ -2750,34 +2742,12 @@ func Test_updateCdc_resume(t *testing.T) {
 }
 
 func newMrsForGetWatermark(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col2 := &MysqlColumn{}
-	col2.SetName("reldatabase")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("relname")
-	col3.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col5 := &MysqlColumn{}
-	col5.SetName("watermark")
-	col5.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col6 := &MysqlColumn{}
-	col6.SetName("err_msg")
-	col6.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col5)
-	mrs.AddColumn(col6)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows,
+		resultColumn("reldatabase", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("relname", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("watermark", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("err_msg", defines.MYSQL_TYPE_VARCHAR),
+	)
 }
 
 func Test_GetWatermark(t *testing.T) {
@@ -2788,8 +2758,7 @@ func Test_GetWatermark(t *testing.T) {
 		taskId    string
 	}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	dao := NewCDCDao(nil, WithBGExecutor(bh))
 
 	sql := cdc.CDCSQLBuilder.GetWatermarkSQL(sysAccountID, "taskID-1")
@@ -2835,44 +2804,14 @@ func Test_GetWatermark(t *testing.T) {
 }
 
 func newMrsForGetTask(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("reldatabase")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("reldatabase")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("relname")
-	col3.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col4 := &MysqlColumn{}
-	col4.SetName("reldatabase")
-	col4.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col5 := &MysqlColumn{}
-	col5.SetName("watermark")
-	col5.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col6 := &MysqlColumn{}
-	col6.SetName("err_msg")
-	col6.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-	mrs.AddColumn(col5)
-	mrs.AddColumn(col6)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows,
+		resultColumn("reldatabase", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("reldatabase", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("relname", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("reldatabase", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("watermark", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("err_msg", defines.MYSQL_TYPE_VARCHAR),
+	)
 }
 
 func Test_handleShowCdc(t *testing.T) {
@@ -2897,8 +2836,7 @@ func Test_handleShowCdc(t *testing.T) {
 		stmt:   show,
 	}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	sourceUri, err := cdc.JsonEncode(&cdc.UriInfo{
 		User: "root",

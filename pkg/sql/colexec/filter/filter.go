@@ -277,3 +277,9 @@ func (ctr *container) compactByMask(proc *process.Process, bat *batch.Batch, sel
 	}
 	return ctr.buf, nil
 }
+
+// SetMayHoldRows implements vm.RowHolder. The filters keep or drop each row by that
+// row alone, and none of them can fail, so FilterRetry never reorders them.
+func (filter *Filter) SetMayHoldRows(allowed bool) {
+	vm.SetChildMayHoldRows(filter, 0, allowed && !filter.IsAssert && colexec.CanRegroupRows(filter.FilterExprs))
+}

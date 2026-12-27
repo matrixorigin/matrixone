@@ -177,9 +177,8 @@ const (
 	// cache borrow separately from the transient control-packet allowance.
 	proxyBackendAuthResponseLimit     = 1024
 	proxyBackendRetainedResponseLimit = proxyBackendAuthResponseLimit + frontend.PacketHeaderLength
-	// CN waits 200ms for the ExtraInfo preface before falling back to a direct
-	// MySQL handshake. Surface writes that consume a meaningful part of that
-	// budget without logging every successful backend connection.
+	// The CN's baseline first-byte probe is 200ms. Do not rely on the longer
+	// window for active proxy peers when reporting slow ExtraInfo writes.
 	slowBackendExtraInfoWriteThreshold = 100 * time.Millisecond
 )
 
@@ -891,6 +890,21 @@ func (s *CNServer) connectContext(
 	if err != nil {
 		return nil, newConnectErr(err)
 	}
+	// Prepare the preface before dialing: the CN starts its probe on accept.
+	if len(s.salt) != 20 {
+		return nil, moerr.NewInternalErrorNoCtx("salt is empty")
+	}
+	info := pb.ExtraInfo{
+		Salt:         s.salt,
+		InternalConn: s.internalConn,
+		ConnectionID: s.connID,
+		Label:        s.reqLabel.allLabels(),
+		ClientAddr:   s.clientAddr,
+	}
+	data, err := info.Encode()
+	if err != nil {
+		return nil, err
+	}
 	raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
 	if err != nil {
 		eventProxyBackendDialFailed.ErrorLazy(func() []zap.Field {
@@ -914,20 +928,6 @@ func (s *CNServer) connectContext(
 	}()
 	joinInterrupt := interruptConnectionOnDone(ctx, raw)
 	defer joinInterrupt()
-	if len(s.salt) != 20 {
-		return nil, moerr.NewInternalErrorNoCtx("salt is empty")
-	}
-	info := pb.ExtraInfo{
-		Salt:         s.salt,
-		InternalConn: s.internalConn,
-		ConnectionID: s.connID,
-		Label:        s.reqLabel.allLabels(),
-		ClientAddr:   s.clientAddr,
-	}
-	data, err := info.Encode()
-	if err != nil {
-		return nil, err
-	}
 	// When build connection with backend server, proxy send its salt, request
 	// labels and other information to the backend server.
 	writeStartedAt := time.Now()

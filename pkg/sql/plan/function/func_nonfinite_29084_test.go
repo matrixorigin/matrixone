@@ -73,25 +73,19 @@ func TestCastArrayNarrowingRejectsNonFinite(t *testing.T) {
 	vecf64 := func(w int32) types.Type { return types.New(types.T_array_float64, w, 0) }
 
 	t.Run("vecf64->vecf32 overflow rejected", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(vecf64(2), [][]float64{{1e300, -1e300}}, []bool{false}),
-				NewFunctionTestInput(vecf32(2), [][]float32{}, []bool{}),
-			},
-			NewFunctionTestResult(vecf32(2), true, nil, nil), NewCast)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, NewCast,
+			wantFunctionError(vecf32(2)),
+			NewFunctionTestInput(vecf64(2), [][]float64{{1e300, -1e300}}, nil),
+			NewFunctionTestInput(vecf32(2), [][]float32{}, []bool{}),
+		)
 	})
 
 	t.Run("vecf64->vecf32 finite allowed", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(vecf64(2), [][]float64{{3e38, -3e38}}, []bool{false}),
-				NewFunctionTestInput(vecf32(2), [][]float32{}, []bool{}),
-			},
-			NewFunctionTestResult(vecf32(2), false, [][]float32{{3e38, -3e38}}, []bool{false}), NewCast)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, NewCast,
+			NewFunctionTestResult(vecf32(2), false, [][]float32{{3e38, -3e38}}, nil),
+			NewFunctionTestInput(vecf64(2), [][]float64{{3e38, -3e38}}, nil),
+			NewFunctionTestInput(vecf32(2), [][]float32{}, []bool{}),
+		)
 	})
 }
 
@@ -104,11 +98,10 @@ func TestVecFromBase64RejectsNonFinite(t *testing.T) {
 
 	// +Inf (AACAfw==) and NaN (AADAfw==) float32 payloads are rejected.
 	for _, b64 := range []string{"AACAfw==", "AADAfw=="} {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{b64}, []bool{false})},
-			NewFunctionTestResult(f32vec, true, nil, nil), VecFromBase64[float32])
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, VecFromBase64[float32],
+			wantFunctionError(f32vec),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{b64}, nil),
+		)
 	}
 
 	// A finite payload (2.0 -> AAAAQA==) still decodes.

@@ -70,3 +70,21 @@ func TestCollect(t *testing.T) {
 	flat := Collect(wkt(t, "MULTIPOINT(0 0,1 1)"), wkt(t, "POINT(2 2)"))
 	require.Equal(t, "MULTIPOINT(0 0,1 1,2 2)", WriteWKT(flat))
 }
+
+func TestSimplifySegmentTolerance(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"overshoot", "LINESTRING(0 0,3 0,1 0)", "LINESTRING(0 0,3 0,1 0)"},
+		{"reverse", "LINESTRING(0 0,-2 0,1 0)", "LINESTRING(0 0,-2 0,1 0)"},
+		{"close interior", "LINESTRING(0 0,0.5 0.01,1 0)", "LINESTRING(0 0,1 0)"},
+		{"far interior", "LINESTRING(0 0,0.5 0.75,1 0)", "LINESTRING(0 0,0.5 0.75,1 0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := wkt(t, tc.input)
+			require.Equal(t, tc.want, WriteWKT(Simplify(g, 0.5)))
+		})
+	}
+}

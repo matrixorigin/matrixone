@@ -40,7 +40,7 @@ func (c *Compile) tryCompileOwnedSetMembership(nodeID int32, node *plan.Node, le
 	if err := process.PipelineContextError(c.proc.Ctx); err != nil {
 		return nil, err
 	}
-	if node == nil || node.Stats == nil || c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 ||
+	if node == nil || node.Stats == nil || c.IsTpQuery() || c.isPrepare || c.effectiveNCPU() <= 1 ||
 		c.addr == "" || len(node.ProjectList) == 0 || len(left) == 0 || len(right) == 0 ||
 		node.Limit != nil || node.Offset != nil || len(node.OrderBy) != 0 || len(node.FilterList) != 0 ||
 		node.FilterIsBarrier || nodeHasUserLevelLockFunction(node) ||
@@ -97,7 +97,7 @@ func (c *Compile) tryCompileOwnedSetMembership(nodeID int32, node *plan.Node, le
 	}
 	// Consolidation reduces router count, not the input work available to
 	// membership owners: each router can send to every owner.
-	workerLimit := c.capFanoutByMaxDop(c.ncpu)
+	workerLimit := c.capFanoutByMaxDop(int(c.effectiveNCPU()))
 	// A gathered producer can route to every owner. Terminal-signal count is
 	// not a bound on downstream work or useful membership parallelism.
 	dop := min(4, workerLimit)

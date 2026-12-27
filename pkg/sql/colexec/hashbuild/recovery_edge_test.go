@@ -143,10 +143,7 @@ func TestExpressionRecoveryInvalidAndLeafMatrix(t *testing.T) {
 	_, _, err = expressionTreePeakWithSelection(nil, &plan.Expr{}, 1, false)
 	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
 
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	total, output, err := expressionTreePeakWithSelection(nil, column, 10, false)
 	require.NoError(t, err)
 	require.Zero(t, total)
@@ -161,10 +158,7 @@ func TestExpressionRecoveryInvalidAndLeafMatrix(t *testing.T) {
 	_, _, err = expressionTreePeakWithSelection(nil, param, 1, false)
 	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
 
-	literal := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{}},
-	}
+	literal := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{})
 	peak, err := expressionVectorPeak(nil, literal, 10, true)
 	require.NoError(t, err)
 	require.Positive(t, peak)

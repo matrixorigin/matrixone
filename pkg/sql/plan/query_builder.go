@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
@@ -220,6 +221,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		compCtx:                  ctx,
 		ctxByNode:                []*BindContext{},
 		nameByColRef:             make(map[[2]int32]string),
+		scanTableAliasByTag:      make(map[int32]string),
 		protectedScans:           make(map[int32]int),
 		projectSpecialGuards:     make(map[int32]*specialIndexGuard),
 		setBitmapByDisplayNode:   make(map[[2]int32]int32),
@@ -398,6 +400,35 @@ func (builder *QueryBuilder) removeAliasDots(tag int32, cols []*plan.ColDef) {
 		if alias, ok := strings.CutSuffix(builder.nameByColRef[ref], suffix); ok {
 			builder.nameByColRef[ref] = strings.ReplaceAll(alias, ".", "_") + suffix
 		}
+	}
+}
+
+// qualifiedColumnTableName removes the known column suffix, which may itself
+// contain dots. Bound column names are normalized to lower case.
+func qualifiedColumnTableName(name, column string) string {
+	if table, ok := strings.CutSuffix(name, "."+column); ok {
+		return table
+	}
+	if table, ok := strings.CutSuffix(name, "."+strings.ToLower(column)); ok {
+		return table
+	}
+	return ""
+}
+
+// inheritScanTableAlias preserves the logical SQL binding when a scan gets a
+// fresh tag, independently of the physical names registered for its columns.
+func (builder *QueryBuilder) inheritScanTableAlias(sourceTag, targetTag int32) {
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[targetTag] = alias
+	}
+}
+
+func (builder *QueryBuilder) scanProjectColRef(globalRef [2]int32, colPos int32) *plan.ColRef {
+	return &plan.ColRef{
+		RelPos:  0,
+		ColPos:  colPos,
+		Name:    builder.nameByColRef[globalRef],
+		TblName: builder.scanTableAliasByTag[globalRef[0]],
 	}
 }
 
@@ -1720,10 +1751,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			node.ProjectList = make([]*plan.Expr, len(first.localToGlobal))
 			for i, globalRef := range first.localToGlobal {
-				node.ProjectList[i] = &plan.Expr{
-					Typ:  builder.qry.Nodes[resultChildren[0]].ProjectList[i].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: outputChild, ColPos: int32(i)}},
-				}
+				node.ProjectList[i] = GetColExpr(builder.qry.Nodes[resultChildren[0]].ProjectList[i].Typ, outputChild, int32(i))
 				remapping.addColRef(globalRef)
 			}
 			break
@@ -1733,10 +1761,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		for _, pos := range needed {
 			globalRef := [2]int32{outputTag, int32(pos)}
 			remapping.addColRef(globalRef)
-			newProjectList = append(newProjectList, &plan.Expr{
-				Typ:  node.ProjectList[pos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: outputChild, ColPos: int32(len(newProjectList))}},
-			})
+			newProjectList = append(newProjectList, GetColExpr(node.ProjectList[pos].Typ, outputChild, int32(len(newProjectList))))
 		}
 		node.ProjectList = newProjectList
 
@@ -1800,16 +1825,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				node.ExternScan.Type == int32(plan.ExternType_LOAD) {
 				inputType = loadTimeInputType(node.ExternScan.Format, inputType)
 			}
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: inputType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   col.Name,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(inputType, 0, int32(i), col.Name))
 		}
 
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
@@ -1819,16 +1835,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				node.ExternScan.Type == int32(plan.ExternType_LOAD) {
 				inputType = loadTimeInputType(node.ExternScan.Format, inputType)
 			}
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: inputType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   node.TableDef.Cols[0].Name,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(inputType, 0, 0, node.TableDef.Cols[0].Name))
 		}
 
 		if len(node.Children) == 0 {
@@ -1930,7 +1937,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 
 		if remapping.preserveRowCount && len(newTableDef.Cols) == 0 {
-			carrier := chooseTableRowCarrier(node.NodeType, node.TableDef.Cols)
+			var carrier int
+			if node.NodeType == plan.Node_EXTERNAL_SCAN &&
+				node.ExternScan.GetType() == int32(plan.ExternType_EXTERNAL_TB) &&
+				node.ExternScan.GetFormat() == tree.MCAP {
+				// Keep row cardinality through the regular scan pipeline
+				// without forcing conversion of an unreferenced message field.
+				carrier = slices.IndexFunc(originalCols, func(col *plan.ColDef) bool {
+					return col.ColId == catalog.ExternalFilePathColId && col.Name == catalog.ExternalFilePath
+				})
+			} else {
+				carrier = chooseTableRowCarrier(node.NodeType, originalCols)
+			}
 			if carrier >= 0 {
 				internalRemapping.addColRef([2]int32{colTag, int32(carrier)})
 				newTableDef.Cols = append(newTableDef.Cols, node.TableDef.Cols[carrier])
@@ -2036,14 +2054,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(internalRemapping.localToGlobal[i])
 
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[i]],
-					},
-				},
+				Typ:  col.Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[i], int32(i))},
 			})
 		}
 
@@ -2053,30 +2065,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			if colRefCnt[[2]int32{orderFuncTag, 0}] > 0 {
 				remapping.addColRef([2]int32{orderFuncTag, 0})
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: node.IndexReaderParam.OrderBy[0].Expr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: int32(len(node.TableDef.Cols)),
-							Name:   "__dist_func__",
-						},
-					},
-				})
+				node.ProjectList = append(
+					node.ProjectList,
+					plan.NewColExpr(node.IndexReaderParam.OrderBy[0].Expr.Typ, 0, int32(len(node.TableDef.Cols)), "__dist_func__"),
+				)
 			}
 		}
 
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
 			remapping.addColRef(internalRemapping.localToGlobal[0])
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[0]],
-					},
-				},
+				Typ:  node.TableDef.Cols[0].Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[0], 0)},
 			})
 		}
 
@@ -2281,35 +2281,17 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 			outputType := outputTypeAfterNullExtension(node, 0, childProjList[i].Typ)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if node.JoinType == plan.Node_MARK {
 			globalRef := [2]int32{node.BindingTags[0], 0}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: false,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(
+				node.ProjectList,
+				plan.NewColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: false}, -1, 0, builder.nameByColRef[globalRef]),
+			)
 		} else {
 			childProjList = builder.qry.Nodes[rightID].ProjectList
 			for i, globalRef := range rightRemapping.localToGlobal {
@@ -2321,16 +2303,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 				outputType := outputTypeAfterNullExtension(node, 1, childProjList[i].Typ)
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: outputType,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 1,
-							ColPos: int32(i),
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, 1, int32(i), builder.nameByColRef[globalRef]))
 			}
 		}
 
@@ -2341,16 +2314,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			globalRef := leftRemapping.localToGlobal[0]
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: builder.qry.Nodes[leftID].ProjectList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(
+				node.ProjectList,
+				plan.NewColExpr(builder.qry.Nodes[leftID].ProjectList[0].Typ, 0, 0, builder.nameByColRef[globalRef]),
+			)
 		}
 		if len(node.BindingTags) > 0 {
 			for i, expr := range logicalOutputs {
@@ -2537,18 +2504,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				remapping.globalToLocal[aliasRef] = remapping.globalToLocal[canonicalRef]
 			}
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: groupingFlagOutputType(
-					expr.Typ, node.GroupingFlag, int32(idx),
-					IsSortRollupOption(node.ExtraOptions)),
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -1,
-						ColPos: pos,
-						Name:   builder.nameByColRef[canonicalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(groupingFlagOutputType(
+				expr.Typ, node.GroupingFlag, int32(idx),
+				IsSortRollupOption(node.ExtraOptions)), -1, pos, builder.nameByColRef[canonicalRef]))
 		}
 
 		if groupPos != nil {
@@ -2582,16 +2540,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			outputType := expr.Typ
 			outputType.NotNullable =
 				exprProvenNotNullableFromInputs(expr, childProjList)
-			node.ProjectList = append(node.ProjectList, &Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -2,
-						ColPos: newAggIdx + groupSize,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -2, newAggIdx+groupSize, builder.nameByColRef[globalRef]))
 		}
 		clear(node.AggList[len(newAggList):])
 		node.AggList = newAggList
@@ -2605,32 +2554,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				globalRef := [2]int32{groupTag, first}
 				remapping.addColRef(globalRef)
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: groupingFlagOutputType(
-						node.GroupBy[0].Typ, node.GroupingFlag, 0,
-						IsSortRollupOption(node.ExtraOptions)),
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: -1,
-							ColPos: 0,
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(groupingFlagOutputType(
+					node.GroupBy[0].Typ, node.GroupingFlag, 0,
+					IsSortRollupOption(node.ExtraOptions)), -1, 0, builder.nameByColRef[globalRef]))
 			} else {
 				globalRef := [2]int32{aggregateTag, firstNeededAgg}
 				remapping.addColRef(globalRef)
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: node.AggList[0].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: -2,
-							ColPos: 0,
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(node.AggList[0].Typ, -2, 0, builder.nameByColRef[globalRef]))
 			}
 		}
 
@@ -2782,16 +2713,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			outputType := expr.Typ
 			outputType.NotNullable =
 				exprProvenNotNullableFromInputs(expr, childProjList)
-			node.ProjectList = append(node.ProjectList, &Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -2,
-						ColPos: newSampleIdx + offsetSize,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -2, newSampleIdx+offsetSize, builder.nameByColRef[globalRef]))
 		}
 		clear(node.AggList[len(newAggList):])
 		node.AggList = newAggList
@@ -2804,16 +2726,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjectionList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i) + offsetSize,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(
+				node.ProjectList,
+				plan.NewColExpr(childProjectionList[i].Typ, 0, int32(i)+offsetSize, builder.nameByColRef[globalRef]),
+			)
 		}
 
 	case plan.Node_TIME_WINDOW:
@@ -2963,16 +2879,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 					typ.NotNullable =
 						exprProvenNotNullableFromInputs(expr, childProjList)
 				}
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							RelPos: -1,
-							ColPos: slot,
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(typ, -1, slot, builder.nameByColRef[globalRef]))
 			}
 		}
 
@@ -2995,16 +2902,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				node.TimeWindowPartitionBy[p],
 				childProjList,
 			)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -1,
-						ColPos: slot,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -1, slot, builder.nameByColRef[globalRef]))
 		}
 
 		outputMap := make(map[[2]int32][2]int32, len(newToOld)+len(layout.PartitionSlot))
@@ -3062,26 +2960,12 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 					continue
 				}
 				remapping.addColRef(globalRef)
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: childProjList[i].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					}},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 			}
 			if len(node.ProjectList) == 0 && len(childRemapping.localToGlobal) > 0 {
 				globalRef := childRemapping.localToGlobal[0]
 				remapping.addColRef(globalRef)
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: childProjList[0].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					}},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[0].Typ, 0, 0, builder.nameByColRef[globalRef]))
 			}
 
 			node.WinSpecList = nil
@@ -3157,16 +3041,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		// remap all window function
@@ -3196,16 +3071,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			outputType := expr.Typ
 			outputType.NotNullable =
 				exprProvenNotNullableFromInputs(expr, childProjList)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -1,
-						ColPos: int32(l),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -1, int32(l), builder.nameByColRef[globalRef]))
 		}
 
 	case plan.Node_FILL:
@@ -3318,16 +3184,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 	case plan.Node_SORT, plan.Node_PARTITION:
@@ -3358,32 +3215,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 && len(childRemapping.localToGlobal) > 0 {
 			globalRef := childRemapping.localToGlobal[0]
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[0].Typ, 0, 0, builder.nameByColRef[globalRef]))
 		}
 
 	case plan.Node_FILTER, plan.Node_ASSERT:
@@ -3428,16 +3267,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 {
@@ -3445,15 +3275,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				remapping.addColRef(childRemapping.localToGlobal[0])
 			}
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(childProjList[0].Typ, 0, 0))
 		}
 
 	case plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
@@ -3484,15 +3306,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				outputType.NotNullable =
 					builder.sinkScanOutputEffectivelyNotNullableBeforeRemap(node, i)
 			}
-			newProjList = append(newProjList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-					},
-				},
-			})
+			newProjList = append(newProjList, GetColExpr(outputType, 0, int32(i)))
 			remapping.addColRef(globalRef)
 			for _, sourceStep := range node.SourceStep {
 				if sourceStep >= step {
@@ -3515,13 +3329,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			for i, expr := range node.ProjectList {
 				globalRef := [2]int32{tag, int32(i)}
-				newProjList = append(newProjList, &plan.Expr{
-					Typ: expr.Typ,
-					Expr: &plan.Expr_Col{Col: &ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-					}},
-				})
+				newProjList = append(newProjList, GetColExpr(expr.Typ, 0, int32(i)))
 				remapping.addColRef(globalRef)
 				if sharedCTESource >= 0 {
 					colRefBool[[2]int32{sharedCTESource, int32(i)}] = true
@@ -3607,61 +3415,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		)
 
 	case plan.Node_PROJECT, plan.Node_MATERIAL:
-		projectTag := node.BindingTags[0]
-		groupingSetCount, groupingSetExpand := DecodeGroupingSetExpandOption(node.ExtraOptions)
-
-		var neededProj []int32
-
-		for i, expr := range node.ProjectList {
-			globalRef := [2]int32{projectTag, int32(i)}
-			// A grouping-set expansion PROJECT has positional execution metadata:
-			// its penultimate column marks synthetic empty-input rows and is
-			// consumed directly by Group rather than by a plan expression. Keep
-			// the complete row image so column pruning cannot remove or relocate
-			// that marker (or the trailing set id).
-			if !groupingSetExpand && colRefCnt[globalRef] == 0 {
-				continue
-			}
-
-			neededProj = append(neededProj, int32(i))
-			increaseRefCnt(expr, 1, colRefCnt)
-		}
-
-		if len(neededProj) == 0 {
-			increaseRefCnt(node.ProjectList[0], 1, colRefCnt)
-			neededProj = append(neededProj, 0)
-		}
-
-		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
-		if err != nil {
+		if err := builder.remapProjectInputs(&remapInfo); err != nil {
 			return nil, err
 		}
-
-		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
-		var newProjList []*plan.Expr
-		remapInfo.tip = "neededProj"
-		for idx, needed := range neededProj {
-			expr := node.ProjectList[needed]
-			increaseRefCnt(expr, -1, colRefCnt)
-			remapInfo.srcExprIdx = idx
-			err := builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo)
-			if err != nil {
-				return nil, err
-			}
-
-			refreshExprNullabilityFromInputs(expr, childProjList)
-			if groupingSetExpand {
-				expr.Typ = groupingSetExpandOutputType(
-					expr.Typ, node.GroupingFlag, groupingSetCount, needed)
-			}
-
-			globalRef := [2]int32{projectTag, needed}
-			remapping.addColRef(globalRef)
-
-			newProjList = append(newProjList, expr)
-		}
-
-		node.ProjectList = newProjList
 
 	case plan.Node_DISTINCT:
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
@@ -3677,25 +3433,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		node.SpillMem = builder.aggSpillMem
 
 		for i, prjExpr := range preNode.ProjectList {
-			node.GroupBy[i] = &plan.Expr{
-				Typ: prjExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-					},
-				},
-			}
+			node.GroupBy[i] = GetColExpr(prjExpr.Typ, 0, int32(i))
 
-			node.ProjectList[i] = &plan.Expr{
-				Typ: prjExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: int32(i),
-					},
-				},
-			}
+			node.ProjectList[i] = GetColExpr(prjExpr.Typ, -1, int32(i))
 		}
 
 		remapping = childRemapping
@@ -3704,10 +3444,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		node.NotCacheable = true
 		// VALUE_SCAN always have one column now
 		if node.TableDef == nil { // like select 1,2
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}},
-			})
+			node.ProjectList = append(
+				node.ProjectList,
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}),
+			)
 		} else {
 			tag := node.BindingTags[0]
 			newCols := make([]*plan.ColDef, 0, len(node.TableDef.Cols))
@@ -3723,16 +3463,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 				newCols = append(newCols, node.TableDef.Cols[i])
 				newData = append(newData, node.RowsetData.Cols[i])
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: col.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: int32(len(node.ProjectList)),
-							Name:   col.Name,
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(col.Typ, 0, int32(len(node.ProjectList)), col.Name))
 			}
 
 			node.TableDef.Cols = newCols
@@ -3808,16 +3539,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: preNode.ProjectList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(preNode.ProjectList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 	case plan.Node_APPLY:
@@ -3864,16 +3586,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 
 			remapping.addColRef(globalRef)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		for i, col := range right.TableDef.Cols {
@@ -3883,16 +3596,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 
 			remapping.addColRef(globalRef)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputTypeAfterNullExtension(node, 1, col.Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(
+				node.ProjectList,
+				plan.NewColExpr(outputTypeAfterNullExtension(node, 1, col.Typ), 1, int32(i), builder.nameByColRef[globalRef]),
+			)
 		}
 
 		for idx, expr := range rightArgs {
@@ -3946,16 +3653,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 {
@@ -3963,15 +3661,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				remapping.addColRef(childRemapping.localToGlobal[0])
 			}
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(childProjList[0].Typ, 0, 0))
 		}
 
 	case plan.Node_MULTI_UPDATE:
@@ -4067,16 +3757,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 {
@@ -4084,79 +3765,13 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				remapping.addColRef(childRemapping.localToGlobal[0])
 			}
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(childProjList[0].Typ, 0, 0))
 		}
 
 	case plan.Node_PRE_INSERT:
 		if node.PreInsertCtx.IsNewUpdate && len(node.BindingTags) == 1 && len(node.ProjectList) > 0 {
-			outputTag := node.BindingTags[0]
-			selectorPositions := [3]int32{-1, -1, -1}
-			if node.PreInsertCtx.HasTargetSelector {
-				selectorPositions = [3]int32{
-					node.PreInsertCtx.TargetRowNumberCol,
-					node.PreInsertCtx.TargetActiveCol,
-					node.PreInsertCtx.TargetRowIdCol,
-				}
-				for _, pos := range selectorPositions {
-					if pos < 0 || int(pos) >= len(node.ProjectList) {
-						return nil, moerr.NewInternalError(builder.GetContext(), "invalid PRE_INSERT target selector")
-					}
-				}
-			}
-
-			// UPDATE PRE_INSERT uses ColOffset to mutate the target table's columns
-			// in place. Preserve the complete positional projection across a chain
-			// of AUTO_INCREMENT targets so pruning cannot move another target (or
-			// row_id) into that fixed slice.
-			neededOutputs := make([]int32, 0, len(node.ProjectList))
-			for pos, expr := range node.ProjectList {
-				neededOutputs = append(neededOutputs, int32(pos))
-				increaseRefCnt(expr, 1, colRefCnt)
-			}
-
-			childRemapping, err := builder.remapAllColRefs(
-				node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
-			if err != nil {
+			if err := builder.remapProjectInputs(&remapInfo); err != nil {
 				return nil, err
-			}
-			childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
-			newProjectList := make([]*plan.Expr, 0, len(neededOutputs))
-			selectorOutputPos := [3]int32{-1, -1, -1}
-			remapInfo.tip = "PreInsertUpdateProjection"
-			for outputPos, needed := range neededOutputs {
-				expr := node.ProjectList[needed]
-				increaseRefCnt(expr, -1, colRefCnt)
-				remapInfo.srcExprIdx = int(needed)
-				if err = builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo); err != nil {
-					return nil, err
-				}
-				refreshExprNullabilityFromInputs(expr, childProjList)
-				remapping.addColRef([2]int32{outputTag, needed})
-				newProjectList = append(newProjectList, expr)
-				for selectorIdx, selectorPos := range selectorPositions {
-					if needed == selectorPos {
-						selectorOutputPos[selectorIdx] = int32(outputPos)
-					}
-				}
-			}
-			node.ProjectList = newProjectList
-			if node.PreInsertCtx.HasTargetSelector {
-				for _, pos := range selectorOutputPos {
-					if pos < 0 {
-						return nil, moerr.NewInternalError(builder.GetContext(), "PRE_INSERT target selector was pruned")
-					}
-				}
-				node.PreInsertCtx.TargetRowNumberCol = selectorOutputPos[0]
-				node.PreInsertCtx.TargetActiveCol = selectorOutputPos[1]
-				node.PreInsertCtx.TargetRowIdCol = selectorOutputPos[2]
 			}
 			break
 		}
@@ -4216,16 +3831,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 		if node.PreInsertCtx.HasTargetSelector {
 			for _, pos := range selectorOutputPos {
@@ -4242,28 +3848,12 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			globalRef := [2]int32{node.BindingTags[0], 0}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.PreInsertCtx.CompPkeyExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(node.PreInsertCtx.CompPkeyExpr.Typ, -1, 0))
 		} else if node.PreInsertCtx.ClusterByExpr != nil {
 			globalRef := [2]int32{node.BindingTags[0], 0}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.PreInsertCtx.ClusterByExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(node.PreInsertCtx.ClusterByExpr.Typ, -1, 0))
 		}
 		if node.PreInsertCtx.TrackAutoIncrementGenerated || node.PreInsertCtx.TrackOdkuResult {
 			markerRef := [2]int32{
@@ -4271,26 +3861,17 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				node.PreInsertCtx.AutoIncrementGeneratedColumn,
 			}
 			remapping.addColRef(markerRef)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_bool)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: -1,
-					ColPos: node.PreInsertCtx.AutoIncrementGeneratedColumn,
-				}},
-			})
+			node.ProjectList = append(
+				node.ProjectList,
+				GetColExpr(plan.Type{Id: int32(types.T_bool)}, -1, node.PreInsertCtx.AutoIncrementGeneratedColumn),
+			)
 			if node.PreInsertCtx.TrackOdkuResult {
 				ordinalRef := [2]int32{
 					node.BindingTags[0],
 					node.PreInsertCtx.OdkuOrdinalColumn,
 				}
 				remapping.addColRef(ordinalRef)
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_uint64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: node.PreInsertCtx.OdkuOrdinalColumn,
-					}},
-				})
+				node.ProjectList = append(node.ProjectList, GetColExpr(plan.Type{Id: int32(types.T_uint64)}, -1, node.PreInsertCtx.OdkuOrdinalColumn))
 			}
 		}
 
@@ -4359,14 +3940,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if node.PreInsertUkCtx.OdkuTargetArbitration {
 			targetOutputPos = int32(len(node.ProjectList) - 1)
 		}
-		neededOutputs := make([]int32, 0, len(node.ProjectList))
-		for i, expr := range node.ProjectList {
-			if colRefCnt[[2]int32{outputTag, int32(i)}] == 0 {
-				continue
-			}
-			neededOutputs = append(neededOutputs, int32(i))
-			increaseRefCnt(expr, 1, colRefCnt)
-		}
+		remapInfo.retainProjection(false)
 
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
@@ -4431,37 +4005,26 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			node.PreInsertUkCtx.AutoIncrementGeneratedColumn = pos[1]
 		}
 
-		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
-		newProjectList := make([]*plan.Expr, 0, len(neededOutputs))
 		remapInfo.tip = "PreInsertUkCtx"
-		autoOutput := node.PreInsertUkCtx.AutoIncrementOutputColumn
-		if node.PreInsertUkCtx.AutoIncrementReorder {
-			node.PreInsertUkCtx.AutoIncrementOutputColumn = -1
+		if err = builder.remapRetainedProjection(&remapInfo, childRemapping); err != nil {
+			return nil, err
 		}
-		for i, output := range neededOutputs {
-			if node.PreInsertUkCtx.AutoIncrementReorder && output == autoOutput {
-				node.PreInsertUkCtx.AutoIncrementOutputColumn = int32(i)
+		ctx := node.PreInsertUkCtx
+		if ctx.AutoIncrementReorder {
+			pos, ok := remapping.globalToLocal[[2]int32{outputTag, ctx.AutoIncrementOutputColumn}]
+			if !ok {
+				return nil, moerr.NewInternalError(builder.GetContext(), "INSERT IGNORE auto-increment output was pruned")
 			}
-			expr := node.ProjectList[output]
-			increaseRefCnt(expr, -1, colRefCnt)
-			remapInfo.srcExprIdx = i
-			if err = builder.remapColRefForExpr(expr, childRemapping.globalToLocal, &remapInfo); err != nil {
-				return nil, err
-			}
-			refreshExprNullabilityFromInputs(expr, childProjList)
-			remapping.addColRef([2]int32{outputTag, output})
-			newProjectList = append(newProjectList, expr)
+			ctx.AutoIncrementOutputColumn = pos[1]
 		}
-		node.ProjectList = newProjectList
-		if node.PreInsertUkCtx.AutoIncrementReorder && node.PreInsertUkCtx.AutoIncrementOutputColumn < 0 {
-			return nil, moerr.NewInternalError(builder.GetContext(), "INSERT IGNORE auto-increment output was pruned")
-		}
-		node.PreInsertUkCtx.OutputColumns = int32(len(newProjectList))
-		if node.PreInsertUkCtx.OdkuTargetArbitration {
-			if len(neededOutputs) == 0 || neededOutputs[len(neededOutputs)-1] != targetOutputPos {
+		ctx.OutputColumns = int32(len(node.ProjectList))
+		if ctx.OdkuTargetArbitration {
+			// The final output is the resolved target identity, outside the
+			// incoming row consumed by the arbiter.
+			if _, ok := remapping.globalToLocal[[2]int32{outputTag, targetOutputPos}]; !ok {
 				return nil, moerr.NewInternalError(builder.GetContext(), "ODKU target output was pruned")
 			}
-			node.PreInsertUkCtx.OutputColumns--
+			ctx.OutputColumns--
 		}
 
 	default:
@@ -4782,7 +4345,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.determineJoinSides(rootID, true)
 		determineHashOnPK(rootID, builder)
 		tagCnt := make(map[int32]int)
-		rootID = builder.removeEffectlessLeftJoins(rootID, tagCnt)
+		rootID = builder.removeEffectlessLeftJoinsInStep(rootID, tagCnt, i)
 		builder.pushdownTopThroughUnionAll(rootID, i)
 		builder.pushdownTopThroughLeftJoin(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
@@ -4898,6 +4461,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 
 		builder.generateRuntimeFilters(rootID)
+		builder.clearOuterFactUnderListFilter(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
 		// Write sources can also be planned with Query_SELECT before write
@@ -5039,12 +4603,12 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 	}
 	if builder.optimizerHints == nil || builder.optimizerHints.runtimeFilter == 0 {
-		builder.qry.LocalRuntimeFilterDomains = LocalRuntimeFilterDomains(builder.qry, func(scan *plan.Node, column string) float64 {
-			stats := builder.getStatsInfoByTableID(scan.TableDef.TblId)
-			if stats == nil || stats.GetStats() == nil {
-				return -1
+		builder.qry.LocalRuntimeFilterDomains = localRuntimeFilterDomainsWithStats(builder.qry, func(tableID uint64) *pb.StatsInfo {
+			stats := builder.getStatsInfoByTableID(tableID)
+			if stats == nil {
+				return nil
 			}
-			return stats.GetStats().NdvMap[column]
+			return stats.GetStats()
 		})
 		builder.sizeJoinBuildDomains(builder.qry.LocalRuntimeFilterDomains)
 	}
@@ -5053,6 +4617,81 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 
 func (builder *QueryBuilder) buildUnion(stmt *tree.UnionClause, astOrderBy tree.OrderBy, astLimit *tree.Limit, astRankOption *tree.RankOption, ctx *BindContext, isRoot bool) (int32, error) {
 	return builder.buildUnionWithResultLen(stmt, astOrderBy, astLimit, astRankOption, ctx, isRoot, 0, nil, false, stmt.GeneratedByGroupingSet)
+}
+
+// Preserve the source declaration through transparent projections. For UNION
+// ALL every non-NULL arm must provide storage from that same declaration.
+func (builder *QueryBuilder) projectedAssignmentStorage(expr *Expr, source, target *Type) (*Expr, bool) {
+	if expr.GetCol() == nil || !canAssignMySQLSpecialStorage(source, target) {
+		return nil, false
+	}
+	raw, ok := builder.materializeTransparentMySQLSpecialValue(expr)
+	if !ok {
+		matches := func(value *Expr) bool {
+			fn := value.GetF()
+			return validMySQLSpecialDisplayCall(fn) && mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, source)
+		}
+		if !builder.isProjectedDisplayValueExpr(expr, matches, projectedStorageAssignment, nil) {
+			return nil, false
+		}
+		raw, ok = builder.materializeProjectedStorage(expr, *source, nil)
+		if !ok {
+			return nil, false
+		}
+	}
+	raw.Typ = *source
+	raw.Typ.NotNullable = expr.Typ.NotNullable
+	return raw, true
+}
+
+func (builder *QueryBuilder) preserveUnionStorage(nodes []int32, pureNull [][]bool, declarations [][]*Type, column int, target *Type) bool {
+	if !isEnumOrSetPlanType(target) {
+		return false
+	}
+	// Check all arms before changing any. A UINT64 with no declaration
+	// is an integer even though SET uses the same physical representation.
+	values := make([]*Expr, len(nodes))
+	var source *Type
+	for i, nodeID := range nodes {
+		if pureNull[i][column] {
+			continue
+		}
+		value := builder.qry.Nodes[nodeID].ProjectList[column]
+		if fn := value.GetF(); validMySQLSpecialDisplayCall(fn) {
+			value = fn.Args[1]
+		}
+		typ := &value.Typ
+		if !isEnumOrSetPlanType(typ) && value.GetCol() != nil {
+			typ = declarations[i][column]
+		}
+		if !canAssignMySQLSpecialStorage(typ, target) || (source != nil && !mysqlSpecialOrderTypesCompatible(source, typ)) {
+			return false
+		}
+		source = typ
+		values[i] = value
+	}
+	if source == nil {
+		return false
+	}
+	for i, value := range values {
+		if value != nil && !isEnumOrSetPlanType(&value.Typ) {
+			raw, ok := builder.projectedAssignmentStorage(value, source, target)
+			if !ok {
+				return false
+			}
+			values[i] = raw
+		}
+	}
+	for i, nodeID := range nodes {
+		fields := builder.qry.Nodes[nodeID].ProjectList
+		if pureNull[i][column] {
+			fields[column].Typ = *DeepCopyType(source)
+			fields[column].Typ.NotNullable = false
+		} else {
+			fields[column] = values[i]
+		}
+	}
+	return true
 }
 
 func (builder *QueryBuilder) buildUnionWithResultLen(
@@ -5096,14 +4735,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	selectStmtLength := len(selectStmts)
 	setProjectionTypes := builder.numericSetProjectionTypes(ctx, selectStmts)
 	allUnionAll := !slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool { return op != plan.Node_UNION_ALL })
-	if !allUnionAll {
-		setProjectionTypes = slices.Clone(setProjectionTypes)
-		for i := range setProjectionTypes {
-			if isEnumPlanType(&setProjectionTypes[i]) {
-				setProjectionTypes[i] = Type{}
-			}
-		}
-	}
 	nodes := make([]int32, selectStmtLength)
 	subCtxList := make([]*BindContext, selectStmtLength)
 	var projectLength int
@@ -5183,49 +4814,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// reset all select's return Projection(type cast up)
 	// we use coalesce function's type check&type cast rule
 	for columnIdx, argsType := range projectTypList {
-		// An INSERT target can carry a same-domain ENUM through UNION ALL
-		// without turning its ordinal into an ordinary integer. Coalescing
-		// those ordinals as SMALLINT would lose both the domain and ordinal 0
-		// before the final assignment. Mixed domains and other set operations
-		// keep the ordinary common-type rules.
-		if columnIdx < len(setProjectionTypes) && isEnumPlanType(&setProjectionTypes[columnIdx]) && allUnionAll {
-			target := &setProjectionTypes[columnIdx]
-			matching, hasValue := true, false
-			for i, nodeID := range nodes {
-				if setBranchPureNull[i][columnIdx] {
-					continue
-				}
-				hasValue = true
-				if !mysqlSpecialOrderTypesCompatible(&builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ, target) {
-					matching = false
-					break
-				}
-			}
-			if matching && hasValue {
-				for i, nodeID := range nodes {
-					if setBranchPureNull[i][columnIdx] {
-						typ := *DeepCopyType(target)
-						typ.NotNullable = false
-						builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ = typ
-					}
-				}
-				continue
-			}
-			// A mixed-domain set operation is a text value. Undo the target
-			// hint on ENUM arms before selecting the common type.
-			for i, nodeID := range nodes {
-				node := builder.qry.Nodes[nodeID]
-				source := node.ProjectList[columnIdx]
-				if !isEnumPlanType(&source.Typ) || setBranchPureNull[i][columnIdx] {
-					continue
-				}
-				display, displayErr := makeEnumOrSetDisplayValue(builder.GetContext(), source)
-				if displayErr != nil {
-					return 0, displayErr
-				}
-				node.ProjectList[columnIdx] = display
-				argsType[i] = makeTypeByPlan2Expr(display)
-			}
+		// Bind every arm with its own input semantics first. Preserve storage
+		// only for a lossless UNION ALL with a single source declaration.
+		if allUnionAll && !distinct && columnIdx < len(ctx.assignmentTargets) &&
+			builder.preserveUnionStorage(nodes, setBranchPureNull, setBranchOrderTypes, columnIdx, ctx.assignmentTargets[columnIdx]) {
+			continue
 		}
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -5509,15 +5102,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		rightProjectList := builder.qry.Nodes[rightNodeID].ProjectList
 		projectList := make([]*plan.Expr, len(leftProjectList))
 		for i, expr := range leftProjectList {
-			projectList[i] = &plan.Expr{
-				Typ: setOperationOutputType(nodeType, expr.Typ, rightProjectList[i].Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tag,
-						ColPos: int32(i),
-					},
-				},
-			}
+			projectList[i] = GetColExpr(setOperationOutputType(nodeType, expr.Typ, rightProjectList[i].Typ), tag, int32(i))
 			if setOperationKeyRequired[i] &&
 				(types.T(projectList[i].Typ.Id) == types.T_varchar ||
 					types.T(projectList[i].Typ.Id) == types.T_text) {
@@ -5630,15 +5215,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	}
 	setOutputProjectList := builder.qry.Nodes[lastNodeID].ProjectList
 	for i, expr := range setOutputProjectList {
-		ctx.projects = append(ctx.projects, &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(i),
-				},
-			},
-		})
+		ctx.projects = append(ctx.projects, GetColExpr(expr.Typ, lastTag, int32(i)))
 	}
 	ctx.clearOutputColumnProvenance()
 	if g := builder.integerPrecision; g != nil {
@@ -5693,7 +5270,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		var candidate *plan.Type
 		compatible := true
+		valueCount, valueBranch := 0, 0
 		for branchIdx := range subCtxList {
+			if !setBranchPureNull[branchIdx][colIdx] {
+				valueCount++
+				valueBranch = branchIdx
+			}
 			branchType := setBranchOrderTypes[branchIdx][colIdx]
 			if branchType == nil {
 				if colIdx >= len(setBranchPureNull[branchIdx]) || !setBranchPureNull[branchIdx][colIdx] {
@@ -5713,6 +5295,16 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		if compatible && candidate != nil {
 			ctx.setMySQLSpecialOrderType(int32(colIdx), candidate)
+			// A single field with only bare NULL peers retains its domain.
+			// Two fields or a computed value such as DEFAULT(e) produce text,
+			// even if every arm shares the same definition order.
+			if valueCount == 1 {
+				field := mysqlSpecialTypeFromProvenance(subCtxList[valueBranch].outputColumnProvenanceForProject(int32(colIdx)))
+				if field != nil {
+					field.NotNullable = false
+					ctx.setOutputColumnProvenance(int32(colIdx), OutputColumnProvenance{State: ProvenanceNone, EnumSetResultType: field})
+				}
+			}
 		}
 	}
 	havingBinder := NewHavingBinder(builder, ctx)
@@ -5779,15 +5371,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				if colPos < 0 || colPos >= len(ctx.projects) {
 					return 0, moerr.NewInternalError(builder.GetContext(), "hidden grouping order column out of range")
 				}
-				expr = &plan.Expr{
-					Typ: ctx.projects[colPos].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: ctx.projectTag,
-							ColPos: int32(colPos),
-						},
-					},
-				}
+				expr = GetColExpr(ctx.projects[colPos].Typ, ctx.projectTag, int32(colPos))
 			case groupingOrderResolve != nil && oi < len(groupingOrderResolve.bindVisible) && groupingOrderResolve.bindVisible[oi]:
 				// Rebind an expression that exactly matches a visible select item
 				// against the first grouping-set branch. The branch retains source
@@ -5973,6 +5557,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		return 0, err
 	}
 	if boundLimit != nil || boundOffset != nil || unionRankOption != nil {
+		ctx.hasLimitOrOffset = true
 		node := builder.qry.Nodes[lastNodeID]
 		node.Limit = boundLimit
 		node.Offset = boundOffset
@@ -5985,15 +5570,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// Use resultLen to exclude ORDER BY expressions from the final output
 	if builder.qry.Nodes[lastNodeID].NodeType != plan.Node_PROJECT {
 		for i := 0; i < resultLen; i++ {
-			ctx.results = append(ctx.results, &plan.Expr{
-				Typ: ctx.projects[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: resultSourceTag,
-						ColPos: int32(i),
-					},
-				},
-			})
+			ctx.results = append(ctx.results, GetColExpr(ctx.projects[i].Typ, resultSourceTag, int32(i)))
 		}
 		ctx.resultTag = builder.genNewBindTag()
 
@@ -6131,7 +5708,9 @@ func (builder *QueryBuilder) numericSetProjectionTypes(ctx *BindContext, stmts [
 	}
 	resolved := append([]Type(nil), ctx.numericProjectionTypes...)
 	for i := 0; i < len(resolved) && i < len(merged); i++ {
-		if !isNumericAssignmentTarget(resolved[i]) || merged[i].incompatible {
+		// SET uses UINT64 storage. Numeric inference would erase its member
+		// declaration before UNION can check the domains of the bound arms.
+		if isSetPlanType(&resolved[i]) || !isNumericAssignmentTarget(resolved[i]) || merged[i].incompatible {
 			continue
 		}
 		if typ, ok := numericTypeFromAstScan(merged[i], &resolved[i]); ok {
@@ -6535,6 +6114,21 @@ func (builder *QueryBuilder) bindRecursiveCte(
 			return 0, nil, err
 		}
 	}
+	if offsetExpr != nil {
+		// The emission cover copies LIMIT three times and OFFSET once, while the
+		// result consumer owns OFFSET. Give each volatile expression a distinct
+		// immutable memo identity so every copy reuses one evaluation per execution.
+		for _, paginationExpr := range []*Expr{limitExpr, offsetExpr} {
+			if paginationExpr == nil || !containsVolatileFunction(paginationExpr) || paginationExpr.AuxId < 0 {
+				continue
+			}
+			memoID, memoErr := NewLimitBinder(builder, initCtx, true).allocateVolatileExprMemoID()
+			if memoErr != nil {
+				return 0, nil, memoErr
+			}
+			paginationExpr.AuxId = memoID
+		}
+	}
 
 	//4. add CTE Scan Node
 	recursiveNotNullable := builder.deriveRecursiveCTENullability(
@@ -6577,6 +6171,11 @@ func (builder *QueryBuilder) bindRecursiveCte(
 	ctx.sinkTag = initCtx.sinkTag
 	//5.0 add initial statement as table binding into the ctx of main query
 	initCtx.clearOutputColumnProvenance()
+	// Recursive result fields are nullable for DEFAULT, even when the
+	// executor can prove that the seed and recursive steps never emit NULL.
+	for i := range initCtx.outputColumnProvenance {
+		initCtx.outputColumnProvenance[i] = OutputColumnProvenance{State: ProvenanceNone, DefaultFuncField: defaultFuncNullableField}
+	}
 	err = builder.addBinding(initLastNodeID, *cteRef.ast.Name, ctx, "")
 	if err != nil {
 		return
@@ -7828,7 +7427,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// outer or physical relations (the CI regression: the physical
 		// k147x(v) lost its v to the k147x(a) CTE). Such stages keep their
 		// authored outer page, so their subqueries retain the outer scope.
-		ownLimitCompose := limit == nil && len(orderBy) > 0 &&
+		ownLimitCompose := !slices.Contains(pages, subject) &&
+			limit == nil && len(orderBy) > 0 &&
 			subject.Limit != nil && len(subject.OrderBy) == 0 &&
 			!ordersSubqueryShadowCTE(false)
 		chk := subject
@@ -9421,6 +9021,174 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	return inner, pages, clauseMemo, true
 }
 
+func cloneOrderByAndLimit(
+	orderBy tree.OrderBy,
+	limit *tree.Limit,
+	captureOrigins bool,
+	clauseMemo *map[*tree.SelectClause]*tree.SelectClause,
+) (tree.OrderBy, *tree.Limit) {
+	var originsPtr *map[*tree.SelectClause]*tree.SelectClause
+	if captureOrigins {
+		if *clauseMemo == nil {
+			*clauseMemo = make(map[*tree.SelectClause]*tree.SelectClause)
+		}
+		originsPtr = clauseMemo
+	}
+	var clonedOrderBy tree.OrderBy
+	if len(orderBy) > 0 {
+		visited := make(map[treeClonePointer]reflect.Value)
+		clonedOrderBy = cloneTreeValueCapture(reflect.ValueOf(orderBy), visited, originsPtr).Interface().(tree.OrderBy)
+	}
+	var clonedLimit *tree.Limit
+	if limit != nil {
+		visited := make(map[treeClonePointer]reflect.Value)
+		clonedLimit = cloneTreeValueCapture(reflect.ValueOf(limit), visited, originsPtr).Interface().(*tree.Limit)
+	}
+	return clonedOrderBy, clonedLimit
+}
+
+// wrapParenthesizedPagination rewrites a WITH-free parenthesized SELECT chain
+// that carries multiple ORDER BY or LIMIT clauses across distinct parenthesized
+// scopes into an inside-out chain of derived pages (__mo_paren_page_<i>),
+// aligning with MySQL 8.0.31+ (WL#11350) while leaving single-stage queries
+// and invalid nested clauses on the existing binder path.
+func wrapParenthesizedPagination(
+	stmt *tree.Select,
+	captureOrigins bool,
+	exportOwner *tree.Select,
+	root *tree.Select,
+	activeRemap *tree.RewriteOption,
+) (*tree.Select, []*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
+	if stmt == nil {
+		return nil, nil, nil, false
+	}
+
+	type parenPageStage struct {
+		limit   *tree.Limit
+		orderBy tree.OrderBy
+	}
+
+	var stages []parenPageStage
+	var terminal *tree.Select
+	orderByCount := 0
+	limitCount := 0
+
+	cur := stmt
+	for {
+		if cur.With != nil ||
+			cur.DeprecatedInto || cur.IsPerform ||
+			cur.RankOption != nil || cur.TimeWindow != nil || cur.SelectLockInfo != nil {
+			return nil, nil, nil, false
+		}
+		if cur != stmt && cur.RewriteOption != nil && cur.RewriteOption != activeRemap {
+			return nil, nil, nil, false
+		}
+		if len(cur.OrderBy) > 0 {
+			orderByCount++
+		}
+		if cur.Limit != nil {
+			limitCount++
+		}
+
+		paren, isParen := cur.Select.(*tree.ParenSelect)
+		if isParen {
+			if paren.Select == nil {
+				return nil, nil, nil, false
+			}
+			rootAuthored := cur == root
+			if cur.Ep != nil {
+				ownerMatches := exportOwner != nil && exportOwner.Ep == cur.Ep
+				if rootAuthored {
+					if exportOwner != nil && !ownerMatches {
+						return nil, nil, nil, false
+					}
+				} else if !ownerMatches {
+					return nil, nil, nil, false
+				}
+			}
+			if !rootAuthored && len(cur.IntoVars) > 0 {
+				return nil, nil, nil, false
+			}
+			stages = append(stages, parenPageStage{
+				limit:   cur.Limit,
+				orderBy: cur.OrderBy,
+			})
+			cur = paren.Select
+			continue
+		}
+
+		// Terminal node: never exempt nested INTO OUTFILE / INTO @var even when
+		// the parser propagated Ep onto the enclosing root statement.
+		if cur != root && (cur.Ep != nil || len(cur.IntoVars) > 0) {
+			return nil, nil, nil, false
+		}
+		if sc, ok := cur.Select.(*tree.SelectClause); ok && cur != root && (sc.IntoExport != nil || len(sc.IntoVars) > 0) {
+			return nil, nil, nil, false
+		}
+		terminal = cur
+		break
+	}
+
+	if terminal == nil || (orderByCount <= 1 && limitCount <= 1) {
+		return nil, nil, nil, false
+	}
+
+	inner, clauseMemo := cloneTreeSelectCorrespondence(terminal, captureOrigins)
+	if inner == nil {
+		return nil, nil, nil, false
+	}
+
+	startIdx := len(stages) - 1
+	// Transparently attach the innermost non-empty stage directly onto the
+	// cloned terminal when the terminal has no ORDER BY / LIMIT of its own,
+	// preserving unprojected-column ORDER BY visibility (e.g.
+	// ((SELECT a FROM s) ORDER BY b LIMIT 2) ORDER BY a DESC).
+	if len(inner.OrderBy) == 0 && inner.Limit == nil {
+		for i := len(stages) - 1; i >= 0; i-- {
+			if len(stages[i].orderBy) == 0 && stages[i].limit == nil {
+				continue
+			}
+			inner.OrderBy, inner.Limit = cloneOrderByAndLimit(
+				stages[i].orderBy, stages[i].limit, captureOrigins, &clauseMemo,
+			)
+			startIdx = i - 1
+			break
+		}
+	}
+
+	var pages []*tree.Select
+	pageIdx := 0
+	for i := startIdx; i >= 0; i-- {
+		st := stages[i]
+		if len(st.orderBy) == 0 && st.limit == nil {
+			continue
+		}
+		clonedOrderBy, clonedLimit := cloneOrderByAndLimit(
+			st.orderBy, st.limit, captureOrigins, &clauseMemo,
+		)
+		page := &tree.Select{
+			Select: &tree.SelectClause{
+				Exprs: tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
+				From: &tree.From{
+					Tables: tree.TableExprs{
+						&tree.AliasedTableExpr{
+							Expr: &tree.ParenTableExpr{Expr: inner},
+							As:   tree.AliasClause{Alias: tree.Identifier(fmt.Sprintf("__mo_paren_page_%d", pageIdx))},
+						},
+					},
+				},
+			},
+			Limit:   clonedLimit,
+			OrderBy: clonedOrderBy,
+		}
+		pages = append(pages, page)
+		inner = page
+		pageIdx++
+	}
+
+	return inner, pages, clauseMemo, true
+}
+
 func (builder *QueryBuilder) bindCte(
 	ctx *BindContext,
 	stmt tree.NodeFormatter,
@@ -9877,9 +9645,11 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		// executable statement's INTO OUTFILE Ep is a planner-level
 		// exemption only: the frontend executor keeps the unique authored
 		// Ep, path authorization and deferred cleanup on the original
-		// statement. An ordinary no-WITH statement keeps the
-		// flatten-and-reject contract, so duplicate ORDER BY/LIMIT clause
-		// sets stay the documented syntax error. A marker-free persisted
+		// statement. An ordinary no-WITH parenthesized chain with multiple
+		// ORDER BY/LIMIT scopes composes inside out via
+		// wrapParenthesizedPagination, while single-scope queries peel
+		// natively and unparenthesized same-level duplicates stay rejected
+		// by the parser. A marker-free persisted
 		// definition keeps the released bindSelect unwrap instead: its
 		// legacy route never reaches the generated pagination tree.
 		var enclosing []*tree.Select
@@ -9920,6 +9690,48 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			enclosing = append(enclosing, withStmt)
 			withStmt = paren.Select
 		}
+		applyPaginationWrap := func(wrapped *tree.Select, pages []*tree.Select, clauseMemo map[*tree.SelectClause]*tree.SelectClause) (int32, error) {
+			unregisterSyntheticPages := builder.registerSyntheticPages(pages)
+			defer unregisterSyntheticPages()
+			if len(clauseMemo) > 0 {
+				previous := builder.clauseCorrespondence
+				composed := clauseMemo
+				if previous != nil {
+					composed = make(map[*tree.SelectClause]*tree.SelectClause, len(previous)+len(clauseMemo))
+					for k, v := range previous {
+						composed[k] = v
+					}
+					for k, v := range clauseMemo {
+						composed[k] = v
+					}
+					// Canonicalize per-entered origin: an inner wrap can clone
+					// an intermediate clause whose recorded counterpart is
+					// itself a clone of an enclosing wrap's authored clause.
+					// The capture boundary records one key, so resolve every
+					// entry to its final authored pointer here, bounded by the
+					// map size with a seen set.
+					for k, v := range composed {
+						final := v
+						seen := map[*tree.SelectClause]struct{}{final: {}}
+						for {
+							next, ok := composed[final]
+							if !ok || final == next {
+								break
+							}
+							if _, circular := seen[next]; circular {
+								break
+							}
+							seen[next] = struct{}{}
+							final = next
+						}
+						composed[k] = final
+					}
+				}
+				builder.clauseCorrespondence = composed
+				defer func() { builder.clauseCorrespondence = previous }()
+			}
+			return builder.bindSelect(wrapped, ctx, isRoot)
+		}
 		if withStmt != nil {
 			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(builder, withStmt, ctx.captureViewStarExpansion, owner, rootSelect, func(tn *tree.TableName) []string {
 				// The syntactic walk covers this expression's own WITH
@@ -9932,47 +9744,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				}
 				return builder.catalogRelationColumns(ctx, tn)
 			}, enclosing...); rewritten {
-				unregisterSyntheticPages := builder.registerSyntheticPages(pages)
-				defer unregisterSyntheticPages()
-				if len(clauseMemo) > 0 {
-					previous := builder.clauseCorrespondence
-					composed := clauseMemo
-					if previous != nil {
-						composed = make(map[*tree.SelectClause]*tree.SelectClause, len(previous)+len(clauseMemo))
-						for k, v := range previous {
-							composed[k] = v
-						}
-						for k, v := range clauseMemo {
-							composed[k] = v
-						}
-						// Canonicalize per-entered origin: an inner wrap can clone
-						// an intermediate clause whose recorded counterpart is
-						// itself a clone of an enclosing wrap's authored clause.
-						// The capture boundary records one key, so resolve every
-						// entry to its final authored pointer here, bounded by the
-						// map size with a seen set.
-						for k, v := range composed {
-							final := v
-							seen := map[*tree.SelectClause]struct{}{final: {}}
-							for {
-								next, ok := composed[final]
-								if !ok || final == next {
-									break
-								}
-								if _, circular := seen[next]; circular {
-									break
-								}
-								seen[next] = struct{}{}
-								final = next
-							}
-							composed[k] = final
-						}
-					}
-					builder.clauseCorrespondence = composed
-					defer func() { builder.clauseCorrespondence = previous }()
-				}
-				return builder.bindSelect(wrapped, ctx, isRoot)
+				return applyPaginationWrap(wrapped, pages, clauseMemo)
 			}
+		} else if wrapped, pages, clauseMemo, rewritten := wrapParenthesizedPagination(stmt, ctx.captureViewStarExpansion, owner, rootSelect, ctx.remapOption); rewritten {
+			return applyPaginationWrap(wrapped, pages, clauseMemo)
 		}
 	}
 
@@ -10825,6 +10600,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// attach limit/offset to last node
 	if boundCountExpr != nil || boundOffsetExpr != nil || rankOption != nil {
+		ctx.hasLimitOrOffset = true
 		node := builder.qry.Nodes[nodeID]
 
 		node.Limit = boundCountExpr
@@ -12807,15 +12583,14 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 		}
 		return &next, true
 	case *tree.DefaultVal:
-		next := *e
 		if e.Expr != nil {
-			child, ok := rewriteRollupWindowExpr(e.Expr, state)
+			alias, ok := state.ensureInnerExpr(expr)
 			if !ok {
 				return nil, false
 			}
-			next.Expr = child
+			return tree.NewUnresolvedColName(alias), true
 		}
-		return &next, true
+		return e, true
 	case *tree.VarExpr:
 		next := *e
 		if e.Expr != nil {
@@ -13980,15 +13755,7 @@ func (builder *QueryBuilder) bindGroupBy(
 		}
 
 		colPos := groupBinder.ctx.groupByAst[semanticAstKey(helpFunc.truncate)]
-		boundTimeWindowGroupBy = &plan.Expr{
-			Typ: groupBinder.ctx.groups[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: groupBinder.ctx.groupTag,
-					ColPos: colPos,
-				},
-			},
-		}
+		boundTimeWindowGroupBy = GetColExpr(groupBinder.ctx.groups[colPos].Typ, groupBinder.ctx.groupTag, colPos)
 	}
 	if clause != nil && astTimeWindow == nil && !clause.Apart &&
 		!clause.Cube && !clause.GroupingSets && !clause.Rollup {
@@ -14644,12 +14411,7 @@ func normalizeGroupingSetProjects(
 		}
 		nullType := project.Typ
 		nullType.NotNullable = false
-		nullExpr := &plan.Expr{
-			Typ: nullType,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		}
+		nullExpr := plan.NewLiteralExpr(nullType, &plan.Literal{Isnull: true})
 		normalized[i], err = BindFuncExprImplByPlanExpr(
 			ctx,
 			"if",
@@ -15971,15 +15733,7 @@ func (builder *QueryBuilder) appendTimeWindowNode(
 			if int32(i) == tsCol.ColPos {
 				continue
 			}
-			partitionCol := &plan.Expr{
-				Typ: ctx.groups[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: ctx.groupTag,
-						ColPos: int32(i),
-					},
-				},
-			}
+			partitionCol := GetColExpr(ctx.groups[i].Typ, ctx.groupTag, int32(i))
 			partitionBy = append(partitionBy, partitionCol)
 			partitionOrderBy = append(partitionOrderBy, &plan.OrderBySpec{
 				Expr: DeepCopyExpr(partitionCol),
@@ -17070,7 +16824,20 @@ func bindProjectionExprWithNumericTarget(
 			defer func() { projectionBinder.numericTargetType = nil }()
 		}
 	}
-	return projectionBinder.BindExpr(astExpr, 0, true)
+	expr, err := projectionBinder.BindExpr(astExpr, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	if !ctx.isDistinct && projectIdx < len(ctx.assignmentTargets) && ctx.assignmentTargets[projectIdx] != nil {
+		target := ctx.assignmentTargets[projectIdx]
+		expr = mysqlSpecialAssignmentValue(astExpr, expr, *target)
+		if isEnumOrSetPlanType(target) {
+			if raw, ok := projectionBinder.builder.projectedAssignmentStorage(expr, ctx.mysqlSpecialOrderTypeForExpr(expr), target); ok {
+				expr = raw
+			}
+		}
+	}
+	return expr, nil
 }
 
 func (builder *QueryBuilder) appendStep(nodeID int32) int32 {
@@ -18472,7 +18239,18 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			// failing the query. Parquet/Iceberg/Mongo have their own typed
 			// readers and are excluded. For FOREIGN_TB they must come BEFORE
 			// __mo_query, which has to stay the last column.
-			if externType == plan.ExternType_EXTERNAL_TB ||
+			var isMCAP bool
+			if externType == plan.ExternType_EXTERNAL_TB {
+				var param tree.ExternParam
+				if json.Unmarshal([]byte(tableDef.Createsql), &param) == nil && param.HasMCAPOptions() {
+					if err := ValidateExternalMCAPOptions(builder.GetContext(), &param); err != nil {
+						return 0, "", err
+					}
+					isMCAP = true
+					externScan.Format = tree.MCAP
+				}
+			}
+			if (externType == plan.ExternType_EXTERNAL_TB && !isMCAP) ||
 				externType == plan.ExternType_KAFKA_TB ||
 				externType == plan.ExternType_DATASTREAM_TB ||
 				externType == plan.ExternType_FOREIGN_TB {
@@ -19006,10 +18784,16 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 
 		binding = NewBinding(tag, nodeID, sqlDatabase, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
+		if alias.Alias != "" && (node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_MATERIAL_SCAN ||
+			node.NodeType == plan.Node_EXTERNAL_SCAN) {
+			builder.scanTableAliasByTag[tag] = binding.table
+		}
 		binding.originCols = originCols
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)
 		for i, col := range node.TableDef.Cols {
+			meta := snapshotSourceColumnMetadata(col)
+			meta.OwnerDb = node.TableDef.DbName
 			binding.outputColumnProvenance[i] = OutputColumnProvenance{
 				State:             ProvenanceSingleSource,
 				CTASDefaultPolicy: CTASDefaultInheritSource,
@@ -19017,8 +18801,19 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 					RelPos:   tag,
 					ColPos:   int32(i),
 					TableID:  node.TableDef.TblId,
-					Metadata: snapshotSourceColumnMetadata(col),
+					Metadata: meta,
 				},
+			}
+			// A single source need not be a catalog field. Record eligibility
+			// here so aliases retain it without changing schema or CTAS lineage.
+			catalogColumn := node.NodeType == plan.Node_TABLE_SCAN
+			if node.NodeType == plan.Node_EXTERNAL_SCAN && node.TableDef.TableType == catalog.SystemExternalRel {
+				// The catalog index predates scan-only fields such as __mo_filepath.
+				pos, declared := node.TableDef.Name2ColIndex[col.Name]
+				catalogColumn = declared && pos == int32(i)
+			}
+			if !catalogColumn {
+				binding.outputColumnProvenance[i].DefaultFuncField = defaultFuncMissingDefault
 			}
 		}
 	} else {
@@ -19058,6 +18853,7 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
 		defaultVals = make([]string, colLength)
+		materialized := !isMergeableDerivedSubquery(node, subCtx)
 		for i, col := range headings {
 			if i < len(alias.Cols) {
 				cols[i] = string(alias.Cols[i])
@@ -19088,6 +18884,9 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 				outputColumnProvenance = make([]OutputColumnProvenance, colLength)
 			}
 			outputColumnProvenance[i] = subCtx.outputColumnProvenanceForProject(int32(i))
+			if materialized && outputColumnProvenance[i].DefaultFuncField == defaultFuncNoField {
+				outputColumnProvenance[i].DefaultFuncField = materializedDefaultFuncField(projects[i])
+			}
 			if id := outputColumnProvenance[i].IntegerPrecisionID; id != 0 && builder.integerPrecision != nil {
 				if subCtx.integerPrecision != nil && subCtx.integerPrecision != builder.integerPrecision {
 					id = builder.integerPrecision.importID(subCtx.integerPrecision.graph, id)
@@ -19907,12 +19706,10 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 	switch lit := exprLit.Lit.Value.(type) {
 	case *plan.Literal_Sval:
 		if tsExpr.Type == tree.ATTIMESTAMPTIME {
-			var ts time.Time
-			if ts, err = time.Parse("2006-01-02 15:04:05.999999999", lit.Sval); err != nil {
-				return
+			tsNano, parseErr := ParseTimeTravelTimestamp(lit.Sval, time.UTC)
+			if parseErr != nil {
+				return nil, moerr.NewInvalidArg(builder.GetContext(), "TIMESTAMP (default UTC, optional Z or ±HH:MM): "+parseErr.Error(), lit.Sval)
 			}
-
-			tsNano := ts.UTC().UnixNano()
 			if err = builder.validateTimestampHint(tsNano, lit.Sval, true); err != nil {
 				return
 			}
@@ -19995,8 +19792,15 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 // Raw MO_TS and AS OF TIMESTAMP are also used by internal PITR and restore paths,
 // while only the TIMESTAMP hint has an existing catalog-snapshot requirement.
 func (builder *QueryBuilder) validateTimestampHint(ts int64, value any, requireCatalogSnapshot bool) error {
+	invalidTimestamp := func(message string) error {
+		if _, literal := value.(string); literal && requireCatalogSnapshot {
+			message = fmt.Sprintf("%s (interpreted as %s, default UTC, valid window [now - %s, now] or a matching snapshot)",
+				strings.TrimSpace(message), time.Unix(0, ts).UTC().Format(time.RFC3339Nano), options.DefaultGCTTL)
+		}
+		return moerr.NewInvalidArg(builder.GetContext(), message, value)
+	}
 	if ts <= 0 {
-		return moerr.NewInvalidArg(builder.GetContext(), "invalid timestamp value", value)
+		return invalidTimestamp("invalid timestamp value")
 	}
 
 	if !requireCatalogSnapshot {
@@ -20013,7 +19817,7 @@ func (builder *QueryBuilder) validateTimestampHint(ts int64, value any, requireC
 		return err
 	}
 	if !valid {
-		return moerr.NewInvalidArg(builder.GetContext(), "invalid timestamp value, no corresponding snapshot ", value)
+		return invalidTimestamp("invalid timestamp value, no corresponding snapshot ")
 	}
 	return nil
 }
@@ -20263,4 +20067,36 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	}
 
 	return targets, nil
+}
+
+func isMergeableDerivedSubquery(node *plan.Node, subCtx *BindContext) bool {
+	if node == nil || subCtx == nil || len(subCtx.bindings) == 0 {
+		return false
+	}
+	if len(subCtx.groups) > 0 || subCtx.isGroupingSet {
+		return false
+	}
+	if len(subCtx.aggregates) > 0 || subCtx.pendingAggregateQuery {
+		return false
+	}
+	if len(subCtx.windows) > 0 {
+		return false
+	}
+	if subCtx.isDistinct || subCtx.hasLimitOrOffset || subCtx.hasHaving {
+		return false
+	}
+	if node.Limit != nil || node.Offset != nil || node.RankOption != nil {
+		return false
+	}
+	if subCtx.sinkTag > 0 || subCtx.cteState.recScanNodeId > 0 || subCtx.cteState.recursiveRefQueryBlock != nil {
+		return false
+	}
+	switch node.NodeType {
+	case plan.Node_UNION, plan.Node_UNION_ALL,
+		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
+		plan.Node_MINUS, plan.Node_MINUS_ALL,
+		plan.Node_RECURSIVE_SCAN, plan.Node_SINK_SCAN, plan.Node_VALUE_SCAN:
+		return false
+	}
+	return true
 }

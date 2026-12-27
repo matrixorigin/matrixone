@@ -163,11 +163,15 @@ type decompressReader struct {
 // plain files only; decompressed streams must end cleanly on io.EOF.
 func (d *decompressReader) Read(p []byte) (int, error) {
 	n, err := d.Reader.Read(p)
+	return n, compressedReadError(err)
+}
+
+func compressedReadError(err error) error {
 	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return n, moerr.NewInvalidInputNoCtx(
+		return moerr.NewInvalidInputNoCtx(
 			"the compressed stream is truncated or corrupted (unexpected end of stream)")
 	}
-	return n, err
+	return err
 }
 
 func (d *decompressReader) Close() error {

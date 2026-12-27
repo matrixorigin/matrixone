@@ -16,6 +16,7 @@ package idxcron
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -538,6 +539,7 @@ func (e *IndexUpdateTaskExecutor) run(ctx context.Context) (err error) {
 	}
 	logutil.Infof("[idxcron] tick: %d index-update task(s) to evaluate", len(tasks))
 
+	var statusErrors []error
 	// do the maintenance such as ivfflat re-index, fulltext batch_delete
 	for _, t := range tasks {
 		var (
@@ -568,15 +570,20 @@ func (e *IndexUpdateTaskExecutor) run(ctx context.Context) (err error) {
 			continue
 		}
 
-		runTxnWithSqlContext(ctx, e.txnEngine, e.cnTxnClient, e.cnUUID,
+		saveErr := runTxnWithSqlContext(ctx, e.txnEngine, e.cnTxnClient, e.cnUUID,
 			catalog.System_Account, 5*time.Minute, nil, nil,
 			func(sqlproc *sqlexec.SqlProcess, data any) error {
 
 				return t.saveStatus(sqlproc, updated, reason, err2)
 			})
+		if saveErr != nil {
+			// A failed status write must not suppress independent sibling tasks.
+			statusErrors = append(statusErrors, errors.Join(saveErr,
+				moerr.NewInternalErrorf(ctx, "failed to save status for table %d index %q", t.TableId, t.IndexName)))
+		}
 	}
 
-	return nil
+	return errors.Join(statusErrors...)
 }
 
 // IndexUpdateTaskCronExpr — how often the executor ticks. Default hourly; a dev/test

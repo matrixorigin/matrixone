@@ -95,13 +95,7 @@ func TestGuardConstraintByEligibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, constraintOK, unguarded)
 
-	eligible := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 3,
-			ColPos: 7,
-		}},
-	}
+	eligible := GetColExpr(planpb.Type{Id: int32(types.T_bool), NotNullable: true}, 3, 7)
 	guarded, err := guardConstraintByEligibility(ctx, constraintOK, eligible)
 	require.NoError(t, err)
 	orFn := guarded.GetF()

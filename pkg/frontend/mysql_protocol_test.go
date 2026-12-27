@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -81,6 +82,132 @@ func newObservedProtocolSession() (*Session, *observer.ObservedLogs) {
 	return ses, logs
 }
 
+func TestMysqlProtocolReceiveExtraInfoFragmentedGreeting(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	info := proxy.ExtraInfo{ConnectionID: 99, Salt: []byte("12345678901234567890")}
+	wire, err := info.Encode()
+	require.NoError(t, err)
+	require.NoError(t, client.SetWriteDeadline(time.Now().Add(3*time.Second)))
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Write(wire[:1])
+		if err == nil {
+			time.Sleep(defaultSaltReadTimeout + 50*time.Millisecond)
+			_, err = client.Write(wire[1:])
+		}
+		done <- err
+	}()
+	conn := &Conn{conn: server}
+	ses, _ := newObservedProtocolSession()
+	proto := &MysqlProtocolImpl{
+		ctx: context.Background(), ses: ses, tcpConn: conn, connectionID: 42,
+		io: gIO, SV: &config.FrontendParameters{},
+	}
+	require.NoError(t, proto.receiveExtraInfo(conn))
+	require.Equal(t, info.ConnectionID, proto.connectionID)
+	require.NoError(t, <-done)
+	require.True(t, ses.fromProxy)
+	require.Equal(t, info.Salt, proto.GetSalt())
+	greeting, err := proto.makeHandshakeV10Payload()
+	require.NoError(t, err)
+	end := bytes.IndexByte(greeting[1:], 0)
+	require.GreaterOrEqual(t, end, 0)
+	require.Equal(t, info.ConnectionID, binary.LittleEndian.Uint32(greeting[end+2:]))
+}
+
+func TestMysqlProtocolReceiveExtraInfoLateFirstByte(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rm := &RoutineManager{clients: make(map[*Conn]*Routine), routinesByConnID: make(map[uint32]*Routine)}
+		open := func(peer string) (net.Conn, *Conn, *MysqlProtocolImpl) {
+			client, server := net.Pipe()
+			t.Cleanup(func() {
+				client.Close()
+				server.Close()
+			})
+			conn := &Conn{conn: server, remoteAddr: peer}
+			ses, _ := newObservedProtocolSession()
+			ses.setRoutineManager(rm)
+			proto := &MysqlProtocolImpl{
+				ctx: context.Background(), ses: ses, tcpConn: conn, connectionID: 42,
+				salt: []byte("01234567890123456789"), io: gIO, SV: &config.FrontendParameters{},
+			}
+			return client, conn, proto
+		}
+		connect := func(peer string, delay time.Duration, id uint32) *Conn {
+			client, conn, proto := open(peer)
+			info := proxy.ExtraInfo{ConnectionID: id, Salt: []byte("12345678901234567890")}
+			wire, err := info.Encode()
+			require.NoError(t, err)
+			// If the CN falls back early, don't leave the delayed writer blocked.
+			require.NoError(t, client.SetWriteDeadline(time.Now().Add(time.Second)))
+			done := make(chan error, 1)
+			go func() {
+				time.Sleep(delay)
+				_, err := client.Write(wire)
+				done <- err
+			}()
+			readErr := proto.receiveExtraInfo(conn)
+			writeErr := <-done
+			require.NoError(t, readErr)
+			greeting, err := proto.makeHandshakeV10Payload()
+			require.NoError(t, err)
+			end := bytes.IndexByte(greeting[1:], 0)
+			require.GreaterOrEqual(t, end, 0)
+			require.Equal(t, id, binary.LittleEndian.Uint32(greeting[end+2:]))
+			require.NoError(t, writeErr)
+			require.True(t, proto.ses.fromProxy)
+			require.Equal(t, info.Salt, proto.GetSalt())
+			rt := NewRoutine(context.Background(), proto, proto.SV)
+			t.Cleanup(rt.releaseRoutineCtx)
+			rt.setSession(proto.ses)
+			rm.setRoutine(conn, id, rt)
+			return conn
+		}
+		direct := func(peer string, wait time.Duration) {
+			_, conn, proto := open(peer)
+			start := time.Now()
+			require.NoError(t, proto.receiveExtraInfo(conn))
+			require.Equal(t, wait, time.Since(start))
+			require.False(t, proto.ses.fromProxy)
+			require.Equal(t, uint32(42), proto.ConnectionID())
+			require.Equal(t, []byte("01234567890123456789"), proto.GetSalt())
+		}
+
+		direct("192.0.2.10:50000", defaultSaltReadTimeout)
+		first := connect("192.0.2.10:50001", 0, 98)
+		second := connect("[::ffff:192.0.2.10]:50002", defaultSaltReadTimeout+50*time.Millisecond, 99)
+		rm.deleteRoutine(first)
+		direct("/tmp/mysql.sock", defaultSaltReadTimeout)
+		direct("192.0.2.11:50003", defaultSaltReadTimeout)
+		direct("192.0.2.10:50004", 500*time.Millisecond)
+		// The same address on another CN has no history.
+		other := &RoutineManager{}
+		require.Equal(t, defaultSaltReadTimeout, other.proxyProbeTimeout(second.proxyPeer))
+		rm.deleteRoutine(second)
+		direct("192.0.2.10:50005", defaultSaltReadTimeout)
+		require.Empty(t, rm.proxyPeers)
+	})
+}
+
+func TestMysqlProtocolReceiveExtraInfoStalledFrame(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Write([]byte{1})
+		done <- err
+	}()
+	ses, _ := newObservedProtocolSession()
+	proto := &MysqlProtocolImpl{ctx: context.Background(), ses: ses}
+	err := proto.receiveExtraInfo(&Conn{conn: server})
+	require.Error(t, err)
+	require.NoError(t, <-done)
+	require.False(t, ses.fromProxy)
+}
+
 func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 	t.Run("timeout is debug", func(t *testing.T) {
 		clientConn, serverConn := net.Pipe()
@@ -92,7 +219,7 @@ func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 			ctx: context.Background(),
 			ses: ses,
 		}
-		proto.receiveExtraInfo(&Conn{conn: serverConn})
+		require.NoError(t, proto.receiveExtraInfo(&Conn{conn: serverConn}))
 
 		entries := logs.FilterMessage("cannot get salt, maybe not use proxy").All()
 		require.Len(t, entries, 1)
@@ -126,7 +253,7 @@ func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 			ctx: context.Background(),
 			ses: ses,
 		}
-		proto.receiveExtraInfo(&Conn{conn: serverConn})
+		require.Error(t, proto.receiveExtraInfo(&Conn{conn: serverConn}))
 		require.NoError(t, <-writeErr)
 
 		entries := logs.FilterMessage("failed to get extra info").All()
@@ -156,7 +283,7 @@ func TestMysqlProtocolReceiveExtraInfoSaltValidation(t *testing.T) {
 				wire, err = tc.info.Encode()
 				require.NoError(t, err)
 			}
-			conn := &Conn{conn: &testConn{data: wire}}
+			conn := &Conn{conn: &testConn{data: wire}, remoteAddr: "192.0.2.11:50006"}
 			ses, logs := newObservedProtocolSession()
 			proto := &MysqlProtocolImpl{
 				ctx:          context.Background(),
@@ -168,13 +295,16 @@ func TestMysqlProtocolReceiveExtraInfoSaltValidation(t *testing.T) {
 				SV:           &config.FrontendParameters{},
 			}
 
-			proto.receiveExtraInfo(conn)
+			err := proto.receiveExtraInfo(conn)
+			require.Equal(t, tc.validSalt, conn.proxyPeer.IsValid())
 			if tc.validSalt {
+				require.NoError(t, err)
 				require.Equal(t, tc.info.Salt, proto.GetSalt())
 				require.Equal(t, tc.info.ConnectionID, proto.connectionID)
 				require.True(t, ses.fromProxy)
 				require.Equal(t, ConnTypeInternal, ses.connType)
 			} else {
+				require.Error(t, err)
 				require.Equal(t, originalSalt, proto.GetSalt())
 				require.Equal(t, uint32(42), proto.connectionID)
 				require.False(t, ses.fromProxy)
@@ -290,8 +420,7 @@ func stubEmptyRewriteRuleCache(t *testing.T) {
 	t.Helper()
 	previous := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.beforeExec = func(sql string) {
 			if strings.HasPrefix(sql, "select role_id, rule_name, `rule` from") {
 				bh.sql2result[sql] = newMrsForRewriteRules(nil)
@@ -358,35 +487,11 @@ func TestMysqlClientProtocol_Handshake(t *testing.T) {
 }
 
 func newMrsForConnectionId(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("connection_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows, resultColumn("connection_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForSleep(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("sleep")
-	col1.SetColumnType(defines.MYSQL_TYPE_TINY)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows, resultColumn("sleep", defines.MYSQL_TYPE_TINY))
 }
 
 func TestKill(t *testing.T) {
@@ -3830,9 +3935,7 @@ func TestMysqlProtocolWriteUsesLogicalBatchRowCount(t *testing.T) {
 			proto.ses = ses
 			mrs := &MysqlResultSet{}
 			for _, name := range []string{"projection_value", "total"} {
-				column := &MysqlColumn{}
-				column.SetName(name)
-				column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				column := resultColumn(name, defines.MYSQL_TYPE_LONGLONG)
 				mrs.AddColumn(column)
 			}
 			ses.SetMysqlResultSet(mrs)
@@ -3905,9 +4008,7 @@ func TestDatetimeExactSecondWireRowsKeepDeclaredScale(t *testing.T) {
 			proto.ses = ses
 
 			mrs := &MysqlResultSet{}
-			column := &MysqlColumn{}
-			column.SetName("dt6")
-			column.SetColumnType(defines.MYSQL_TYPE_DATETIME)
+			column := resultColumn("dt6", defines.MYSQL_TYPE_DATETIME)
 			column.SetDecimal(6)
 			mrs.AddColumn(column)
 
@@ -3951,9 +4052,7 @@ func TestMysqlProtocolWriteSendsLogicalConstNullRow(t *testing.T) {
 	ses.SetCmd(COM_QUERY)
 	proto.ses = ses
 	mrs := &MysqlResultSet{}
-	column := &MysqlColumn{}
-	column.SetName("null_input")
-	column.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	column := resultColumn("null_input", defines.MYSQL_TYPE_VARCHAR)
 	mrs.AddColumn(column)
 	ses.SetMysqlResultSet(mrs)
 
@@ -4721,11 +4820,7 @@ func (fp *testMysqlWriter) MakeColumnDefData(ctx context.Context, columns []*pla
 func newMrsForDate() *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("a")
-	col1.SetColumnType(defines.MYSQL_TYPE_DATE)
-
-	mrs.AddColumn(col1)
+	mrs.AddColumn(resultColumn("a", defines.MYSQL_TYPE_DATE))
 
 	dt, _ := types.ParseDateCast("2024-12-18")
 	rows := [][]any{
@@ -4766,17 +4861,11 @@ func Test_appendResultSetDate(t *testing.T) {
 func newMrsForBinary() *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("a")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col1 := resultColumn("a", defines.MYSQL_TYPE_VARCHAR)
 
-	col2 := &MysqlColumn{}
-	col2.SetName("b")
-	col2.SetColumnType(defines.MYSQL_TYPE_STRING)
+	col2 := resultColumn("b", defines.MYSQL_TYPE_STRING)
 
-	col3 := &MysqlColumn{}
-	col3.SetName("c")
-	col3.SetColumnType(defines.MYSQL_TYPE_JSON)
+	col3 := resultColumn("c", defines.MYSQL_TYPE_JSON)
 
 	mrs.AddColumn(col1)
 	mrs.AddColumn(col2)
@@ -4798,11 +4887,7 @@ func newMrsForBinary() *MysqlResultSet {
 func newMrsForBinary2() *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col3 := &MysqlColumn{}
-	col3.SetName("c")
-	col3.SetColumnType(defines.MYSQL_TYPE_JSON)
-
-	mrs.AddColumn(col3)
+	mrs.AddColumn(resultColumn("c", defines.MYSQL_TYPE_JSON))
 
 	c3, _ := bytejson.CreateByteJSON("c1")
 

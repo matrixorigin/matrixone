@@ -165,6 +165,7 @@ class _Measurement:
             committed,
         )
         token = _observing.set(True)
+        measurement_token = _current.set(None)
         try:
             returned = self.observer(emitted)
             if inspect.iscoroutine(returned):
@@ -172,6 +173,7 @@ class _Measurement:
         except BaseException:
             pass  # Observation cannot change database outcome or error precedence.
         finally:
+            _current.reset(measurement_token)
             _observing.reset(token)
 
 

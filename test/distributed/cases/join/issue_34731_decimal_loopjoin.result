@@ -1,0 +1,82 @@
+drop database if exists issue_34731_decimal_loopjoin;
+create database issue_34731_decimal_loopjoin;
+use issue_34731_decimal_loopjoin;
+create table a (id int primary key, decv decimal(10,2));
+create table b (id int primary key, decv decimal(10,2), v int);
+insert into a values (1,10.00),(2,20.00),(3,30.00);
+insert into b values (1,10.00,10),(2,11.00,20),(3,20.00,30),(4,21.00,40),(5,30.00,15),(6,31.00,25);
+select a.id, (select sum(b.v) from b where b.decv >= a.decv - 1.25 and b.decv <= a.decv + 2.50) as s from a order by a.id;
+➤ id[4,32,0]  ¦  s[3,32,0]  𝄀
+1  ¦  30  𝄀
+2  ¦  70  𝄀
+3  ¦  40
+select a.id, (select sum(b.v) from b where b.decv >= a.decv - 1.25 and b.decv <= a.decv + 2.50) as s from a order by a.id;
+➤ id[4,32,0]  ¦  s[3,32,0]  𝄀
+1  ¦  30  𝄀
+2  ¦  70  𝄀
+3  ¦  40
+select sum(v) as s_30 from b where decv >= 8.75 and decv <= 12.50;
+➤ s_30[3,32,0]  𝄀
+30
+select sum(v) as s_70 from b where decv >= 18.75 and decv <= 22.50;
+➤ s_70[3,32,0]  𝄀
+70
+select sum(v) as s_40 from b where decv >= 28.75 and decv <= 32.50;
+➤ s_40[3,32,0]  𝄀
+40
+select a.id as a_id, b.id as b_id from a join b on b.decv >= a.decv - 1.25 and b.decv <= a.decv + 2.50 order by a.id, b.id;
+➤ a_id[4,32,0]  ¦  b_id[4,32,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+2  ¦  3  𝄀
+2  ¦  4  𝄀
+3  ¦  5  𝄀
+3  ¦  6
+select count(*) as pairs from a join b on b.decv >= a.decv - 1.25 and b.decv <= a.decv + 2.50;
+➤ pairs[-5,64,0]  𝄀
+6
+select a.id, (select sum(b.v) from b where b.v > 10 and b.decv >= a.decv - 1.25 and b.decv <= a.decv + 2.50) as s from a order by a.id;
+➤ id[4,32,0]  ¦  s[3,32,0]  𝄀
+1  ¦  20  𝄀
+2  ¦  70  𝄀
+3  ¦  40
+select id, decv + 1.25 as plus_same, decv - 1.25 as minus_same from a order by id;
+➤ id[4,32,0]  ¦  plus_same[3,18,2]  ¦  minus_same[3,18,2]  𝄀
+1  ¦  11.25  ¦  8.75  𝄀
+2  ¦  21.25  ¦  18.75  𝄀
+3  ¦  31.25  ¦  28.75
+select id, decv + cast(1.2 as decimal(10,1)) as plus_mixed, decv - cast(1.2 as decimal(10,1)) as minus_mixed from a order by id;
+➤ id[4,32,0]  ¦  plus_mixed[3,18,2]  ¦  minus_mixed[3,18,2]  𝄀
+1  ¦  11.20  ¦  8.80  𝄀
+2  ¦  21.20  ¦  18.80  𝄀
+3  ¦  31.20  ¦  28.80
+insert into a values (4,null);
+select a.id, (select sum(b.v) from b where b.decv >= a.decv - 1.25 and b.decv <= a.decv + 2.50) as s from a where id = 4;
+➤ id[4,32,0]  ¦  s[3,32,0]  𝄀
+4  ¦  null
+create table a_single (id int primary key, decv decimal(10,2));
+insert into a_single values (1,10.00);
+select a_single.id, (select sum(b.v) from b where b.decv >= a_single.decv - 1.25 and b.decv <= a_single.decv + 2.50) as s from a_single;
+➤ id[4,32,0]  ¦  s[3,32,0]  𝄀
+1  ¦  30
+create table a_empty (id int primary key, decv decimal(10,2));
+select a_empty.id, (select sum(b.v) from b where b.decv >= a_empty.decv - 1.25 and b.decv <= a_empty.decv + 2.50) as s from a_empty;
+➤ id[4,32,0]  ¦  s[3,32,0]
+select count(*) as empty_pairs from a_empty join b on b.decv >= a_empty.decv - 1.25 and b.decv <= a_empty.decv + 2.50;
+➤ empty_pairs[-5,64,0]  𝄀
+0
+select id, decv from a order by id;
+➤ id[4,32,0]  ¦  decv[3,10,2]  𝄀
+1  ¦  10.00  𝄀
+2  ¦  20.00  𝄀
+3  ¦  30.00  𝄀
+4  ¦  null
+select id, decv, v from b order by id;
+➤ id[4,32,0]  ¦  decv[3,10,2]  ¦  v[4,32,0]  𝄀
+1  ¦  10.00  ¦  10  𝄀
+2  ¦  11.00  ¦  20  𝄀
+3  ¦  20.00  ¦  30  𝄀
+4  ¦  21.00  ¦  40  𝄀
+5  ¦  30.00  ¦  15  𝄀
+6  ¦  31.00  ¦  25
+drop database issue_34731_decimal_loopjoin;

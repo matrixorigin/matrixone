@@ -102,6 +102,11 @@ func ConstructCNTombstoneObjectsTransferFlow(
 	var logs []zap.Field
 
 	newDataObjects, deletedObjects := state.CollectObjectsBetween(start, end)
+	if len(newDataObjects) == 0 && len(deletedObjects) == 0 {
+		// Every table with tombstone objects gets here each time a transaction
+		// advances its snapshot, and mostly nothing changed: nothing to log.
+		return nil, nil, nil
+	}
 
 	logs = append(logs,
 		zap.Int("newDataObjects", len(newDataObjects)),

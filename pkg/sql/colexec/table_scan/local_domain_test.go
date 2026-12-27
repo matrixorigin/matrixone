@@ -17,6 +17,7 @@ package table_scan
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -267,6 +268,36 @@ func TestLocalDomainScanSourceAndProbe(t *testing.T) {
 	}
 }
 
+// endScan flushes this producer before releaseLocalDomains records stats.
+// Leave another source outstanding so completion does no domain-wide work.
+func TestScanReportsBufferedFlush(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetMessageBoard(message.NewMessageBoard())
+	domain, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 2, 1, 1e6)
+	require.NotNil(t, domain)
+	t.Cleanup(domain.Close)
+	scan := &TableScan{Attrs: []string{"key"}, Types: []plan.Type{{Id: int32(types.T_int64)}}}
+	scan.resetAnalyzer()
+	scan.SetMaxParallel(2)
+	scan.LocalDomainBuilds = []runtimefilter.LocalDomainBinding{{Domain: domain, Column: "key"}}
+	require.NoError(t, scan.prepareLocalDomains(proc))
+	require.Len(t, scan.ctr.domainSources, 1)
+	bat := batch.NewWithSize(1)
+	t.Cleanup(func() { bat.Clean(proc.Mp()) })
+	bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp())
+	bat.SetRowCount(2)
+	scan.ctr.buf = bat
+	require.NoError(t, scan.applyLocalDomains(proc))
+	add := scan.ctr.domainSources[0].elapsed
+	_, before, _ := domain.Stats()
+	scan.endScan(nil)
+	scan.releaseLocalDomains()
+	_, after, _ := domain.Stats()
+	stats := scan.OpAnalyzer.GetOpStats().ExtraStats
+	require.Equal(t, int64(2), stats["RuntimeDomainBuildRows"])
+	require.Equal(t, int64(add+after-before), stats["RuntimeDomainBuildElapsedNs"])
+}
+
 func TestLocalDomainProbeConstantAndShape(t *testing.T) {
 	for _, name := range []string{"constant", "full constant", "constant NULL", "full constant NULL", "wrong type", "short flat vector"} {
 		t.Run(name, func(t *testing.T) {
@@ -305,7 +336,7 @@ func TestLocalDomainProbeConstantAndShape(t *testing.T) {
 			bat.SetRowCount(3)
 			t.Cleanup(func() { bat.Clean(proc.Mp()) })
 			scan := &TableScan{ctr: container{buf: bat, domainRows: make([]int64, 0, 3),
-				domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, mask: make([]uint8, 3)}}}}
+				domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, probe: domain.NewProbe(bloom), mask: make([]uint8, 3)}}}}
 			require.NoError(t, scan.applyLocalDomains(proc))
 			if name == "constant NULL" || name == "full constant NULL" {
 				require.Zero(t, bat.RowCount())
@@ -346,7 +377,7 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 				source.Complete(false)
 				bloom, _, err := domain.Wait(proc.Ctx)
 				require.NoError(t, err)
-				probe := localDomainProbeState{domain: domain, bloom: bloom, mask: make([]uint8, 4), tested: runtimefilter.LocalDomainBatchRows - 4}
+				probe := localDomainProbeState{domain: domain, bloom: bloom, probe: domain.NewProbe(bloom), mask: make([]uint8, 4), tested: runtimefilter.LocalDomainBatchRows - 4}
 				rejected := int64(0)
 				for row := range 4 {
 					// Scalar membership is the independent mask-consumer oracle;
@@ -413,7 +444,7 @@ func BenchmarkLocalDomainMaskConsumer(b *testing.B) {
 				require.NoError(b, vector.AppendFixed(input.Vecs[0], int32(row%4), nullable && row%7 == 0, proc.Mp()))
 			}
 			input.SetRowCount(rows)
-			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, rows), domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, mask: make([]uint8, rows)}}}}
+			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, rows), domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, probe: domain.NewProbe(bloom), mask: make([]uint8, rows)}}}}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
@@ -587,4 +618,10 @@ func TestLocalDomainFallbackTakesOverWhenPreferredStopsFiltering(t *testing.T) {
 	require.EqualValues(t, 2*rows, fallback.tested)
 	require.EqualValues(t, rows, preferred.tested)
 	require.EqualValues(t, 2*rows, preferred.bypassed)
+}
+
+// What a scan worker allocates per domain beside its mask and row list, with
+// its slot in the domain's list of probes, fits the 256 bytes reserved for it.
+func TestLocalDomainProbeStateFitsItsReservation(t *testing.T) {
+	require.LessOrEqual(t, reflect.TypeFor[localDomainProbeState]().Size()+reflect.TypeFor[runtimefilter.LocalDomainProbe]().Size()+8, uintptr(256))
 }

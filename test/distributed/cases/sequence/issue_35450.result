@@ -1,0 +1,247 @@
+drop account if exists issue35450_acc;
+drop database if exists issue35450;
+drop database if exists issue35450_other;
+create database issue35450;
+use issue35450;
+create sequence s as bigint increment by 1 start with 1;
+select nextval('s');
+➤ nextval(s)[12,65535,0]  𝄀
+1
+use issue35450;
+select nextval('s');
+➤ nextval(s)[12,65535,0]  𝄀
+2
+select currval('s');
+➤ currval(s)[12,65535,0]  𝄀
+2
+select currval('s');
+➤ currval(s)[12,65535,0]  𝄀
+1
+alter sequence s increment by 2;
+select currval('s');
+➤ currval(s)[12,65535,0]  𝄀
+1
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+1
+select currval('s');
+➤ currval(s)[12,65535,0]  𝄀
+2
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+2
+select nextval('s');
+➤ nextval(s)[12,65535,0]  𝄀
+4
+select nextval('s');
+➤ nextval(s)[12,65535,0]  𝄀
+6
+use issue35450;
+select currval('s');
+internal error: Currvalue of s in current session is not initialized
+select lastval();
+internal error: Last value of current session is not initialized.
+select nextval('s');
+➤ nextval(s)[12,65535,0]  𝄀
+8
+select currval('s');
+➤ currval(s)[12,65535,0]  𝄀
+8
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+8
+select currval('s');
+➤ currval(s)[12,65535,0]  𝄀
+4
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+4
+select currval('s');
+➤ currval(s)[12,65535,0]  𝄀
+6
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+6
+create sequence s_reject as bigint increment by 1 start with 1;
+select nextval('s_reject');
+➤ nextval(s_reject)[12,65535,0]  𝄀
+1
+select nextval('s_reject');
+➤ nextval(s_reject)[12,65535,0]  𝄀
+2
+alter sequence s_reject increment by 0;
+invalid input: Incr value for sequence must not be 0
+select currval('s_reject');
+➤ currval(s_reject)[12,65535,0]  𝄀
+1
+select currval('s_reject');
+➤ currval(s_reject)[12,65535,0]  𝄀
+2
+select nextval('s_reject');
+➤ nextval(s_reject)[12,65535,0]  𝄀
+3
+select nextval('s_reject');
+➤ nextval(s_reject)[12,65535,0]  𝄀
+4
+create sequence s_rollback as bigint increment by 1 start with 1;
+select nextval('s_rollback');
+➤ nextval(s_rollback)[12,65535,0]  𝄀
+1
+set autocommit=0;
+alter sequence s_rollback increment by 2;
+select currval('s_rollback');
+➤ currval(s_rollback)[12,65535,0]  𝄀
+1
+rollback;
+set autocommit=1;
+select currval('s_rollback');
+➤ currval(s_rollback)[12,65535,0]  𝄀
+1
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+1
+select nextval('s_rollback');
+➤ nextval(s_rollback)[12,65535,0]  𝄀
+2
+select currval('s_rollback');
+➤ currval(s_rollback)[12,65535,0]  𝄀
+2
+create sequence s_prepared as bigint increment by 1 start with 1;
+create table t_prepared(id bigint primary key default nextval('s_prepared'), v int);
+prepare next_prepared from 'select nextval(''s_prepared'')';
+prepare curr_prepared from 'select currval(''s_prepared'')';
+prepare insert_prepared from 'insert into t_prepared(v) values (10)';
+execute next_prepared;
+➤ nextval(s_prepared)[12,65535,0]  𝄀
+1
+execute insert_prepared;
+execute curr_prepared;
+➤ currval(s_prepared)[12,65535,0]  𝄀
+2
+alter sequence s_prepared increment by 2;
+execute next_prepared;
+➤ nextval(s_prepared)[12,65535,0]  𝄀
+4
+execute curr_prepared;
+➤ currval(s_prepared)[12,65535,0]  𝄀
+4
+execute insert_prepared;
+execute curr_prepared;
+➤ currval(s_prepared)[12,65535,0]  𝄀
+6
+select id,v from t_prepared order by id;
+➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀
+2  ¦  10  𝄀
+6  ¦  10
+deallocate prepare next_prepared;
+deallocate prepare curr_prepared;
+deallocate prepare insert_prepared;
+create sequence s_recreate as bigint increment by 1 start with 1;
+select nextval('s_recreate');
+➤ nextval(s_recreate)[12,65535,0]  𝄀
+1
+select nextval('s_recreate');
+➤ nextval(s_recreate)[12,65535,0]  𝄀
+2
+drop sequence s_recreate;
+create sequence s_recreate as bigint increment by 1 start with 100;
+select currval('s_recreate');
+internal error: Currvalue of s_recreate in current session is not initialized
+select currval('s_recreate');
+internal error: Currvalue of s_recreate in current session is not initialized
+select nextval('s_recreate');
+➤ nextval(s_recreate)[12,65535,0]  𝄀
+100
+select nextval('s_recreate');
+➤ nextval(s_recreate)[12,65535,0]  𝄀
+101
+select currval('s_recreate');
+➤ currval(s_recreate)[12,65535,0]  𝄀
+101
+select currval('s_recreate');
+➤ currval(s_recreate)[12,65535,0]  𝄀
+100
+create sequence s_isolated as bigint increment by 1 start with 1;
+select nextval('s_isolated');
+➤ nextval(s_isolated)[12,65535,0]  𝄀
+1
+create database issue35450_other;
+use issue35450_other;
+create sequence s_isolated as bigint increment by 1 start with 10;
+select nextval('s_isolated');
+➤ nextval(s_isolated)[12,65535,0]  𝄀
+10
+use issue35450;
+alter sequence s_isolated increment by 2;
+select currval('s_isolated');
+➤ currval(s_isolated)[12,65535,0]  𝄀
+1
+use issue35450_other;
+select currval('s_isolated');
+➤ currval(s_isolated)[12,65535,0]  𝄀
+10
+select nextval('s_isolated');
+➤ nextval(s_isolated)[12,65535,0]  𝄀
+11
+use issue35450;
+select currval('s_isolated');
+➤ currval(s_isolated)[12,65535,0]  𝄀
+1
+select nextval('s_isolated');
+➤ nextval(s_isolated)[12,65535,0]  𝄀
+3
+create sequence s_type as smallint minvalue 1 maxvalue 32767 start with 32766 no cycle;
+select nextval('s_type');
+➤ nextval(s_type)[12,65535,0]  𝄀
+32766
+alter sequence s_type as bigint increment by 2 minvalue 1 maxvalue 40000;
+select currval('s_type');
+➤ currval(s_type)[12,65535,0]  𝄀
+32766
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+32766
+select nextval('s_type');
+➤ nextval(s_type)[12,65535,0]  𝄀
+32768
+select currval('s_type');
+➤ currval(s_type)[12,65535,0]  𝄀
+32768
+alter sequence s_type maxvalue 32768;
+select nextval('s_type');
+internal error: Reached maximum value of sequence s_type
+select currval('s_type');
+➤ currval(s_type)[12,65535,0]  𝄀
+32768
+select lastval();
+➤ lastval()[12,65535,0]  𝄀
+32768
+create sequence s_account as bigint increment by 1 start with 1;
+select nextval('s_account');
+➤ nextval(s_account)[12,65535,0]  𝄀
+1
+create account issue35450_acc admin_name='admin' identified by '111';
+create database issue35450;
+use issue35450;
+create sequence s_account as bigint increment by 1 start with 5;
+select nextval('s_account');
+➤ nextval(s_account)[12,65535,0]  𝄀
+5
+alter sequence s_account increment by 2;
+select currval('s_account');
+➤ currval(s_account)[12,65535,0]  𝄀
+1
+use issue35450;
+select currval('s_account');
+➤ currval(s_account)[12,65535,0]  𝄀
+5
+select nextval('s_account');
+➤ nextval(s_account)[12,65535,0]  𝄀
+6
+select nextval('s_account');
+➤ nextval(s_account)[12,65535,0]  𝄀
+3
+drop database issue35450;
+drop account issue35450_acc;
+drop database issue35450_other;
+drop database issue35450;

@@ -723,11 +723,11 @@ test_if_hit_elseif_first_elseif
 select user_name,authentication_string from mo_catalog.mo_user order by user_name asc;
 user_name    authentication_string
 test_account    *832EB84CB764129D05D498ED9CA7E5CE9B8F83EB
+drop snapshot snapshot1;
+drop snapshot snapshot2;
 drop account acc01;
 drop account acc02;
 drop account acc03;
-drop snapshot snapshot1;
-drop snapshot snapshot2;
 show snapshots;
 SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
 set global enable_privilege_cache = on;

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
 // SourceCommitTS returns the timestamp an async index watermark must cover for
@@ -162,4 +163,98 @@ func (t *combinedTxnTable) sourceCommitTS(
 		}
 	}
 	return maxTS, nil
+}
+
+// AlterCopyChangedKeys returns a complete set or no keys. Inspect one immutable
+// state: a flush between two snapshots could otherwise move a change from the
+// row scan into an object we already checked.
+func (tbl *txnTable) AlterCopyChangedKeys(ctx context.Context, from, to types.TS) ([]int64, error) {
+	if tbl.primarySeqnum < 0 || tbl.hasTransactionLocalWrites() || from.IsEmpty() || !from.LT(&to) ||
+		to != types.TimestampToTS(tbl.getTxn().op.SnapshotTS()) {
+		return nil, nil
+	}
+	state, err := tbl.getPartitionState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	start := state.GetStart()
+	if start.GT(&from) {
+		return nil, nil
+	}
+	keys, err := alterCopyReplayKeys(ctx, state.NewRawReplayRowsIter(), from, to)
+	if err != nil || len(keys) == 0 {
+		return nil, err
+	}
+	// Empty mustExceed disables the in-memory short circuit. Even one
+	// persisted change makes the replay key set insufficient.
+	proc := tbl.proc.Load()
+	if proc == nil {
+		return nil, nil
+	}
+	info, err := state.SourceCommitTSAt(ctx, to, proc.GetFileService(), proc.Mp(), types.TS{})
+	if err != nil {
+		return nil, err
+	}
+	info.InMemory = types.TS{}
+	persisted := info.Max()
+	if persisted.GT(&from) {
+		return nil, nil
+	}
+	return keys, nil
+}
+
+func (tbl *txnTableDelegate) AlterCopyChangedKeys(ctx context.Context, from, to types.TS) ([]int64, error) {
+	if tbl.combined.is || tbl.shard.is {
+		return nil, nil
+	}
+	return tbl.origin.AlterCopyChangedKeys(ctx, from, to)
+}
+
+// Both inserts and deletes carry the packed primary key even when replay
+// has already dropped the batch payload. Bound history traversal and SQL size.
+func alterCopyReplayKeys(ctx context.Context, rows logtailreplay.RowsIter, from, to types.TS) ([]int64, error) {
+	defer rows.Close()
+	const maxKeys = 256
+	seen := make(map[int64]struct{})
+	var keys []int64
+	for scanned := 0; rows.Next(); scanned++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if scanned >= 65536 {
+			return nil, nil
+		}
+		r := rows.Entry()
+		if r.Time.LE(&from) || r.Time.GT(&to) {
+			continue
+		}
+		if len(r.PrimaryIndexBytes) == 0 || len(r.PrimaryIndexBytes) > 10 {
+			return nil, nil
+		}
+		tuple, err := types.Unpack(r.PrimaryIndexBytes)
+		if err != nil || len(tuple) != 1 {
+			return nil, nil
+		}
+		var key int64
+		switch n := tuple[0].(type) {
+		case int8:
+			key = int64(n)
+		case int16:
+			key = int64(n)
+		case int32:
+			key = int64(n)
+		case int64:
+			key = n
+		default:
+			return nil, nil
+		}
+		if _, ok := seen[key]; !ok {
+			if len(keys) >= maxKeys {
+				return nil, nil
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
 }

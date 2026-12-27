@@ -582,37 +582,13 @@ class Session(SQLAlchemySession):
 
             Session: Self for chaining
         """
-        self.create_table(table_name, columns, **kwargs)
+        from sqlalchemy.schema import CreateTable
+        from .sqlalchemy_ext.table_builder import indexed_table
 
-        # Then create the indexes if provided
-        if indexes:
-            for index_def in indexes:
-                index_name = index_def.get('name')
-                column_name = index_def.get('column')
-                index_type = index_def.get('type', 'ivfflat')
-                params = index_def.get('params', {})
-
-                if index_type == 'ivfflat':
-                    lists = params.get('lists', 100)
-                    distance = params.get('distance', 'l2_distance')
-                    self.vector_ops.create_ivf(
-                        table_name, name=index_name, column=column_name, lists=lists, distance=distance
-                    )
-                elif index_type == 'hnsw':
-                    m = params.get('M', 16)
-                    ef_construction = params.get('ef_construction', 200)
-                    distance = params.get('distance', 'l2_distance')
-                    self.vector_ops.create_hnsw(
-                        table_name,
-                        name=index_name,
-                        column=column_name,
-                        m=m,
-                        ef_construction=ef_construction,
-                        distance=distance,
-                    )
-                else:
-                    raise ValueError(f"Unsupported index type: {index_type}")
-
+        table, statements = indexed_table(table_name, columns, indexes, **kwargs)
+        self.execute(CreateTable(table))
+        for sql in statements:
+            self.execute(sql)
         return self
 
     def create_table_orm(self, table_name: str, *columns, **kwargs) -> "Session":

@@ -654,7 +654,7 @@ def test_empty_mapped_json_file_is_not_missing(single_file_client, tmp_path):
 
 
 @pytest.mark.parametrize('mapping', ['local-hash', 'stage-percent'])
-def test_unrepresentable_native_filename_rejects_without_ddl(single_file_client, tmp_path, mapping):
+def test_reserved_filename_matches_native_file_access(single_file_client, tmp_path, mapping, record_property):
     from urllib.parse import quote
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -666,19 +666,37 @@ def test_unrepresentable_native_filename_rejects_without_ddl(single_file_client,
     shared = Path(os.environ['MO_SDK_EXPORT_LOCAL_DIR']) / (
         suffix + ('#' if mapping == 'local-hash' else '%') + '.parquet'
     )
-    shared.write_bytes(source.read_bytes())
+    # Different values distinguish reading the mapped file from a local fallback.
+    pq.write_table(pa.table({'id': [2]}), shared)
     stage = suffix + '_stage'
     remote = os.environ['MO_SDK_EXPORT_DIR'].rstrip('/')
-    if mapping == 'stage-percent':
-        client.stage.create(stage, 'file://' + remote + '/')
-    mapped = (
-        remote + '/' + shared.name
-        if mapping == 'local-hash'
-        else 'stage://' + stage + '/' + quote(shared.name, safe='/')
-    )
     try:
-        with pytest.raises((DBAPIError, DriverOperationalError)):
-            client.analytics.read_parquet(source, server_paths=[mapped])
+        if mapping == 'stage-percent':
+            client.stage.create(stage, 'file://' + remote + '/')
+            mapped = uri = 'stage://' + stage + '/' + quote(shared.name, safe='/')
+        else:
+            mapped = remote + '/' + shared.name
+            uri = 'file://' + quote(mapped, safe='/')
+
+        # The server's URI handling varies across releases. Probe the exact
+        # filename independently through the driver before checking the SDK.
+        try:
+            with client.get_sqlalchemy_engine().connect() as conn:
+                size = conn.exec_driver_sql(
+                    'SELECT length(load_file(CAST(%s AS DATALINK)))', (uri + '?offset=0&size=1',)
+                ).scalar_one()
+        except DBAPIError as native:
+            code = native.orig.args[0]
+            with pytest.raises((DBAPIError, DriverOperationalError)) as rejected:
+                client.analytics.read_parquet(source, server_paths=[mapped])
+            assert getattr(rejected.value, 'orig', rejected.value).args[0] == code
+            record_property('matrixone.feature.' + mapping, f'rejected-{code}')
+        else:
+            assert size == 1
+            with client.analytics.read_parquet(source, server_paths=[mapped]) as relation:
+                with relation.query() as stream:
+                    assert stream.to_arrow().to_pylist() == [{'id': 2}]
+            record_property('matrixone.feature.' + mapping, 'supported')
         assert not [r[0] for r in client.execute('SHOW TABLES').rows if r[0].startswith('mo_py_files_')]
         assert client.execute('SELECT 42').scalar() == 42
         assert client._engine.pool.checkedout() == 0

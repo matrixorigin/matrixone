@@ -65,48 +65,37 @@ func datetimeBound(t testing.TB, s string) *plan.Expr {
 	t.Helper()
 	d, err := types.ParseDatetime(s, 6)
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Datetimeval{Datetimeval: int64(d)},
-		}},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_datetime), Scale: 6},
+		&plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(d)}},
+	)
 }
 
 func timestampBound(t testing.TB, loc *time.Location, s string) *plan.Expr {
 	t.Helper()
 	ts, err := types.ParseTimestamp(loc, s, 6)
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_timestamp), Scale: 6},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Timestampval{Timestampval: int64(ts)},
-		}},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_timestamp), Scale: 6},
+		&plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: int64(ts)}},
+	)
 }
 
 func dateBound(t testing.TB, s string) *plan.Expr {
 	t.Helper()
 	d, err := types.ParseDateCast(s)
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_date)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Dateval{Dateval: int32(d)},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_date)}, &plan.Literal{Value: &plan.Literal_Dateval{Dateval: int32(d)}})
 }
 
 func timeBound(t testing.TB, s string) *plan.Expr {
 	t.Helper()
 	value, err := types.ParseTime(s, 6)
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_time), Scale: 6},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Timeval{Timeval: int64(value)},
-		}},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_time), Scale: 6},
+		&plan.Literal{Value: &plan.Literal_Timeval{Timeval: int64(value)}},
+	)
 }
 
 func yearBound(t testing.TB, year string) *plan.Expr {
@@ -115,24 +104,13 @@ func yearBound(t testing.TB, year string) *plan.Expr {
 	to := types.T_year.ToType()
 	cast, err := function.GetFunctionByName(context.Background(), "cast", []types.Type{from, to})
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_year)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: cast.GetEncodedOverloadID(), ObjName: "cast"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_varchar)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-						Value: &plan.Literal_Sval{Sval: year},
-					}},
-				},
-				{
-					Typ:  plan.Type{Id: int32(types.T_year)},
-					Expr: &plan.Expr_T{T: &plan.TargetType{}},
-				},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_year)}, &plan.ObjectRef{Obj: cast.GetEncodedOverloadID(), ObjName: "cast"}, []*plan.Expr{
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: year}}),
+		{
+			Typ:  plan.Type{Id: int32(types.T_year)},
+			Expr: &plan.Expr_T{T: &plan.TargetType{}},
+		},
+	})
 }
 
 func castTemporalBoundToDatetime(t testing.TB, expr *plan.Expr) *plan.Expr {
@@ -142,19 +120,13 @@ func castTemporalBoundToDatetime(t testing.TB, expr *plan.Expr) *plan.Expr {
 	to := types.T_datetime.ToTypeWithScale(6)
 	cast, err := function.GetFunctionByName(context.Background(), "cast", []types.Type{from, to})
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: cast.GetEncodedOverloadID(), ObjName: "cast"},
-			Args: []*plan.Expr{
-				expr,
-				{
-					Typ:  plan.Type{Id: int32(types.T_datetime), Scale: 6},
-					Expr: &plan.Expr_T{T: &plan.TargetType{}},
-				},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, &plan.ObjectRef{Obj: cast.GetEncodedOverloadID(), ObjName: "cast"}, []*plan.Expr{
+		expr,
+		{
+			Typ:  plan.Type{Id: int32(types.T_datetime), Scale: 6},
+			Expr: &plan.Expr_T{T: &plan.TargetType{}},
+		},
+	})
 }
 
 func preparedDatetimeBound(t testing.TB, pos int32) *plan.Expr {
@@ -163,22 +135,16 @@ func preparedDatetimeBound(t testing.TB, pos int32) *plan.Expr {
 	to := types.T_datetime.ToTypeWithScale(6)
 	cast, err := function.GetFunctionByName(context.Background(), "cast", []types.Type{from, to})
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: cast.GetEncodedOverloadID(), ObjName: "cast"},
-			Args: []*plan.Expr{
-				{
-					Typ:  plan.Type{Id: int32(types.T_text)},
-					Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: pos}},
-				},
-				{
-					Typ:  plan.Type{Id: int32(types.T_datetime), Scale: 6},
-					Expr: &plan.Expr_T{T: &plan.TargetType{}},
-				},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, &plan.ObjectRef{Obj: cast.GetEncodedOverloadID(), ObjName: "cast"}, []*plan.Expr{
+		{
+			Typ:  plan.Type{Id: int32(types.T_text)},
+			Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: pos}},
+		},
+		{
+			Typ:  plan.Type{Id: int32(types.T_datetime), Scale: 6},
+			Expr: &plan.Expr_T{T: &plan.TargetType{}},
+		},
+	})
 }
 
 // makePartInput builds a batch shaped (ts datetime, val int32, part int64).

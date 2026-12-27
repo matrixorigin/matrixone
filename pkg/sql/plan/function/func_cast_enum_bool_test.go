@@ -44,8 +44,8 @@ func TestCastEnumToBool(t *testing.T) {
 		NewFunctionTestInput(enumType, values, nulls),
 		NewFunctionTestInput(types.T_bool.ToType(), []bool{}, []bool{}),
 	}
-	tc := NewFunctionTestCase(proc, inputs,
-		NewFunctionTestResult(types.T_bool.ToType(), false, expected, nulls), NewCast)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewCast,
+		NewFunctionTestResult(types.T_bool.ToType(), false, expected, nulls),
+		inputs...,
+	)
 }

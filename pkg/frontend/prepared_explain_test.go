@@ -165,7 +165,7 @@ func installPreparedTableScanPlan(
 			},
 		},
 	}
-	prepareStmt.compile = compile.NewCompile(
+	prepareStmt.compiles.first = compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		ses.GetProc(), prepareStmt.PrepareStmt, false, nil, time.Now())
 }
