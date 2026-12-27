@@ -44,8 +44,7 @@ func TestIcebergAccountRestorePreflight(t *testing.T) {
 		{"target read failure", 42, true, nil, "", "target", "read failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			var rows [][]interface{}
 			for _, name := range tc.present {
 				rows = append(rows, []interface{}{name})
@@ -94,8 +93,7 @@ func TestIcebergPartialRestorePreflight(t *testing.T) {
 		{"malformed historical metadata", "/* MO_ICEBERG: broken */", "", "iceberg rel_createsql"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			var source, target [][]interface{}
 			if tc.source != "" {
 				source = [][]interface{}{{"orders", tc.source}}
@@ -120,8 +118,7 @@ func TestIcebergPartialRestoreDatabaseScopeAndFailures(t *testing.T) {
 	current := "select relname, rel_createsql from mo_catalog.mo_tables where account_id = 42 and reldatabase = 'db' and relkind = 'e'"
 	for _, fail := range []string{"", historical, current} {
 		t.Run(fmt.Sprintf("failure=%s", fail), func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[historical] = newMrsForRestoreStringRows([]string{"relname", "rel_createsql"}, nil)
 			bh.sql2result[current] = newMrsForRestoreStringRows([]string{"relname", "rel_createsql"}, nil)
 			if fail != "" {

@@ -414,7 +414,15 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	return
 }
 
-func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
+// Read only needs elapsed time. Using a common origin lets time.Since read
+// just the monotonic clock, including on hits that discard the start time.
+var localReadOrigin = time.Now()
+
+func (l *LocalFS) Read(ctx context.Context, vector *IOVector) error {
+	return readWithStreamCleanup(ctx, vector, l.readEntries)
+}
+
+func (l *LocalFS) readEntries(ctx context.Context, vector *IOVector) (err error) {
 	defer vector.releaseSourceRead()
 	defer func() { vector.diskSource = nil }()
 	// Cache updates are deferred below. Keep the merge generation active until
@@ -430,12 +438,12 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	// the memory cache serves whole on its first lookup, before any wait for
 	// another read's IO, is not IO: it is not timed, and not counted in the IO
 	// histograms.
-	stats := statistic.StatsInfoFromContext(ctx)
-	ioStart := time.Now()
+	ioStart := time.Since(localReadOrigin)
 	memoryHit, memoryLookups := false, 0
 	defer func() {
 		if !memoryHit {
-			stats.AddIOAccessTimeConsumption(time.Since(ioStart))
+			elapsed := time.Since(localReadOrigin) - ioStart
+			statistic.StatsInfoFromContext(ctx).AddIOAccessTimeConsumption(elapsed)
 		}
 	}()
 
@@ -443,13 +451,17 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 		return err
 	}
 
-	bytesCounter := new(atomic.Int64)
+	var bytesCounter *atomic.Int64
 	defer func() {
 		if memoryHit {
 			return
 		}
-		metric.LocalReadIOBytesHistogram.Observe(float64(bytesCounter.Load()))
-		metric.FSReadDurationGetContent.Observe(time.Since(ioStart).Seconds())
+		var bytesRead int64
+		if bytesCounter != nil {
+			bytesRead = bytesCounter.Load()
+		}
+		metric.LocalReadIOBytesHistogram.Observe(float64(bytesRead))
+		metric.FSReadDurationGetContent.Observe((time.Since(localReadOrigin) - ioStart).Seconds())
 	}()
 
 	if len(vector.Entries) == 0 {
@@ -580,6 +592,7 @@ read_disk_cache:
 	mayReadDiskCache := vector.Policy&SkipDiskCacheReads == 0
 	if mayReadMemoryCache || mayReadDiskCache {
 		// may read caches, merge
+		stats := statistic.StatsInfoFromContext(ctx)
 		startLock := time.Now()
 		mergeKey := vector.ioMergeKey()
 		done, generation := l.ioMerger.merge(mergeKey)
@@ -610,6 +623,7 @@ read_disk_cache:
 			localDiskReadBytes += entry.Size
 		}
 	}
+	bytesCounter = new(atomic.Int64)
 	err = l.read(ctx, vector, bytesCounter)
 	if err != nil {
 		return err
@@ -776,7 +790,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 					return err
 				}
 				entry.Data = data
-				entry.Size = int64(len(data))
+				entry.resolveReadToEnd(len(data))
 
 			} else {
 				if cap(entry.Data) < int(entry.Size) {

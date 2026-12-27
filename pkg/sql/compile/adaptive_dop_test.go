@@ -237,7 +237,8 @@ func TestAdaptiveScheduledWorkers(t *testing.T) {
 			require.Len(t, hive, tc.files)
 			require.Equal(t, c.cnList[0].Id, hive[0].Id)
 			require.Equal(t, tc.files, c.parquetLoadFileFanoutDOP(n, param))
-			checkAdaptiveByteRanges(t, c, n, tc.workers)
+			// Local LOAD readers also respect the explicit file fanout cap.
+			checkAdaptiveByteRanges(t, c, n, tc.files)
 			checkAdaptiveSeries(t, c, tc.workers)
 			if tc.name == "busy" {
 				// Re-materialize from uncapped input to catch a missing stage cap.

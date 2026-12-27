@@ -1,0 +1,160 @@
+drop database if exists exists_plain_group_witness;
+create database exists_plain_group_witness;
+use exists_plain_group_witness;
+create table r_8192(k bigint not null primary key, v bigint not null);
+insert into r_8192 select g.result, g.result from generate_series(1,8192) g;
+create table t_8192(k bigint not null primary key, v bigint not null, d bigint null);
+insert into t_8192 select g.result, g.result, case when mod(g.result,11)=0 then null else mod(g.result,257) end from generate_series(1,8192) g;
+explain select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 group by d);
+-- @regex("Group Key:", false)
+-- @regex("Limit: 1", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(q.k)  𝄀
+        ->  Join  𝄀
+              Join Type: SEMI  𝄀
+              Join Cond: true  𝄀
+              ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
+              ->  Project  𝄀
+                    ->  Table Scan on exists_plain_group_witness.t_8192  𝄀
+                          Limit: 1
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 group by d);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+8192  ¦  33558528
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+8192  ¦  33558528
+explain select count(*), sum(q.k) from r_8192 as q where exists (select 1 from t_8192 group by d, v);
+-- @regex("Group Key:", false)
+-- @regex("Limit: 1", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(q.k)  𝄀
+        ->  Join  𝄀
+              Join Type: SEMI  𝄀
+              Join Cond: true  𝄀
+              ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
+              ->  Project  𝄀
+                    ->  Table Scan on exists_plain_group_witness.t_8192  𝄀
+                          Limit: 1
+select count(*), sum(q.k) from r_8192 as q where exists (select 1 from t_8192 group by d, v);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+8192  ¦  33558528
+explain select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 where v > 8000 group by d);
+-- @regex("Group Key:", true)
+-- @regex("Limit: 1", false)
+-- @regex("Filter Cond:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(q.k)  𝄀
+        ->  Join  𝄀
+              Join Type: SEMI  𝄀
+              Join Cond: true  𝄀
+              ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
+                    ->  Table Scan on exists_plain_group_witness.t_8192  𝄀
+                          Filter Cond: (t_8192.v > 8000)  𝄀
+                          Block Filter Cond: (t_8192.v > 8000)
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 where v > 8000 group by d);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+8192  ¦  33558528
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 where v > 8192 group by d);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+0  ¦  null
+create table t_empty(k bigint not null primary key, d bigint null);
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_empty group by d);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+0  ¦  null
+select count(*), sum(q.k) from r_8192 as q where not exists (select d from t_empty group by d);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+8192  ¦  33558528
+create table t_null(k bigint not null primary key, d bigint null);
+insert into t_null select g.result, null from generate_series(1,100) g;
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_null group by d);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+8192  ¦  33558528
+explain select count(*), sum(q.k) from r_8192 as q where not exists (select d from t_8192 group by d);
+-- @regex("Group Key:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(q.k)  𝄀
+        ->  Join  𝄀
+              Join Type: ANTI  𝄀
+              Join Cond: true  𝄀
+              ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
+                    ->  Table Scan on exists_plain_group_witness.t_8192
+select count(*), sum(q.k) from r_8192 as q where not exists (select d from t_8192 group by d);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+0  ¦  null
+explain select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 group by d having d > 300);
+-- @regex("Group Key:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(q.k)  𝄀
+        ->  Join  𝄀
+              Join Type: SEMI  𝄀
+              Join Cond: true  𝄀
+              ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
+                    ->  Table Scan on exists_plain_group_witness.t_8192  𝄀
+                          Filter Cond: (t_8192.d > 300)  𝄀
+                          Block Filter Cond: (t_8192.d > 300)
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 group by d having d > 300);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+0  ¦  null
+explain select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 group by d with rollup);
+-- @regex("Group Key:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(q.k)  𝄀
+        ->  Join  𝄀
+              Join Type: SEMI  𝄀
+              Join Cond: true  𝄀
+              ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
+              ->  Union All  𝄀
+                    ->  Project  𝄀
+                          ->  Filter  𝄀
+                                Filter Cond: (count(*) > 0)  𝄀
+                                ->  Aggregate  𝄀
+                                      Group Key: t_8192.d  𝄀
+                                      Aggregate Functions: starcount(1)  𝄀
+                                      ->  Table Scan on exists_plain_group_witness.t_8192  𝄀
+                    ->  Project  𝄀
+                          ->  Filter  𝄀
+                                Filter Cond: (count(*) > 0)  𝄀
+                                ->  Aggregate  𝄀
+                                      Group Key: t_8192.d  𝄀
+                                      Aggregate Functions: starcount(1)  𝄀
+                                      ->  Table Scan on exists_plain_group_witness.t_8192
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_8192 group by d with rollup);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+8192  ¦  33558528
+select count(*), sum(q.k) from r_8192 as q where exists (select d from t_empty group by d with rollup);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+0  ¦  null
+explain select count(*) from r_8192 as q where exists (select 1 from t_8192 group by v + 9223372036854775807);
+-- @regex("Group Key:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1)  𝄀
+        ->  Join  𝄀
+              Join Type: SEMI  𝄀
+              Join Cond: true  𝄀
+              ->  Table Scan on exists_plain_group_witness.r_8192  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: (t_8192.v + 9223372036854775807)  𝄀
+                    ->  Table Scan on exists_plain_group_witness.t_8192
+select count(*) from r_8192 as q where exists (select 1 from t_8192 group by v + 9223372036854775807);
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+drop database exists_plain_group_witness;

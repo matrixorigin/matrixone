@@ -100,7 +100,9 @@ func transferTombstoneObjects(
 				ctx, start, end, tbl, txn, txn.proc.Mp(), fs); err != nil {
 				return err
 			} else if flow == nil {
-				logutil.Info("CN-TRANSFER-TOMBSTONE-OBJ", logs...)
+				if len(logs) > 0 {
+					logutil.Info("CN-TRANSFER-TOMBSTONE-OBJ", logs...)
+				}
 				return nil
 			}
 

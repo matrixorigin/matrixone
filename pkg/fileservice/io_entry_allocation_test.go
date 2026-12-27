@@ -296,3 +296,89 @@ func TestDiskCacheDownloadAllocationFailure(t *testing.T) {
 	download.mu.Unlock()
 	require.Zero(t, readers)
 }
+
+func TestIOEntryRawOutputAfterFailedBatch(t *testing.T) {
+	// The first disk hit owns a replacement buffer. The second read falls
+	// short after allocating its own. Neither may lose the raw destination.
+	a := &limitedReadAllocator{successes: 4}
+	ctx := context.WithValue(t.Context(), ioEntryAllocatorKey{}, a)
+	v := IOVector{Entries: []IOEntry{
+		{Size: 2, Data: []byte{}, ToCacheData: CacheOriginalData},
+		{Size: 2, Data: []byte("?"), ToCacheData: CacheOriginalData},
+	}}
+	defer v.Release()
+	read := func(index int, data string) error {
+		return v.Entries[index].readFrom(ctx, strings.NewReader(data), DefaultCacheDataAllocator())
+	}
+	require.NoError(t, read(0, "ab"))
+	require.ErrorIs(t, read(1, "c"), io.ErrUnexpectedEOF)
+	v.ReleaseReadResultOnError()
+	require.Equal(t, 2, a.releases)
+	require.Equal(t, []byte{}, v.Entries[0].Data)
+	require.Zero(t, cap(v.Entries[0].Data))
+	require.Equal(t, []byte("?"), v.Entries[1].Data)
+
+	for idx, want := range []string{"ef", "gh"} {
+		require.NoError(t, read(idx, want))
+		require.Equal(t, []byte(want), v.Entries[idx].Data)
+		require.Equal(t, []byte(want), v.Entries[idx].CachedData.Bytes())
+	}
+}
+
+// A retry can switch from a borrowed range to an allocated disk hit.
+// Only the value-only entry may be satisfied by the memory cache.
+func TestS3FSRawOutputAcrossCacheRetries(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+	}, CacheConfig{
+		MemoryCapacity: ptrTo[toml.ByteSize](1 << 20),
+		DiskPath:       ptrTo(t.TempDir()),
+		DiskCapacity:   ptrTo[toml.ByteSize](1 << 20),
+	}, nil, false, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.NoError(t, fs.Write(ctx, IOVector{
+		FilePath: "obj", Policy: SkipAllCache,
+		Entries: []IOEntry{{Size: 9, Data: []byte("abcdefghi")}},
+	}))
+	request := func() IOVector {
+		return IOVector{FilePath: "obj", Policy: SkipFullFilePreloads, Entries: []IOEntry{
+			{Size: 4, Data: make([]byte, 1), ToCacheData: CacheOriginalData},
+			{Offset: 4, Size: 4, ToCacheData: CacheOriginalData},
+		}}
+	}
+	v := request()
+	defer v.Release()
+	fault := errors.New("writer failed")
+	var calls int
+	v.Entries = append(v.Entries, IOEntry{Offset: 8, Size: 1, WriterForRead: writerFunc(func(p []byte) (int, error) {
+		calls++
+		if calls <= 2 {
+			return 0, fault
+		}
+		return len(p), nil
+	})})
+
+	require.ErrorIs(t, fs.Read(ctx, &v), fault)
+	require.Equal(t, []byte("abcd"), v.Entries[0].Data)
+	v.ReleaseReadResultOnError()
+	require.NotNil(t, v.Entries[0].Data)
+	require.Nil(t, v.Entries[1].Data)
+
+	warm := request()
+	require.NoError(t, fs.Read(ctx, &warm))
+	warm.Release()
+	fs.diskCache.Flush(ctx)
+	require.ErrorIs(t, fs.Read(ctx, &v), fault)
+	require.Same(t, fs.diskCache, v.Entries[0].fromCache)
+	require.NotNil(t, v.Entries[0].releaseData)
+	require.Same(t, fs.memCache, v.Entries[1].fromCache)
+	v.ReleaseReadResultOnError()
+
+	require.NoError(t, fs.Read(ctx, &v))
+	require.Equal(t, []byte("abcd"), v.Entries[0].Data)
+	require.Equal(t, []byte("abcd"), v.Entries[0].CachedData.Bytes())
+	require.Nil(t, v.Entries[1].Data)
+	require.Equal(t, []byte("efgh"), v.Entries[1].CachedData.Bytes())
+}

@@ -125,6 +125,10 @@ type memoExpressionState struct {
 	cached      *vector.Vector
 	textRows    textRows
 	hasTextRows bool
+	// Pagination owners also share an evaluation error for the current execution.
+	// Ordinary memo roots retain their existing error behavior.
+	evaluationError error
+	cacheErrors     bool
 	// narrow caches the executor's EvalNarrow result once narrowDone.
 	narrow     []int64
 	narrowDone bool
@@ -135,6 +139,7 @@ type memoExpressionState struct {
 // clear forgets the cached results, before the owner's next evaluation.
 func (s *memoExpressionState) clear() {
 	s.cached = nil
+	s.evaluationError = nil
 	s.textRows = textRows{}
 	s.narrow = nil
 	s.narrowDone = false
@@ -152,6 +157,9 @@ func (expr *memoExpressionExecutor) Eval(
 	if state.cached != nil {
 		return state.cached, nil
 	}
+	if state.cacheErrors && state.evaluationError != nil {
+		return nil, state.evaluationError
+	}
 	if state.narrowOK {
 		// Another reader took the result as int64; reuse that evaluation.
 		if w, ok := state.executor.(narrowDecimalWidener); ok {
@@ -168,6 +176,8 @@ func (expr *memoExpressionExecutor) Eval(
 		if state.hasTextRows {
 			state.textRows, _ = executorTextRows(state.executor)
 		}
+	} else if state.cacheErrors {
+		state.evaluationError = err
 	}
 	return result, err
 }
@@ -216,6 +226,9 @@ type memoRootExpressionExecutor struct {
 	states   []*memoExpressionState
 	// values are the root's shared value-pick evaluations.
 	values []*valueCallState
+	// Scalar pagination roots share memo state across operator owners. Their
+	// cache is reset by ResetForNextQuery, not by the second owner's Eval.
+	preserveMemoAcrossEval bool
 }
 
 func (expr *memoRootExpressionExecutor) resetCachedValues() {
@@ -230,14 +243,18 @@ func (expr *memoRootExpressionExecutor) resetCachedValues() {
 func (expr *memoRootExpressionExecutor) Eval(
 	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
-	expr.resetCachedValues()
+	if !expr.preserveMemoAcrossEval {
+		expr.resetCachedValues()
+	}
 	return expr.executor.Eval(proc, batches, selectList)
 }
 
 func (expr *memoRootExpressionExecutor) EvalWithoutResultReusing(
 	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
-	expr.resetCachedValues()
+	if !expr.preserveMemoAcrossEval {
+		expr.resetCachedValues()
+	}
 	return expr.executor.EvalWithoutResultReusing(proc, batches, selectList)
 }
 
@@ -254,10 +271,11 @@ func (expr *memoRootExpressionExecutor) IsColumnExpr() bool { return expr.execut
 func (expr *memoRootExpressionExecutor) TypeName() string   { return expr.executor.TypeName() }
 
 type expressionExecutorBuildContext struct {
-	memos          map[int32]*memoExpressionState
-	states         []*memoExpressionState
-	joinActivation *[]ExpressionExecutor
-	jsonBindings   map[*plan.Function]*jsonProjectionBinding
+	memos           map[int32]*memoExpressionState
+	cacheMemoErrors bool
+	states          []*memoExpressionState
+	joinActivation  *[]ExpressionExecutor
+	jsonBindings    map[*plan.Function]*jsonProjectionBinding
 	// valueCalls groups the value picks that share an evaluation
 	// (bindValueCalls); values are the root's groups (not a list's).
 	valueCalls map[*plan.Function]*valueCallGroup
@@ -270,7 +288,9 @@ func (buildCtx *expressionExecutorBuildContext) root(executor ExpressionExecutor
 	if len(buildCtx.states) == 0 && len(buildCtx.values) == 0 {
 		return executor
 	}
-	return &memoRootExpressionExecutor{executor: executor, states: buildCtx.states, values: buildCtx.values}
+	return &memoRootExpressionExecutor{
+		executor: executor, states: buildCtx.states, values: buildCtx.values,
+	}
 }
 
 type temporalDiagnosticMode uint8
@@ -510,7 +530,10 @@ func newExpressionExecutorWithAllocation(
 			return nil, err
 		}
 		_, hasTextRows := executorTextRows(executor)
-		state := &memoExpressionState{executor: executor, refs: 1, hasTextRows: hasTextRows}
+		state := &memoExpressionState{
+			executor: executor, refs: 1, hasTextRows: hasTextRows,
+			cacheErrors: buildCtx.cacheMemoErrors,
+		}
 		buildCtx.memos[planExpr.AuxId] = state
 		buildCtx.states = append(buildCtx.states, state)
 		return &memoExpressionExecutor{state: state}, nil

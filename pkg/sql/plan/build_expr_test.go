@@ -1000,14 +1000,7 @@ func TestRawMySQLSpecialTypeToJSONUsesDisplayValue(t *testing.T) {
 		{Id: int32(types.T_enum), Enumvalues: "a,b,"},
 		{Id: int32(types.T_uint64), Enumvalues: "x,y,z"},
 	} {
-		raw := &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: 1,
-				ColPos: 2,
-				Name:   "special",
-			}},
-		}
+		raw := plan.NewColExpr(typ, 1, 2, "special")
 
 		got, rewritten, err := rewriteMySQLSpecialTypeDisplayCast(
 			ctx, raw, plan.Type{Id: int32(types.T_json)},
@@ -1047,20 +1040,12 @@ func TestSetDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
 }
 
 func TestSetDisplayValueNumericCastUsesStoredBitmap(t *testing.T) {
-	raw := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
-			ColPos: 2,
-		}},
-	}
-	displayExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
-			Args: []*plan.Expr{{}, raw},
-		}},
-	}
+	raw := GetColExpr(plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}, 1, 2)
+	displayExpr := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_varchar)},
+		&plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
+		[]*plan.Expr{{}, raw},
+	)
 
 	for _, target := range []plan.Type{
 		{Id: int32(types.T_int64)},
@@ -1079,12 +1064,7 @@ func TestSetDisplayValueNumericCastUsesStoredBitmap(t *testing.T) {
 
 func TestJSONSourceCastsAreNotSkipped(t *testing.T) {
 	ctx := NewMockCompilerContext(true, newPlanTestProcess(t)).GetContext()
-	jsonExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_json)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0, Name: "j"},
-		},
-	}
+	jsonExpr := plan.NewColExpr(plan.Type{Id: int32(types.T_json)}, 0, 0, "j")
 
 	textType := plan.Type{Id: int32(types.T_text)}
 	expr, err := appendCastBeforeExpr(ctx, DeepCopyExpr(jsonExpr), textType)
@@ -1301,66 +1281,30 @@ func TestMakeTimeExtremeExactSecondBindAndExecute(t *testing.T) {
 
 func makeTimeExpr(s string, p int32) *plan.Expr {
 	dt, _ := types.ParseTime(s, 0)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(types.T_time),
-			Scale: p,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Timeval{
-					Timeval: int64(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_time), Scale: p},
+		&plan.Literal{Value: &plan.Literal_Timeval{Timeval: int64(dt)}},
+	)
 }
 
 func makeDateExpr(s string) *plan.Expr {
 	dt, _ := types.ParseDateCast(s)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_date),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Dateval{
-					Dateval: int32(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_date)}, &plan.Literal{Value: &plan.Literal_Dateval{Dateval: int32(dt)}})
 }
 
 func makeTimestampExpr(s string, p int32, loc *time.Location) *plan.Expr {
 	dt, _ := types.ParseTimestamp(loc, s, p)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_timestamp),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Timestampval{
-					Timestampval: int64(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_timestamp)},
+		&plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: int64(dt)}},
+	)
 }
 func makeDatetimeExpr(s string, p int32) *plan.Expr {
 	dt, _ := types.ParseDatetime(s, p)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_datetime),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Datetimeval{
-					Datetimeval: int64(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_datetime)},
+		&plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dt)}},
+	)
 }
 
 func TestTime(t *testing.T) {

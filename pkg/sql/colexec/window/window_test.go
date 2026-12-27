@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -426,7 +427,7 @@ func TestWindowCallHonorsPreCancellation(t *testing.T) {
 
 func resetChildren(arg *Window, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)
@@ -470,9 +471,7 @@ func makeFiniteCumulativeFrame(preceding uint64) *plan.FrameClause {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_U64Val{U64Val: preceding},
-			}}},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: preceding}}),
 		},
 		End: &plan.FrameBound{Type: plan.FrameBound_CURRENT_ROW},
 	}
@@ -483,15 +482,11 @@ func makeBoundedRangeFrame(preceding, following int32) *plan.FrameClause {
 		Type: plan.FrameClause_RANGE,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I32Val{I32Val: preceding},
-			}}},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: preceding}}),
 		},
 		End: &plan.FrameBound{
 			Type: plan.FrameBound_FOLLOWING,
-			Val: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I32Val{I32Val: following},
-			}}},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: following}}),
 		},
 	}
 }
@@ -1127,9 +1122,7 @@ func TestWindowPrepareFrameBoundsFeedValueConsumers(t *testing.T) {
 }
 
 func TestBuildRowsIntervalSaturatesLargeOffsets(t *testing.T) {
-	largeOffset := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}}},
-	}
+	largeOffset := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}})
 	testCases := []struct {
 		name      string
 		frame     *plan.FrameClause
@@ -1314,14 +1307,7 @@ func newColExpr(pos int32) *plan.Expr {
 }
 
 func newColExprWithType(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, 0, pos, "")
 }
 
 func newAggExpr() aggexec.AggFuncExecExpression {
@@ -3104,12 +3090,14 @@ func TestBoundedSlidingRangeAvgOrderShapes(t *testing.T) {
 func TestBoundedSlidingRangeSumUint8MaximumBoundary(t *testing.T) {
 	frame := &plan.FrameClause{
 		Type: plan.FrameClause_RANGE,
-		Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, Val: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_U8Val{U8Val: 2},
-		}}}},
-		End: &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, Val: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_U8Val{U8Val: 2},
-		}}}},
+		Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, Val: plan.NewLiteralExpr(
+			plan.Type{},
+			&plan.Literal{Value: &plan.Literal_U8Val{U8Val: 2}},
+		)},
+		End: &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, Val: plan.NewLiteralExpr(
+			plan.Type{},
+			&plan.Literal{Value: &plan.Literal_U8Val{U8Val: 2}},
+		)},
 	}
 	for _, test := range []struct {
 		name   string
@@ -3252,10 +3240,7 @@ func TestWindowConstantNullKeysAcrossBatches(t *testing.T) {
 				batches[i].Vecs[0] = testutil.MakeInt32Vector(values, nil, proc.Mp())
 				batches[i].SetRowCount(len(values))
 			}
-			null := &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_any)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-			}
+			null := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})
 			var partitions []*plan.Expr
 			var orders []*plan.OrderBySpec
 			if tc.constantPartition {
@@ -3747,13 +3732,7 @@ func TestSearchLeftWithNulls(t *testing.T) {
 
 	// For non-NULL row (k=1 at idx=2), searchLeft with 1 PRECEDING should NOT include NULL rows
 	// Target = 1 - 1 = 0, but NULL rows' raw value=0 should NOT match
-	left, err = searchLeft(0, 6, 2, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 1},
-			},
-		},
-	}, false, false)
+	left, err = searchLeft(0, 6, 2, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, false)
 	require.NoError(t, err)
 	require.Equal(t, 2, left, "k=1 with 1 PRECEDING: should start at first non-NULL (idx 2), not include NULLs")
 }
@@ -3892,23 +3871,17 @@ func TestSearchLeftDescRange(t *testing.T) {
 	require.Equal(t, 1, left, "DESC CURRENT ROW k=2: should find first peer at idx 1")
 
 	// 1 PRECEDING from k=2 (desc): target = 2+1 = 3, find first <= 3
-	left, err = searchLeft(0, 4, 1, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, false, true)
+	left, err = searchLeft(0, 4, 1, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, true)
 	require.NoError(t, err)
 	require.Equal(t, 1, left, "DESC k=2 1 PRECEDING: should find first <= 3 (idx 1, value 2)")
 
 	// 1 PRECEDING from k=4 (desc): target = 4+1 = 5, find first <= 5
-	left, err = searchLeft(0, 4, 0, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, false, true)
+	left, err = searchLeft(0, 4, 0, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, true)
 	require.NoError(t, err)
 	require.Equal(t, 0, left, "DESC k=4 1 PRECEDING: should find first <= 5 (idx 0, value 4)")
 
 	// 1 FOLLOWING from k=2 (desc): target = 2-1 = 1, find first <= 1
-	left, err = searchLeft(0, 4, 1, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, true, true)
+	left, err = searchLeft(0, 4, 1, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), true, true)
 	require.NoError(t, err)
 	require.Equal(t, 3, left, "DESC k=2 1 FOLLOWING: should find first <= 1 (idx 3, value 1)")
 }
@@ -3930,16 +3903,12 @@ func TestSearchRightDescRange(t *testing.T) {
 	require.Equal(t, 3, right, "DESC CURRENT ROW k=2: should find exclusive end after last peer (idx 3)")
 
 	// 1 FOLLOWING from k=2 (desc): target = 2-1 = 1, find last >= 1
-	right, err = searchRight(0, 4, 1, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, false, true)
+	right, err = searchRight(0, 4, 1, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, true)
 	require.NoError(t, err)
 	require.Equal(t, 4, right, "DESC k=2 1 FOLLOWING: should include idx 3 (value 1), exclusive end = 4")
 
 	// 1 PRECEDING from k=1 (desc): target = 1+1 = 2, find last >= 2
-	right, err = searchRight(0, 4, 3, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, true, true)
+	right, err = searchRight(0, 4, 3, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), true, true)
 	require.NoError(t, err)
 	require.Equal(t, 3, right, "DESC k=1 1 PRECEDING: should include up to idx 2 (value 2), exclusive end = 3")
 }
@@ -4232,9 +4201,7 @@ func TestSearchLeftRightAllUintTypes(t *testing.T) {
 }
 
 func uint64RangeOffset(value uint64) *plan.Expr {
-	return &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-		Value: &plan.Literal_U64Val{U64Val: value},
-	}}}
+	return plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: value}})
 }
 
 func unsignedRangeOffset(oid types.T, value uint64) *plan.Expr {
@@ -4568,9 +4535,7 @@ func TestBuildRangeIntervalSignedBoundaries(t *testing.T) {
 }
 
 func wideSignedRangeOffset(value int64) *plan.Expr {
-	return &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-		Value: &plan.Literal_I64Val{I64Val: value},
-	}}}
+	return plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: value}})
 }
 
 func testBuildRangeIntervalWideSignedBounds[T types.OrderedT](
@@ -4936,12 +4901,8 @@ func intervalExpr(diff int64, unit types.IntervalType) *plan.Expr {
 	return &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_interval)},
 		Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
-			{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: diff},
-			}}},
-			{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: int64(unit)},
-			}}},
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: diff}}),
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: int64(unit)}}),
 		}}},
 	}
 }

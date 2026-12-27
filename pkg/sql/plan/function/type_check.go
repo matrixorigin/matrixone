@@ -382,6 +382,13 @@ func fixedTypeCastRule2(s1, s2 types.Type) (bool, types.Type, types.Type) {
 
 		return true, t1, t2
 	}
+	// / widens mixed floating operands, including JSON read as DOUBLE.
+	// DIV binds a native FLOAT/DOUBLE pair directly before this fallback.
+	// Let the normal low-precision retry widen only the low-precision
+	// operand to FLOAT first, so DIV keeps the mixed physical types too.
+	if (hasJSON || !lowPrec) && s1.Oid != s2.Oid && s1.Oid.IsFloat() && s2.Oid.IsFloat() {
+		return true, types.T_float64.ToType(), types.T_float64.ToType()
+	}
 	return hasJSON, s1, s2
 }
 

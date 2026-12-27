@@ -38,8 +38,8 @@ This design covers:
 
 - current, physical tables analyzed outside an already-active user transaction;
 - synchronous publication into the local disttae optimizer-statistics cache;
-- invalidation of dependent session statistics and plan-cache entries on the
-  same CN process;
+- invalidation of dependent session statistics, cached statements and prepared
+  plans on the same CN process;
 - serialization with automatic logtail-driven refreshes for the same physical
   table;
 - bounded process/session metadata and executor shutdown/error behavior.
@@ -52,9 +52,7 @@ It intentionally does not provide:
 - publication of a derived query's uncommitted workspace view into the
   committed, process-global statistics cache;
 - a persistent generation, wire-protocol change, catalog change, or on-disk
-  format change;
-- a guarantee that prepared statements whose physical compile lifecycle is
-  independently retained will be rebuilt by this first phase.
+  format change.
 
 ## 3. Required invariants
 
@@ -283,6 +281,23 @@ Planning records the first generation observed for each physical table. A
 generation change during repeated reads makes the completed plan ineligible for
 cache admission. Cache lookup compares all recorded dependencies against the
 current process registry; only dependent plans are removed.
+
+SQL PREPARE and binary prepares retain the versions read during planning.
+A parameter specialization inherits the original dependencies and adds its
+own reads. Its versions are installed with the plan only after compilation
+succeeds. On EXECUTE, a newer publication triggers the existing rebuild path
+even when the row count is unchanged. The replacement captures its own
+versions, so later executions can reuse it. Replacing an optimization decision
+preserves the handle's parameter history, including the numeric category of
+unchanged `BIT_COUNT(?)` markers. Ordinary DML still uses the existing
+cardinality drift policy.
+
+A MIN/MAX preaggregation chosen using exact join-key coverage also records
+the database ID, table ID and analyzed timestamp for each side. Both ordinary
+and prepared cache hits recheck those timestamps against the executing
+transaction. A write can invalidate coverage even if all row counts, distinct
+counts and extrema stay equal. The join-first fallback carries no dependency
+from a rejected proposal. Cache entries retain no key bitmaps.
 
 The session statistics cache uses a `(physical key, generation)` tag in addition
 to its historical table-ID lookup. A slow storage read can cache its result only

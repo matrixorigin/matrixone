@@ -196,3 +196,55 @@ class TestVectorTableBuilder:
         # Build the table
         table = builder.add_int_column("id", primary_key=True).build()
         assert table.name == "convenience_table"
+
+
+@pytest.mark.parametrize("constraint_name", [None, "fk_parent_pair"])
+def test_composite_foreign_key_preserves_requested_column_pairs(constraint_name):
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.exc import IntegrityError
+
+    metadata = MetaData()
+    parent = (
+        create_vector_table("parents", metadata)
+        .add_int_column("item_id")
+        .add_int_column("namespace")
+        .add_primary_key(["namespace", "item_id"])
+        .build()
+    )
+    child = (
+        create_vector_table("children", metadata)
+        .add_int_column("id", primary_key=True)
+        .add_int_column("parent_id")
+        .add_int_column("parent_ns")
+        .add_foreign_key(["parent_ns", "parent_id"], "parents", ["namespace", "item_id"], name=constraint_name)
+        .build()
+    )
+    constraint = next(iter(child.foreign_key_constraints))
+    assert constraint.name == (constraint_name or "fk_children_parent_ns_parent_id")
+    assert [(element.parent.name, element.column.name) for element in constraint.elements] == [
+        ("parent_ns", "namespace"),
+        ("parent_id", "item_id"),
+    ]
+    assert [column.name for column in parent.primary_key.columns] == ["namespace", "item_id"]
+
+    # Execute the generated SQLAlchemy tables against SQLite's real composite
+    # foreign-key implementation. The two physical column orders differ
+    # from the key order, and a mixed pair must not match separate parent rows.
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+            metadata.create_all(connection)
+            connection.execute(parent.insert(), [{"item_id": 13, "namespace": 7}, {"item_id": 23, "namespace": 9}])
+            connection.execute(child.insert(), {"id": 1, "parent_id": 13, "parent_ns": 7})
+            connection.execute(child.insert(), {"id": 2, "parent_id": 23, "parent_ns": 9})
+            with pytest.raises(IntegrityError):
+                connection.execute(child.insert(), {"id": 3, "parent_id": 23, "parent_ns": 7})
+            with pytest.raises(IntegrityError):
+                connection.execute(child.insert(), {"id": 4, "parent_id": 7, "parent_ns": 13})
+            rows = connection.execute(
+                select(child.c.id, child.c.parent_ns, child.c.parent_id).order_by(child.c.id)
+            ).all()
+            assert rows == [(1, 7, 13), (2, 9, 23)]
+    finally:
+        engine.dispose()

@@ -30,6 +30,10 @@ type Pipeline struct {
 	// orders to be executed
 	// instructions vm.Instructions
 	rootOp vm.Operator
+	// SkipGlobalMarkFailed keeps speculative recursive producer errors from
+	// marking the shared QueryBaseContext as failed while primary consumers
+	// are still draining valid prefixes.
+	SkipGlobalMarkFailed bool
 }
 
 type deferredSpoolCleaner interface {
@@ -162,7 +166,7 @@ func (p *Pipeline) Cleanup(proc *process.Process, pipelineFailed bool, isPrepare
 	// Cancel controls liveness; it is not the execution result. Successful
 	// consumers retire inputs with explicit provenance, while failures survive.
 	err = process.NormalizePipelineCleanupError(pipelineFailed, err)
-	if pipelineFailed {
+	if pipelineFailed && !p.SkipGlobalMarkFailed {
 		proc.MarkFailed(err)
 	}
 	cause := err

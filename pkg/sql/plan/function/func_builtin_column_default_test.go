@@ -68,17 +68,11 @@ func Test_BuiltIn_MoShowVisibleBinColumnDefault(t *testing.T) {
 		t.Run(tc.origin, func(t *testing.T) {
 			defBytes, err := types.Encode(&plan.Default{OriginString: tc.origin, NullAbility: true})
 			require.NoError(t, err)
-			input := tcTemp{
-				info: "show visible bin column default",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{string(defBytes)}, nil),
-					NewFunctionTestInput(types.T_uint8.ToType(), []uint8{defaultExpr}, nil),
-				},
-				expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}),
-			}
-			tcc := NewFunctionTestCase(proc, input.inputs, input.expect, builtInMoShowVisibleBin)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, input.info, info)
+			checkNamedFunction(t, proc, builtInMoShowVisibleBin, "show visible bin column default",
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{string(defBytes)}, nil),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{defaultExpr}, nil),
+			)
 		})
 	}
 }
@@ -103,9 +97,7 @@ func TestMoShowVisibleBinDefaultModesRemainSeparate(t *testing.T) {
 			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{tc.mode}, nil),
 		}
 		expected := NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil)
-		testCase := NewFunctionTestCase(proc, inputs, expected, builtInMoShowVisibleBin)
-		succeed, info := testCase.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, builtInMoShowVisibleBin, expected, inputs...)
 	}
 }
 
@@ -136,17 +128,11 @@ func Test_BuiltIn_MoShowVisibleBinShowColumnsDefault(t *testing.T) {
 		t.Run(tc.origin, func(t *testing.T) {
 			defBytes, err := types.Encode(&plan.Default{OriginString: tc.origin, NullAbility: true})
 			require.NoError(t, err)
-			input := tcTemp{
-				info: "show visible bin show columns default",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{string(defBytes)}, nil),
-					NewFunctionTestInput(types.T_uint8.ToType(), []uint8{defExprInShowColumns}, nil),
-				},
-				expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}),
-			}
-			tcc := NewFunctionTestCase(proc, input.inputs, input.expect, builtInMoShowVisibleBin)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, input.info, info)
+			checkNamedFunction(t, proc, builtInMoShowVisibleBin, "show visible bin show columns default",
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{string(defBytes)}, nil),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{defExprInShowColumns}, nil),
+			)
 		})
 	}
 }
@@ -472,14 +458,11 @@ func Test_BuiltIn_MoShowVisibleBinColumnDefaultTypedAndExtra(t *testing.T) {
 				{defExprInShowColumns, tc.want, tc.null},
 				{generatedDefaultExtra, tc.wantExt, false},
 			} {
-				input := tcTemp{
-					info: "show visible bin typed default / extra",
-					inputs: []FunctionTestInput{
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{string(defBytes)}, nil),
-						NewFunctionTestInput(types.T_uint8.ToType(), []uint8{mode.mode}, nil),
-					},
-					expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{mode.want}, []bool{mode.null}),
-				}
+				input := namedCase("show visible bin typed default / extra",
+					NewFunctionTestResult(types.T_varchar.ToType(), false, []string{mode.want}, []bool{mode.null}),
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{string(defBytes)}, nil),
+					NewFunctionTestInput(types.T_uint8.ToType(), []uint8{mode.mode}, nil),
+				)
 				tcc := NewFunctionTestCase(proc, input.inputs, input.expect, builtInMoShowVisibleBin)
 				succeed, info := tcc.RunAndFree()
 				require.True(t, succeed, input.info, info, "mode %d", mode.mode)

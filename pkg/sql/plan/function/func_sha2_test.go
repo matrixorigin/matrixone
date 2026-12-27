@@ -68,22 +68,11 @@ func TestSHA2PreservesWideStringInputs(t *testing.T) {
 			require.False(t, shouldCast)
 			require.Empty(t, targets)
 
-			testCase := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(test.inputType, []string{test.input}, nil),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{test.algorithm}, nil),
-				},
-				NewFunctionTestResult(
-					types.T_varchar.ToType(),
-					false,
-					[]string{sha2TestDigest(test.input, test.algorithm)},
-					nil,
-				),
-				SHA2Func,
+			checkFunction(t, proc, SHA2Func,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{sha2TestDigest(test.input, test.algorithm)}, nil),
+				NewFunctionTestInput(test.inputType, []string{test.input}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{test.algorithm}, nil),
 			)
-			succeeded, info := testCase.RunAndFree()
-			require.True(t, succeeded, info)
 		})
 	}
 }
@@ -153,19 +142,11 @@ func TestSHA2StringLengthUsesMySQLIntegerConversion(t *testing.T) {
 	}
 	want := sha2TestDigest("hello", 256)
 	want224 := sha2TestDigest("hello", 224)
-	testCase := NewFunctionTestCase(
-		proc,
-		inputs,
-		NewFunctionTestResult(
-			types.T_varchar.ToType(),
-			false,
-			[]string{want, want224, want, want, "", want, want, "", ""},
-			[]bool{false, false, false, false, true, false, false, true, true},
-		),
-		SHA2StringLengthFunc,
+	checkFunction(t, proc, SHA2StringLengthFunc,
+		NewFunctionTestResult(types.T_varchar.ToType(), false,
+			[]string{want, want224, want, want, "", want, want, "", ""}, []bool{false, false, false, false, true, false, false, true, true}),
+		inputs...,
 	)
-	succeeded, info := testCase.RunAndFree()
-	require.True(t, succeeded, info)
 }
 
 func TestSHA2StringLengthPreservesBinaryOperands(t *testing.T) {
@@ -184,18 +165,11 @@ func TestSHA2StringLengthPreservesBinaryOperands(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	value := string([]byte{0xff, 0x00, 'm', 'o'})
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(binaryType, []string{value}, []bool{false}),
-			NewFunctionTestConstInput(binaryType, []string{"256tail"}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{sha2TestDigest(value, 256)}, []bool{false}),
-		SHA2StringLengthFunc,
+	checkFunction(t, proc, SHA2StringLengthFunc,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{sha2TestDigest(value, 256)}, nil),
+		NewFunctionTestInput(binaryType, []string{value}, nil),
+		NewFunctionTestConstInput(binaryType, []string{"256tail"}, nil),
 	)
-	succeeded, info := testCase.RunAndFree()
-	require.True(t, succeeded, info)
 }
 
 func TestSHA2StringLengthAcceptsEveryMySQLStringDomain(t *testing.T) {

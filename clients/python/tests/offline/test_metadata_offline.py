@@ -792,5 +792,88 @@ class TestMetadataSQLConsistency(unittest.TestCase):
         self.assertEqual(async_session_sql, expected_sql)
 
 
+@pytest.mark.parametrize('asynchronous', [False, True])
+@pytest.mark.parametrize('view', ['brief', 'detail'])
+def test_wildcard_object_stats_keep_sources_separate(asynchronous, view):
+    from sqlalchemy import create_engine
+
+    engine = create_engine('sqlite://')
+    # Two column rows can describe one object. Different sources can also
+    # legitimately report the same object name; their statistics stay distinct.
+    fixtures = [
+        ('table', 'obj1', 'c1', 10, 1, 2048, 1024, '1', '0'),
+        ('table', 'obj2', 'c1', 4, 1, 4096, 2048, '2', '0'),
+        ('table', 'obj1', 'c2', 10, 2, 2048, 1024, '1', '0'),
+        ('table', 'obj2', 'c2', 4, 0, 4096, 2048, '2', '0'),
+        ('tombstone', 'obj1', 'c1', 3, 1, 1024, 512, '3', '4'),
+        ('tombstone', 'obj1', 'c2', 3, 0, 1024, 512, '3', '4'),
+        ('index', 'obj1', 'c1', 7, 2, 8192, 4096, '5', '0'),
+        ('index', 'obj1', 'c2', 7, 1, 8192, 4096, '5', '0'),
+    ]
+    expected_queries = {
+        "SELECT * FROM metadata_scan('demo.items', '*') g": 'table',
+        "SELECT * FROM metadata_scan('demo.items.#', '*') g": 'tombstone',
+        "SELECT * FROM metadata_scan('demo.items.?idx_items', '*') g": 'index',
+    }
+    queries = []
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                'CREATE TABLE fixtures (source TEXT, object_name TEXT, col_name TEXT, '
+                'rows_cnt INT, null_cnt INT, origin_size INT, compress_size INT, create_ts TEXT, delete_ts TEXT)'
+            )
+            connection.exec_driver_sql('INSERT INTO fixtures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', fixtures)
+
+            def execute(sql):
+                queries.append(sql)
+                # Use real SQLAlchemy Row mappings; SQLite supplies only the
+                # fixture result, not MatrixOne's native metadata_scan function.
+                return connection.exec_driver_sql(
+                    'SELECT * FROM fixtures WHERE source = ? ORDER BY rowid', (expected_queries[sql],)
+                )
+
+            async def execute_async(sql):
+                return execute(sql)
+
+            client = Mock(execute=execute_async if asynchronous else execute)
+            manager = (AsyncMetadataManager if asynchronous else MetadataManager)(client)
+            result = getattr(manager, f'get_table_{view}_stats')(
+                'demo', 'items', include_tombstone=True, include_indexes=['idx_items']
+            )
+            if asynchronous:
+                result = asyncio.run(result)
+            assert queries == list(expected_queries)
+
+            if view == 'brief':
+                assert result == {
+                    'items': dict(total_objects=2, row_cnt=14, null_cnt=4, original_size='6 KB', compress_size='3 KB'),
+                    'tombstone': dict(
+                        total_objects=1, row_cnt=3, null_cnt=1, original_size='1 KB', compress_size='512 B'
+                    ),
+                    'idx_items': dict(
+                        total_objects=1, row_cnt=7, null_cnt=3, original_size='8 KB', compress_size='4 KB'
+                    ),
+                }
+            else:
+                fields = (
+                    'object_name',
+                    'row_cnt',
+                    'null_cnt',
+                    'original_size',
+                    'compress_size',
+                    'create_ts',
+                    'delete_ts',
+                )
+                assert {
+                    source: [tuple(obj[key] for key in fields) for obj in objects] for source, objects in result.items()
+                } == {
+                    'items': [('obj1', 10, 3, '2 KB', '1 KB', '1', '0'), ('obj2', 4, 1, '4 KB', '2 KB', '2', '0')],
+                    'tombstone': [('obj1', 3, 1, '1 KB', '512 B', '3', '4')],
+                    'idx_items': [('obj1', 7, 3, '8 KB', '4 KB', '5', '0')],
+                }
+    finally:
+        engine.dispose()
+
+
 if __name__ == '__main__':
     unittest.main()

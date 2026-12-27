@@ -328,6 +328,9 @@ func legacyIntegerDivCheck(inputs []types.Type) checkResult {
 			}
 			return newCheckResultWithCast(0, []types.Type{t1, t2})
 		}
+		if t1, t2, ok := integerDivStringTypes(inputs[0], inputs[1]); ok {
+			return newCheckResultWithCast(0, []types.Type{t1, t2})
+		}
 		// Then check with type casting
 		has, t1, t2 := fixedTypeCastRule2(inputs[0], inputs[1])
 		if has && integerDivOperatorSupports(t1, t2) {
@@ -416,6 +419,7 @@ type storedUnaryOperandBindingContextKey struct{}
 // (DEFAULT, ON UPDATE, generated column, CHECK, index, partition). DUMP/LOAD
 // binds the SQL text of a stored expression again and requires the same tree,
 // so a wider operand needs a binding era there (#35530). Queries never use it.
+// TRIM keeps overload 0 in these expressions for the same reason.
 func WithStoredUnaryOperandBinding(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -425,4 +429,31 @@ func WithStoredUnaryOperandBinding(ctx context.Context) context.Context {
 
 func storedUnaryOperandBinding(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(storedUnaryOperandBindingContextKey{}) != nil
+}
+
+type boundTrimOverloadContextKey struct{}
+
+// WithBoundTrimBinding preserves a TRIM call's overload when its arguments
+// are resolved again against new types.
+func WithBoundTrimBinding(ctx context.Context, boundOverload int64) context.Context {
+	fid, overload := DecodeOverloadID(boundOverload)
+	if fid != TRIM || (overload != 0 && overload != trimLeadingFirstOverload) {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, boundTrimOverloadContextKey{}, overload)
+}
+
+func trimBindingOverload(ctx context.Context) int {
+	if ctx != nil {
+		if overload, ok := ctx.Value(boundTrimOverloadContextKey{}).(int32); ok {
+			return int(overload)
+		}
+	}
+	if storedUnaryOperandBinding(ctx) {
+		return 0
+	}
+	return trimLeadingFirstOverload
 }

@@ -159,10 +159,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 func TestDependentPaginationBounds(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
-	nullableBound := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_uint64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
+	nullableBound := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Isnull: true})
 	one := plan2.MakePlan2Uint64ConstExprWithType(1)
 	maxBound := plan2.MakePlan2Uint64ConstExprWithType(math.MaxUint64)
 	valueType := plan.Type{Id: int32(types.T_int32)}
@@ -266,10 +263,7 @@ func TestDependentScalarNullLimitScope(t *testing.T) {
 					Stages:     []*plan.CorrelationStage{{OwnerNode: 0, Kind: plan.CorrelationStage_INPUT}},
 				},
 			}
-			q.Nodes[tc.limitNode].Limit = &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_uint64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-			}
+			q.Nodes[tc.limitNode].Limit = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Isnull: true})
 			template, err := dependent.Compile(proc.Ctx, q, func(node *plan.Node) (dependent.SourceFactory, error) {
 				return func(_ *process.Process, allocation *mpool.MPool, _ *mpool.AllocationAccount) (dependent.Source, error) {
 					require.Zero(t, node.NodeId, "a zero-row page must not open its input")

@@ -53,6 +53,7 @@ def people():
     client.Base.metadata.create_all(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO people VALUES (1,'Ann','employee',100,NULL),(2,'Ben','person',NULL,NULL)")
+
         def execute(sql, params=None, **kw):
             if isinstance(sql, str):
                 return conn.exec_driver_sql(sql, tuple(params or ()))
@@ -97,6 +98,91 @@ def test_subclass_projection_keeps_write_scope(people):
     client.query(employee.id).filter(employee.id == 2).update(display_name="wrong").execute()
     client.query(employee.id).filter(employee.id == 2).delete()
     assert client.query(person).filter_by(id=2).first().name == "Ben"
+
+
+def test_late_subtype_scope_is_local_to_the_current_select(people):
+    client, person, employee = people
+    client.execute("INSERT INTO people VALUES (3,'Cal','contractor',NULL,42)")
+    expected = client.execute(sa.select(employee.id).order_by(person.id)).all()
+    assert expected == [(1,)]
+    query = client.query(sa.func.count()).select(employee.id).order_by(person.id)
+    assert [tuple(row) for row in query.all()] == expected
+    assert [tuple(row) for row in query.order_by(None).all()] == expected
+    sql = query.to_sql()
+    assert query.to_sql() == sql
+    assert query.select(sa.func.count()).one()[0] == 1
+    assert [row[0] for row in query.select(person.id).order_by(person.id).all()] == [1, 2, 3]
+
+    alias = sa.orm.aliased(employee, name="worker")
+    late_alias = client.query(sa.func.count()).select(alias.id).alias("late_worker")
+    assert [tuple(row) for row in late_alias.all()] == expected
+    joined = client.query(sa.literal(1)).select(person.id, alias.id).outerjoin(alias, person.id == alias.id)
+    assert [tuple(row) for row in joined.order_by(person.id).all()] == [(1, 1), (2, None), (3, None)]
+
+
+def test_unmapped_projection_does_not_inherit_a_clause_subtype(people):
+    client, person, employee = people
+    client.execute("INSERT INTO people VALUES (3,'Cal','contractor',NULL,42)")
+    column = person.__table__.c.id
+    expected = client.execute(sa.select(column).where(person.id > 0).order_by(employee.id.desc())).all()
+    assert expected == [(3,), (2,), (1,)]
+
+    for query in (client.query(column), client.query(sa.literal(1)).select(column)):
+        query.filter(person.id > 0).order_by(employee.id.desc())
+        assert [tuple(row) for row in query.all()] == expected
+        assert query.count() == 3
+        query.order_by(None).group_by(employee.id).having(employee.id > 0).order_by(person.id)
+        assert [tuple(row) for row in query.all()] == expected[::-1]
+
+
+def test_only_the_source_can_constrain_a_scalar_projection(people):
+    client, person, employee = people
+    # Both filters refer to the same physical column. Only the second
+    # declares a subtype as the source of an otherwise table-free query.
+    for source, size in ((person, 2), (employee, 1)):
+        query = client.query(sa.literal(1)).filter(source.id > 0)
+        assert query.count() == size
+        assert query.order_by(employee.id).count() == size
+        assert query.order_by(None).order_by(person.id).count() == size
+
+    peer = sa.orm.aliased(employee)
+    joined = client.query(sa.literal(1)).filter(person.id > 0).outerjoin(peer, employee.id == peer.id)
+    assert joined.count() == 2
+    ordered = client.query(sa.literal(1)).order_by(employee.id)
+    assert ordered.count() == 2
+    assert ordered.order_by(None).count() == 1
+
+
+def test_subtype_projection_distinguishes_the_declared_and_current_scope(people):
+    client, person, employee = people
+    for root in (person, person.id, person.__tablename__, person.__table__.c.id):
+        query = client.query(root).select(employee).order_by(person.id)
+        assert [row[0].id for row in query.all()] == [1]
+        assert [row[0] for row in query.select(person.id).all()] == [1, 2]
+    # Replacing a projection must not remove a restriction declared at query creation.
+    assert [row[0] for row in client.query(employee.id).select(person.id).all()] == [1]
+    for expression in (person.id + employee.id, employee.id + person.id):
+        assert [row[0] for row in client.query(expression).all()] == [2]
+        with pytest.raises(ValueError, match='single target'):
+            client.query(person).select(expression).delete()
+
+
+def test_column_and_named_roots_cannot_widen_subclass_writes(people):
+    client, person, employee = people
+    original = [(row.id, row.name) for row in client.query(person).order_by(person.id).all()]
+    operations = (
+        lambda query: query.update(display_name='changed').execute(),
+        lambda query: query.delete(),
+    )
+    queries = (
+        client.query(person.id).select(employee),
+        client.query(person.__tablename__).select(employee.id),
+    )
+    for query in queries:
+        for operation in operations:
+            with pytest.raises(ValueError, match='single target'):
+                operation(query)
+            assert [(row.id, row.name) for row in client.query(person).order_by(person.id).all()] == original
 
 
 def test_mapped_inserts_preserve_polymorphic_identity(people):
@@ -484,6 +570,24 @@ async def test_joined_base_loads_subtype_state(asynchronous):
             assert [type(row) for row in rows] == [Employee, Person, Contractor]
             assert (rows[0].salary, rows[2].salary) == (100, 300)
             assert rows[0].marker == 17
+
+            # The subclass already owns the JOIN to its base table. Neither
+            # ordering by its base nor switching to entity output adds a source.
+            query = client.query(sa.func.count()).select(Employee.salary).order_by(Person.id)
+            result = query.all()
+            rows = await result if asynchronous else result
+            assert [row[0] for row in rows] == [100]
+            result = query.select(Employee).all()
+            rows = await result if asynchronous else result
+            assert [(row[0].id, row[0].salary) for row in rows] == [(1, 100)]
+
+            # A sort key must not silently replace a base table with an
+            # inner join that discards rows belonging to sibling subclasses.
+            base_ids = client.query(sa.literal(1)).select(Person.__table__.c.id)
+            with pytest.raises(ValueError, match="explicit JOIN"):
+                result = base_ids.order_by(Employee.salary).all()
+                if asynchronous:
+                    await result
 
             for target in (Person, sa.orm.aliased(Person, name="ap")):
                 result = client.query(target).filter("id = ?", 1).first()

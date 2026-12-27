@@ -1004,9 +1004,10 @@ const (
 	MO_ENUM_IGNORE_FILL = 664
 
 	STATEMENT_DIGEST_TEXT = 665
+	STATEMENT_DIGEST      = 666
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 666
+	FUNCTION_END_NUMBER = 667
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1719,4 +1720,5 @@ var functionIdRegister = map[string]int32{
 	"mmaxdrawdown":          MMAXDRAWDOWN,
 	"cumpositivestreak":     CUMPOSITIVESTREAK,
 	"statement_digest_text": STATEMENT_DIGEST_TEXT,
+	"statement_digest":      STATEMENT_DIGEST,
 }

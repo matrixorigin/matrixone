@@ -71,9 +71,10 @@ func TestIsPhysicalIndexVectorNullAndSelection(t *testing.T) {
 		{"all", []bool{false, true, true, false, false}, []bool{false, false, false, true, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, tc.nulls), builtInIsPhysicalIndex)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, builtInIsPhysicalIndex,
+				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, tc.nulls),
+				inputs...,
+			)
 		})
 	}
 }

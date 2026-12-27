@@ -35,6 +35,7 @@ type container struct {
 type Limit struct {
 	ctr                    container
 	LimitExpr              *plan.Expr
+	PaginationShare        *colexec.PaginationExpressionShare
 	calcFoundRows          bool
 	drainInputForFoundRows bool
 
@@ -68,6 +69,11 @@ func NewArgument() *Limit {
 
 func (limit *Limit) WithLimit(limitExpr *plan.Expr) *Limit {
 	limit.LimitExpr = limitExpr
+	return limit
+}
+
+func (limit *Limit) WithPaginationShare(share *colexec.PaginationExpressionShare) *Limit {
+	limit.PaginationShare = share
 	return limit
 }
 

@@ -38,6 +38,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -45,36 +46,49 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
 const (
-	// Backup protection update interval
 	backupProtectionUpdateInterval = 5 * time.Minute
-	// mo_ctl command prefix for backup protection
-	backupProtectionCmdPrefix = "add_checker.backup."
-	backupProtectionRemoveCmd = "remove_checker.backup."
+	backupProtectionCleanupTimeout = 30 * time.Second
 )
 
-// getBackupFileNames decodes the control result while its vector still owns the bytes.
-func getBackupFileNames(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) ([]string, error) {
-	res, err := exec.Exec(ctx, "select mo_ctl('dn','Backup','')", opts)
+// Both control statements are scalar SELECTs. Decode while the result owns
+// the bytes, and never accept just the first cell of a partial response.
+func execBackupControl(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string, out any) error {
+	res, err := exec.Exec(ctx, sql, opts)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if len(res.Batches) != 1 || res.Batches[0] == nil {
+		// Result.Close expects every batch to be non-nil.
+		res.Batches = slices.DeleteFunc(res.Batches, func(b *batch.Batch) bool { return b == nil })
+		res.Close()
+		return moerr.NewInternalError(ctx, "invalid backup control result")
 	}
 	defer res.Close()
-
-	if len(res.Batches) == 0 || res.Batches[0].RowCount() == 0 || len(res.Batches[0].Vecs) == 0 {
-		return nil, moerr.NewInternalError(ctx, "empty backup control result")
+	b := res.Batches[0]
+	if b.RowCount() != 1 || len(b.Vecs) != 1 {
+		return moerr.NewInternalError(ctx, "invalid backup control result")
 	}
-	payload, err := res.Batches[0].Vecs[0].GetBytesAtChecked(0)
+	v := b.Vecs[0]
+	if v == nil || v.GetType().Oid != types.T_varchar || v.Length() != 1 || v.IsNull(0) {
+		return moerr.NewInternalError(ctx, "invalid backup control value")
+	}
+	payload, err := v.GetBytesAtChecked(0)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	return json.Unmarshal(payload, out)
+}
+
+func getBackupFileNames(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) ([]string, error) {
 	var cr ctl.Result
-	if err := json.Unmarshal(payload, &cr); err != nil {
+	if err := execBackupControl(ctx, exec, opts, "select mo_ctl('dn','Backup','')", &cr); err != nil {
 		return nil, err
 	}
 	rsSlice, ok := cr.Data.([]interface{})
@@ -425,12 +439,12 @@ func execBackup(
 	// Pin the metadata and copy the exact predecessor's history before the
 	// potentially long data copy. These root-level index objects are not part
 	// of LoadCheckpointEntriesFromKey or the ckp directory itself.
-	checkpointMetaFiles, minTs, err := copyFiles.copyCheckpointDir(ctx, srcFs, dstFs, "ckp", start)
+	checkpointMetaFiles, minTs, err := copyFiles.copyCheckpointDir(ctx, sid, srcFs, dstFs, "ckp", start, files)
 	if err != nil {
 		return err
 	}
 	previousTableIDLocation, historyFiles, err := copyFiles.copyBackupTableIDHistory(
-		ctx, sid, srcFs, dstFs, start,
+		ctx, sid, srcFs, dstFs, start, checkpointMetaFiles,
 	)
 	if err != nil {
 		return err
@@ -612,17 +626,34 @@ func (c backupFileCopier) copyBackupTableIDHistory(
 	sid string,
 	srcFs, dstFs fileservice.FileService,
 	start types.TS,
+	copied []*taeFile,
 ) (objectio.LocationSlice, []*taeFile, error) {
 	metaFiles, err := ckputil.ListCKPMetaFiles(ctx, dstFs)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(metaFiles) == 0 {
-		return nil, nil, nil
+		return nil, nil, moerr.NewInternalError(ctx, "backup has no checkpoint metadata")
 	}
 	slices.SortFunc(metaFiles, func(a, b ioutil.TSRangeFile) int {
 		return a.GetEnd().Compare(b.GetEnd())
 	})
+	// Merge reads the newest metadata and replay also opens the newest
+	// zero-start file. Neither may come from an earlier attempt, even if
+	// the leftover file no longer exists on the source.
+	for i := len(metaFiles) - 1; i >= 0; i-- {
+		meta := metaFiles[i]
+		if i != len(metaFiles)-1 && !meta.GetStart().IsEmpty() {
+			continue
+		}
+		name := meta.GetCKPFullName()
+		if !slices.ContainsFunc(copied, func(f *taeFile) bool { return f.path == name }) {
+			return nil, nil, moerr.NewInternalErrorf(ctx, "unselected checkpoint %s already in backup", name)
+		}
+		if meta.GetStart().IsEmpty() {
+			break
+		}
+	}
 	entries, err := checkpoint.ReadEntriesFromMeta(
 		ctx, sid, ioutil.GetCheckpointDir(), metaFiles[len(metaFiles)-1].GetName(),
 		0, nil, engine.CheckpointAllocator, dstFs,
@@ -779,81 +810,51 @@ func selectBackupObjects(
 	return files
 }
 
-// CopyCheckpointDir copy checkpoint dir from srcFs to dstFs
-// return taeFile list
-// doCopy: if doCopy is true,it means not to check the suffix name and doCopy all files.
-func (c backupFileCopier) copyFileAndGetMetaFiles(
-	ctx context.Context,
-	srcFs, dstFs fileservice.FileService,
-	dir string,
-	backup types.TS,
-	decoder func(string) ioutil.TSRangeFile,
-	doCopy bool,
-) ([]*taeFile, []ioutil.TSRangeFile, []fileservice.DirEntry, error) {
-	mFiles, err := fileservice.SortedList(srcFs.List(ctx, dir))
+// listBackupMetaFiles takes one directory snapshot. Keep the directory index
+// for sizes and for names that aren't encoded timestamp ranges.
+func listBackupMetaFiles(
+	ctx context.Context, srcFs fileservice.FileService, dir string, backup types.TS,
+) ([]ioutil.TSRangeFile, []fileservice.DirEntry, error) {
+	files, err := fileservice.SortedList(srcFs.List(ctx, dir))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	taeFileList := make([]*taeFile, 0, len(mFiles))
-	metaFiles := make([]ioutil.TSRangeFile, 0)
-	var checksum []byte
-	for i, file := range mFiles {
+	metaFiles := make([]ioutil.TSRangeFile, 0, len(files))
+	for i, file := range files {
 		if file.IsDir {
-			// GC now owns durable cleanup intents below gc/unpublished/. A
-			// backup of the GC root must not treat that namespace directory as
-			// a GC metadata file.
+			// gc/unpublished/ contains durable cleanup intents, not GC metadata.
 			continue
 		}
-		meta := decoder(file.Name)
-		meta.SetIdx(i)
-
+		meta := ioutil.DecodeTSRangeFile(file.Name)
 		if !backup.IsEmpty() {
-			start := meta.GetStart()
-			end := meta.GetEnd()
-			// Skip if end timestamp is greater than backup time point
-			if !end.IsEmpty() && end.GT(&backup) {
-				logutil.Infof("[Backup] skip file %v (end %v > backup %v)", file.Name, end.ToString(), backup.ToString())
-				continue
-			}
-			// Also check start timestamp (original logic)
-			if !start.IsEmpty() && start.GE(&backup) {
-				logutil.Infof("[Backup] skip file %v (start %v >= backup %v)", file.Name, start.ToString(), backup.ToString())
+			start, end := meta.GetStart(), meta.GetEnd()
+			if (!end.IsEmpty() && end.GT(&backup)) || (!start.IsEmpty() && start.GE(&backup)) {
 				continue
 			}
 		}
-		if doCopy || meta.IsAcctExt() || meta.IsSnapshotExt() {
-			checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, file.Name, dir)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			taeFileList = append(taeFileList, &taeFile{
-				path:     dir + string(os.PathSeparator) + file.Name,
-				size:     file.Size,
-				checksum: checksum,
-				needCopy: true,
-				ts:       backup,
-			})
-		}
-
-		if doCopy || meta.IsCKPFile() || meta.IsFullGCExt() {
-			metaFiles = append(metaFiles, meta)
-		}
-	}
-
-	if len(metaFiles) == 0 {
-		return taeFileList, metaFiles, mFiles, nil
+		meta.SetIdx(i)
+		metaFiles = append(metaFiles, meta)
 	}
 	slices.SortFunc(metaFiles, func(a, b ioutil.TSRangeFile) int {
-		if a.GetEnd().LT(b.GetEnd()) {
-			return -1
-		}
-		if b.GetEnd().LT(a.GetEnd()) {
-			return 1
-		}
-		return 0
+		return a.GetEnd().Compare(b.GetEnd())
 	})
+	return metaFiles, files, nil
+}
 
-	return taeFileList, metaFiles, mFiles, nil
+func (c backupFileCopier) copyMetaFile(
+	ctx context.Context, srcFs, dstFs fileservice.FileService, dir string, backup types.TS, file fileservice.DirEntry,
+) (*taeFile, error) {
+	checksum, err := c.copyFileWithRetry(ctx, srcFs, dstFs, file.Name, dir)
+	if err != nil {
+		return nil, err
+	}
+	return &taeFile{
+		path:     path.Join(dir, file.Name),
+		size:     file.Size,
+		checksum: checksum,
+		needCopy: true,
+		ts:       backup,
+	}, nil
 }
 
 func CopyGCDir(
@@ -873,16 +874,24 @@ func (c backupFileCopier) copyGCDir(
 ) ([]*taeFile, error) {
 	var checksum []byte
 
-	taeFiles, metaFiles, files, err := c.copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, dir, backup, ioutil.DecodeGCMetadataName, false,
-	)
+	metaFiles, files, err := listBackupMetaFiles(ctx, srcFs, dir, backup)
 	if err != nil {
 		return nil, err
 	}
-
+	taeFiles := make([]*taeFile, 0, len(files))
 	copyFiles := make([]ioutil.TSRangeFile, 0)
-
 	for _, metaFile := range metaFiles {
+		if metaFile.IsAcctExt() || metaFile.IsSnapshotExt() {
+			file, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[metaFile.GetIdx()])
+			if err != nil {
+				return nil, err
+			}
+			taeFiles = append(taeFiles, file)
+			continue
+		}
+		if !metaFile.IsCKPFile() && !metaFile.IsFullGCExt() {
+			continue
+		}
 		window := gc.NewGCWindow(engine.DebugAllocator, srcFs)
 		err = window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs)
 		if err != nil {
@@ -952,36 +961,95 @@ func CopyCheckpointDir(
 	srcFs, dstFs fileservice.FileService,
 	dir string, backup types.TS,
 ) ([]*taeFile, types.TS, error) {
-	return (backupFileCopier{}).copyCheckpointDir(ctx, srcFs, dstFs, dir, backup)
+	return (backupFileCopier{}).copyCheckpointDir(ctx, "", srcFs, dstFs, dir, backup, nil)
 }
 
 func (c backupFileCopier) copyCheckpointDir(
 	ctx context.Context,
+	sid string,
 	srcFs, dstFs fileservice.FileService,
 	dir string, backup types.TS,
+	selected map[string]*objectio.BackupObject,
 ) ([]*taeFile, types.TS, error) {
-	decoder := func(name string) ioutil.TSRangeFile {
-		meta := ioutil.DecodeCKPMetaName(name)
-		meta.SetExt("")
-		return meta
-	}
-	taeFiles, metaFiles, _, err := c.copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, dir, backup, decoder, true,
-	)
+	metaFiles, files, err := listBackupMetaFiles(ctx, srcFs, dir, backup)
 	if err != nil {
 		return nil, types.TS{}, err
 	}
 
-	// minTs is the end of the last global checkpoint, which is needed when copying gc meta
-	minTs := types.TS{}
-	for i := len(metaFiles) - 1; i >= 0; i-- {
-		ckpStart := metaFiles[i].GetStart()
-		if ckpStart.IsEmpty() {
-			minTs = *metaFiles[i].GetEnd()
-			break
+	if selected != nil {
+		metaFiles, err = selectCheckpointMetadata(ctx, sid, srcFs, metaFiles, selected)
+		if err != nil {
+			return nil, types.TS{}, err
+		}
+	}
+	var minTs types.TS
+	taeFiles := make([]*taeFile, 0, len(metaFiles))
+	for _, meta := range metaFiles {
+		file, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[meta.GetIdx()])
+		if err != nil {
+			return nil, types.TS{}, err
+		}
+		taeFiles = append(taeFiles, file)
+		// GC inherits the last copied full-range checkpoint's end.
+		if meta.GetStart().IsEmpty() {
+			minTs = *meta.GetEnd()
 		}
 	}
 	return taeFiles, minTs, nil
+}
+
+// Replay opens the newest zero-start .ckp independently of the newest ICKP.
+// A GCKP published after TN selection can still end at the backup boundary.
+// Walk back only as far as the first selected root. Older files are history.
+func selectCheckpointMetadata(
+	ctx context.Context, sid string, srcFs fileservice.FileService,
+	metas []ioutil.TSRangeFile, selected map[string]*objectio.BackupObject,
+) ([]ioutil.TSRangeFile, error) {
+	for i := len(metas) - 1; i >= 0; i-- {
+		meta := metas[i]
+		if !meta.IsMetadataFile() || !meta.GetStart().IsEmpty() {
+			continue
+		}
+		ok, err := checkpointRootSelected(ctx, sid, srcFs, meta, selected)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			break
+		}
+		metas = slices.Delete(metas, i, i+1)
+	}
+	return metas, nil
+}
+
+func checkpointRootSelected(
+	ctx context.Context, sid string, srcFs fileservice.FileService,
+	meta ioutil.TSRangeFile, selected map[string]*objectio.BackupObject,
+) (bool, error) {
+	entries, err := checkpoint.ReadEntriesFromMeta(
+		ctx, sid, ioutil.GetCheckpointDir(), meta.GetName(), 0, nil, engine.CheckpointAllocator, srcFs,
+	)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		start, end := entry.GetStart(), entry.GetEnd()
+		if !start.IsEmpty() || !end.EQ(meta.GetEnd()) {
+			continue
+		}
+		// The first ICKP also starts at zero. It is the initial replay
+		// boundary if no global checkpoint has been selected yet.
+		if entry.IsIncremental() || entry.IsBackup() {
+			return true, nil
+		}
+		loc := entry.GetLocation()
+		if !entry.IsGlobal() || loc.IsEmpty() {
+			return false, moerr.NewInternalErrorf(ctx, "invalid global checkpoint in %s", meta.GetName())
+		}
+		// NeedCopy may be false for a validated resume or incremental copy.
+		return selected[loc.Name().String()] != nil, nil
+	}
+	return false, moerr.NewInternalErrorf(ctx, "missing checkpoint entry for %s", meta.GetName())
 }
 
 type copiedObjectChecksumError struct {
@@ -1244,38 +1312,39 @@ func (c backupFileCopier) streamCopyFile(
 	return hasher.Sum(nil), nil
 }
 
-// buildBackupProtectionSQL builds the SQL command for backup protection
-func buildBackupProtectionSQL(protectedTS types.TS) string {
-	tsValue := protectedTS.ToString()
-	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s%s')", backupProtectionCmdPrefix, tsValue)
+// A lease belongs to one backup attempt, including an attempt whose
+// registration reached only some TNs. Only removal outlives its parent.
+type backupLease struct {
+	owner types.Uuid
+	exec  executor.SQLExecutor
+	opts  executor.Options
 }
 
-// buildRemoveBackupProtectionSQL builds the SQL command to remove backup protection
-func buildRemoveBackupProtectionSQL() string {
-	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s')", backupProtectionRemoveCmd)
-}
-
-// execProtectionSQL requires a positive acknowledgement from every TN.
-// mo_ctl can succeed with an empty result when no TN shard was found.
-func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string) error {
-	res, err := exec.Exec(ctx, sql, opts)
-	if err != nil {
+func (l backupLease) request(ctx context.Context, op string, cancelCopy context.CancelCauseFunc) error {
+	// An OK delivered late may describe an already expired 20-minute lease.
+	timeout := backupProtectionUpdateInterval
+	if op == cmd_util.UnregisterBackupProtection {
+		ctx = context.WithoutCancel(ctx)
+		timeout = backupProtectionCleanupTimeout
+	}
+	ctx, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
+	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	defer res.Close()
-	if len(res.Batches) != 1 || res.Batches[0].RowCount() != 1 || len(res.Batches[0].Vecs) != 1 {
-		return moerr.NewInternalError(ctx, "invalid backup protection response")
+	if cancelCopy != nil {
+		// Signal a running copy at renewal expiry even if Exec is still
+		// waiting for a response. Disarm before canceling a successful call.
+		disarm := context.AfterFunc(ctx, func() { cancelCopy(context.Cause(ctx)) })
+		defer disarm()
 	}
-	payload, err := res.Batches[0].Vecs[0].GetBytesAtChecked(0)
-	if err != nil {
-		return err
-	}
+	sql := fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s.%s')", op, l.owner.String())
 	var response struct {
 		Result []struct {
 			ReturnStr string `json:"returnStr"`
 		} `json:"result"`
 	}
-	if err = json.Unmarshal(payload, &response); err != nil {
+	if err := execBackupControl(ctx, l.exec, l.opts, sql, &response); err != nil {
 		return err
 	}
 	if len(response.Result) == 0 {
@@ -1286,29 +1355,37 @@ func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts exec
 			return moerr.NewInternalErrorf(ctx, "backup protection rejected: %s", ack.ReturnStr)
 		}
 	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	// The timer goroutine may not have run yet at the deadline.
+	if deadline, _ := ctx.Deadline(); !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
 	return nil
 }
 
 // withBackupProtection covers checkpoint selection, resume validation and copy.
-// Process skips the entire GC cycle while active. This nonzero marker identifies
-// the protection time, not the restore timestamp (which comes from the checkpoint).
+// Each invocation owns one TN lease, including retries of the same backup.
 func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, backup func(context.Context) error) error {
-	sql := buildBackupProtectionSQL(types.BuildTS(time.Now().UnixNano(), 0))
-	if err := execProtectionSQL(ctx, exec, opts, sql); err != nil {
+	owner, err := types.BuildUuid()
+	if err != nil {
 		return err
 	}
-
+	lease := backupLease{owner: owner, exec: exec, opts: opts}
+	defer func() {
+		if err := lease.request(ctx, cmd_util.UnregisterBackupProtection, nil); err != nil {
+			logutil.Errorf("backup: failed to remove backup protection %s: %v", owner.String(), err)
+		}
+	}()
+	if err := lease.request(ctx, cmd_util.RegisterBackupProtection, nil); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	defer func() {
 		cancel(nil)
-		<-done
-		// Removal must follow the last renewal, even on caller cancellation.
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer stop()
-		if err := execProtectionSQL(cleanup, exec, opts, buildRemoveBackupProtectionSQL()); err != nil {
-			logutil.Errorf("backup: failed to remove backup protection: %v", err)
-		}
+		<-done // Stop renewal before releasing the lease, even on cancellation.
 	}()
 	go func() {
 		defer close(done)
@@ -1319,18 +1396,14 @@ func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts e
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				// Bound renewal well within the cleaner's 20 minute lease.
-				renew, stop := context.WithTimeout(ctx, backupProtectionUpdateInterval)
-				err := execProtectionSQL(renew, exec, opts, sql)
-				stop()
-				if err != nil {
+				if err := lease.request(ctx, cmd_util.RenewBackupProtection, cancel); err != nil {
 					cancel(err)
 					return
 				}
 			}
 		}
 	}()
-	err := backup(ctx)
+	err = backup(ctx)
 	if cause := context.Cause(ctx); cause != nil && (err == nil || errors.Is(err, context.Canceled)) {
 		return cause
 	}

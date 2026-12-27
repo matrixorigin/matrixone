@@ -131,4 +131,52 @@ select sql_calc_found_rows result from generate_series(1,3) as g limit 1;
 select found_rows() as n;
 ➤ n[-5,64,0]  𝄀
 3
+set session max_dop=1;
+select result from generate_series(1,8) as g order by repeat('fixed',2),result limit 1;
+➤ result[-5,64,0]  𝄀
+1
+select result from generate_series(1,8) as g order by result limit 1;
+➤ result[-5,64,0]  𝄀
+1
+explain select result from generate_series(1,8) as g order by repeat('fixed',2),result limit 1;
+-- @regex("Sort Key: .*INTERNAL, g.result INTERNAL", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL, g.result INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Project  𝄀
+              ->  Table Function on generate_series
+select result from generate_series(1,6) as g order by repeat('fixed',2),result%2,result desc limit 3;
+➤ result[-5,64,0]  𝄀
+6  𝄀
+4  𝄀
+2
+select result from generate_series(1,6) as g order by repeat('fixed',2),result limit 2 offset 1;
+➤ result[-5,64,0]  𝄀
+2  𝄀
+3
+select result from generate_series(1,6) as g order by repeat('fixed',2) desc,case when result%3=0 then null else cast(result as char) end desc,result limit 5;
+➤ result[-5,64,0]  𝄀
+5  𝄀
+4  𝄀
+2  𝄀
+1  𝄀
+3
+select count(*) as n, count(distinct result) as distinct_n, min(result) >= 1 and max(result) <= 3 as in_domain from (select result from generate_series(1,3) as g order by repeat('fixed',2),repeat('same',2) limit 2) as all_constant;
+➤ n[-5,64,0]  ¦  distinct_n[-5,64,0]  ¦  in_domain[-6,8,0]  𝄀
+2  ¦  2  ¦  1
+prepare constant_prefix from 'select result from generate_series(1,6) as g order by repeat(?,2),result limit 1';
+set @prefix_a='a';
+execute constant_prefix using @prefix_a;
+➤ result[-5,64,0]  𝄀
+1
+set @prefix_b='b';
+execute constant_prefix using @prefix_b;
+➤ result[-5,64,0]  𝄀
+1
+deallocate prepare constant_prefix;
+select result from generate_series(1,5) as g order by json_extract(case when result=2 then 'bad' else '{}' end,'$'),result limit 1;
+invalid input: json text bad
+set session max_dop=default;
 drop database constant_source_limit;

@@ -289,6 +289,21 @@ func asksSqlModeLate(parameters []*vector.Vector) bool {
 	return false
 }
 
+// isOneFittingText reports whether the assignment converts one text that has no
+// more bytes than the column has bytes or characters. The SQL mode matters only for
+// a text that is too long. A batch asks for the mode only once, so it is not checked.
+func isOneFittingText(parameters []*vector.Vector, length int) bool {
+	from, target := parameters[0], parameters[1].GetType()
+	if length != 1 || !from.GetType().Oid.IsMySQLString() || !target.Oid.IsMySQLString() && !target.Oid.IsRune() {
+		return false
+	}
+	width, isBytes := stringFamilyByteWidth(*target)
+	if !isBytes {
+		width = int(target.Width)
+	}
+	return from.IsNull(0) || len(from.GetBytesAt(0)) <= width
+}
+
 // assignmentStrictness asks for the SQL mode at most once per batch.
 type assignmentStrictness struct {
 	mode  castMode

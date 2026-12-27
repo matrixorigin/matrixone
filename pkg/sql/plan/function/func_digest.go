@@ -16,6 +16,8 @@ package function
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -195,6 +197,25 @@ func StatementDigestUndisclosedOverload(overload int32) int32 {
 		return overload
 	}
 	return overload + statementDigestUndisclosedOverloadOffset
+}
+
+// Hash the same normalized text exposed to SQL, including its truncation marker.
+// Raw SQL and parser token numbers are deliberately outside the digest contract.
+func computeStatementDigest(ctx context.Context, sql, sqlMode string, maxDigestLength int) (string, bool, error) {
+	text, isNull, err := mysql.ComputeStatementDigestText(ctx, sql, sqlMode, maxDigestLength)
+	if err != nil || isNull {
+		return "", isNull, err
+	}
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:]), false, nil
+}
+
+func StatementDigest(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return evalStatementDigest(ivecs, result, proc, length, true, computeStatementDigest)
+}
+
+func StatementDigestUndisclosed(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return evalStatementDigest(ivecs, result, proc, length, false, computeStatementDigest)
 }
 
 func StatementDigestText(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {

@@ -779,15 +779,7 @@ func (bc *BindContext) buildUsingEqOperand(col string, binding *Binding, coalesc
 		} else if affected {
 			return read, nil
 		}
-		return &plan.Expr{
-			Typ: *binding.types[colPos],
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: binding.tag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(*binding.types[colPos], binding.tag, colPos), nil
 	}
 	args := make([]*plan.Expr, 0, len(coalesceArms))
 	for _, t := range coalesceArms {
@@ -799,15 +791,7 @@ func (bc *BindContext) buildUsingEqOperand(col string, binding *Binding, coalesc
 			args = append(args, read)
 			continue
 		}
-		args = append(args, &plan.Expr{
-			Typ: *b.types[colPos],
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.tag,
-					ColPos: colPos,
-				},
-			},
-		})
+		args = append(args, GetColExpr(*b.types[colPos], b.tag, colPos))
 	}
 	return BindFuncExprImplByPlanExpr(bc.binder.GetContext(), "coalesce", args)
 }
@@ -816,29 +800,13 @@ func (bc *BindContext) addUsingColForCrossL2(col string, typ plan.Node_JoinType,
 	leftBinding, ok := left.bindingByCol[col]
 	if ok {
 		leftPos := leftBinding.colIdByName[col]
-		return &plan.Expr{
-			Typ: *leftBinding.types[leftPos],
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: leftBinding.tag,
-					ColPos: leftPos,
-				},
-			},
-		}, nil
+		return GetColExpr(*leftBinding.types[leftPos], leftBinding.tag, leftPos), nil
 	}
 
 	rightBinding, ok := right.bindingByCol[col]
 	if ok {
 		rightPos := rightBinding.colIdByName[col]
-		return &plan.Expr{
-			Typ: *rightBinding.types[rightPos],
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: rightBinding.tag,
-					ColPos: rightPos,
-				},
-			},
-		}, nil
+		return GetColExpr(*rightBinding.types[rightPos], rightBinding.tag, rightPos), nil
 	}
 	return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left or right table", col)
 }

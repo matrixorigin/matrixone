@@ -107,6 +107,97 @@ func TestRecursiveCTEOffsetOutsideFeedback(t *testing.T) {
 			require.NotNil(t, recursive.Limit)
 			require.NotNil(t, consumer, "only the result consumer may skip rows")
 			require.Equal(t, uint64(1), consumer.Offset.GetLit().GetU64Val())
+			require.GreaterOrEqual(t, consumer.Offset.AuxId, int32(0), "constant OFFSET needs no memo owner")
+		})
+	}
+}
+
+func TestRecursiveCTEVolatileOffsetMemoIdentity(t *testing.T) {
+	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
+	logicPlan, err := runOneStmt(optimizer, t, `
+		with recursive c(n) as (
+			select 1 union all select n + 1 from c where n < 5
+			limit 2 offset cast(nextval('s') as signed)
+		) select n from c order by n`)
+	require.NoError(t, err)
+	var recursive, consumer *planpb.Node
+	for _, node := range logicPlan.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_RECURSIVE_CTE {
+			recursive = node
+		}
+		if node.NodeType == planpb.Node_SINK_SCAN && node.Offset != nil {
+			consumer = node
+		}
+	}
+	require.NotNil(t, recursive)
+	require.NotNil(t, consumer)
+	require.Less(t, consumer.Offset.AuxId, int32(0))
+	ids := make(map[int32]struct{})
+	collectNegativeAuxIDs(recursive.Limit, ids)
+	require.Contains(t, ids, consumer.Offset.AuxId)
+
+	// Plan copies and prepared-plan transport retain identity, never runtime state.
+	clonedLimit := DeepCopyExpr(recursive.Limit)
+	clonedOffset := DeepCopyExpr(consumer.Offset)
+	require.Equal(t, consumer.Offset.AuxId, clonedOffset.AuxId)
+	clonedIDs := make(map[int32]struct{})
+	collectNegativeAuxIDs(clonedLimit, clonedIDs)
+	require.Contains(t, clonedIDs, clonedOffset.AuxId)
+}
+
+func TestRecursiveCTEVolatileLimitMemoIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		offset         string
+		volatileOffset bool
+	}{
+		{name: "constant offset", offset: "1"},
+		{name: "volatile offset", offset: "cast(nextval('off_s') as signed)", volatileOffset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
+			logicPlan, err := runOneStmt(optimizer, t, fmt.Sprintf(`
+				with recursive c(n) as (
+					select 1 union all select n + 1 from c where n < 5
+					limit cast(nextval('lim_s') as signed) offset %s
+				) select n from c order by n`, tc.offset))
+			require.NoError(t, err)
+			var recursive, consumer *planpb.Node
+			for _, node := range logicPlan.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_RECURSIVE_CTE {
+					recursive = node
+				}
+				if node.NodeType == planpb.Node_SINK_SCAN && node.Offset != nil {
+					consumer = node
+				}
+			}
+			require.NotNil(t, recursive)
+			require.NotNil(t, consumer)
+
+			caseArgs := recursive.Limit.GetF().GetArgs()
+			require.Len(t, caseArgs, 3)
+			zeroTest := caseArgs[0].GetF().GetArgs()
+			require.Len(t, zeroTest, 2)
+			sum := caseArgs[2].GetF().GetArgs()
+			require.Len(t, sum, 2)
+			least := sum[1].GetF().GetArgs()
+			require.Len(t, least, 2)
+			remaining := least[1].GetF().GetArgs()
+			require.Len(t, remaining, 2)
+			copies := []*planpb.Expr{zeroTest[0], sum[0], remaining[1]}
+			memoID := copies[0].AuxId
+			require.Less(t, memoID, int32(0), "volatile LIMIT needs a shared memo identity")
+			for _, copied := range copies[1:] {
+				require.Equal(t, memoID, copied.AuxId, "all prefix LIMIT copies share one evaluation")
+			}
+			if tc.volatileOffset {
+				require.Less(t, consumer.Offset.AuxId, int32(0))
+				require.NotEqual(t, memoID, consumer.Offset.AuxId, "LIMIT and OFFSET remain distinct expressions")
+			} else {
+				require.GreaterOrEqual(t, consumer.Offset.AuxId, int32(0))
+			}
 		})
 	}
 }

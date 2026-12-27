@@ -36,16 +36,10 @@ import (
 )
 
 func ignoreCheckTestExpr() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.CHECK_CONSTRAINT_ASSERT, 0)},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
-				plan2.MakePlan2StringConstExprWithType("Check constraint 'ck_pos' is violated."),
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: function.EncodeOverloadID(function.CHECK_CONSTRAINT_ASSERT, 0)}, []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
+		plan2.MakePlan2StringConstExprWithType("Check constraint 'ck_pos' is violated."),
+	})
 }
 
 func TestSnapshotAssertionExecutesOnCoordinator(t *testing.T) {
@@ -53,13 +47,11 @@ func TestSnapshotAssertionExecutesOnCoordinator(t *testing.T) {
 	c.addr = "coordinator:6001"
 	leaf := newLazyUnionAllLeaf(c, value_scan.NewArgument())
 	leaf.NodeInfo.Addr = "worker:6001"
-	assertion := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.MO_ASSERT_SNAPSHOT_AFTER, 0)},
-			Args: []*plan.Expr{plan2.MakePlan2StringConstExprWithType("1-0")},
-		}},
-	}
+	assertion := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(function.MO_ASSERT_SNAPSHOT_AFTER, 0)},
+		[]*plan.Expr{plan2.MakePlan2StringConstExprWithType("1-0")},
+	)
 	node := &plan.Node{NodeType: plan.Node_FILTER, FilterList: []*plan.Expr{assertion}}
 	result := c.compileRestrict(node, []*Scope{leaf})
 	require.Len(t, result, 1)

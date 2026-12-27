@@ -104,6 +104,7 @@ func TestPhysicalIndexAndBuiltinFunctionRegistration(t *testing.T) {
 		{"unzip_file", []types.Type{varchar}, UNZIP_FILE, types.T_blob, false},
 		{"mo_is_physical_index", []types.Type{varchar, varchar, varchar}, MO_IS_PHYSICAL_INDEX, types.T_bool, false},
 		{"statement_digest_text", []types.Type{varchar}, STATEMENT_DIGEST_TEXT, types.T_text, false},
+		{"statement_digest", []types.Type{varchar}, STATEMENT_DIGEST, types.T_varchar, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -968,7 +969,8 @@ var predefinedFunids = map[int]int{
 	NATIVE_UDF:               663,
 	MO_ENUM_IGNORE_FILL:      664,
 	STATEMENT_DIGEST_TEXT:    665,
-	FUNCTION_END_NUMBER:      666,
+	STATEMENT_DIGEST:         666,
+	FUNCTION_END_NUMBER:      667,
 }
 
 func Test_funids(t *testing.T) {

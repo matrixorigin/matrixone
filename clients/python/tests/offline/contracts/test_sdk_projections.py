@@ -453,6 +453,9 @@ def test_row_space_aliases_never_replace_exact_labels(client):
     label = Item.id.label('user id')
     row = read(label)
     assert getattr(row, 'user id') == row.user_id == row[0] == 1
+    row = read(label, Item.n.label('user id'))
+    assert tuple(row) == (1, 4)
+    assert getattr(row, 'user id') == row.user_id == 1
     for fields in [(label, Item.n.label('user_id')), (Item.n.label('user_id'), label)]:
         row = read(*fields)
         assert (getattr(row, 'user id'), row.user_id) == (1, 4)

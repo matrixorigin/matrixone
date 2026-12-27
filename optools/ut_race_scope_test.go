@@ -36,25 +36,50 @@ case "$1" in
  env) printf '\n'; exit 0 ;;
  list)
   package=${!#}; leaf=${package##*/}
-  mkdir -p "$CASE_DIR/package-$leaf"
-  printf 'package fixture\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
-  printf '%s\t%s\nfixture_test.go\n' "$CASE_DIR/package-$leaf" "$package"
+  dir="$CASE_DIR/${package#github.com/matrixorigin/matrixone/}"
+  if [[ "$MODE" == subset-bad-metadata && "$leaf" == dml && "$*" != *TestGoFiles* ]]; then exit 7; fi
+  if [[ "$MODE" == subset ]]; then dir="$CASE_DIR/alias/${package#github.com/matrixorigin/matrixone/pkg/}"; fi
+  if [[ "$MODE" == subset-wrong-dir && "$leaf" == dml ]]; then dir="$CASE_DIR/wrong"; fi
+  mkdir -p "$dir"
+  printf 'package fixture\n' > "$dir/fixture_test.go"
+  printf '%s\t%s\nfixture_test.go\n' "$dir" "$package"
   exit 0 ;;
  test)
+  if [[ "$MODE" == subset-* && " $* " != *' -c '* ]]; then
+   for arg; do
+    if [[ "$arg" == github.com/matrixorigin/matrixone/* ]]; then
+     printf '%s whole\n' "${arg##*/}" >> "$CASE_DIR/executed"
+    fi
+   done
+   exit 0
+  fi
+  if [[ "$MODE" == serial ]]; then
+   [[ " $* " == *' -p 1 '* && " $* " != *' -c '* ]] || exit 107
+   race=0; [[ " $* " == *' -race '* ]] && race=1
+   printf '%s %s\n' "${!#}" "$race" >> "$CASE_DIR/executed"
+   exit 0
+  fi
   [[ " $* " == *' -c '* ]] || exit 90
   package=${!#}; leaf=${package##*/}
   race=0; [[ " $* " == *' -race '* ]] && race=1
-  parallel=$(sed -n 's/.* -p \([0-9]*\) .*/\1/p' <<< " $* ")
+  [[ " $* " =~ " -p "([0-9]+)" " ]] || exit 96
+  parallel=${BASH_REMATCH[1]}
   printf '%s %s %s\n' "$leaf" "$race" "$parallel" >> "$CASE_DIR/compiles"
   [[ "$MODE" != norace-build-failure || "$race" == 1 || "$leaf" != dml ]] || exit 7
   roots='TestA TestB TestC TestD'
   [[ "$leaf" != issues ]] || roots='TestA TestB TestC TestD TestE TestF TestG TestH'
+  if [[ "$leaf" == arrowload ]]; then
+   case "$MODE" in
+    subset-build-failure) exit 7 ;;
+    subset-no-binary) exit 0 ;;
+   esac
+  fi
   while [[ "$1" != -o ]]; do shift; done
   {
    printf '#!/bin/bash\n'
-   printf '# owner=%s\n# race=%s\n' "$package" "$race"
    printf 'run=""; skip=""\n'
    printf 'for arg; do case "$arg" in -test.run=*) run=${arg#*=} ;; -test.skip=*) skip=${arg#*=} ;; esac; done\n'
+   printf '[[ -z "$run" || "${expected_owner:-}" == %q ]] || exit 92\n' "$package"
    printf 'for root in %s; do\n' "$roots"
    printf ' if [[ -z "$run" ]]; then printf "%%s\\n" "$root"; continue; fi\n'
    printf ' [[ "$root" =~ $run ]] || continue\n'
@@ -73,8 +98,7 @@ case "$1" in
    shift
   done
   binary=$1
-  grep -Fxq "# owner=$package" "$binary" || exit 92
-  "$binary" "$@" || exit 93
+  expected_owner=$package "$binary" "$@" || exit 93
   printf '{"Action":"pass","Package":"%s"}\n' "$package"
   exit 0 ;;
 esac
@@ -86,16 +110,52 @@ trap handle_ut_termination TERM
 UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
 UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
 UT_RACE_SCOPE=rotate
+# Exercise different workspace spellings even on hosts without a symlinked TMPDIR.
+if [[ "$MODE" == subset ]]; then
+ mkdir -p "$CASE_DIR/pkg" && ln -s "$CASE_DIR/pkg" "$CASE_DIR/alias" || exit 90
+elif [[ "$MODE" == subset-wrong-dir ]]; then
+ mkdir -p "$CASE_DIR/pkg/tests/dml" || exit 90
+fi
 root=github.com/matrixorigin/matrixone/pkg/tests
 scope="$root/upgrade"$'\n'"$root/arrowload"$'\n'"$root/sqlintegration/multicn"$'\n'"$root/dml"$'\n'"$root/sqlintegration"$'\n'"$root/issues"
 shard_engine=1 engine_package=example/engine engine_race_parallel=3
+case "$MODE" in
+ split|norace-build-failure) ;;
+ serial)
+  full_cluster_scope=$scope
+  scope="$root/first"$'\n'"$root/second"
+  RACE_ROTATION_ALL=0 RACE_ROTATION_PACKAGES="$root/second" ;;
+ *)
+  shard_engine=0
+  full_cluster_scope=$scope
+  scope="$root/arrowload"
+  if [[ "$MODE" == subset* ]]; then scope+=$'\n'"$root/dml"; fi
+  if [[ "$MODE" == batched ]]; then scope="$root/issues"; fi ;;
+esac
+
+# Keep the mixed incremental pool on the real process dispatcher. For the
+# other plans apply the generated binaries' filters directly, without a
+# test2json process and watchdog for every shard.
+if [[ "$MODE" != subset ]]; then
+ function run_ut_command() { shift 2; "$@"; }
+ function run_prebuilt_race_commands() {
+  local i
+  : > "$2" || return 1
+  for i in "${!race_packages[@]}"; do
+   (cd "${race_dirs[i]}" && expected_owner=${race_packages[i]} exec "${race_binaries[i]}" \
+    "-test.run=${race_patterns[i]}" "-test.skip=${race_skips[i]:-}") || return 93
+  done
+ }
+fi
 function run_engine_stage() { ENGINE_STAGE_DONE=1; }
 # TestZ is selected in source but missing from the binary: harmless.
 function list_racy_test_roots() {
  local dir
- printf '%s\n' "$@" > "$CASE_DIR/classified"
+ printf '%s\n' "$@" >> "$CASE_DIR/classified"
+ if [[ "$MODE" == bad-plan ]]; then printf 'unknown\tTestB\n'; return 0; fi
  for dir; do
-  case "${dir##*/package-}" in
+  case "${dir##*/}" in
+   arrowload) if [[ "$MODE" == rotated ]]; then printf '%s\tTestB\n' "$dir"; fi ;;
    upgrade) printf '%s\tTestB\n' "$dir" ;;
    dml) printf '%s\tTestC\n%s\tTestZ\n' "$dir" "$dir" ;;
    issues) printf '%s\tTestA\n%s\tTestH\n' "$dir" "$dir" ;;
@@ -106,17 +166,57 @@ function list_racy_test_roots() {
 status=0
 run_embedded_tests "$scope" || status=$?
 [[ "$status" == 0 ]] || { cat "$CASE_DIR/messages" >&2; exit 95; }
-# Every package compiled once with -race (one compiler process) and once
-# without (several compiler processes).
+if [[ "$MODE" == subset-* ]]; then
+ # The ordinary owner falls back to go test and the batched owner still
+ # executes every root exactly once after the pooled preparation failed.
+ if [[ "$MODE" == subset-wrong-dir ]]; then
+  grep -Fq "metadata validation failed for $root/dml" "$CASE_DIR/messages" || exit 111
+ fi
+ grep -q '^arrowload ' "$CASE_DIR/compiles" || exit 110
+ [[ $(sort "$CASE_DIR/executed") == $'arrowload whole\ndml TestA 1\ndml TestB 1\ndml TestC 1\ndml TestD 1' ]] || {
+  cat "$CASE_DIR/executed" "$CASE_DIR/messages" >&2; exit 109
+ }
+ exit 0
+fi
+if [[ "$MODE" == serial ]]; then
+ [[ $(sort "$CASE_DIR/executed") == "$root/first 0"$'\n'"$root/second 1" ]] || exit 108
+ exit 0
+fi
+if [[ -n "${full_cluster_scope:-}" ]]; then
+ # Same six directories determine the rotation. Only affected binaries
+ # are linked, and no upgrade or multicn job is added to enable the pool.
+ printf '%s\n' "$BUILD_WKSP"/pkg/tests/{upgrade,arrowload,sqlintegration/multicn,dml,sqlintegration,issues} > "$CASE_DIR/expected"
+ diff "$CASE_DIR/expected" "$CASE_DIR/classified" || exit 103
+ want=$'arrowload TestA 0\narrowload TestB 0\narrowload TestC 0\narrowload TestD 0'
+ builds=1
+ if [[ "$MODE" == bad-plan ]]; then
+  want=$'arrowload TestA 1\narrowload TestB 1\narrowload TestC 1\narrowload TestD 1'
+ elif [[ "$MODE" == rotated ]]; then
+  want=$'arrowload TestA 0\narrowload TestB 1\narrowload TestC 0\narrowload TestD 0'
+  builds=2
+ elif [[ "$MODE" == subset ]]; then
+  want+=$'\ndml TestA 0\ndml TestB 0\ndml TestC 1\ndml TestD 0'
+  builds=3
+ elif [[ "$MODE" == batched ]]; then
+  builds=2
+  want=$'issues TestA 1\nissues TestB 0\nissues TestC 0\nissues TestD 0\nissues TestE 0\nissues TestF 0\nissues TestG 0\nissues TestH 1'
+ fi
+ [[ $(grep -c ' 2$' "$CASE_DIR/compiles") -eq "$builds" ]] || exit 105
+ [[ $(wc -l < "$CASE_DIR/compiles") -eq "$builds" && $(sort "$CASE_DIR/executed") == "$want" ]] || {
+  cat "$CASE_DIR/compiles" "$CASE_DIR/executed" "$CASE_DIR/messages" >&2; exit 104
+ }
+ exit 0
+fi
+# Full pools use one compiler slot for race builds and four for companions.
 for leaf in upgrade arrowload multicn dml sqlintegration issues; do
- [[ $(grep -c "^$leaf 1 1$" "$CASE_DIR/compiles") == 1 ]] || { cat "$CASE_DIR/compiles" >&2; exit 96; }
- [[ $(grep -c "^$leaf 0 4$" "$CASE_DIR/compiles") == 1 ]] || { cat "$CASE_DIR/compiles" >&2; exit 97; }
-done
+ printf '%s 1 1\n%s 0 4\n' "$leaf" "$leaf"
+done > "$CASE_DIR/expected"
+diff <(sort "$CASE_DIR/expected") <(sort "$CASE_DIR/compiles") || exit 96
 # The classifier saw each package with a binary without -race, once.
 classified=6; [[ "$MODE" != norace-build-failure ]] || classified=5
-[[ $(sort -u "$CASE_DIR/classified" | wc -l) == "$classified" && $(wc -l < "$CASE_DIR/classified") == "$classified" ]] || exit 98
+[[ $(sort -u "$CASE_DIR/classified" | wc -l) -eq "$classified" && $(wc -l < "$CASE_DIR/classified") -eq "$classified" ]] || exit 98
 # Each root ran exactly once.
-[[ $(wc -l < "$CASE_DIR/executed") == 28 ]] || { sort "$CASE_DIR/executed" >&2; exit 99; }
+[[ $(wc -l < "$CASE_DIR/executed") -eq 28 ]] || { sort "$CASE_DIR/executed" >&2; exit 99; }
 [[ -z "$(cut -d' ' -f1,2 "$CASE_DIR/executed" | sort | uniq -d)" ]] || exit 100
 if [[ "$MODE" == norace-build-failure ]]; then
  # dml has no binary without -race: all of its roots keep the race binary.
@@ -127,12 +227,13 @@ else
 fi
 [[ "$(grep ' 1$' "$CASE_DIR/executed" | sort)" == "$expected" ]] || { sort "$CASE_DIR/executed" >&2; exit 102; }
 `
-	for _, mode := range []string{"split", "norace-build-failure"} {
+	for _, mode := range []string{
+		"split", "norace-build-failure", "ordinary", "batched", "rotated", "bad-plan", "serial",
+		"subset", "subset-build-failure", "subset-no-binary", "subset-bad-metadata", "subset-wrong-dir",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {
-				t.Fatalf("race scope %s: %v\n%s", mode, err, out)
-			}
+			runEmbeddedPoolCase(t, mode, script, mock)
 		})
 	}
 }
@@ -392,12 +493,13 @@ diff <(printf '%s' "$WANT_CALLS") "$CASE_DIR/calls" >&2 || exit 92
 if [[ "$1" == version ]]; then exit 0; fi
 [[ "$1" == test ]] || exit 99
 shift
+[[ " $* " == *" -count=1 "* ]] || exit 98
 race=0
 args=()
 for arg; do
  case "$arg" in
   -race) race=1 ;;
-  -mod=*|-vet=*|-gcflags=*) ;;
+  -mod=*|-vet=*|-gcflags=*|-count=1) ;;
   *) args+=("$arg") ;;
  esac
 done
@@ -654,4 +756,133 @@ fi
 			t.Fatalf("%v\n%s", err, out)
 		}
 	})
+}
+
+// Use Go's real build constraints and a committed PR diff. Importing an
+// affected package only in tests must not select the owner's consumers.
+func TestUTImpact(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	script, err := filepath.Abs("ut_impact.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(path, body string) {
+		t.Helper()
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func() string {
+		run("git", "add", ".")
+		run("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--no-gpg-sign", "-qm", "fixture")
+		return run("git", "rev-parse", "HEAD")
+	}
+	run("git", "init", "-q")
+	write("go.mod", "module example.org/m\ngo 1.23")
+	write("a/a.go", "package a")
+	write("a/a_test.go", "package a")
+	write("b/b.go", "package b\nimport _ \"example.org/m/a\"")
+	write("c/c.go", "package c")
+	// An external test reaches b through a package outside the runner's
+	// inventory. Its own tests must never propagate to c.
+	write("helper/helper.go", "package helper\nimport _ \"example.org/m/b\"")
+	write("helper/helper_test.go", "package helper\nimport _ \"example.org/m/native\"")
+	write("c/c_test.go", "package c_test\nimport _ \"example.org/m/helper\"")
+	write("d/d.go", "package d\nimport _ \"example.org/m/c\"")
+	write("d/d_test.go", "package d")
+	write("native/n.go", "package native\nimport \"C\"")
+	write("e/e_test.go", "//go:build !race\n\npackage e\nimport (_ \"example.org/m/a\"; _ \"example.org/m/native\")")
+	write("e/e.go", "package e")
+	write("f/f_test.go", "//go:build race && matrixone_test\n\npackage f\nimport _ \"example.org/m/b\"")
+	write("f/f.go", "package f")
+	base := commit()
+	check := func(want, head string, targets ...string) {
+		t.Helper()
+		event := filepath.Join(root, ".git", "event.json")
+		write(".git/event.json", fmt.Sprintf(`{"pull_request":{"base":{"ref":"main"},"head":{"sha":"%s"}}}`, head))
+		if len(targets) == 0 {
+			targets = []string{"example.org/m/a", "example.org/m/b", "example.org/m/c", "example.org/m/d", "example.org/m/e", "example.org/m/f"}
+		}
+		args := append([]string{script, "matrixone_test", "example.org/m/embed", base}, targets...)
+		cmd := exec.Command("python3", args...)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=1", "GITHUB_EVENT_PATH="+event)
+		out, err := cmd.CombinedOutput()
+		got := strings.ReplaceAll(strings.TrimSpace(string(out)), "affected\texample.org/m/", "")
+		if err != nil || (want == "" && !strings.HasPrefix(got, "UT impact unavailable:")) ||
+			(want != "" && got != want) {
+			t.Fatalf("impact %q (%v), want %q", got, err, want)
+		}
+	}
+	write("a/a.go", "package a\nconst X = 1")
+	head := commit()
+	check("", base)                                                  // Stale event
+	check("a\nb\nc\ne\nf", head)                                     // e needs a native dependency only without -race
+	check("skip\tnative\nb\nc\nf", head, "./b", "./c", "./d", "./f") // a is an input but not a test target
+	base = head
+	write("a/a_test.go", "package a\n// test helper changed")
+	head = commit()
+	check("skip\tnative\nskip\trotation\na", head)
+	check("", head, "example.org/m/b") // the edited package is excluded
+	base = head
+	write("a/a_test.go", "package a\nimport _ \"example.org/m/native\"")
+	head = commit()
+	check("skip\trotation\na", head)
+	write("d/d.go", "package d\nconst Y = 1")
+	check("", head) // Dirty source outside the committed diff
+	base = commit()
+	write("a/a_test.go", "package a\n// another change")
+	write("a/testdata/input", "fixture")
+	check("", commit())
+	base = run("git", "rev-parse", "HEAD")
+	if err := os.Remove(filepath.Join(root, "a/a_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	check("", commit())
+}
+
+func TestIncrementalUTRouting(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+function logger() { :; }
+UT_RACE_SCOPE=rotate UT_MERGE_BASE=base GITHUB_EVENT_NAME=pull_request_target GITHUB_EVENT_PATH=event
+function check() {
+ local light_test_scope=$'a\nb' hnsw_package=h serial_test_scope=s cluster_test_scope=c
+ local resource_heavy_test_scope=r engine_test_scope=e plan_package=p shard_engine=1 full_cluster_scope=""
+ local test_scope=$'a\nb\nh\ns\nc\nr\ne\np'
+ local affected_scope=$selection
+ if [[ -n "$(incremental_ut_base)" ]]; then restrict_ut_packages || exit 91; fi
+ local result="$light_test_scope$hnsw_package$serial_test_scope$cluster_test_scope$resource_heavy_test_scope$engine_test_scope$plan_package:$shard_engine"
+ [[ "${result//$'\n'/}" == "$1" ]] || { echo "got $result, expected $1"; exit 90; }
+}
+selection=$'b\nr'
+check br:0
+selection=$'h\ns\nc\ne\np'
+check hscep:1
+selection=$'b\nmissing'
+check abhscrep:1
+selection=b
+UT_NIGHTLY=1 check abhscrep:1
+UT_INCREMENTAL=0 check abhscrep:1
+UT_SHARD=light check abhscrep:1
+UT_MERGE_BASE="" check abhscrep:1
+`
+	if out, err := scheduleHarness(t, script); err != nil {
+		t.Fatalf("incremental routing: %v\n%s", err, out)
+	}
 }

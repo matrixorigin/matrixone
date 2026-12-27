@@ -66,74 +66,19 @@ func TestPrunePartitionByExpr(t *testing.T) {
 	t.Run("normal filter", func(t *testing.T) {
 		// hash 2
 		// 1%2=1, 2%2=0, 3%2=1
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: 10},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						Obj:     0,
-						ObjName: "=",
+		expr := plan.NewFunctionExpr(plan.Type{Id: 10}, &plan.ObjectRef{Obj: 0, ObjName: "="}, []*plan.Expr{
+			plan.NewFunctionExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 64424509440, ObjName: "%"}, []*plan.Expr{
+				plan.NewFunctionExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 90194313216, ObjName: "cast"}, []*plan.Expr{
+					plan.NewColExpr(plan.Type{Id: 22}, 0, 0, ""),
+					{
+						Typ:  plan.Type{Id: 28},
+						Expr: &plan.Expr_T{T: &plan.TargetType{}},
 					},
-					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: 28},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{
-										Obj:     64424509440,
-										ObjName: "%",
-									},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: 28},
-											Expr: &plan.Expr_F{
-												F: &plan.Function{
-													Func: &plan.ObjectRef{
-														Obj:     90194313216,
-														ObjName: "cast",
-													},
-													Args: []*plan.Expr{
-														{
-															Typ: plan.Type{Id: 22},
-															Expr: &plan.Expr_Col{
-																Col: &plan.ColRef{
-																	RelPos: 0,
-																	ColPos: 0,
-																},
-															},
-														},
-														{
-															Typ:  plan.Type{Id: 28},
-															Expr: &plan.Expr_T{T: &plan.TargetType{}},
-														},
-													},
-												},
-											},
-										},
-										{
-											Typ: plan.Type{Id: 28},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_U64Val{U64Val: 2},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-						{
-							Typ: plan.Type{Id: 28},
-							Expr: &plan.Expr_Lit{
-								Lit: &plan.Literal{
-									Value: &plan.Literal_U64Val{U64Val: 0},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
+				}),
+				plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}),
+			}),
+			plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 0}}),
+		})
 
 		partition := partition.Partition{
 			Expr: expr,
@@ -180,146 +125,34 @@ func TestPrune(t *testing.T) {
 		metadata := partition.PartitionMetadata{
 			Partitions: []partition.Partition{
 				{
-					Expr: &plan.Expr{
-						Typ: plan.Type{Id: 10},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									Obj:     0,
-									ObjName: "=",
+					Expr: plan.NewFunctionExpr(plan.Type{Id: 10}, &plan.ObjectRef{Obj: 0, ObjName: "="}, []*plan.Expr{
+						plan.NewFunctionExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 64424509440, ObjName: "%"}, []*plan.Expr{
+							plan.NewFunctionExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 90194313216, ObjName: "cast"}, []*plan.Expr{
+								plan.NewColExpr(plan.Type{Id: 22}, 1, 0, "name"),
+								{
+									Typ:  plan.Type{Id: 28},
+									Expr: &plan.Expr_T{T: &plan.TargetType{}},
 								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     64424509440,
-													ObjName: "%",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_F{
-															F: &plan.Function{
-																Func: &plan.ObjectRef{
-																	Obj:     90194313216,
-																	ObjName: "cast",
-																},
-																Args: []*plan.Expr{
-																	{
-																		Typ: plan.Type{Id: 22},
-																		Expr: &plan.Expr_Col{
-																			Col: &plan.ColRef{
-																				RelPos: 1,
-																				ColPos: 0,
-																				Name:   "name",
-																			},
-																		},
-																	},
-																	{
-																		Typ:  plan.Type{Id: 28},
-																		Expr: &plan.Expr_T{T: &plan.TargetType{}},
-																	},
-																},
-															},
-														},
-													},
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_U64Val{U64Val: 2},
-															},
-														},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Value: &plan.Literal_U64Val{U64Val: 0},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
+							}),
+							plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}),
+						}),
+						plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 0}}),
+					}),
 				},
 				{
-					Expr: &plan.Expr{
-						Typ: plan.Type{Id: 10},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									Obj:     0,
-									ObjName: "=",
+					Expr: plan.NewFunctionExpr(plan.Type{Id: 10}, &plan.ObjectRef{Obj: 0, ObjName: "="}, []*plan.Expr{
+						plan.NewFunctionExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 64424509440, ObjName: "%"}, []*plan.Expr{
+							plan.NewFunctionExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 90194313216, ObjName: "cast"}, []*plan.Expr{
+								plan.NewColExpr(plan.Type{Id: 22}, 1, 0, "name"),
+								{
+									Typ:  plan.Type{Id: 28},
+									Expr: &plan.Expr_T{T: &plan.TargetType{}},
 								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     64424509440,
-													ObjName: "%",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_F{
-															F: &plan.Function{
-																Func: &plan.ObjectRef{
-																	Obj:     90194313216,
-																	ObjName: "cast",
-																},
-																Args: []*plan.Expr{
-																	{
-																		Typ: plan.Type{Id: 22},
-																		Expr: &plan.Expr_Col{
-																			Col: &plan.ColRef{
-																				RelPos: 1,
-																				ColPos: 0,
-																				Name:   "name",
-																			},
-																		},
-																	},
-																	{
-																		Typ:  plan.Type{Id: 28},
-																		Expr: &plan.Expr_T{T: &plan.TargetType{}},
-																	},
-																},
-															},
-														},
-													},
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_U64Val{U64Val: 2},
-															},
-														},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Value: &plan.Literal_U64Val{U64Val: 1},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
+							}),
+							plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}),
+						}),
+						plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
+					}),
 				},
 			},
 		}
@@ -342,12 +175,7 @@ func TestPrune(t *testing.T) {
 		metadata := partition.PartitionMetadata{
 			Partitions: []partition.Partition{
 				{
-					Expr: &plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_bool)},
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}},
-						},
-					},
+					Expr: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}),
 				},
 			},
 		}

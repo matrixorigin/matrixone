@@ -19,41 +19,28 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/stretchr/testify/require"
 )
 
 func TestJsonContainsConstantPathCache(t *testing.T) {
 	op := newOpBuiltInJsonContains()
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"k":1}`, `{"k":2}`, `{"k":1}`}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`, `1`, `2`}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.k"}, nil),
-		},
+	checkFunction(t, proc, op.jsonContains,
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0, 0}, nil),
-		op.jsonContains,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"k":1}`, `{"k":2}`, `{"k":1}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`, `1`, `2`}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.k"}, nil),
 	)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestJsonContainsDynamicPathAndNull(t *testing.T) {
 	op := newOpBuiltInJsonContains()
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"k":1,"a":2}`, `{"k":1,"a":2}`, `{"k":1,"a":2}`}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`, `1`, `2`}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.k", "", "$.a"}, []bool{false, true, false}),
-		},
+	checkFunction(t, proc, op.jsonContains,
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0, 1}, []bool{false, true, false}),
-		op.jsonContains,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"k":1,"a":2}`, `{"k":1,"a":2}`, `{"k":1,"a":2}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`, `1`, `2`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.k", "", "$.a"}, []bool{false, true, false}),
 	)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestJsonContainsInvalidPath(t *testing.T) {
@@ -82,18 +69,12 @@ func TestJsonContainsInvalidPath(t *testing.T) {
 				targets[i] = `{"k":1}`
 				candidates[i] = `1`
 			}
-			testCase := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), targets, nil),
-					NewFunctionTestInput(types.T_varchar.ToType(), candidates, nil),
-					test.paths,
-				},
+			checkFunction(t, proc, op.jsonContains,
 				NewFunctionTestResult(types.T_int64.ToType(), true, make([]int64, test.rows), nil),
-				op.jsonContains,
+				NewFunctionTestInput(types.T_varchar.ToType(), targets, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), candidates, nil),
+				test.paths,
 			)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }

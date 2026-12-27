@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -77,22 +78,11 @@ func (s *groupConcatWarningSession) AppendWarningBatch(
 // col 0 = a int32
 
 func colExpr(pos int32, t types.T) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(t)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(t)}, 0, pos, "")
 }
 
 func colExprWithType(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:      int32(typ.Oid),
-			Width:   typ.Width,
-			Scale:   typ.Scale,
-			Charset: uint32(typ.Charset),
-		},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale, Charset: uint32(typ.Charset)}, 0, pos, "")
 }
 
 func sumAgg(pos int32) aggexec.AggFuncExecExpression {
@@ -122,12 +112,10 @@ func countStarLiteralAgg() aggexec.AggFuncExecExpression {
 	return aggexec.MakeAggFunctionExpression(
 		aggexec.AggIdOfCountStar,
 		false,
-		[]*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 1},
-			}},
-		}},
+		[]*plan.Expr{plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int64), NotNullable: true},
+			&plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}},
+		)},
 		nil,
 	)
 }
@@ -564,7 +552,7 @@ func resetChildren(g *Group, proc *process.Process) {
 	for _, child := range g.Children {
 		child.Free(proc, false, nil)
 	}
-	bat := colexec.MakeMockBatchs(proc.Mp())
+	bat := testbatch.Mixed(proc.Mp())
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	g.Children = nil
 	g.AppendChild(op)

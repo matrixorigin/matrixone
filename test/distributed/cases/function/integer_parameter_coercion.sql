@@ -69,8 +69,13 @@ deallocate prepare bit_source;
 prepare lineage_source from 'select substring_index("a.b.c.d",".",coalesce((select ? where true),2.5e0)),substring_index("a.b.c.d",".",(select 0e0 where false union all select x from (select ? x) d)),substring_index("a.b.c.d",".",(with recursive r(n) as (select ? union all select n from r where false) select n from r)),substring_index("a.b.c.d",".",bit_count(?))';
 set @v=1.5e0,@bits=2;
 execute lineage_source using @v,@v,@v,@bits;
+-- The numeric bind above makes nested BIT_COUNT count one set bit in 2.
 set @v='1.5',@bits='2';
 execute lineage_source using @v,@v,@v,@bits;
+-- With no numeric history, the same text has three set bits in byte 0x32.
+prepare fresh_bits from 'select substring_index("a.b.c.d",".",bit_count(?))';
+execute fresh_bits using @bits;
+deallocate prepare fresh_bits;
 set @v=null,@bits=null;
 execute lineage_source using @v,@v,@v,@bits;
 deallocate prepare lineage_source;

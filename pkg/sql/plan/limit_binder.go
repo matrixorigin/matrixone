@@ -57,7 +57,7 @@ func (b *LimitBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 	if err != nil {
 		return nil, err
 	}
-	if expr.GetLit() != nil && expr.GetLit().Isnull && preparedSourceBindings(b.GetContext()) != nil {
+	if isRoot && expr.GetLit() != nil && expr.GetLit().Isnull && preparedSourceBindings(b.GetContext()) != nil {
 		if param, ok := unwrapParenExpr(astExpr).(*tree.ParamExpr); ok {
 			// Prepared NULL pagination is evaluated at execution (NULL LIMIT
 			// yields no rows; NULL OFFSET is zero). Ordinary literal NULL below
@@ -80,6 +80,12 @@ func (b *LimitBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			clause = "OFFSET"
 		}
 		return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s cannot be NULL", clause)
+	}
+
+	// Only the clause's result has the pagination type. Nested arguments keep
+	// their own binding semantics; restrictions such as BindColRef still apply.
+	if !isRoot {
+		return expr, nil
 	}
 
 	if expr.Typ.Id != int32(types.T_uint64) {

@@ -40,21 +40,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-var kAlwaysFalseExpr = &plan.Expr{
-	Typ: plan.Type{
-		Id:          int32(types.T_bool),
-		Width:       1,
-		Scale:       0,
-		NotNullable: true,
-	},
-	Expr: &plan.Expr_Lit{
-		Lit: &plan.Literal{
-			Value: &plan.Literal_Bval{
-				Bval: false,
-			},
-		},
-	},
-}
+var kAlwaysFalseExpr = plan.NewLiteralExpr(
+	plan.Type{Id: int32(types.T_bool), Width: 1, Scale: 0, NotNullable: true},
+	&plan.Literal{Value: &plan.Literal_Bval{Bval: false}},
+)
 
 // StoredProcedureVariablePrefix distinguishes bare procedure locals from
 // @user variables in plan.VarRef and the process variable resolvers. Reserve
@@ -491,20 +480,12 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.impl.BindSubquery(exprImpl, isRoot)
 
 	case *tree.DefaultVal:
-		return &Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: true,
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, &Const{
+			Isnull: false,
+			Value: &plan.Literal_Defaultval{
+				Defaultval: true,
 			},
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Isnull: false,
-					Value: &plan.Literal_Defaultval{
-						Defaultval: true,
-					},
-				},
-			},
-		}, nil
+		}), nil
 	case *tree.DefaultFunc:
 		if exprImpl.Col == nil {
 			return nil, moerr.NewInvalidInput(b.GetContext(), "invalid argument to DEFAULT function")
@@ -597,6 +578,10 @@ func unwrapParenExpr(astExpr tree.Expr) tree.Expr {
 		}
 		astExpr = paren.Expr
 	}
+}
+
+func isStatementDigestFunction(name string) bool {
+	return name == "statement_digest" || name == "statement_digest_text"
 }
 
 func isStatementDigestLiteralAST(astExpr tree.Expr) bool {
@@ -792,10 +777,10 @@ func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool
 		// Retain the zero-bound declaration before the ordinary TEXT envelope
 		// crosses projection/folding boundaries. This NULL witness is metadata
 		// only: it never supplies a value or changes numeric conversion types.
-		ensurePreparedNumericMetadata(variable).StringDomainSource = &Expr{
-			Typ:  makeSimplePlan2Type(types.T_varchar),
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		ensurePreparedNumericMetadata(variable).StringDomainSource = plan.NewLiteralExpr(
+			makeSimplePlan2Type(types.T_varchar),
+			&plan.Literal{Isnull: true},
+		)
 	}
 	if !astExpr.System && b.numericParamType != nil {
 		// User variables are text-backed when their assignment came from a
@@ -826,6 +811,10 @@ func (b *baseBinder) resolveUserVariableType(expr *tree.VarExpr) (Type, bool) {
 			return frozen.typ, true
 		}
 	}
+	return b.resolveCurrentUserVariableType(expr)
+}
+
+func (b *baseBinder) resolveCurrentUserVariableType(expr *tree.VarExpr) (Type, bool) {
 	if b.builder == nil || b.builder.compCtx == nil {
 		return Type{}, false
 	}
@@ -907,16 +896,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			typ = *DeepCopyType(b.ctx.timeBoundaryType)
 			typ.NotNullable = true
 		}
-		expr = &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.timeTag,
-					ColPos: colPos,
-					Name:   col,
-				},
-			},
-		}
+		expr = plan.NewColExpr(typ, b.ctx.timeTag, colPos, col)
 		b.ctx.timeByAst[name] = colPos
 		b.ctx.times = append(b.ctx.times, expr)
 		return
@@ -984,28 +964,10 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 				// We need to use the same tag, not ctx.projectTag
 				projExpr := b.ctx.projects[selectItem.idx]
 				if colExpr, ok := projExpr.Expr.(*plan.Expr_Col); ok {
-					return &plan.Expr{
-						Typ: projExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: colExpr.Col.RelPos,
-								ColPos: colExpr.Col.ColPos,
-								Name:   col,
-							},
-						},
-					}, nil
+					return plan.NewColExpr(projExpr.Typ, colExpr.Col.RelPos, colExpr.Col.ColPos, col), nil
 				}
 				// Fallback to projectTag if the project expression is not a column reference
-				return &plan.Expr{
-					Typ: projExpr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: b.ctx.projectTag,
-							ColPos: selectItem.idx,
-							Name:   col,
-						},
-					},
-				}, nil
+				return plan.NewColExpr(projExpr.Typ, b.ctx.projectTag, selectItem.idx, col), nil
 			}
 			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column %s does not exist", name)
 		} else {
@@ -1235,16 +1197,7 @@ func (b *baseBinder) correlatedFullGroupByAggregateRef(relPos, colPos int32, col
 		return 0, 0, false
 	}
 
-	source := &plan.Expr{
-		Typ: *typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-				Name:   col,
-			},
-		},
-	}
+	source := plan.NewColExpr(*typ, relPos, colPos, col)
 	agg, err := BindFuncExprImplByPlanExpr(b.builder.compCtx.GetContext(), "any_value", []*plan.Expr{source})
 	if err != nil {
 		return 0, 0, false
@@ -5295,6 +5248,22 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			args[idx] = expr
 		}
 	}
+	if name == "nth_value" && len(args) == 2 {
+		// Only the offset reads its current assignment type. Other occurrences
+		// of this variable keep the type and string domain fixed at PREPARE.
+		variable, direct := unwrapParenExpr(astArgs[1]).(*tree.VarExpr)
+		if state := preparedBindingState(b.GetContext()); state != nil && direct && !variable.System && args[1].GetV() != nil {
+			typ, ok := b.resolveCurrentUserVariableType(variable)
+			if !ok || types.T(typ.Id) == types.T_any {
+				typ = makeSimplePlan2Type(types.T_text)
+			}
+			args[1].Typ = typ
+			if !types.T(typ.Id).IsMySQLString() {
+				args[1].GetV().BoundStringDomain = 0
+			}
+			state.valueDependent = true
+		}
+	}
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	if name == "coalesce" && b.builder != nil && b.builder.isPrepareStatement &&
 		preparedSourceBindings(b.GetContext()) == nil {
@@ -5688,7 +5657,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		integerInputs = b.builder.integerPrecision.functionInputs(b.ctx, name, args)
 	}
 	callCtx := b.GetContext()
-	if name == "statement_digest_text" && len(astArgs) == 1 {
+	if isStatementDigestFunction(name) && len(astArgs) == 1 {
 		callCtx = function.WithStatementDigestLiteralArg(callCtx, isStatementDigestLiteralAST(astArgs[0]))
 	}
 	if b.builder != nil {
@@ -6134,10 +6103,7 @@ func markPreparedTemporalNumericPeer(expr *Expr, temporal Type) {
 	metadata.ProvisionalResultPeerWidth = temporal.Width
 	metadata.ProvisionalResultPeerScale = temporal.Scale
 	if literal := expr.GetLit(); literal != nil {
-		literal.Src = &Expr{
-			Typ:  temporal,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		literal.Src = plan.NewLiteralExpr(temporal, &plan.Literal{Isnull: true})
 	}
 }
 
@@ -7901,17 +7867,24 @@ between_fallback:
 }
 
 // validateNthValueArgs enforces MySQL's bind-time contract for NTH_VALUE:
-// the offset must be a constant positive integer or a positional parameter.
-// Folding first keeps valid constant expressions, such as 1 + 1, compatible
-// with MySQL.
+// the offset must be a constant positive integer, positional parameter, or
+// direct user variable. Folding first keeps valid constant expressions, such
+// as 1 + 1, compatible with MySQL. Dynamic values are checked at execution.
 func validateNthValueArgs(ctx context.Context, proc *process.Process, args []*plan.Expr) error {
 	if len(args) != 2 {
 		return moerr.NewWrongArguments(ctx, "nth_value")
 	}
 
-	if isDirectDynamicParam(args[1]) {
-		// Keep the marker intact so execution can validate both its source type
-		// and its value after binding.
+	if variable := args[1].GetV(); isDirectDynamicParam(args[1]) ||
+		(variable != nil && !variable.System) {
+		// Keep the dynamic source intact so execution can validate its type and
+		// value after binding. A dynamic NULL is handled as a NULL result.
+		return nil
+	}
+	if lit := args[1].GetLit(); lit != nil && lit.Isnull && lit.GetSrc().GetP() != nil {
+		// Execute-time materialization retains marker provenance for a dynamic
+		// NULL. A literal NULL in the original SQL has no such source and is
+		// still rejected below.
 		return nil
 	}
 	if proc == nil {
@@ -8614,13 +8587,7 @@ func stringDomainSourceFunctionWitness(source *Expr) (*Expr, bool) {
 		}
 		args[i] = compactStringDomainWitnessArg(arg)
 	}
-	witness := &Expr{
-		Typ: source.Typ,
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: fn.Func.GetObjName()},
-			Args: args,
-		}},
-	}
+	witness := plan.NewFunctionExpr(source.Typ, &plan.ObjectRef{ObjName: fn.Func.GetObjName()}, args)
 	// Missing-input boundaries need runtime lineage and the independent local
 	// declaration. Function metadata never contains that lineage itself.
 	if declaration := source.GetPreparedNumeric().GetStringDomainSource(); declaration != nil {
@@ -9135,9 +9102,7 @@ func (c *stringDomainWitnessCollector) witness(source *Expr, fallback uint8) *Ex
 	if len(args) == 1 {
 		return args[0]
 	}
-	witness := &Expr{Typ: source.Typ, Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "coalesce"}, Args: args,
-	}}}
+	witness := plan.NewFunctionExpr(source.Typ, &plan.ObjectRef{ObjName: "coalesce"}, args)
 	if source.GetPreparedNumeric().GetStringDomainSource() != nil {
 		// Keep the independent local declaration without copying a value graph.
 		ensurePreparedNumericMetadata(witness).StringDomainSource = stringDeclarationWitnessArg(source)
@@ -9578,6 +9543,7 @@ func rebindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
+	ctx = function.WithBoundTrimBinding(ctx, original.GetFunc().GetObj())
 	bound, err := bindFuncExprImplByPlanExpr(
 		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
 	if err == nil && plan.IsGuardedLiteralCase(original) {
@@ -10430,15 +10396,7 @@ func bindFuncExprImplByPlanExpr(
 				returnType := fGet.GetReturnType()
 				exprType := makePlan2Type(&returnType)
 				exprType.NotNullable = function.DeduceNotNullableForBinding(ctx, funcID, inArgs)
-				newExpr = &Expr{
-					Typ: exprType,
-					Expr: &plan.Expr_F{
-						F: &plan.Function{
-							Func: getFunctionObjRef(funcID, name),
-							Args: inArgs,
-						},
-					},
-				}
+				newExpr = plan.NewFunctionExpr(exprType, getFunctionObjRef(funcID, name), inArgs)
 			} else if len(inExprList) > 0 {
 				orExprList = append(inExprList, orExprList...)
 			}
@@ -10634,23 +10592,23 @@ func bindFuncExprImplByPlanExpr(
 			}
 		}
 	}
-	if err == nil && name == "statement_digest_text" && len(args) == 1 && args[0] != nil {
+	if err == nil && isStatementDigestFunction(name) && len(args) == 1 && args[0] != nil {
+		targetID, targetOverload := function.DecodeOverloadID(fGet.GetEncodedOverloadID())
 		allowPublic := false
 		if args[0].GetLit() != nil {
 			if originalBoundExpr == nil {
 				allowPublic = function.IsStatementDigestLiteralArg(ctx)
 			} else if fn := originalBoundExpr.GetF(); fn != nil && fn.Func != nil {
 				fid, overload := function.DecodeOverloadID(fn.Func.Obj)
-				if fid == function.STATEMENT_DIGEST_TEXT &&
+				if fid == targetID &&
 					!function.IsStatementDigestUndisclosedOverload(overload) {
 					allowPublic = true
 				}
 			}
 		}
 		if !allowPublic {
-			_, overload := function.DecodeOverloadID(fGet.GetEncodedOverloadID())
 			fGet, err = function.GetFunctionByNameWithOverload(
-				ctx, name, lookupTypes, function.StatementDigestUndisclosedOverload(overload))
+				ctx, name, lookupTypes, function.StatementDigestUndisclosedOverload(targetOverload))
 		}
 	}
 	if err != nil {
@@ -14352,17 +14310,12 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 				if err != nil {
 					return nil, err
 				}
-				expr := &Expr{
-					Expr: &plan.Expr_Lit{
-						Lit: &Const{
-							Isnull: false,
-							Value: &plan.Literal_Decimal64Val{
-								Decimal64Val: &plan.Decimal64{A: int64(d64)},
-							},
-						},
+				expr := plan.NewLiteralExpr(typ, &Const{
+					Isnull: false,
+					Value: &plan.Literal_Decimal64Val{
+						Decimal64Val: &plan.Decimal64{A: int64(d64)},
 					},
-					Typ: typ,
-				}
+				})
 				markDecimalLiteralRequiresV82(expr, sourceLiteral, literal, normalizedWidth)
 				return expr, nil
 			}
@@ -14373,17 +14326,12 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 				}
 				a := int64(d128.B0_63)
 				b := int64(d128.B64_127)
-				expr := &Expr{
-					Expr: &plan.Expr_Lit{
-						Lit: &Const{
-							Isnull: false,
-							Value: &plan.Literal_Decimal128Val{
-								Decimal128Val: &plan.Decimal128{A: a, B: b},
-							},
-						},
+				expr := plan.NewLiteralExpr(typ, &Const{
+					Isnull: false,
+					Value: &plan.Literal_Decimal128Val{
+						Decimal128Val: &plan.Decimal128{A: a, B: b},
 					},
-					Typ: typ,
-				}
+				})
 				markDecimalLiteralRequiresV82(expr, sourceLiteral, literal, normalizedWidth)
 				return expr, nil
 			}
@@ -14414,22 +14362,12 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 
 		if useDecimal64 {
 			d64 := types.Decimal64(d128.B0_63)
-			expr := &Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &Const{
-						Isnull: false,
-						Value: &plan.Literal_Decimal64Val{
-							Decimal64Val: &plan.Decimal64{A: int64(d64)},
-						},
-					},
+			expr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal64), Width: 18, Scale: scale, NotNullable: true}, &Const{
+				Isnull: false,
+				Value: &plan.Literal_Decimal64Val{
+					Decimal64Val: &plan.Decimal64{A: int64(d64)},
 				},
-				Typ: plan.Type{
-					Id:          int32(types.T_decimal64),
-					Width:       18,
-					Scale:       scale,
-					NotNullable: true,
-				},
-			}
+			})
 			markDecimalLiteralRequiresV82(expr, sourceLiteral, literal, normalizedWidth)
 			return expr, nil
 		}
@@ -14437,22 +14375,12 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		// Use decimal128 for higher precision
 		a := int64(d128.B0_63)
 		b := int64(d128.B64_127)
-		expr := &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Isnull: false,
-					Value: &plan.Literal_Decimal128Val{
-						Decimal128Val: &plan.Decimal128{A: a, B: b},
-					},
-				},
+		expr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale, NotNullable: true}, &Const{
+			Isnull: false,
+			Value: &plan.Literal_Decimal128Val{
+				Decimal128Val: &plan.Decimal128{A: a, B: b},
 			},
-			Typ: plan.Type{
-				Id:          int32(types.T_decimal128),
-				Width:       38,
-				Scale:       scale,
-				NotNullable: true,
-			},
-		}
+		})
 		markDecimalLiteralRequiresV82(expr, sourceLiteral, literal, normalizedWidth)
 		return expr, nil
 	case tree.P_float64:
@@ -15609,16 +15537,11 @@ func resetDateFunction(ctx context.Context, dateExpr *Expr, intervalExpr *Expr) 
 	}
 	list.List[0] = intervalExpr
 	strType := makeGeneratedPlan2Type(types.T_char, 0, 0, false)
-	strExpr := &Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{
-				Value: &plan.Literal_Sval{
-					Sval: "day",
-				},
-			},
+	strExpr := plan.NewLiteralExpr(strType, &Const{
+		Value: &plan.Literal_Sval{
+			Sval: "day",
 		},
-		Typ: strType,
-	}
+	})
 	list.List[1] = strExpr
 	expr := &plan.Expr_List{
 		List: list,
@@ -16262,12 +16185,7 @@ func resolveColumnDefaultFuncExpr(
 
 func typedNullExpr(typ plan.Type) *plan.Expr {
 	typ.NotNullable = false
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{Isnull: true},
-		},
-	}
+	return plan.NewLiteralExpr(typ, &Const{Isnull: true})
 }
 
 func temporalZeroDefaultExpr(ctx context.Context, typ plan.Type) (*plan.Expr, error) {

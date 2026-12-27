@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -87,8 +88,8 @@ func TestMergeRecursiveFreeWithoutReset(t *testing.T) {
 	arg := NewArgument()
 	defer arg.Release()
 
-	first := colexec.MakeMockBatchs(proc.Mp())
-	last := colexec.MakeMockBatchs(proc.Mp())
+	first := testbatch.Mixed(proc.Mp())
+	last := testbatch.Mixed(proc.Mp())
 	last.SetLast()
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, last})
 	arg.AppendChild(child)
@@ -229,7 +230,7 @@ func TestMergeRecursiveFailedReuseDropsStaleCacheAndCharge(t *testing.T) {
 
 func resetChildren(arg *MergeRecursive, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)

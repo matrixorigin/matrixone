@@ -410,7 +410,7 @@ func TestODKUNoOpActionRestoresImplicitColumnsImmediately(t *testing.T) {
 			}
 			ctr := &container{joinBat1: left, joinBat2: right, exprExecs: execs, stableCols: []int32{0, 1}}
 			defer ctr.cleanStableUpdateVecs(proc)
-			changed, err := ctr.applyUpdateExpressions(proc, []int32{0, 1}, []int32{0})
+			changed, err := ctr.applyUpdateExpressions(proc, []int32{0, 1}, []int32{0}, true)
 			require.NoError(t, err)
 			require.Equal(t, tc.changed, changed == updateChanged)
 			if !tc.changed {
@@ -591,7 +591,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 	}
 	defer ctr.cleanStableUpdateVecs(proc)
 
-	changed, err := ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
+	changed, err := ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0}, true)
 	require.NoError(t, err)
 	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
@@ -602,7 +602,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(rightValue, int32(12), false, proc.Mp()))
 	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0),
 		"advancing the probe row must not mutate the prior logical result")
-	changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
+	changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0}, true)
 	require.NoError(t, err)
 	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(12), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
@@ -610,7 +610,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 	for value := int32(13); value < 100; value++ {
 		rightValue.CleanOnlyData()
 		require.NoError(t, vector.AppendFixed(rightValue, value, false, proc.Mp()))
-		changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
+		changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0}, true)
 		require.NoError(t, err)
 		require.Equal(t, updateChanged, changed)
 	}

@@ -66,6 +66,22 @@ func TestLikePatternPreparation(t *testing.T) {
 		{name: "custom escape", pattern: "a!_%b", yes: "a_XXb", no: "axXXb", escape: "!", explicit: true},
 		{name: "no escape", pattern: `a\_%b`, yes: "a\\xXXb", no: "axXXb", explicit: true},
 		{name: "ILIKE segments", pattern: "A%B%C", yes: "aXXbYYc", no: "xaXXbYYc", insensitive: true},
+		{name: "ILIKE escaped partial rune", pattern: "%a%\\\xad%", yes: "A\xad", no: "a中", insensitive: true},
+		{name: "ILIKE partial rune", pattern: "%\xa9%", yes: "\xa9", no: "é", insensitive: true},
+		{name: "ILIKE literal excludes partial prefix", pattern: "\xe4%", yes: "\xe4B", no: "中B", insensitive: true},
+		{name: "ILIKE literal excludes partial suffix", pattern: "%\xad", yes: "A\xad", no: "A中", insensitive: true},
+		{name: "ILIKE malformed token overlap", pattern: "%\x83\xbf%", yes: "a\x83\xbf", no: "a\xff", insensitive: true},
+		{name: "ILIKE truncated lead", pattern: "%\xe4%", yes: "\xe4", no: "中", insensitive: true},
+		{name: "ILIKE standalone malformed bytes", pattern: "%a%\\\xff%", yes: "A\xff", no: "A\xfe", insensitive: true},
+		{name: "ILIKE malformed byte", pattern: "\xff", yes: "\xff", no: "\xfe", insensitive: true},
+		{name: "ILIKE escaped byte identity", pattern: "%a%\\\xad%", yes: "A\xad", no: "a\ufffd", insensitive: true},
+		{name: "ILIKE replacement rune", pattern: "%\ufffd%", yes: "\ufffd", no: "\xff", insensitive: true},
+		{name: "ILIKE one malformed character", pattern: "_\xff", yes: "\xfe\xff", no: "\xff", insensitive: true},
+		{name: "ILIKE custom escape before malformed byte", pattern: "%界\xff_", yes: "\xff中", no: "\xfe中", escape: "界", explicit: true, insensitive: true},
+		{name: "ILIKE replacement escape", pattern: "\xff_", yes: "\xffX", no: "_", escape: "\ufffd", explicit: true, insensitive: true},
+		{name: "ILIKE wildcard cannot split malformed byte", pattern: "%ÿ%\xff", yes: "ÿ\xff", no: "\xff\xff", insensitive: true},
+		{name: "ILIKE wildcard cannot split replacement", pattern: "%\x00%\ufffd", yes: "\x00\ufffd", no: "\ufffd\ufffd", insensitive: true},
+		{name: "ILIKE escaped full rune", pattern: "%a%\\中%", yes: "A中", no: "a\xad", insensitive: true},
 		{name: "ILIKE unicode escape", pattern: "a界_%B", yes: "A_XXb", no: "AxXXb", escape: "界", explicit: true, insensitive: true},
 		{name: "NUL literal", pattern: "a%\x00%b", yes: "aX\x00Yb", no: "aXYb"},
 		{name: "segment limit boundary", pattern: "a%" + strings.Repeat("b", 64) + "%c", yes: "a" + strings.Repeat("b", 64) + "c", no: "abc"},
@@ -93,6 +109,32 @@ func TestLikePatternPreparation(t *testing.T) {
 				ok, info := tcc.Run()
 				require.True(t, ok, info)
 			})
+		}
+	}
+}
+
+func TestLikeCharacterIdentity(t *testing.T) {
+	// Removing the escape must not turn two malformed characters into é.
+	// Use explicit expectations independent of the regexp's UTF-8 decoding.
+	var rs regexpSet
+	for _, fold := range []likeFoldMode{likeFoldNone, likeFoldILike} {
+		for _, constant := range []bool{true, false} {
+			for _, tc := range []struct {
+				pattern string
+				want    []bool
+			}{
+				{"%a%\xc3\\\xa9%", []bool{false, false, false, false, false}},
+				{"%a%\ufffd%", []bool{false, true, false, false, true}},
+				{"%a%\\\xff%", []bool{false, false, true, false, false}},
+				{"a_\ufffd", []bool{false, true, false, false, true}},
+			} {
+				match := rs.likeMatchFn(context.Background(), constant, DefaultEscapeChar, true, fold)
+				for i, value := range []string{"aé", "a\ufffd\ufffd", "a\xff", "a\xfe", "a\xfe\ufffd"} {
+					got, err := match([]byte(value), []byte(tc.pattern))
+					require.NoError(t, err)
+					require.Equalf(t, tc.want[i], got, "fold=%d constant=%v value=%x pattern=%x", fold, constant, value, tc.pattern)
+				}
+			}
 		}
 	}
 }
@@ -383,18 +425,21 @@ func TestLikeFoldedFastPathsAgainstRegexp(t *testing.T) {
 		strings.Repeat("Special Requests ", 8), "special requests",
 	}
 	generalCI := types.NewWithCharset(types.T_varchar, 256, 0, types.CharsetUTF8)
+	bin := types.NewWithCharset(types.T_varchar, 256, 0, types.CharsetUTF8MB4Bin)
 	for _, pattern := range []string{
 		"", "%", "_", "s", "special", "_pecial", "%requests", "special_",
 		"special%", "%special%", "%special_", "_pecial%", "%special%requests%",
-		"special%requests", "%SPÉCIAL%",
+		"special%requests", "%SPÉCIAL%", `%spe\cial%re\quests%`,
 	} {
 		for _, tc := range []struct {
 			name string
+			typ  types.Type
 			fold likeFoldMode
 			fn   func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error
 		}{
-			{"LIKE general_ci", likeFoldGeneralCI, op.likeFn},
-			{"ILIKE", likeFoldILike, op.iLikeFn},
+			{"LIKE general_ci", generalCI, likeFoldGeneralCI, op.likeFn},
+			{"LIKE utf8mb4_bin", bin, likeFoldNone, op.likeFn},
+			{"ILIKE", generalCI, likeFoldILike, op.iLikeFn},
 		} {
 			want := make([]bool, len(values))
 			for row, value := range values {
@@ -404,11 +449,14 @@ func TestLikeFoldedFastPathsAgainstRegexp(t *testing.T) {
 				require.NoError(t, err)
 			}
 			tcc := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(generalCI, values, nil),
-				NewFunctionTestConstInput(generalCI, []string{pattern}, nil),
+				NewFunctionTestInput(tc.typ, values, nil),
+				NewFunctionTestConstInput(tc.typ, []string{pattern}, nil),
 			}, NewFunctionTestResult(types.T_bool.ToType(), false, want, nil), tc.fn)
 			ok, info := tcc.Run()
+			// Decoding may compact a folded copy, never the input vector.
+			after := string(tcc.parameters[1].GetBytesAt(0))
 			tcc.Free()
+			require.Equal(t, pattern, after, tc.name)
 			require.True(t, ok, "%s %q: %s", tc.name, pattern, info)
 		}
 	}

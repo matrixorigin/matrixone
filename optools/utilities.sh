@@ -16,14 +16,24 @@
 
 set -o nounset                                  # Treat unset variables as an error
 
+# Avoid spawning date for every checkpoint and log record. Bash before
+# 4.2 (including the macOS system shell) needs the external formatter.
+function format_ut_time() {
+    if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
+        printf -v "$1" "%($2)T" -1
+    else
+        printf -v "$1" '%s' "$(date "+$2")"
+    fi
+}
+
 function logger_base() {
-    local level=$1
-    local msg=$2
-	local log="$G_WKSP/$3"
     if [[ $# != 3 ]]; then
         echo "The number of argument is incorrect"
         exit 1
     fi
+    local level=$1
+    local msg=$2
+    local log="$G_WKSP/$3"
     local fn_stack=(${FUNCNAME[*]})
     local fn_name=""
     if [[ ${#fn_stack[*]} == 2 ]] && [[ 'mlog' == ${fn_stack[0]} ]]; then
@@ -31,15 +41,13 @@ function logger_base() {
     else
         fn_name="${fn_stack[@]:0-2:1}"
     fi
- 	if [[ ! -f $log ]]; then
-		touch $log
-	fi
     case $level in
-        "ERR") echo -e "[$(date +"%Y-%m-%d %H:%M:%S %z" | cut -b 1-35)] [$fn_name] [ERR] $msg" | tee -a $log;;
-        "WRN") echo -e "[$(date +"%Y-%m-%d %H:%M:%S %z" | cut -b 1-35)] [$fn_name] [WRN] $msg" | tee -a $log;;
-        "INF") echo -e "[$(date +"%Y-%m-%d %H:%M:%S %z" | cut -b 1-35)] [$fn_name] [INF] $msg" | tee -a $log;;
+        ERR|WRN|INF) ;;
         *) echo "Msg level is incorrect"; exit 1;;
     esac
+    local timestamp
+    format_ut_time timestamp '%Y-%m-%d %H:%M:%S %z'
+    echo -e "[$timestamp] [$fn_name] [$level] $msg" | tee -a "$log"
 }
 
 function horiz_rule() {
@@ -51,9 +59,11 @@ function horiz_rule() {
 
 function get_container_id(){
 	if [[ -f /proc/self/cgroup ]]; then
-		cat /proc/self/cgroup | awk -F'/' '{print $3}' | head -n 1 | cut -c1-16  | xargs
+		local id
+		IFS=/ read -r _ _ id _ < /proc/self/cgroup || return
+		printf '%s\n' "${id:0:16}"
 	else
-		echo "$(hostname)"
+		hostname
 	fi
 }
 
@@ -73,19 +83,10 @@ function cmd_timeout {
     )
 }
 
-G_TS=`date +%Y%m%d%H%M%S`
+format_ut_time G_TS '%Y%m%d%H%M%S'
 G_STAGE="${UT_WORKDIR:-$HOME}/scratch"
-if [[ ! -d $G_STAGE ]]; then mkdir -p $G_STAGE; fi
-
 G_CONT_ID=$(get_container_id)
 G_WKSP=$G_STAGE/$G_CONT_ID
-if [[ ! -d $G_WKSP ]]; then mkdir $G_WKSP; fi
+if [[ ! -d $G_WKSP ]]; then mkdir -p "$G_WKSP"; fi
 
-OSTYPE_PREFIX=$(echo ${OSTYPE} | sed "s/[-(0-9)].*//g")
-if [[ 'linux-gnu' == $OSTYPE_PREFIX ]]; then
-    G_OSTYPE='Linux'
-elif [[ 'darwin' == $OSTYPE_PREFIX ]]; then
-    G_OSTYPE='MacOS'
-else
-	G_OSTYPE=$OSTYPE
-fi
+OSTYPE_PREFIX=${OSTYPE%%[-(0-9)]*}

@@ -267,16 +267,10 @@ func TestConstantFoldPreservesSerializedLiteralProvenance(t *testing.T) {
 			registered, err := function.GetFunctionByName(context.Background(), test.function, []types.Type{test.inputType})
 			require.NoError(t, err)
 
-			expr := &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_varchar)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: test.function},
-					Args: []*planpb.Expr{{
-						Typ:  planpb.Type{Id: int32(test.inputType.Oid)},
-						Expr: &planpb.Expr_Lit{Lit: test.input},
-					}},
-				}},
-			}
+			expr := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_varchar)}, &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: test.function}, []*planpb.Expr{{
+				Typ:  planpb.Type{Id: int32(test.inputType.Oid)},
+				Expr: &planpb.Expr_Lit{Lit: test.input},
+			}})
 
 			folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
 			require.NoError(t, err)
@@ -322,22 +316,16 @@ func TestConstantFoldDefersLegacyTimeAssignmentCast(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	expr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_time), Scale: 6},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "cast_strict"},
-			Args: []*planpb.Expr{
-				{
-					Typ:  planpb.Type{Id: int32(types.T_varchar)},
-					Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "2562047788:00:00"}}},
-				},
-				{
-					Typ:  planpb.Type{Id: int32(types.T_time), Scale: 6},
-					Expr: &planpb.Expr_T{T: &planpb.TargetType{}},
-				},
-			},
-		}},
-	}
+	expr := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_time), Scale: 6}, &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "cast_strict"}, []*planpb.Expr{
+		{
+			Typ:  planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "2562047788:00:00"}}},
+		},
+		{
+			Typ:  planpb.Type{Id: int32(types.T_time), Scale: 6},
+			Expr: &planpb.Expr_T{T: &planpb.TargetType{}},
+		},
+	})
 
 	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
 	require.NoError(t, err)
@@ -352,19 +340,11 @@ func TestConstantFoldPreservesSerialCastSemantics(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	serialExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{
-				Obj:     registered.GetEncodedOverloadID(),
-				ObjName: function.SerialFunctionName,
-			},
-			Args: []*planpb.Expr{{
-				Typ:  planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Bval{Bval: true}}},
-			}},
-		}},
-	}
+	serialExpr := planpb.NewFunctionExpr(
+		planpb.Type{Id: int32(types.T_varchar)},
+		&planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: function.SerialFunctionName},
+		[]*planpb.Expr{planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.Literal{Value: &planpb.Literal_Bval{Bval: true}})},
+	)
 	castExpr, err := BindFuncExprImplByPlanExpr(context.Background(), "cast", []*planpb.Expr{
 		serialExpr,
 		{
@@ -412,12 +392,7 @@ func TestReplaceFoldExprKeepsChildWhenConstantFoldFails(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	column := &planpb.Expr{
-		Typ: makePlan2Type(&target),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			Name: "d",
-		}},
-	}
+	column := planpb.NewColExpr(makePlan2Type(&target), 0, 0, "d")
 	filter, err := BindFuncExprImplByPlanExpr(
 		context.Background(), "=", []*planpb.Expr{column, badCast},
 	)
@@ -556,13 +531,10 @@ func TestOptimizerDoesNotTreatSerializedProvenanceAsFilterValue(t *testing.T) {
 func TestConstantFoldPreservesSerializedListProvenance(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	stringLiteral := func(value string, serialized bool) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value:        &planpb.Literal_Sval{Sval: value},
-				IsSerialized: serialized,
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_varchar)},
+			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: value}, IsSerialized: serialized},
+		)
 	}
 	expr := &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_varchar)},
@@ -585,13 +557,7 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 		Charset: uint32(types.CharsetBinary),
 	}
 	literal := func(form planpb.StringLiteralForm) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: binaryType,
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value:       &planpb.Literal_Sval{Sval: "same-bytes"},
-				LiteralForm: form,
-			}},
-		}
+		return planpb.NewLiteralExpr(binaryType, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "same-bytes"}, LiteralForm: form})
 	}
 	crossDomainList := &planpb.Expr{
 		Typ: binaryType,
@@ -639,13 +605,10 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 	}
 
 	textType := planpb.Type{Id: int32(types.T_varchar)}
-	ordinaryLiteral := &planpb.Expr{
-		Typ: textType,
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value:       &planpb.Literal_Sval{Sval: "ordinary"},
-			LiteralForm: planpb.StringLiteralForm_STRING_LITERAL_TEXT,
-		}},
-	}
+	ordinaryLiteral := planpb.NewLiteralExpr(textType, &planpb.Literal{
+		Value:       &planpb.Literal_Sval{Sval: "ordinary"},
+		LiteralForm: planpb.StringLiteralForm_STRING_LITERAL_TEXT,
+	})
 	ordinaryList := &planpb.Expr{
 		Typ: textType,
 		Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
@@ -709,13 +672,7 @@ func TestMakeInExprRuntimePayloadKeepsExpressionSource(t *testing.T) {
 	scanKeys.Free(proc.Mp())
 
 	typ := planpb.Type{Id: int32(types.T_varchar)}
-	inExpr := sqlutil.MakeInExpr(t.Context(), &planpb.Expr{
-		Typ: typ,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}, 1, data, false)
+	inExpr := sqlutil.MakeInExpr(t.Context(), GetColExpr(typ, 0, 0), 1, data, false)
 	runtimePayload := inExpr.GetF().Args[1]
 	require.Zero(t, runtimePayload.GetVec().GetStringSource())
 }

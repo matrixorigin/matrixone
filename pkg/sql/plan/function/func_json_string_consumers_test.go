@@ -723,13 +723,7 @@ func TestConcatWsJSONStringOperands(t *testing.T) {
 	otherNulls := []bool{false, false, true, false, false}
 	separatorNulls := []bool{false, false, false, false, true}
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), separator, separatorNulls),
-			NewFunctionTestInput(types.T_json.ToType(), values, valueNulls),
-			NewFunctionTestInput(types.T_varchar.ToType(), other, otherNulls),
-		},
+	checkFunction(t, proc, ConcatWs,
 		NewFunctionTestResult(types.T_text.ToType(), false,
 			[]string{
 				`null"|"z`,
@@ -738,10 +732,10 @@ func TestConcatWsJSONStringOperands(t *testing.T) {
 				"z",
 				"",
 			}, []bool{false, false, false, false, true}),
-		ConcatWs,
+		NewFunctionTestInput(types.T_json.ToType(), separator, separatorNulls),
+		NewFunctionTestInput(types.T_json.ToType(), values, valueNulls),
+		NewFunctionTestInput(types.T_varchar.ToType(), other, otherNulls),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestEltJSONStringOperandsAndSelection(t *testing.T) {

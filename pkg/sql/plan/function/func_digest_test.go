@@ -16,6 +16,7 @@ package function
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -276,4 +277,95 @@ func TestResolveDigestSettingsFallback(t *testing.T) {
 		require.True(t, IsStatementDigestLiteralArg(WithStatementDigestLiteralArg(nil, true)))
 		require.False(t, IsStatementDigestLiteralArg(WithStatementDigestLiteralArg(context.Background(), false)))
 	})
+}
+
+func TestStatementDigestHash(t *testing.T) {
+	// Independent SHA-256 vectors for the normalized bytes "SELECT ?", "SELECT ...",
+	// "..." and "SELECT `x`". In particular, the ellipsis is part of the hash.
+	const value = "66cbb3a40d4bbd150b75825ad291a6545399f3098fc1079e4d8b5bb061a6a481"
+	for _, tc := range []struct {
+		sql, mode string
+		limit     int
+		want      string
+	}{
+		{"SELECT 1", "", 8, value},
+		{"select /* comment */ -42;", "", 1024, value},
+		{"SELECT 1", "", 7, "3e73e60b43785c8715710b8faa8d2884e2274f9878cec4f4ec68150457731820"},
+		{"SELECT 1", "", 1, "ab5df625bc76dbd4e163bed2dd888df828f90159bb93556525c31821b6541d46"},
+		{"SELECT 1", "", 0, ""},
+		{`SELECT "x"`, "", 1024, value},
+		{`SELECT "x"`, "ANSI_QUOTES", 1024, "3e9abff3ecbf7177543d7dfdd45f6f35f64c3c1bd114cacb41734f5b9491b2c8"},
+	} {
+		got, null, err := computeStatementDigest(t.Context(), tc.sql, tc.mode, tc.limit)
+		require.NoError(t, err, tc)
+		require.Equal(t, tc.want == "", null, tc)
+		require.Equal(t, tc.want, got, tc)
+	}
+	for _, sql := range []string{"", "SELECT FROM", "SELECT 1; SELECT 2", "SELECT ?"} {
+		// Even a disabled or very short digest must validate the full statement.
+		for _, limit := range []int{0, 1, 1024} {
+			got, _, err := computeStatementDigest(t.Context(), sql, "", limit)
+			require.Error(t, err, sql)
+			require.Empty(t, got)
+		}
+	}
+}
+
+func TestStatementDigestHashOverloads(t *testing.T) {
+	proc := testutil.NewProc(t)
+	mp := proc.Mp()
+	for i, oid := range []types.T{types.T_varchar, types.T_text, types.T_blob} {
+		t.Run(oid.String(), func(t *testing.T) {
+			arg := oid.ToType()
+			fn, err := GetFunctionByName(t.Context(), "statement_digest", []types.Type{arg})
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(666, int32(i)), fn.GetEncodedOverloadID())
+			require.Equal(t, types.T_varchar, fn.GetReturnType().Oid)
+			require.Equal(t, int32(64), fn.GetReturnType().Width)
+			input, err := vector.NewConstBytes(arg, []byte("SELECT 1"), 2, mp)
+			require.NoError(t, err)
+			defer input.Free(mp)
+			invalid, err := vector.NewConstBytes(arg, []byte("SELECT FROM private_table"), 1, mp)
+			require.NoError(t, err)
+			defer invalid.Free(mp)
+			for _, ordinal := range []int32{int32(i), int32(i + 3)} {
+				t.Run(strconv.Itoa(int(ordinal)), func(t *testing.T) {
+					id := EncodeOverloadID(666, ordinal)
+					out, err := RunFunctionDirectly(proc, id, []*vector.Vector{input}, 2)
+					require.NoError(t, err)
+					defer out.Free(mp)
+					require.Equal(t, int32(64), out.GetType().Width)
+					for row := 0; row < 2; row++ {
+						require.Equal(t, "66cbb3a40d4bbd150b75825ad291a6545399f3098fc1079e4d8b5bb061a6a481", out.GetStringAt(row))
+					}
+					_, err = RunFunctionDirectly(proc, id, []*vector.Vector{invalid}, 1)
+					require.Error(t, err)
+					if ordinal < 3 {
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseErrorInDigestFn))
+					} else {
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrUndisclosedParseErrorInDigestFn))
+						require.NotContains(t, err.Error(), "private_table")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestStatementDigestHashJSON(t *testing.T) {
+	proc := testutil.NewProc(t)
+	arg := types.T_json.ToType()
+	fn, err := GetFunctionByName(t.Context(), "statement_digest", []types.Type{arg})
+	require.NoError(t, err)
+	obj, err := types.ParseStringToByteJson(`{"k":1}`)
+	require.NoError(t, err)
+	raw, err := obj.Marshal()
+	require.NoError(t, err)
+	input, err := vector.NewConstBytes(arg, raw, 1, proc.Mp())
+	require.NoError(t, err)
+	defer input.Free(proc.Mp())
+	_, err = RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseErrorInDigestFn))
+	require.Contains(t, err.Error(), `{"k": 1}`)
 }

@@ -494,6 +494,7 @@ exit 99
 `
 
 func TestHelperCancellationOwnership(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ helper, phase, mode string }{
 		{"plan", "metadata", "cancel"}, {"plan", "build", "cancel"},
 		{"plan", "list", "cancel"}, {"plan", "shard", "cancel"},
@@ -624,6 +625,7 @@ esac
 }
 
 func TestHelperFailedDrainKeepsParentOwnership(t *testing.T) {
+	t.Parallel()
 	for _, helper := range []string{"engine", "prebuild", "inventory"} {
 		modes := []string{"failed-drain", "failed-drain-term"}
 		if helper == "prebuild" {
@@ -823,6 +825,7 @@ exit 96
 }
 
 func TestIssuesRootDispatchDrainsHeartbeat(t *testing.T) {
+	t.Parallel()
 	data, err := os.ReadFile("run_ut.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -878,13 +881,15 @@ function go() {
  if [[ "$1" == clean ]]; then return 0; fi
  if [[ "$1" != list ]]; then return 0; fi
  shift 2
+ [[ "$1 $2" == "-buildvcs=false -find" ]] || exit 97
+ shift 2
  if [[ "$1" == ./... ]]; then
   printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
  else
   for package in "$@"; do echo "github.com/matrixorigin/matrixone/${package#./}"; done
  fi
 }
-function list_embedded_cluster_test_packages() { :; }
+function discover_ut_packages() { cluster_test_scope=""; }
 # Only expensive child work is replaced: scheduling, joining, root dispatch,
 # heartbeat and companion launch/shutdown remain the production functions.
 function run_race_test_batches() {

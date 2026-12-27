@@ -157,12 +157,7 @@ func TestAccountedFillValueAndPrevLifecycle(t *testing.T) {
 		{
 			name:     "value",
 			fillType: plan.Node_VALUE,
-			fillVal: []*plan.Expr{{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: 5},
-				}},
-				Typ: plan.Type{Id: int32(types.T_int64)},
-			}},
+			fillVal:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}})},
 			expected: []int64{5, 2},
 		},
 		{
@@ -205,6 +200,34 @@ func TestAccountedFillValueAndPrevLifecycle(t *testing.T) {
 			require.Zero(t, proc.Mp().CurrNB())
 		})
 	}
+}
+
+func TestAccountedFillValueNoNullAvoidsOutputAllocation(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	op := &Fill{
+		ColLen:   1,
+		FillType: plan.Node_VALUE,
+		FillVal:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}})},
+	}
+	state := installFillTestAllocation(t, op, proc, 64<<20)
+	source := partitionedBatch(proc.Mp(), []int64{1, 2}, nil, []int64{1, 1})
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{source})
+	op.AppendChild(child)
+	defer func() {
+		child.Free(proc, false, nil)
+		op.Free(proc, false, nil)
+		finalizeFillTestAllocation(t, op, state)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	}()
+
+	require.NoError(t, op.Prepare(proc))
+	usedBeforeCall := state.account.Snapshot().Used
+	result, err := vm.Exec(op, proc)
+	require.NoError(t, err)
+	require.Same(t, source, result.Batch)
+	require.Nil(t, op.ctr.buf)
+	require.Equal(t, usedBeforeCall, state.account.Snapshot().Used)
 }
 
 func TestAccountedFillLinearSpillLifecycle(t *testing.T) {

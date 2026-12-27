@@ -1213,8 +1213,7 @@ func TestClearPrivilegeCacheDefersActiveRoleValidation(t *testing.T) {
 			require.NoError(t, ses.SetSessionSysVar(ctx, "enable_privilege_cache", int8(1)))
 			ses.GetPrivilegeCache().setActiveRoleGrant(2, 3, true)
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			roleGrantSQL := getSqlForCheckUserGrantForAuthorization(3, 2)
 			if tc.catalogErr != nil {
 				bh.sql2err[roleGrantSQL] = tc.catalogErr
@@ -1279,8 +1278,7 @@ func TestEnablePrivilegeCacheInvalidatesDisabledModeRoleGrant(t *testing.T) {
 	_, cached := ses.GetPrivilegeCache().getActiveRoleGrant(2, 3)
 	require.False(t, cached)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	roleGrantSQL := getSqlForCheckUserGrantForAuthorization(3, 2)
 	bh.sql2result[roleGrantSQL] = newMrsForCheckUserGrant(nil)
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -1391,8 +1389,7 @@ func TestPreparedGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T) {
 	defer ctrl.Finish()
 	ses := newTestSession(t, ctrl)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "optimizer_hints")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1416,8 +1413,7 @@ func TestMultiStatementGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T)
 	defer ctrl.Finish()
 	ses := newTestSession(t, ctrl)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "runtime_filter_limit_in")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1445,8 +1441,7 @@ func TestRawGlobalScopeBothAssignmentIsMarkedUnreplayable(t *testing.T) {
 	defer ctrl.Finish()
 	ses := newTestSession(t, ctrl)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "autocommit")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -2699,8 +2694,7 @@ func TestDatabaseSelectionChecksCurrentSubscriptionMembership(t *testing.T) {
 	eng.EXPECT().Database(ctx, alias, op).Return(db, nil).Times(2)
 	db.EXPECT().IsSubscription(ctx).Return(true).Times(2)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	defer bh.Close()
 	bh.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_subs' and attname = 'sub_account_name'"] =
 		newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{int64(1)}})

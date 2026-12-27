@@ -267,8 +267,13 @@ func TestWithdrawViewMetadataAdmissionPublishesFinalHeartbeat(t *testing.T) {
 	require.NoError(t, s.viewMetadataEpochFence.Advance(context.Background(), 3))
 	s.viewMetadataCatalogFencedEpoch.Store(3)
 	s.viewMetadataIngressReady.Store(true)
+	regular := s.newCNStoreHeartbeat()
+	require.True(t, regular.RegisterGCReader)
+	require.False(t, regular.GCReadersDrained)
 
 	require.NoError(t, s.withdrawViewMetadataAdmission())
+	require.False(t, client.heartbeat.RegisterGCReader)
+	require.True(t, client.heartbeat.GCReadersDrained)
 	require.False(t, s.viewMetadataIngressReady.Load())
 	require.Equal(t, conf.UUID, client.heartbeat.UUID)
 	require.True(t, client.heartbeat.ViewMetadataAdmissionSupported)

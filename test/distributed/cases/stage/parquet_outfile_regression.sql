@@ -58,6 +58,23 @@ create table typed_copy (
 );
 load data infile {'filepath'='stage://parquet_outfile_stage/typed.parquet', 'format'='parquet'} into table typed_copy;
 select id, cast(bits as unsigned), tags, vector_dims(v32), vector_dims(v64), year_val, unix_timestamp(ts) from typed_copy;
+
+-- Preserve the unsigned sign boundary and microseconds across session time zones.
+set time_zone = '+00:00';
+create table boundary_src (id int primary key, n bigint unsigned, stamp timestamp(6));
+insert into boundary_src values
+(1, 9223372036854775807, '2026-01-01 12:34:56.123456'),
+(2, 9223372036854775808, '2026-01-01 23:59:59.999999'),
+(3, 18446744073709551615, null),
+(4, null, null);
+create table boundary_copy like boundary_src;
+set time_zone = '+08:00';
+select * from boundary_src order by id into outfile 'stage://parquet_outfile_stage/boundary.parquet' format 'parquet';
+set time_zone = '+00:00';
+load data infile {'filepath'='stage://parquet_outfile_stage/boundary.parquet', 'format'='parquet'} into table boundary_copy;
+select count(*) from boundary_copy;
+select count(*) from boundary_src s join boundary_copy t on s.id = t.id
+where s.n <=> t.n and s.stamp <=> t.stamp;
 set time_zone = @parquet_old_time_zone;
 
 -- SET member whitespace is lexical data, including combinations, empty and NULL.
@@ -127,6 +144,8 @@ drop table empty_copy;
 drop table empty_src;
 drop table typed_copy;
 drop table typed_src;
+drop table boundary_copy;
+drop table boundary_src;
 drop table lexical_set_copy;
 drop table lexical_set_src;
 drop table extended_copy;

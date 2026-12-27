@@ -44,7 +44,9 @@ import (
 )
 
 func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node) (dependent.KernelFactory, [][]*plan.Expr, error) {
-	n := plan2.DeepCopyNode(node)
+	// Freeze the consumer decision in the kernel factory before the
+	// compile-local choices go out of scope.
+	n := plan2.DeepCopyNode(c.physicalAntiJoin(node))
 	inputs := make([][]*plan.Expr, len(children))
 	if n.NodeType == plan.Node_FUZZY_FILTER {
 		if len(children) != 2 {
@@ -560,7 +562,7 @@ func (c *Compile) compileDependentHashJoin(n *plan.Node, children []*plan.Node) 
 	return func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
 		var join vm.Operator
 		if n.JoinType == plan.Node_DEDUP {
-			op := constructDedupJoin(n, inputTypes[0], inputTypes[1], proc)
+			op := constructDedupJoin(n, children[0], inputTypes[0], inputTypes[1], proc)
 			op.Parents = parents
 			join = op
 		} else {

@@ -398,10 +398,7 @@ func TestApplyPreservesBoundedSourcePages(t *testing.T) {
 }
 
 func makeColumnExpr(pos int32, typ types.T) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(typ)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ)}, 0, pos, "")
 }
 
 type scriptedVectorReader struct {
@@ -505,13 +502,7 @@ func TestApplyPreparedVectorSourceRebindsPreFiltersPerGeneration(t *testing.T) {
 	})
 	require.NoError(t, err)
 	preFilter, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				ColPos: 2,
-				Name:   "__mo_index_include_category",
-			}},
-		},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 2, "__mo_index_include_category"),
 		concat,
 	})
 	require.NoError(t, err)
@@ -589,13 +580,10 @@ func TestVectorSourceReaderLifecycle(t *testing.T) {
 func TestVectorSourceHandlesNullQueryAndCleansUp(t *testing.T) {
 	proc := testutil.NewProc(t)
 	spec := vectorSourceSpec()
-	spec.QueryPayload = &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Isnull: true,
-			Value:  &plan.Literal_VecVal{},
-		}},
-	}
+	spec.QueryPayload = plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_array_float32), Width: 2},
+		&plan.Literal{Isnull: true, Value: &plan.Literal_VecVal{}},
+	)
 	source := NewVectorSource(spec, []string{"pkid"}, []types.Type{types.T_int64.ToType()}).(*vectorSource)
 	t.Cleanup(func() { proc.Free() })
 

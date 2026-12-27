@@ -135,18 +135,20 @@ func TestAutoIncrementAfterHistoryGC(t *testing.T) {
 		_, err := os.Stat(filepath.Join(shared, name))
 		require.NoError(t, err, "persisted source before GC")
 	}
-	// ForceGC samples active transaction minima. Start controls on both CNs
-	// after retirement, so neither pins the obsolete source nor leaves the
-	// debug RPC with an empty minimum on whichever CN it samples first.
-	controls := make([]*sql.Tx, 0, 2)
-	for _, db := range []*sql.DB{db0, db1} {
-		tx, err := db.BeginTx(ctx, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = tx.Rollback() })
-		var rows int
-		require.NoError(t, tx.QueryRowContext(ctx, "select count(*) from pk_history_probe.t").Scan(&rows))
-		require.Equal(t, 3, rows)
-		controls = append(controls, tx)
+	// ForceGC needs a non-empty minimum on both CNs. Acquire fresh
+	// snapshots after each global checkpoint so the readers do not pin
+	// the very checkpoint that must reclaim the obsolete objects.
+	forceGC := func() {
+		t.Helper()
+		for _, db := range []*sql.DB{db0, db1} {
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			var rows int
+			require.NoError(t, tx.QueryRowContext(ctx, "select count(*) from pk_history_probe.t").Scan(&rows))
+			require.Equal(t, 3, rows)
+		}
+		exec(db1, "select mo_ctl('dn','diskcleaner','force_gc')")
 	}
 	deadline := time.Now().Add(90 * time.Second)
 	for {
@@ -164,15 +166,12 @@ func TestAutoIncrementAfterHistoryGC(t *testing.T) {
 		}
 		require.True(t, time.Now().Before(deadline), "GC must physically reclaim %v", obsolete)
 		exec(db1, "select mo_ctl('dn','globalcheckpoint','')")
-		exec(db1, "select mo_ctl('dn','diskcleaner','force_gc')")
+		forceGC()
 		select {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		case <-time.After(2 * time.Second):
 		}
-	}
-	for _, tx := range controls {
-		require.NoError(t, tx.Rollback())
 	}
 	before, err := allocator.GetLastAllocateTS(ctx, tableID, 0, nil, 0)
 	require.NoError(t, err)

@@ -48,9 +48,7 @@ func TestTemporalCompatibilityExecutionMatrix(t *testing.T) {
 				types.TimeFromClock(false, 780, 34, 56, 0), types.TimeFromClock(false, 838, 59, 59, 0),
 				0, 0, types.TimeFromClock(false, 36, 34, 56, 123456), 0,
 			}, []bool{false, false, false, false, true, true, false, true})
-		caseDef := NewFunctionTestCase(proc, []FunctionTestInput{input, format}, want, builtInStrToTime)
-		ok, info := caseDef.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, builtInStrToTime, want, input, format)
 	})
 
 	t.Run("dynamic str_to_date keeps datetime domain", func(t *testing.T) {
@@ -69,9 +67,7 @@ func TestTemporalCompatibilityExecutionMatrix(t *testing.T) {
 		want := NewFunctionTestResult(types.New(types.T_datetime, 0, 6), false,
 			[]types.Datetime{0, midnight, full, 0, 0, 0},
 			[]bool{true, false, false, true, true, true})
-		caseDef := NewFunctionTestCase(proc, []FunctionTestInput{input, format}, want, builtInStrToDatetime)
-		ok, info := caseDef.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, builtInStrToDatetime, want, input, format)
 	})
 
 	t.Run("typed time arithmetic", func(t *testing.T) {
@@ -98,10 +94,11 @@ func TestTemporalCompatibilityExecutionMatrix(t *testing.T) {
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				caseDef := NewFunctionTestCase(proc, []FunctionTestInput{left, right},
-					NewFunctionTestResult(types.T_time.ToType(), false, tc.want, []bool{false, false}), tc.fn)
-				ok, info := caseDef.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, tc.fn,
+					NewFunctionTestResult(types.T_time.ToType(), false, tc.want, nil),
+					left,
+					right,
+				)
 			})
 		}
 	})
@@ -123,10 +120,11 @@ func TestTemporalCompatibilityExecutionMatrix(t *testing.T) {
 			{"sub", SubTime, []types.Datetime{dt - types.Datetime(3723100000), 0}, []bool{false, true}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				caseDef := NewFunctionTestCase(proc, []FunctionTestInput{left, right},
-					NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false, tc.vals, tc.null), tc.fn)
-				ok, info := caseDef.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, tc.fn,
+					NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false, tc.vals, tc.null),
+					left,
+					right,
+				)
 			})
 		}
 	})
@@ -150,10 +148,11 @@ func TestTemporalCompatibilityExecutionMatrix(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				format := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.format}, nil)
-				caseDef := NewFunctionTestCase(proc, []FunctionTestInput{tc.in, format},
-					NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{false}), tc.fn)
-				ok, info := caseDef.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, tc.fn,
+					NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
+					tc.in,
+					format,
+				)
 			})
 		}
 	})
@@ -252,9 +251,7 @@ func TestTimeIntervalOverflowContract(t *testing.T) {
 			want := NewFunctionTestResult(types.T_time.ToType(), false,
 				[]types.Time{max, 0, types.TimeFromClock(false, 12, 0, 1, 0)},
 				[]bool{false, true, false})
-			caseDef := NewFunctionTestCase(proc, []FunctionTestInput{input, interval, unit}, want, tc.fn)
-			ok, info := caseDef.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, want, input, interval, unit)
 			require.Equal(t, []numericWarning{{code: moerr.ER_DATETIME_FUNCTION_OVERFLOW, msg: "Datetime function: time field overflow"}}, warnings.warnings)
 		})
 	}
@@ -351,10 +348,10 @@ func TestDynamicIntervalUnitContract(t *testing.T) {
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"1"}, nil),
 		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(types.Second)}, nil),
 	}
-	legacyCase := NewFunctionTestCase(proc, legacy,
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil), ToInterval)
-	ok, info := legacyCase.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, ToInterval,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
+		legacy...,
+	)
 }
 
 func TestScalarDoubleIntervalMatchesLiteralRounding(t *testing.T) {
@@ -365,9 +362,7 @@ func TestScalarDoubleIntervalMatchesLiteralRounding(t *testing.T) {
 	}
 	want := NewFunctionTestResult(types.T_int64.ToType(), false,
 		[]int64{34410126831548, -34410126831548}, nil)
-	caseDef := NewFunctionTestCase(proc, inputs, want, ToIntervalMicrosecond)
-	ok, info := caseDef.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, ToIntervalMicrosecond, want, inputs...)
 }
 
 var temporalExtractBenchmarkSink int64
@@ -430,9 +425,7 @@ func TestTemporalCompatibilityPeriodAndUnixDomains(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, tc.nulls)
-			caseDef := NewFunctionTestCase(proc, []FunctionTestInput{tc.in, format}, result, tc.fn)
-			ok, info := caseDef.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, result, tc.in, format)
 		})
 	}
 
@@ -462,21 +455,19 @@ func TestTemporalCompatibilityPeriodAndUnixDomains(t *testing.T) {
 			if tc.name == "period-add-signed" {
 				want = []int64{200803, 200001}
 			}
-			caseDef := NewFunctionTestCase(proc, []FunctionTestInput{period, months},
-				NewFunctionTestResult(types.T_int64.ToType(), false, want, nil), tc.fn)
-			ok, info := caseDef.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
+				period,
+				months,
+			)
 		})
 	}
 
-	periodDiff := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{200802, 200801}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{200703, 200801}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{11, 0}, nil), PeriodDiff)
-	ok, info := periodDiff.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, PeriodDiff,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{11, 0}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{200802, 200801}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{200703, 200801}, nil),
+	)
 }
 
 func TestTemporalCompatibilityErrorAndBoundaryHelpers(t *testing.T) {
@@ -619,9 +610,7 @@ func TestTemporalCompatibilitySelectListAndNullBranches(t *testing.T) {
 					[]types.Time{types.TimeFromClock(false, 1, 2, 2, 0), 0, 0, 0},
 					[]bool{false, true, true, true})
 			}
-			caseDef := NewFunctionTestCase(proc, []FunctionTestInput{input, interval, unit}, result, tc.fn)
-			ok, info := caseDef.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, result, input, interval, unit)
 		})
 	}
 
@@ -638,9 +627,7 @@ func TestTemporalCompatibilitySelectListAndNullBranches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			result := NewFunctionTestResult(types.T_varchar.ToType(), false,
 				[]string{"1970", "", ""}, []bool{false, true, true})
-			caseDef := NewFunctionTestCase(proc, []FunctionTestInput{tc.in, format}, result, tc.fn)
-			ok, info := caseDef.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, result, tc.in, format)
 		})
 	}
 }
@@ -686,10 +673,11 @@ func TestTemporalCompatibilityAdditionalExecutionBranches(t *testing.T) {
 		left := NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{ts, types.ZeroTimestamp, ts}, []bool{false, false, false})
 		right := NewFunctionTestInput(types.T_varchar.ToType(), []string{"01:00:00", "01:00:00", "bad"}, nil)
 		want := (dt + types.Datetime(3600*types.MicroSecsPerSec)).ToTimestamp(time.UTC)
-		caseDef := NewFunctionTestCase(proc, []FunctionTestInput{left, right},
-			NewFunctionTestResult(types.T_timestamp.ToType(), false, []types.Timestamp{want, 0, 0}, []bool{false, true, true}), AddTime)
-		ok, info := caseDef.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, AddTime,
+			NewFunctionTestResult(types.T_timestamp.ToType(), false, []types.Timestamp{want, 0, 0}, []bool{false, true, true}),
+			left,
+			right,
+		)
 	})
 
 	t.Run("time format dynamic and null calendar fields", func(t *testing.T) {
@@ -699,10 +687,12 @@ func TestTemporalCompatibilityAdditionalExecutionBranches(t *testing.T) {
 			0,
 		}, []bool{false, false, true})
 		formats := NewFunctionTestInput(types.T_varchar.ToType(), []string{"%H:%i:%s.%f", "%W", "%H"}, []bool{false, false, false})
-		caseDef := NewFunctionTestCase(proc, []FunctionTestInput{values, formats},
-			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"00:01:02.000003", "", ""}, []bool{false, true, true}), TimeFormat)
-		ok, info := caseDef.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, TimeFormat,
+			NewFunctionTestResult(types.T_varchar.ToType(), false,
+				[]string{"00:01:02.000003", "", ""}, []bool{false, true, true}),
+			values,
+			formats,
+		)
 	})
 }
 
@@ -987,9 +977,7 @@ func TestTemporalArithmeticExactResultContract(t *testing.T) {
 			proc := newTmpProcess(t)
 			warnings := &numericWarningSession{}
 			proc.WarningSink = warnings
-			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.left, tc.right}, tc.want, tc.fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, tc.want, tc.left, tc.right)
 			require.Len(t, warnings.warnings, 2)
 			for _, w := range warnings.warnings {
 				require.Equal(t, uint16(moerr.ER_DATETIME_FUNCTION_OVERFLOW), w.code)
@@ -1058,9 +1046,12 @@ func TestCalendarIntervalDiagnosticsAndSelection(t *testing.T) {
 						fn = DateStringSub
 					}
 				}
-				c := NewFunctionTestCase(proc, []FunctionTestInput{input, NewFunctionTestInput(types.T_int64.ToType(), counts, nil), NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(types.Day)}, nil)}, want, fn)
-				ok, info := c.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, fn,
+					want,
+					input,
+					NewFunctionTestInput(types.T_int64.ToType(), counts, nil),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(types.Day)}, nil),
+				)
 				require.Len(t, warnings.warnings, 3)
 				for _, warning := range warnings.warnings {
 					require.Equal(t, uint16(moerr.ER_DATETIME_FUNCTION_OVERFLOW), warning.code)
@@ -1087,13 +1078,13 @@ func TestTimestampDatetimeResultDiagnostics(t *testing.T) {
 			}
 			wantNulls := []bool{false, true, true, true, true}
 			want := types.DatetimeFromClock(1969, 12, 31, 23, 59, 59, 0)
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{epoch, epoch, epoch, types.ZeroTimestamp, epoch}, []bool{false, false, true, false, true}),
+			checkFunction(t, proc, fn,
+				NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{want, 0, 0, 0, 0}, wantNulls),
+				NewFunctionTestInput(types.T_timestamp.ToType(),
+					[]types.Timestamp{epoch, epoch, epoch, types.ZeroTimestamp, epoch}, []bool{false, false, true, false, true}),
 				NewFunctionTestInput(types.T_int64.ToType(), counts, nil),
 				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(types.Second)}, nil),
-			}, NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{want, 0, 0, 0, 0}, wantNulls), fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			)
 			require.Len(t, warnings.warnings, 1, "only the evaluated non-NULL overflow may warn")
 			require.Equal(t, uint16(moerr.ER_DATETIME_FUNCTION_OVERFLOW), warnings.warnings[0].code)
 		})
@@ -1146,12 +1137,11 @@ func TestTemporalFractionTokenAndIgnoreRecovery(t *testing.T) {
 				if truncate {
 					want = types.DatetimeFromClock(2024, 1, 2, 3, 4, 5, 999999)
 				}
-				c := NewFunctionTestCase(proc, []FunctionTestInput{
+				checkFunction(t, proc, NewAssignCast,
+					NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false, []types.Datetime{want}, nil),
 					NewFunctionTestInput(types.T_varchar.ToType(), []string{input}, nil),
 					NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{}, nil),
-				}, NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false, []types.Datetime{want}, nil), NewAssignCast)
-				ok, info := c.RunAndFree()
-				require.True(t, ok, info)
+				)
 			})
 		}
 		t.Run(fmt.Sprintf("TIME_IGNORE/truncate=%t", truncate), func(t *testing.T) {
@@ -1161,12 +1151,11 @@ func TestTemporalFractionTokenAndIgnoreRecovery(t *testing.T) {
 			if truncate {
 				want = types.TimeFromClock(false, 12, 34, 56, 0)
 			}
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, NewAssignIgnoreCast,
+				NewFunctionTestResult(types.T_time.ToType(), false, []types.Time{want}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{"12:34:56.9999999junk"}, nil),
 				NewFunctionTestInput(types.T_time.ToType(), []types.Time{}, nil),
-			}, NewFunctionTestResult(types.T_time.ToType(), false, []types.Time{want}, nil), NewAssignIgnoreCast)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			)
 			require.Len(t, warnings.warnings, 1)
 			require.Equal(t, uint16(moerr.WARN_DATA_TRUNCATED), warnings.warnings[0].code)
 		})
@@ -1212,11 +1201,11 @@ func TestTemporalFractionNumericSources(t *testing.T) {
 				}
 				want := types.TimeFromClock(false, 12, 34, 56, fraction)
 				for _, source := range []FunctionTestInput{input, NewFunctionTestInput(types.T_varchar.ToType(), values, nil)} {
-					c := NewFunctionTestCase(proc, []FunctionTestInput{source,
-						NewFunctionTestInput(types.T_time.ToTypeWithScale(3), []types.Time{}, nil)},
-						NewFunctionTestResult(types.T_time.ToTypeWithScale(3), false, []types.Time{want, -want, carry}, nil), NewAssignCast)
-					ok, info := c.RunAndFree()
-					require.True(t, ok, info)
+					checkFunction(t, proc, NewAssignCast,
+						NewFunctionTestResult(types.T_time.ToTypeWithScale(3), false, []types.Time{want, -want, carry}, nil),
+						source,
+						NewFunctionTestInput(types.T_time.ToTypeWithScale(3), []types.Time{}, nil),
+					)
 				}
 			})
 		}
@@ -1237,12 +1226,12 @@ func TestTemporalFractionNumericSources(t *testing.T) {
 					} else {
 						empty, values = []types.Timestamp{}, []types.Timestamp{dt.ToTimestamp(time.UTC), 0, 0}
 					}
-					c := NewFunctionTestCase(proc, []FunctionTestInput{
-						NewFunctionTestInput(types.New(types.T_decimal128, 30, 7), []types.Decimal128{valid, invalid, valid}, []bool{false, true, true}),
+					checkFunction(t, proc, NewAssignCast,
+						NewFunctionTestResult(oid.ToTypeWithScale(6), false, values, []bool{false, true, true}),
+						NewFunctionTestInput(types.New(types.T_decimal128, 30, 7),
+							[]types.Decimal128{valid, invalid, valid}, []bool{false, true, true}),
 						NewFunctionTestInput(oid.ToTypeWithScale(6), empty, nil),
-					}, NewFunctionTestResult(oid.ToTypeWithScale(6), false, values, []bool{false, true, true}), NewAssignCast)
-					ok, info := c.RunAndFree()
-					require.True(t, ok, info)
+					)
 				})
 			}
 		}
@@ -1258,12 +1247,13 @@ func TestExtractRawFieldsModeAndInvalidText(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/no_zero=%t", tc.unit, rejectZero), func(t *testing.T) {
 				proc := newTmpProcess(t)
 				proc.GetSessionInfo().ExplicitZeroTemporalCastReturnsNull = rejectZero
-				c := NewFunctionTestCase(proc, []FunctionTestInput{
+				checkFunction(t, proc, ExtractFromVarchar,
+					NewFunctionTestResult(types.T_int64.ToType(), false,
+						[]int64{0, 0, 0, tc.partial, 0, 0, tc.partial, 0}, []bool{true, true, true, false, false, false, false, true}),
 					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.unit}, nil),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"", " ", "bad", "2024-00-15", "0000-00-00", "0000-00-00 12:34:56", "2024-00-15", "2024-02-30"}, nil),
-				}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0, tc.partial, 0, 0, tc.partial, 0}, []bool{true, true, true, false, false, false, false, true}), ExtractFromVarchar)
-				ok, info := c.RunAndFree()
-				require.True(t, ok, info)
+					NewFunctionTestInput(types.T_varchar.ToType(),
+						[]string{"", " ", "bad", "2024-00-15", "0000-00-00", "0000-00-00 12:34:56", "2024-00-15", "2024-02-30"}, nil),
+				)
 			})
 		}
 	}
@@ -1336,10 +1326,10 @@ func TestTimePublicNumericBoundary(t *testing.T) {
 			proc := newTmpProcess(t)
 			warnings := &numericWarningSession{}
 			proc.WarningSink = warnings
-			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.input},
-				NewFunctionTestResult(types.T_time.ToType(), false, tc.values, nil), tc.fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_time.ToType(), false, tc.values, nil),
+				tc.input,
+			)
 			wantWarnings := 1
 			if tc.name != "typed" {
 				wantWarnings = 2
@@ -1358,11 +1348,10 @@ func TestTimeUnparseableNumericKeepsErroring(t *testing.T) {
 	proc := newTmpProcess(t)
 	warnings := &numericWarningSession{}
 	proc.WarningSink = warnings
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_int64.ToType(), []int64{99999999999}, nil)},
-		NewFunctionTestResult(types.T_time.ToType(), true, nil, nil), Int64ToTime)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, Int64ToTime,
+		wantFunctionError(types.T_time.ToType()),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{99999999999}, nil),
+	)
 	require.Empty(t, warnings.warnings)
 }
 
@@ -1390,9 +1379,7 @@ func TestPreparedTimeArithmeticTolerantInputs(t *testing.T) {
 			want := NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false,
 				[]types.Time{0, 0, 0, 0, types.TimeFromClock(false, 12, 0, 1, 123456), types.MySQLTimeMax, 0, 0},
 				[]bool{true, true, true, true, false, false, true, true})
-			c := NewFunctionTestCase(proc, []FunctionTestInput{left, right}, want, tc.fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, want, left, right)
 			require.Equal(t, []numericWarning{{code: moerr.ER_DATETIME_FUNCTION_OVERFLOW, msg: "Datetime function: time field overflow"}}, warnings.warnings)
 		})
 	}
@@ -1446,12 +1433,13 @@ func TestDynamicTimeResultCalendarDurationAndMask(t *testing.T) {
 			if name == "sub" {
 				delta = "-" + delta
 			}
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-02-29 23:30:00.123456", "23:30:00.123456", "2024-02-29 invalid", "invalid", "9999-12-31 23:59:59.999999", "9999-12-31 23:59:59.999999", ""}, []bool{false, false, false, false, false, true, true}),
+			checkFunction(t, proc, fn,
+				NewFunctionTestResult(types.New(types.T_time, 6, 6), false,
+					[]types.Time{parseTimestampPairTime(t, "01:30:00.123457", 6), parseTimestampPairTime(t, "25:30:00.123457", 6), 0, 0, 0, 0, 0}, []bool{false, false, true, true, true, true, true}),
+				NewFunctionTestInput(types.T_varchar.ToType(),
+					[]string{"2024-02-29 23:30:00.123456", "23:30:00.123456", "2024-02-29 invalid", "invalid", "9999-12-31 23:59:59.999999", "9999-12-31 23:59:59.999999", ""}, []bool{false, false, false, false, false, true, true}),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{delta}, nil),
-			}, NewFunctionTestResult(types.New(types.T_time, 6, 6), false, []types.Time{parseTimestampPairTime(t, "01:30:00.123457", 6), parseTimestampPairTime(t, "25:30:00.123457", 6), 0, 0, 0, 0, 0}, []bool{false, false, true, true, true, true, true}), fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			)
 			require.Len(t, warnings.warnings, 1)
 			require.Equal(t, uint16(moerr.ER_DATETIME_FUNCTION_OVERFLOW), warnings.warnings[0].code)
 		})
@@ -1476,11 +1464,12 @@ func TestDynamicTimeResultTypedCalendarAndMask(t *testing.T) {
 				if name == "sub" {
 					delta, overflow = "-"+delta, "-"+overflow
 				}
-				c := NewFunctionTestCase(proc, []FunctionTestInput{input,
+				checkFunction(t, proc, fn,
+					NewFunctionTestResult(types.New(types.T_time, 6, 6), false,
+						[]types.Time{parseTimestampPairTime(t, "01:30:00.123457", 6), 0, 0, 0, 0}, []bool{false, true, true, true, true}),
+					input,
 					NewFunctionTestInput(types.T_varchar.ToType(), []string{delta, overflow, overflow, overflow, delta}, nil),
-				}, NewFunctionTestResult(types.New(types.T_time, 6, 6), false, []types.Time{parseTimestampPairTime(t, "01:30:00.123457", 6), 0, 0, 0, 0}, []bool{false, true, true, true, true}), fn)
-				ok, info := c.RunAndFree()
-				require.True(t, ok, info)
+				)
 				require.Len(t, warnings.warnings, 1)
 				require.Equal(t, uint16(moerr.ER_DATETIME_FUNCTION_OVERFLOW), warnings.warnings[0].code)
 			})

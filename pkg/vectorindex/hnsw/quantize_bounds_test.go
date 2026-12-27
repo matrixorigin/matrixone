@@ -15,6 +15,7 @@
 package hnsw
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +169,33 @@ func TestSampleQuantizeBounds(t *testing.T) {
 	got, err = SampleQuantizeBounds(nil, tblcfg, 4)
 	require.NoError(t, err)
 	require.False(t, got.Set)
+}
+
+func TestSampleQuantizeBoundsWholeRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	old := runSql
+	t.Cleanup(func() { runSql = old })
+	sample := func(rows ...[]float64) QuantizeBounds {
+		runSql = func(_ *sqlexec.SqlProcess, _ string) (executor.Result, error) {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.New(types.T_array_float64, 2, 0), mp)
+			for _, row := range rows {
+				require.NoError(t, vector.AppendBytes(bat.Vecs[0], types.ArrayToBytes(row), row == nil, mp))
+			}
+			bat.SetRowCount(len(rows))
+			return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
+		}
+		got, err := SampleQuantizeBounds(nil, vectorindex.IndexTableConfig{}, 2)
+		require.NoError(t, err)
+		return got
+	}
+	require.False(t, sample(nil, []float64{1e100, 1}, []float64{2, math.NaN()}, []float64{3, math.Inf(-1)}, []float64{4}).Set)
+
+	// Valid large offsets still train with the existing float32 precision (#36297).
+	a, b := []float64{100000000, 100000255}, []float64{100000003, 100000255}
+	want := QuantizeBounds{Min: 100000000, Max: 100000256, Set: true}
+	require.Equal(t, want, sample(a, b))
+	require.Equal(t, want, sample(a, []float64{-100, 1e100}, b))
 }
 
 // The range of an int8/uint8 index round-trips through its dict table.

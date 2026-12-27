@@ -1600,6 +1600,10 @@ type OndupUpdateBinder struct {
 	targetDBName        string
 	targetTableName     string
 	lowerCaseTableNames int64
+	// Whether the table has an ENUM or SET column, and which column of the
+	// assignment is read as its label instead of its number, if any.
+	hasEnumOrSet bool
+	readsLabel   *tree.UnresolvedName
 }
 
 type TableBinder struct {

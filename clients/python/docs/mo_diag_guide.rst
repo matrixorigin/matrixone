@@ -490,12 +490,17 @@ show_table_stats
 
 Show table statistics using metadata scan interface.
 
-This provides comprehensive statistics for tables, including tombstone and index data.
+The plain summary uses one wildcard scan for object counts, rows and sizes.
+It shows N/A for unrequested NULL counts. Use ``--null-counts`` to count NULL
+cells across columns. The expanded views (``-t``, ``-i``, ``-a``, ``-d``) also
+request these counts. A column named ``*`` cannot be selected individually
+by metadata_scan, so its source shows N/A and a warning.
 
 .. code-block:: text
 
    Usage:
        show_table_stats <table> [database]           - Show table stats summary
+       show_table_stats <table> [database] --null-counts  - Include NULL cells in the summary
        show_table_stats <table> [database] -t        - Include tombstone stats
        show_table_stats <table> [database] -i idx1,idx2  - Include specific index stats
        show_table_stats <table> [database] -a        - Include all (tombstone + all indexes)
@@ -518,7 +523,7 @@ Shows aggregated statistics per component (table, tombstone, indexes).
    ========================================================================================================================
    Component                      | Objects    | Rows            | Null Count   | Original Size   | Compressed Size
    ------------------------------------------------------------------------------------------------------------------------
-   ivf_health_demo_docs           | 1          | 1,200           | 0            | 704.12 KB       | 624.94 KB
+   ivf_health_demo_docs           | 1          | 1,200           | N/A          | 704.12 KB       | 624.94 KB
    ========================================================================================================================
 
 **With -a flag (all indexes):**

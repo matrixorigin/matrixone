@@ -60,6 +60,27 @@ func TestBuildCandidateLimit(t *testing.T) {
 	}
 }
 
+func TestBuildCandidateLimitRejectsVolatileLimit(t *testing.T) {
+	nextval := bindLeftJoinTopNTestExpr(t, "nextval",
+		MakePlan2StringConstExprWithType("candidate_limit_seq"),
+		MakePlan2StringConstExprWithType("test"),
+	)
+	require.True(t, ContainsVolatileFunction(nextval))
+	for _, tc := range []struct {
+		name   string
+		offset *planpb.Expr
+	}{
+		{name: "without offset"},
+		{name: "zero offset", offset: makePlan2Uint64ConstExprWithType(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate, usable := buildCandidateLimit(nextval, tc.offset)
+			require.False(t, usable, "a copied candidate cannot own volatile pagination independently")
+			require.Nil(t, candidate)
+		})
+	}
+}
+
 func TestShouldPushFulltextCandidateLimit(t *testing.T) {
 	tests := []struct {
 		name              string

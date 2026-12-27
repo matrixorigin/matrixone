@@ -57,6 +57,7 @@ type container struct {
 	domainOnlyReader          bool // readerFilter exists only to test the domains of a scan without filters
 	readerFilter              *engine.ReaderFilterRequest
 	parkedExact               *objectio.ExactScanState // exact program held back while a reader membership is live
+	between                   *objectio.ExactScanState // the filter, one BETWEEN, for selecting rows of an ordinary read
 	columnUses                []engine.ReaderColumnUse
 	columnUsesReady           bool
 	metricView                *batch.Batch

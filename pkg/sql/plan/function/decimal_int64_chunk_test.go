@@ -117,6 +117,36 @@ func TestDecimalInt64Chunk(t *testing.T) {
 	require.NotZero(t, DecimalInt64Chunk(DIV, []int64{1}, []int64{1}, make([]int64, 1), -1, -1))
 }
 
+func TestDecimalInt64ChunkMultiplyInPlace(t *testing.T) {
+	// Two full blocks and every tail length. A single bad product, even
+	// in the first block, must invalidate the entire result.
+	x := []int64{0, 1, -2, 3, -4, 5, -6, 7, -8, 9, -10}
+	y := []int64{2, -3, 4, -5, 6, -7, 8, -9, 10, -11, 12}
+	for n := 8; n <= len(x); n++ {
+		dst := append([]int64(nil), x[:n]...)
+		require.Zero(t, DecimalInt64Chunk(MULTI, dst, y, dst, -1, -1))
+		for i := range dst {
+			require.Equal(t, x[i]*y[i], dst[i])
+		}
+		for i := range dst {
+			copy(dst, x)
+			dst[i] = math.MaxInt64
+			require.NotZero(t, DecimalInt64Chunk(MULTI, dst, y, dst, -1, -1), "overflow at row %d of %d", i, n)
+		}
+	}
+}
+
+func BenchmarkDecimalInt64ChunkMultiply(b *testing.B) {
+	var x, y, dst [256]int64
+	for i := range x {
+		x[i] = int64(i*14 - 134)
+		y[i] = int64(i*17 + 140)
+	}
+	for b.Loop() {
+		DecimalInt64Chunk(MULTI, x[:], y[:], dst[:], -1, -1)
+	}
+}
+
 func TestWidenInt64Chunk(t *testing.T) {
 	mp := mpool.MustNewZero()
 	src := []int64{0, 1, -1, math.MaxInt64, math.MinInt64}

@@ -75,8 +75,6 @@ pkg/iscp/index_sqlwriter.go	toIvfflatUpsert	vector chain	1	T_array_bf16,T_array_
 pkg/iscp/util.go	sqlCastTypeName	temporal	1	T_date,T_year
 pkg/objectio/exact_scan_filter.go	NewExactScanFilter	decimal	1	T_decimal128,T_decimal256
 pkg/objectio/exact_scan_filter.go	NewExactScanFilter	temporal	1	T_datetime,T_time,T_timestamp,T_year
-pkg/objectio/exact_scan_filter.go	selectRows	decimal	1	T_decimal128,T_decimal256
-pkg/objectio/exact_scan_filter.go	selectRows	temporal	1	T_datetime,T_time,T_timestamp,T_year
 pkg/objectio/mergeutil/types.go	MergeSortBatches	float chain	1	T_bf16,T_float16,T_float4,T_float8
 pkg/objectio/types.go	NewReadFilterSearch	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/objectio/utils.go	NewVector	decimal	1	T_decimal256

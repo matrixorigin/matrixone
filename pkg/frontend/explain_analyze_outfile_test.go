@@ -85,6 +85,10 @@ func newExplainOutfileContext(
 ) (*Session, *ExecCtx, *ExportConfig, *explainOutfileTestWriter) {
 	t.Helper()
 	ses := newValidateSession(t)
+	ses.seqCurValues = make(map[uint64]string)
+	ses.seqLastValue = new(string)
+	ses.seqObligations = process.NewSequenceObligationSet()
+	ses.proc.InitSeq()
 	ses.pool = ses.proc.Mp()
 	ses.proc.Base.TxnOperator = newTestTxnOp()
 	ses.txnHandler = &TxnHandler{}

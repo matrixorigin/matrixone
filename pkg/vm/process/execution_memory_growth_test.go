@@ -698,3 +698,54 @@ func TestExecutionMemoryAdmissionUsesNewerSampleAfterConfirmation(t *testing.T) 
 	defer reservation.Release()
 	require.Equal(t, 4, samples, "the newer window retains its shared confirmation")
 }
+
+func TestGroupSpillMarginPrecedesPhysicalDenial(t *testing.T) {
+	b := MustNewExecutionResourceBudget(1000, 800)
+	b.memoryHeadroomSafety = 100
+	b.memoryHeadroomProvider = func() (uint64, bool) { return 120, true }
+	g, err := b.OpenGeneration(1)
+	require.NoError(t, err)
+	defer g.Close()
+	p, err := g.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer p.Release()
+	limit, err := p.RetainedLimitWithSpillMargin(240, 30)
+	require.NoError(t, err)
+	require.Equal(t, uint64(240), limit)
+	normal, err := p.RetainedLimit(240)
+	require.NoError(t, err)
+	require.Equal(t, uint64(260), normal)
+	// Spill scratch still has access to the actual remaining headroom.
+	scratch, err := g.ReserveTransientMemory(20)
+	require.NoError(t, err)
+	defer scratch.Release()
+	_, err = g.ReserveTransientMemory(1)
+	require.ErrorIs(t, err, ErrExecutionResourceAdmission)
+}
+
+func TestGroupSpillMarginBoundedAcrossWorkers(t *testing.T) {
+	b := MustNewExecutionResourceBudget(1000, 800)
+	b.memoryHeadroomSafety = 100
+	b.memoryHeadroomProvider = func() (uint64, bool) { return 400, true }
+	g, err := b.OpenGeneration(1)
+	require.NoError(t, err)
+	defer g.Close()
+	first, err := g.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer first.Release()
+	second, err := g.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer second.Release()
+
+	// Each worker has 150 bytes of physical growth. Even a very large
+	// requested margin can subtract only its 50-byte share of the reserve.
+	limit, err := first.RetainedLimitWithSpillMargin(100, 500)
+	require.NoError(t, err)
+	require.Equal(t, uint64(200), limit)
+	limit, err = second.RetainedLimitWithSpillMargin(100, 10)
+	require.NoError(t, err)
+	require.Equal(t, uint64(240), limit)
+	limit, err = first.RetainedLimit(100)
+	require.NoError(t, err)
+	require.Equal(t, uint64(250), limit)
+}

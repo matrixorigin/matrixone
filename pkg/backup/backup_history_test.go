@@ -110,7 +110,8 @@ func TestCopyBackupTableIDHistory(t *testing.T) {
 				require.NoError(t, err)
 			}()
 
-			gotLocations, files, err := (backupFileCopier{}).copyBackupTableIDHistory(ctx, "", src, dst, start)
+			copied := []*taeFile{{path: path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, predecessorEnd))}}
+			gotLocations, files, err := (backupFileCopier{}).copyBackupTableIDHistory(ctx, "", src, dst, start, copied)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				if tc.missingSource {
@@ -142,6 +143,28 @@ func TestCopyBackupTableIDHistory(t *testing.T) {
 			require.Equal(t, "source index bytes", string(content))
 		})
 	}
+}
+
+func TestBackupRejectsUnselectedReplayRoots(t *testing.T) {
+	ctx := t.Context()
+	src := newBackupMemoryFS(t, "history-src")
+	defer src.Close(context.Background())
+	dst := newBackupMemoryFS(t, "history-dst")
+	defer dst.Close(context.Background())
+	start := types.BuildTS(100, 1)
+	copier := backupFileCopier{}
+	_, _, err := copier.copyBackupTableIDHistory(ctx, "", src, dst, start, nil)
+	require.ErrorContains(t, err, "no checkpoint metadata")
+
+	// The newest file belongs to this attempt, but an older global root
+	// exists only on the destination. Replay would open both independently.
+	globalEnd := types.BuildTS(90, 1)
+	stale := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, globalEnd))
+	latest := path.Clean(ioutil.EncodeCKPMetadataFullName(globalEnd, start.Prev()))
+	require.NoError(t, writeFile(ctx, dst, stale, []byte("stale")))
+	require.NoError(t, writeFile(ctx, dst, latest, []byte("latest")))
+	_, _, err = copier.copyBackupTableIDHistory(ctx, "", src, dst, start, []*taeFile{{path: latest}})
+	require.ErrorContains(t, err, "unselected checkpoint "+stale)
 }
 
 type backupHistoryFaultFS struct {

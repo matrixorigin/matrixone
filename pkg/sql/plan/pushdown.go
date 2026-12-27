@@ -1916,6 +1916,11 @@ func (builder *QueryBuilder) pushdownTopThroughLeftJoin(nodeID int32) {
 		}
 	}
 
+	// The outer SORT retains its LIMIT. Copying a volatile LIMIT would create
+	// a second execution owner and evaluate it more than once.
+	if ContainsVolatileFunction(node.Limit) {
+		goto END
+	}
 	nodePushDown = DeepCopyNode(node)
 
 	if nodePushDown.Offset != nil {
@@ -2290,15 +2295,7 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 
 	orderFuncTag := builder.genNewBindTag()
 	scanNode.BindingTags = append(scanNode.BindingTags, orderFuncTag)
-	projNode.ProjectList[orderCol.ColPos] = &plan.Expr{
-		Typ: orderFunc.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: orderFuncTag,
-				ColPos: 0,
-			},
-		},
-	}
+	projNode.ProjectList[orderCol.ColPos] = GetColExpr(orderFunc.Typ, orderFuncTag, 0)
 
 	builder.nameByColRef[[2]int32{orderFuncTag, 0}] = "__dist_func__"
 }

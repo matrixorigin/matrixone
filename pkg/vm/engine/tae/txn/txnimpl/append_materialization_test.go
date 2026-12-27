@@ -28,7 +28,9 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -915,4 +917,243 @@ func TestEvolvedLayoutUploadChecksEveryBlock(t *testing.T) {
 	_, _, err = rel.GetValueByFilter(ctx, handle.NewEQFilter(key), 0)
 	require.NoError(t, err)
 	require.NoError(t, read.Commit(ctx))
+}
+
+func TestEvolvedLayoutUploadChecksObjectHeader(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	c, mgr, driver := initTestContext(ctx, t, t.TempDir())
+	defer driver.Close()
+	defer c.Close()
+	defer mgr.Stop()
+
+	schema := catalog.MockSchema(3, 2)
+	require.NoError(t, schema.ApplyAlterTable(api.NewRemoveColumnReq(0, 0, 1, 1)))
+	schema.Extra.FeatureFlag |= features.SchemaEvolved
+
+	setup, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := setup.CreateDatabase("db", "", "")
+	require.NoError(t, err)
+	rel, err := db.CreateRelation(schema)
+	require.NoError(t, err)
+	entry := rel.GetMeta().(*catalog.TableEntry)
+	fs := setup.GetStore().(*txnStore).rt.Fs
+	require.NoError(t, setup.Commit(ctx))
+
+	add, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	require.NoError(t, allocatorRelation(t, add, schema).AlterTable(
+		ctx, api.NewAddColumnReq(0, 0, "tail", types.T_int32.ToType().PlanType(), 2)))
+	require.NoError(t, add.Commit(ctx))
+
+	current := entry.GetLastestSchema(false)
+	var seqnums []uint16
+	for _, col := range current.ColDefs {
+		if !col.IsPhyAddr() {
+			seqnums = append(seqnums, col.SeqNum)
+		}
+	}
+
+	writeWithCorruptedMeta := func(corrupt func(meta objectio.ObjectMeta) []byte) objectio.ObjectStats {
+		t.Helper()
+		id := objectio.NewObjectid()
+		objName := objectio.BuildObjectNameWithObjectID(&id)
+		w, err := ioutil.NewBlockWriterNew(fs, objName, 0, seqnums, false)
+		require.NoError(t, err)
+		w.SetPrimaryKey(uint16(current.GetSingleSortKeyIdx()))
+		input := testutils.MockSchemaBatch(current, 2)
+		defer input.Close()
+		for i := range 2 {
+			window := input.CloneWindow(i, 1, engine.DefaultAllocator)
+			_, err := w.WriteBatch(window.AsBatch())
+			window.Close()
+			require.NoError(t, err)
+		}
+		_, _, err = w.Sync(ctx)
+		require.NoError(t, err)
+		stats := w.GetObjectStats(objectio.WithCNCreated(), objectio.WithSorted())
+		if corrupt == nil {
+			return stats
+		}
+
+		// Load the decompressed ObjectMeta, mutate it, append uncompressed to
+		// a new object file, and point ObjectStats.Extent at it.
+		loc := stats.BlockLocation(0, current.Extra.BlockMaxRows)
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		require.NoError(t, err)
+		mutMeta := corrupt(objectio.ObjectMeta(append([]byte(nil), meta...)))
+
+		fileName := stats.ObjectName().String()
+		ent, err := fs.StatFile(ctx, fileName)
+		require.NoError(t, err)
+		ioVec := &fileservice.IOVector{
+			FilePath: fileName,
+			Entries:  []fileservice.IOEntry{{Offset: 0, Size: ent.Size}},
+		}
+		require.NoError(t, fs.Read(ctx, ioVec))
+		raw := append([]byte(nil), ioVec.Entries[0].Data...)
+		ioVec.Release()
+		metaOffset := uint32(len(raw))
+		raw = append(raw, mutMeta...)
+
+		newID := objectio.NewObjectid()
+		newName := objectio.BuildObjectNameWithObjectID(&newID)
+		require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+			FilePath: newName.String(),
+			Entries:  []fileservice.IOEntry{{Offset: 0, Size: int64(len(raw)), Data: raw}},
+		}))
+		require.NoError(t, objectio.SetObjectStatsObjectName(&stats, newName))
+		require.NoError(t, objectio.SetObjectStatsExtent(&stats, objectio.NewExtent(compress.None, metaOffset, uint32(len(mutMeta)), uint32(len(mutMeta)))))
+		return stats
+	}
+
+	// expandMetaColumns constructs a structurally valid ObjectMeta (passes
+	// CheckedDataBlocks) with MetaColumnCount incremented by 1 on the object
+	// header, and optionally on every block as well.
+	expandMetaColumns := func(tb testing.TB, meta objectio.ObjectMeta, alsoBlocks bool) []byte {
+		tb.Helper()
+		origData := meta.MustDataMeta()
+		dataStart := len(meta) - len(origData)
+		colSlotLen := uint32(len(objectio.BuildObjectMeta(1)) - len(objectio.BuildObjectMeta(0)))
+		origObjLen := origData.Length()
+		blkCnt := origData.BlockCount()
+		origIdx := origData.BlockIndex()
+		// BlockIndex is 4-byte block count followed by blkCnt * (4-byte offset + 4-byte length).
+		idxSize := uint32(4) + blkCnt*uint32(8)
+
+		var out []byte
+		out = append(out, meta[:dataStart]...)
+		out = append(out, origData[:origObjLen]...)
+		out = append(out, make([]byte, colSlotLen)...)
+		out = append(out, origData[origObjLen:origObjLen+idxSize]...)
+
+		newBlkStarts := make([]uint32, blkCnt)
+		newBlkLens := make([]uint32, blkCnt)
+		for i := range blkCnt {
+			oldOff, oldLen := origIdx.BlockMetaPos(i)
+			blkBytes := append([]byte(nil), origData[oldOff:oldOff+oldLen]...)
+			if alsoBlocks {
+				blkObj := objectio.BlockObject(blkBytes)
+				blkObj.BlockHeader().SetMetaColumnCount(blkObj.GetMetaColumnCount() + 1)
+				blkBytes = append(blkBytes, make([]byte, colSlotLen)...)
+			}
+			newBlkStarts[i] = uint32(len(out) - dataStart)
+			newBlkLens[i] = uint32(len(blkBytes))
+			out = append(out, blkBytes...)
+		}
+		newData := objectio.ObjectMeta(out).MustDataMeta()
+		newData.BlockHeader().SetMetaColumnCount(origData.BlockHeader().MetaColumnCount() + 1)
+		newIdx := newData.BlockIndex()[:idxSize]
+		for i := range blkCnt {
+			newIdx.SetBlockMetaPos(i, newBlkStarts[i], newBlkLens[i])
+		}
+		// Verify CheckedDataBlocks accepts this mutated metadata so the test
+		// genuinely exercises B5 rather than failing earlier in CheckedDataBlocks.
+		_, checkedOK := objectio.ObjectMeta(out).CheckedDataBlocks(uint16(blkCnt))
+		require.True(tb, checkedOK, "mutated meta must pass CheckedDataBlocks to test B5")
+		return out
+	}
+
+	importFile := func(stats objectio.ObjectStats) error {
+		txn, err := mgr.StartTxn(nil)
+		require.NoError(t, err)
+		defer func() { _ = txn.Rollback(ctx) }()
+		vec := vector.NewVec(types.T_varbinary.ToType(), engine.DefaultAllocator)
+		defer vector.ReleaseVector(vec)
+		require.NoError(t, vector.AppendBytes(vec, stats[:], false, vec.MPool()))
+		err = allocatorRelation(t, txn, current).AddDataFiles(ctx, vec)
+		if err != nil {
+			return err
+		}
+		return txn.Commit(ctx)
+	}
+
+	cases := []struct {
+		name    string
+		wantMsg string
+		corrupt func(tb testing.TB, meta objectio.ObjectMeta) []byte
+	}{
+		{
+			name:    "header_max_seqnum_mismatch",
+			wantMsg: "inconsistent data object header metadata",
+			corrupt: func(_ testing.TB, meta objectio.ObjectMeta) []byte {
+				meta.MustDataMeta().BlockHeader().SetMaxSeqnum(current.MaxSeqnum() - 1)
+				return meta
+			},
+		},
+		{
+			name:    "header_rows_mismatch",
+			wantMsg: "inconsistent data object header metadata",
+			corrupt: func(_ testing.TB, meta objectio.ObjectMeta) []byte {
+				hdr := meta.MustDataMeta().BlockHeader()
+				hdr.SetRows(hdr.Rows() - 1)
+				return meta
+			},
+		},
+		{
+			name:    "header_column_count_mismatch",
+			wantMsg: "inconsistent data object header metadata",
+			corrupt: func(_ testing.TB, meta objectio.ObjectMeta) []byte {
+				hdr := meta.MustDataMeta().BlockHeader()
+				hdr.SetColumnCount(hdr.ColumnCount() - 1)
+				return meta
+			},
+		},
+		{
+			name:    "joint_header_and_blocks_column_count_mismatch",
+			wantMsg: "inconsistent data object header metadata",
+			corrupt: func(tb testing.TB, meta objectio.ObjectMeta) []byte {
+				data := meta.MustDataMeta()
+				hdr := data.BlockHeader()
+				hdr.SetColumnCount(hdr.ColumnCount() - 1)
+				blocks, ok := meta.CheckedDataBlocks(uint16(data.BlockCount()))
+				require.True(tb, ok)
+				for _, blk := range blocks {
+					blk.BlockHeader().SetColumnCount(blk.GetColumnCount() - 1)
+				}
+				return meta
+			},
+		},
+		{
+			name:    "header_meta_column_count_mismatch_passes_checked_blocks",
+			wantMsg: "inconsistent data object header metadata",
+			corrupt: func(tb testing.TB, meta objectio.ObjectMeta) []byte {
+				return expandMetaColumns(tb, meta, false)
+			},
+		},
+		{
+			name:    "joint_header_and_blocks_meta_column_count_mismatch",
+			wantMsg: "inconsistent data object header metadata",
+			corrupt: func(tb testing.TB, meta objectio.ObjectMeta) []byte {
+				return expandMetaColumns(tb, meta, true)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := writeWithCorruptedMeta(func(meta objectio.ObjectMeta) []byte {
+				return tc.corrupt(t, meta)
+			})
+			err := importFile(bad)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+			require.ErrorContains(t, err, tc.wantMsg)
+		})
+	}
+	require.Zero(t, entry.ObjectCnt(false))
+
+	// Appendable data object uploads are rejected explicitly for evolved tables.
+	t.Run("appendable_upload_rejected", func(t *testing.T) {
+		goodStats := writeWithCorruptedMeta(nil)
+		objectio.WithAppendable()(&goodStats)
+		err := importFile(goodStats)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+		require.ErrorContains(t, err, "appendable data object upload is not supported")
+	})
+	require.Zero(t, entry.ObjectCnt(false))
+
+	// Positive control: uncorrupted full-column object passes B5 and commits.
+	good := writeWithCorruptedMeta(nil)
+	require.NoError(t, importFile(good))
+	require.Equal(t, 1, entry.ObjectCnt(false))
 }

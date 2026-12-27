@@ -16,6 +16,7 @@ package fileservice
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"slices"
 	"sync"
@@ -50,6 +51,55 @@ func (i *IOVector) streams() bool {
 		}
 	}
 	return false
+}
+
+// Local backends transfer streams to the caller only after the whole read,
+// including deferred cache updates, succeeds. S3 performs the same cleanup
+// inside its stream admission and shutdown accounting.
+func readWithStreamCleanup(ctx context.Context, vector *IOVector, read func(context.Context, *IOVector) error) (err error) {
+	if !clearStreams(vector) {
+		return read(ctx, vector)
+	}
+	returned := false
+	defer func() {
+		if !returned || err != nil {
+			closeStreams(vector)
+		}
+	}()
+	err = read(ctx, vector)
+	returned = true
+	return err
+}
+
+// clearStreams empties the stream slots of the entries of vector, so a stream an entry
+// holds afterwards is one the read gave it. A stream a slot held before is not closed.
+func clearStreams(vector *IOVector) (hasStreams bool) {
+	for i := range vector.Entries {
+		if r := vector.Entries[i].ReadCloserForRead; r != nil {
+			*r = nil
+			hasStreams = true
+		}
+	}
+	return hasStreams
+}
+
+// closeStreams closes the streams the read gave the entries of vector, clears them, and
+// releases the entry buffers they read or leaves them to the streams that hold them.
+func closeStreams(vector *IOVector) {
+	for i := range vector.Entries {
+		e := &vector.Entries[i]
+		r := e.ReadCloserForRead
+		if r == nil || *r == nil {
+			continue
+		}
+		_ = (*r).Close()
+		*r = nil
+		if e.releaseData != nil {
+			e.releaseData()
+			e.releaseData = nil
+		}
+		e.Data = nil
+	}
 }
 
 // maxPooledEntries bounds the entry slices that the pool keeps, about 300 bytes
@@ -146,6 +196,8 @@ func (i *IOVector) Release() {
 		// none of the read/converter inputs are needed on this hot release path.
 		entry := &entries[idx]
 		data, releaseCachedData, releaseData, lease := entry.CachedData, entry.releaseCachedData, entry.releaseData, entry.decodeLease
+		entry.dataReset = keepData
+		entry.resolvedReadToEnd = false
 		if data != nil {
 			data.Release()
 		}
@@ -170,6 +222,10 @@ func (i *IOVector) ReleaseReadResultOnError() {
 			entry.releaseCachedData()
 			entry.releaseCachedData = nil
 		}
+		if entry.resolvedReadToEnd {
+			entry.Size = -1
+			entry.resolvedReadToEnd = false
+		}
 		if entry.done && entry.releaseData != nil {
 			entry.releaseData()
 			entry.releaseData = nil
@@ -178,6 +234,15 @@ func (i *IOVector) ReleaseReadResultOnError() {
 				*entry.ReadCloserForRead = nil
 			}
 		}
+		// Drop borrowed extents and never retry into a released buffer.
+		// A non-nil empty slice still requests raw bytes alongside CachedData.
+		switch entry.dataReset {
+		case discardBorrowed:
+			entry.Data = nil
+		case restoreRawRequest:
+			entry.Data = []byte{}
+		}
+		entry.dataReset = keepData
 		entry.decodeLease.release()
 		entry.decodeLease = nil
 		entry.done = false
@@ -201,6 +266,7 @@ func (i *IOVector) ReleaseReadBuffers() {
 			e.releaseData = nil
 		}
 		e.Data = nil
+		e.dataReset = keepData
 	}
 }
 

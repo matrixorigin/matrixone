@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type SpStatus int
@@ -120,7 +121,26 @@ func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetT
 	interpreter.ctx = interpreter.storedProcedureContext()
 	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
 	// Only the saved body owns this policy, not the initial CALL arguments.
-	return interpreter.evaluateExprInContext(savedBodyCtx, e, targetType)
+	proc := interpreter.ses.GetTxnCompileCtx().GetProcess()
+	return withProcedureExpressionSequenceState(interpreter.ses, proc, func() (interface{}, error) {
+		return interpreter.evaluateExprInContext(savedBodyCtx, e, targetType)
+	})
+}
+
+// withProcedureExpressionSequenceState keeps direct interpreter expressions on
+// the same session snapshot as background SQL. Evaluation errors return without
+// publication; the next evaluation refreshes from the owning session again.
+func withProcedureExpressionSequenceState(ses FeSession, proc *process.Process, evaluate func() (interface{}, error)) (interface{}, error) {
+	owner := upstreamUserSession(ses)
+	if owner != nil && proc != nil {
+		refreshCallerSequenceStateAfterCall(owner, proc)
+	}
+	value, err := evaluate()
+	if err != nil {
+		return value, err
+	}
+	publishSequenceStateToSession(owner, proc)
+	return value, nil
 }
 
 func (interpreter *Interpreter) evaluateExprInContext(ctx context.Context, e tree.Expr, targetType *plan.Type) (interface{}, error) {
@@ -159,6 +179,7 @@ func (interpreter *Interpreter) GetExprString(input tree.Expr) string {
 
 func (interpreter *Interpreter) GetStatementString(input tree.Statement) string {
 	interpreter.fmtctx.Reset()
+	tree.WithPreserveIndexType().Apply(interpreter.fmtctx)
 	input.Format(interpreter.fmtctx)
 	return interpreter.fmtctx.String()
 }

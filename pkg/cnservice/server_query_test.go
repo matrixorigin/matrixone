@@ -1902,3 +1902,17 @@ func TestHandleCountCachedObjectFiles(t *testing.T) {
 	req.CountCachedObjectFilesRequest.ObjectIds[0] = []byte{1}
 	require.Error(t, s.handleCountCachedObjectFiles(ctx, req, &query.Response{}, nil))
 }
+
+func TestGCMinTimestampReportsProcessGeneration(t *testing.T) {
+	txn := mock_frontend.NewMockTxnClient(gomock.NewController(t))
+	ts := timestamp.Timestamp{PhysicalTime: 19, LogicalTime: 3}
+	txn.EXPECT().MinTimestamp().Return(ts)
+	s := &service{cfg: &Config{UUID: "cn"}, viewMetadataAdmissionGeneration: 17, _txnClient: txn}
+	var resp query.Response
+	require.NoError(t, s.handleGetMinTimestamp(t.Context(), nil, &resp, nil))
+	data, err := resp.Marshal()
+	require.NoError(t, err)
+	var decoded query.Response
+	require.NoError(t, decoded.Unmarshal(data))
+	require.Equal(t, &query.MinTimestampResponse{MinTimestamp: ts, CNID: "cn", CNGeneration: 17}, decoded.MinTimestampResponse)
+}

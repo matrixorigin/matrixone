@@ -16,11 +16,13 @@ package frontend
 
 import (
 	"container/list"
+	"maps"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 type cachedPlan struct {
@@ -30,7 +32,7 @@ type cachedPlan struct {
 	planSnapshotTS    []timestamp.Timestamp
 	protocolVersion   int64
 	statsVersions     map[optimizerStatsTableKey]uint64
-	planStatsVersions []map[optimizerStatsTableKey]uint64
+	planStatsVersions []planStatsDependencies
 	invalid           bool
 }
 
@@ -62,7 +64,7 @@ func (pc *planCache) cache(sql string, stmts []tree.Statement, plans []*plan.Pla
 	// production cache path always supplies the actual generation snapshot.
 	pc.cacheWithPlanSnapshotsAndStatsVersions(
 		sql, stmts, plans, make([]timestamp.Timestamp, len(plans)),
-		make([]map[optimizerStatsTableKey]uint64, len(plans)), versions...)
+		make([]planStatsDependencies, len(plans)), versions...)
 }
 
 func (pc *planCache) cacheWithPlanSnapshotsAndStatsVersions(
@@ -70,7 +72,7 @@ func (pc *planCache) cacheWithPlanSnapshotsAndStatsVersions(
 	stmts []tree.Statement,
 	plans []*plan.Plan,
 	planSnapshotTS []timestamp.Timestamp,
-	planStatsVersions []map[optimizerStatsTableKey]uint64,
+	planStatsVersions []planStatsDependencies,
 	versions ...int64,
 ) {
 	protocolVersion := currentProtocolVersion(nil)
@@ -131,43 +133,54 @@ func (pc *planCache) cacheWithPlanSnapshotsAndStatsVersions(
 	}
 }
 
-func cloneStatsVersions(versions map[optimizerStatsTableKey]uint64) map[optimizerStatsTableKey]uint64 {
-	if len(versions) == 0 {
-		return nil
+// Each reusable plan owns the publication versions and exact key observations
+// used to build it. Only versions can be checked outside the executing txn.
+type planStatsDependencies struct {
+	versions map[optimizerStatsTableKey]uint64
+	domains  []plan2.JoinDomainDependency
+}
+
+func (d *planStatsDependencies) record(key optimizerStatsTableKey, version uint64) {
+	if d.versions == nil {
+		d.versions = make(map[optimizerStatsTableKey]uint64)
 	}
-	cloned := make(map[optimizerStatsTableKey]uint64, len(versions))
-	for key, version := range versions {
-		cloned[key] = version
+	// Keep the first read so a publication between reads invalidates the plan.
+	if _, exists := d.versions[key]; !exists {
+		d.versions[key] = version
 	}
-	return cloned
+}
+
+func (d planStatsDependencies) clone() planStatsDependencies {
+	return planStatsDependencies{versions: maps.Clone(d.versions), domains: slices.Clone(d.domains)}
 }
 
 func planStatsVersionsFromAggregate(
 	planCount int,
 	versions map[optimizerStatsTableKey]uint64,
-) []map[optimizerStatsTableKey]uint64 {
-	perPlan := make([]map[optimizerStatsTableKey]uint64, planCount)
+) []planStatsDependencies {
+	perPlan := make([]planStatsDependencies, planCount)
 	if planCount > 0 {
-		perPlan[0] = versions
+		perPlan[0].versions = versions
 	}
 	return perPlan
 }
 
 func clonePlanStatsVersions(
-	versions []map[optimizerStatsTableKey]uint64,
-) []map[optimizerStatsTableKey]uint64 {
-	cloned := make([]map[optimizerStatsTableKey]uint64, len(versions))
+	versions []planStatsDependencies,
+) []planStatsDependencies {
+	cloned := make([]planStatsDependencies, len(versions))
 	for i := range versions {
-		cloned[i] = cloneStatsVersions(versions[i])
+		cloned[i] = versions[i].clone()
 	}
 	return cloned
 }
 
 func aggregatePlanStatsVersions(
-	versions []map[optimizerStatsTableKey]uint64,
+	versions []planStatsDependencies,
 ) (map[optimizerStatsTableKey]uint64, bool) {
 	var aggregated map[optimizerStatsTableKey]uint64
-	for _, planVersions := range versions {
+	for _, deps := range versions {
+		planVersions := deps.versions
 		if len(planVersions) == 0 {
 			continue
 		}
@@ -241,7 +254,7 @@ func (pc *planCache) updatePlanGeneration(
 	expectedPlan *plan.Plan,
 	newPlan *plan.Plan,
 	planSnapshotTS timestamp.Timestamp,
-	statsVersions map[optimizerStatsTableKey]uint64,
+	dependencies planStatsDependencies,
 ) bool {
 	if pc.cachePool == nil || newPlan == nil {
 		return false
@@ -266,7 +279,7 @@ func (pc *planCache) updatePlanGeneration(
 		return false
 	}
 	updatedPlanStatsVersions := clonePlanStatsVersions(cached.planStatsVersions)
-	updatedPlanStatsVersions[index] = cloneStatsVersions(statsVersions)
+	updatedPlanStatsVersions[index] = dependencies.clone()
 	aggregated, versionsConsistent := aggregatePlanStatsVersions(updatedPlanStatsVersions)
 	if !versionsConsistent {
 		return false

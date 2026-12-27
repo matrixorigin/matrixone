@@ -371,8 +371,7 @@ func TestReclaimedLineageBoundedPickStillChecksRestoreHistory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ses, stuff := newReclaimedLineageDecisionFixture(t, reclaimedEndpoint(12, 10), reclaimedEndpoint(90, 90))
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			query := "select logical_id,root_logical_id from mo_catalog.mo_branch_restore_origin where logical_id in (10,90)"
 			bh.sql2result[query] = historicalLineageTestResult([][]interface{}{
 				{uint64(10), uint64(77)},
@@ -404,8 +403,7 @@ func TestDecideLCABranchTSReclaimedLineageContract(t *testing.T) {
 		oldHistory := reclaimedLineageHistoryLookup
 		reclaimedLineageHistoryLookup = func() reclaimedLineageHistory { return history }
 		t.Cleanup(func() { reclaimedLineageHistoryLookup = oldHistory })
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		return decideLCABranchTSFromBranchDAG(
 			context.Background(), ses, bh,
 			stuff,

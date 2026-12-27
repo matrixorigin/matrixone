@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/stretchr/testify/require"
 )
 
 func TestSpecialIntegerKernelsNulls(t *testing.T) {
@@ -45,9 +44,10 @@ func TestSpecialIntegerKernelsNulls(t *testing.T) {
 		}, makeDateInteger, []string{"", "2024-02-29", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			test := NewFunctionTestCase(proc, tc.inputs, NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, []bool{true, false, true}), tc.run)
-			ok, info := test.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.run,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, []bool{true, false, true}),
+				tc.inputs...,
+			)
 		})
 	}
 }
@@ -71,18 +71,12 @@ func TestFormatIntegerPrecisionDefaultLocaleFastPath(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caseData := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{1234, 1234, 1234}, nil),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{2, 2, 2}, nil),
-					tc.locale,
-				},
+			checkFunction(t, proc, formatIntegerPrecision,
 				NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, nil),
-				formatIntegerPrecision,
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{1234, 1234, 1234}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{2, 2, 2}, nil),
+				tc.locale,
 			)
-			succeed, info := caseData.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }

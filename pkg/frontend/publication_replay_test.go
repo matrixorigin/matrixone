@@ -61,8 +61,7 @@ func TestPublicationStatementForReplayPreservesAuthorization(t *testing.T) {
 func TestCreatePublicationFromRestoreInfoPropagatesError(t *testing.T) {
 	for _, accounts := range []string{"", pubsub.AccountAll} {
 		t.Run("accounts="+accounts, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			failure := errors.New("account metadata unavailable")
 			bh.sql2err[getAccountIdNamesSql] = failure
 			pub := &pubsub.PubInfo{PubName: "p", DbName: "db", TablesStr: pubsub.TableAll, SubAccountsStr: accounts}
@@ -173,8 +172,7 @@ func TestPublicationReplayOmitsOnlyBulkSkippedTables(t *testing.T) {
 func TestPublicationReplayRequiresCaseModeForRetainedSelection(t *testing.T) {
 	for _, tables := range []string{"t1", "ext-t,t1"} {
 		t.Run(tables, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			pub := &pubsub.PubInfo{PubAccountId: 7, PubName: "pub1", DbName: "db1", TablesStr: tables, SubAccountsStr: pubsub.AccountAll}
 			query := buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 7)
 			bh.sql2result[query] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
@@ -206,8 +204,7 @@ func TestPublicationReplayOmitsOnlyKnownUnservableViews(t *testing.T) {
 		{"ext-t,v_ft", ""}, {pubsub.TableAll, pubsub.TableAll}, {"", ""},
 	} {
 		t.Run(tc.tables, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			pub := &pubsub.PubInfo{PubAccountId: 7, DbName: "db1", TablesStr: tc.tables, SubAccountsStr: "selected_sub"}
 			original := *pub
 			bh.sql2result[buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 7)] = newMrsForRestoreStringRows(
@@ -227,8 +224,7 @@ func TestPublicationReplayOmitsOnlyKnownUnservableViews(t *testing.T) {
 }
 
 func TestPublicationReplayPropagatesHistoricalTableError(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	pub := &pubsub.PubInfo{PubAccountId: 7, DbName: "db1", TablesStr: "ext-t"}
 	query := buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 7)
 	failure := errors.New("historical table metadata unavailable")

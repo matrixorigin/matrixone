@@ -87,8 +87,9 @@ const (
 )
 
 type specialIndexGuard struct {
-	kinds       specialIndexKind
-	scanNodeIDs []int32
+	fulltextPage *plan.Node
+	kinds        specialIndexKind
+	scanNodeIDs  []int32
 }
 
 type regularIndexTopSortContext struct {
@@ -545,6 +546,13 @@ func (builder *QueryBuilder) applyIndicesWithOrder(nodeID int32, colRefCnt map[[
 
 	node := builder.qry.Nodes[nodeID]
 	childOrderOverwritten := fullTextOrderOverwritten(node, orderOverwritten)
+	// Only a direct score page can reuse the prefilter's PK. The inherited
+	// order proof alone also crosses projections and filters.
+	if node.NodeType == plan.Node_SORT && childOrderOverwritten && node.Limit != nil && len(node.Children) == 1 {
+		if guard := builder.projectSpecialGuards[node.Children[0]]; guard != nil && guard.kinds&specialIndexKindFullText != 0 {
+			guard.fulltextPage = node
+		}
+	}
 	for i, childID := range node.Children {
 		if node.NodeType == plan.Node_JOIN && joinCanConsumeIndexHints(node) &&
 			builder.qry.Nodes[childID].NodeType == plan.Node_TABLE_SCAN && builder.scanForcesJoinIndex(childID) &&
@@ -6890,26 +6898,10 @@ func (builder *QueryBuilder) applyIndicesForJoins(nodeID int32, node *plan.Node,
 		recalcStatsByRuntimeFilter(builder.qry.Nodes[idxTableNodeID], node, builder)
 	}
 
-	pkExpr := &plan.Expr{
-		Typ: leftChild.TableDef.Cols[pkIdx].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: leftChild.BindingTags[0],
-				ColPos: pkIdx,
-			},
-		},
-	}
+	pkExpr := GetColExpr(leftChild.TableDef.Cols[pkIdx].Typ, leftChild.BindingTags[0], pkIdx)
 	pkJoinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 		pkExpr,
-		{
-			Typ: pkExpr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: idxTag,
-					ColPos: 1,
-				},
-			},
-		},
+		GetColExpr(pkExpr.Typ, idxTag, 1),
 	})
 
 	idxJoinNodeID := builder.appendNode(&plan.Node{
@@ -7092,43 +7084,19 @@ func (builder *QueryBuilder) findJoinIndexCandidate(
 			var componentProbeExprs []*plan.Expr
 			if numParts == 1 {
 				condition := onList[condIdx[0].exprIdx].GetF()
-				rfBuildExpr = &plan.Expr{
-					Typ: condition.Args[1].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: -1,
-							ColPos: int32(condIdx[0].hashSlot),
-						},
-					},
-				}
+				rfBuildExpr = GetColExpr(condition.Args[1].Typ, -1, int32(condIdx[0].hashSlot))
 			} else {
 				serialArgs := make([]*plan.Expr, len(condIdx))
 				componentProbeExprs = make([]*plan.Expr, len(condIdx))
 				for i := range condIdx {
 					componentProbeExprs[i] =
 						onList[condIdx[i].exprIdx].GetF().Args[0]
-					serialArgs[i] = &plan.Expr{
-						Typ: onList[condIdx[i].exprIdx].GetF().Args[1].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: -1,
-								ColPos: int32(condIdx[i].hashSlot),
-							},
-						},
-					}
+					serialArgs[i] = GetColExpr(onList[condIdx[i].exprIdx].GetF().Args[1].Typ, -1, int32(condIdx[i].hashSlot))
 				}
 				rfBuildExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), serialArgs)
 			}
 
-			probeExpr := &plan.Expr{
-				Typ: idxTableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxTag,
-						ColPos: 0,
-					},
-				},
-			}
+			probeExpr := GetColExpr(idxTableDef.Cols[0].Typ, idxTag, 0)
 			var nodeProbeRuntimeFilter, nodeBuildRuntimeFilter *plan.RuntimeFilterSpec
 			var hasRuntimeFilter bool
 			if len(componentProbeExprs) == 0 {

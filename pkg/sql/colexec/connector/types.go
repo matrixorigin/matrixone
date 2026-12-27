@@ -19,6 +19,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/spoolcleanup"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -37,6 +38,12 @@ type Connector struct {
 
 	cleanupSpool      *pSpool.PipelineSpool
 	allocationAccount *mpool.AllocationAccount
+
+	// PreserveQueuedPrefixOnError keeps queued FIFO batches in the spool on
+	// producer cancellation/error when the query itself has not failed.
+	PreserveQueuedPrefixOnError bool
+	// WaitForConsumer prevents speculative reads past a lazy branch's demand.
+	WaitForConsumer bool
 	vm.OperatorBase
 }
 
@@ -152,10 +159,7 @@ func (connector *Connector) DrainAllocationAccount(account *mpool.AllocationAcco
 	if connector.ctr.sp != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	if connector.cleanupSpool != nil {
-		connector.cleanupSpool.FinalizeAfterConsumersQuiesced()
-		connector.cleanupSpool = nil
-	}
+	connector.FinalizeDeferredSpool()
 	return nil
 }
 
@@ -171,29 +175,12 @@ func (connector *Connector) Reset(proc *process.Process, pipelineFailed bool, er
 	// dropped with the rest of the pipeline's output.
 	connector.ctr.freePending()
 	terminalSignal := process.BuildCleanupSignal(pipelineFailed, err)
-	terminalErr := terminalSignal.TerminalErr()
 	effective, published := connector.publishTerminalWithLog(proc, terminalSignal)
-	if published && effective.EventType != process.EventEnd {
-		terminalErr = effective.TerminalErr()
-	}
-
 	if connector.ctr.sp != nil {
-		sp := connector.ctr.sp
-
-		if terminalSignal.EventType == process.EventEnd && published && effective.EventType == process.EventEnd {
-			connector.cleanupSpool = sp
-		} else {
-			abortErr := terminalErr
-			if !published && abortErr == nil {
-				abortErr = process.ResolvePipelineSpoolAbortError(connector.Reg)
-			}
-			sp.Abort(abortErr)
-			if connector.allocationAccount != nil {
-				connector.cleanupSpool = sp
-			} else {
-				connector.cleanupSpool = nil
-			}
-		}
+		var delivery spoolcleanup.Delivery
+		delivery.Record(effective, published)
+		connector.cleanupSpool = connector.spoolPolicy().Finish(
+			connector.ctr.sp, proc, terminalSignal, delivery, connector.Reg)
 		connector.ctr.sp = nil
 	}
 }
@@ -224,20 +211,23 @@ func (connector *Connector) publishTerminalWithLog(proc *process.Process, signal
 	return process.PipelineSignal{}, false
 }
 
-// CleanupDeferredSpool frees the spool's cached batches after the paired Merge
-// cleanup has returned on a normal End path. With an allocation account the
-// spool is kept until the account is drained, so FinalizeAfterConsumersQuiesced
-// can release slots whose GetFromSpool signals were bypassed by a typed
-// terminal signal.
+func (connector *Connector) spoolPolicy() spoolcleanup.Policy {
+	return spoolcleanup.Policy{
+		PreservePrefix: connector.PreserveQueuedPrefixOnError,
+		Accounted:      connector.allocationAccount != nil,
+	}
+}
+
 func (connector *Connector) CleanupDeferredSpool() {
-	if connector.cleanupSpool == nil {
-		return
+	connector.cleanupSpool = connector.spoolPolicy().ReleaseCache(connector.cleanupSpool)
+}
+
+// FinalizeDeferredSpool runs only after all consumers have quiesced.
+func (connector *Connector) FinalizeDeferredSpool() {
+	if connector.cleanupSpool != nil {
+		connector.cleanupSpool.FinalizeAfterConsumersQuiesced()
+		connector.cleanupSpool = nil
 	}
-	connector.cleanupSpool.ReleaseCache()
-	if connector.allocationAccount != nil {
-		return
-	}
-	connector.cleanupSpool = nil
 }
 
 func (connector *Connector) Free(proc *process.Process, pipelineFailed bool, err error) {

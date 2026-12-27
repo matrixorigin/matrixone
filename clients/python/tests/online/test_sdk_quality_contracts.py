@@ -41,7 +41,7 @@ async def test_export_preserves_dollar_literal_before_outfile(client, async_clie
             await result
         if format == 'csv':
             with local_path.open(newline='') as output:
-                assert list(csv.reader(output)) == [['value'], [value]]
+                assert list(csv.reader(output)) == [[value]]
         else:
             assert [json.loads(line) for line in local_path.read_text().splitlines()] == [{'value': value}]
     finally:
@@ -111,7 +111,7 @@ async def test_export_quoted_path_and_line_terminator(client, async_client, kind
     exporter = async_client.export if kind == 'async' else client.export
     try:
         method = getattr(exporter, 'to_' + format)
-        kwargs = {'lineterminator': terminator} if format == 'csv' else {}
+        kwargs = {'header': True, 'lineterminator': terminator} if format == 'csv' else {}
         result = method(server_path, 'SELECT 1 AS id', **kwargs)
         if kind == 'async':
             await result
@@ -162,10 +162,12 @@ def client(server):
     c = Client(sql_log_mode='off')
     c.connect(**server)
     try:
+        assert c.get_login_info() is not None
         yield c
     finally:
         assert c._engine.pool.checkedout() == 0
         c.disconnect()
+        assert c.get_login_info() is None
 
 
 @pytest_asyncio.fixture
@@ -173,10 +175,12 @@ async def async_client(server):
     c = AsyncClient(sql_log_mode='off')
     await c.connect(**server)
     try:
+        assert c.get_login_info() is not None
         yield c
     finally:
         assert c._engine.pool.checkedout() == 0
         await c.disconnect()
+        assert c.get_login_info() is None
 
 
 @pytest.fixture
@@ -203,6 +207,62 @@ def tables(client):
     finally:
         client.execute('DROP TABLE IF EXISTS ' + other)
         client.execute('DROP TABLE ' + root)
+
+
+@pytest.mark.asyncio
+async def test_query_sources_and_write_targets(client, async_client, tables):
+    model, other = tables
+    base = declarative_base()
+
+    class Link(base):
+        __tablename__ = other
+        id = sa.Column(sa.Integer, primary_key=True)
+        ref = sa.Column(sa.Integer)
+        matched = sa.orm.column_property(
+            sa.select(model.id).where(model.id == ref).correlate_except(model).scalar_subquery()
+        )
+
+    class Item(base):
+        __tablename__ = model.__tablename__
+        id = sa.Column(sa.Integer, primary_key=True)
+        label = sa.Column(sa.String(100))
+        __mapper_args__ = {'polymorphic_on': label}
+
+    class Red(Item):
+        __mapper_args__ = {'polymorphic_identity': 'red'}
+
+    def contents():
+        return [native_execute(client, f'SELECT * FROM {name} ORDER BY id') for name in (model.__tablename__, other)]
+
+    before = contents()
+    for c in (client, async_client):
+        total = model.id + sa.func.coalesce(Link.matched, 0)
+        for query, expected in (
+            (c.query(sa.literal(1)), [(1,)]),
+            (c.query(sa.func.count()).filter(model.v > 0), [(2,)]),
+            (c.query(model).select(model.id).join(Link, model.id == Link.ref).filter_by(id=10), [(1,)]),
+            (c.query(sa.func.count()).select(Red.id).order_by(Item.id), [(1,)]),
+            (
+                c.query(sa.literal(1)).select(Item.__table__.c.id).filter(Item.id > 0).order_by(Red.id.desc()),
+                [(3,), (2,), (1,)],
+            ),
+            (c.query(model).select(total).join(Link, model.id == Link.ref), [(2,)]),
+        ):
+            rows = query.all() if c is client else await query.all()
+            assert [tuple(row) for row in rows] == expected
+        with pytest.raises(ValueError, match='explicit JOIN'):
+            query = c.query(model).filter(Link.id == 10)
+            query.all() if c is client else await query.all()
+        with pytest.raises(ValueError, match='single target'):
+            query = c.query(model).select(Link).update(label='wrong')
+            query.execute() if c is client else await query.execute()
+        for query in (c.query(model, Link), c.query(model, Link).select(sa.literal(1))):
+            with pytest.raises(ValueError, match='single target'):
+                query.delete() if c is client else await query.delete()
+        with pytest.raises(ValueError, match='single target'):
+            query = c.query(model).select(total).update(label='wrong')
+            query.execute() if c is client else await query.execute()
+        assert contents() == before
 
 
 def test_public_query_contracts(client, tables):
@@ -482,7 +542,7 @@ async def test_async_public_export(client, async_client, tables, format):
             rows = [json.loads(line) for line in local_path.read_text().splitlines()]
             assert rows == [{'id': 1, 'label': 'red'}, {'id': 2, 'label': 'blue'}, {'id': 3, 'label': None}]
         else:
-            await async_client.export.to_csv(server_path, query)
+            await async_client.export.to_csv(server_path, query, header=True)
             assert list(csv.reader(local_path.read_text().splitlines())) == [
                 ['id', 'label'],
                 ['1', 'red'],
@@ -514,9 +574,9 @@ async def test_csv_separator_and_quotechar_round_trip(client, async_client, tabl
     query = f'SELECT id,label FROM {model.__tablename__} ORDER BY id'
     try:
         if kind == 'async':
-            await async_client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar)
+            await async_client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar, header=True)
         else:
-            client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar)
+            client.export.to_csv(server_path, query, sep=sep, quotechar=quotechar, header=True)
         with local_path.open(newline='') as exported:
             assert list(csv.reader(exported, delimiter=sep, quotechar=quotechar)) == [
                 ['id', 'label'],
@@ -644,7 +704,9 @@ async def test_projection_identity_with_colliding_names(client, async_client):
     try:
         client.execute(f'INSERT INTO {table} VALUES (1, 4)')
         legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
-        assert (legacy.key, legacy.value) == (1, 4)
+        # The physical column maps to Left.value even under its attribute alias.
+        assert (legacy.key, legacy.value) == (1, 104)
+        assert Query(Left, client).select('id AS value').one().value == 1
         typed = Query(Right, client).select(Right.id, Right.value, Right.n).one()
         assert (typed.id, typed.value, typed.n) == (1, 4, 8)
         database = client.execute('SELECT DATABASE()').rows[0][0]
@@ -676,8 +738,12 @@ async def test_projection_identity_with_colliding_names(client, async_client):
                 row = await row
             assert (getattr(row, "a b"), row.a_b, row.score) == (1, 4, 111)
             for star in (
-                'SQL_NO_CACHE *', 'HIGH_PRIORITY SQL_SMALL_RESULT *', '/*! SQL_CALC_FOUND_ROWS */ *',
-                f'{database}.{table}.*', f'{table}.*', '*',
+                'SQL_NO_CACHE *',
+                'HIGH_PRIORITY SQL_SMALL_RESULT *',
+                '/*! SQL_CALC_FOUND_ROWS */ *',
+                f'{database}.{table}.*',
+                f'{table}.*',
+                '*',
             ):
                 row = owner.query(Left).select(star, score).first()
                 if inspect.isawaitable(row):
@@ -833,3 +899,27 @@ async def test_session_timeout_releases_single_connection(server, client, tables
         assert client.execute(f'SELECT label FROM {table} WHERE id=1').scalar() == 'persisted'
     finally:
         await single.disconnect()
+
+
+def test_query_preserves_mapped_aliases_and_correlation(client, tables):
+    model, other = tables
+    left, right = sa.orm.aliased(model), sa.orm.aliased(model)
+    joined = client.query(left.id.label('a'), right.id.label('b')).join(right, left.v == right.id)
+    assert [tuple(row) for row in joined.order_by(left.id).all()] == [(1, 2), (2, 1)]
+    assert client.query(left.label).filter_by(id=2).one()[0] == 'blue'
+    duplicate = client.query(model.id.label('dup'), model.v.label('dup')).filter_by(id=1).one()
+    assert tuple(duplicate) == (1, 2) and duplicate.dup == 1
+    ref = sa.table(other, sa.column('id'), sa.column('ref'))
+    # Only outer row 2 can see ref 1. An independent subquery would admit row 1.
+    sub = sa.select(ref.c.ref).where(ref.c.id == model.id * 5)
+    assert client.query(model.id).logical_in(model.id, sub).all() == []
+    assert client.query(model.id).logical_in(model.id, sub.correlate(None)).one()[0] == 1
+
+    from enum import Enum
+
+    class Color(Enum):
+        red = 1
+        blue = 2
+
+    typed = sa.type_coerce(model.label, sa.Enum(Color))
+    assert client.query(model.id).logical_in(typed, [Color.blue]).one()[0] == 2

@@ -67,14 +67,8 @@ func boundDecimal256SlashExecution(
 	require.NoError(t, err)
 	overload, err := GetFunctionById(context.Background(), bound.GetEncodedOverloadID())
 	require.NoError(t, err)
-	if overload.newOpWithFree != nil {
-		exec, reset, free, retained := overload.newOpWithFree()
-		t.Cleanup(func() { _ = free() })
-		t.Cleanup(func() { _ = reset() })
-		_ = retained
-		return bound.GetReturnType(), exec
-	}
-	return bound.GetReturnType(), overload.newOp()
+
+	return bound.GetReturnType(), overload.testEval(t)
 }
 
 func TestIntegerOverDecimal256DivisionBinding(t *testing.T) {
@@ -233,59 +227,57 @@ func TestIntegerOverDecimal256DivisionColumns(t *testing.T) {
 	t.Run("uint64 column fixture", func(t *testing.T) {
 		retType, exec := boundDecimal256SlashExecution(
 			t, "/", []types.Type{types.T_uint64.ToType(), divisor})
-		columnCase := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(castTarget, []types.Decimal256{
+		checkFunction(t, proc, exec,
+			NewFunctionTestResult(retType, false,
+				[]types.Decimal256{
+					parseDecimal256LiteralTestHelper(t, "5.0000"),
+					parseDecimal256LiteralTestHelper(t, "18446744073709551615.0000"),
+					{},
+					{},
+				}, []bool{false, false, true, true}),
+			NewFunctionTestInput(castTarget,
+				[]types.Decimal256{
 					decimal256FromUint64TestHelper(10),
 					decimal256FromUint64TestHelper(math.MaxUint64),
 					{},
 					decimal256FromUint64TestHelper(1),
 				}, []bool{false, false, true, false}),
-				NewFunctionTestInput(divisor, []types.Decimal256{
+			NewFunctionTestInput(divisor,
+				[]types.Decimal256{
 					decimal256AtScaleTestHelper(t, "2", 30),
 					decimal256AtScaleTestHelper(t, "1", 30),
 					decimal256AtScaleTestHelper(t, "2", 30),
 					{},
 				}, []bool{false, false, false, true}),
-			},
-			NewFunctionTestResult(retType, false, []types.Decimal256{
-				parseDecimal256LiteralTestHelper(t, "5.0000"),
-				parseDecimal256LiteralTestHelper(t, "18446744073709551615.0000"),
-				{},
-				{},
-			}, []bool{false, false, true, true}),
-			exec)
-		succeed, info := columnCase.RunAndFree()
-		require.True(t, succeed, info)
+		)
 	})
 
 	t.Run("int64 column fixture", func(t *testing.T) {
 		retType, exec := boundDecimal256SlashExecution(
 			t, "/", []types.Type{types.T_int64.ToType(), divisor})
-		columnCase := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(castTarget, []types.Decimal256{
+		checkFunction(t, proc, exec,
+			NewFunctionTestResult(retType, false,
+				[]types.Decimal256{
+					parseDecimal256LiteralTestHelper(t, "5.0000"),
+					parseDecimal256LiteralTestHelper(t, "-9223372036854775808.0000"),
+					{},
+					{},
+				}, []bool{false, false, true, true}),
+			NewFunctionTestInput(castTarget,
+				[]types.Decimal256{
 					decimal256FromBigWideTest(big.NewInt(10)),
 					decimal256FromBigWideTest(big.NewInt(math.MinInt64)),
 					{},
 					decimal256FromBigWideTest(big.NewInt(1)),
 				}, []bool{false, false, true, false}),
-				NewFunctionTestInput(divisor, []types.Decimal256{
+			NewFunctionTestInput(divisor,
+				[]types.Decimal256{
 					decimal256AtScaleTestHelper(t, "2", 30),
 					decimal256AtScaleTestHelper(t, "1", 30),
 					decimal256AtScaleTestHelper(t, "2", 30),
 					{},
 				}, []bool{false, false, false, true}),
-			},
-			NewFunctionTestResult(retType, false, []types.Decimal256{
-				parseDecimal256LiteralTestHelper(t, "5.0000"),
-				parseDecimal256LiteralTestHelper(t, "-9223372036854775808.0000"),
-				{},
-				{},
-			}, []bool{false, false, true, true}),
-			exec)
-		succeed, info := columnCase.RunAndFree()
-		require.True(t, succeed, info)
+		)
 	})
 
 	t.Run("bool column fixture", func(t *testing.T) {
@@ -387,18 +379,11 @@ func TestIntegerOverDecimal256DivisionColumns(t *testing.T) {
 				t, "/", []types.Type{tc.typ, divisor})
 			z, ok := new(big.Int).SetString(tc.digits, 10)
 			require.True(t, ok)
-			columnCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(castTarget,
-						[]types.Decimal256{decimal256FromBigWideTest(z)}, nil),
-					NewFunctionTestInput(divisor,
-						[]types.Decimal256{decimal256AtScaleTestHelper(t, "2", 30)}, nil),
-				},
-				NewFunctionTestResult(retType, false,
-					[]types.Decimal256{parseDecimal256LiteralTestHelper(t, tc.want)}, nil),
-				exec)
-			succeed, info := columnCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, exec,
+				NewFunctionTestResult(retType, false, []types.Decimal256{parseDecimal256LiteralTestHelper(t, tc.want)}, nil),
+				NewFunctionTestInput(castTarget, []types.Decimal256{decimal256FromBigWideTest(z)}, nil),
+				NewFunctionTestInput(divisor, []types.Decimal256{decimal256AtScaleTestHelper(t, "2", 30)}, nil),
+			)
 		})
 	}
 }

@@ -26,7 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -44,25 +44,15 @@ func makeTestCastKeyExpr(
 	proc *process.Process,
 ) []*plan.Expr {
 	t.Helper()
-	expr, err := plan2.BindFuncExprImplByPlanExpr(
-		proc.Ctx,
-		"cast",
-		[]*plan.Expr{
-			{
-				Typ:  plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			},
-			{
-				Typ: plan.Type{
-					Id:    int32(types.T_varchar),
-					Width: types.MaxVarcharLen,
-				},
-				Expr: &plan.Expr_T{T: &plan.TargetType{}},
-			},
-		},
-	)
-	require.NoError(t, err)
-	return []*plan.Expr{expr}
+	source := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_int32)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
+	}
+	target := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen},
+		Expr: &plan.Expr_T{T: &plan.TargetType{}},
+	}
+	return []*plan.Expr{testexpr.Func(t, proc.Ctx, "cast", source, target)}
 }
 
 func TestNewSpillEngineRequiresBudgetGeneration(t *testing.T) {

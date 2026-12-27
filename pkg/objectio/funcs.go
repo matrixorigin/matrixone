@@ -134,6 +134,10 @@ const ShareScopedDecodedColumn ReadOneBlockOption = 1
 // Each reader owns its cache data reference, including any separately pinned view.
 const ShareInFlightArray ReadOneBlockOption = 2
 
+// BindTransientColumns lets a consumer validate private columns as it binds
+// them. It may borrow the decoded bytes until the IOVector is released.
+const BindTransientColumns ReadOneBlockOption = 3
+
 const firstPhysicalArray = -2
 
 func ReadOneBlock(
@@ -148,13 +152,20 @@ func ReadOneBlock(
 	policy fileservice.Policy,
 	options ...ReadOneBlockOption,
 ) (ioVec fileservice.IOVector, err error) {
+	factory := columnCacheConstructorFactory
 	sharedPosition := -1
 	if len(seqnums) == 1 && len(typs) == 1 && slices.Contains(options, ShareScopedDecodedColumn) {
 		sharedPosition = 0
 	} else if len(seqnums) == len(typs) && slices.Contains(options, ShareInFlightArray) {
 		sharedPosition = firstPhysicalArray
+	} else if policy&fileservice.SkipAllCache == fileservice.SkipAllCache && slices.Contains(options, BindTransientColumns) {
+		// An unnamed decoder cannot publish a cache value or share a decode.
+		// Unmarked bytes get the full validation on bind.
+		factory = func(size int64, algo uint8) CacheConstructor {
+			return CacheConstructor{Decode: constructorFactory(size, algo).Decode}
+		}
 	}
-	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, columnCacheConstructorFactory, policy,
+	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, factory, policy,
 		sharedPosition, nil)
 }
 
@@ -219,7 +230,8 @@ func readOneBlockWithMeta(
 
 	blkmeta := meta.GetBlockMeta(uint32(blk))
 	maxSeqnum := blkmeta.GetMaxSeqnum()
-	spec := ColumnReadSpecFromContext(ctx)
+	var spec *ColumnReadSpec
+	var specLoaded bool
 	specialLayout := ResolveSpecialColumnLayout(blkmeta)
 	for i, seqnum := range seqnums {
 		// special columns
@@ -243,6 +255,12 @@ func readOneBlockWithMeta(
 
 		// need fill vector
 		if seqnum > maxSeqnum || seqnum >= blkmeta.GetMetaColumnCount() || blkmeta.ColumnMeta(seqnum).DataType() == 0 {
+			// Only a missing data column needs the read schema. A nil
+			// spec is also a result, shared by all such columns here.
+			if !specLoaded {
+				spec = ColumnReadSpecFromContext(ctx)
+				specLoaded = true
+			}
 			if spec.Classify(seqnum, maxSeqnum, false) == ColCorruptedMissing {
 				err = moerr.NewInternalErrorNoCtxf("column sequence %d is missing within block layout ending at %d", seqnum, maxSeqnum)
 				return

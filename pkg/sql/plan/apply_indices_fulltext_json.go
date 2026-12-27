@@ -762,14 +762,7 @@ func (builder *QueryBuilder) makeJSONProbeMatch(scanNode *plan.Node, colPos int3
 		// binary: the payload holds 0x00 and pattern metacharacters
 		makePlan2StringConstExprWithType(payload, true),
 		makePlan2Int64ConstExprWithType(fulltext2.JSONProbeMode),
-		{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: scanNode.BindingTags[0],
-				ColPos: colPos,
-				Name:   col.Name,
-			}},
-		},
+		plan.NewColExpr(col.Typ, scanNode.BindingTags[0], colPos, col.Name),
 	}
 	expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "fulltext_match", args)
 	if err != nil {
@@ -823,8 +816,5 @@ func (builder *QueryBuilder) dedupFulltextDocIDs(ctx *BindContext, ftNodeID int3
 	// INSIDE that same scan node (no separate UNION arm), so the child is always the scan.
 	builder.jsonProbeFtNodes[ftNodeID] = true
 
-	return nodeID, &plan.Expr{
-		Typ:  pkCol.Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: groupTag, ColPos: 0}},
-	}
+	return nodeID, GetColExpr(pkCol.Typ, groupTag, 0)
 }

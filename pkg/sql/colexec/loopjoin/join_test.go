@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -223,12 +224,7 @@ func TestResetRebuildsExpressionForNextAllocationGeneration(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: true},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}),
 	}
 	registry, err := mpool.NewAllocationAccountRegistry(1, 8)
 	require.NoError(t, err)
@@ -330,7 +326,7 @@ func TestLoopJoinPassesRecursiveMarker(t *testing.T) {
 		tc.proc.Free()
 		tc.cancel()
 	}()
-	marker := colexec.MakeMockBatchs(tc.proc.Mp())
+	marker := testbatch.Mixed(tc.proc.Mp())
 	marker.SetLast()
 	resetChildrenWithBatch(tc.arg, marker)
 	resetHashBuildChildren(tc.barg, tc.proc.Mp())
@@ -359,11 +355,11 @@ func TestLoopJoinPassesRecursiveMarkerWithEmptyBuild(t *testing.T) {
 		colexec.NewResultPos(0, 0),
 		colexec.NewResultPos(1, 0),
 	})
-	marker := colexec.MakeMockBatchs(tc.proc.Mp())
+	marker := testbatch.Mixed(tc.proc.Mp())
 	marker.SetLast()
 	probeCalls := 0
 	probe := &recursiveLoopJoinProbe{MockOperator: colexec.NewMockOperator().
-		WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp()), marker}).
+		WithBatchs([]*batch.Batch{testbatch.Mixed(tc.proc.Mp()), marker}).
 		WithBatchCallback(func(int) { probeCalls++ })}
 	freeTestChildren(tc.arg)
 	tc.arg.Children = nil
@@ -398,7 +394,7 @@ func TestLoopJoinPrepareRecomputesRecursiveProbeForFastPath(t *testing.T) {
 	})
 	probeCalls := 0
 	probe := colexec.NewMockOperator().
-		WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp())}).
+		WithBatchs([]*batch.Batch{testbatch.Mixed(tc.proc.Mp())}).
 		WithBatchCallback(func(int) { probeCalls++ })
 	freeTestChildren(tc.arg)
 	tc.arg.Children = nil
@@ -436,7 +432,7 @@ func TestLoopJoinResetAfterEmptyProbe(t *testing.T) {
 	})
 	tc.arg.JoinType = plan.Node_LEFT
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
 	resetHashBuildChildrenWithBatch(tc.barg, batch.EmptyBatch)
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -454,8 +450,8 @@ func TestLoopJoinResetAfterEmptyProbe(t *testing.T) {
 	tc.arg.Reset(tc.proc, false, nil)
 	tc.barg.Reset(tc.proc, false, nil)
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
-	resetHashBuildChildrenWithBatch(tc.barg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
+	resetHashBuildChildrenWithBatch(tc.barg, testbatch.Mixed(tc.proc.Mp()))
 	tc.proc.GetMessageBoard().Reset()
 	err = tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -490,6 +486,7 @@ func TestLoopJoinResetClearsResumeGeneration(t *testing.T) {
 	join.ctr.batRowIdx = 11
 	join.ctr.probeMatched = true
 	join.ctr.condVec = &vector.Vector{}
+	join.ctr.condMatcher = conditionMatcher{isConst: true, constVal: true}
 	join.ctr.condProbeIdx = 7
 	join.ctr.condBatIdx = 3
 	join.ctr.probeScanValid = true
@@ -504,6 +501,7 @@ func TestLoopJoinResetClearsResumeGeneration(t *testing.T) {
 	require.Zero(t, join.ctr.batRowIdx)
 	require.False(t, join.ctr.probeMatched)
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 	require.False(t, join.ctr.rightPendingRow)
 	require.Zero(t, join.ctr.rightPending)
@@ -519,8 +517,8 @@ func TestLoopJoinConstNullAfterNonEmptyProbe(t *testing.T) {
 	})
 	tc.arg.JoinType = plan.Node_LEFT
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
-	resetHashBuildChildrenWithBatch(tc.barg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
+	resetHashBuildChildrenWithBatch(tc.barg, testbatch.Mixed(tc.proc.Mp()))
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
 	err = tc.barg.Prepare(tc.proc)
@@ -537,7 +535,7 @@ func TestLoopJoinConstNullAfterNonEmptyProbe(t *testing.T) {
 	tc.arg.Reset(tc.proc, false, nil)
 	tc.barg.Reset(tc.proc, false, nil)
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
 	resetHashBuildChildrenWithBatch(tc.barg, batch.EmptyBatch)
 	tc.proc.GetMessageBoard().Reset()
 	err = tc.arg.Prepare(tc.proc)
@@ -684,28 +682,10 @@ func TestMarkJoinEmitsOneRowPerProbeRowAcrossBuildBatches(t *testing.T) {
 	fr, err := function.GetFunctionByName(context.Background(), "=", []types.Type{int32Type, int32Type})
 	require.NoError(t, err)
 	fid := fr.GetEncodedOverloadID()
-	cond := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: 0,
-					}},
-				},
-			},
-			Func: &plan.ObjectRef{Obj: fid, ObjName: "="},
-		}},
-	}
+	cond := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: fid, ObjName: "="}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""),
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 1, 0, ""),
+	})
 
 	tag++
 	join := &LoopJoin{
@@ -772,28 +752,10 @@ func TestMarkJoinResumesAfterDefaultBatchSize(t *testing.T) {
 	fr, err := function.GetFunctionByName(context.Background(), "=", []types.Type{int32Type, int32Type})
 	require.NoError(t, err)
 	fid := fr.GetEncodedOverloadID()
-	cond := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: 0,
-					}},
-				},
-			},
-			Func: &plan.ObjectRef{Obj: fid, ObjName: "="},
-		}},
-	}
+	cond := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: fid, ObjName: "="}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""),
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 1, 0, ""),
+	})
 
 	tag++
 	join := &LoopJoin{
@@ -994,12 +956,7 @@ func TestLoopJoinConditionEvaluationWindowsOnlyOversizedBuildBatches(t *testing.
 	joinMap.IncRef(1)
 
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: false},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}),
 		ResultCols: []colexec.ResultPos{
 			colexec.NewResultPos(0, 0),
 			colexec.NewResultPos(-1, 0),
@@ -1323,12 +1280,7 @@ func TestLoopJoinBoundedProbeReusesScanAcrossAdmissionYield(t *testing.T) {
 	joinMap.IncRef(1)
 
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: true},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}),
 		ResultCols: []colexec.ResultPos{
 			colexec.NewResultPos(0, 0),
 			colexec.NewResultPos(-1, 0),
@@ -1374,12 +1326,7 @@ func TestLoopJoinEvalErrorInvalidatesResumeGeneration(t *testing.T) {
 		message.GroupSels{}, nil, nil, nil, []*batch.Batch{buildBat}, proc.Mp())
 	joinMap.IncRef(1)
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: true},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}),
 		ResultCols: []colexec.ResultPos{
 			colexec.NewResultPos(0, 0),
 			colexec.NewResultPos(1, 0),
@@ -1405,6 +1352,7 @@ func TestLoopJoinEvalErrorInvalidatesResumeGeneration(t *testing.T) {
 	require.ErrorContains(t, err, "injected loop join eval failure")
 	require.Equal(t, 2, failing.evals)
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 	require.False(t, join.ctr.probeMatched)
 
@@ -1445,6 +1393,7 @@ func TestLoopJoinSingleRejectsRowsAcrossBuildBatches(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrSubqueryNo1Row))
 	require.Nil(t, join.ctr.condVec)
+	require.Zero(t, join.ctr.condMatcher)
 	require.False(t, join.ctr.probeScanValid)
 
 	join.Free(proc, true, err)
@@ -1455,12 +1404,7 @@ func TestLoopJoinSingleRejectsRowsAcrossBuildBatches(t *testing.T) {
 
 func TestLoopJoinResultBatchAdmissionMatrix(t *testing.T) {
 	boolCondition := func(value bool) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: value},
-			}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: value}})
 	}
 
 	tests := []struct {
@@ -1584,39 +1528,9 @@ func newTestCase(t *testing.T, ts []types.Type, rp []colexec.ResultPos) joinTest
 	fr, _ := function.GetFunctionByName(ctx, "=", ts)
 	fid := fr.GetEncodedOverloadID()
 	args := make([]*plan.Expr, 0, 2)
-	args = append(args, &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(ts[0].Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			},
-		},
-	})
-	args = append(args, &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(ts[0].Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 1,
-				ColPos: 0,
-			},
-		},
-	})
-	cond := &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Args: args,
-				Func: &plan.ObjectRef{Obj: fid, ObjName: "="},
-			},
-		},
-	}
+	args = append(args, plan.NewColExpr(plan.Type{Id: int32(ts[0].Oid)}, 0, 0, ""))
+	args = append(args, plan.NewColExpr(plan.Type{Id: int32(ts[0].Oid)}, 1, 0, ""))
+	cond := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: fid, ObjName: "="}, args)
 	tag++
 	testCase := joinTestCase{
 		proc:   proc,
@@ -1645,7 +1559,7 @@ func newTestCase(t *testing.T, ts []types.Type, rp []colexec.ResultPos) joinTest
 }
 
 func resetChildren(arg *LoopJoin, m *mpool.MPool) {
-	resetChildrenWithBatch(arg, colexec.MakeMockBatchs(m))
+	resetChildrenWithBatch(arg, testbatch.Mixed(m))
 }
 
 func resetChildrenWithBatch(arg *LoopJoin, bat *batch.Batch) {
@@ -1656,7 +1570,7 @@ func resetChildrenWithBatch(arg *LoopJoin, bat *batch.Batch) {
 }
 
 func resetHashBuildChildren(arg *hashbuild.HashBuild, m *mpool.MPool) {
-	resetHashBuildChildrenWithBatch(arg, colexec.MakeMockBatchs(m))
+	resetHashBuildChildrenWithBatch(arg, testbatch.Mixed(m))
 }
 
 func resetHashBuildChildrenWithBatch(arg *hashbuild.HashBuild, bat *batch.Batch) {

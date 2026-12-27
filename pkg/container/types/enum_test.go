@@ -132,3 +132,26 @@ func TestEncodeEnumMembers(t *testing.T) {
 	_, _, err = EncodeEnumMembers(make([]string, MaxEnumLen+1))
 	require.Error(t, err)
 }
+
+func TestCountEnumMembers(t *testing.T) {
+	framed, encoding, err := EncodeEnumMembers([]string{"a", "", "b,c"})
+	require.NoError(t, err)
+	for _, test := range []struct {
+		payload  string
+		encoding uint32
+		count    int
+	}{{framed, encoding, 3}, {"a,b", EnumEncodingLegacy, 2}, {"", EnumEncodingLegacy, 1}} {
+		count, err := CountEnumMembers(test.payload, test.encoding)
+		require.NoError(t, err)
+		require.Equal(t, test.count, count)
+		members, err := DecodeEnumMembers(test.payload, test.encoding)
+		require.NoError(t, err)
+		require.Len(t, members, count)
+	}
+	for _, payload := range []string{"", "a,b", "3", "65536#"} {
+		_, err := CountEnumMembers(payload, EnumEncodingFramed)
+		require.Error(t, err, payload)
+	}
+	_, err = CountEnumMembers("a", 2)
+	require.Error(t, err)
+}

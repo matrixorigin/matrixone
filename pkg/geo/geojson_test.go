@@ -122,3 +122,24 @@ func TestGeoJSONParseErrors(t *testing.T) {
 		require.Error(t, err, s)
 	}
 }
+
+func TestGeoJSONPreservesCoordinatesAlreadyWithinPrecision(t *testing.T) {
+	cases := []struct {
+		name   string
+		g      Geometry
+		maxDec int64
+	}{
+		{"point at 17 decimals", Point{X: 0.035, Y: -0.035}, 17},
+		{"point at 16 decimals", Point{X: 0.341, Y: -0.341}, 16},
+		{"line at 20 decimals", LineString{Points: []Coord{{11.833, 11.901}, {12.003, 12.071}}}, 20},
+		{"whole coordinate control", Point{X: 42, Y: -12}, 12},
+		{"exact decimal control", Point{X: 1.25, Y: -2.5}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := WriteGeoJSONWithMaxDecimalDigits(tc.g, -1)
+			got := WriteGeoJSONWithMaxDecimalDigits(tc.g, tc.maxDec)
+			require.Equal(t, want, got)
+		})
+	}
+}
