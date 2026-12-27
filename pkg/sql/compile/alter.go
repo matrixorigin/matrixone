@@ -2408,7 +2408,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	//6. drop original table.
-	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
+	// ISCP jobs are dropped with the original table. PITR follows its replacement.
 	// Internal SQL must quote identifiers: a legal db/table name may
 	// contain an embedded backtick (issue #30550).
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
@@ -2417,6 +2417,9 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 	drop := func() error {
 		opts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+		if !isTemp {
+			opts = opts.WithReplacementTable(originRel.GetTableIdentity())
+		}
 		if scopedCopy {
 			opts = opts.WithSkipDataBranchReclaim()
 		}
@@ -2456,6 +2459,8 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	if isTemp {
 		c.proc.GetSession().AddTempTable(dbName, qry.TableDef.Name, tblName)
+	} else if err = c.rebindTablePitr(pitrDrop{oldId, sourceLogicalID, dbName, tblName}, newId); err != nil {
+		return err
 	}
 
 	if !scopedCopy && !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
@@ -3236,12 +3241,15 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		)
 		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
 
-		return ps.Redefine(
+		if err := ps.Redefine(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
 			newOptions,
 			c.proc.GetTxnOperator(),
-		)
+		); err != nil {
+			return err
+		}
+		return c.rebindReplacedPitr(qry.Database, qry.TableDef.Name, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef))
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }

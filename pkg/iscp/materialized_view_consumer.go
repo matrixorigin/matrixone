@@ -35,6 +35,7 @@ import (
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 )
 
 // MaterializedViewConsumer owns one refresh transaction per ISCP iteration.
@@ -337,8 +338,10 @@ func visitMaterializedViewRows(ctx context.Context, bat *AtomicBatch, insert boo
 			row.Values = make(map[string]any, len(included))
 		}
 		var value [1]any
+		var src [1]int
 		for _, i := range included {
-			if err := extractRowFromVector(ctx, item.Src.Vecs[i], 0, value[:], item.Offset); err != nil {
+			src[0] = i
+			if err := changebatch.ReadRow(ctx, item.Src, item.Offset, value[:], src[:]); err != nil {
 				return err
 			}
 			name := strings.ToLower(bat.Attrs[i])

@@ -26,14 +26,10 @@ import (
 func runExportSetTestCase(t *testing.T, inputs []FunctionTestInput, wanted []string, nullList []bool) {
 	t.Helper()
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		inputs,
+	checkFunction(t, proc, ExportSet,
 		NewFunctionTestResult(types.T_varchar.ToType(), false, wanted, nullList),
-		ExportSet,
+		inputs...,
 	)
-	succeeded, errInfo := testCase.RunAndFree()
-	require.True(t, succeeded, errInfo)
 }
 
 func exportSetStringInput(values []string, nullList []bool) FunctionTestInput {

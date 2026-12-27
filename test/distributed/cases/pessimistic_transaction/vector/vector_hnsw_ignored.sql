@@ -35,6 +35,44 @@ create table z(id bigint primary key, v vecf32(2));
 insert into z values (1,'[100000,1]'),(2,'[1,100000]');
 create index iz using hnsw on z(v) op_type 'vector_l2_ops' quantization 'float16' max_bad_records 10;
 
+-- INT8 and UINT8 train on whole storable rows (#36318). Only id 1 sets the
+-- range [0,1], so the indexed query saturates at 1 and returns a squared
+-- distance of 2. The exact distance would be 8.
+create table qi(id bigint primary key, v vecf64(3));
+insert into qi values (1,'[0,0,0]'),(2,'[1e100,1e-38,1e-38]');
+create index ix using hnsw on qi(v) quantization 'int8';
+create index ix using hnsw on qi(v) quantization 'int8' max_bad_records 1;
+-- @ignore:4
+show index ignored from qi;
+select id, l2_distance_sq(v,cast('[2,2,0]' as vecf64(3))) d from qi order by d limit 2;
+drop index ix on qi;
+create index ix using hnsw on qi(v) quantization 'int8' async max_bad_records 1;
+-- @ignore:4
+-- @wait_expect(2, 60)
+show index ignored from qi;
+select id, l2_distance_sq(v,cast('[2,2,0]' as vecf64(3))) d from qi order by d limit 2;
+alter table qi alter reindex ix hnsw force_sync;
+-- @ignore:4
+show index ignored from qi;
+select id, l2_distance_sq(v,cast('[2,2,0]' as vecf64(3))) d from qi order by d limit 2;
+create table qu(id bigint primary key, v vecf64(3));
+insert into qu values (1,'[0,0,0]'),(2,'[1e100,1e-38,1e-38]');
+create index ix using hnsw on qu(v) quantization 'uint8';
+create index ix using hnsw on qu(v) quantization 'uint8' max_bad_records 1;
+-- @ignore:4
+show index ignored from qu;
+select id, l2_distance_sq(v,cast('[2,2,0]' as vecf64(3))) d from qu order by d limit 2;
+drop index ix on qu;
+create index ix using hnsw on qu(v) quantization 'uint8' async max_bad_records 1;
+-- @ignore:4
+-- @wait_expect(2, 60)
+show index ignored from qu;
+select id, l2_distance_sq(v,cast('[2,2,0]' as vecf64(3))) d from qu order by d limit 2;
+alter table qu alter reindex ix hnsw force_sync;
+-- @ignore:4
+show index ignored from qu;
+select id, l2_distance_sq(v,cast('[2,2,0]' as vecf64(3))) d from qu order by d limit 2;
+
 -- ---------------- I1: a row that cannot be stored does not hold back later rows -----
 create index i using hnsw on t(v) op_type 'vector_l2_ops' quantization 'float16' max_bad_records 10;
 insert into t values (2,'[100000,100000]');

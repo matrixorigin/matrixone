@@ -179,13 +179,7 @@ func appendLoadUserVariableScanColumns(
 		scanTable.Name2ColIndex[name] = position
 		(*tbColToDataCol)[name] = int32(i)
 		if projectList != nil {
-			*projectList = append(*projectList, &plan.Expr{
-				Typ: columnType,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					ColPos: position,
-					Name:   name,
-				}},
-			})
+			*projectList = append(*projectList, plan.NewColExpr(columnType, 0, position, name))
 		}
 		sources[key] = loadUserVariableScanColumn{name: name, pos: position}
 	}

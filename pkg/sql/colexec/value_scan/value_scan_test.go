@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -129,19 +130,14 @@ func TestValueScanEvaluatesRowLocalDependencyAgainstMaterializedColumn(t *testin
 	plus, err := function.GetFunctionByName(proc.Ctx, "+", []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
 	require.NoError(t, err)
 	localCol := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: pos,
-		}}}
+		return planpb.NewColExpr(intType, 0, pos, "")
 	}
 	addOne := func(expr *planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: plus.GetEncodedOverloadID(), ObjName: "+"},
-			Args: []*planpb.Expr{expr, {
-				Typ:  intType,
-				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}}},
-			}},
-		}}}
+		return planpb.NewFunctionExpr(
+			intType,
+			&planpb.ObjectRef{Obj: plus.GetEncodedOverloadID(), ObjName: "+"},
+			[]*planpb.Expr{expr, planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}})},
+		)
 	}
 	rowset := &planpb.RowsetData{
 		RowCount: 2,
@@ -182,12 +178,7 @@ func TestInitExprExecListCleansPartialInitialization(t *testing.T) {
 	defer proc.Free()
 
 	intType := planpb.Type{Id: int32(types.T_int64), Width: 64}
-	valid := &planpb.Expr{
-		Typ: intType,
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_I64Val{I64Val: 1},
-		}},
-	}
+	valid := planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}})
 	vs := &ValueScan{RowsetData: &planpb.RowsetData{Cols: []*planpb.ColData{{
 		Data: []*planpb.RowsetExpr{{Expr: valid}, {Expr: nil}},
 	}}}}
@@ -207,10 +198,7 @@ func TestEvalRowsetDataUsesBoundedRowWindows(t *testing.T) {
 	intType := types.T_int64.ToType()
 	planIntType := planpb.Type{Id: int32(types.T_int64), Width: 64}
 	localCol := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  planIntType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return planpb.NewColExpr(planIntType, 0, pos, "")
 	}
 
 	input := batch.NewWithSize(1)
@@ -260,10 +248,7 @@ func TestValueScanEvaluatesVolatileSourceOnceForDependentColumn(t *testing.T) {
 		}
 	}
 	localCol := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  floatType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return planpb.NewColExpr(floatType, 0, pos, "")
 	}
 	rowset := &planpb.RowsetData{
 		RowCount: 2,
@@ -301,10 +286,7 @@ func TestValueScanDependencyCanReadConstantSourceColumn(t *testing.T) {
 	defer proc.Free()
 	intType := planpb.Type{Id: int32(types.T_int64), Width: 64}
 	localCol := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: pos,
-		}}}
+		return planpb.NewColExpr(intType, 0, pos, "")
 	}
 	batchData := batch.NewWithSize(3)
 	batchData.SetRowCount(2)
@@ -352,14 +334,9 @@ func TestRowsetExprHasLocalColumnRef(t *testing.T) {
 
 func TestValueScanColumnOrder(t *testing.T) {
 	local := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: pos,
-		}}}
+		return planpb.NewColExpr(planpb.Type{}, 0, pos, "")
 	}
-	literal := &planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-		Value: &planpb.Literal_I64Val{I64Val: 1},
-	}}}
+	literal := planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}})
 
 	order, err := valueScanColumnOrder(&planpb.RowsetData{Cols: []*planpb.ColData{
 		{Data: []*planpb.RowsetExpr{{Expr: local(1)}}},
@@ -403,16 +380,10 @@ func TestEvalRowsetDataDoesNotEvaluateLocalDefaultOnOtherRows(t *testing.T) {
 	divide, err := function.GetFunctionByName(proc.Ctx, "/", []types.Type{types.T_float64.ToType(), types.T_float64.ToType()})
 	require.NoError(t, err)
 	localCol := &planpb.Expr{Typ: floatType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}}
-	divideExpr := &planpb.Expr{
-		Typ: floatType,
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: divide.GetEncodedOverloadID(), ObjName: "/"},
-			Args: []*planpb.Expr{
-				{Typ: floatType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Dval{Dval: 10}}}},
-				localCol,
-			},
-		}},
-	}
+	divideExpr := planpb.NewFunctionExpr(floatType, &planpb.ObjectRef{Obj: divide.GetEncodedOverloadID(), ObjName: "/"}, []*planpb.Expr{
+		{Typ: floatType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Dval{Dval: 10}}}},
+		localCol,
+	})
 	expr, err := colexec.NewExpressionExecutor(proc, divideExpr)
 	require.NoError(t, err)
 	defer func() {
@@ -453,7 +424,7 @@ func TestEvalRowsetDataDoesNotEvaluateLocalDefaultOnOtherRows(t *testing.T) {
 }
 
 func resetBatchs(arg *ValueScan, m *mpool.MPool) {
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	arg.Batchs = append(arg.Batchs, bat)
 }
 

@@ -26,70 +26,47 @@ import (
 
 func TestBitwiseUint64UsesUnsignedResult(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64}, nil),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8, 1}, nil),
-		},
-		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{math.MaxUint64, math.MaxUint64}, nil),
-		operatorOpBitOrUint64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, operatorOpBitOrUint64Fn,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxUint64, math.MaxUint64}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8, 1}, nil),
+	)
 }
 
 func TestBitwiseUint64RightShiftIsLogical(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64, 1}, nil),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 64, math.MaxUint64}, nil),
-		},
-		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{math.MaxInt64, 0, 0}, nil),
-		operatorOpBitShiftRightUint64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, operatorOpBitShiftRightUint64Fn,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxInt64, 0, 0}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64, 1}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 64, math.MaxUint64}, nil),
+	)
 }
 
 func TestBitwiseUint64PreservesHighBit(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{uint64(math.MaxInt64) + 1}, nil),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8}, nil),
-		},
-		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{uint64(math.MaxInt64) + 1 + 8}, nil),
-		operatorOpBitOrUint64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, operatorOpBitOrUint64Fn,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{uint64(math.MaxInt64) + 1 + 8}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{uint64(math.MaxInt64) + 1}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8}, nil),
+	)
 }
 
 func TestBitwiseInt64UsesUnsignedBitPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{8}, nil),
-		},
+	checkFunction(t, proc, operatorOpBitOrInt64Fn,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxUint64}, nil),
-		operatorOpBitOrInt64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{8}, nil),
+	)
 }
 
 func TestBitwiseInt64RightShiftUsesUnsignedBitPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -1}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 64}, nil),
-		},
+	checkFunction(t, proc, operatorOpBitShiftRightInt64Fn,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxInt64, 0}, nil),
-		operatorOpBitShiftRightInt64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -1}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 64}, nil),
+	)
 }
 
 func TestBitwiseMixedIntegerInputsUseUnsignedBitPatterns(t *testing.T) {

@@ -72,7 +72,9 @@ func BenchmarkIntegerMembership(b *testing.B) {
 						require.NoError(b, err)
 						ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 						require.NoError(b, err)
-						fn, _, _, _ := ov.GetExecuteMethod()
+						fn, _, free, _ := ov.GetExecuteMethod()
+						require.NotNil(b, free)
+						defer func() { require.NoError(b, free()) }()
 						params := []*vector.Vector{input, list}
 						require.NoError(b, out.PreExtendAndReset(rows))
 						require.NoError(b, fn(params, out, proc, rows))
@@ -80,7 +82,10 @@ func BenchmarkIntegerMembership(b *testing.B) {
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
 							if build {
-								fn, _, _, _ = ov.GetExecuteMethod()
+								if err := free(); err != nil {
+									b.Fatal(err)
+								}
+								fn, _, free, _ = ov.GetExecuteMethod()
 							}
 							if err := out.PreExtendAndReset(rows); err != nil {
 								b.Fatal(err)

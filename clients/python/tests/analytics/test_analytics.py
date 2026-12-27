@@ -35,6 +35,7 @@ pq = pytest.importorskip("pyarrow.parquet")
 @pytest.mark.parametrize("explicit", [False, True])
 def test_planning_schema_is_validation_baseline(tmp_path, format, explicit):
     from pyarrow import csv
+
     from matrixone import analytics
 
     path = tmp_path / ("data." + format)
@@ -191,6 +192,148 @@ def test_wide_median_decimal_protocol_to_arrow(length, expected):
     assert schema.field("median").type == expected
     batch = _rows_to_batch([(Decimal("1.5"),)], schema, schema)
     assert batch.column(0).to_pylist() == [Decimal("1.5")]
+
+
+@pytest.mark.parametrize(
+    "source_type,target_type,value",
+    [
+        (pa.decimal128(10, 0), pa.float32(), "16777217"),
+        (pa.decimal128(30, 0), pa.float64(), "9007199254740993"),
+        (pa.decimal128(10, 1), pa.float64(), "-0.1"),
+        (pa.decimal128(10, 0), pa.opaque(pa.float32(), "amount", "mo"), "16777217"),
+    ],
+)
+def test_decimal_result_rejects_inexact_float(source_type, target_type, value):
+    source = pa.schema([("amount", source_type)])
+    target = pa.schema([("amount", target_type)])
+    with pytest.raises(ValueError, match="result column amount"):
+        _rows_to_batch([(None,), (Decimal("1"),), (Decimal(value),)], source, target)
+
+
+@pytest.mark.parametrize(
+    "source_type,target_type,boundary",
+    [
+        (pa.decimal128(30, 13), pa.float32(), 2**24),
+        (pa.decimal128(30, 11), pa.float64(), 2**53),
+        (pa.decimal256(76, 50), pa.float32(), 2**24),
+    ],
+)
+def test_decimal_result_preserves_exact_float_regardless_of_scale(source_type, target_type, boundary):
+    source = pa.schema([("amount", source_type)])
+    target = pa.schema([("amount", target_type)])
+    rows = [(Decimal("-0.125"),), (None,), (Decimal(boundary),)]
+    batch = _rows_to_batch(rows, source, target)
+    assert batch.schema == target
+    assert batch.column(0).to_pylist() == [-0.125, None, float(boundary)]
+
+
+def test_decimal_result_float32_range():
+    source = pa.schema([("amount", pa.decimal256(40, 0))])
+    target = pa.schema([("amount", pa.float32())])
+    # Both integers are exact in binary64. Only the first fits in binary32.
+    largest = 2**128 - 2**104
+    batch = _rows_to_batch([(Decimal(largest),)], source, target)
+    assert batch.column(0)[0].as_py() == largest
+    with pytest.raises(ValueError, match="result column amount"):
+        _rows_to_batch([(Decimal(2**128),)], source, target)
+
+
+@pytest.mark.parametrize(
+    "source_type,target_type,exact,inexact",
+    [
+        (pa.int32(), pa.float16(), 2048, 2049),
+        (pa.int64(), pa.float16(), 65504, 65536),
+        (pa.int64(), pa.float32(), 2**25, 2**25 + 1),
+        (pa.uint64(), pa.float64(), 2**63, 2**64 - 1),
+        (pa.string(), pa.float16(), "0.125", "2049"),
+        (pa.string(), pa.float64(), "1.25e-1", "9007199254740993"),
+        (pa.large_string(), pa.float32(), "16777216", "16777217"),
+        (pa.binary(), pa.float64(), b"-0.125", b"1e500"),
+    ],
+)
+@pytest.mark.parametrize("dictionary", [False, True], ids=["plain", "dictionary"])
+def test_exact_numeric_result_preserves_value_or_fails(source_type, target_type, exact, inexact, dictionary):
+    source = pa.schema([("v", source_type)])
+    if dictionary:
+        target_type = pa.dictionary(pa.int8(), target_type, ordered=True)
+    target = pa.schema([("v", target_type)])
+    result = _rows_to_batch([(None,), (exact,), (exact,)], source, target)
+    assert result.schema == target
+    assert result.column(0).to_pylist() == [None, float(exact), float(exact)]
+    with pytest.raises(ValueError, match="result column v"):
+        _rows_to_batch([(exact,), (inexact,), (inexact,)], source, target)
+
+
+def test_dictionary_result_index_limit_counts_distinct_converted_values():
+    source = pa.schema([("v", pa.string())])
+    target = pa.schema([("v", pa.dictionary(pa.int8(), pa.float64()))])
+    rows = [(str(i),) for i in range(128)] + [("1.0",), ("1",), (None,)]
+    column = _rows_to_batch(rows, source, target).column(0)
+    assert column.indices.to_pylist() == list(range(128)) + [1, 1, None]
+    assert column.dictionary.to_pylist() == list(range(128))
+    with pytest.raises(ValueError, match="int8 indices in result column v"):
+        _rows_to_batch(rows + [("128",)], source, target)
+
+
+def test_decimal_result_rescales_large_values_in_both_directions():
+    whole = pa.schema([("v", pa.decimal128(20, 0))])
+    scaled = pa.schema([("v", pa.decimal128(38, 17))])
+    original = Decimal(2**64 - 1)
+    for source, target in [(whole, scaled), (scaled, whole)]:
+        batch = _rows_to_batch([(original,), (None,)], source, target)
+        assert batch.column(0).to_pylist() == [original, None]
+
+
+@pytest.mark.parametrize(
+    "source_type,storage_type,valid,expected,invalid",
+    [
+        (pa.decimal128(30, 11), pa.float64(), Decimal("0.125"), 0.125, Decimal("0.1")),
+        (pa.float64(), pa.float32(), 1.25, 1.25, 0.1),
+        (pa.int32(), pa.bool_(), 1, True, 2),
+        (pa.timestamp("us"), pa.date32(), datetime(2026, 1, 1), date(2026, 1, 1), datetime(2026, 1, 1, 12)),
+        (pa.duration("us"), pa.time32("s"), timedelta(seconds=2), time(0, 0, 2), timedelta(days=1)),
+    ],
+)
+@pytest.mark.parametrize("dictionary", [False, True], ids=["extension", "extension-dictionary"])
+def test_extension_result_checks_storage_values(source_type, storage_type, valid, expected, invalid, dictionary):
+    source = pa.schema([("v", source_type)])
+    inner = pa.opaque(storage_type, "inner", "mo")
+    if dictionary:
+        inner = pa.dictionary(pa.uint16(), inner, ordered=True)
+    wrapped = pa.opaque(inner, "outer", "mo")
+    target = pa.schema([pa.field("v", wrapped, metadata={"unit": "test"})])
+    batch = _rows_to_batch([(valid,), (None,)], source, target)
+    assert batch.schema.equals(target, check_metadata=True)
+    assert batch.column(0).to_pylist() == [expected, None]
+    with pytest.raises(ValueError):
+        _rows_to_batch([(valid,), (invalid,)], source, target)
+
+
+@pytest.mark.parametrize(
+    "source_type,value,target_type",
+    [
+        (pa.decimal128(10, 1), Decimal("1.9"), pa.time64("us")),
+        (pa.float64(), 0.125, pa.time64("us")),
+        (pa.int32(), -1000000, pa.time32("s")),
+        (pa.int64(), 86400000000, pa.time64("us")),
+        (pa.int64(), 1, pa.date64()),
+    ],
+)
+def test_temporal_result_rejects_loss_and_invalid_storage(source_type, value, target_type):
+    source = pa.schema([("v", source_type)])
+    for dtype in (target_type, pa.opaque(target_type, "temporal", "mo")):
+        with pytest.raises(ValueError, match="column v"):
+            _rows_to_batch([(None,), (value,)], source, pa.schema([("v", dtype)]))
+
+
+def test_temporal_result_preserves_integer_units_and_valid_dates():
+    source = pa.schema([("clock", pa.int64()), ("day", pa.int64())])
+    for clock in (pa.time64("ns"), pa.opaque(pa.time64("ns"), "clock", "mo")):
+        target = pa.schema([("clock", clock), ("day", pa.date64())])
+        batch = _rows_to_batch([(1000000, -86400000), (None, None)], source, target)
+        batch.validate(full=True)
+        assert batch.column(0).to_pylist() == [time(microsecond=1000), None]
+        assert batch.column(1).to_pylist() == [date(1969, 12, 31), None]
 
 
 def test_wide_median_arrow_query(analytics):
@@ -619,8 +762,8 @@ def test_s3_compatible_external_query(analytics, tmp_path):
     s3 = boto3.client(
         "s3", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1"
     )
-    from contextlib import ExitStack
     import uuid
+    from contextlib import ExitStack
 
     bucket = "mo-analytics-" + uuid.uuid4().hex
     stage = "analytics_s3_" + uuid.uuid4().hex

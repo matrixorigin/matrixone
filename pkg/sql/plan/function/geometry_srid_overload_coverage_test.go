@@ -27,7 +27,7 @@ import (
 
 // The SRID-aware overloads are selected through the function registry.  The
 // ordinary function test harness receives an evaluator directly and therefore
-// cannot prove that each registry entry's retType/newOp closures are wired to
+// cannot prove that each registry entry's result types and evaluators are wired to
 // the same implementation.  Keep this small test on the public resolver path.
 func TestGeometrySRIDOverloadRegistry(t *testing.T) {
 	proc := testutil.NewProcess(t)

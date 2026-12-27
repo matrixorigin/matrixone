@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -27,6 +28,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/stretchr/testify/assert"
@@ -449,7 +452,8 @@ func TestAccountToTableSnapshots(t *testing.T) {
 		require.Equal(t, userLowerBound, *tablePitrs[userTableID])
 	})
 
-	t.Run("BranchHistoryRetainsTenantSnapshots", func(t *testing.T) {
+	t.Run("RestoreCatalogsRetainTenantSnapshots", func(t *testing.T) {
+		const pitrTableID = uint64(5004)
 		const originTableID = uint64(5001)
 		const tenantTableID = uint64(5002)
 		const metadataTableID = uint64(5003)
@@ -470,18 +474,20 @@ func TestAccountToTableSnapshots(t *testing.T) {
 				deleteAt: types.BuildTS(3000, 0)}
 		}
 		meta := &SnapshotMeta{tableIDIndex: map[uint64]*tableInfo{
+			pitrTableID:     catalogInfo(pitrTableID, catalog.MO_PITR),
 			originTableID:   catalogInfo(originTableID, catalog.MO_BRANCH_ORIGIN),
 			metadataTableID: catalogInfo(metadataTableID, catalog.MO_BRANCH_METADATA),
 			tenantTableID:   {tid: tenantTableID, dbID: 42, accountID: 7},
 		}}
 		meta.tables = map[uint32]map[uint64]*tableInfo{catalog.System_Account: {
+			pitrTableID:     meta.tableIDIndex[pitrTableID],
 			originTableID:   meta.tableIDIndex[originTableID],
 			metadataTableID: meta.tableIDIndex[metadataTableID],
 		}}
 		pitr := NewPitrInfo()
 		require.NoError(t, meta.MergeTableInfo(snapshots, pitr))
 		tableSnapshots, _ := meta.AccountToTableSnapshots(snapshots, pitr)
-		for _, id := range []uint64{originTableID, metadataTableID} {
+		for _, id := range []uint64{originTableID, metadataTableID, pitrTableID} {
 			require.Equal(t, []types.TS{accountAt, tableAt}, tableSnapshots[id], "table %d", id)
 		}
 		pitr.account[7] = []types.TS{accountAt}
@@ -491,6 +497,7 @@ func TestAccountToTableSnapshots(t *testing.T) {
 		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
 		require.NotContains(t, meta.tableIDIndex, originTableID)
 		require.NotContains(t, meta.tableIDIndex, metadataTableID)
+		require.NotContains(t, meta.tableIDIndex, pitrTableID)
 	})
 
 	t.Run("MultipleTableSnapshotsInSameDatabase", func(t *testing.T) {
@@ -775,4 +782,136 @@ func TestPitrCompatibility(t *testing.T) {
 		assert.False(t, pitr.IsEmpty())
 		assert.Equal(t, ts, pitr.GetTS(0, 0, 0))
 	})
+}
+
+func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	now := time.Unix(10000, 0)
+	cutoff := types.BuildTS(now.Add(-time.Hour).UnixNano(), 0)
+	retired := types.BuildTS(now.Add(-time.Minute).UnixNano(), 0)
+	meta := NewSnapshotMeta()
+	meta.pitr.tid = 500
+	// Omit names entirely. Only the visible UUID and its current
+	// (shortened) range can grant retention, including after a restart.
+	write := func(policy byte, level string, id uint64, deleted types.TS, aborted bool) {
+		t.Helper()
+		seq := []uint16{ColPitrId, ColPitrCreateTime, ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}
+		input := batch.NewWithSize(len(seq))
+		defer input.Clean(mp)
+		for i, typ := range []types.T{types.T_uuid, types.T_int64, types.T_varchar, types.T_uint64, types.T_uint8, types.T_varchar, types.T_TS, types.T_bool} {
+			input.Vecs[i] = vector.NewVec(typ.ToType(), mp)
+		}
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], types.Uuid{policy}, false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(1), false, mp))
+		require.NoError(t, vector.AppendBytes(input.Vecs[2], []byte(level), false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[3], id, false, mp))
+		length := uint8(1)
+		if !deleted.IsEmpty() {
+			length = 2
+		}
+		require.NoError(t, vector.AppendFixed(input.Vecs[4], length, false, mp))
+		require.NoError(t, vector.AppendBytes(input.Vecs[5], []byte("h"), false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[6], types.BuildTS(2, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[7], aborted, false, mp))
+		input.SetRowCount(1)
+		writer := ioutil.ConstructWriter(0, seq, -1, false, false, fs)
+		writer.SetAppendable()
+		_, err := writer.WriteBatch(input)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		stats := writer.GetObjectStats(objectio.WithAppendable())
+		meta.pitr.objects[stats.ObjectName().SegmentId()] = &objectInfo{stats: stats, createAt: types.BuildTS(1, 0), deleteAt: deleted}
+	}
+	write(1, PitrLevelTable, 11, retired, false)
+	write(1, PitrLevelTable, 12, retired, false)
+	write(1, PitrLevelTable, 13, types.TS{}, false)
+	write(2, PitrLevelDatabase, 21, retired, false)
+	write(2, PitrLevelDatabase, 22, types.TS{}, false)
+	write(3, PitrLevelTable, 31, retired, false)
+	write(1, PitrLevelTable, 14, retired, true)
+	write(1, PitrLevelTable, 15, cutoff, false)
+	_, err := meta.SaveMeta("pitr-history", fs)
+	require.NoError(t, err)
+	replay := NewSnapshotMeta()
+	replay.pitr.tid = meta.pitr.tid
+	require.NoError(t, replay.ReadMeta(ctx, "pitr-history", fs))
+	for _, sm := range []*SnapshotMeta{meta, replay} {
+		p, err := sm.GetPITR(ctx, "", now, fs, mp)
+		require.NoError(t, err)
+		require.Equal(t, map[uint64][]types.TS{11: {cutoff}, 12: {cutoff}, 13: {cutoff}}, p.tables)
+		require.Equal(t, map[uint64][]types.TS{21: {cutoff}, 22: {cutoff}}, p.database)
+		require.NoError(t, sm.MergeTableInfo(NewSnapshotInfo(), p))
+		require.Len(t, sm.pitr.objects, 7)
+		p, err = sm.GetPITR(ctx, "", now.Add(time.Hour), fs, mp)
+		require.NoError(t, err)
+		require.Len(t, p.tables, 1)
+		require.Len(t, p.database, 1)
+		require.NoError(t, sm.MergeTableInfo(NewSnapshotInfo(), p))
+		require.Len(t, sm.pitr.objects, 2)
+	}
+}
+
+func TestPitrPhysicalDependencies(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	v := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer v.Free(mp)
+	for i, extra := range []api.SchemaExtra{
+		{FeatureFlag: features.Partition, ParentTableID: 10},
+		{FeatureFlag: features.IndexTable, ParentTableID: 11},
+		{ParentTableID: 10},
+	} {
+		buf, err := extra.Marshal()
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendBytes(v, buf, false, mp))
+		require.Zero(t, pitrLogicalID(v, i))
+		parent, err := pitrParent(v, i)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{10, 11, 0}[i], parent)
+	}
+
+	meta := NewSnapshotMeta()
+	p := NewPitrInfo()
+	start := types.BuildTS(100, 0)
+	p.tables[10] = []types.TS{start}
+	p.tables[11] = []types.TS{types.BuildTS(105, 0)}
+	drop := types.BuildTS(120, 0)
+	meta.tableIDIndex = map[uint64]*tableInfo{
+		10: {tid: 10, dbID: 50, accountID: 1, owner: pitrOwnership{logicalID: 9}, deleteAt: drop},
+		11: {tid: 11, dbID: 50, accountID: 1, owner: pitrOwnership{parentID: 10}, deleteAt: drop},
+		12: {tid: 12, dbID: 50, accountID: 1, owner: pitrOwnership{parentID: 11}, deleteAt: drop},
+		13: {tid: 13, dbID: 50, accountID: 1, deleteAt: drop},
+		14: {tid: 14, dbID: 51, accountID: 1, owner: pitrOwnership{parentID: 10}, deleteAt: drop},
+		15: {tid: 15, dbID: 50, accountID: 2, owner: pitrOwnership{parentID: 10}, deleteAt: drop},
+	}
+	for id, table := range meta.tableIDIndex {
+		if meta.tables[table.accountID] == nil {
+			meta.tables[table.accountID] = make(map[uint64]*tableInfo)
+		}
+		meta.tables[table.accountID][id] = table
+	}
+	snapshots := NewSnapshotInfo()
+	_, bounds := meta.AccountToTableSnapshots(snapshots, p)
+	for _, id := range []uint64{10, 11, 12} {
+		require.Equal(t, start, *bounds[id])
+	}
+	for _, id := range []uint64{13, 14, 15} {
+		require.True(t, bounds[id].IsEmpty())
+	}
+	// The original physical row can already be gone on upgrade.
+	delete(p.tables, 10)
+	p.tables[9] = []types.TS{start}
+	_, bounds = meta.AccountToTableSnapshots(snapshots, p)
+	for _, id := range []uint64{10, 11, 12} {
+		require.Equal(t, start, *bounds[id])
+	}
+	require.NoError(t, meta.MergeTableInfo(snapshots, p))
+	require.Len(t, meta.tableIDIndex, 3)
+	require.Contains(t, meta.tableIDIndex, uint64(12))
+	require.NoError(t, meta.MergeTableInfo(snapshots, NewPitrInfo()))
+	require.Empty(t, meta.tableIDIndex)
 }

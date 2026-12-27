@@ -124,6 +124,20 @@ func TestBuiltinConversionWarnings(t *testing.T) {
 				}
 			})
 		})
+		t.Run("distinct_left_join", func(t *testing.T) {
+			execSQLDB(t, ctx, db, "create database join_conversion_warnings")
+			defer cleanupTestDatabases(t, db, "join_conversion_warnings")
+			execSQLDB(t, ctx, db, "use join_conversion_warnings")
+			execSQLDB(t, ctx, db, "create table l (k int, v varchar(10))")
+			execSQLDB(t, ctx, db, "create table r (k int)")
+			execSQLDB(t, ctx, db, "insert into l values (1, '3x'), (2, '7')")
+			execSQLDB(t, ctx, db, "insert into r values (1), (1)")
+			// DISTINCT removes the duplicate value, but both conversions must diagnose.
+			require.ElementsMatch(t, [][]string{{"3"}, {"7"}}, queryStringRows(t, ctx, db,
+				"select distinct cast(l.v as signed) from l left join r on l.k = r.k"))
+			warning := []string{"Warning", "1292", "Truncated incorrect INTEGER value: '3x'"}
+			require.Equal(t, [][]string{warning, warning}, queryStringRows(t, ctx, db, "show warnings"))
+		})
 		t.Run("columns_and_statement_constants", func(t *testing.T) {
 			execSQLDB(t, ctx, db, "create database builtin_conversion_warnings")
 			defer cleanupTestDatabases(t, db, "builtin_conversion_warnings")

@@ -1,0 +1,63 @@
+--- a/include/usearch/index_plugins.hpp
++++ b/include/usearch/index_plugins.hpp
+@@ -2254,3 +2254,4 @@
+  */
+-template <typename scalar_at = float, typename result_at = scalar_at> struct metric_ip_gt {
++template <typename scalar_at = float, typename result_at = scalar_at, typename accumulator_at = result_at>
++struct metric_ip_gt {
+     using scalar_t = scalar_at;
+@@ -2259,3 +2260,3 @@
+     inline result_t operator()(scalar_t const* a, scalar_t const* b, std::size_t dim) const noexcept {
+-        result_t ab{};
++        accumulator_at ab{};
+ #if USEARCH_USE_OPENMP
+@@ -2268,4 +2269,4 @@
+         for (std::size_t i = 0; i != dim; ++i)
+-            ab += result_t(a[i]) * result_t(b[i]);
+-        return 1 - ab;
++            ab += accumulator_at(a[i]) * accumulator_at(b[i]);
++        return 1 - result_t(ab);
+     }
+@@ -2555,5 +2556,5 @@
+ struct metric_cos_i8_t {
+     using scalar_t = i8_t;
+-    using result_t = f32_t;
+-
++    using result_t = f64_t;
++
+     inline result_t operator()(i8_t const* a, i8_t const* b, std::size_t dim) const noexcept {
+@@ -2575,3 +2576,3 @@
+         // Same tail as `nk_angular_i8_serial`: a zero dot product is orthogonal, not identical.
+-        if (a2 == 0 && b2 == 0)
++        if (ab == a2 && ab == b2)
+             return 0;
+@@ -2579,3 +2580,3 @@
+             return 1;
+-        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
++        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
+         result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
+@@ -2612,5 +2613,5 @@
+ struct metric_cos_u8_t {
+     using scalar_t = u8_t;
+-    using result_t = f32_t;
+-
++    using result_t = f64_t;
++
+     inline result_t operator()(u8_t const* a, u8_t const* b, std::size_t dim) const noexcept {
+@@ -2632,3 +2633,3 @@
+         // Same tail as `nk_angular_u8_serial`: a zero dot product is orthogonal, not identical.
+-        if (a2 == 0 && b2 == 0)
++        if (ab == a2 && ab == b2)
+             return 0;
+@@ -2636,3 +2637,3 @@
+             return 1;
+-        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
++        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
+         result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
+@@ -3157,4 +3158,4 @@
+             case scalar_kind_t::e2m3_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<e2m3_t, f32_t>>; break;
+-            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f32_t>>; break;
+-            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f32_t>>; break;
++            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f64_t, std::int32_t>>; break;
++            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f64_t, std::uint32_t>>; break;
+             default: metric_ptr_ = 0; break;

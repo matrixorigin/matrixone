@@ -2938,3 +2938,101 @@ func TestAllocateIDReservationBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestHAKeeperGCReaderRetirement(t *testing.T) {
+	s := NewStateMachine(DefaultHAKeeperShardID, 1).(*stateMachine)
+	apply := func(cmd []byte) {
+		t.Helper()
+		_, err := s.Update(sm.Entry{Index: s.state.Index + 1, Cmd: cmd})
+		require.NoError(t, err)
+	}
+	send := func(hb pb.CNStoreHeartbeat) {
+		t.Helper()
+		data, err := hb.Marshal()
+		require.NoError(t, err)
+		apply(GetCNStoreHeartbeatCmd(data))
+	}
+	fence := func(id string, generation uint64) {
+		apply(GetDeleteCNStoreCmd(pb.DeleteCNStore{StoreID: id, FencedGCGeneration: generation}))
+	}
+	hb := pb.CNStoreHeartbeat{UUID: "cn", QueryAddress: "one", ViewMetadataAdmissionGeneration: 1}
+	// Old log entries must not synthesize permanent registrations on upgrade.
+	send(hb)
+	require.Empty(t, s.state.GCReaders)
+	hb.RegisterGCReader = true
+	send(hb)
+	fence("cn", 1)
+	require.Contains(t, s.state.GCReaders, uint64(1))
+	require.Contains(t, s.state.CNState.Stores, "cn")
+	// Replacement without an intermediate timeout also retains the old process.
+	hb.ViewMetadataAdmissionGeneration = 2
+	hb.QueryAddress = "two"
+	send(hb)
+	details := s.handleClusterDetailsQuery(Config{})
+	require.Len(t, details.CNStores, 1)
+	require.Len(t, details.RetainedGCReaders, 1)
+	require.Equal(t, "one", details.RetainedGCReaders[0].QueryAddress)
+	fence("other", 1)
+	require.Len(t, s.state.GCReaders, 2)
+	require.NotContains(t, s.state.RetiredGCReaderGenerations, "other")
+	// A typo in the generation must not fence current or future processes.
+	fence("cn", math.MaxUint64)
+	require.NotContains(t, s.state.RetiredGCReaderGenerations, "cn")
+	fence("cn", 1)
+	fence("cn", 1)
+	require.Empty(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders)
+	require.Contains(t, s.state.GCReaders, uint64(2))
+	require.Equal(t, "two", s.state.CNState.Stores["cn"].QueryAddress)
+	// The same generation can rejoin after expiry and must be probed once.
+	apply(GetDeleteCNStoreCmd(pb.DeleteCNStore{StoreID: "cn"}))
+	require.Len(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders, 1)
+	send(hb)
+	require.Empty(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders)
+	staleHeartbeat := hb
+	hb.RegisterGCReader = false
+	hb.GCReadersDrained = true
+	send(hb)
+	apply(GetDeleteCNStoreCmd(pb.DeleteCNStore{StoreID: "cn"}))
+	require.Empty(t, s.state.GCReaders)
+	require.Empty(t, s.handleClusterDetailsQuery(Config{}).RetainedGCReaders)
+	// A heartbeat already in flight before drain may be applied afterward.
+	// The retirement floor must survive expiry and snapshot restoration.
+	send(staleHeartbeat)
+	require.Empty(t, s.state.GCReaders)
+	var snapshot bytes.Buffer
+	require.NoError(t, s.SaveSnapshot(&snapshot, nil, nil))
+	s = NewStateMachine(DefaultHAKeeperShardID, 2).(*stateMachine)
+	require.NoError(t, s.RecoverFromSnapshot(&snapshot, nil, nil))
+	send(staleHeartbeat)
+	details = s.handleClusterDetailsQuery(Config{})
+	require.Empty(t, details.CNStores)
+	require.Empty(t, details.RetainedGCReaders)
+	require.Equal(t, uint64(2), s.state.RetiredGCReaderGenerations["cn"])
+	// A newly allocated process generation is allowed to rejoin.
+	hb.ViewMetadataAdmissionGeneration = 3
+	hb.QueryAddress = "new"
+	hb.RegisterGCReader = true
+	hb.GCReadersDrained = false
+	send(hb)
+	require.Equal(t, "new", s.state.CNState.Stores["cn"].QueryAddress)
+	require.Contains(t, s.state.GCReaders, uint64(3))
+	send(staleHeartbeat)
+	require.Equal(t, "new", s.state.CNState.Stores["cn"].QueryAddress)
+	require.Contains(t, s.state.GCReaders, uint64(3))
+	require.NotContains(t, s.state.GCReaders, uint64(2))
+	// A newer process can drain first. An unresolved older reader is still
+	// registered and can report its liveness after routing expiry.
+	next := hb
+	next.ViewMetadataAdmissionGeneration = 4
+	send(next)
+	next.GCReadersDrained = true
+	next.RegisterGCReader = false
+	send(next)
+	apply(GetDeleteCNStoreCmd(pb.DeleteCNStore{StoreID: "cn"}))
+	send(hb)
+	require.Equal(t, uint64(3), s.state.CNState.Stores["cn"].ViewMetadataAdmissionGeneration)
+	require.Contains(t, s.state.GCReaders, uint64(3))
+	require.NotContains(t, s.state.GCReaders, uint64(4))
+	fence("cn", 3)
+	require.Contains(t, s.state.GCReaders, uint64(3))
+}

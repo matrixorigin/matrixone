@@ -42,8 +42,7 @@ func newMongoDBHandlerTestSession(t *testing.T) (*Session, *backgroundExecTest) 
 	}}})
 	ses := &Session{feSessionImpl: feSessionImpl{service: service}}
 	ses.SetAccountId(mongoDBTestAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	previous := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return bh
@@ -657,8 +656,7 @@ func TestFinishTxnAndRetireMongoDBAccounts(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, lease.Release(t.Context()))
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			err = finishTxnAndRetireMongoDBAccounts(t.Context(), bh, service, []uint32{7}, tc.txnErr)
 			if tc.txnErr == nil {
 				require.NoError(t, err)

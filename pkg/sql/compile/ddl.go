@@ -398,6 +398,12 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	for _, dropTable := range dropTables {
 		if _, hidden := ignoreTables[dropTable.Table]; !hidden {
 			dropDatabaseTableCount++
+			// The engine removes views and sequences without an individual DROP.
+			if def := dropTable.TableDef; def != nil && (def.ViewSql != nil || def.TableType == catalog.SystemSequenceRel) {
+				if err := c.rebindTablePitr(pitrDrop{dropTable.TableId, plan2.SnapshotTableID(def), dbName, dropTable.Table}, 0); err != nil {
+					return err
+				}
+			}
 			filteredDropTables = append(filteredDropTables, dropTable)
 		}
 	}
@@ -452,8 +458,8 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		return err
 	}
 
-	// 4.update mo_pitr table
-	if !needSkipDbs[dbName] {
+	// 4. Retire terminal drops. RESTORE resolves the successor before commit.
+	if !needSkipDbs[dbName] && !deferPitrDrop(c.proc.Ctx, accountId, pitrDrop{id: droppedDatabaseID, db: dbName}) {
 		now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC().UnixNano()
 		updatePitrSql := fmt.Sprintf("UPDATE `%s`.`%s` SET `%s` = %d, `%s` = %d WHERE `%s` = %d AND `%s` = '%s' AND `%s` = %d AND `%s` = %s",
 			catalog.MO_CATALOG, catalog.MO_PITR,
@@ -774,7 +780,7 @@ func (s *Scope) AlterView(c *Compile) error {
 		return err
 	}
 	oldRelationID := oldRelation.GetTableID(c.proc.Ctx)
-	oldLogicalID := oldRelation.GetTableDef(c.proc.Ctx).GetLogicalId()
+	oldLogicalID := plan2.SnapshotTableID(oldRelation.GetTableDef(c.proc.Ctx))
 
 	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
 		return err
@@ -804,6 +810,9 @@ func (s *Scope) AlterView(c *Compile) error {
 		return err
 	}
 	if err = c.persistViewDependencies(dbSource, dbName, qry.GetTableDef()); err != nil {
+		return err
+	}
+	if err = c.rebindReplacedPitr(dbName, tblName, oldRelationID, oldLogicalID); err != nil {
 		return err
 	}
 	return c.refreshViewsAfterRelationMutation(dbName, tblName, oldRelationID, oldLogicalID)
@@ -3426,6 +3435,9 @@ func (s *Scope) CreateView(c *Compile) error {
 		return err
 	}
 	if oldRelationID != 0 {
+		if err = c.rebindReplacedPitr(dbName, viewName, oldRelationID, oldLogicalID); err != nil {
+			return err
+		}
 		if err = c.refreshViewsAfterRelationMutation(dbName, viewName, oldRelationID, oldLogicalID); err != nil {
 			return err
 		}
@@ -4594,6 +4606,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
+	if !isTemp {
+		dropOpts = dropOpts.WithReplacementTable(rel.GetTableIdentity())
+	}
 	// Same reason as the ALTER ... COPY replica: the recreate goes through regenerated
 	// DDL, which cannot express relkind. It also keeps the table's CHECK constraint
 	// names, so skip the 3822 sibling scan for this internal recreate, and it
@@ -4621,7 +4636,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	r, err := c.runSqlWithResultAndOptions(
-		fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, table),
+		"SHOW CREATE TABLE "+sqlquote.QualifiedIdent(db, table),
 		int32(accountID),
 		executor.StatementOption{}.WithDisableLog(),
 	)
@@ -4656,9 +4671,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	// A single synchronous owner preserves logical declarations across both
 	// physical operations, including declarations for an absent parent.
 	replace := func() error {
-		dropSQL := fmt.Sprintf("drop table `%s`.`%s`", db, table)
+		dropSQL := "drop table " + sqlquote.QualifiedIdent(db, table)
 		if isTemp {
-			dropSQL = fmt.Sprintf("drop temporary table `%s`.`%s`", db, table)
+			dropSQL = "drop temporary table " + sqlquote.QualifiedIdent(db, table)
 		}
 		if err := c.runSqlWithAccountIdAndOptions(dropSQL, int32(accountID), dropOpts); err != nil {
 			return err
@@ -4695,6 +4710,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 	newID := rel.GetTableID(c.proc.Ctx)
 	if !isTemp {
+		if err = c.rebindTablePitr(pitrDrop{oldID, plan2.SnapshotTableID(tableDef), db, relationName}, newID); err != nil {
+			return err
+		}
 		// TRUNCATE recreates the same schema from SHOW CREATE. Its existing
 		// logical columns survive even when the new table compacts sequences.
 		if err := c.reconcileQueryPublicationRebuiltColumns(tableDef, rel.GetTableDef(c.proc.Ctx), retained); err != nil {
@@ -4796,11 +4814,15 @@ func (s *Scope) DropSequence(c *Compile) error {
 	// logical object identity as table/view grants.
 	droppedObjectID := plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
 
+	id := rel.GetTableID(c.proc.Ctx)
 	// Delete the stored session value using the same stable identity as
 	// NEXTVAL/SETVAL publication and CURRVAL lookup.
 	c.proc.GetSessionInfo().SeqDeleteKeys = append(c.proc.GetSessionInfo().SeqDeleteKeys, function.SequenceSessionKey(c.proc.Ctx, rel))
 
 	if err = dbSource.Delete(c.proc.Ctx, tblName); err != nil {
+		return err
+	}
+	if err = c.rebindTablePitr(pitrDrop{id, droppedObjectID, dbName, tblName}, 0); err != nil {
 		return err
 	}
 	return c.deleteRolePrivilegesForDroppedRelation(droppedObjectID)
@@ -5531,25 +5553,8 @@ func (s *Scope) dropTableSingleResolved(
 		return err
 	}
 
-	if !needSkipDbs[dbName] {
-		now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC().UnixNano()
-		updatePitrSql := fmt.Sprintf(
-			"update `%s`.`%s` set `%s` = %d, `%s` = %d where `%s` = %d and `%s` = '%s' and `%s` = '%s' and `%s` = %d and `%s` = %d",
-			catalog.MO_CATALOG, catalog.MO_PITR,
-			catalog.MO_PITR_STATUS, 0,
-			catalog.MO_PITR_CHANGED_TIME, now,
-
-			catalog.MO_PITR_ACCOUNT_ID, accountID,
-			catalog.MO_PITR_DB_NAME, sqlquote.EscapeString(dbName),
-			catalog.MO_PITR_TABLE_NAME, sqlquote.EscapeString(tblName),
-			catalog.MO_PITR_STATUS, 1,
-			catalog.MO_PITR_OBJECT_ID, tblID,
-		)
-
-		err = c.runSqlWithSystemTenant(updatePitrSql)
-		if err != nil {
-			return err
-		}
+	if err = c.rebindTablePitr(pitrDrop{droppedRelationID, droppedObjectID, dbName, tblName}, 0); err != nil {
+		return err
 	}
 
 	sqls := []string{
@@ -5739,6 +5744,7 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	if len(oldDef.GetCols()) == 0 || oldDef.Cols[0] == nil {
 		return moerr.NewInternalError(ctx, "missing sequence value column")
 	}
+	oldID := rel.GetTableID(ctx)
 	oldLogicalID := plan2.SnapshotTableID(oldDef)
 	cols := qry.GetTableDef().GetCols()
 	if len(cols) == 0 {
@@ -5769,7 +5775,7 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	}
 	if err = c.runSqlWithOptions(
 		fmt.Sprintf("DROP SEQUENCE %s", quoteAlterCopyTableName(dbName, tblName)),
-		executor.StatementOption{}.WithDisableLog().WithIgnoreForeignKey(),
+		executor.StatementOption{}.WithDisableLog().WithIgnoreForeignKey().WithReplacementTable(rel.GetTableIdentity()),
 	); err != nil {
 		return err
 	}
@@ -5786,7 +5792,10 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	if rel == nil {
 		return moerr.NewLockTableNotFound(ctx)
 	}
-	return rel.Write(ctx, bat, plan2.Sequence_cols_name)
+	if err = rel.Write(ctx, bat, plan2.Sequence_cols_name); err != nil {
+		return err
+	}
+	return c.rebindTablePitr(pitrDrop{oldID, oldLogicalID, dbName, tblName}, rel.GetTableID(ctx))
 }
 
 // RestoreCloneReceipt identifies the source generation bound by the clone plan.

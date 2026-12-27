@@ -77,12 +77,11 @@ func TestDecimalAssignmentReportsScaleLoss(t *testing.T) {
 			warnings := &numericWarningSession{}
 			proc.WarningSink = warnings
 			target := types.New(types.T_decimal64, 4, 1)
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, NewAssignCast,
+				NewFunctionTestResult(target, false, []types.Decimal64{tc.want}, nil),
 				tc.input,
 				NewFunctionTestInput(target, []types.Decimal64{0}, nil),
-			}, NewFunctionTestResult(target, false, []types.Decimal64{tc.want}, nil), NewAssignCast)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			)
 			if tc.name == "exact trailing zeros" {
 				require.Empty(t, warnings.warnings)
 			} else {
@@ -168,12 +167,11 @@ func TestQuotedDecimalAssignmentRangeAdjustsOutsideStrictMode(t *testing.T) {
 	warnings := &numericWarningSession{}
 	proc.WarningSink = warnings
 	targetType := types.New(types.T_decimal64, 5, 2)
-	fc := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, NewAssignCast,
+		NewFunctionTestResult(targetType, false, []types.Decimal64{99999}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"1234.56"}, nil),
 		NewFunctionTestInput(targetType, []types.Decimal64{0}, nil),
-	}, NewFunctionTestResult(targetType, false, []types.Decimal64{99999}, nil), NewAssignCast)
-	ok, info := fc.RunAndFree()
-	require.True(t, ok, info)
+	)
 	require.Len(t, warnings.warnings, 1)
 }
 
@@ -194,12 +192,11 @@ func TestDecimalAssignmentWidening(t *testing.T) {
 		{"outside source precision only", []types.Decimal64{1000000000000}, []types.Decimal64{1000000000000}, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			test := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, NewAssignCast,
+				NewFunctionTestResult(to, false, tc.want, tc.wantNulls),
 				NewFunctionTestInput(from, tc.values, tc.nulls),
 				NewFunctionTestInput(to, []types.Decimal64{0}, nil),
-			}, NewFunctionTestResult(to, false, tc.want, tc.wantNulls), NewAssignCast)
-			ok, info := test.RunAndFree()
-			require.True(t, ok, info)
+			)
 			require.Empty(t, warnings.warnings)
 		})
 	}
@@ -207,12 +204,11 @@ func TestDecimalAssignmentWidening(t *testing.T) {
 	wide := types.New(types.T_decimal256, 40, 3)
 	scaled, err := types.Decimal256FromDecimal128(types.Decimal128{B0_63: uint64(negative), B64_127: ^uint64(0)}).Scale(1)
 	require.NoError(t, err)
-	test := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, NewAssignCast,
+		NewFunctionTestResult(wide, false, []types.Decimal256{scaled, {}}, []bool{false, true}),
 		NewFunctionTestInput(from, []types.Decimal64{negative, 0}, []bool{false, true}),
 		NewFunctionTestInput(wide, []types.Decimal256{{}}, nil),
-	}, NewFunctionTestResult(wide, false, []types.Decimal256{scaled, {}}, []bool{false, true}), NewAssignCast)
-	ok, info := test.RunAndFree()
-	require.True(t, ok, info)
+	)
 	require.Empty(t, warnings.warnings)
 }
 

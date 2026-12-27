@@ -14,14 +14,24 @@
 
 package functionUtil
 
+import "bytes"
+
+// RemoveEscapeChar returns a decoded copy of src.
 func RemoveEscapeChar(src []byte, escapeChar byte) []byte {
-	var target []byte
-	max := len(src)
-	for i := 0; i < max; i++ {
-		if src[i] == escapeChar && i+1 < max {
-			i = i + 1
+	return RemoveEscapeCharInPlace(bytes.Clone(src), escapeChar)
+}
+
+// RemoveEscapeCharInPlace decodes escapes in an owned buffer. The output
+// never overtakes the input. A trailing unpaired escape stays literal.
+func RemoveEscapeCharInPlace(src []byte, escapeChar byte) []byte {
+	dst := src[:0]
+	for {
+		i := bytes.IndexByte(src, escapeChar)
+		if i < 0 || i+1 == len(src) {
+			return append(dst, src...)
 		}
-		target = append(target, src[i])
+		dst = append(dst, src[:i]...)
+		dst = append(dst, src[i+1])
+		src = src[i+2:]
 	}
-	return target
 }

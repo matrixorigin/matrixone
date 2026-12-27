@@ -27,6 +27,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -1128,7 +1129,7 @@ func newInsertIgnoreMultiDedupArgument(inputs ...*batch.Batch) *PreInsertUnique 
 
 func resetChildren(arg *PreInsertUnique, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)

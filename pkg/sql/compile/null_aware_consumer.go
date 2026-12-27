@@ -19,87 +19,145 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
-// clearNullAwareWithoutFullConsumer gives main's plain join to every
-// null-aware NOT IN join (an equality ANTI join that streams its outer side)
-// whose output is not read completely: the plain join stops when its reader
-// stops, the null-aware one may have to read its whole outer side first. It
-// runs once every Limit of this execution is in the plan, and changes the
-// plan only for this compile: the returned function restores it.
-//
-// An output is read completely when it reaches, through PROJECT and FILTER
-// nodes and the probe side of joins that never stop their probe, a consumer
-// that reads everything: an aggregate or sort, the build side of a join, a
-// write, or the client without a Limit. Anything else counts as a reader
-// that can stop.
-func (c *Compile) clearNullAwareWithoutFullConsumer(qry *plan.Query) func() {
-	if qry == nil || len(qry.Steps) == 0 {
-		return nil
-	}
-	// A cached prepared compile adds the session's sql_select_limit at run
-	// time. It is built for the setting the session has now and records it
-	// when the setting decides a join, so that an execution under the other
-	// setting takes a compile of its own (frontend preparedCompiles).
-	dynamicLimit := c.isPrepare && qry.ApplySqlSelectLimit && c.proc != nil &&
-		c.proc.Base.SessionInfo.ApplySQLSelectLimit && c.proc.GetResolveVariableFunc() != nil
-	type facts struct {
-		node        *plan.Node
-		outer, list bool
-	}
-	var cleared []facts
-	var walk func(id int32, full bool)
-	run := func(rootFull bool) []facts {
-		cleared = cleared[:0:0]
-		main := int(qry.MainOutputStep())
-		for i, step := range qry.Steps {
-			walk(step, i == main && rootFull)
-		}
-		return cleared
-	}
-	walk = func(id int32, full bool) {
-		node := qry.Nodes[id]
-		full = full && node.Limit == nil
-		if !full && node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_ANTI && !node.IsRightJoin &&
-			(node.NullAwareOuter || node.NullAwareList) && isEqualityAnti(node) {
-			cleared = append(cleared, facts{node, node.NullAwareOuter, node.NullAwareList})
-		}
-		for i, child := range node.Children {
-			childFull := false
-			switch node.NodeType {
-			case plan.Node_SORT, plan.Node_MULTI_UPDATE:
-				childFull = true
-			case plan.Node_AGG:
-				childFull = node.Limit == nil
-			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_PRE_INSERT:
-				childFull = full
-			case plan.Node_JOIN:
-				childFull = i == 1 || full && probeNeverStops(node)
-			}
-			walk(child, childFull)
-		}
-	}
+// A consumer can drain its input, stop early, or do either according to
+// sql_select_limit. The last case only occurs in cached prepared compiles.
+type antiDemand uint8
+
+const (
+	antiPrefix antiDemand = iota
+	antiFull
+	antiSession
+)
+
+// planNullAwareConsumers runs after limit materialization. Suppressing an
+// UNKNOWN row can make a streaming NOT IN read beyond the old first match.
+// For an ordinary limited SELECT this is required, but for recursive or
+// fallible input it could run forever or raise a previously unobserved error.
+// Only extend the full-consumer rule to a direct, proven finite scan.
+func (c *Compile) planNullAwareConsumers(q *plan.Query) {
 	c.nullAwareLimit = nullAwareLimitIgnored
-	if dynamicLimit {
-		// The session's setting is read only when it decides a join.
-		unlimitedCleared := run(true)
-		if len(run(false)) != len(unlimitedCleared) {
-			c.nullAwareLimit = nullAwareLimitUnlimited
-			if c.sessionLimitFinite() {
-				c.nullAwareLimit = nullAwareLimitFinite
-			} else {
-				cleared = unlimitedCleared
+	c.nullAwarePlain = nil
+	if q == nil || len(q.Steps) == 0 {
+		return
+	}
+
+	root := antiFull
+	if c.isPrepare && q.ApplySqlSelectLimit && c.proc != nil &&
+		c.proc.Base.SessionInfo.ApplySQLSelectLimit && c.proc.GetResolveVariableFunc() != nil {
+		root = antiSession
+	}
+	var walk func(int32, antiDemand, bool)
+	walk = func(id int32, demand antiDemand, direct bool) {
+		n := q.Nodes[id]
+		if n.Limit != nil {
+			demand = antiPrefix
+		}
+		if n.NodeType == plan.Node_JOIN && c.needsPlainAntiJoin(q, n, demand, direct) {
+			if c.nullAwarePlain == nil {
+				c.nullAwarePlain = make(map[*plan.Node]struct{})
 			}
+			c.nullAwarePlain[n] = struct{}{}
 		}
-	} else {
-		run(true)
-	}
-	for _, f := range cleared {
-		f.node.NullAwareOuter, f.node.NullAwareList = false, false
-	}
-	return func() {
-		for _, f := range cleared {
-			f.node.NullAwareOuter, f.node.NullAwareList = f.outer, f.list
+		for i, child := range n.Children {
+			next := antiPrefix
+			switch n.NodeType {
+			case plan.Node_PROJECT, plan.Node_FILTER:
+				walk(child, demand, direct)
+				continue
+			case plan.Node_SORT, plan.Node_MULTI_UPDATE:
+				next = antiFull
+			case plan.Node_LOCK_OP, plan.Node_PRE_INSERT:
+				// In a write, the lock passes the demand of MULTI_UPDATE
+				// through to the predicate. Never extend a limited lock.
+				next = demand
+			case plan.Node_AGG:
+				if n.Limit == nil {
+					next = antiFull
+				}
+			case plan.Node_JOIN:
+				if i == 1 {
+					next = antiFull
+				} else if probeNeverStops(n) {
+					next = demand
+				}
+			}
+			walk(child, next, false)
 		}
 	}
+	main := int(q.MainOutputStep())
+	for i, step := range q.Steps {
+		if i == main {
+			walk(step, root, q.StmtType == plan.Query_SELECT && len(q.Steps) == 1 && q.Correlation == nil)
+		} else {
+			walk(step, antiPrefix, false)
+		}
+	}
+}
+
+// Only resolve the setting when it actually changes an operator. A safe
+// probe uses the same prepared topology for finite and unlimited sessions.
+func (c *Compile) needsPlainAntiJoin(q *plan.Query, n *plan.Node, demand antiDemand, direct bool) bool {
+	if demand == antiFull || n.IsRightJoin || !isNullAwareAnti(n) || !isEqualityAnti(n) {
+		return false
+	}
+	if direct && limitedAntiProbeIsSafe(q, n) {
+		return false
+	}
+	if demand == antiPrefix {
+		return true
+	}
+	if c.nullAwareLimit == nullAwareLimitIgnored {
+		c.nullAwareLimit = nullAwareLimitUnlimited
+		if c.sessionLimitFinite() {
+			c.nullAwareLimit = nullAwareLimitFinite
+		}
+	}
+	return c.nullAwareLimit == nullAwareLimitFinite
+}
+
+// The hash build already reads its list. Only the probe can read extra
+// rows. Require plain column keys and prove every operator between the
+// probe and storage, including pushed-down filters and projections.
+func limitedAntiProbeIsSafe(q *plan.Query, join *plan.Node) bool {
+	args := join.OnList[0].GetF().Args
+	if len(join.Children) != 2 || len(args) != 2 {
+		return false
+	}
+	a, b := args[0].GetCol(), args[1].GetCol()
+	if a == nil || b == nil || !((a.RelPos == 0 && b.RelPos == 1) || (a.RelPos == 1 && b.RelPos == 0)) {
+		return false
+	}
+	if !setMembershipExpressionsMatchInputs(args, [][]*plan.Expr{
+		q.Nodes[join.Children[0]].ProjectList, q.Nodes[join.Children[1]].ProjectList,
+	}) {
+		return false
+	}
+	id := join.Children[0]
+	for depth := 0; depth < len(q.Nodes); depth++ {
+		n := q.Nodes[id]
+		if len(n.OrderBy) != 0 || n.RankOption != nil || !plan2.SetMembershipNodeEvaluationIsTotal(n) {
+			return false
+		}
+		switch n.NodeType {
+		case plan.Node_TABLE_SCAN:
+			return n.TableDef != nil && len(n.Children) == 0
+		case plan.Node_PROJECT, plan.Node_FILTER:
+			if len(n.Children) != 1 {
+				return false
+			}
+			id = n.Children[0]
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func (c *Compile) physicalAntiJoin(n *plan.Node) *plan.Node {
+	if _, plain := c.nullAwarePlain[n]; plain {
+		return plainNullAwareJoin(n)
+	}
+	return n
 }
 
 // isEqualityAnti tells the hash NOT IN join from the loop join of
@@ -151,7 +209,7 @@ func (c *Compile) NullAwareSessionLimit() (sensitive, limited bool) {
 }
 
 // SetNullAwareSessionLimitForTest marks c as built for an unlimited or a
-// finite sql_select_limit, as clearNullAwareWithoutFullConsumer records it.
+// finite sql_select_limit, as planNullAwareConsumers records it.
 func (c *Compile) SetNullAwareSessionLimitForTest(limited bool) {
 	c.nullAwareLimit = nullAwareLimitUnlimited
 	if limited {

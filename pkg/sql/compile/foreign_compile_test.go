@@ -54,18 +54,12 @@ func foreignTestNode(defaultQuery string, filters ...*plan.Expr) *plan.Node {
 }
 
 func foreignQueryEq(text string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_varchar)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.ExternalQuery}}},
-				{Typ: plan.Type{Id: int32(types.T_varchar)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: text}}}},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32}, []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_varchar)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.ExternalQuery}}},
+		{Typ: plan.Type{Id: int32(types.T_varchar)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: text}}}},
+	})
 }
 
 func TestCompileForeignScan(t *testing.T) {
@@ -111,18 +105,12 @@ func TestCompileForeignScan(t *testing.T) {
 
 	// a row-level conjunct stays in the filter list next to the consumed one
 	c = newCompile()
-	rowLevel := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: ">", Obj: int64(function.GREAT_THAN) << 32},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "a"}}},
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}}},
-			},
-		}},
-	}
+	rowLevel := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">", Obj: int64(function.GREAT_THAN) << 32}, []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "a"}}},
+		{Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}}},
+	})
 	node = foreignTestNode("", foreignQueryEq("select 1"), rowLevel)
 	scopes, err = c.compileForeignScan(node, true)
 	require.NoError(t, err)
@@ -170,18 +158,12 @@ func TestShuffleStageNodesKeepForeignScanCN(t *testing.T) {
 
 // foreignRowFilter builds `<col at pos> <op> <int literal>`.
 func foreignRowFilter(op string, obj function.FuncExplainLayout, colPos int32, colName string, val int64) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: op, Obj: int64(obj) << 32},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: colPos, Name: colName}}},
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}}}},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: op, Obj: int64(obj) << 32}, []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: colPos, Name: colName}}},
+		{Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}}}},
+	})
 }
 
 // TestCompileForeignScanPushdown covers the opt-in predicate pushdown for
@@ -233,14 +215,8 @@ func TestCompileForeignScanPushdown(t *testing.T) {
 	// a conjunct the deparser cannot render has nothing to send, so it stays
 	// local and the wrapper carries only what was rendered
 	c = newCompile()
-	unpushable := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "abs"},
-			Args: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "a"}}}},
-		}},
-	}
+	unpushable := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "abs"}, []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_int64)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "a"}}}})
 	node = foreignTestNode("", foreignQueryEq("select a from src"), aGt5(), unpushable)
 	node.ExternScan.ForeignScan.Pushdown = true
 	scopes, err = c.compileForeignScan(node, true)

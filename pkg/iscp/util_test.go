@@ -27,9 +27,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+// Keep the scalar conversion fixtures on the same reader as live batches.
+func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []any, offset int) error {
+	return changebatch.ReadRow(ctx, &batch.Batch{Vecs: []*vector.Vector{vec}}, offset, row[i:i+1], nil)
+}
 
 func mockUtilVector(t *testing.T, proc *process.Process) (*batch.Batch, []string) {
 

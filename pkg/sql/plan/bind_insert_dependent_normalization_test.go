@@ -178,10 +178,7 @@ func dependentDriveInsertError(
 }
 
 func dependentNullInt64Expr() *planpb.Expr {
-	return &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int64), Width: 64},
-		Expr: &planpb.Expr_Lit{Lit: &Const{Isnull: true}},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_int64), Width: 64}, &Const{Isnull: true})
 }
 
 // TestInsertIgnoreNormalizesDependentRowExpressions pins the review contract:
@@ -269,16 +266,10 @@ func TestInsertIgnoreNormalizesDependentRowExpressions(t *testing.T) {
 func TestCoalesceIgnoreFillRefsNormalizeDependentSources(t *testing.T) {
 	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
 	int64Typ := planpb.Type{Id: int32(types.T_int64)}
-	exprDefault := &planpb.Expr{
-		Typ: int64Typ,
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "+"},
-			Args: []*planpb.Expr{
-				makePlan2Int64ConstExprWithType(1),
-				makePlan2Int64ConstExprWithType(2),
-			},
-		}},
-	}
+	exprDefault := planpb.NewFunctionExpr(int64Typ, &planpb.ObjectRef{ObjName: "+"}, []*planpb.Expr{
+		makePlan2Int64ConstExprWithType(1),
+		makePlan2Int64ConstExprWithType(2),
+	})
 	tableDef := &planpb.TableDef{
 		Cols: []*planpb.ColDef{
 			{Name: "a", Typ: int64Typ, NotNull: true, Default: &planpb.Default{NullAbility: false}},
@@ -324,13 +315,11 @@ func TestCoalesceIgnoreFillRefsNormalizeDependentSources(t *testing.T) {
 	t.Run("nullable column stays raw", func(t *testing.T) { requireRaw(t, 7) })
 
 	t.Run("generated reference inside a dependent expression", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Typ: int64Typ,
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "+"},
-				Args: []*planpb.Expr{colRefForTest(1, int64Typ), makePlan2Int64ConstExprWithType(1)},
-			}},
-		}
+		expr := planpb.NewFunctionExpr(
+			int64Typ,
+			&planpb.ObjectRef{ObjName: "+"},
+			[]*planpb.Expr{colRefForTest(1, int64Typ), makePlan2Int64ConstExprWithType(1)},
+		)
 		out, err := builder.coalesceGeneratedColIgnoreFillRefs(tableDef, emptySupplied, expr)
 		require.NoError(t, err)
 		f := out.GetF()

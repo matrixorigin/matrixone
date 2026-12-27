@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/stretchr/testify/require"
@@ -96,7 +97,7 @@ func TestNullListDropsRowsButNotTheEnd(t *testing.T) {
 // A recursive round marker passes untouched after a dropped batch.
 func TestNullListPassesRecursiveMarker(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	marker := colexec.MakeMockBatchs(proc.Mp())
+	marker := testbatch.Mixed(proc.Mp())
 	marker.SetLast()
 	probe := &recursiveHashJoinProbe{MockOperator: colexec.NewMockOperator().
 		WithBatchs([]*batch.Batch{makeInt32Batch(proc, []int32{2, 3}), marker})}

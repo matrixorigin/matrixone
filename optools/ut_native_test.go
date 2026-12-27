@@ -54,3 +54,34 @@ prepare_ut_native`, "bash", helper)
 		})
 	}
 }
+
+func TestUTNativeImpact(t *testing.T) {
+	script := `source ./run_ut.sh UT
+function logger() { :; }
+function mark_ut_stage() { :; }
+function prepare_ut_native() { echo build >> calls; return "$build_status"; }
+function prepare_python_udf_dependencies() { echo python >> calls; }
+cd "$CASE_DIR"
+mkdir -p .agents/skills/mo-dev/scripts
+printf '%s\n' '#!/bin/bash' 'echo smoke >> calls' 'exit 3' > .agents/skills/mo-dev/scripts/mo-cgo-test
+chmod +x .agents/skills/mo-dev/scripts/mo-cgo-test
+MO_CL_CUDA=0 UT_SHARD=all
+function check() {
+ local selected="" skip_native=$2 build_status=$4 rc=0
+ if [[ "$1" == 1 ]]; then selected=github.com/matrixorigin/matrixone/pkg/$3; fi
+ : > calls
+ prepare_ut_dependencies "$selected" "$skip_native" || rc=$?
+ [[ $rc == "$5" && "$(cat calls)" == "$6" ]] || { echo "$3 returned $rc"; cat calls; exit 90; }
+}
+check 1 0 sql/plan 0 0 build
+check 1 0 sql/plan 1 1 build
+check 1 0 tests/upgrade 0 0 $'python\nbuild'
+check 1 0 vectorindex/usearchex 0 1 $'build\nsmoke'
+check 0 1 common/sqlquote 0 1 $'python\nbuild\nsmoke'
+check 1 1 common/sqlquote 0 0 ""
+[[ -z "$CGO_CFLAGS$CGO_LDFLAGS" ]] || exit 91
+`
+	if out, err := scheduleHarness(t, script); err != nil {
+		t.Fatalf("native prerequisites: %v\n%s", err, out)
+	}
+}

@@ -79,8 +79,7 @@ func TestLimitZeroFrontendCatalogAdmissionUsesCompleteMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requestCtx := context.Background()
-			background := &backgroundExecTest{}
-			background.init()
+			background := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewShareTxnBackgroundExec, background)
 			t.Cleanup(stub.Reset)
 

@@ -62,8 +62,7 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := defines.AttachAccountId(t.Context(), 42)
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2err[graphSQL] = tc.graphErr
 			bh.sql2err[originSQL] = tc.originErr
 			bh.sql2result[graphSQL] = newMrsForRestoreStringRows([]string{"table_id", "p_table_id", "level", "clone_ts"}, nil)
@@ -98,8 +97,7 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 func TestRestoreHistoryFullBatchAndTail(t *testing.T) {
 	// Keep the real catalog query and insert boundaries covered independently
 	// of the small-batch RESTORE/PICK integration tests.
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	state := &restoreBranchHistory{snapshot: types.BuildTS(123, 0), dag: databranchutils.NewDAG(nil)}
 	var ids, values []string
 	for i := 1; i <= 257; i++ {
@@ -124,8 +122,7 @@ func TestRestoreHistoryFullBatchAndTail(t *testing.T) {
 
 func TestRestoredForkOriginsRetainCompletedParentBatch(t *testing.T) {
 	ctx := t.Context()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	snapshot := types.BuildTS(123, 0)
 	ids := make([]uint64, restoreHistoryBatchSize+1)
 	forks := make(map[restoreBranchFork][]int, len(ids))
@@ -181,8 +178,7 @@ func TestRestoredForkOriginsShareCreationReplay(t *testing.T) {
 	catalogRel.EXPECT().CollectChanges(gomock.Any(), forked.Next(), snapshot, true, mp).
 		Return(&stubEngineChangesHandle{responses: []stubEngineChangesHandleResponse{{data: changes}}}, nil)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	parentSQL := func(at types.TS) string {
 		return fmt.Sprintf("select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id in (1,2)", at.ToString())
 	}
@@ -365,8 +361,7 @@ func TestCatalogRestoreMetadataOwnership(t *testing.T) {
 				t.Run(scenario, func(t *testing.T) {
 					ctx, cancel := context.WithCancel(defines.AttachAccountId(context.Background(), 42))
 					defer cancel()
-					bh := &backgroundExecTest{}
-					bh.init()
+					bh := newBackgroundExecTest()
 					kind := catalog.SystemOrdinaryRel
 					if scenario == "sequence read failure" {
 						kind = catalog.SystemSequenceRel
@@ -443,8 +438,7 @@ func TestCatalogRestoreMetadataOwnership(t *testing.T) {
 
 func TestSnapshotUserDependencyToleranceIsPreserved(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 42)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	master := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral("user_db"), quoteSQLStringLiteral("child"))
 	bh.sql2result[master] = newMrsForRestoreStringRows([]string{"db", "table"}, nil)
 	bh.sql2err[restoreTableDataByTsSQL("user_db", "child", 123)] = moerr.NewNoSuchTableNoCtx("user_db", "parent")
@@ -467,8 +461,7 @@ func TestClusterTableCleanup(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := defines.AttachAccountId(context.Background(), tc.account)
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			list := buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{}, tc.account)
 			bh.sql2result[list] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 				{"mo_user", "BASE TABLE", catalog.SystemOrdinaryRel, ""},

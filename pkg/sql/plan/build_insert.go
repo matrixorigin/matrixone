@@ -685,15 +685,7 @@ func getPkValueExpr(builder *QueryBuilder, ctx CompilerContext, tableDef *TableD
 			colName = catalog.IndexTableIndexColName
 		}
 
-		pkExpr := &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &ColRef{
-					ColPos: 0,
-					Name:   colName,
-				},
-			},
-		}
+		pkExpr := plan.NewColExpr(col.Typ, 0, 0, colName)
 
 		if rowsCount == 1 {
 			// pk = a1 or pk = a2 or pk = a3
@@ -727,15 +719,7 @@ func getPkValueExpr(builder *QueryBuilder, ctx CompilerContext, tableDef *TableD
 			colPos = int32(len(tableDef.Pkey.Names))
 		}
 
-		pkExpr := &plan.Expr{
-			Typ: makeHiddenColTyp(),
-			Expr: &plan.Expr_Col{
-				Col: &ColRef{
-					ColPos: colPos,
-					Name:   colName,
-				},
-			},
-		}
+		pkExpr := plan.NewColExpr(makeHiddenColTyp(), 0, colPos, colName)
 
 		if rowsCount == 1 {
 			// ppk1 = a1 and ppk2 = a2 or ppk1 = b1 and ppk2 = b2 or ppk1 = c1 and ppk2 = c2

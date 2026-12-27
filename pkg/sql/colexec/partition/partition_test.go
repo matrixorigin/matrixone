@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -94,7 +95,7 @@ func TestPartitionOutputHonorsCancellation(t *testing.T) {
 	}
 	require.NoError(t, arg.Prepare(proc))
 
-	bat := colexec.MakeMockPartitionBatchs(1, proc.Mp())
+	bat := testbatch.Partition(1, proc.Mp())
 	arg.ctr.batchList = append(arg.ctr.batchList, bat)
 	require.NoError(t, arg.ctr.evaluateOrderColumn(proc, 0))
 	arg.ctr.indexList = []int64{0}
@@ -331,12 +332,11 @@ func TestPartitionGroupSearchDoesNotRevisitEarlierHeads(t *testing.T) {
 }
 
 func TestPartitionGroupSearchPreservesGroupsAndReset(t *testing.T) {
-	nullKey := &plan.OrderBySpec{Expr: &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_any)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}}
-	literalKey := &plan.OrderBySpec{Expr: &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 7}}},
-	}}
+	nullKey := &plan.OrderBySpec{Expr: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})}
+	literalKey := &plan.OrderBySpec{Expr: plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int32)},
+		&plan.Literal{Value: &plan.Literal_I32Val{I32Val: 7}},
+	)}
 	idKey := &plan.OrderBySpec{Expr: newExpression(0, types.T_int32)}
 	for _, tc := range []struct {
 		name     string
@@ -419,23 +419,14 @@ func TestPartitionGroupSearchPreservesGroupsAndReset(t *testing.T) {
 }
 
 func newExpression(pos int32, typeID types.T) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-		Typ: plan.Type{
-			Id: int32(typeID),
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typeID)}, 0, pos, "")
 }
 
 func resetChildren(arg *Partition, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
-	bat1 := colexec.MakeMockPartitionBatchs(1, m)
-	bat2 := colexec.MakeMockPartitionBatchs(2, m)
-	bat3 := colexec.MakeMockPartitionBatchs(3, m)
+	bat1 := testbatch.Partition(1, m)
+	bat2 := testbatch.Partition(2, m)
+	bat3 := testbatch.Partition(3, m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat2, bat3})
 	arg.Children = nil
 	arg.AppendChild(op)

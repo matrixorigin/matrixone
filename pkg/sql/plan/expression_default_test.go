@@ -355,23 +355,11 @@ func expressionDefaultIntType() planpb.Type {
 }
 
 func expressionDefaultCol(pos int32, relPos int32) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: expressionDefaultIntType(),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: relPos,
-			ColPos: pos,
-		}},
-	}
+	return GetColExpr(expressionDefaultIntType(), relPos, pos)
 }
 
 func expressionDefaultAdd(left, right *planpb.Expr) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: expressionDefaultIntType(),
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "+"},
-			Args: []*planpb.Expr{left, right},
-		}},
-	}
+	return planpb.NewFunctionExpr(expressionDefaultIntType(), &planpb.ObjectRef{ObjName: "+"}, []*planpb.Expr{left, right})
 }
 
 func expressionDefaultInt(value int64) *planpb.Expr {

@@ -374,9 +374,7 @@ func TestStCentroidResultNullTemplateModes(t *testing.T) {
 	empty := "GEOMETRYCOLLECTION EMPTY"
 	run := func(t *testing.T, input FunctionTestInput, expected FunctionTestResult) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, expected, StCentroid)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, StCentroid, expected, input)
 	}
 	run(t, NewFunctionTestInput(types.T_geometry.ToType(), []string{}, nil), NewFunctionTestResult(types.T_geometry.ToType(), false, []string{}, nil))
 	run(t, NewFunctionTestConstInput(types.T_geometry.ToType(), []string{point}, nil), NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(1 2)"}, []bool{false}))

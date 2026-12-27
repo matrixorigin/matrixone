@@ -2557,8 +2557,7 @@ func TestHandleCreateAccountUsesLifecycleOwnerTxn(t *testing.T) {
 	ctx := context.Background()
 	ses := newTestSession(t, ctrl)
 	defer ses.Close()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	beginErr := errors.New("begin failed")
 	bh.sql2err["begin;"] = beginErr
 	oldNewBackgroundExec := NewBackgroundExec
@@ -2730,8 +2729,7 @@ func TestPrepareConsumesNextTransactionIsolationWhenAutocommitOff(t *testing.T) 
 
 func TestHandleSetGlobalTransaction(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result["begin;"] = nil
 	bh.sql2result["commit;"] = nil
 	bh.sql2result["rollback;"] = nil
@@ -2861,14 +2859,7 @@ func TestGlobalTransactionIsolationSeedsNewSessionTxnMeta(t *testing.T) {
 
 			defaultSession := NewSession(ctx, "", &testMysqlWriter{}, nil)
 			defer defaultSession.Close()
-			defaultSession.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			defaultSession.SetTenantInfo(GetBackgroundTenant())
 			require.NoError(t, defaultSession.InitSystemVariables(ctx, nil))
 
 			got, err := defaultSession.GetSessionSysVar("transaction_isolation")
@@ -2892,8 +2883,7 @@ func TestGlobalTransactionIsolationSeedsNewSessionTxnMeta(t *testing.T) {
 		owner.gSysVars = isolatedGlobalVars
 		GSysVarsMgr.Put(sysAccountID, isolatedGlobalVars)
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
@@ -2934,14 +2924,7 @@ func TestGlobalTransactionIsolationSeedsNewSessionTxnMeta(t *testing.T) {
 
 		newSession := NewSession(ctx, "", &testMysqlWriter{}, nil)
 		defer newSession.Close()
-		newSession.SetTenantInfo(&TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		})
+		newSession.SetTenantInfo(GetBackgroundTenant())
 		require.NoError(t, newSession.InitSystemVariables(ctx, nil))
 
 		got, err = newSession.GetSessionSysVar("transaction_isolation")
@@ -3017,14 +3000,7 @@ func TestLegacyTransactionIsolationCatalogValueKeepsSessionAvailable(t *testing.
 
 				ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
 				defer ses.Close()
-				ses.SetTenantInfo(&TenantInfo{
-					Tenant:        sysAccountName,
-					User:          rootName,
-					DefaultRole:   moAdminRoleName,
-					TenantID:      sysAccountID,
-					UserID:        rootID,
-					DefaultRoleID: moAdminRoleID,
-				})
+				ses.SetTenantInfo(GetBackgroundTenant())
 				require.NoError(t, ses.InitSystemVariables(ctx, nil))
 
 				got, err := ses.GetSessionSysVar("transaction_isolation")
@@ -3466,15 +3442,9 @@ func Test_mce(t *testing.T) {
 		select_1.EXPECT().Free().AnyTimes()
 		select_1.EXPECT().Plan().Return(&plan.Plan{}).AnyTimes()
 
-		cola := &MysqlColumn{}
-		cola.SetName("a")
-		cola.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-		colb := &MysqlColumn{}
-		colb.SetName("b")
-		colb.SetColumnType(defines.MYSQL_TYPE_LONG)
-		colc := &MysqlColumn{}
-		colc.SetName("c")
-		colc.SetColumnType(defines.MYSQL_TYPE_FLOAT)
+		cola := resultColumn("a", defines.MYSQL_TYPE_VARCHAR)
+		colb := resultColumn("b", defines.MYSQL_TYPE_LONG)
+		colc := resultColumn("c", defines.MYSQL_TYPE_FLOAT)
 		cols := []interface{}{
 			cola,
 			colb,
@@ -3499,21 +3469,13 @@ func Test_mce(t *testing.T) {
 			//"drop database T",
 		}
 
-		sql1Col := &MysqlColumn{}
-		sql1Col.SetName("DATABASE()")
-		sql1Col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		sql1Col := resultColumn("DATABASE()", defines.MYSQL_TYPE_VARCHAR)
 
-		sql2Col := &MysqlColumn{}
-		sql2Col.SetName("@@max_allowed_packet")
-		sql2Col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+		sql2Col := resultColumn("@@max_allowed_packet", defines.MYSQL_TYPE_LONGLONG)
 
-		sql3Col := &MysqlColumn{}
-		sql3Col.SetName("@@version_comment")
-		sql3Col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		sql3Col := resultColumn("@@version_comment", defines.MYSQL_TYPE_VARCHAR)
 
-		sql4Col := &MysqlColumn{}
-		sql4Col.SetName("@@tx_isolation")
-		sql4Col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		sql4Col := resultColumn("@@tx_isolation", defines.MYSQL_TYPE_VARCHAR)
 
 		var self_handle_sql_columns = [][]interface{}{
 			{
@@ -3580,14 +3542,7 @@ func Test_mce(t *testing.T) {
 
 		proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
 		ses := NewSession(ctx, "", proto, nil)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		})
+		ses.SetTenantInfo(GetBackgroundTenant())
 		ses.ruleCache = map[string]string{}
 		seedRewriteRuleCacheProofForTest(ses)
 		proto.SetSession(ses)
@@ -3760,14 +3715,7 @@ func Test_mce_selfhandle(t *testing.T) {
 		ses.SetMysqlResultSet(&MysqlResultSet{})
 		ses.SetDatabaseName("T")
 
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		})
+		ses.SetTenantInfo(GetBackgroundTenant())
 		sysVarStubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
 		defer sysVarStubs.Reset()
 		_ = ses.InitSystemVariables(ctx, nil)
@@ -4144,8 +4092,7 @@ func TestShowGlobalVariablesRefreshesGlobalSysVarCache(t *testing.T) {
 	require.NoError(t, ses.SetSessionSysVar(ctx, "enable_remap_hint", "on"))
 	require.True(t, ses.rewriteEnabled.Load())
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	sql := getSqlForGetSystemVariablesWithAccount(sysAccountID)
 	bh.sql2result[sql] = newMrsForGlobalSystemVariables([][]interface{}{
 		{"long_query_time", "1.1"},
@@ -4187,8 +4134,7 @@ func TestShowGlobalVariablesReturnsRefreshError(t *testing.T) {
 	ses := newSes(nil, ctrl)
 	ses.SetMysqlResultSet(&MysqlResultSet{})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	sql := getSqlForGetSystemVariablesWithAccount(sysAccountID)
 	bh.sql2err[sql] = moerr.NewInternalErrorNoCtx("refresh global sysvars failed")
 
@@ -4207,23 +4153,10 @@ func TestShowGlobalVariablesReturnsRefreshError(t *testing.T) {
 }
 
 func newMrsForGlobalSystemVariables(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("variable_name")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col1)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("variable_value")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows,
+		resultColumn("variable_name", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("variable_value", defines.MYSQL_TYPE_VARCHAR),
+	)
 }
 
 func Test_GetColumns(t *testing.T) {
@@ -6602,9 +6535,7 @@ func TestExecuteStmtFetchBitColumn(t *testing.T) {
 	ses.SetCmd(COM_STMT_FETCH)
 	ses.prepareStmts = make(map[string]*PrepareStmt)
 
-	column := &MysqlColumn{}
-	column.SetName("b")
-	column.SetColumnType(defines.MYSQL_TYPE_BIT)
+	column := resultColumn("b", defines.MYSQL_TYPE_BIT)
 	column.SetLength(8)
 	stmt := &PrepareStmt{
 		Name: getPrepareStmtName(273),
@@ -8264,15 +8195,24 @@ func TestCompilerContextRecordsTheStatsVersionActuallyRead(t *testing.T) {
 	_, firstVersion := ses.getStatsCacheWithVersion(key)
 	require.NotContains(t, ses.statsCacheVersions, tableID,
 		"a failed or uncached stats read must not grow session version metadata")
+	var prepared planStatsDependencies
+	stop := tcc.beginPreparedStats(&prepared)
 	_, _, recordedVersion := tcc.getStatsCacheVersion(key)
 	require.Equal(t, firstVersion, recordedVersion)
-	require.Equal(t, firstVersion, wrapper.optimizerStatsVersions[key])
+	require.Equal(t, firstVersion, wrapper.statsDeps.versions[key])
 
 	advanceOptimizerStatsVersion(ses.GetService(), key)
 	_, _, currentVersion := tcc.getStatsCacheVersion(key)
 	require.NotEqual(t, firstVersion, currentVersion)
-	require.Equal(t, firstVersion, wrapper.optimizerStatsVersions[key],
+	stop()
+	require.Equal(t, firstVersion, wrapper.statsDeps.versions[key],
 		"a plan that read both sides of publication must retain its stale dependency and be rejected")
+	require.Equal(t, map[optimizerStatsTableKey]uint64{key: firstVersion}, prepared.versions)
+	require.False(t, optimizerStatsVersionsCurrent(ses.GetService(), prepared.versions))
+	other := optimizerStatsTableKey{tableID: tableID + 1}
+	tcc.getStatsCacheVersion(other)
+	require.Contains(t, wrapper.statsDeps.versions, other)
+	require.NotContains(t, prepared.versions, other, "later reads must not mutate the prepared generation")
 }
 
 func TestSessionStatsCacheDoesNotAliasSameTableIDAcrossAccounts(t *testing.T) {
@@ -8640,8 +8580,7 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 	t.Run("capture failure prevents planning and registration", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ses := newTestSession(t, ctrl)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		failure := moerr.NewInternalError(ctx, "role catalog unavailable")
 		bh.sql2err[getSqlForInheritedRoleIDsForRuleCache(0)] = failure
 		stub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -9165,9 +9104,7 @@ func newAnalyzeHandlerTestSession(t *testing.T, ctrl *gomock.Controller) (*Sessi
 
 func makeAnalyzeCountResult(name string, value uint64) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
-	col := &MysqlColumn{}
-	col.SetName(name)
-	col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col := resultColumn(name, defines.MYSQL_TYPE_LONGLONG)
 	mrs.AddColumn(col)
 	mrs.AddRow([]any{value})
 	return mrs
@@ -13846,15 +13783,17 @@ func TestWriteExplainJSONMalformedLiteralHasNoResult(t *testing.T) {
 
 func TestOrdinaryCacheStatsAdmissionUsesGenerationBaseline(t *testing.T) {
 	for _, tc := range []struct {
-		name, sql string
-		rows      float64
-		rebuild   bool
+		name, sql     string
+		rows          float64
+		rebuild       bool
+		expiredDomain bool
 	}{
-		{"minor point growth", "select n_name from nation where n_nationkey=1", 129, false},
-		{"material point growth", "select n_name from nation where n_nationkey=1", 256, true},
-		{"stable range", "select n_name from nation where n_nationkey>=1", 128, false},
-		{"minor range growth", "select n_name from nation where n_nationkey>=1", 129, false},
-		{"material range growth", "select n_name from nation where n_nationkey>=1", 256, true},
+		{"minor point growth", "select n_name from nation where n_nationkey=1", 129, false, false},
+		{"material point growth", "select n_name from nation where n_nationkey=1", 256, true, false},
+		{"expired key domain", "select n_name from nation", 128, true, true},
+		{"stable range", "select n_name from nation where n_nationkey>=1", 128, false, false},
+		{"minor range growth", "select n_name from nation where n_nationkey>=1", 129, false, false},
+		{"material range growth", "select n_name from nation where n_nationkey>=1", 256, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := plan.NewMockCompilerContext(false, newPlanTestProcess(t))
@@ -13881,7 +13820,16 @@ func TestOrdinaryCacheStatsAdmissionUsesGenerationBaseline(t *testing.T) {
 			}
 			input := &UserInput{sql: tc.sql}
 			input.genHash()
-			ses.cachePlan(input.getHash(), stmts, []*plan0.Plan{cached})
+			if tc.expiredDomain {
+				// The mock workspace cannot confirm an old analyzed snapshot.
+				compiler := ses.GetTxnCompileCtx()
+				compiler.tcw = initialCW
+				compiler.RecordJoinDomain(plan.JoinDomainDependency{})
+				ses.cachePlanWithSnapshotsAndStatsVersions(input.getHash(), stmts, []*plan0.Plan{cached},
+					[]timestamp.Timestamp{{}}, []planStatsDependencies{initialCW.statsDeps})
+			} else {
+				ses.cachePlan(input.getHash(), stmts, []*plan0.Plan{cached})
+			}
 			defer ses.cleanCache()
 			ec.input = input
 			cws, err := GetComputationWrapper(ec, "tpch", "root", nil, ses.GetProc(), ses)

@@ -488,18 +488,7 @@ func TestDedupJoin(t *testing.T) {
 }
 
 func newExpr(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Scale: typ.Scale,
-			Width: typ.Width,
-			Id:    int32(typ.Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Scale: typ.Scale, Width: typ.Width, Id: int32(typ.Oid)}, 0, pos, "")
 }
 
 func newCaptureTestProc(t *testing.T) (*process.Process, *gomock.Controller) {
@@ -1065,7 +1054,14 @@ func TestDedupFinalizeTransfersCapturedPoolWithWorkerMessage(t *testing.T) {
 		)
 		require.NoError(t, arg.ctr.initCaptureBuffers(arg, proc))
 	}
-	initCapture(merger, mergerProc)
+	// The merger has not seen a direct conflict. Receiving the worker's first
+	// non-empty capture must initialize its storage with the merger's own pool.
+	merger.ctr.batchRowCount = 1
+	merger.ctr.mp = message.NewJoinMap(
+		message.GroupSels{}, nil, nil, nil, nil, mergerProc.Mp(),
+	)
+	require.Nil(t, merger.ctr.capturedVecs)
+	require.Nil(t, merger.ctr.captured)
 	initCapture(worker, workerProc)
 	workerMP := worker.ctr.capturedMP
 	require.NotNil(t, workerMP)

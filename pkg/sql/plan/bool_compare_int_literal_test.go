@@ -23,17 +23,11 @@ import (
 )
 
 func boolCmpTestBoolCol() *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "b"}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_bool)}, 0, 0, "b")
 }
 
 func boolCmpTestInt(v int64) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}})
 }
 
 // In MySQL TRUE is 1, so `b = 2` is false for every row. Only the literals 0

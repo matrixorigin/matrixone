@@ -1,0 +1,31 @@
+drop database if exists filter_constant_block_column;
+create database filter_constant_block_column;
+use filter_constant_block_column;
+create table t (k bigint not null, a date not null, b date not null, c varchar(10) not null);
+insert into t select result, date '1994-03-10', date_add(date '1994-02-01', interval result % 30 day), 'x' from generate_series(1, 20000) g;
+select mo_ctl('dn', 'flush', 'filter_constant_block_column.t');
+➤ mo_ctl(dn, flush, filter_constant_block_column.t)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select sum(k) from t where a < b;
+➤ sum(k)[3,38,0]  𝄀
+null
+select count(*) from t where a < b;
+➤ count(*)[-5,64,0]  𝄀
+0
+select k, a, b, c from t where a < b order by k;
+➤ k[-5,64,0]  ¦  a[91,10,0]  ¦  b[91,10,0]  ¦  c[12,10,0]
+select count(*), sum(k), min(b), max(b) from t where a > b and b < date '1994-02-11';
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  min(b)[91,10,0]  ¦  max(b)[91,10,0]  𝄀
+6669  ¦  66663315  ¦  1994-02-01  ¦  1994-02-10
+select count(*), sum(k) from t where a > b;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  𝄀
+20000  ¦  200010000
+drop database filter_constant_block_column;

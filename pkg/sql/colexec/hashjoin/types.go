@@ -218,6 +218,7 @@ type container struct {
 
 	// spill support
 	spillEngine       *spillutil.SpillEngine
+	spillCleanup      spillutil.PendingSpillCleanup
 	spillThreshold    int64
 	autoSpill         bool
 	probeBucketActive bool // true while reading probe batches from a bucket
@@ -324,6 +325,8 @@ type HashJoin struct {
 	probeDecision func(skipped bool)
 
 	vm.OperatorBase
+
+	extremum *ExtremumProbe
 
 	// Fixed scratch for one Find chunk; every selected slot is overwritten.
 	// Keep it last to preserve the locality of existing hot state/config fields.
@@ -676,10 +679,7 @@ func (ctr *container) freeRightRowsMatched(proc *process.Process) {
 
 func (ctr *container) cleanBucketBatches(proc *process.Process) {
 	ctr.probeBucketActive = false
-	if ctr.spillEngine != nil {
-		ctr.spillEngine.Cleanup(proc)
-		ctr.spillEngine = nil
-	}
+	ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 }
 
 func (ctr *container) cleanHashMap() {

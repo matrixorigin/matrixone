@@ -27,6 +27,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -282,7 +283,7 @@ func scanPostDmlStringLiterals(t *testing.T, sql, sqlMode string) []string {
 func resetChildren(arg *PostDml, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
 	op := colexec.NewMockOperator()
-	bat := colexec.MakeMockBatchsWithRowID(m)
+	bat := testbatch.WithRowID(m)
 	op.WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)

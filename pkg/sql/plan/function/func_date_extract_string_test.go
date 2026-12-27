@@ -85,9 +85,7 @@ func TestDateExtractFunctionsAcceptVarchar(t *testing.T) {
 
 	boundaryInput := NewFunctionTestInput(types.T_varchar.ToType(), []string{"2005-01-01"}, nil)
 	boundaryExpect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{53}, nil)
-	boundary := NewFunctionTestCase(proc, []FunctionTestInput{boundaryInput}, boundaryExpect, DateStringToWeekOfYear)
-	success, info := boundary.RunAndFree()
-	require.True(t, success, info)
+	checkFunction(t, proc, DateStringToWeekOfYear, boundaryExpect, boundaryInput)
 }
 
 func TestDateExtractFunctionsAcceptRelaxedDateDelimiters(t *testing.T) {
@@ -132,9 +130,7 @@ func TestDateExtractFunctionsAcceptRelaxedDateDelimiters(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.expect, tc.fn)
-			success, info := ftc.RunAndFree()
-			require.True(t, success, info)
+			checkFunction(t, proc, tc.fn, tc.expect, input)
 		})
 	}
 }
@@ -205,9 +201,7 @@ func TestTimestampToWeekOfYearValidValue(t *testing.T) {
 	require.NoError(t, err)
 	input := NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil)
 	expect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil)
-	ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, expect, TimestampToWeekOfYear)
-	success, info := ftc.RunAndFree()
-	require.True(t, success, info)
+	checkFunction(t, proc, TimestampToWeekOfYear, expect, input)
 }
 
 func TestDateExtractStringFunctionsNullAndInvalidInputs(t *testing.T) {
@@ -253,9 +247,7 @@ func TestDateExtractStringFunctionsNullAndInvalidInputs(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.expect, tc.fn)
-			success, info := ftc.RunAndFree()
-			require.True(t, success, info)
+			checkFunction(t, proc, tc.fn, tc.expect, input)
 		})
 	}
 }
@@ -302,9 +294,7 @@ func TestDateExtractStringFunctionsIncompleteDates(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.expect, tc.fn)
-			success, info := ftc.RunAndFree()
-			require.True(t, success, info)
+			checkFunction(t, proc, tc.fn, tc.expect, input)
 		})
 	}
 }
@@ -317,8 +307,8 @@ func TestDateStringToStringCallbackInvalid(t *testing.T) {
 			return "", false
 		})
 	}
-	ftc := NewFunctionTestCase(proc, []FunctionTestInput{input},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), fn)
-	success, info := ftc.RunAndFree()
-	require.True(t, success, info)
+	checkFunction(t, proc, fn,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
+		input,
+	)
 }

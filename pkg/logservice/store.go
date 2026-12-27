@@ -1754,7 +1754,7 @@ func (l *store) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNStore) err
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[cnStore.StoreID]; !ok {
+	if _, ok := state.CNState.Stores[cnStore.StoreID]; !ok && cnStore.FencedGCGeneration == 0 {
 		return nil
 	}
 	cnStore.DownTime = time.Now().UnixNano()

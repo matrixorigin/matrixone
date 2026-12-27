@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -404,11 +405,11 @@ func TestHashJoinPassesRecursiveMarkerWithEmptyBuild(t *testing.T) {
 	tc := newTestCase(t, []types.Type{typ}, []colexec.ResultPos{
 		colexec.NewResultPos(0, 0),
 	}, conditions)
-	marker := colexec.MakeMockBatchs(tc.proc.Mp())
+	marker := testbatch.Mixed(tc.proc.Mp())
 	marker.SetLast()
 	probeCalls := 0
 	probe := &recursiveHashJoinProbe{MockOperator: colexec.NewMockOperator().
-		WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp()), marker}).
+		WithBatchs([]*batch.Batch{testbatch.Mixed(tc.proc.Mp()), marker}).
 		WithBatchCallback(func(int) { probeCalls++ })}
 	freeTestChildren(tc.arg)
 	tc.arg.Children = nil
@@ -444,7 +445,7 @@ func TestHashJoinPrepareRecomputesRecursiveProbeForFastPath(t *testing.T) {
 	}, conditions)
 	probeCalls := 0
 	probe := colexec.NewMockOperator().
-		WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp())}).
+		WithBatchs([]*batch.Batch{testbatch.Mixed(tc.proc.Mp())}).
 		WithBatchCallback(func(int) { probeCalls++ })
 	freeTestChildren(tc.arg)
 	tc.arg.Children = nil
@@ -535,7 +536,7 @@ func TestHashJoinResetAfterEmptyProbe(t *testing.T) {
 	})
 	tc.arg.JoinType = plan.Node_LEFT
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
 	resetHashBuildChildrenWithBatch(tc.barg, batch.EmptyBatch)
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -553,8 +554,8 @@ func TestHashJoinResetAfterEmptyProbe(t *testing.T) {
 	tc.arg.Reset(tc.proc, false, nil)
 	tc.barg.Reset(tc.proc, false, nil)
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
-	resetHashBuildChildrenWithBatch(tc.barg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
+	resetHashBuildChildrenWithBatch(tc.barg, testbatch.Mixed(tc.proc.Mp()))
 	tc.proc.GetMessageBoard().Reset()
 	err = tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
@@ -594,8 +595,8 @@ func TestHashJoinConstNullAfterNonEmptyProbe(t *testing.T) {
 	})
 	tc.arg.JoinType = plan.Node_LEFT
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
-	resetHashBuildChildrenWithBatch(tc.barg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
+	resetHashBuildChildrenWithBatch(tc.barg, testbatch.Mixed(tc.proc.Mp()))
 	err := tc.arg.Prepare(tc.proc)
 	require.NoError(t, err)
 	err = tc.barg.Prepare(tc.proc)
@@ -612,7 +613,7 @@ func TestHashJoinConstNullAfterNonEmptyProbe(t *testing.T) {
 	tc.arg.Reset(tc.proc, false, nil)
 	tc.barg.Reset(tc.proc, false, nil)
 
-	resetChildrenWithBatch(tc.arg, colexec.MakeMockBatchs(tc.proc.Mp()))
+	resetChildrenWithBatch(tc.arg, testbatch.Mixed(tc.proc.Mp()))
 	resetHashBuildChildrenWithBatch(tc.barg, batch.EmptyBatch)
 	tc.proc.GetMessageBoard().Reset()
 	err = tc.arg.Prepare(tc.proc)
@@ -1859,13 +1860,11 @@ func makeAsofCondition(t *testing.T, timeType types.Type, operator string) *plan
 	rightTime.GetCol().RelPos = 1
 	fn, err := function.GetFunctionByName(context.Background(), operator, []types.Type{timeType, timeType})
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: operator},
-			Args: []*plan.Expr{leftTime, rightTime},
-		}},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: operator},
+		[]*plan.Expr{leftTime, rightTime},
+	)
 }
 
 func makeAsofConditionWithRightLowerBound(
@@ -1877,32 +1876,26 @@ func makeAsofConditionWithRightLowerBound(
 	temporal := makeAsofCondition(t, timeType, operator)
 	rightTime := newExpr(1, timeType)
 	rightTime.GetCol().RelPos = 1
-	bound := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_timestamp), NotNullable: true},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Timestampval{Timestampval: int64(lowerBound)},
-		}},
-	}
+	bound := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_timestamp), NotNullable: true},
+		&plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: int64(lowerBound)}},
+	)
 	lowerFn, err := function.GetFunctionByName(
 		context.Background(), ">=", []types.Type{timeType, timeType})
 	require.NoError(t, err)
-	lower := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: lowerFn.GetEncodedOverloadID(), ObjName: ">="},
-			Args: []*plan.Expr{rightTime, bound},
-		}},
-	}
+	lower := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: lowerFn.GetEncodedOverloadID(), ObjName: ">="},
+		[]*plan.Expr{rightTime, bound},
+	)
 	andFn, err := function.GetFunctionByName(
 		context.Background(), "and", []types.Type{types.T_bool.ToType(), types.T_bool.ToType()})
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: andFn.GetEncodedOverloadID(), ObjName: "and"},
-			Args: []*plan.Expr{temporal, lower},
-		}},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: andFn.GetEncodedOverloadID(), ObjName: "and"},
+		[]*plan.Expr{temporal, lower},
+	)
 }
 
 func TestFindAsofPredecessor(t *testing.T) {
@@ -2383,15 +2376,9 @@ func TestAsofTemporalMetadataFindsNestedAndCommutedPredicate(t *testing.T) {
 	left.GetCol().RelPos = 0
 	right := newExpr(1, timeType)
 	right.GetCol().RelPos = 1
-	commuted := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "<"}, Args: []*plan.Expr{right, left},
-	}}}
-	tolerance := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: ">="}, Args: []*plan.Expr{right, left},
-	}}}
-	nested := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "and"}, Args: []*plan.Expr{commuted, tolerance},
-	}}}
+	commuted := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "<"}, []*plan.Expr{right, left})
+	tolerance := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: ">="}, []*plan.Expr{right, left})
+	nested := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "and"}, []*plan.Expr{commuted, tolerance})
 	leftCol, rightCol, strict := asofTemporalMetadata(nested)
 	require.Equal(t, 1, leftCol)
 	require.Equal(t, 1, rightCol)
@@ -2424,18 +2411,7 @@ func TestAsofAllocationAccountCannotDetachWithEmptyIndexTable(t *testing.T) {
 }
 
 func newExpr(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Scale: typ.Scale,
-			Width: typ.Width,
-			Id:    int32(typ.Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Scale: typ.Scale, Width: typ.Width, Id: int32(typ.Oid)}, 0, pos, "")
 }
 
 func newTestCase(t testing.TB, ts []types.Type, rp []colexec.ResultPos, cs [][]*plan.Expr) joinTestCase {
@@ -2455,39 +2431,9 @@ func newTestCaseWithMPool(
 	fr, _ := function.GetFunctionByName(ctx, "=", ts)
 	fid := fr.GetEncodedOverloadID()
 	args := make([]*plan.Expr, 0, 2)
-	args = append(args, &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(ts[0].Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			},
-		},
-	})
-	args = append(args, &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(ts[0].Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 1,
-				ColPos: 0,
-			},
-		},
-	})
-	cond := &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Args: args,
-				Func: &plan.ObjectRef{Obj: fid, ObjName: "="},
-			},
-		},
-	}
+	args = append(args, plan.NewColExpr(plan.Type{Id: int32(ts[0].Oid)}, 0, 0, ""))
+	args = append(args, plan.NewColExpr(plan.Type{Id: int32(ts[0].Oid)}, 1, 0, ""))
+	cond := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: fid, ObjName: "="}, args)
 	tag++
 	tc := joinTestCase{
 		proc:   proc,
@@ -2516,7 +2462,7 @@ func newTestCaseWithMPool(
 }
 
 func resetChildren(arg *HashJoin, m *mpool.MPool) {
-	resetChildrenWithBatch(arg, colexec.MakeMockBatchs(m))
+	resetChildrenWithBatch(arg, testbatch.Mixed(m))
 }
 
 func resetChildrenWithBatch(arg *HashJoin, bat *batch.Batch) {
@@ -2527,7 +2473,7 @@ func resetChildrenWithBatch(arg *HashJoin, bat *batch.Batch) {
 }
 
 func resetHashBuildChildren(arg *hashbuild.HashBuild, m *mpool.MPool) {
-	resetHashBuildChildrenWithBatch(arg, colexec.MakeMockBatchs(m))
+	resetHashBuildChildrenWithBatch(arg, testbatch.Mixed(m))
 }
 
 func resetHashBuildChildrenWithBatch(arg *hashbuild.HashBuild, bat *batch.Batch) {

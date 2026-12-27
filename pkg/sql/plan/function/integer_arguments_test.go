@@ -162,20 +162,21 @@ func TestIntegerArgumentTextBits(t *testing.T) {
 		{input: NewFunctionTestInput(types.T_text.ToType(), []string{"-9223372036854775809"}, nil), wantErr: true},
 		{input: NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil), wantErr: true},
 	} {
-		test := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(target, []uint64{}, nil)}, NewFunctionTestResult(target, tc.wantErr, tc.want, tc.nulls), NewTextIntegerBitsCast)
-		ok, info := test.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, NewTextIntegerBitsCast,
+			NewFunctionTestResult(target, tc.wantErr, tc.want, tc.nulls),
+			tc.input,
+			NewFunctionTestInput(target, []uint64{}, nil),
+		)
 	}
 }
 
 func TestIntegerArgumentYear(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	test := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, NewIntegerArgumentCast,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1901, 2155, 0}, []bool{false, false, false, true}),
 		NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{0, 1901, 2155, 0}, []bool{false, false, false, true}),
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1901, 2155, 0}, []bool{false, false, false, true}), NewIntegerArgumentCast)
-	ok, info := test.RunAndFree()
-	require.True(t, ok, info)
+	)
 }
 
 func TestIntegerArgumentRealEvaluation(t *testing.T) {
@@ -189,12 +190,11 @@ func TestIntegerArgumentRealEvaluation(t *testing.T) {
 		{"explicit real cast", NewTruncatedIntegerArgumentCast, []int64{-2, -1, -1, 0, 0, 1, 1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			test := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_int64.ToType(), false, tc.want, nil),
 				NewFunctionTestInput(types.T_float64.ToType(), []float64{-2.5, -1.9, -1.5, -0.5, 0.5, 1.5, 1.9, 2.5}, nil),
 				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-			}, NewFunctionTestResult(types.T_int64.ToType(), false, tc.want, nil), tc.fn)
-			ok, info := test.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0x1p63, math.Nextafter(-0x1p63, math.Inf(-1)), 0x1p64} {
@@ -268,9 +268,11 @@ func TestIntegerArgumentExactDomains(t *testing.T) {
 				NewFunctionTestInput(types.New(types.T_decimal128, 20, 1), []types.Decimal128{d128}, nil),
 				NewFunctionTestInput(types.New(types.T_decimal256, 40, 1), []types.Decimal256{d256}, nil),
 			} {
-				test := NewFunctionTestCase(proc, []FunctionTestInput{input, NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{expected}, nil), NewIntegerArgumentCast)
-				ok, info := test.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, NewIntegerArgumentCast,
+					NewFunctionTestResult(types.T_int64.ToType(), false, []int64{expected}, nil),
+					input,
+					NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+				)
 			}
 		})
 	}
@@ -317,9 +319,11 @@ func TestIntegerArgumentVectorSourcesAndMasks(t *testing.T) {
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"1.9tail", "2.5"}, nil),
 	} {
 		t.Run(input.typ.Oid.String(), func(t *testing.T) {
-			test := NewFunctionTestCase(proc, []FunctionTestInput{input, NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil)}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 2}, nil), NewIntegerArgumentCast)
-			ok, info := test.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, NewIntegerArgumentCast,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 2}, nil),
+				input,
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil),
+			)
 		})
 	}
 	for _, tc := range []struct {
@@ -332,18 +336,20 @@ func TestIntegerArgumentVectorSourcesAndMasks(t *testing.T) {
 		{NewFunctionTestInput(types.T_float64.ToType(), []float64{math.Inf(1), 1.5, math.NaN()}, []bool{true, false, true}), []int64{0, 2, 0}, []bool{true, false, true}},
 		{NewFunctionTestInput(types.T_varchar.ToType(), []string{"18446744073709551616", "2.5", "9223372036854775808"}, []bool{true, false, true}), []int64{0, 2, 0}, []bool{true, false, true}},
 	} {
-		test := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), false, tc.want, tc.nulls), NewIntegerArgumentCast)
-		ok, info := test.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, NewIntegerArgumentCast,
+			NewFunctionTestResult(types.T_int64.ToType(), false, tc.want, tc.nulls),
+			tc.input,
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+		)
 	}
 	large, err := types.ParseDecimal256("10000000000000000000000000000000000000000000000000000000000000000000000", 76, 0)
 	require.NoError(t, err)
-	test := NewFunctionTestCase(proc, []FunctionTestInput{
-		NewFunctionTestInput(types.New(types.T_decimal256, 76, 0), []types.Decimal256{large, {B0_63: 2}}, []bool{true, false}),
+	checkFunction(t, proc, NewIntegerArgumentCast,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 2}, []bool{true, false}),
+		NewFunctionTestInput(types.New(types.T_decimal256, 76, 0),
+			[]types.Decimal256{large, {B0_63: 2}}, []bool{true, false}),
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 2}, []bool{true, false}), NewIntegerArgumentCast)
-	ok, info := test.RunAndFree()
-	require.True(t, ok, info)
+	)
 	value, err := decimal256IntegerArgument(large, 0)
 	require.NoError(t, err)
 	require.True(t, value.overflow)
@@ -453,12 +459,12 @@ func TestIntegerArgumentTextWarnings(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			session := &numericWarningSession{}
 			proc.Session = session
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"3x", "2.9", "2e1", "bad", " 3 ", "bad"}, []bool{false, false, false, false, false, true}),
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(tc.target, false, tc.want, []bool{false, false, false, false, false, true}),
+				NewFunctionTestInput(types.T_varchar.ToType(),
+					[]string{"3x", "2.9", "2e1", "bad", " 3 ", "bad"}, []bool{false, false, false, false, false, true}),
 				NewFunctionTestInput(tc.target, tc.empty, nil),
-			}, NewFunctionTestResult(tc.target, false, tc.want, []bool{false, false, false, false, false, true}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			)
 			require.Equal(t, []numericWarning{
 				{code: moerr.ER_TRUNCATED_WRONG_VALUE, msg: "Truncated incorrect INTEGER value: '3x'"},
 				{code: moerr.ER_TRUNCATED_WRONG_VALUE, msg: "Truncated incorrect INTEGER value: '2.9'"},
@@ -503,11 +509,10 @@ func TestIntegerArgumentTextWarningControls(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	session := &numericWarningSession{}
 	proc.Session = session
-	fc := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, NewTemporalIntegerArgumentCast,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, nil),
 		NewFunctionTestConstInput(types.T_text.ToType(), []string{"3x"}, nil),
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, nil), NewTemporalIntegerArgumentCast)
-	ok, info := fc.RunAndFree()
-	require.True(t, ok, info)
+	)
 	require.Equal(t, []numericWarning{{code: moerr.ER_TRUNCATED_WRONG_VALUE, msg: "Truncated incorrect INTEGER value: '3x'"}}, session.warnings)
 }

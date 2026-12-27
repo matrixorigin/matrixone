@@ -4230,17 +4230,9 @@ func normalizeLegacyTextCollationForCreateLike(tableDef *plan.TableDef) *plan.Ta
 
 func makeClusterTableAttributeDefault(colType plan.Type) *plan.Default {
 	return &plan.Default{
-		Expr: &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Value: &plan.Literal_U32Val{U32Val: catalog.System_Account},
-				},
-			},
-			Typ: plan.Type{
-				Id:          colType.Id,
-				NotNullable: true,
-			},
-		},
+		Expr: plan.NewLiteralExpr(plan.Type{Id: colType.Id, NotNullable: true}, &Const{
+			Value: &plan.Literal_U32Val{U32Val: catalog.System_Account},
+		}),
 		NullAbility: false,
 	}
 }
@@ -6358,7 +6350,13 @@ func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.In
 			// (BuildSecondaryIndexDefs). Any KeyType registered with the
 			// plugin registry is supported; anything else is rejected.
 			if p, ok := indexplugin.Get(indexInfo.KeyType.ToString()); ok {
-				indexDef, tableDef, err = p.Plan().BuildSecondaryIndexDefs(ctx, indexInfo, colMap, existedIndexes, pkeyName)
+				// CREATE TABLE builds indexes in this loop. ALTER and CREATE INDEX
+				// supply the current table's indexes separately.
+				priorIndexes := existedIndexes
+				if priorIndexes == nil {
+					priorIndexes = createTable.TableDef.Indexes
+				}
+				indexDef, tableDef, err = p.Plan().BuildSecondaryIndexDefs(ctx, indexInfo, colMap, priorIndexes, pkeyName)
 			} else {
 				return moerr.NewInvalidInputNoCtxf("unsupported index type: %s", indexInfo.KeyType.ToString())
 			}

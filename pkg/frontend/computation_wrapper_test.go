@@ -307,12 +307,16 @@ func newPreparedExecuteEnvForSQLWithCompilerContext(
 	stmtID uint32,
 	sql string,
 	compilerContext plan2.CompilerContext,
+	beforePrepare ...func(context.Context, *Session),
 ) (*Session, *PrepareStmt, *TxnComputationWrapper, *ExecCtx) {
 	ctx := statistic.ContextWithStatsInfo(context.Background(), statistic.NewStatsInfo())
 	ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
 
 	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	for _, setup := range beforePrepare {
+		setup(ctx, ses)
+	}
 	proc := ses.GetProc()
 	require.NotNil(t, proc)
 	proc.Base.SessionInfo.StorageEngine = &disttae.Engine{}
@@ -324,8 +328,6 @@ func newPreparedExecuteEnvForSQLWithCompilerContext(
 	preparePlan, err := buildPlan(ctx, nil, compilerContext, prepareString)
 	require.NoError(t, err)
 
-	fixedIntegerParamPositions, hasPaginationParams, hasLagLeadParams :=
-		preparedFixedIntegerParamPositions(preparePlan.GetDcl().GetPrepare().Plan)
 	prepareStmt := &PrepareStmt{
 		Name:                       stmtName,
 		Sql:                        prepareString.Sql,
@@ -345,12 +347,10 @@ func newPreparedExecuteEnvForSQLWithCompilerContext(
 			preparePlan.GetDcl().GetPrepare().Plan),
 		jsonMemberOfParamPositions: plan2.PreparedJSONMemberOfParamPositions(
 			preparePlan.GetDcl().GetPrepare().Plan),
-		fixedIntegerParamPositions: fixedIntegerParamPositions,
 		bitCountOverloadParamPositions: plan2.PreparedPlanBitCountFallbackParamPositions(
 			preparePlan.GetDcl().GetPrepare().Plan),
-		hasPaginationParams: hasPaginationParams,
-		hasLagLeadParams:    hasLagLeadParams,
 	}
+	prepareStmt.refreshOffsetMetadata(preparePlan.GetDcl().GetPrepare().Plan)
 	prepareStmt.refreshGenerateSeriesParamMetadata(preparePlan.GetDcl().GetPrepare().Plan)
 	require.NoError(t, ses.SetPrepareStmt(ctx, stmtName, prepareStmt))
 
@@ -1650,14 +1650,14 @@ func TestInitExecuteStmtParamDirectResultSpecializationUsesBoundedCache(t *testi
 	runtimeCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(runtimeCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
 	install("-43", defines.MYSQL_TYPE_LONGLONG, false)
 	retComp, reusedPlan, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
 	require.NoError(t, err)
 	require.Same(t, runtimeCompile, retComp)
 	require.Same(t, runtimePlan, reusedPlan)
 	require.Len(t, metadataTypes, 1, "an admitted generation must reuse its result metadata")
-	require.Equal(t, prepareStmt.runtimeColDefData, execCtx.prepareColDef)
+	require.Equal(t, prepareStmt.runtime.colDefData, execCtx.prepareColDef)
 	freshColumns := getPreparedResultColumnsForWithGroupConcatMaxLen(prepareStmt.PrepareStmt, reusedPlan, false, prepareStmt.groupConcatMaxLenFloor)
 	freshMetadata, metadataErr := protocol.MakeColumnDefData(execCtx.reqCtx, freshColumns, directIntegerResultLengths(prepareStmt.PrepareStmt, freshColumns)...)
 	require.NoError(t, metadataErr)
@@ -1680,13 +1680,13 @@ func TestInitExecuteStmtParamDirectResultSpecializationUsesBoundedCache(t *testi
 	writer.makeColumnDefDataFunc = func(context.Context, []*plan.ColDef) ([][]byte, error) {
 		return nil, assert.AnError
 	}
-	oldMetadata := prepareStmt.runtimeColDefData
+	oldMetadata := prepareStmt.runtime.colDefData
 	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
 	require.ErrorIs(t, err, assert.AnError)
-	require.Same(t, runtimePlan, prepareStmt.runtimePlan)
-	require.Same(t, runtimeCompile, prepareStmt.runtimeCompile)
-	require.Equal(t, oldMetadata, prepareStmt.runtimeColDefData)
-	require.Nil(t, cw.runtimeCacheColDefData)
+	require.Same(t, runtimePlan, prepareStmt.runtime.plan)
+	require.Same(t, runtimeCompile, prepareStmt.runtime.compile)
+	require.Equal(t, oldMetadata, prepareStmt.runtime.colDefData)
+	require.Nil(t, cw.pendingRuntime.colDefData)
 	cw.discardRuntimeCacheCandidate()
 	writer.makeColumnDefDataFunc = metadataFactory
 	install(decimalText, defines.MYSQL_TYPE_NEWDECIMAL, false)
@@ -1699,13 +1699,13 @@ func TestInitExecuteStmtParamDirectResultSpecializationUsesBoundedCache(t *testi
 	require.Equal(t, int32(29), decimalType.Width)
 	require.Equal(t, int32(9), decimalType.Scale)
 	require.Equal(t, decimalType, metadataTypes[len(metadataTypes)-1])
-	require.Same(t, runtimeCompile, prepareStmt.runtimeCompile,
+	require.Same(t, runtimeCompile, prepareStmt.runtime.compile,
 		"a category miss must retain the preceding live cache until compile succeeds")
 
 	decimalCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(decimalCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(decimalCompile, nil))
 
 	// NULL gets its own bound domain and must not execute the preceding DECIMAL plan.
 	install("", defines.MYSQL_TYPE_NULL, true)
@@ -1716,7 +1716,7 @@ func TestInitExecuteStmtParamDirectResultSpecializationUsesBoundedCache(t *testi
 	require.Equal(t, int32(types.T_text), resultExpr(nullPlan).Typ.Id,
 		"a visible NULL needs a concrete transport column")
 	require.Equal(t, ordinaryColDef, prepareStmt.ColDefData)
-	require.Same(t, decimalCompile, prepareStmt.runtimeCompile,
+	require.Same(t, decimalCompile, prepareStmt.runtime.compile,
 		"an untyped NULL execution may leave the bounded numeric cache dormant")
 }
 
@@ -1794,13 +1794,13 @@ func TestPreparedInetNtoaReusesDecimalRuntimePlan(t *testing.T) {
 	require.Nil(t, firstCompile)
 	require.NotSame(t, preparePlan, firstPlan)
 	require.Equal(t, "0.0.0.3", evaluate(firstPlan))
-	require.Same(t, firstPlan, cw.runtimeCachePlan)
+	require.Same(t, firstPlan, cw.pendingRuntime.plan)
 
 	runtimeCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(runtimeCompile))
-	require.Same(t, firstPlan, prepareStmt.runtimePlan)
+	require.True(t, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
+	require.Same(t, firstPlan, prepareStmt.runtime.plan)
 
 	retComp, reusedPlan := execute("3.5")
 	require.Same(t, runtimeCompile, retComp)
@@ -2086,15 +2086,15 @@ func TestInitExecuteStmtParamValidatesCachedLagLeadOffsets(t *testing.T) {
 				moErr, ok := err.(*moerr.Error)
 				require.True(t, ok)
 				require.Equal(t, moerr.ER_WRONG_ARGUMENTS, moErr.MySQLCode())
-				require.Nil(t, cw.runtimeCachePlan)
-				require.Nil(t, prepareStmt.runtimePlan)
+				require.Nil(t, cw.pendingRuntime.plan)
+				require.Nil(t, prepareStmt.runtime.plan)
 				return
 			}
 
 			require.NoError(t, err)
 			require.Nil(t, retComp)
 			sentinel := compile.NewCompile("", "", prepareStmt.Sql, "", "", nil, cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-			require.True(t, cw.installRuntimeCacheCandidate(sentinel))
+			require.True(t, cw.completeRuntimeCacheCandidate(sentinel, nil))
 			repeated, _, _, _, _, repeatErr := initExecuteStmtParam(execCtx, ses, cw, execPlan, prepareStmt.Name)
 			require.NoError(t, repeatErr)
 			require.Same(t, sentinel, repeated)
@@ -3043,15 +3043,15 @@ func TestInitExecuteStmtParamSpecializesSQLExecuteCommonTypePlan(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, paramValue.IsBinaryProtocol)
 	require.True(t, paramValue.EnableNumericPrefix)
-	require.Nil(t, prepareStmt.runtimePlan, "candidate plan must remain outside the live cache")
-	require.Empty(t, prepareStmt.runtimeSpecializationKey)
-	require.Nil(t, cw.runtimeCachePlan, "numeric prefix metadata depends on the current spelling")
+	require.Nil(t, prepareStmt.runtime.plan, "candidate plan must remain outside the live cache")
+	require.Empty(t, prepareStmt.runtime.key)
+	require.Nil(t, cw.pendingRuntime.plan, "numeric prefix metadata depends on the current spelling")
 	require.NoError(t, ses.SetUserDefinedVar("numeric_text", "12.50tail", ""))
 	retComp, secondRuntimePlan, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, execPlan, "")
 	require.NoError(t, err)
 	require.Nil(t, retComp)
 	require.NotSame(t, runtimePlan, secondRuntimePlan)
-	require.Nil(t, cw.runtimeCachePlan)
+	require.Nil(t, cw.pendingRuntime.plan)
 
 	projectNode := secondRuntimePlan.GetQuery().Nodes[secondRuntimePlan.GetQuery().Steps[len(secondRuntimePlan.GetQuery().Steps)-1]]
 	project := projectNode.ProjectList[0]
@@ -3111,16 +3111,16 @@ func TestBinaryDecimalIntegerConsumerSpecializesAndReusesSemanticCategory(t *tes
 	require.NoError(t, err)
 	require.Nil(t, retComp)
 	require.NotSame(t, manualPlan, firstPlan)
-	require.Empty(t, prepareStmt.runtimeSpecializationKey)
-	require.Nil(t, prepareStmt.runtimeColDefData)
-	require.Nil(t, prepareStmt.runtimePlan)
-	require.Same(t, firstPlan, cw.runtimeCachePlan)
+	require.Empty(t, prepareStmt.runtime.key)
+	require.Nil(t, prepareStmt.runtime.colDefData)
+	require.Nil(t, prepareStmt.runtime.plan)
+	require.Same(t, firstPlan, cw.pendingRuntime.plan)
 	require.NotNil(t, cw.paramVals)
 
 	sentinel := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(sentinel))
+	require.True(t, cw.completeRuntimeCacheCandidate(sentinel, nil))
 	cw.proc.SetPrepareParams(nil)
 	secondParams := install("8.0")
 	firstParams.Free(cw.proc.Mp())
@@ -3130,7 +3130,7 @@ func TestBinaryDecimalIntegerConsumerSpecializesAndReusesSemanticCategory(t *tes
 	require.Same(t, firstPlan, secondPlan)
 	require.Same(t, secondParams, cw.proc.GetPrepareParams())
 
-	oldKey := prepareStmt.runtimeSpecializationKey
+	oldKey := prepareStmt.runtime.key
 	cw.proc.SetPrepareParams(nil)
 	thirdParams := install("99.0")
 	secondParams.Free(cw.proc.Mp())
@@ -3138,12 +3138,12 @@ func TestBinaryDecimalIntegerConsumerSpecializesAndReusesSemanticCategory(t *tes
 	require.NoError(t, err)
 	require.Nil(t, retComp)
 	require.NotSame(t, firstPlan, thirdPlan)
-	require.Equal(t, oldKey, prepareStmt.runtimeSpecializationKey,
+	require.Equal(t, oldKey, prepareStmt.runtime.key,
 		"a category miss must retain the preceding live key until compile succeeds")
-	require.Same(t, firstPlan, prepareStmt.runtimePlan)
-	require.Same(t, sentinel, prepareStmt.runtimeCompile)
-	require.NotEqual(t, oldKey, cw.runtimeCacheKey)
-	require.Same(t, thirdPlan, cw.runtimeCachePlan)
+	require.Same(t, firstPlan, prepareStmt.runtime.plan)
+	require.Same(t, sentinel, prepareStmt.runtime.compile)
+	require.NotEqual(t, oldKey, cw.pendingRuntime.key)
+	require.Same(t, thirdPlan, cw.pendingRuntime.plan)
 
 	replacement := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
@@ -3152,9 +3152,9 @@ func TestBinaryDecimalIntegerConsumerSpecializesAndReusesSemanticCategory(t *tes
 	// Evicting the previous semantic-category compile must not clear the
 	// parameter vector borrowed by the execution that installs its replacement.
 	require.Same(t, thirdParams, cw.proc.GetPrepareParams())
-	require.Same(t, thirdPlan, prepareStmt.runtimePlan)
-	require.Same(t, replacement, prepareStmt.runtimeCompile)
-	require.NotEqual(t, oldKey, prepareStmt.runtimeSpecializationKey)
+	require.Same(t, thirdPlan, prepareStmt.runtime.plan)
+	require.Same(t, replacement, prepareStmt.runtime.compile)
+	require.NotEqual(t, oldKey, prepareStmt.runtime.key)
 
 	cw.proc.SetPrepareParams(nil)
 	prepareStmt.clearRuntimeSpecializationCache()
@@ -3192,12 +3192,12 @@ func TestPreparedNumericOverloadSpecializationReusesRuntimeCategory(t *testing.T
 	require.NoError(t, err)
 	require.Nil(t, retComp)
 	require.NotSame(t, preparePlan, firstPlan)
-	require.Same(t, firstPlan, cw.runtimeCachePlan)
+	require.Same(t, firstPlan, cw.pendingRuntime.plan)
 
 	runtimeCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(runtimeCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
 
 	cw.proc.SetPrepareParams(nil)
 	secondParams := install("-7", defines.MYSQL_TYPE_LONGLONG)
@@ -3317,6 +3317,70 @@ func TestPreparedBitCountPreservesRepreparedNumericProtocolType(t *testing.T) {
 		"the later value must not retain the first DECIMAL(3,1) envelope")
 	cw.proc.SetPrepareParams(nil)
 	expandedDecimalParams.Free(cw.proc.Mp())
+}
+
+func TestPreparedBitCountHistoryRebuildFailure(t *testing.T) {
+	ses, prepared, cw, ec := newPreparedExecuteEnvForSQL(t, 36300, "select bit_count(?)")
+	prepared.proc = cw.proc
+	defer ses.Close()
+	defer cw.proc.SetPrepareParams(nil)
+	prepared.params = vector.NewVec(types.T_text.ToType(), cw.proc.Mp())
+	prepared.paramsMP = cw.proc.Mp()
+	require.NoError(t, vector.AppendBytes(prepared.params, []byte("64"), false, cw.proc.Mp()))
+	bind := func(typ defines.MysqlType) (*plan.Plan, error) {
+		cw.discardRuntimeCacheCandidate()
+		prepared.ParamTypes = []byte{byte(typ), 0}
+		_, p, stmt, _, owned, err := initExecuteStmtParam(ec, ses, cw, nil, prepared.Name)
+		if owned && stmt != nil {
+			stmt.Free()
+		}
+		return p, err
+	}
+	check := func(typ defines.MysqlType, want uint64) {
+		t.Helper()
+		p, err := bind(typ)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		value, free, err := colexec.GetReadonlyResultFromExpression(cw.proc, q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0], []*batch.Batch{batch.EmptyForConstFoldBatch})
+		require.NoError(t, err)
+		defer free()
+		require.Equal(t, want, vector.GetFixedAtNoTypeCheck[uint64](value, 0))
+	}
+	check(defines.MYSQL_TYPE_VAR_STRING, 7)
+	// Let the new template install, then reject the numeric specialization.
+	// Its type must not leak into the following text execution.
+	writer := ec.resper.MysqlRrWr().(*testMysqlWriter)
+	prior := prepared.PreparePlan
+	prepared.needsRebuild = true
+	writer.makeColumnDefDataFunc = func(context.Context, []*plan.ColDef) ([][]byte, error) {
+		if prepared.PreparePlan != prior {
+			return nil, errors.New("specialization metadata rejected")
+		}
+		return nil, nil
+	}
+	_, err := bind(defines.MYSQL_TYPE_TINY)
+	writer.makeColumnDefDataFunc = nil
+	require.ErrorContains(t, err, "specialization metadata rejected")
+	require.True(t, prepared.needsRebuild)
+	check(defines.MYSQL_TYPE_VAR_STRING, 7)
+	check(defines.MYSQL_TYPE_TINY, 1)
+	ses.advanceDDLVersion()
+	check(defines.MYSQL_TYPE_BLOB, 1)
+	prepared.NativeMode = !prepared.NativeMode
+	check(defines.MYSQL_TYPE_BLOB, 7)
+}
+
+func TestPreparedBitCountMarkerReplacement(t *testing.T) {
+	integer, decimal := types.T_int64.ToType(), types.T_decimal256.ToType()
+	prepared := &PrepareStmt{
+		bitCountOverloadParamPositions: []int32{0, 2},
+		bitCountNumericParamTypes:      []types.Type{integer, {}, decimal},
+	}
+	prepared.refreshBitCountMarkers([]int32{1, 2}, false)
+	prepared.refreshBitCountMarkers([]int32{0, 2}, false)
+	require.Equal(t, []types.Type{{}, {}, decimal}, prepared.bitCountNumericParamTypes)
+	prepared.refreshBitCountMarkers([]int32{0, 2}, true)
+	require.Empty(t, prepared.bitCountNumericParamTypes)
 }
 
 func TestPreparedBitCountNumericRuntimeTypesArePerPosition(t *testing.T) {
@@ -3576,7 +3640,7 @@ func TestPreparedExplicitDoubleAbsReusesBoundCompile(t *testing.T) {
 			require.Nil(t, comp)
 			require.NotSame(t, priorPlan, p)
 			next := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-			require.True(t, cw.installRuntimeCacheCandidate(next))
+			require.True(t, cw.completeRuntimeCacheCandidate(next, nil))
 			cw.releaseRuntimeCacheRetiredCompiles()
 			priorPlan, priorCompile = p, next
 		}
@@ -3624,11 +3688,11 @@ func TestPreparedDiagnosticFreeFilterReusesPlan(t *testing.T) {
 	install("7", defines.MYSQL_TYPE_LONGLONG)
 	_, selective := execute()
 	require.NotSame(t, conservative, selective)
-	require.Same(t, selective, cw.runtimeCachePlan)
+	require.Same(t, selective, cw.pendingRuntime.plan)
 	cachedCompile := compile.NewCompile("", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.Nil(t, prepareStmt.runtimePlan, "logical build cannot publish before physical compile succeeds")
-	require.True(t, cw.installRuntimeCacheCandidate(cachedCompile))
+	require.Nil(t, prepareStmt.runtime.plan, "logical build cannot publish before physical compile succeeds")
+	require.True(t, cw.completeRuntimeCacheCandidate(cachedCompile, nil))
 	install("8", defines.MYSQL_TYPE_LONGLONG)
 	comp, p := execute()
 	require.Same(t, cachedCompile, comp)
@@ -3692,13 +3756,13 @@ func TestPreparedArithmeticDMLReusesStableRuntimeCategory(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, retComp)
 	require.NotSame(t, preparePlan, runtimePlan)
-	require.Same(t, runtimePlan, cw.runtimeCachePlan,
+	require.Same(t, runtimePlan, cw.pendingRuntime.plan,
 		"the first stable runtime category must stage one reusable plan")
 
 	runtimeCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(runtimeCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
 	positions := make(map[int32]struct{})
 	require.NoError(t, plan.VisitExpressionsInOwner(runtimePlan, func(expr *plan.Expr) error {
 		return plan.VisitExprTree(expr, func(candidate *plan.Expr) error {
@@ -3737,13 +3801,13 @@ func TestPreparedArithmeticDMLReusesStableRuntimeCategory(t *testing.T) {
 	require.Nil(t, retComp)
 	require.NotSame(t, runtimePlan, floatPlan,
 		"a runtime-domain switch must not reuse the integer plan")
-	require.Same(t, floatPlan, cw.runtimeCachePlan)
-	require.Same(t, runtimeCompile, prepareStmt.runtimeCompile,
+	require.Same(t, floatPlan, cw.pendingRuntime.plan)
+	require.Same(t, runtimeCompile, prepareStmt.runtime.compile,
 		"the old category remains live until the replacement compile succeeds")
 	floatCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(floatCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(floatCompile, nil))
 
 	install(
 		[]string{"4", "8"},
@@ -3756,12 +3820,12 @@ func TestPreparedArithmeticDMLReusesStableRuntimeCategory(t *testing.T) {
 	require.Nil(t, retComp)
 	require.NotSame(t, floatPlan, integerPlan,
 		"the bounded cache must miss when execution returns to the integer domain")
-	require.Same(t, integerPlan, cw.runtimeCachePlan)
-	require.Same(t, floatCompile, prepareStmt.runtimeCompile)
+	require.Same(t, integerPlan, cw.pendingRuntime.plan)
+	require.Same(t, floatCompile, prepareStmt.runtime.compile)
 	integerCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(integerCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(integerCompile, nil))
 
 	install(
 		[]string{"", "8"},
@@ -3773,9 +3837,9 @@ func TestPreparedArithmeticDMLReusesStableRuntimeCategory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotSame(t, integerCompile, retComp,
 		"NULL must not reuse the integer compile")
-	require.Same(t, integerCompile, prepareStmt.runtimeCompile,
+	require.Same(t, integerCompile, prepareStmt.runtime.compile,
 		"binding a new category must not evict the last valid category before compile")
-	require.NotNil(t, cw.runtimeCachePlan)
+	require.NotNil(t, cw.pendingRuntime.plan)
 }
 
 func TestPreparedSignedNarrowingCacheGuard(t *testing.T) {
@@ -3839,10 +3903,10 @@ func TestPreparedSignedNarrowingCacheGuard(t *testing.T) {
 			bind(tc.values, -1, -1)
 			comp, narrowPlan := execute()
 			require.Nil(t, comp)
-			require.Same(t, narrowPlan, cw.runtimeCachePlan,
+			require.Same(t, narrowPlan, cw.pendingRuntime.plan,
 				"a proven key domain must remain cacheable, not replan each value")
 			guards := make(map[int32]bool)
-			for _, candidate := range cw.runtimeCacheDiagnostics {
+			for _, candidate := range cw.pendingRuntime.diagnostics {
 				fn := candidate.GetF()
 				if fn == nil || len(fn.Args) != 2 || candidate.Typ.Id != int32(types.T_int32) {
 					continue
@@ -3875,14 +3939,14 @@ func TestPreparedSignedNarrowingCacheGuard(t *testing.T) {
 					cached.Release()
 				}
 			})
-			installed = cw.installRuntimeCacheCandidate(cached)
+			installed = cw.completeRuntimeCacheCandidate(cached, nil)
 			require.True(t, installed)
 			assertReused := func() {
 				t.Helper()
 				gotCompile, gotPlan := execute()
 				require.Same(t, cached, gotCompile)
 				require.Same(t, narrowPlan, gotPlan)
-				require.Nil(t, cw.runtimeCacheTarget)
+				require.Nil(t, cw.pendingRuntime.owner)
 			}
 			for _, pos := range tc.keys {
 				// Planner tests own the limits. Here every ordinal must observe
@@ -3898,9 +3962,9 @@ func TestPreparedSignedNarrowingCacheGuard(t *testing.T) {
 				gotCompile, fallback := execute()
 				require.Nil(t, gotCompile, "out-of-domain keys cannot reuse a narrow compile")
 				require.NotSame(t, narrowPlan, fallback)
-				require.Nil(t, cw.runtimeCacheTarget, "a value-dependent fallback must not replace the good cache")
-				require.Same(t, narrowPlan, prepared.runtimePlan)
-				require.Same(t, cached, prepared.runtimeCompile)
+				require.Nil(t, cw.pendingRuntime.owner, "a value-dependent fallback must not replace the good cache")
+				require.Same(t, narrowPlan, prepared.runtime.plan)
+				require.Same(t, cached, prepared.runtime.compile)
 				bind(tc.values, -1, -1)
 				assertReused()
 			}
@@ -3916,7 +3980,7 @@ func TestPreparedSignedNarrowingCacheGuard(t *testing.T) {
 				gotCompile, other := execute()
 				require.Nil(t, gotCompile, "signedness changes the semantic cache category")
 				require.NotSame(t, narrowPlan, other)
-				require.Same(t, narrowPlan, prepared.runtimePlan)
+				require.Same(t, narrowPlan, prepared.runtime.plan)
 				bind(tc.values, -1, -1)
 				assertReused()
 			}
@@ -3929,9 +3993,9 @@ func TestPreparedSignedNarrowingCacheGuard(t *testing.T) {
 				gotCompile, fallback := execute()
 				require.Nil(t, gotCompile, "negative overflow cannot reuse a narrow compile")
 				require.NotSame(t, narrowPlan, fallback)
-				require.Nil(t, cw.runtimeCacheTarget, "a value-dependent fallback must not replace the good cache")
-				require.Same(t, narrowPlan, prepared.runtimePlan)
-				require.Same(t, cached, prepared.runtimeCompile)
+				require.Nil(t, cw.pendingRuntime.owner, "a value-dependent fallback must not replace the good cache")
+				require.Same(t, narrowPlan, prepared.runtime.plan)
+				require.Same(t, cached, prepared.runtime.compile)
 				bind(tc.values, -1, -1)
 				assertReused()
 
@@ -3946,7 +4010,7 @@ func TestPreparedSignedNarrowingCacheGuard(t *testing.T) {
 					gotCompile, other := execute()
 					require.Nil(t, gotCompile)
 					require.NotSame(t, narrowPlan, other)
-					require.Same(t, narrowPlan, prepared.runtimePlan)
+					require.Same(t, narrowPlan, prepared.runtime.plan)
 					bind(tc.values, -1, -1)
 					assertReused()
 				}
@@ -4034,8 +4098,8 @@ func TestPreparedDecimalIntegerConsumerCacheGuard(t *testing.T) {
 			}
 			bind(values, -1)
 			_, nativePlan := execute()
-			require.Same(t, nativePlan, cw.runtimeCachePlan)
-			require.NotEmpty(t, cw.runtimeCacheDiagnostics)
+			require.Same(t, nativePlan, cw.pendingRuntime.plan)
+			require.NotEmpty(t, cw.pendingRuntime.diagnostics)
 			cached := compile.NewCompile("", "", prepared.Sql, "", "", nil,
 				cw.proc, prepared.PrepareStmt, false, nil, time.Now())
 			installed := false
@@ -4045,7 +4109,7 @@ func TestPreparedDecimalIntegerConsumerCacheGuard(t *testing.T) {
 					cached.Release()
 				}
 			})
-			installed = cw.installRuntimeCacheCandidate(cached)
+			installed = cw.completeRuntimeCacheCandidate(cached, nil)
 			require.True(t, installed)
 			for pos := range values {
 				for _, value := range []string{"9", "10000000000", "-10000000000", "7"} {
@@ -4059,15 +4123,15 @@ func TestPreparedDecimalIntegerConsumerCacheGuard(t *testing.T) {
 					} else {
 						require.Nil(t, comp)
 						require.NotSame(t, nativePlan, p)
-						require.Nil(t, cw.runtimeCacheTarget, "wide values must not replace an admitted domain")
+						require.Nil(t, cw.pendingRuntime.owner, "wide values must not replace an admitted domain")
 					}
-					require.Same(t, cached, prepared.runtimeCompile)
-					require.Same(t, nativePlan, prepared.runtimePlan)
+					require.Same(t, cached, prepared.runtime.compile)
+					require.Same(t, nativePlan, prepared.runtime.plan)
 				}
 				bind(values, pos)
 				comp, _ := execute()
 				require.Nil(t, comp, "NULL is a different source category")
-				require.Same(t, nativePlan, prepared.runtimePlan)
+				require.Same(t, nativePlan, prepared.runtime.plan)
 				bind(values, -1)
 				comp, p := execute()
 				require.Same(t, cached, comp)
@@ -4104,13 +4168,13 @@ func BenchmarkInitExecuteStmtParamRepeatedTPCCArithmeticUpdate(b *testing.B) {
 	if owned && stmt != nil {
 		stmt.Free()
 	}
-	cacheCandidate := cw.runtimeCachePlan != nil
+	cacheCandidate := cw.pendingRuntime.plan != nil
 	var runtimeCompile *compile.Compile
 	if cacheCandidate {
 		runtimeCompile = compile.NewCompile(
 			"", "", prepareStmt.Sql, "", "", nil,
 			cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-		require.True(b, cw.installRuntimeCacheCandidate(runtimeCompile))
+		require.True(b, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
 	}
 
 	b.ReportAllocs()
@@ -4185,7 +4249,7 @@ func BenchmarkPreparedNarrowingCacheAdmission(b *testing.B) {
 					cached.Release()
 				}
 			})
-			installed = cw.installRuntimeCacheCandidate(cached)
+			installed = cw.completeRuntimeCacheCandidate(cached, nil)
 			require.True(b, installed)
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -4195,7 +4259,7 @@ func BenchmarkPreparedNarrowingCacheAdmission(b *testing.B) {
 					b.Fatal("same-domain execution did not reuse its cached plan")
 				}
 			}
-			b.ReportMetric(float64(len(prepared.runtimeDiagnosticCandidates)), "guards")
+			b.ReportMetric(float64(len(prepared.runtime.diagnostics)), "guards")
 		})
 	}
 }
@@ -4267,11 +4331,11 @@ func TestPreparedIntegerAssignmentReusesBoundCompile(t *testing.T) {
 				require.Equal(t, wantTransport, cw.proc.GetPrepareParams().GetStringAt(0))
 				require.NotSame(t, preparePlan, currentPlan)
 				if comp == nil {
-					require.Same(t, currentPlan, cw.runtimeCachePlan)
+					require.Same(t, currentPlan, cw.pendingRuntime.plan)
 					comp = compile.NewCompile(
 						"", "", prepareStmt.Sql, "", "", nil,
 						cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-					require.True(t, cw.installRuntimeCacheCandidate(comp))
+					require.True(t, cw.completeRuntimeCacheCandidate(comp, nil))
 				}
 				repeated, repeatedPlan, stmt, _, owned, err := initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cw, nil, prepareStmt.Name, optimizer.CurrentContext().Resolve, &preparedTestCompiler{CompilerContext: optimizer.CurrentContext(), proc: cw.proc})
 				if owned && stmt != nil {
@@ -4317,11 +4381,11 @@ func BenchmarkInitExecuteStmtParamRepeatedIntegerAssignment(b *testing.B) {
 				stmt.Free()
 			}
 			cachedCompile := prepareStmt.compiles.first
-			if cw.runtimeCachePlan != nil {
+			if cw.pendingRuntime.plan != nil {
 				cachedCompile = compile.NewCompile(
 					"", "", prepareStmt.Sql, "", "", nil,
 					cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-				require.True(b, cw.installRuntimeCacheCandidate(cachedCompile))
+				require.True(b, cw.completeRuntimeCacheCandidate(cachedCompile, nil))
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -4357,11 +4421,16 @@ func BenchmarkInitExecuteStmtParamRepeatedNonConsumerDecimal(b *testing.B) {
 		stmt.Free()
 	}
 	cachedCompile := compile.NewCompile("", "", prepareStmt.Sql, "", "", nil, cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(b, cw.installRuntimeCacheCandidate(cachedCompile))
+	require.True(b, cw.completeRuntimeCacheCandidate(cachedCompile, nil))
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
+		// Each COM_STMT_EXECUTE supplies the original scale. Binding replaces
+		// the transport spelling with its canonical value ("9").
+		if err := vector.SetStringAt(prepareStmt.params, 0, "9.0", cw.proc.Mp()); err != nil {
+			b.Fatal(err)
+		}
 		_, currentPlan, currentStmt, _, owned, err := initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cw, nil, prepareStmt.Name, optimizer.CurrentContext().Resolve, &preparedTestCompiler{CompilerContext: optimizer.CurrentContext(), proc: cw.proc})
 		if err != nil || currentPlan != preparePlan {
 			b.Fatalf("unexpected execution result: plan=%p want=%p err=%v",
@@ -4394,9 +4463,9 @@ func TestPreparedOrdinaryFloatRuntimeCacheReusesCompile(t *testing.T) {
 		return executionPlan, cached
 	}
 	first, _ := execute("-1.5")
-	require.Same(t, first, cw.runtimeCachePlan)
+	require.Same(t, first, cw.pendingRuntime.plan)
 	cached := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(cached))
+	require.True(t, cw.completeRuntimeCacheCandidate(cached, nil))
 	second, reused := execute("-2.5")
 	require.Same(t, first, second)
 	require.Same(t, cached, reused)
@@ -4461,11 +4530,11 @@ func TestCOMStmtCharRuntimeCacheReusesTextSourceAcrossSignedness(t *testing.T) {
 
 			install(scenario.first)
 			firstPlan, firstValue := execute()
-			require.Same(t, firstPlan, cw.runtimeCachePlan)
+			require.Same(t, firstPlan, cw.pendingRuntime.plan)
 			cachedCompile := compile.NewCompile(
 				"", "", prepareStmt.Sql, "", "", nil,
 				cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-			require.True(t, cw.installRuntimeCacheCandidate(cachedCompile))
+			require.True(t, cw.completeRuntimeCacheCandidate(cachedCompile, nil))
 
 			install(scenario.second)
 			secondPlan, freshValue := execute()
@@ -4473,7 +4542,7 @@ func TestCOMStmtCharRuntimeCacheReusesTextSourceAcrossSignedness(t *testing.T) {
 				"the binary string source domain reuses one value-independent plan")
 			require.NotEqual(t, firstValue, freshValue,
 				"cached CHAR must consume this execution's source bytes")
-			require.Nil(t, cw.runtimeCachePlan)
+			require.Nil(t, cw.pendingRuntime.plan)
 
 			install(scenario.second)
 			retComp, cachedPlan, _, _, _, err := initExecuteStmtParam(
@@ -4481,7 +4550,7 @@ func TestCOMStmtCharRuntimeCacheReusesTextSourceAcrossSignedness(t *testing.T) {
 			require.NoError(t, err)
 			require.Same(t, cachedCompile, retComp)
 			require.Same(t, secondPlan, cachedPlan)
-			require.Nil(t, cw.runtimeCachePlan)
+			require.Nil(t, cw.pendingRuntime.plan)
 			require.Equal(t, freshValue, evaluate(cachedPlan),
 				"repeated binding must use the same CHAR conversion domain")
 		})
@@ -4569,7 +4638,7 @@ func TestSQLSelectLimitChangeExpiresOnlyStaticPreparedSpecialization(t *testing.
 		if entry.physical {
 			entry.compile = newCompile(entry.stmt)
 		}
-		require.Nil(t, entry.stmt.installRuntimeSpecializationCache(entry.key, entry.plan, entry.compile, nil, nil, metadata))
+		require.Nil(t, entry.stmt.installRuntimeSpecializationCache(preparedSpecialization{key: entry.key, plan: entry.plan, colDefData: metadata}, entry.compile))
 	}
 	board := cw.proc.GetMessageBoard()
 	require.NotNil(t, board)
@@ -4586,10 +4655,10 @@ func TestSQLSelectLimitChangeExpiresOnlyStaticPreparedSpecialization(t *testing.
 			if expired && stmt == prepared {
 				key = ""
 			}
-			require.Equal(t, key, stmt.runtimeSpecializationKey, entry.key)
-			require.Same(t, entry.plan, stmt.runtimePlan, entry.key)
-			require.Same(t, entry.compile, stmt.runtimeCompile, entry.key)
-			require.Equal(t, metadata, stmt.runtimeColDefData, entry.key)
+			require.Equal(t, key, stmt.runtime.key, entry.key)
+			require.Same(t, entry.plan, stmt.runtime.plan, entry.key)
+			require.Same(t, entry.compile, stmt.runtime.compile, entry.key)
+			require.Equal(t, metadata, stmt.runtime.colDefData, entry.key)
 			require.False(t, stmt.needsRebuild || stmt.compileNeedsRebuild, entry.key)
 		}
 		require.Same(t, preparePlan, prepared.PreparePlan)
@@ -4606,14 +4675,14 @@ func TestSQLSelectLimitChangeExpiresOnlyStaticPreparedSpecialization(t *testing.
 
 	replacement := newCompile(prepared)
 	newPlan := newRuntimePlan(true)
-	cw.runtimeCacheTarget, cw.runtimeCacheKey, cw.runtimeCachePlan = prepared, "replacement", newPlan
+	cw.pendingRuntime = pendingSpecialization{owner: prepared, preparedSpecialization: preparedSpecialization{key: "replacement", plan: newPlan}}
 	require.True(t, cw.completeRuntimeCacheCandidate(replacement, nil))
 	stmt, err := ses.GetPrepareStmt(ctx, prepared.Name)
 	require.NoError(t, err)
 	require.Same(t, prepared, stmt)
-	require.Equal(t, "replacement", stmt.runtimeSpecializationKey)
-	require.Same(t, newPlan, stmt.runtimePlan)
-	require.Same(t, replacement, stmt.runtimeCompile)
+	require.Equal(t, "replacement", stmt.runtime.key)
+	require.Same(t, newPlan, stmt.runtime.plan)
+	require.Same(t, replacement, stmt.runtime.compile)
 	require.Len(t, cw.runtimeCacheRetiredCompiles, 1)
 	require.Same(t, entries[0].compile, cw.runtimeCacheRetiredCompiles[0].compile)
 }
@@ -4628,25 +4697,31 @@ func TestRuntimeSpecializationReplacementCommitsOnlyAfterCompileSuccess(t *testi
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
 	oldMetadata := [][]byte{[]byte("old column payload")}
 	oldDiagnostics := []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}}
-	prepareStmt.installRuntimeSpecializationCache("old", oldPlan, oldCompile, oldDiagnostics, nil, oldMetadata)
-	require.Nil(t, prepareStmt.installRuntimeSpecializationCache("old", oldPlan, oldCompile, oldDiagnostics, nil, oldMetadata),
-		"reinstalling the live compile must not retire it")
+	statsKey := optimizerStatsTableKey{tableID: 42}
+	specialization := func(key string, p *plan.Plan, version uint64, metadata [][]byte) preparedSpecialization {
+		return preparedSpecialization{key: key, plan: p, colDefData: metadata,
+			stats: planStatsDependencies{versions: map[optimizerStatsTableKey]uint64{statsKey: version}},
+		}
+	}
+	old := specialization("old", oldPlan, 1, oldMetadata)
+	old.diagnostics = oldDiagnostics
+	require.Nil(t, prepareStmt.installRuntimeSpecializationCache(old, oldCompile))
+	require.Nil(t, prepareStmt.installRuntimeSpecializationCache(old, oldCompile), "reinstalling the live compile must not retire it")
 
 	for _, compileErr := range []error{assert.AnError, context.Canceled} {
 		failedPlan := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT}}}
-		cw.runtimeCacheTarget = prepareStmt
-		cw.runtimeCacheKey = "failed"
-		cw.runtimeCachePlan = failedPlan
-		cw.runtimeCacheColDefData = [][]byte{[]byte("unpublished payload")}
+		cw.pendingRuntime = pendingSpecialization{owner: prepareStmt, preparedSpecialization: specialization("failed", failedPlan, 2, [][]byte{[]byte("unpublished payload")})}
 		require.False(t, cw.completeRuntimeCacheCandidate(nil, compileErr))
-		require.Equal(t, "old", prepareStmt.runtimeSpecializationKey)
-		require.Same(t, oldPlan, prepareStmt.runtimePlan)
-		require.Same(t, oldCompile, prepareStmt.runtimeCompile)
-		require.Same(t, oldDiagnostics[0], prepareStmt.runtimeDiagnosticCandidates[0])
-		require.Equal(t, oldMetadata, prepareStmt.runtimeColDefData)
-		require.Nil(t, cw.runtimeCacheColDefData)
-		require.Nil(t, cw.runtimeCacheTarget)
-		require.Nil(t, cw.runtimeCachePlan)
+		require.Equal(t, "old", prepareStmt.runtime.key)
+		require.Same(t, oldPlan, prepareStmt.runtime.plan)
+		require.Equal(t, uint64(1), prepareStmt.runtime.stats.versions[statsKey])
+		require.Zero(t, cw.pendingRuntime.stats)
+		require.Same(t, oldCompile, prepareStmt.runtime.compile)
+		require.Same(t, oldDiagnostics[0], prepareStmt.runtime.diagnostics[0])
+		require.Equal(t, oldMetadata, prepareStmt.runtime.colDefData)
+		require.Nil(t, cw.pendingRuntime.colDefData)
+		require.Nil(t, cw.pendingRuntime.owner)
+		require.Nil(t, cw.pendingRuntime.plan)
 
 	}
 
@@ -4656,19 +4731,18 @@ func TestRuntimeSpecializationReplacementCommitsOnlyAfterCompileSuccess(t *testi
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
 	newMessageBoard := cw.proc.GetMessageBoard()
 	require.NotNil(t, newMessageBoard)
-	cw.runtimeCacheTarget = prepareStmt
-	cw.runtimeCacheKey = "new"
-	cw.runtimeCachePlan = newPlan
 	newMetadata := [][]byte{[]byte("new column payload")}
-	cw.runtimeCacheColDefData = newMetadata
+	cw.pendingRuntime = pendingSpecialization{owner: prepareStmt, preparedSpecialization: specialization("new", newPlan, 3, newMetadata)}
 	require.True(t, cw.completeRuntimeCacheCandidate(newCompile, nil))
-	require.Equal(t, "new", prepareStmt.runtimeSpecializationKey)
-	require.Same(t, newPlan, prepareStmt.runtimePlan)
-	require.Same(t, newCompile, prepareStmt.runtimeCompile)
-	require.Equal(t, newMetadata, prepareStmt.runtimeColDefData)
-	require.Nil(t, cw.runtimeCacheColDefData)
-	require.Nil(t, cw.runtimeCacheTarget)
-	require.Nil(t, cw.runtimeCachePlan)
+	require.Equal(t, "new", prepareStmt.runtime.key)
+	require.Same(t, newPlan, prepareStmt.runtime.plan)
+	require.Equal(t, uint64(3), prepareStmt.runtime.stats.versions[statsKey])
+	require.Zero(t, cw.pendingRuntime.stats)
+	require.Same(t, newCompile, prepareStmt.runtime.compile)
+	require.Equal(t, newMetadata, prepareStmt.runtime.colDefData)
+	require.Nil(t, cw.pendingRuntime.colDefData)
+	require.Nil(t, cw.pendingRuntime.owner)
+	require.Nil(t, cw.pendingRuntime.plan)
 	require.Same(t, newMessageBoard, cw.proc.GetMessageBoard(),
 		"publishing the replacement must not release the old compile into the shared Process")
 	require.Len(t, cw.runtimeCacheRetiredCompiles, 1)
@@ -4680,9 +4754,10 @@ func TestRuntimeSpecializationReplacementCommitsOnlyAfterCompileSuccess(t *testi
 		"the displaced compile is released only after the candidate statement finishes")
 
 	prepareStmt.clearRuntimeSpecializationCache()
-	require.Empty(t, prepareStmt.runtimeSpecializationKey)
-	require.Nil(t, prepareStmt.runtimePlan)
-	require.Nil(t, prepareStmt.runtimeCompile)
+	require.Empty(t, prepareStmt.runtime.key)
+	require.Nil(t, prepareStmt.runtime.plan)
+	require.Zero(t, prepareStmt.runtime.stats)
+	require.Nil(t, prepareStmt.runtime.compile)
 }
 
 func BenchmarkInitExecuteStmtParamRepeatedDecimalSemanticCategoryNoPagination(b *testing.B) {
@@ -4703,7 +4778,7 @@ func BenchmarkInitExecuteStmtParamRepeatedDecimalSemanticCategoryNoPagination(b 
 	}}, IsPrepare: true}
 	prepareStmt.PreparePlan.GetDcl().GetPrepare().Plan = manualPlan
 	prepareStmt.directResultParamPositions = plan2.PreparedPlanDirectResultParamPositions(manualPlan)
-	prepareStmt.refreshFixedIntegerParamPositions(manualPlan)
+	prepareStmt.refreshOffsetMetadata(manualPlan)
 	require.Empty(b, prepareStmt.fixedIntegerParamPositions,
 		"the no-pagination hot path must reuse empty fixed-position metadata")
 	prepareStmt.params = vector.NewVec(types.T_text.ToType(), cw.proc.Mp())
@@ -4716,11 +4791,16 @@ func BenchmarkInitExecuteStmtParamRepeatedDecimalSemanticCategoryNoPagination(b 
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
 	sentinel.SetIsPrepare(true)
-	require.True(b, cw.installRuntimeCacheCandidate(sentinel))
+	require.True(b, cw.completeRuntimeCacheCandidate(sentinel, nil))
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		// Each COM_STMT_EXECUTE supplies the original scale. Binding replaces
+		// the transport spelling with its canonical value ("9").
+		if err := vector.SetStringAt(prepareStmt.params, 0, "9.0", cw.proc.Mp()); err != nil {
+			b.Fatal(err)
+		}
 		retComp, currentPlan, stmt, _, owned, runErr := initExecuteStmtParam(
 			execCtx, ses, cw, nil, prepareStmt.Name)
 		if runErr != nil || retComp != sentinel || currentPlan != runtimePlan {
@@ -5663,7 +5743,7 @@ func TestInitExecuteStmtParamReusesCachedCompileForTextParameter(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, comp)
 	sentinel := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(sentinel))
+	require.True(t, cw.completeRuntimeCacheCandidate(sentinel, nil))
 	require.NoError(t, vector.SetStringAt(prepared.params, 0, "next text", cw.proc.Mp()))
 	comp, second, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
 	require.NoError(t, err)
@@ -6897,7 +6977,7 @@ func TestInitExecuteStmtParamSpecializesDirectTypedNullBlob(t *testing.T) {
 	runtimeCompile := compile.NewCompile(
 		"", "", prepareStmt.Sql, "", "", nil,
 		cw.proc, prepareStmt.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(runtimeCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
 	installNullBlob(false)
 	retComp, reusedPlan, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
 	require.NoError(t, err)
@@ -7382,6 +7462,115 @@ func installStatsAdmissionStorage(t testing.TB, ses *Session, table *plan.TableD
 	t.Cleanup(func() { getPu("").StorageEngine = oldEngine })
 }
 
+// A successful publication can change NDV without changing the scan count.
+// Keep the real PREPARE, admission and rebuild owners and control only storage.
+func TestPreparedStatsPublicationAtSameCardinality(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		binary    bool
+	}{
+		{"sql", "select n_name from nation", false},
+		{"binary_specialization", "select n_name, bit_count(?) from nation where n_nationkey > ?", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses, existing, cw, ec := newPreparedExecuteEnvForSQL(t, 231, "select 1")
+			defer existing.Close()
+			compiler := ses.GetTxnCompileCtx()
+			defer compiler.Close()
+			compiler.SetDatabase("tpch")
+			base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			_, table, err := base.Resolve("tpch", "nation", nil, nil)
+			require.NoError(t, err)
+			observation := func(ndv float64) *pbstats.StatsInfo {
+				stats := plan2.NewStatsInfo()
+				stats.TableCnt, stats.BlockNumber, stats.AccurateObjectNumber = 128, 1, 1
+				stats.NdvMap["n_nationkey"] = ndv
+				return stats
+			}
+			stats := observation(4)
+			installStatsAdmissionStorage(t, ses, table, func() *pbstats.StatsInfo { return stats })
+			writer := &Session{}
+			isolateOptimizerStatsTest(t, ses, writer)
+			setPu(ses.GetService(), getPu(""))
+			ec.input.isBinaryProtExecute = tc.binary
+			prepare := tree.NewPrepareString("stats_test", tc.sql)
+			defer prepare.Free()
+			prepared, err := handlePrepareString(ses, ec, prepare)
+			require.NoError(t, err)
+			defer prepared.Close()
+			var execute *plan.Execute
+			if tc.binary {
+				prepared.params = vector.NewVec(types.T_text.ToType(), cw.proc.Mp())
+				prepared.paramsMP = cw.proc.Mp()
+				// A numeric bind makes later "64" mean the number 64 (one set
+				// bit), not the two bytes 0x36 0x34 (seven set bits).
+				require.NoError(t, vector.AppendBytes(prepared.params, []byte("64"), false, cw.proc.Mp()))
+				require.NoError(t, vector.AppendBytes(prepared.params, []byte("1"), false, cw.proc.Mp()))
+				prepared.ParamTypes = []byte{byte(defines.MYSQL_TYPE_TINY), 0, byte(defines.MYSQL_TYPE_LONG), 0}
+			} else {
+				execute = &plan.Execute{Name: prepared.Name}
+			}
+			run := func(reuse bool) *plan.Plan {
+				t.Helper()
+				ret, p, stmt, _, owned, err := initExecuteStmtParamWithResolverInSession(
+					ec, ses, ses, cw, execute, prepared.Name, base.Resolve, compiler)
+				if owned && stmt != nil {
+					stmt.Free()
+				}
+				require.NoError(t, err)
+				require.Equal(t, reuse, cw.planGenerationReused)
+				if tc.binary {
+					q := p.GetQuery()
+					expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[1]
+					value, free, err := colexec.GetReadonlyResultFromExpression(cw.proc, expr, []*batch.Batch{batch.EmptyForConstFoldBatch})
+					require.NoError(t, err)
+					defer free()
+					require.Equal(t, uint64(1), vector.GetFixedAtNoTypeCheck[uint64](value, 0),
+						"reoptimization must preserve BIT_COUNT's numeric binding")
+				}
+				if tc.binary && ret == nil {
+					c := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
+					if !cw.completeRuntimeCacheCandidate(c, nil) {
+						c.Release()
+						t.Fatal("expected a reusable specialization")
+					}
+				}
+				return p
+			}
+			if tc.binary {
+				defer cw.releaseRuntimeCacheRetiredCompiles()
+				run(true)
+				prepared.ParamTypes[0] = byte(defines.MYSQL_TYPE_VAR_STRING)
+			}
+			first := run(true)
+			key := ses.optimizerStatsKey(table.TblId)
+			advanceOptimizerStatsVersion(ses.GetService(), optimizerStatsTableKey{tableID: key.tableID + 1})
+			advanceOptimizerStatsVersion(ses.GetService(), optimizerStatsTableKey{accountID: key.accountID + 1, tableID: key.tableID})
+			require.Same(t, first, run(true))
+			publish := func(fresh *pbstats.StatsInfo, failure error) error {
+				return publishCollectedAnalyzeStats(writer, ec.reqCtx,
+					pbstats.StatsInfoKey{AccId: key.accountID, TableID: key.tableID}, table.Version, fresh,
+					analyzedStatsPublisherFunc(func(context.Context, pbstats.StatsInfoKey, uint32, *pbstats.StatsInfo) (*pbstats.StatsInfo, error) {
+						if failure != nil {
+							return nil, failure
+						}
+						stats = fresh
+						return fresh, nil
+					}))
+			}
+			require.ErrorIs(t, publish(observation(128), context.Canceled), context.Canceled)
+			require.Same(t, first, run(true))
+			for _, ndv := range []float64{128, 4} {
+				require.NoError(t, publish(observation(ndv), nil))
+				fresh := run(false)
+				require.NotSame(t, first, fresh)
+				require.Same(t, fresh, run(true))
+				first = fresh
+			}
+		})
+	}
+}
+
 func TestPreparedStatsGrowthRebuildsExecutionStrategy(t *testing.T) {
 	base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
 	ctx := &preparedStatsTestCompiler{preparedTestCompiler: &preparedTestCompiler{CompilerContext: base, proc: base.GetProcess()}, stats: &pbstats.StatsInfo{TableCnt: 5, BlockNumber: 1}}
@@ -7516,7 +7705,7 @@ func TestPreparedGenerationSurvivesSmallStatsDrift(t *testing.T) {
 				}
 			}
 			sentinel := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-			require.True(t, cw.installRuntimeCacheCandidate(sentinel))
+			require.True(t, cw.completeRuntimeCacheCandidate(sentinel, nil))
 			// PREPARE and first specialization can capture different estimates.
 			// Admission must compare with the installed runtime generation.
 			for _, node := range prepared.PreparePlan.GetDcl().GetPrepare().Plan.GetQuery().Nodes {
@@ -7531,9 +7720,9 @@ func TestPreparedGenerationSurvivesSmallStatsDrift(t *testing.T) {
 				require.NoError(t, err)
 				require.Same(t, sentinel, ret)
 				require.Same(t, runtimePlan, reused)
-				require.Same(t, runtimePlan, prepared.runtimePlan)
+				require.Same(t, runtimePlan, prepared.runtime.plan)
 				require.True(t, cw.planGenerationReused)
-				require.Nil(t, cw.runtimeCacheTarget, "reuse must not stage a replacement")
+				require.Nil(t, cw.pendingRuntime.owner, "reuse must not stage a replacement")
 			}
 			ctx.stats.TableCnt = 128 // rollback returns to the original observation
 			bind(1)
@@ -7579,13 +7768,13 @@ func BenchmarkPreparedStatsDrift(b *testing.B) {
 				}
 				if ret == nil {
 					candidate := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-					if !cw.installRuntimeCacheCandidate(candidate) {
+					if !cw.completeRuntimeCacheCandidate(candidate, nil) {
 						b.Fatal("no reusable specialization")
 					}
 				}
 			}
 			execute()
-			for _, node := range prepared.runtimePlan.GetQuery().Nodes {
+			for _, node := range prepared.runtime.plan.GetQuery().Nodes {
 				if node.NodeType == plan.Node_TABLE_SCAN {
 					node.Stats.TableCnt = 128
 				}

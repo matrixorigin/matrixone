@@ -168,6 +168,10 @@ def test_fulltext_options_are_distinct_from_comment_text():
     [
         ('4.2.9', True, r'`path`\\new\nend'),
         ('4.2.9-hotfix-20261219', False, r'`path`\\new\nend'),
+        ('4.2.10', True, '``path``\\new\nend'),
+        # InitServerVersion uses this banner when the build version is empty.
+        ('1.3.0', True, '``path``\\new\nend'),
+        ('1.3.0', False, r'``path``\\new\nend'),
         ('4.2', True, '``path``\\new\nend'),
         ('', True, '``path``\\new\nend'),
         ('', False, r'``path``\\new\nend'),

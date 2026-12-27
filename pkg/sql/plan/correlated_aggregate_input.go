@@ -566,10 +566,7 @@ func (builder *QueryBuilder) shareCorrelatedAggregateInput(rootID int32, m corre
 	producerTag := builder.genNewBindTag()
 	projectList := make([]*planpb.Expr, len(cols))
 	for i, ref := range cols {
-		projectList[i] = &planpb.Expr{
-			Typ:  outputTypes[i],
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: ref[0], ColPos: ref[1], Name: names[i]}},
-		}
+		projectList[i] = planpb.NewColExpr(outputTypes[i], ref[0], ref[1], names[i])
 	}
 	producerID = builder.appendNode(&planpb.Node{
 		NodeType:    planpb.Node_PROJECT,
@@ -584,18 +581,12 @@ func (builder *QueryBuilder) shareCorrelatedAggregateInput(rootID int32, m corre
 		"correlated_input", names, outputTypes, sourceStep, hashBuild[m.inputID], builder.ctxByNode[m.agg.NodeId])
 	remap := make(map[[2]int32]*planpb.Expr, 2*len(cols))
 	for i, ref := range cols {
-		remap[ref] = &planpb.Expr{
-			Typ:  outputTypes[i],
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: outerTag, ColPos: int32(i), Name: names[i]}},
-		}
+		remap[ref] = planpb.NewColExpr(outputTypes[i], outerTag, int32(i), names[i])
 	}
 	for from, to := range m.inputTags {
 		for i, ref := range cols {
 			if ref[0] == to {
-				remap[[2]int32{from, ref[1]}] = &planpb.Expr{
-					Typ:  outputTypes[i],
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: inputTag, ColPos: int32(i), Name: names[i]}},
-				}
+				remap[[2]int32{from, ref[1]}] = planpb.NewColExpr(outputTypes[i], inputTag, int32(i), names[i])
 			}
 		}
 	}

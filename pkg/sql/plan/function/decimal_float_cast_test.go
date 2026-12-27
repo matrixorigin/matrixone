@@ -202,13 +202,12 @@ func TestDecimal128ToFloatPreservesDoubleRounding(t *testing.T) {
 	require.NoError(t, err)
 	negative, err := types.ParseDecimal128("-"+text, 38, 30)
 	require.NoError(t, err)
-	caseTest := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, NewCast,
+		NewFunctionTestResult(types.T_float32.ToType(), false,
+			[]float32{math.Float32frombits(0x3f800000), math.Float32frombits(0xbf800000)}, nil),
 		NewFunctionTestInput(sourceType, []types.Decimal128{positive, negative}, nil),
 		NewFunctionTestInput(types.T_float32.ToType(), []float32{}, nil),
-	}, NewFunctionTestResult(types.T_float32.ToType(), false,
-		[]float32{math.Float32frombits(0x3f800000), math.Float32frombits(0xbf800000)}, nil), NewCast)
-	ok, info := caseTest.RunAndFree()
-	require.True(t, ok, info)
+	)
 }
 
 func TestDecimalToScaledFloatPreservesNullAndErrorAppendSemantics(t *testing.T) {

@@ -268,6 +268,11 @@ type Scope struct {
 	// one below a pre-scope that it reads.
 	buildFailed bool
 
+	// Immutable per-compilation / per-parallel-derivation flags for recursive
+	// producer isolation and single-stream FIFO prefix preservation.
+	recursiveProducer           *recursiveGroup
+	preserveParentPrefixOnError bool
+
 	RemoteReceivRegInfos []RemoteReceivRegInfo
 }
 
@@ -317,10 +322,9 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
-	// nullAwarePlain maps a null-aware ANTI join that runs as main's plain
-	// ANTI join on a reused shuffle (nullAwareStaysPlainOnReuse) to the copy
-	// of its node that its operators are built from.
-	nullAwarePlain map[*plan.Node]*plan.Node
+	// Consumer decisions for this compilation only. The cached query retains
+	// its null-aware facts even while physical operators are being built.
+	nullAwarePlain map[*plan.Node]struct{}
 	// nullAwareLimit: see NullAwareSessionLimit.
 	nullAwareLimit nullAwareLimit
 	// Unprepared source metadata owners, never scheduled or run.
@@ -331,6 +335,7 @@ type Compile struct {
 	// Non-owning producer regions: true marks an independent auxiliary job;
 	// false marks its result owner for original-error arbitration.
 	auxiliaryProductScopes map[*Scope]bool
+	recursiveRetirement    *recursiveRetirementState
 	// siriusRead is the single terminal owner for a hinted offload. It remains
 	// nil for every native statement.
 	siriusRead *siriusReadOwner

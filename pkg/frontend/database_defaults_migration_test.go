@@ -60,8 +60,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 				}
 				compiler.execCtx.reqCtx = request
 			}
-			base := &backgroundExecTest{}
-			base.init()
+			base := newBackgroundExecTest()
 			const query = "select cast(dd.collation_id as varchar(10)), cast(dd.collation_revision as varchar(10)), cast(dd.version as varchar(20)) from mo_catalog.mo_database db join mo_catalog.mo_database_defaults dd on dd.account_id=db.account_id and dd.database_id=db.dat_id where db.account_id=7 and db.datname='migration_defaults'"
 			base.sql2result[query] = defaultsRestoreRows([][]interface{}{{"10", "1", "3"}})
 			background := &defaultsMigrationBackground{accountRecordingBackgroundExec: &accountRecordingBackgroundExec{backgroundExecTest: base}}

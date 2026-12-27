@@ -97,15 +97,11 @@ func TestExplicitCastBitToBinaryDeclaredWidthBytes(t *testing.T) {
 			[]string{"\x01"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.New(types.T_bit, tc.sourceWidth, 0), tc.vals, tc.nulls),
-					NewFunctionTestInput(types.New(types.T_binary, tc.targetWidth, tc.targetScale), []string{}, nil),
-				},
-				NewFunctionTestResult(types.New(types.T_binary, tc.targetWidth, tc.targetScale), false,
-					tc.want, tc.wantNulls), NewExplicitCast)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast,
+				NewFunctionTestResult(types.New(types.T_binary, tc.targetWidth, tc.targetScale), false, tc.want, tc.wantNulls),
+				NewFunctionTestInput(types.New(types.T_bit, tc.sourceWidth, 0), tc.vals, tc.nulls),
+				NewFunctionTestInput(types.New(types.T_binary, tc.targetWidth, tc.targetScale), []string{}, nil),
+			)
 		})
 	}
 
@@ -114,29 +110,22 @@ func TestExplicitCastBitToBinaryDeclaredWidthBytes(t *testing.T) {
 	// covers the explicit contract only; the assignment contract belongs to
 	// the binary capacity/assignment work (#29057/#32002).
 	t.Run("assignment_bit64_258_binary8_unchanged", func(t *testing.T) {
-		tcc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(bit64, []uint64{258}, nil),
-				NewFunctionTestInput(types.New(types.T_binary, 8, 0), []string{}, nil),
-			},
+		checkFunction(t, proc, NewAssignCast,
 			NewFunctionTestResult(types.New(types.T_binary, 8, 0), false,
-				[]string{"\x01\x02" + strings.Repeat("\x00", 6)}, nil), NewAssignCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+				[]string{"\x01\x02" + strings.Repeat("\x00", 6)}, nil),
+			NewFunctionTestInput(bit64, []uint64{258}, nil),
+			NewFunctionTestInput(types.New(types.T_binary, 8, 0), []string{}, nil),
+		)
 	})
 
 	// Control: explicit CAST(BIT AS VARBINARY(n)) - the varbinary explicit
 	// target is not the #32122 BINARY contract, keep its current bytes.
 	t.Run("explicit_bit64_258_varbinary4_unchanged", func(t *testing.T) {
-		tcc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(bit64, []uint64{258}, nil),
-				NewFunctionTestInput(types.New(types.T_varbinary, 4, -1), []string{}, nil),
-			},
-			NewFunctionTestResult(types.New(types.T_varbinary, 4, -1), false,
-				[]string{"\x01\x02"}, nil), NewExplicitCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewExplicitCast,
+			NewFunctionTestResult(types.New(types.T_varbinary, 4, -1), false, []string{"\x01\x02"}, nil),
+			NewFunctionTestInput(bit64, []uint64{258}, nil),
+			NewFunctionTestInput(types.New(types.T_varbinary, 4, -1), []string{}, nil),
+		)
 	})
 }
 

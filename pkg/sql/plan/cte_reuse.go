@@ -49,7 +49,12 @@ func (builder *QueryBuilder) reuseMultiReferenceCTEs(rootID int32) int32 {
 
 	for _, cteRef := range builder.cteRefs {
 		producerRootID, hashBuildOccurrences, ok := builder.reusableCTEProducer(cteRef, rootID)
-		if !ok {
+		if ok {
+			// Admission reserved materialization for the unbounded producer;
+			// a hoisted TopN only shrinks it, so the reservation is safe but
+			// may deny reuse to a later CTE of the same statement.
+			producerRootID = builder.hoistCommonCTEConsumerTopN(cteRef, rootID, producerRootID)
+		} else {
 			cteRef, producerRootID, hashBuildOccurrences, ok = builder.reusableWindowCTEInput(cteRef, rootID)
 			if !ok {
 				continue
@@ -2118,13 +2123,7 @@ func (builder *QueryBuilder) appendMaterializedScanWithTag(
 	projectList := make([]*planpb.Expr, len(outputTypes))
 	cols := make([]*planpb.ColDef, len(outputTypes))
 	for i := range outputTypes {
-		projectList[i] = &planpb.Expr{
-			Typ: outputTypes[i],
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: tag,
-				ColPos: int32(i),
-			}},
-		}
+		projectList[i] = GetColExpr(outputTypes[i], tag, int32(i))
 		cols[i] = &planpb.ColDef{Name: headings[i], Typ: outputTypes[i]}
 	}
 	node := &planpb.Node{

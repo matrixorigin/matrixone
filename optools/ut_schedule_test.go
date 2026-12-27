@@ -239,20 +239,20 @@ UT_SHARD="$SHARD"
 prepared=0
 function logger() { :; }
 function prepare_python_udf_dependencies() { (( prepared += 1 )); return 0; }
-function go() {
- if [[ "$*" == "clean -testcache" ]]; then
-  [[ "$prepared" == "$WANT_PREPARE" ]] || exit 90
-  printf 'python preparation checked\n'
-  exit 0
- fi
- exit 91
-}
-run_tests
-exit 92`
+prepare_ut_python || exit 90
+[[ "$prepared" == "$WANT_PREPARE" ]] || exit 91
+if [[ "$SHARD" == all ]]; then
+ prepare_ut_python example/other || exit 92
+ [[ "$prepared" == 1 ]] || exit 93
+ prepare_ut_python example/pkg/udf/python || exit 94
+ prepare_ut_python example/pkg/tests/upgrade || exit 95
+ [[ "$prepared" == 3 ]] || exit 96
+fi
+echo "python preparation checked"`
 			out, err := scheduleHarnessWithMock(t, script, "#!/bin/bash\nexit 93\n",
 				"SHARD="+tc.shard, "WANT_PREPARE="+tc.want)
 			if err != nil || !strings.Contains(string(out), "python preparation checked") {
-				t.Fatalf("shard %s did not reach the cache boundary with expected Python setup: %v\n%s", tc.shard, err, out)
+				t.Fatalf("shard %s did not use expected Python setup: %v\n%s", tc.shard, err, out)
 			}
 		})
 	}
@@ -387,9 +387,9 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 # These cases do not override shards: each requested process gets one generation.
 [[ "$PLAN_RACE_SHARDS" == "$PLAN_RACE_PARALLEL" ]] || exit 93
 function logger() { printf '%s\n' "$*" >> "$CASE_DIR/validation-log"; }
-# Stop at the existing post-validation boundary, before cache/native work.
+# Stop after validation and before the first package query.
 function mark_ut_stage() {
- if [[ "$1" == prepare && "$3" == start ]]; then
+ if [[ "$1" == discovery && "$3" == start ]]; then
   [[ "$EXPECT_ACCEPTED" == true ]] || exit 90
   exit 0
  fi
@@ -607,10 +607,12 @@ function egrep() { echo fake.pb.go; }
 # Skip the unrelated native smoke, while retaining the real race scheduler.
 MO_CL_CUDA=1
 UT_SHARD=heavy-plan
-function list_embedded_cluster_test_packages() { echo example/embed; }
+function discover_ut_packages() { cluster_test_scope=example/embed; }
 function go() {
  if [[ "$1" == clean ]]; then return 0; fi
  if [[ "$*" == "env GOFLAGS" ]]; then return 0; fi
+ shift 2
+ [[ "$1 $2" == "-buildvcs=false -find" ]] || exit 97
  shift 2
  if [[ "$1" == ./... ]]; then
   printf '%s\n' example/embed github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
@@ -1364,7 +1366,7 @@ case "$MODE" in
   PREBUILT_RACE_REPORT="$report"; CLUSTER_PREBUILD_DRAIN_FAILED=1 ;;
  joined) PREBUILT_RACE_REPORT="$report" ;;
  midpoint)
-  python3 - "$report.00" "${UT_MIDPOINT_FILL_MIB:-9}" <<'PYFIXTURE'
+  python3 - "$report.00" <<'PYFIXTURE'
 import pathlib, sys
 report = pathlib.Path(sys.argv[1])
 terminal = report.read_bytes()
@@ -1376,13 +1378,14 @@ terminal = terminal.replace(
     b'{"Action":"fail","Package":"example/issues","Test":"TestShardFailure"',
     1,
 )
-block = line * ((1024 * 1024 + len(line) - 1) // len(line))
+# Keep the failure beyond both 8 MiB clips without processing hundreds of
+# thousands of synthetic test starts under the harness deadline.
+output = b'{"Action":"output","Package":"example/noise","Output":"' + b'x' * 8192 + b'"}\n'
+padding = [output] * (9 * 1024 * 1024 // len(output) + 1)
 with report.open("wb") as stream:
-    for group in range(2):
-        for _ in range(int(sys.argv[2])):
-            stream.write(block)
-        if not group:
-            stream.write(terminal)
+    stream.writelines(padding)
+    stream.write(terminal)
+    stream.writelines(padding)
 PYFIXTURE
   PREBUILT_RACE_REPORT="$report"; CURRENT_UT_DRAIN_FAILED=1 ;;
  prebuilt|empty-main) PREBUILT_RACE_REPORT="$report"; CURRENT_UT_DRAIN_FAILED=1 ;;
@@ -2113,7 +2116,7 @@ function go() {
   printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,tests/embedded,light-package,backup}
  fi
 }
-function list_embedded_cluster_test_packages() { echo github.com/matrixorigin/matrixone/pkg/tests/embedded; }
+function discover_ut_packages() { cluster_test_scope=github.com/matrixorigin/matrixone/pkg/tests/embedded; }
 function run_engine_race_shards() { printf 'engine\n' > "$ENGINE_RACE_REPORT"; return 0; }
 function run_plan_race_shards() { return 0; }
 trap handle_ut_termination TERM
@@ -2341,7 +2344,7 @@ function go() {
   printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,tests/embedded,light-package,backup}
  fi
 }
-function list_embedded_cluster_test_packages() { echo github.com/matrixorigin/matrixone/pkg/tests/embedded; }
+function discover_ut_packages() { cluster_test_scope=github.com/matrixorigin/matrixone/pkg/tests/embedded; }
 function run_engine_race_shards() { printf 'engine\n' > "$ENGINE_RACE_REPORT"; return 0; }
 function run_plan_race_shards() { return 0; }
 function run_race_test_batches() { printf '%s\n' "$1" >> "$CASE_DIR/serial"; : > "$PREBUILT_RACE_REPORT"; return 0; }

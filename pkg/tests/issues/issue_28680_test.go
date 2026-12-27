@@ -114,7 +114,7 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 		requireWarningCodes(t, ctx, conn, map[uint16]int{1265: 1})
 		_, err = insertStmt.ExecContext(ctx, 5, "12.9", "1.25", "2024-01-04")
 		require.NoError(t, err)
-		requireNoWarnings(t, ctx, conn)
+		requireNoteCodes(t, ctx, conn, map[uint16]int{1265: 1})
 		_, err = insertStmt.ExecContext(ctx, 6, "12.9tail", "1.25", "2024-01-05")
 		require.NoError(t, err)
 		requireWarningCodes(t, ctx, conn, map[uint16]int{1265: 1})
@@ -346,6 +346,16 @@ func requireNoWarnings(t *testing.T, ctx context.Context, conn *sql.Conn) {
 
 func requireWarningCodes(t *testing.T, ctx context.Context, conn *sql.Conn, want map[uint16]int) {
 	t.Helper()
+	requireDiagnosticCodes(t, ctx, conn, "Warning", want)
+}
+
+func requireNoteCodes(t *testing.T, ctx context.Context, conn *sql.Conn, want map[uint16]int) {
+	t.Helper()
+	requireDiagnosticCodes(t, ctx, conn, "Note", want)
+}
+
+func requireDiagnosticCodes(t *testing.T, ctx context.Context, conn *sql.Conn, wantLevel string, want map[uint16]int) {
+	t.Helper()
 	rows, err := conn.QueryContext(ctx, "show warnings")
 	require.NoError(t, err)
 	defer rows.Close()
@@ -355,7 +365,7 @@ func requireWarningCodes(t *testing.T, ctx context.Context, conn *sql.Conn, want
 		var level, message string
 		var code uint16
 		require.NoError(t, rows.Scan(&level, &code, &message))
-		require.Equal(t, "Warning", level)
+		require.Equal(t, wantLevel, level)
 		got[code]++
 	}
 	require.NoError(t, rows.Err())

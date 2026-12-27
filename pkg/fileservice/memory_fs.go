@@ -190,7 +190,11 @@ func (m *MemoryFS) write(ctx context.Context, vector IOVector) error {
 	return nil
 }
 
-func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
+func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) error {
+	return readWithStreamCleanup(ctx, vector, m.readEntries)
+}
+
+func (m *MemoryFS) readEntries(ctx context.Context, vector *IOVector) (err error) {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

@@ -467,7 +467,13 @@ func (builder *QueryBuilder) leftJoinPruneIsEffectClosed(join *plan.Node) bool {
 		!countSortPrunableExprListsAreTotal(join) {
 		return false
 	}
-	stack := []int32{join.Children[1]}
+	return builder.prunableSubtreeIsEffectClosed(join.Children[1])
+}
+
+// prunableSubtreeIsEffectClosed proves that no node of the subtree rooted at
+// rootID loses an effect or a diagnostic when the whole subtree is discarded.
+func (builder *QueryBuilder) prunableSubtreeIsEffectClosed(rootID int32) bool {
+	stack := []int32{rootID}
 	for len(stack) > 0 {
 		node := builder.qry.Nodes[stack[len(stack)-1]]
 		stack = stack[:len(stack)-1]
@@ -485,7 +491,11 @@ func (builder *QueryBuilder) leftJoinPruneIsEffectClosed(join *plan.Node) bool {
 // DML/locking/adaptive payloads whose removal could lose an effect.
 func countSortPrunableNodeIsEffectClosed(node *plan.Node) bool {
 	switch node.NodeType {
-	case plan.Node_TABLE_SCAN, plan.Node_PROJECT, plan.Node_JOIN:
+	case plan.Node_TABLE_SCAN, plan.Node_PROJECT:
+	case plan.Node_JOIN:
+		if !countSortPrunableJoinType(node.JoinType) {
+			return false
+		}
 	default:
 		return false
 	}
@@ -504,6 +514,20 @@ func countSortPrunableNodeIsEffectClosed(node *plan.Node) bool {
 		len(node.LockTargets) == 0 && len(node.TblFuncExprList) == 0 && node.RowsetData == nil &&
 		node.ClusterTable == nil && node.Fuzzymessage == nil && node.DedupJoinCtx == nil &&
 		len(node.SendMsgList) == 0 && len(node.RecvMsgList) == 0 && len(node.SourceStep) == 0
+}
+
+// countSortPrunableJoinType admits only join types whose operator cannot raise
+// an error of its own. SINGLE, for example, fails at execution when an outer
+// row has more than one match; expression totality does not cover that error,
+// so discarding such a join would suppress it. Unknown types are rejected.
+func countSortPrunableJoinType(joinType plan.Node_JoinType) bool {
+	switch joinType {
+	case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_OUTER,
+		plan.Node_SEMI, plan.Node_ANTI, plan.Node_MARK:
+		return true
+	default:
+		return false
+	}
 }
 
 func countSortPrunableExprListsAreTotal(node *plan.Node) bool {

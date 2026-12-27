@@ -406,15 +406,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		}
 
 		colPos = colPos - 1
-		return &plan.Expr{
-			Typ: b.ctx.projects[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.projectTag,
-					ColPos: int32(colPos),
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.projects[colPos].Typ, b.ctx.projectTag, int32(colPos)), nil
 	}
 
 	if b.ctx.isDistinct {
@@ -472,15 +464,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		b.ctx.projects = append(b.ctx.projects, expr)
 	}
 
-	expr = &plan.Expr{
-		Typ: b.ctx.projects[colPos].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: b.ctx.projectTag,
-				ColPos: colPos,
-			},
-		},
-	}
+	expr = GetColExpr(b.ctx.projects[colPos].Typ, b.ctx.projectTag, colPos)
 
 	return expr, err
 }

@@ -932,9 +932,60 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
+func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, at int64, verifiedPolicy string) error {
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	verify := func(sql string) (map[string]bool, error) {
+		rows, err := historicalLineageQuery(sysCtx, bh, sql)
+		if err != nil || !execResultArrayHasData(rows) {
+			return nil, err
+		}
+		versions := make(map[string]map[uint64]bool)
+		sources := make(map[string]restorePolicySource)
+		for _, result := range rows {
+			for i := uint64(0); i < result.GetRowCount(); i++ {
+				policy, err := result.GetString(sysCtx, i, 0)
+				if err != nil {
+					return nil, err
+				}
+				id, err := result.GetUint64(sysCtx, i, 1)
+				if err != nil {
+					return nil, err
+				}
+				logical, err := result.GetUint64(sysCtx, i, 2)
+				if err != nil {
+					return nil, err
+				}
+				account, err := result.GetUint64(sysCtx, i, 3)
+				if err != nil {
+					return nil, err
+				}
+				db, err := result.GetString(sysCtx, i, 4)
+				if err != nil {
+					return nil, err
+				}
+				table, err := result.GetString(sysCtx, i, 5)
+				if err != nil {
+					return nil, err
+				}
+				sources[policy] = restorePolicySource{recoveryTableName{uint32(account), db, table}, id, logical}
+				versions[policy] = make(map[uint64]bool)
+			}
+		}
+		end := backgroundExecTxnOperator(bh).SnapshotTS().PhysicalTime - 1
+		if err := collectPitrVersions(sysCtx, ses, bh, at, end, versions); err != nil {
+			return nil, err
+		}
+		return verifyRestoreSources(sysCtx, ses, bh, at, end, sources, versions)
+	}
+	return compile.RebindRestoredPitrs(ctx, verifiedPolicy, at, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), verify, func(sql string) error {
+		bh.ClearExecResultSet()
+		return bh.Exec(sysCtx, sql)
+	})
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	ctx, _ = compile.WithSchemaEvolutionDeferredBatch(ctx)
 	opts := &BackgroundExecOption{
 		forcePessimisticRC: true,
 		txnUnlockWait:      publicationTxnUnlockWait,
@@ -952,6 +1003,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	tblName := string(stmt.TableName)
 	snapshotName := string(stmt.SnapShotName)
 
+	var snapshot *snapshotRecord
 	var restoreAccount uint32
 	var toAccountId uint32
 	var retiredMongoDBAccountIDs []uint32
@@ -962,6 +1014,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	defer func() {
 		if err == nil {
 			err = flushRestoredBranchOrigins(ctx, bh)
+		}
+		if err == nil {
+			err = rebindRestoredPitrs(ctx, ses, bh, snapshot.ts, "")
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
@@ -985,7 +1040,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	if stmt.Level == tree.RESTORELEVELACCOUNT && !ses.GetTenantInfo().IsSysTenant() {
 		target = ses.GetTenantInfo()
 	}
-	snapshot, err := lookupSnapshotByName(ctx, bh, snapshotName, target)
+	snapshot, err = lookupSnapshotByName(ctx, bh, snapshotName, target)
 	if err != nil {
 		return stats, err
 	}
@@ -1023,6 +1078,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 			return stats, err
 		}
 	}
+	if restoreAccount == toAccountId {
+		ctx = compile.WithPitrRestore(ctx)
+	}
 	if ctx, err = withRestoreBranchHistory(ctx, bh, snapshot.ts); err != nil {
 		return stats, err
 	}
@@ -1049,9 +1107,6 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err = restoreToCluster(ctx, ses, bh, snapshotName, snapshot.ts, &retiredMongoDBAccountIDs); err != nil {
 			return
 		}
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s]restore cluster success", snapshotName))
 		return
 	}
@@ -1064,7 +1119,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err != nil {
 			return stats, err
 		}
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
+		if err = verifyRestoredSchema(ctx, ses, bh); err != nil {
 			return stats, err
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
@@ -1246,55 +1301,14 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
-	// A successful worker may deliberately skip a database (e.g. external
-	// foreign keys). Its live publications were not removed and must not replay.
-	pubReplayCtx := ctx
-	if evoBatch.HasEvolvedTables() {
-		pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+	completion := restoreCompletion{
+		level: stmt.Level, name: snapshotName, ts: snapshot.ts, fromSnapshot: true,
+		sourceAccount: restoreAccount, targetAccount: toAccountId,
+		database: dbName, replayDatabase: databaseRecreated,
+		accountPubs: accountPubs, views: viewMap, privileges: partialPrivileges,
 	}
-	if databaseRecreated {
-		if err = recreatePublicationsAfterDbRestoreTS(
-			pubReplayCtx, ses.GetService(), bh, stmt.Level, dbName, restoreAccount, toAccountId, snapshot.ts, publicationOmittedViews(viewMap)); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level == tree.RESTORELEVELTABLE {
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
-	}
-	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+	if err = completion.finish(ctx, ses, bh); err != nil {
 		return stats, err
-	}
-
-	if stmt.Level == tree.RESTORELEVELACCOUNT {
-		if err = createPubs(pubReplayCtx, ses.GetService(), bh, snapshotName, snapshot.ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level != tree.RESTORELEVELTABLE {
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level == tree.RESTORELEVELACCOUNT {
-		if err = restoreSystemCatalogsAfterObjects(ctx, ses.GetService(), bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
-			return stats, err
-		}
-		if err = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level == tree.RESTORELEVELACCOUNT && toAccountId == catalog.System_Account {
-		if err = seedMissingViewMetadataAfterCatalogReset(ctx, ses, bh); err != nil {
-			return stats, err
-		}
-	}
-
-	if partialPrivileges != nil {
-		if err = partialPrivileges.rebind(ctx, bh); err != nil {
-			return stats, err
-		}
 	}
 
 	// checks if the given context has been canceled.
@@ -4286,7 +4300,9 @@ func restoreToCluster(ctx context.Context,
 		return err
 	}
 
-	return nil
+	// All accounts and subscriptions share one batch. Both snapshot and
+	// PITR cluster restores must verify it before the transaction can commit.
+	return verifyRestoredSchema(ctx, ses, bh)
 }
 
 func restoreToAccountUsingCluster(

@@ -103,9 +103,9 @@ func TestPreparedFieldHistoryCacheAndMigration(t *testing.T) {
 			defer free()
 			require.Equal(t, run.want, vector.GetFixedAtNoTypeCheck[uint64](result, 0))
 		}()
-		if cw.runtimeCachePlan != nil {
+		if cw.pendingRuntime.plan != nil {
 			cacheHits++
-			prepared.installRuntimeSpecializationCache(cw.runtimeCacheKey, cw.runtimeCachePlan, nil, cw.runtimeCacheDiagnostics, cw.runtimeCacheDecimalFloatProofs, cw.runtimeCacheColDefData)
+			prepared.installRuntimeSpecializationCache(cw.pendingRuntime.preparedSpecialization, nil)
 			cw.discardRuntimeCacheCandidate()
 			_, cached, clone, _, owned, err := initExecuteStmtParam(ec, ses, cw, nil, prepared.Name)
 			if owned && clone != nil {
@@ -113,7 +113,7 @@ func TestPreparedFieldHistoryCacheAndMigration(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Same(t, p, cached, "must exercise the real logical cache hit")
-			require.Nil(t, cw.runtimeCachePlan)
+			require.Nil(t, cw.pendingRuntime.plan)
 		}
 		require.Equal(t, original, prepared.PreparePlan.String())
 	}

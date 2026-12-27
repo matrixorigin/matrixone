@@ -27,10 +27,7 @@ import (
 )
 
 func scoreFn(name string, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float32)},
-		Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: name}, Args: args}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float32)}, &plan.ObjectRef{ObjName: name}, args)
 }
 
 func scoreLit() *plan.Expr {
@@ -66,10 +63,7 @@ func TestExprCallsFunc(t *testing.T) {
 // does this by argument) and leave alone the ones no scan answers.
 func TestReplaceScoreFnInExprBy(t *testing.T) {
 	col := func() *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float32)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 12, ColPos: 1}},
-		}
+		return GetColExpr(plan.Type{Id: int32(types.T_float32)}, 12, 1)
 	}
 	byName := func(name string) func(*plan.Function) *plan.Expr {
 		return func(fn *plan.Function) *plan.Expr {
@@ -121,10 +115,7 @@ func matchFn(pattern string, mode int64, cols ...string) *plan.Function {
 		makePlan2Int64ConstExprWithType(mode),
 	)
 	for _, c := range cols {
-		args = append(args, &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: c}},
-		})
+		args = append(args, plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0, c))
 	}
 	return &plan.Function{Func: &plan.ObjectRef{ObjName: "fulltext_match"}, Args: args}
 }
@@ -461,10 +452,7 @@ func bodyMatch(tag int32, pattern string) *plan.Expr {
 		Args: []*plan.Expr{
 			makePlan2StringConstExprWithType(pattern),
 			makePlan2Int64ConstExprWithType(0),
-			{
-				Typ:  plan.Type{Id: int32(types.T_varchar)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: 1, Name: "body"}},
-			},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, tag, 1, "body"),
 		},
 	})
 }

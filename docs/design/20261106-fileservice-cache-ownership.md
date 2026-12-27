@@ -1,23 +1,25 @@
 # File-service cache ownership, eviction and object downloads
 
-Version: v3, 2026-11-07. Scope: [PR #32275](https://github.com/matrixorigin/matrixone/pull/32275) and its follow-up fixes, issue [#32274](https://github.com/matrixorigin/matrixone/issues/32274). Builds on [thrash-aware whole-object prefetch](20261102-thrash-aware-prefetch.md) (#32033, #32034, #32040).
+Version: v4, 2026-12-26. Scope: [PR #32275](https://github.com/matrixorigin/matrixone/pull/32275) and its follow-ups, issue [#32274](https://github.com/matrixorigin/matrixone/issues/32274). Builds on [thrash-aware whole-object prefetch](20261102-thrash-aware-prefetch.md) (#32033, #32034, #32040).
 
 ## Review status
 
 The implementation already existed when this design was written. The PR's earlier
 reviews found no runtime defect but stopped at the missing versioned design for a
-change of cache ownership, concurrency and capacity bounds. This version makes that
-contract reviewable; it does not claim an approval that predates it. An independent
-design review must approve the design-only commit that adds this document, and the PR
-must link that revision, before implementation review resumes. Material deviations of
-the implementation from this document require a new version and review.
+change of cache ownership, concurrency and capacity bounds. The original PR required
+independent review of the design-only commit before implementation review could
+resume. Material deviations from this document require a new version and review.
 
-v2 was approved and merged with #32275. v3 adds the contracts of the fixes that review of
-the merged code found: a download keeps its reader's deadline and ends when the disk
+v2 merged with #32275. v3 recorded the fixes from review of the merged code.
+A download keeps its reader's deadline and ends when the disk
 cache closes; the cost estimates use only downloads from object storage and range reads
 read to the end; reads of a downloading object count toward its read share; an item
 larger than the disk cache's capacity is evicted first; and an item is neither evicted
 nor counted toward eviction before its insert notification returns.
+
+v4 is pending review. It describes the switch from S3-FIFO to W-TinyLFU in
+[#34090](https://github.com/matrixorigin/matrixone/pull/34090) and the index and
+frequency sketch changes in [#36325](https://github.com/matrixorigin/matrixone/pull/36325).
 
 ## Problem
 
@@ -34,10 +36,10 @@ used an LRU.
   caller had to handle half-inserted entries.
 - **Capacity.** Under parallel inserts the memory cache stopped evicting and stayed at
   about twice its capacity.
-- **Disk admission.** S3-FIFO admission evicts a file unless it is read again soon
-  after insertion. TPC-H re-reads its files one full round later, so with TPC-H and
-  vector search alternating on a 4 GB disk cache, about twice as many objects were
-  read from object storage as with LRU, and TPC-H rounds were about 27% slower.
+- **Disk admission.** In the original comparison, S3-FIFO evicted files before
+  TPC-H read them again one full round later. With TPC-H and vector search
+  alternating on a 4 GB disk cache, about twice as many objects were read from
+  object storage as with LRU, and TPC-H rounds were about 27% slower.
 - **Concurrent readers of a downloading object.** A read that misses the disk cache
   for a whole object downloads it. Other reads of the same object waited up to 200 ms
   for the whole object, then read their ranges from object storage anyway, because a
@@ -62,33 +64,69 @@ results; a general-purpose cache library; tuning the policy per workload at runt
 
 ## Contracts
 
-### Memory and meta caches: S3-FIFO with cache-owned references (decision)
+### Memory and meta caches: W-TinyLFU with cache-owned references (decision)
 
-- **Policy.** S3-FIFO (Yang et al., SOSP '23): a small FIFO for new values, a main FIFO
-  for values read again, and a ghost queue of recently evicted keys whose re-insertion
-  goes to main. The queues are split over policy shards and keys over index shards;
-  every push is ordered across shards and eviction takes the oldest member of any
-  shard, so the cache behaves as one S3-FIFO. Ghost entries are accounted as before.
-- **Ownership.** The cache retains a value when it inserts it and releases it after the
-  value leaves the cache; a Get retains the value for its caller, who releases it.
-  Insert and remove notifications only report changes; they never transfer a
-  reference. Notifications and releases run outside the cache's locks and may call
-  into the cache.
-- **Publication.** An insert that succeeds has made its value findable, counted it in
-  used bytes and made it evictable, in that order; a concurrent delete or eviction may
-  remove it afterwards. An insert that fails cached nothing. A value larger than the
-  capacity replaced into an existing key deletes the key. Zero-size values are not
-  remembered in the ghost queue.
-- **Eviction and bound.** One goroutine evicts at a time. An insert that finds another
-  goroutine evicting leaves the eviction to it, unless used bytes exceed the capacity
-  by more than a sixteenth, in which case it waits and evicts too. The evicting
-  goroutine checks used bytes again each time it stops. Used bytes therefore exceed
-  the capacity only while inserts run, by at most a sixteenth plus the values being
-  inserted, after the capacity shrinks until the next insert or eviction, or when an
-  explicit eviction to a target is cancelled.
-- **Lock order.** Evictor, then policy shard, then index shard, then the optional
-  charge guard that lets a caller reserve capacity atomically with an insert. A Get
-  takes only its index shard.
+The `pkg/fileservice/s3fifo` package kept its name when both caches switched to
+W-TinyLFU. Frequency-based admission lets a scan larger than the cache reuse
+entries on the next pass.
+
+- **Admission.** New values enter a FIFO window with a target of 1% of capacity in
+  bytes. The rest belongs to the main cache. When the window overflows, its oldest
+  value moves to probation in main if it fits. Otherwise it competes with main's
+  eviction candidate. The higher estimated frequency wins. Ties favor the resident
+  with one exception. If both estimates saturate at 15, the newcomer wins once
+  CLOCK has found the resident unread 128 times at the same queue position.
+- **Eviction order.** Main has two FIFO queues, probation and protected. CLOCK
+  looks for the oldest unread value on probation, or in protected if probation is
+  empty. A hit records a read without moving the value. When CLOCK finds a read
+  on probation, it promotes the value to protected and clears the read count.
+  In protected, it gives the value another turn for each recorded read. When
+  protected exceeds its target of 80% of main, its oldest unread values go back
+  to probation. Each queue has one order across 16 policy shards.
+- **Before decoding.** For a cacheable miss of known size, the memory cache calls
+  `Admits`. If `Used` plus the backing size exceeds main's share, the key faces the
+  same frequency comparison when main has a candidate. The memory cache decodes
+  a losing value into a transient buffer. `Admits` does not count the lookup again.
+- **Frequency.** `Get` and `TryGet` count hits and misses. The sketch computes all
+  four counter positions from the mixed key hash before the first update. Each
+  4-bit counter lies in a different word of the same 64-byte block. The sketch
+  visits all four in order, even if one has saturated. Their minimum estimates
+  the key's frequency. Periodic sweeps halve the counters one block at a time.
+- **Lookup.** The low eight bits of the key hash select one of 256 index shards.
+  Higher bits of the same hash select a four-slot bucket. Each slot holds a hash
+  and an entry pointer. A matching hash on an occupied slot requires a full key
+  comparison. If no slot matches, lookup checks the shard's overflow map by key,
+  even when a deletion has left a slot empty.
+- **Growth.** All shards of a new cache share one read-only empty bucket. The first
+  insert into a shard gives it two private buckets. If the target bucket is full
+  and at least half the shard's slots are occupied, the shard doubles its bucket
+  array once per insert, up to 4,096 buckets. Entries that still do not fit go into
+  the overflow map. Splits leave existing overflow entries there.
+- **Ownership.** The cache retains its own reference on insertion and releases it
+  after removal. A successful `Get` or `TryGet` retains a separate reference for
+  the caller to release. For metadata byte slices, `Retain` and `Release` are
+  no-ops. The `s3fifo` callbacks `OnInsert` and `OnRemove` transfer no reference.
+  They and the cache's value releases run outside the `s3fifo` locks and may call
+  back into the cache. `MemCache` separately serializes its `PostSet` and
+  `PostEvict` callbacks for the same key.
+- **Publication.** `Set` saves the cache's sequence number before looking up the
+  key. Under the index shard lock, it repeats the lookup only if the sequence
+  number changed. It checks the read version, charges the bytes, then indexes the
+  value. The value becomes evictable after the insert notification returns.
+  Deletion or eviction can remove it before `Set` returns. A failed insert publishes
+  nothing. Replacing a value with one larger than capacity deletes the key.
+- **Accounting.** `Used` counts the backing capacity of cached data or the length
+  of cached metadata. It also counts outstanding reservations for memory cache
+  buffers. Insertion claims a reservation atomically and charges only the difference.
+  `Unreserve` returns unclaimed bytes. Eviction subtracts the value's bytes even
+  if a reader still holds it. The counter excludes index and policy metadata.
+- **Eviction and bound.** One goroutine evicts at a time. If the evictor is busy,
+  insertions can defer eviction until `Used` exceeds capacity by more than a
+  sixteenth. Above that threshold they wait to evict. Usage can also exceed capacity
+  after a capacity reduction. `EvictTo` works toward its own target and can stop
+  early on cancellation or when no evictable values remain.
+- **Lock order.** Evictor, then policy shard, then index shard. A `Get` takes only
+  its index shard lock. The frequency sketch uses atomic updates.
 
 ### Disk caches: sharded LRU (decision)
 
@@ -149,8 +187,9 @@ downloads count as read from its cached file.
 
 | Resource | Owner | Bound |
 | --- | --- | --- |
-| Memory- and meta-cache values | the cache, plus one reference per Get caller | capacity plus a sixteenth plus values being inserted |
-| Ghost queue | the cache | accounted bytes, as before |
+| Cached values and outstanding reservations | each cache tracks its own `Used` | at fixed capacity during inserts, capacity plus a sixteenth plus values being inserted |
+| Index buckets and overflow maps | each memory or meta cache | eviction leaves the bucket arrays allocated, up to 64 MiB per cache on 64-bit systems (256 × 4,096 × 64 bytes). Overflow maps can retain additional space. Both are outside `Used` |
+| Frequency sketch | each memory or meta cache | fixed at creation from the initial capacity, outside `Used` |
 | Disk-cache files | disk cache index | capacity, evicted in bounded batches; files being written are counted against room for whole objects |
 | Download records | the disk cache, one per object being downloaded | removed when the download is published or fails; at most one per object |
 | Downloads continuing after their reader returned | background goroutines | 8 at a time; past that the reader waits for its download |
@@ -204,10 +243,14 @@ downloads count as read from its cached file.
 
 ## Validation and acceptance
 
-- **Model tests.** The S3-FIFO cache is checked against a sequential model after every
-  one of 20k random operations (used, small, main and ghost bytes and membership); the
-  LRU against a single-list model after every one of 10k operations (full order and
-  used bytes).
+- **Model tests.** For each of four capacities, a sequential W-TinyLFU model checks
+  total bytes, window, probation and protected bytes, and the selected key's
+  membership after each of 20,000 random operations. It checks all resident keys
+  after mutations. The LRU test checks the full order and used bytes against a
+  single-list model after each of 10,000 operations.
+- **Lookup and frequency tests.** Tests cover shared empty buckets, overflow across
+  splits, distinct keys with identical hashes, a second insert between lookup and
+  publication, and updates when only one of the four counters can still increase.
 - **Concurrency.** Used-byte accounting and exactly-once callbacks under concurrent
   operations; eviction order under a concurrent Get; all under the race detector.
 - **Downloads.** Reads return their bytes once written, without waiting for the rest;

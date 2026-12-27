@@ -603,7 +603,13 @@ func (ht *Int64HashMap) FindBatch(n int, hashes []uint64, keysPtr unsafe.Pointer
 		for i, hash := range hashes {
 			for idx := hash & mask; ; idx = (idx + 1) & mask {
 				cell := &cells[idx]
-				if cell.Key == hash || cell.Mapped == 0 {
+				// A hit and an empty cell both finish the lookup. Use
+				// one comparison even when hits and misses alternate.
+				key := cell.Key
+				if cell.Mapped == 0 {
+					key = hash
+				}
+				if key == hash {
 					values[i] = cell.Mapped
 					break
 				}

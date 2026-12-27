@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -41,36 +42,11 @@ func makeTestCases(t *testing.T) []projectionTestCase {
 			proc: testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero()),
 			Projection: Projection{
 				ProjectList: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-						Typ: plan.Type{
-							Id: int32(types.T_int32),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-						Typ: plan.Type{
-							Id: int32(types.T_uuid),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2}},
-						Typ: plan.Type{
-							Id: int32(types.T_varchar),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 3}},
-						Typ: plan.Type{
-							Id: int32(types.T_json),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 4}},
-						Typ: plan.Type{
-							Id: int32(types.T_datetime),
-						},
-					},
+					plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_uuid)}, 0, 1, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 2, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_json)}, 0, 3, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 0, 4, ""),
 				},
 			},
 		},
@@ -80,7 +56,7 @@ func makeTestCases(t *testing.T) []projectionTestCase {
 func TestProjection(t *testing.T) {
 
 	for _, tc := range makeTestCases(t) {
-		bat := MakeMockBatchs(tc.proc.Mp())
+		bat := testbatch.Mixed(tc.proc.Mp())
 		err := tc.PrepareProjection(tc.proc)
 		require.NoError(t, err)
 		_, err = tc.EvalProjection(bat, tc.proc)
@@ -88,7 +64,7 @@ func TestProjection(t *testing.T) {
 		tc.ResetProjection(tc.proc)
 		bat.Clean(tc.proc.Mp())
 
-		bat = MakeMockBatchs(tc.proc.Mp())
+		bat = testbatch.Mixed(tc.proc.Mp())
 		err = tc.PrepareProjection(tc.proc)
 		require.NoError(t, err)
 		_, err = tc.EvalProjection(bat, tc.proc)
