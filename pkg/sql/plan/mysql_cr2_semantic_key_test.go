@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -216,5 +218,7 @@ func TestMySQLRoutineCR3SemanticKeyFraming(t *testing.T) {
 		require.Equal(t, "cast(v as float(8))", semanticAstDisplayName("cast(v as float(8))"))
 		require.Equal(t, "\x00bad", semanticAstDisplayName("\x00bad"))
 		require.Equal(t, "\x0099\x00short", semanticAstDisplayName("\x0099\x00short"))
+		oversized := "\x00" + strconv.Itoa(math.MaxInt) + "\x00short"
+		require.Equal(t, oversized, semanticAstDisplayName(oversized))
 	})
 }

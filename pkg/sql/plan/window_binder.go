@@ -137,6 +137,8 @@ func semanticNodeKey(node tree.NodeFormatter) string {
 	return semanticPairKey(identity, display)
 }
 
+// Keep ordinary keys allocation-free. Either part can contain NUL, so a
+// separator alone cannot distinguish the expression identity from its label.
 func semanticPairKey(identity, display string) string {
 	if identity == display && strings.IndexByte(display, 0) < 0 {
 		return display
@@ -145,17 +147,19 @@ func semanticPairKey(identity, display string) string {
 }
 
 func semanticAstDisplayName(key string) string {
-	if !strings.HasPrefix(key, "\x00") {
+	frame, ok := strings.CutPrefix(key, "\x00")
+	if !ok {
 		return key
 	}
-	rest := key[1:]
-	sep := strings.IndexByte(rest, 0)
-	if sep > 0 {
-		if n, err := strconv.Atoi(rest[:sep]); err == nil && n >= 0 && sep+1+n < len(rest) && rest[sep+1+n] == 0 {
-			return rest[sep+1+n+1:]
-		}
+	length, payload, ok := strings.Cut(frame, "\x00")
+	if !ok {
+		return key
 	}
-	return key
+	n, err := strconv.Atoi(length)
+	if err != nil || n < 0 || n >= len(payload) || payload[n] != 0 {
+		return key
+	}
+	return payload[n+1:]
 }
 
 func windowFuncAstName(astExpr *tree.FuncExpr) string {
