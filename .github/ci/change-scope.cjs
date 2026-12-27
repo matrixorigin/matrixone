@@ -20,7 +20,7 @@ function validPath(path) {
 }
 
 const sdkControlPaths = ['.github/workflows/python-sdk.yml',
-  '.github/ci/change-scope.cjs', '.github/workflows/entrypoint.yaml'];
+  '.github/ci/change-scope.cjs', '.github/workflows/entrypoint.yaml', '.github/workflows/approved-pr-ci.yml'];
 function category(path) {
   if (!validPath(path)) return 'full';
   if (path.startsWith('clients/python/') || path === '.github/workflows/python-sdk.yml') return 'sdk';

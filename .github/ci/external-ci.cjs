@@ -15,7 +15,7 @@
 
 const { setTimeout: sleep } = require('node:timers/promises');
 const { createHash } = require('node:crypto');
-const { mainEvent } = require('./pr-run.cjs');
+const { mainEvent, nativeWorkflow, approvalWorkflow } = require('./pr-run.cjs');
 const { mainRevision, verifyBase } = require('./change-scope.cjs');
 const { proveSync } = require('./sync-proof.cjs');
 
@@ -219,7 +219,9 @@ async function committedGrant(api, repo, { grant, text }) {
   if (['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(run.status)) return null;
   if (run.status !== 'completed' || run.conclusion !== 'success') throw Error('Untrusted grant origin');
   const { data: jobs } = await api.actions.listJobsForWorkflowRun({ ...repo, run_id: grant.run });
-  if (!jobs.jobs.some(j => j.name === 'Admission receipt ' + receipt(text) && j.conclusion === 'success'))
+  const proof = 'Confirm ' + receipt(text);
+  if (!jobs.jobs.some(job => job.name === 'Admission receipt' && job.conclusion === 'success' &&
+      job.steps?.some(step => step.name === proof && step.conclusion === 'success')))
     throw Error('Missing controller receipt. Authorize the current SHA again.');
   return grant;
 }
@@ -346,31 +348,33 @@ async function checkWriterFork(api, repo, pr, record, runs) {
 
 // A direct approval needs a new PR event even if the contributor's original
 // run never started. Mergify watches this non-required check. Its label is
-// only a wake-up. The receipt binds one exact entrypoint run.
+// only a wake-up. The receipt binds one exact approval run.
 async function requestRun(api, repo, pr, grant, record, wait, now) {
   await checkIdle(api, repo, pr);
-  const readRuns = async () => {
-    const { data } = await api.actions.listWorkflowRuns({ ...repo, workflow_id: 'entrypoint.yaml',
+  const readRuns = async workflow => {
+    const { data } = await api.actions.listWorkflowRuns({ ...repo, workflow_id: workflow,
       event: 'pull_request_target', head_sha: grant.head, per_page: 100 });
     if (data.total_count !== data.workflow_runs.length) throw Error('Incomplete CI run history');
     const runs = [];
     for (const run of data.workflow_runs) {
       const event = mainEvent(run);
-      if (event?.number === pr.number && run.repository.id === grant.repository &&
+      if (run.path === '.github/workflows/' + workflow &&
+          event?.number === pr.number && run.repository.id === grant.repository &&
           run.head_repository?.id === pr.head.repo.id && run.head_branch === pr.head.ref &&
           run.head_sha === grant.head) runs.push({ ...run, action: event.action });
     }
     return runs;
   };
-  const previous = await readRuns();
-  await checkWriterFork(api, repo, pr, record, previous);
+  const native = await readRuns(nativeWorkflow);
+  await checkWriterFork(api, repo, pr, record, native);
+  const previous = await readRuns(approvalWorkflow);
   const prior = record?.grant;
   // A waiting sync has no tests to displace. A failed controller may
   // have written a check before it stopped, without completing its receipt.
-  const active = previous.filter(run => run.status !== 'completed' && isMergify(run.actor));
+  const active = run => run.status !== 'completed' && isMergify(run.actor);
   const sync = prior?.before && prior.historyOnly === false &&
-    active.some(run => run.action === 'synchronize');
-  if (active.some(run => run.action === 'labeled') || (sync && !failed(await issuingRun(api, repo, prior))))
+    native.some(run => active(run) && run.action === 'synchronize');
+  if (previous.some(active) || (sync && !failed(await issuingRun(api, repo, prior))))
     throw Error('Wait for the previous CI request to finish');
   const seen = new Set(previous.map(run => run.id));
   const { data: check } = await api.checks.create({ ...repo, name: requestName,
@@ -381,8 +385,7 @@ async function requestRun(api, repo, pr, grant, record, wait, now) {
   try {
     for (let i = 0; i < 12; i++) {
       await wait(10000);
-      const fresh = (await readRuns()).filter(run =>
-        isMergify(run.actor) && run.action === 'labeled' && !seen.has(run.id));
+      const fresh = (await readRuns(approvalWorkflow)).filter(run => isMergify(run.actor) && !seen.has(run.id));
       if (now() > deadline) break;
       if (!fresh.length) continue;
       const [run] = fresh;
@@ -484,6 +487,56 @@ async function admit({ github, context, env = process.env, wait = sleep, now = D
   }
 }
 
+// Only the protected label caller publishes a check explicitly. Native
+// submissions keep the original CI Required job in MatrixOne ALL CI.
+async function publish({ github, context, core, env = process.env, wait = sleep, now = Date.now }) {
+  const { repo, payload, runId } = context;
+  const { repository, pull_request: pr } = payload;
+  const attempt = env.GITHUB_RUN_ATTEMPT;
+  const caller = repository.full_name + '/.github/workflows/' + approvalWorkflow + '@refs/heads/main';
+  if (context.eventName !== 'pull_request_target' || env.GITHUB_WORKFLOW_REF !== caller ||
+      payload.action !== 'labeled' || payload.label?.name !== 'ci:run-approved' || !isMergify(payload.sender) ||
+      env.GITHUB_ACTOR_ID !== String(mergify) || !Number.isSafeInteger(runId) || runId < 1 ||
+      !/^[1-9]\d*$/.test(attempt)) throw Error('Invalid approval publisher');
+  deployment(repository, env);
+  const head = pr.head.sha;
+  const external = 'approved-pr-ci/' + runId + '/' + attempt;
+  const verify = async () => {
+    if (await admit({ github, context, env, wait, now }) !== 'external:' + head)
+      throw Error('Approval does not belong to this run');
+  };
+  const { checks } = github.rest;
+  if (env.PHASE === 'start') {
+    await verify();
+    const { data } = await checks.create({ ...repo, name: 'CI Required', head_sha: head,
+      external_id: external, status: 'in_progress',
+      details_url: 'https://github.com/' + repository.full_name + '/actions/runs/' + runId + '/attempts/' + attempt });
+    if (!Number.isSafeInteger(data.id) || data.id < 1) throw Error('Missing required check ID');
+    core.setOutput('check_id', String(data.id));
+    return;
+  }
+
+  const id = Number(env.CHECK_ID);
+  if (env.PHASE !== 'finish' || !Number.isSafeInteger(id) || id < 1) throw Error('Invalid required check ID');
+  const target = { ...repo, check_run_id: id };
+  const { data: check } = await checks.get(target);
+  if (check.id !== id || check.app?.id !== 15368 || check.name !== 'CI Required' ||
+      check.external_id !== external || check.head_sha !== head || check.status !== 'in_progress')
+    throw Error('Required check does not belong to this attempt');
+
+  // A stale retry must never complete an earlier attempt's check. Once
+  // ownership is proven, failed tests and revoked grants close it as failed.
+  let conclusion = 'failure';
+  try {
+    if (env.RESULT !== 'success' || env.VERIFIED_ATTEMPT !== attempt)
+      throw Error('The approved revision did not pass CI on this attempt');
+    await verify();
+    conclusion = 'success';
+  } finally {
+    await checks.update({ ...target, status: 'completed', conclusion });
+  }
+}
+
 async function controller({ github, context, core, env = process.env, now = Date.now, proof = proveSync,
   wait = sleep }) {
   const { payload, eventName, repo } = context;
@@ -572,4 +625,4 @@ async function controller({ github, context, core, env = process.env, now = Date
   core.setOutput('receipt', receipt(text));
 }
 
-module.exports = { controller, admit };
+module.exports = { controller, admit, publish };
