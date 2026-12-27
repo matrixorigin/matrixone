@@ -1673,6 +1673,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Keep CREATE's historical acceptance of other charset declarations.
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&cType, def.Attributes)
+			if inherited := stmt.InheritedTableDefault; inherited != nil && inherited.LegacyTextColumns[def.Name.ColName()] &&
+				columnCollationAttribute(def.Attributes) == "utf8mb4_unicode_ci" {
+				cType.EnumEncoding = types.EnumCollationLegacy
+			}
 			isGen := false
 			for _, attr := range def.Attributes {
 				switch attr.(type) {

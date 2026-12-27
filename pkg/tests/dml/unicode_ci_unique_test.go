@@ -326,13 +326,22 @@ func TestUnicodeCIRawIndexBackfill(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx := t.Context()
 				db, _ := openBranchTestDatabase(t, c)
-				execSQLDB(t, ctx, db, "create table t(id int primary key, k varchar(16) collate utf8mb4_unicode_ci, c int)")
-				execSQLDB(t, ctx, db, "insert into t values (1,'Maß',3),(2,'Mass',3)")
+				execSQLDB(t, ctx, db, "create table t(id int primary key, k varchar(16) collate utf8mb4_unicode_ci, c int, v int default 0)")
+				execSQLDB(t, ctx, db, "insert into t(id,k,c) values (1,'Maß',3),(2,'Mass',3)")
+				check := func(n int) {
+					t.Helper()
+					require.Equal(t, []int{1, 2}, queryIntColumn(t, ctx, db, "select id from t where k='Mass' order by id"))
+					execSQLDB(t, ctx, db, "update t set v=v+1 where k='Mass'")
+					require.Equal(t, []int{n, n}, queryIntColumn(t, ctx, db, "select v from t order by id"))
+				}
+				check(1)
 				// Neither key uses the full-column Unicode weight encoding.
 				execSQLDB(t, ctx, db, tc.ddl)
-				_, err := db.ExecContext(ctx, "insert into t values (3,'Mass',3)")
+				_, err := db.ExecContext(ctx, "insert into t(id,k,c) values (3,'Mass',3)")
 				require.ErrorContains(t, err, "Duplicate entry")
-				require.Equal(t, []int{1, 2}, queryIntColumn(t, ctx, db, "select id from t order by id"))
+				check(2)
+				execSQLDB(t, ctx, db, "alter table t drop index uk")
+				check(3)
 			})
 		}
 	})

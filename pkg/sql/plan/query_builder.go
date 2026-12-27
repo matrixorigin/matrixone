@@ -12500,8 +12500,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			return moerr.NewSyntaxErrorf(builder.GetContext(), "table name %q specified more than once", table)
 		}
 
+		var unicodeCI []bool
 		if node.NodeType == plan.Node_TABLE_SCAN {
-			node.TableDef = bindRawTextKeys(node.TableDef)
+			node.TableDef, unicodeCI = bindTableTextColumns(builder.GetContext(), node.TableDef)
 		}
 		colLength := len(node.TableDef.Cols)
 		cols = make([]string, colLength)
@@ -12543,9 +12544,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding = NewBinding(tag, nodeID, db, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
 		binding.originCols = originCols
-		if node.NodeType == plan.Node_TABLE_SCAN {
-			binding.bindUnicodeCIColumns(builder.GetContext(), node.TableDef)
-		}
+		binding.unicodeCI = unicodeCI
 	} else {
 		// Subquery
 		subCtx := builder.ctxByNode[nodeID]

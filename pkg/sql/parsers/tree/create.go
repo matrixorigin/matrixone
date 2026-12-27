@@ -985,6 +985,7 @@ type InheritedTableDefault struct {
 	// CREATE folds identifiers. COPY, LIKE, CLONE and partition creation
 	// must use the same spelling for every member of a renamed index.
 	IndexNames             map[string]string
+	LegacyTextColumns      map[string]bool // ALTER COPY only
 	DefaultCharset         uint32
 	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
 }
