@@ -156,6 +156,11 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	// A quantified comparison is bound in the inner scope. Its left operand
 	// may still refer to the outer table, and its right to a projected column.
 	for scope := bc; scope != nil && pos >= 0; scope = scope.parent {
+		if scope.repeatedUpdateRole != nil {
+			if origRel, origCol, ok := scope.repeatedUpdateRole.capturedColRef(rel, pos); ok {
+				rel, pos = origRel, origCol
+			}
+		}
 		if b := scope.bindingByTag[rel]; b != nil {
 			return b.isUnicodeCIColumn(pos)
 		}

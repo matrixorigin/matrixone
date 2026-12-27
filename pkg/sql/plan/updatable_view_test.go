@@ -5139,4 +5139,90 @@ func TestUpdatableViewR11eOrderValuesAndODKURowAliasBoundaries(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, collectVarRefNames(pQualZ.GetQuery()), "z")
 	})
+
+	t.Run("M3_unicode_ci_view_filter_check_option_and_repeated_update_parity", func(t *testing.T) {
+		uciCols := []*plan.ColDef{
+			intCol("id", true, false, nil),
+			{
+				Name:       "s",
+				OriginName: "s",
+				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 20, EnumEncoding: types.EnumCollationGeneralCI},
+				Default:    &plan.Default{NullAbility: true},
+			},
+			intCol("hit", false, true, nil),
+			rowIDCol,
+		}
+		n2i := make(map[string]int32, len(uciCols))
+		for i, c := range uciCols {
+			c.ColId = uint64(i)
+			n2i[c.Name] = int32(i)
+		}
+		uciTD := &plan.TableDef{
+			TblId:         998002,
+			Name:          "r11e_uci_t",
+			DbName:        db,
+			TableType:     catalog.SystemOrdinaryRel,
+			Createsql:     "create table r11e_uci_t (id int primary key, s varchar(20) collate utf8mb4_unicode_ci, hit int)",
+			Cols:          uciCols,
+			Name2ColIndex: n2i,
+			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
+		}
+		registerObj("r11e_uci_t", 998002, uciTD)
+		registerTable("r11e_uci_p", 998003, []*plan.ColDef{
+			intCol("pid", true, false, nil),
+			rowIDCol,
+		})
+		registerStarView("r11e_uci_v", "create view r11e_uci_v as select * from r11e_uci_t where s = 'ss' with check option", 998102, []string{"id", "s", "hit"}, []string{"id", "s", "hit"})
+		registerStarView("r11e_uci_v_sub", "create view r11e_uci_v_sub as select * from r11e_uci_t where exists (select 1 from r11e_uci_p where r11e_uci_t.s = 'ss' and pid = 1) with check option", 998103, []string{"id", "s", "hit"}, []string{"id", "s", "hit"})
+		registerStarView("r11e_uci_v_all", "create view r11e_uci_v_all as select * from r11e_uci_t where id > 0 with check option", 998104, []string{"id", "s", "hit"}, []string{"id", "s", "hit"})
+		registerStarView("r11e_uci_v_bet", "create view r11e_uci_v_bet as select * from r11e_uci_t where s between 'sr' and 'st' with check option", 998105, []string{"id", "s", "hit"}, []string{"id", "s", "hit"})
+
+		hasUnicodeCIFunc := func(q *plan.Query) bool {
+			found := false
+			var walk func(e *plan.Expr)
+			walk = func(e *plan.Expr) {
+				if e == nil || found {
+					return
+				}
+				if f := e.GetF(); f != nil {
+					if f.Func != nil && (f.Func.ObjName == "_unicode_ci_key" || f.Func.ObjName == "_unicode_ci_compare") {
+						found = true
+						return
+					}
+					for _, arg := range f.Args {
+						walk(arg)
+					}
+				}
+			}
+			for _, n := range q.GetNodes() {
+				if n == nil {
+					continue
+				}
+				for _, e := range n.FilterList {
+					walk(e)
+				}
+				for _, e := range n.ProjectList {
+					walk(e)
+				}
+				for _, e := range n.OnList {
+					walk(e)
+				}
+			}
+			return found
+		}
+
+		// Target scan filter (DELETE), scalar CHECK OPTION (INSERT & BETWEEN), subquery CHECK OPTION (INSERT),
+		// and repeated-update assignment subquery must all preserve utf8mb4_unicode_ci comparison semantics.
+		for _, sql := range []string{
+			"delete from r11e_uci_v",
+			"insert into r11e_uci_v values (1, 'ß', 0)",
+			"insert into r11e_uci_v_bet values (1, 'ß', 0)",
+			"insert into r11e_uci_v_sub values (1, 'ß', 0)",
+			"update r11e_uci_v_all a join r11e_uci_v_all b on a.id = b.id set a.hit = if(exists(select 1 from r11e_uci_p where a.s = 'ss' and pid = 1), 1, 0), b.hit = if(exists(select 1 from r11e_uci_p where b.s = 'ss' and pid = 1), 1, 0)",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			require.True(t, hasUnicodeCIFunc(p.GetQuery()), "expected _unicode_ci_key/_unicode_ci_compare in %s", sql)
+		}
+	})
 }

@@ -4512,11 +4512,12 @@ func bindViewCheckExprAgainstTable(
 	if spec.viewDefaultDB != "" {
 		checkBindCtx.defaultDatabase = spec.viewDefaultDB
 	}
-	cols := make([]string, len(tableDef.Cols))
-	colIsHidden := make([]bool, len(tableDef.Cols))
-	colTypes := make([]*plan.Type, len(tableDef.Cols))
-	defaults := make([]*plan.Default, len(tableDef.Cols))
-	for i, col := range tableDef.Cols {
+	boundDef, unicodeCI := bindTableTextColumns(builder.GetContext(), tableDef)
+	cols := make([]string, len(boundDef.Cols))
+	colIsHidden := make([]bool, len(boundDef.Cols))
+	colTypes := make([]*plan.Type, len(boundDef.Cols))
+	defaults := make([]*plan.Default, len(boundDef.Cols))
+	for i, col := range boundDef.Cols {
 		if col.Name == catalog.Row_ID {
 			colIsHidden[i] = true
 		} else {
@@ -4527,9 +4528,10 @@ func bindViewCheckExprAgainstTable(
 		colTypes[i] = &t
 		defaults[i] = col.Default
 	}
-	binding := NewBinding(0, -1, tableDef.DbName, tableDef.Name, tableDef.TblId, cols, colIsHidden, colTypes, false, defaults)
+	binding := NewBinding(0, -1, boundDef.DbName, boundDef.Name, boundDef.TblId, cols, colIsHidden, colTypes, false, defaults)
 	binding.isViewBaseRow = true
 	binding.colSourceTable = tableDef
+	binding.unicodeCI = unicodeCI
 	checkBindCtx.bindings = []*Binding{binding}
 	checkBindCtx.bindingByTag[0] = binding
 
@@ -4585,9 +4587,10 @@ func bindViewCheckExprOnNode(
 		checkBindCtx.viewChain = slices.Clone(spec.originViews)
 		checkBindCtx.directView = spec.directView
 	}
-	maxPos := int32(len(tableDef.Cols))
-	colPositions := make([]int32, len(tableDef.Cols))
-	for i, col := range tableDef.Cols {
+	boundDef, tblUnicodeCI := bindTableTextColumns(builder.GetContext(), tableDef)
+	maxPos := int32(len(boundDef.Cols))
+	colPositions := make([]int32, len(boundDef.Cols))
+	for i, col := range boundDef.Cols {
 		colPositions[i] = -1
 		if col.Name == catalog.Row_ID {
 			continue
@@ -4597,7 +4600,7 @@ func bindViewCheckExprOnNode(
 			return 0, nil, moerr.NewInternalErrorf(
 				builder.GetContext(),
 				"cannot find column %s.%s for view CHECK OPTION",
-				tableDef.Name,
+				boundDef.Name,
 				col.Name,
 			)
 		}
@@ -4610,7 +4613,7 @@ func bindViewCheckExprOnNode(
 	colIsHidden := make([]bool, maxPos)
 	colTypes := make([]*plan.Type, maxPos)
 	defaults := make([]*plan.Default, maxPos)
-	for i, col := range tableDef.Cols {
+	for i, col := range boundDef.Cols {
 		pos := colPositions[i]
 		if pos < 0 {
 			continue
@@ -4621,9 +4624,14 @@ func bindViewCheckExprOnNode(
 		colTypes[pos] = &t
 		defaults[pos] = col.Default
 	}
-	binding := NewBinding(inputTag, lastNodeID, tableDef.DbName, tableDef.Name, tableDef.TblId, cols, colIsHidden, colTypes, false, defaults)
+	binding := NewBinding(inputTag, lastNodeID, boundDef.DbName, boundDef.Name, boundDef.TblId, cols, colIsHidden, colTypes, false, defaults)
 	binding.isViewBaseRow = true
 	binding.colSourceTable = tableDef
+	for i := range boundDef.Cols {
+		if pos := colPositions[i]; pos >= 0 && i < len(tblUnicodeCI) && tblUnicodeCI[i] {
+			binding.markUnicodeCIColumn(int(pos))
+		}
+	}
 	checkBindCtx.bindings = []*Binding{binding}
 	checkBindCtx.bindingByTag[inputTag] = binding
 
@@ -4939,11 +4947,12 @@ func (builder *QueryBuilder) applyViewDMLTargetOccurrence(nodeID int32, alias st
 	}
 	scanTag := scanNode.BindingTags[0]
 	tableDef := scanNode.TableDef
-	cols := make([]string, len(tableDef.Cols))
-	colIsHidden := make([]bool, len(tableDef.Cols))
-	colTypes := make([]*plan.Type, len(tableDef.Cols))
-	defaults := make([]*plan.Default, len(tableDef.Cols))
-	for i, col := range tableDef.Cols {
+	boundDef, unicodeCI := bindTableTextColumns(builder.GetContext(), tableDef)
+	cols := make([]string, len(boundDef.Cols))
+	colIsHidden := make([]bool, len(boundDef.Cols))
+	colTypes := make([]*plan.Type, len(boundDef.Cols))
+	defaults := make([]*plan.Default, len(boundDef.Cols))
+	for i, col := range boundDef.Cols {
 		if col.Name == catalog.Row_ID {
 			colIsHidden[i] = true
 		} else {
@@ -4972,9 +4981,10 @@ func (builder *QueryBuilder) applyViewDMLTargetOccurrence(nodeID int32, alias st
 			layerCtx.viewChain = slices.Clone(wp.originViews)
 			layerCtx.directView = wp.directView
 		}
-		binding := NewBinding(scanTag, nodeID, tableDef.DbName, tableDef.Name, tableDef.TblId, cols, colIsHidden, colTypes, false, defaults)
+		binding := NewBinding(scanTag, nodeID, boundDef.DbName, boundDef.Name, boundDef.TblId, cols, colIsHidden, colTypes, false, defaults)
 		binding.isViewBaseRow = true
 		binding.colSourceTable = tableDef
+		binding.unicodeCI = unicodeCI
 		layerCtx.bindings = []*Binding{binding}
 		layerCtx.bindingByTag[scanTag] = binding
 

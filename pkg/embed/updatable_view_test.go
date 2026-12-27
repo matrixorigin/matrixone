@@ -2727,6 +2727,38 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			exec(t, "create procedure r11e_odku_sp_nz(in z int) 'begin insert into r11e_v (cid, cx) values (1, 88) as n(k, z) on duplicate key update cx = n.z; end'")
 			exec(t, "call r11e_odku_sp_nz(555)")
 			require.Equal(t, [][2]int{{1, 88}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// M3 post-merge #36258/#36255 parity: utf8mb4_unicode_ci ('ß' = 'ss', 's' != 'ß') must agree
+			// across SELECT, DELETE, scalar & subquery WITH CHECK OPTION, BETWEEN, and repeated-update subqueries.
+			exec(t, "create table r11e_uci_t (id int primary key, s varchar(20) collate utf8mb4_unicode_ci, hit int default 0)")
+			exec(t, "insert into r11e_uci_t values (1, 'ß', 0), (2, 'ss', 0), (3, 's', 0)")
+			exec(t, "create view r11e_uci_v as select id, s from r11e_uci_t where s = 'ss' with check option")
+			exec(t, "create table r11e_uci_p (pid int primary key)")
+			exec(t, "insert into r11e_uci_p values (1)")
+			exec(t, "create view r11e_uci_v_sub as select id, s from r11e_uci_t where exists (select 1 from r11e_uci_p where r11e_uci_t.s = 'ss' and pid = 1) with check option")
+			exec(t, "create view r11e_uci_v_bet as select id, s from r11e_uci_t where s between 'sr' and 'st' with check option")
+			exec(t, "create view r11e_uci_v_all as select id, s, hit from r11e_uci_t where id > 0 with check option")
+
+			// Scalar CHECK OPTION: 'ß' matches 'ss' under utf8mb4_unicode_ci (succeeds), while 's' does not (1369).
+			exec(t, "insert into r11e_uci_v values (4, 'ß')")
+			requireMySQLErr(t, execErr("insert into r11e_uci_v values (5, 's')"), 1369, "HY000")
+
+			// BETWEEN CHECK OPTION: 'ß' ('ss') is between 'sr' and 'st' under unicode_ci (succeeds), 's' is not (1369).
+			exec(t, "insert into r11e_uci_v_bet values (8, 'ß')")
+			requireMySQLErr(t, execErr("insert into r11e_uci_v_bet values (9, 's')"), 1369, "HY000")
+
+			// Subquery CHECK OPTION: 'ß' matches 'ss' under unicode_ci (succeeds), 's' fails 1369.
+			exec(t, "insert into r11e_uci_v_sub values (6, 'ß')")
+			requireMySQLErr(t, execErr("insert into r11e_uci_v_sub values (7, 's')"), 1369, "HY000")
+
+			// Dual-alias repeated UPDATE with assignment subquery reading unicode_ci column:
+			// id=1 ('ß'), 2 ('ss'), 4 ('ß'), 6 ('ß'), 8 ('ß') match 'ss' -> hit=1; id=3 ('s') -> hit=0.
+			exec(t, "update r11e_uci_v_all a join r11e_uci_v_all b on a.id = b.id set a.hit = if(exists(select 1 from r11e_uci_p where a.s = 'ss' and pid = 1), 1, 0), b.hit = if(exists(select 1 from r11e_uci_p where b.s = 'ss' and pid = 1), 1, 0)")
+			require.Equal(t, [][2]int{{1, 1}, {2, 1}, {3, 0}, {4, 1}, {6, 1}, {8, 1}}, queryPairs(t, "select id, hit from r11e_uci_t order by id"))
+
+			// DELETE through view r11e_uci_v (WHERE s = 'ss') must delete all unicode_ci matches (1, 2, 4, 6, 8), leaving only (3, 's').
+			exec(t, "delete from r11e_uci_v")
+			require.Equal(t, [][2]int{{3, 0}}, queryPairs(t, "select id, hit from r11e_uci_t order by id"))
 		})
 	})
 }
