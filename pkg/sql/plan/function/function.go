@@ -1553,6 +1553,15 @@ func returnsUint8([]types.Type) types.Type     { return types.T_uint8.ToType() }
 func returnsVarbinary([]types.Type) types.Type { return types.T_varbinary.ToType() }
 func returnsVarchar([]types.Type) types.Type   { return types.T_varchar.ToType() }
 
+// scalarOp binds only the callbacks returned by GetExecuteMethod.
+// Output borrowing and row admission belong to the plan-level Execution.
+type scalarOp struct {
+	Eval     executeLogicOfOverload
+	Reset    executeResetOfOverload
+	Free     executeFreeOfOverload
+	Retained executeRetainedBytesOfOverload
+}
+
 // an overload of a function.
 // stores all information about execution logic.
 type overload struct {
@@ -1574,7 +1583,7 @@ type overload struct {
 	// Use eval for a stateless function or newOp for expression-local state.
 	// The factory binds the evaluator and its lifecycle hooks to one instance.
 	eval  executeLogicOfOverload
-	newOp func() Execution
+	newOp func() scalarOp
 
 	// A callable also offers borrowed output for whole-batch evaluation.
 	newCallableOp func() CallableOp

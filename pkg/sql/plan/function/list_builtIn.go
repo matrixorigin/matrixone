@@ -1024,15 +1024,15 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().iLikeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().iLikeFn}
 				},
 			},
 			{
 				overloadId: 1,
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().iLikeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().iLikeFn}
 				},
 			},
 		},
@@ -1061,8 +1061,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonExtract().jsonExtract}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtract}
 				},
 			},
 		},
@@ -1079,8 +1079,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonExtract().jsonExtractString}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtractString}
 				},
 			},
 		},
@@ -1097,8 +1097,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    returnsFloat64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonExtract().jsonExtractFloat64}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtractFloat64}
 				},
 			},
 		},
@@ -1145,8 +1145,8 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonRow().jsonRow}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonRow().jsonRow}
 				},
 			},
 		},
@@ -1171,8 +1171,8 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonArray().jsonArray}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonArray().jsonArray}
 				},
 			},
 		},
@@ -1199,8 +1199,8 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonObject().jsonObject}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonObject().jsonObject}
 				},
 			},
 		},
@@ -1226,15 +1226,15 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonType().jsonTypeLegacy}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonType().jsonTypeLegacy}
 				},
 			},
 			{
 				overloadId: 1,
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonType().jsonType}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonType().jsonType}
 				},
 			},
 		},
@@ -1391,8 +1391,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    returnsInt64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonContains().jsonContains}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonContains().jsonContains}
 				},
 			},
 		},
@@ -1431,8 +1431,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    returnsInt64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonContainsPath().jsonContainsPath}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonContainsPath().jsonContainsPath}
 				},
 			},
 		},
@@ -1869,8 +1869,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJq().jq}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJq().jq}
 				},
 			},
 		},
@@ -1887,8 +1887,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJq().tryJq}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJq().tryJq}
 				},
 			},
 		},
@@ -1906,9 +1906,9 @@ var supportedStringBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					op := newOpBuiltInWasm()
-					return Execution{Eval: op.wasm, Reset: op.Reset, Free: op.Close}
+					return scalarOp{Eval: op.wasm, Reset: op.Reset, Free: op.Close}
 				},
 			},
 		},
@@ -1926,9 +1926,9 @@ var supportedStringBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					op := newOpBuiltInWasm()
-					return Execution{Eval: op.tryWasm, Reset: op.Reset, Free: op.Close}
+					return scalarOp{Eval: op.tryWasm, Reset: op.Reset, Free: op.Close}
 				},
 			},
 		},
@@ -1952,9 +1952,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					op := newOpOnnxRun()
-					return Execution{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
+					return scalarOp{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
 				},
 			},
 			{
@@ -1965,9 +1965,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					op := newOpOnnxRun()
-					return Execution{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
+					return scalarOp{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
 				},
 			},
 		},
@@ -1984,8 +1984,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInStarlark().starlark}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInStarlark().starlark}
 				},
 			},
 		},
@@ -2002,8 +2002,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInStarlark().tryStarlark}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInStarlark().tryStarlark}
 				},
 			},
 		},
@@ -2025,9 +2025,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					op := newOpScriptUdfAlias(udf.LanguageStarlark)
-					return Execution{Eval: op.eval, Free: op.free}
+					return scalarOp{Eval: op.eval, Free: op.free}
 				},
 				newMultiOp: func() executeMultiLogicOfOverload {
 					return newOpScriptUdfAlias(udf.LanguageStarlark).evalMulti
@@ -2049,9 +2049,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					op := newOpScriptUdfAlias(udf.LanguageJq)
-					return Execution{Eval: op.eval, Free: op.free}
+					return scalarOp{Eval: op.eval, Free: op.free}
 				},
 				newMultiOp: func() executeMultiLogicOfOverload {
 					return newOpScriptUdfAlias(udf.LanguageJq).evalMulti
@@ -2095,8 +2095,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar},
 				retType:    returnsVarchar,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInLlmFunction().llmChat}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInLlmFunction().llmChat}
 				},
 			},
 		},
@@ -2115,8 +2115,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float32.ToType()
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInLlmFunction().llmEmbedding}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInLlmFunction().llmEmbedding}
 				},
 			},
 		},
@@ -2133,8 +2133,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonSet().buildJsonSet}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonSet}
 				},
 			},
 		},
@@ -2151,8 +2151,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonSet().buildJsonInsert}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonInsert}
 				},
 			},
 		},
@@ -2169,8 +2169,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonSet().buildJsonReplace}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonReplace}
 				},
 			},
 		},
@@ -2187,8 +2187,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonSet().buildJsonArrayAppend}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonArrayAppend}
 				},
 			},
 		},
@@ -2205,8 +2205,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonSet().buildJsonArrayInsert}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonArrayInsert}
 				},
 			},
 		},
@@ -2223,8 +2223,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_json, types.T_varchar},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonRemove().buildJsonRemove}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonRemove().buildJsonRemove}
 				},
 			},
 		},
@@ -2241,8 +2241,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonMerge().buildJsonMergePatch}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonMerge().buildJsonMergePatch}
 				},
 			},
 		},
@@ -2259,8 +2259,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    returnsJSON,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInJsonMerge().buildJsonMergePreserve}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInJsonMerge().buildJsonMergePreserve}
 				},
 			},
 		},
@@ -2496,8 +2496,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInNotRegMatch}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInNotRegMatch}
 				},
 			},
 		},
@@ -2563,8 +2563,8 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegMatch}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegMatch}
 				},
 			},
 		},
@@ -2584,40 +2584,40 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsInt64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64},
 				retType:    returnsInt64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
 				retType:    returnsInt64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_int8},
 				retType:    returnsInt64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_int8, types.T_varchar},
 				retType:    returnsInt64,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 		},
@@ -2636,16 +2636,16 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpLike}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpLike}
 				},
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpLike}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpLike}
 				},
 			},
 		},
@@ -2667,8 +2667,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 			{
@@ -2677,8 +2677,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 			{
@@ -2687,8 +2687,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 			{
@@ -2697,8 +2697,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 		},
@@ -2720,8 +2720,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 
@@ -2731,8 +2731,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 
@@ -2742,8 +2742,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 			{
@@ -2752,8 +2752,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 		},
@@ -2865,9 +2865,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					opSerial := newOpSerial()
-					return Execution{Eval: opSerial.BuiltInSerial, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
+					return scalarOp{Eval: opSerial.BuiltInSerial, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -2889,9 +2889,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					opSerial := newOpSerial()
-					return Execution{Eval: opSerial.BuiltInSerialFull, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
+					return scalarOp{Eval: opSerial.BuiltInSerialFull, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -2914,9 +2914,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					opSerial := newOpSerial()
-					return Execution{Eval: opSerial.BuiltInPhysicalSerial, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
+					return scalarOp{Eval: opSerial.BuiltInPhysicalSerial, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -2937,9 +2937,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					opSerial := newOpSerial()
-					return Execution{Eval: opSerial.BuiltInPhysicalSerialFull, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
+					return scalarOp{Eval: opSerial.BuiltInPhysicalSerialFull, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -3096,16 +3096,16 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newImplPrefixIn().doPrefixIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newImplPrefixIn().doPrefixIn}
 				},
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar, types.T_tuple},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newImplPrefixIn().doPrefixIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newImplPrefixIn().doPrefixIn}
 				},
 			},
 			scalarOverload(2, []types.T{types.T_varchar, types.T_varbinary}, returnsBool, prefixInScalar),
@@ -6252,7 +6252,7 @@ var supportedMathBuiltIns = []FuncNew{
 				overloadId: BitCountFloat32FieldOverload,
 				args:       []types.T{types.T_float32},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:      func() Execution { return Execution{Eval: bitCountFloatField[float32](0x1p63, math.MinInt64, false)} },
+				newOp:      func() scalarOp { return scalarOp{Eval: bitCountFloatField[float32](0x1p63, math.MinInt64, false)} },
 			},
 			{
 				// DOUBLE field conversion emits one truncation warning per selected row
@@ -6261,8 +6261,8 @@ var supportedMathBuiltIns = []FuncNew{
 				rowScopedDiagnostics: true,
 				args:                 []types.T{types.T_float64},
 				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp: func() Execution {
-					return Execution{Eval: bitCountFloatField[float64](0x1.fffffffffffffp62, math.MaxInt64, true)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: bitCountFloatField[float64](0x1.fffffffffffffp62, math.MaxInt64, true)}
 				},
 			},
 			{
@@ -6284,8 +6284,8 @@ var supportedMathBuiltIns = []FuncNew{
 				overloadId: BitCountFloat64LiteralOverload,
 				args:       []types.T{types.T_float64},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp: func() Execution {
-					return Execution{Eval: bitCountFloatField[float64](0x1p63, math.MaxInt64, false)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: bitCountFloatField[float64](0x1p63, math.MaxInt64, false)}
 				},
 			},
 			{
@@ -6294,8 +6294,8 @@ var supportedMathBuiltIns = []FuncNew{
 				overloadId: BitCountFloat64ParamOverload,
 				args:       []types.T{types.T_float64},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp: func() Execution {
-					return Execution{Eval: bitCountFloatField[float64](0x1p63, math.MinInt64, false)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: bitCountFloatField[float64](0x1p63, math.MinInt64, false)}
 				},
 			},
 		},
@@ -6406,8 +6406,8 @@ var supportedMathBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar},
 				retType:    returnsUint64,
-				newOp: func() Execution {
-					return Execution{Eval: newCrc32ExecContext().builtInCrc32}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newCrc32ExecContext().builtInCrc32}
 				},
 			},
 		},
@@ -10286,8 +10286,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_varchar},
 				retType:    returnsBlob,
-				newOp: func() Execution {
-					return Execution{Eval: unzipFile(openUnzipFilePath)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: unzipFile(openUnzipFilePath)}
 				},
 			},
 			{
@@ -10295,8 +10295,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_char},
 				retType:    returnsBlob,
-				newOp: func() Execution {
-					return Execution{Eval: unzipFile(openUnzipFilePath)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: unzipFile(openUnzipFilePath)}
 				},
 			},
 			{
@@ -10304,8 +10304,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_datalink},
 				retType:    returnsBlob,
-				newOp: func() Execution {
-					return Execution{Eval: unzipFile(openUnzipFileDatalink)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: unzipFile(openUnzipFileDatalink)}
 				},
 			},
 		},
@@ -11206,8 +11206,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_datetime},
 				retType:    returnsUUID,
-				newOp: func() Execution {
-					return Execution{Eval: makeBuiltInUUIDBoundary(7)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: makeBuiltInUUIDBoundary(7)}
 				},
 			},
 			{
@@ -11215,8 +11215,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_int64, types.T_int64},
 				retType:    returnsUUID,
-				newOp: func() Execution {
-					return Execution{Eval: makeBuiltInUUIDShifted(7)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: makeBuiltInUUIDShifted(7)}
 				},
 			},
 		},
@@ -11240,8 +11240,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_datetime},
 				retType:    returnsUUID,
-				newOp: func() Execution {
-					return Execution{Eval: makeBuiltInUUIDBoundary(1)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: makeBuiltInUUIDBoundary(1)}
 				},
 			},
 			{
@@ -11249,8 +11249,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_int64, types.T_int64},
 				retType:    returnsUUID,
-				newOp: func() Execution {
-					return Execution{Eval: makeBuiltInUUIDShifted(1)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: makeBuiltInUUIDShifted(1)}
 				},
 			},
 		},
@@ -11291,8 +11291,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_datetime},
 				retType:    returnsUUID,
-				newOp: func() Execution {
-					return Execution{Eval: makeBuiltInUUIDBoundary(6)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: makeBuiltInUUIDBoundary(6)}
 				},
 			},
 			{
@@ -11300,8 +11300,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:   true,
 				args:       []types.T{types.T_int64, types.T_int64},
 				retType:    returnsUUID,
-				newOp: func() Execution {
-					return Execution{Eval: makeBuiltInUUIDShifted(6)}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: makeBuiltInUUIDShifted(6)}
 				},
 			},
 		},

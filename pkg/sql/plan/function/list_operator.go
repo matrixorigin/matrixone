@@ -863,8 +863,8 @@ var supportedOperators = []FuncNew{
 					types.T_char,
 				},
 				retType: returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().likeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().likeFn}
 				},
 			},
 			{
@@ -874,8 +874,8 @@ var supportedOperators = []FuncNew{
 					types.T_varchar,
 				},
 				retType: returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().likeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().likeFn}
 				},
 			},
 			{
@@ -885,8 +885,8 @@ var supportedOperators = []FuncNew{
 					types.T_text,
 				},
 				retType: returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().likeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().likeFn}
 				},
 			},
 			{
@@ -897,8 +897,8 @@ var supportedOperators = []FuncNew{
 					types.T_varchar,
 				},
 				retType: returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().likeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().likeFn}
 				},
 			},
 			{
@@ -909,8 +909,8 @@ var supportedOperators = []FuncNew{
 					types.T_varchar,
 				},
 				retType: returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().likeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().likeFn}
 				},
 			},
 			{
@@ -921,8 +921,8 @@ var supportedOperators = []FuncNew{
 					types.T_varchar,
 				},
 				retType: returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpBuiltInRegexp().likeFn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpBuiltInRegexp().likeFn}
 				},
 			},
 		},
@@ -940,7 +940,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_uint8, types.T_uint8},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint8](false)
 				},
 			},
@@ -948,7 +948,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_uint16, types.T_uint16},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint16](false)
 				},
 			},
@@ -956,7 +956,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 2,
 				args:       []types.T{types.T_uint32, types.T_uint32},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint32](false)
 				},
 			},
@@ -964,7 +964,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 3,
 				args:       []types.T{types.T_uint64, types.T_uint64},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint64](false)
 				},
 			},
@@ -972,7 +972,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 4,
 				args:       []types.T{types.T_int8, types.T_int8},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int8](false)
 				},
 			},
@@ -980,7 +980,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 5,
 				args:       []types.T{types.T_int16, types.T_int16},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int16](false)
 				},
 			},
@@ -988,7 +988,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 6,
 				args:       []types.T{types.T_int32, types.T_int32},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int32](false)
 				},
 			},
@@ -996,7 +996,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 7,
 				args:       []types.T{types.T_int64, types.T_int64},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int64](false)
 				},
 			},
@@ -1004,176 +1004,176 @@ var supportedOperators = []FuncNew{
 				overloadId: 8,
 				args:       []types.T{types.T_float32, types.T_float32},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[float32]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[float32]().operatorIn}
 				},
 			},
 			{
 				overloadId: 9,
 				args:       []types.T{types.T_float64, types.T_float64},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[float64]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[float64]().operatorIn}
 				},
 			},
 			{
 				overloadId: 10,
 				args:       []types.T{types.T_decimal64, types.T_decimal64},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Decimal64]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Decimal64]().operatorIn}
 				},
 			},
 			{
 				overloadId: 11,
 				args:       []types.T{types.T_decimal128, types.T_decimal128},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Decimal128]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Decimal128]().operatorIn}
 				},
 			},
 			{
 				overloadId: 100,
 				args:       []types.T{types.T_decimal256, types.T_decimal256},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Decimal256]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Decimal256]().operatorIn}
 				},
 			},
 			{
 				overloadId: 12,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 13,
 				args:       []types.T{types.T_char, types.T_char},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 14,
 				args:       []types.T{types.T_date, types.T_date},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Date]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Date]().operatorIn}
 				},
 			},
 			{
 				overloadId: 15,
 				args:       []types.T{types.T_datetime, types.T_datetime},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Datetime]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Datetime]().operatorIn}
 				},
 			},
 			{
 				overloadId: 16,
 				args:       []types.T{types.T_bool, types.T_bool},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[bool]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[bool]().operatorIn}
 				},
 			},
 			{
 				overloadId: 17,
 				args:       []types.T{types.T_timestamp, types.T_timestamp},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Timestamp]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Timestamp]().operatorIn}
 				},
 			},
 			{
 				overloadId: 18,
 				args:       []types.T{types.T_blob, types.T_blob},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 19,
 				args:       []types.T{types.T_uuid, types.T_uuid},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Uuid]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Uuid]().operatorIn}
 				},
 			},
 			{
 				overloadId: 20,
 				args:       []types.T{types.T_text, types.T_text},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 21,
 				args:       []types.T{types.T_time, types.T_time},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Time]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Time]().operatorIn}
 				},
 			},
 			{
 				overloadId: 22,
 				args:       []types.T{types.T_binary, types.T_binary},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 23,
 				args:       []types.T{types.T_varbinary, types.T_varbinary},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 24,
 				args:       []types.T{types.T_year, types.T_year},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.MoYear]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.MoYear]().operatorIn}
 				},
 			},
 			{
 				overloadId: 24,
 				args:       []types.T{types.T_array_float32, types.T_array_float32},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 25,
 				args:       []types.T{types.T_array_float64, types.T_array_float64},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorIn}
 				},
 			},
 			{
 				overloadId: 101,
 				args:       []types.T{types.T_enum, types.T_enum},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Enum]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Enum]().operatorIn}
 				},
 			},
 			{
 				overloadId: 102,
 				args:       []types.T{types.T_bit, types.T_bit},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[uint64]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[uint64]().operatorIn}
 				},
 			},
 			// bf16/float16/float8/float4: stored values are canonical (one zero, no NaN), so
@@ -1182,64 +1182,64 @@ var supportedOperators = []FuncNew{
 				overloadId: 103,
 				args:       []types.T{types.T_bf16, types.T_bf16},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.BF16]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.BF16]().operatorIn}
 				},
 			},
 			{
 				overloadId: 104,
 				args:       []types.T{types.T_float16, types.T_float16},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Float16]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Float16]().operatorIn}
 				},
 			},
 			{
 				overloadId: 105,
 				args:       []types.T{types.T_float8, types.T_float8},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Float8]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Float8]().operatorIn}
 				},
 			},
 			{
 				overloadId: 106,
 				args:       []types.T{types.T_float4, types.T_float4},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Float4]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Float4]().operatorIn}
 				},
 			},
 			{
 				overloadId: 107,
 				args:       []types.T{types.T_rune1, types.T_rune1},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune1]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune1]().operatorIn}
 				},
 			},
 			{
 				overloadId: 108,
 				args:       []types.T{types.T_rune2, types.T_rune2},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune2]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune2]().operatorIn}
 				},
 			},
 			{
 				overloadId: 109,
 				args:       []types.T{types.T_rune3, types.T_rune3},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune3]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune3]().operatorIn}
 				},
 			},
 			{
 				overloadId: 110,
 				args:       []types.T{types.T_rune4, types.T_rune4},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune4]().operatorIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune4]().operatorIn}
 				},
 			},
 		},
@@ -1257,7 +1257,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_uint8, types.T_uint8},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint8](true)
 				},
 			},
@@ -1265,7 +1265,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_uint16, types.T_uint16},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint16](true)
 				},
 			},
@@ -1273,7 +1273,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 2,
 				args:       []types.T{types.T_uint32, types.T_uint32},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint32](true)
 				},
 			},
@@ -1281,7 +1281,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 3,
 				args:       []types.T{types.T_uint64, types.T_uint64},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[uint64](true)
 				},
 			},
@@ -1289,7 +1289,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 4,
 				args:       []types.T{types.T_int8, types.T_int8},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int8](true)
 				},
 			},
@@ -1297,7 +1297,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 5,
 				args:       []types.T{types.T_int16, types.T_int16},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int16](true)
 				},
 			},
@@ -1305,7 +1305,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 6,
 				args:       []types.T{types.T_int32, types.T_int32},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int32](true)
 				},
 			},
@@ -1313,7 +1313,7 @@ var supportedOperators = []FuncNew{
 				overloadId: 7,
 				args:       []types.T{types.T_int64, types.T_int64},
 				retType:    returnsBool,
-				newOp: func() Execution {
+				newOp: func() scalarOp {
 					return newIntegerIn[int64](true)
 				},
 			},
@@ -1321,144 +1321,144 @@ var supportedOperators = []FuncNew{
 				overloadId: 8,
 				args:       []types.T{types.T_float32, types.T_float32},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[float32]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[float32]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 9,
 				args:       []types.T{types.T_float64, types.T_float64},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[float64]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[float64]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 10,
 				args:       []types.T{types.T_decimal64, types.T_decimal64},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Decimal64]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Decimal64]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 11,
 				args:       []types.T{types.T_decimal128, types.T_decimal128},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Decimal128]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Decimal128]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 100,
 				args:       []types.T{types.T_decimal256, types.T_decimal256},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Decimal256]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Decimal256]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 12,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 13,
 				args:       []types.T{types.T_char, types.T_char},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 14,
 				args:       []types.T{types.T_date, types.T_date},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Date]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Date]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 15,
 				args:       []types.T{types.T_datetime, types.T_datetime},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Datetime]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Datetime]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 16,
 				args:       []types.T{types.T_bool, types.T_bool},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[bool]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[bool]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 17,
 				args:       []types.T{types.T_timestamp, types.T_timestamp},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Timestamp]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Timestamp]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 18,
 				args:       []types.T{types.T_blob, types.T_blob},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 19,
 				args:       []types.T{types.T_uuid, types.T_uuid},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Uuid]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Uuid]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 20,
 				args:       []types.T{types.T_text, types.T_text},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 21,
 				args:       []types.T{types.T_time, types.T_time},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Time]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Time]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 22,
 				args:       []types.T{types.T_binary, types.T_binary},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 23,
 				args:       []types.T{types.T_varbinary, types.T_varbinary},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorStrIn().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorStrIn().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 24,
 				args:       []types.T{types.T_year, types.T_year},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.MoYear]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.MoYear]().operatorNotIn}
 				},
 			},
 
@@ -1466,8 +1466,8 @@ var supportedOperators = []FuncNew{
 				overloadId: 102,
 				args:       []types.T{types.T_bit, types.T_bit},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[uint64]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[uint64]().operatorNotIn}
 				},
 			},
 			// bf16/float16/float8/float4: stored values are canonical (one zero, no NaN), so
@@ -1476,64 +1476,64 @@ var supportedOperators = []FuncNew{
 				overloadId: 103,
 				args:       []types.T{types.T_bf16, types.T_bf16},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.BF16]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.BF16]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 104,
 				args:       []types.T{types.T_float16, types.T_float16},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Float16]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Float16]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 105,
 				args:       []types.T{types.T_float8, types.T_float8},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Float8]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Float8]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 106,
 				args:       []types.T{types.T_float4, types.T_float4},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Float4]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Float4]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 107,
 				args:       []types.T{types.T_rune1, types.T_rune1},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune1]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune1]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 108,
 				args:       []types.T{types.T_rune2, types.T_rune2},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune2]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune2]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 109,
 				args:       []types.T{types.T_rune3, types.T_rune3},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune3]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune3]().operatorNotIn}
 				},
 			},
 			{
 				overloadId: 110,
 				args:       []types.T{types.T_rune4, types.T_rune4},
 				retType:    returnsBool,
-				newOp: func() Execution {
-					return Execution{Eval: newOpOperatorFixedIn[types.Rune4]().operatorNotIn}
+				newOp: func() scalarOp {
+					return scalarOp{Eval: newOpOperatorFixedIn[types.Rune4]().operatorNotIn}
 				},
 			},
 		},
