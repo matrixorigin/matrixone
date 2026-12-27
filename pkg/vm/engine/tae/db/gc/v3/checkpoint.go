@@ -2060,7 +2060,9 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 			var saveErr error
 			name := ioutil.EncodeSnapshotMetadataName(start, end)
 			if snapSize, saveErr = next.SaveMeta(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
-				return fmt.Errorf("save GC snapshot metadata: %w", saveErr)
+				logutil.Error("GC-SAVE-SNAPSHOT-META-ERROR",
+					zap.String("task", c.TaskNameLocked()), zap.Error(saveErr))
+				return saveErr
 			}
 			if snapSize > 0 {
 				newFiles = append(newFiles, ioutil.MakeGCFullName(name))
@@ -2068,7 +2070,9 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 			}
 			name = ioutil.EncodeAcctMetadataName(start, end)
 			if tableSize, saveErr = next.SaveTableInfo(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
-				return fmt.Errorf("save GC table metadata: %w", saveErr)
+				logutil.Error("GC-SAVE-TABLE-META-ERROR",
+					zap.String("task", c.TaskNameLocked()), zap.Error(saveErr))
+				return saveErr
 			}
 			if tableSize > 0 {
 				newFiles = append(newFiles, ioutil.MakeGCFullName(name))
