@@ -298,6 +298,13 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
   loss fails. Nested lists/structs/maps, duration inputs and untyped all-NULL
   columns require a different mapping and are rejected. String columns use `TEXT`,
   avoiding charset-dependent VARCHAR length ceilings.
+- When you supply an upload schema, the SDK checks conversions in batches
+  before creating or appending to the table. A failed conversion leaves the
+  destination untouched. A supplied Arrow reader must already match the schema.
+- Both uploads and queries require exact conversions between decimals and
+  floats. For example, `0.125` fits either float width, while decimal `0.1`
+  raises `ValueError`. Use decimal values for fixed-point data. To allow
+  rounding, round explicitly before calling the SDK.
 - Results use a PyMySQL **unbuffered cursor**, converted into Arrow batches.
   This is not Arrow Flight or zero-copy result transport. SQL protocol metadata
   preserves empty/all-NULL result types; supply `schema=pa.schema(...)` for an
@@ -307,9 +314,11 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
   usual batch memory size. Close streams before exiting a file relation.
   Checked result casts reject fractional-to-integer conversion, inexact float
   narrowing, sub-unit timestamp loss and timestamp-to-date information loss.
-  For SQL `DECIMAL`, omit `schema` to keep exact decimal values. An explicit
-  `float32` or `float64` accepts only exactly representable values. For example,
-  `0.125` succeeds and `0.1` raises `ValueError` before the batch is returned.
+  For SQL `DECIMAL`, omit `schema` to keep exact decimal values. A failed
+  conversion stops the stream before the affected batch is returned.
+  SQL `TIME` values are rescaled from microseconds. Integers supplied for
+  clock fields count ticks in the requested unit. Clock values must fit
+  within one day and `date64` values must represent whole days.
   Arrow extension types follow the same checks as their underlying storage
   types. Returned batches preserve the requested extension and field metadata.
 - Queries enable strict SQL mode and use UTC for protocol timestamps. Normal

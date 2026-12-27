@@ -22,7 +22,14 @@ Temporarily use UTC and strict SQL mode. Full exhaustion restores settings and r
 
 Derive the source Arrow schema from MySQL field metadata, not the first row, so empty/all-NULL results retain types. Handle integer sign/width, Decimal precision/scale, boolean, float, date/timestamp and binary versus text. SQL TIME defaults to Arrow duration in microseconds to preserve negative and >24-hour values. Reject duplicate output names (callers should alias them) and unsupported protocol types.
 
-Build a batch in its protocol-derived types, then apply any explicit schema with safe casts. Do not construct directly in the requested target type: Arrow array construction can truncate fractional floats even with `safe=True`. Add explicit checks for inexact float narrowing and timestamp-to-date information loss. For an explicit Arrow clock type (including the inferred Parquet schema used by `files.query()`), construct converted SQL TIME values as `time64(us)` first, then safely cast to `time32(s/ms)` or `time64(us/ns)`. Integers from the driver conversion always count microseconds. Rescale them; reject sub-unit precision loss and clock values outside one day.
+Build each column in its protocol-derived type before applying an explicit schema.
+Queries and upload staging share the checked conversions. Check float narrowing
+and timestamp-to-date casts for information loss.
+
+SQL TIME arrives as a microsecond duration. For an Arrow clock field, view
+that duration as `time64(us)` and safely rescale to the requested unit. Raw
+integer inputs use the declared clock unit. Reject fractional numeric sources,
+out-of-day clocks and `date64` values that do not represent whole days.
 
 Reject boolean values outside 0/1; boolean-to-integer conversion remains lossless.
 
@@ -62,6 +69,7 @@ Preserve declared/protocol scalar types and NULLs, reject requested lossy conver
 | S10 | Two-second TIME to seconds/milliseconds/microseconds/nanoseconds; default Parquet `time32(ms)`; fractional narrowing | Correct units and NULLs; lossy narrowing closes the stream and allows pool reuse | `test_time_units.py` offline and native cases |
 | S11 | DECIMAL to float32 and float64, including large scales, integer boundaries and overflow | Preserve exact values and NULLs and reject rounding | `test_decimal_result_rejects_inexact_float`, `test_decimal_result_preserves_exact_float_regardless_of_scale`, `test_decimal_result_float32_range` |
 | S12 | Plain and wrapped fields, including a later inexact batch | Enforce the same storage checks, preserve metadata and release the connection on failure | `test_extension_result_checks_storage_values`, `test_inexact_decimal_closes_async_stream_after_exact_batch` |
+| S13 | Numeric inputs for time and date fields | Preserve integer units and reject invalid clock or date storage before delivery | `test_temporal_result_preserves_integer_units_and_valid_dates`, `test_temporal_result_rejects_loss_and_invalid_storage` |
 
 ## Implementation and validation
 

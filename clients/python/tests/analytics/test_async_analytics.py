@@ -121,6 +121,20 @@ async def test_pool_wait_cancellation_preserves_borrowed_owner(async_client):
 
 
 @pytest.mark.asyncio
+async def test_checked_upload_rejects_inexact_batch_before_create(trial, async_client):
+    table = trial.table()
+    schema = pa.schema([('amount', pa.float32())])
+    data = pa.record_batch({'amount': [Decimal('1'), Decimal('16777217')]})
+    with pytest.raises(ValueError, match='input column amount') as caught:
+        await async_client.analytics.upload_arrow(table, data, trial.directory, schema=schema, batch_size=1)
+    assert caught.value.phase == 'staging' and caught.value.committed is False
+    assert not trial.exists(table)
+    assert not list(trial.directory.glob('mo_py_arrow_*'))
+    assert await async_client.analytics.upload_arrow(table, data.slice(0, 1), trial.directory, schema=schema) == 1
+    assert trial.rows(table)['amount'].to_pylist() == [1.0]
+
+
+@pytest.mark.asyncio
 async def test_one_pool_slot_stream_and_two_staged_uploads_make_progress(trial, async_client, monkeypatch):
     manager = async_client.analytics
     original_probe = manager._upload_format

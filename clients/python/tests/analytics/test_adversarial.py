@@ -111,6 +111,18 @@ def test_decimal_extremes(trial, precision, scale):
     assert sorted(str(v) for v in trial.rows(name, schema=schema)["v"].to_pylist()) == sorted(str(v) for v in values)
 
 
+def test_checked_upload_fails_before_append_and_releases_staging(trial):
+    name = trial.table()
+    schema = pa.schema([("amount", pa.float64())])
+    data = pa.table({"amount": pa.array([Decimal("0.125"), Decimal("9007199254740993")], pa.decimal128(30, 11))})
+    assert trial.analytics.upload_arrow(name, data.slice(0, 1), trial.directory, schema=schema) == 1
+    with pytest.raises(ValueError, match="input column amount") as caught:
+        trial.analytics.upload_arrow(name, data, trial.directory, schema=schema, create=False, batch_size=1)
+    assert caught.value.phase == "staging" and caught.value.committed is False
+    assert not list(trial.directory.glob("mo_py_arrow_*"))
+    assert trial.rows(name)["amount"].to_pylist() == [0.125]
+
+
 @pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()], ids=str)
 def test_float_special_values(trial, dtype, record_property):
     values = [0.0, -0.0, 1.5, -1.5, math.inf, -math.inf, math.nan, None]

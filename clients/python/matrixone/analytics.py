@@ -17,8 +17,7 @@ import sys
 import tempfile
 import uuid
 from contextlib import contextmanager
-from datetime import timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact, InvalidOperation
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
@@ -318,6 +317,18 @@ def _merge_schemas(schemas):
     )
 
 
+def _pandas_column(series):
+    pa = _arrow()
+    try:
+        return pa.Array.from_pandas(series)
+    except OverflowError:
+        # Inference assumes signed int64 for Python integers in object
+        # columns. Keep the full integer until the requested range is checked.
+        if series.dtype != object:
+            raise
+        return pa.Array.from_pandas(series, type=pa.decimal128(38, 0))
+
+
 def _as_reader(data, schema=None):
     pa = _arrow()
     if isinstance(data, pa.RecordBatchReader):
@@ -329,10 +340,14 @@ def _as_reader(data, schema=None):
     elif not isinstance(data, pa.Table):
         if hasattr(data, "to_arrow"):
             data = data.to_arrow()  # Polars
+        elif schema is not None:
+            # Project pandas columns in the requested order, but keep their
+            # original types until the bounded staging conversion.
+            data = pa.Table.from_arrays([_pandas_column(data[name]) for name in schema.names], names=schema.names)
         else:
-            data = pa.Table.from_pandas(data, schema=schema, preserve_index=False)
-    if schema is not None:
-        data = data.cast(schema, safe=True)
+            data = pa.Table.from_pandas(data, preserve_index=False)
+    if schema is not None and data.schema.names != schema.names:
+        raise ValueError("Upload schema names/order must match input columns")
     return data.to_reader()
 
 
@@ -430,6 +445,13 @@ def _server_file_source(path):
     return scan_path, uri + "?offset=0&size=1"
 
 
+def _boolean_array(values, column):
+    pa = _arrow()
+    if any(v is not None and v not in (0, 1) for v in values):
+        raise ValueError("Non-boolean value in %s" % column)
+    return pa.array([None if v is None else bool(v) for v in values], type=pa.bool_())
+
+
 def _exact_decimal_floats(values, column):
     # Arrow's decimal cast can round even 0.125 at some source scales.
     # Compare the exact binary value, since rounding back to the SQL scale
@@ -439,52 +461,84 @@ def _exact_decimal_floats(values, column):
             continue
         number = float(value)
         if Decimal.from_float(number) != value:
-            raise ValueError("Lossy decimal-to-float conversion in result column %s" % column)
+            raise ValueError("Lossy decimal-to-float conversion in %s" % column)
         values[i] = number
     pa = _arrow()
     return pa.array(values, type=pa.float64())
 
 
-def _result_array(values, source_type, field):
-    """Check the storage conversion before applying the requested logical type."""
+def _exact_float_decimals(source, target, column):
+    # Check the exact binary value before Arrow can round it to the requested
+    # scale. Keep the caller's decimal context out of schema enforcement.
     pa = _arrow()
+    context = Context(prec=target.precision, traps=[Inexact, InvalidOperation])
+    quantum = Decimal("1e%d" % -target.scale)
+    values = source.to_pylist()
+    try:
+        for i, value in enumerate(values):
+            if value is not None:
+                values[i] = context.quantize(Decimal.from_float(float(value)), quantum)
+        return pa.array(values, type=target, safe=True)
+    except (Inexact, InvalidOperation, pa.ArrowInvalid) as exc:
+        raise ValueError("Lossy float-to-decimal conversion in %s" % column) from exc
+
+
+def _validate_temporal(array, column):
+    # A safe integer cast can still produce a time outside the clock day or
+    # a date64 that is not an integral number of days.
+    pa = _arrow()
+    try:
+        array.validate(full=True)
+    except pa.ArrowInvalid as exc:
+        reason = "Time outside a clock day" if pa.types.is_time(array.type) else "Invalid date64"
+        raise ValueError("%s in %s" % (reason, column)) from exc
+
+
+def _checked_cast(source, field, column, values=None):
+    """Convert one typed column. Query callers already have detached Python values."""
+    pa = _arrow()
+    t = pa.types
     target = field.type
     if isinstance(target, pa.BaseExtensionType):
-        # Arrow's direct cast to an extension can silently round its storage.
-        storage = _result_array(values, source_type, field.with_type(target.storage_type))
+        storage = _checked_cast(source, field.with_type(target.storage_type), column, values)
         return pa.ExtensionArray.from_storage(target, storage)
 
-    if not field.nullable and any(v is None for v in values):
-        raise ValueError("NULL in non-nullable result column %s" % field.name)
-    if pa.types.is_time(target):
-        # Driver clock values are in microseconds. Cast from that unit to
-        # rescale and reject fractional narrowing.
-        values = [None if v is None else _time_microseconds(v) for v in values]
-        source_type = pa.time64("us")
-    elif pa.types.is_boolean(target) or pa.types.is_boolean(source_type):
-        if any(v is not None and v not in (0, 1) for v in values):
-            raise ValueError("Non-boolean value in result column %s" % field.name)
-        values = [None if v is None else bool(v) for v in values]
-        source_type = pa.bool_()
-
-    # Constructing an integer array directly from floats can truncate even
-    # with safe=True. Validate the protocol precision and scale before casting.
-    source = pa.array(values, type=source_type, safe=True)
-    if source_type == target:
+    if not field.nullable and source.null_count:
+        raise ValueError("NULL in non-nullable %s" % column)
+    if t.is_time(target):
+        if source.type == pa.duration("us"):
+            # SQL TIME arrives as a duration. Only this representation uses
+            # driver microseconds regardless of the requested clock unit.
+            source = source.view(pa.time64("us"))
+        elif t.is_integer(source.type):
+            # Explicit integers count ticks in the requested unit.
+            storage = pa.int32() if t.is_time32(target) else pa.int64()
+            source = source.cast(storage, safe=True).view(target)
+        elif not (t.is_time(source.type) or t.is_null(source.type)):
+            raise ValueError("Cannot convert %s to a clock in %s" % (source.type, column))
+    if t.is_time(source.type) or t.is_date64(source.type):
+        _validate_temporal(source, column)
+    if source.type == target:
         return source
-    if pa.types.is_decimal(source_type) and target in (pa.float32(), pa.float64()):
-        source = _exact_decimal_floats(values, field.name)
+    if t.is_boolean(target):
+        return _boolean_array(values if values is not None else source.to_pylist(), column)
+    if t.is_floating(source.type) and t.is_decimal(target):
+        return _exact_float_decimals(source, target, column)
+    if t.is_decimal(source.type) and target in (pa.float32(), pa.float64()):
+        source = _exact_decimal_floats(values if values is not None else source.to_pylist(), column)
 
     array = source.cast(target, safe=True)
-    if pa.types.is_timestamp(source.type) and pa.types.is_date(target):
+    if t.is_date64(target):
+        _validate_temporal(array, column)
+    if t.is_timestamp(source.type) and t.is_date(target):
         if not array.cast(source.type, safe=True).equals(source):
-            raise ValueError("Lossy timestamp-to-date conversion in result column %s" % field.name)
-    if pa.types.is_floating(source.type) and pa.types.is_floating(target) and source.type.bit_width > target.bit_width:
+            raise ValueError("Lossy timestamp-to-date conversion in %s" % column)
+    if t.is_floating(source.type) and t.is_floating(target) and source.type.bit_width > target.bit_width:
         import pyarrow.compute as pc
 
         equal = pc.or_(pc.equal(source, array.cast(source.type)), pc.is_nan(source))
         if not pc.all(pc.fill_null(equal, True)).as_py():
-            raise ValueError("Lossy floating-point narrowing in result column %s" % field.name)
+            raise ValueError("Lossy floating-point narrowing in %s" % column)
     return array
 
 
@@ -492,10 +546,15 @@ def _rows_to_batch(rows, source_schema, schema):
     """Convert detached rows; this helper never owns a driver or connection."""
     with phase('conversion'):
         pa = _arrow()
-        arrays = [
-            _result_array([row[i] for row in rows], source_schema.field(i).type, field)
-            for i, field in enumerate(schema)
-        ]
+        arrays = []
+        for i, field in enumerate(schema):
+            values = [row[i] for row in rows]
+            column = "result column %s" % field.name
+            dtype = source_schema.field(i).type
+            # Building the requested target directly can silently truncate
+            # fractional values, even with safe=True.
+            source = _boolean_array(values, column) if pa.types.is_boolean(dtype) else pa.array(values, type=dtype)
+            arrays.append(_checked_cast(source, field, column, values))
         return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
@@ -650,15 +709,6 @@ class ArrowStream:
             self.close()
         else:
             self._close_after_error(exc)
-
-
-def _time_microseconds(value):
-    if not isinstance(value, timedelta):
-        return value
-    micros = (value.days * 86400 + value.seconds) * 1000000 + value.microseconds
-    if not 0 <= micros < 86400 * 1000000:
-        raise ValueError("SQL TIME outside a clock day; use Arrow duration('us')")
-    return micros
 
 
 class FileRelation:
@@ -994,6 +1044,20 @@ def _validate_upload(batch_size, max_staging_bytes):
         raise ValueError("max_staging_bytes must be a positive integer")
 
 
+def _upload_batch(batch, schema, wire):
+    """Enforce the requested schema before normalizing to the server wire types."""
+    pa = _arrow()
+    arrays = []
+    for source, field, dest in zip(batch.columns, schema, wire):
+        while pa.types.is_dictionary(source.type) or isinstance(source.type, pa.BaseExtensionType):
+            source = source.dictionary_decode() if pa.types.is_dictionary(source.type) else source.storage
+        if pa.types.is_dictionary(field.type):
+            field = field.with_type(field.type.value_type)
+        array = _checked_cast(source, field, "input column %s" % field.name)
+        arrays.append(array if array.type == dest.type else array.cast(dest.type, safe=True))
+    return pa.RecordBatch.from_arrays(arrays, schema=wire)
+
+
 def _stage_arrow(
     data, staging_dir, schema, batch_size, max_staging_bytes, on_path, cancelled=None, file_format='arrow'
 ):
@@ -1013,8 +1077,10 @@ def _stage_arrow(
     reader = _as_reader(data, schema)
     sink = writer = None
     try:
-        _validate_schema(reader.schema)
-        wire = _wire_schema(reader.schema)
+        if schema is None:
+            schema = reader.schema
+        _validate_schema(schema)
+        wire = _wire_schema(schema)
         directory = Path(staging_dir).resolve(strict=True)
         _check_cancelled(cancelled)
         fd, path = tempfile.mkstemp(prefix="mo_py_arrow_", suffix="." + file_format, dir=str(directory))
@@ -1040,12 +1106,8 @@ def _stage_arrow(
             for start in range(0, batch.num_rows, batch_size):
                 _check_cancelled(cancelled)
                 sliced = batch.slice(start, batch_size)
-                for i, field in enumerate(wire):
-                    if not field.nullable and sliced.column(i).null_count:
-                        raise ValueError("NULL in non-nullable input column %s" % field.name)
-                converted = sliced.cast(wire, safe=True)
-                writer.write_batch(converted)
-                rows += converted.num_rows
+                writer.write_batch(_upload_batch(sliced, schema, wire))
+                rows += sliced.num_rows
         _check_cancelled(cancelled)
         return _StagedArrow(path, wire, rows)
     finally:

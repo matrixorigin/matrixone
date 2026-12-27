@@ -259,6 +259,33 @@ def test_extension_result_checks_storage_values(source_type, storage_type, valid
         _rows_to_batch([(valid,), (invalid,)], source, target)
 
 
+@pytest.mark.parametrize(
+    "source_type,value,target_type",
+    [
+        (pa.decimal128(10, 1), Decimal("1.9"), pa.time64("us")),
+        (pa.float64(), 0.125, pa.time64("us")),
+        (pa.int32(), -1000000, pa.time32("s")),
+        (pa.int64(), 86400000000, pa.time64("us")),
+        (pa.int64(), 1, pa.date64()),
+    ],
+)
+def test_temporal_result_rejects_loss_and_invalid_storage(source_type, value, target_type):
+    source = pa.schema([("v", source_type)])
+    for dtype in (target_type, pa.opaque(target_type, "temporal", "mo")):
+        with pytest.raises(ValueError, match="column v"):
+            _rows_to_batch([(None,), (value,)], source, pa.schema([("v", dtype)]))
+
+
+def test_temporal_result_preserves_integer_units_and_valid_dates():
+    source = pa.schema([("clock", pa.int64()), ("day", pa.int64())])
+    for clock in (pa.time64("ns"), pa.opaque(pa.time64("ns"), "clock", "mo")):
+        target = pa.schema([("clock", clock), ("day", pa.date64())])
+        batch = _rows_to_batch([(1000000, -86400000), (None, None)], source, target)
+        batch.validate(full=True)
+        assert batch.column(0).to_pylist() == [time(microsecond=1000), None]
+        assert batch.column(1).to_pylist() == [date(1969, 12, 31), None]
+
+
 def test_wide_median_arrow_query(analytics):
     from pymysql.constants import FIELD_TYPE, FLAG
 
