@@ -293,7 +293,10 @@ func (idx *HnswModel[T]) SaveToFile() error {
 		return err
 	}
 	if empty {
-		// index empty, no file need to save
+		// A later CDC batch may reload this model before SaveInTxn deletes
+		// the old file. Forget its contents but keep Id and Dirty for the delete.
+		idx.FileSize = 0
+		idx.Checksum = ""
 		logutil.Infof("HnswModel.SaveToFile: empty index idx=%s, destroy only", idx.Id)
 		err = idx.Index.Destroy()
 		if err != nil {

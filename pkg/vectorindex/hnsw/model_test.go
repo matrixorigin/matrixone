@@ -1285,3 +1285,86 @@ func TestHnswSignedKeySync(t *testing.T) {
 	check(-1, 1)
 	require.Error(t, s.Update(proc, &vectorindex.VectorIndexCdc[float32]{Data: []entry{minusOne}}))
 }
+
+// ISCP can send multiple batches before SaveInTxn. Until then the old
+// committed files remain readable, even for a model emptied by a prior batch.
+func TestHnswSignedKeySyncBatches(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero()))
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2), IndexCapacity: 8}
+	cfg.Usearch.Metric = usearch.L2sq
+	tbl := vectorindex.IndexTableConfig{DbName: "db", MetadataTable: "meta_signed", IndexTable: "store", ThreadsBuild: 2, ThreadsSearch: 1}
+	build, err := NewHnswBuild[float32](proc, "build:1:0", 1, cfg, tbl)
+	require.NoError(t, err)
+	defer build.Destroy()
+	build.SetRowCount(4)
+	for _, key := range []int64{-1, 0, 1, 2} {
+		require.NoError(t, build.Add(key, []float32{float32(key + 1), 0}))
+	}
+	_, err = build.PreparePersistence(1, 1, true)
+	require.NoError(t, err)
+	files := make(map[string]string)
+	for _, m := range build.GetIndexes() {
+		files[m.Id] = m.Path
+	}
+	oldOpen, oldTxn := openIndexFile, runTxn
+	sqlexec.MarkProvenanceColumns(tbl.DbName, tbl.MetadataTable)
+	t.Cleanup(func() {
+		openIndexFile, runTxn = oldOpen, oldTxn
+		sqlexec.ForgetProvenanceShape(tbl.DbName, tbl.MetadataTable)
+	})
+	runTxn = mock_runTxn
+	openIndexFile = func(_ *sqlexec.SqlProcess, _ *indexfile.Files, ref indexfile.Ref, _ string, _ bool) (indexFile, error) {
+		f, err := os.Open(files[ref.IndexID])
+		require.NoError(t, err)
+		return &fakeIndexFile{f: f}, nil
+	}
+
+	for _, reinsert := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reinsert=%t", reinsert), func(t *testing.T) {
+			s := &HnswSync[float32]{idxcfg: cfg, tblcfg: tbl, tmpDir: t.TempDir(), uid: "cdc:1:0"}
+			defer s.Destroy()
+			var singleton *HnswModel[float32]
+			for _, m := range build.GetIndexes() {
+				idx := &HnswModel[float32]{Id: m.Id, FileSize: m.FileSize, Checksum: m.Checksum}
+				s.indexes = append(s.indexes, idx)
+				if idx.minusOneModel() {
+					singleton = idx
+				}
+			}
+			require.NotNil(t, singleton)
+			require.NoError(t, s.DownloadAll(proc))
+			type entry = vectorindex.VectorIndexCdcEntry[float32]
+			update := func(rows ...entry) {
+				t.Helper()
+				require.NoError(t, s.Update(proc, &vectorindex.VectorIndexCdc[float32]{Data: rows}))
+			}
+			update(entry{Type: vectorindex.CDC_DELETE, PKey: -1}, entry{Type: vectorindex.CDC_DELETE, PKey: 1})
+			update(entry{Type: vectorindex.CDC_DELETE, PKey: 2})
+			want := []int64{0}
+			if reinsert {
+				update(entry{Type: vectorindex.CDC_INSERT, PKey: -1, Vec: []float32{4, 0}})
+				want = append(want, -1)
+			}
+			_, err := s.SaveInTxn(proc)
+			require.NoError(t, err)
+			require.True(t, singleton.Dirty.Load())
+			require.Zero(t, singleton.FileSize)
+			require.Empty(t, singleton.Checksum)
+
+			search := NewHnswSearch[float32](cfg, tbl)
+			defer search.Destroy()
+			for _, m := range s.indexes {
+				if m.FileSize == 0 {
+					continue
+				}
+				idx := &HnswModel[float32]{Id: m.Id, Path: m.Path, Checksum: m.Checksum, FileSize: m.FileSize}
+				require.NoError(t, idx.LoadIndex(proc, cfg, tbl, 1, false))
+				idx.Path = "" // The sync owns the file.
+				search.Indexes = append(search.Indexes, idx)
+			}
+			keys, _, err := search.Search(proc, []float32{0, 0}, vectorindex.RuntimeConfig{Limit: 8})
+			require.NoError(t, err)
+			require.Equal(t, want, keys)
+		})
+	}
+}
