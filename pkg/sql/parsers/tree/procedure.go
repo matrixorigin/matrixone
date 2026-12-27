@@ -187,6 +187,7 @@ type RoutineDefiner struct {
 func routineFmtCtx(ctx *FmtCtx) *FmtCtx {
 	routine := *ctx
 	routine.quoteSpecialIdentifiers = true
+	routine.explicitFloatZeroScale = true
 	if routine.identifierNeedsQuotes == nil {
 		routine.identifierNeedsQuotes = mysqlIdentifierNeedsQuotes
 	}

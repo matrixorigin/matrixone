@@ -243,7 +243,7 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 			ctx.WriteByte(')')
 		}
 	default:
-		if node.Scale > 0 {
+		if node.Scale > 0 || (ctx.explicitFloatZeroScale && node.hasExplicitZeroFloatScale()) {
 			ctx.WriteByte('(')
 			if node.DisplayWith == -1 {
 				ctx.WriteString(strconv.FormatInt(int64(0), 10))
@@ -277,6 +277,12 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 		ctx.WriteString(" srid ")
 		ctx.WriteString(strconv.FormatUint(uint64(node.GeoMetadata.SRID), 10))
 	}
+}
+
+func (node *InternalType) hasExplicitZeroFloatScale() bool {
+	return node.Scale == 0 &&
+		(node.DisplayWith > 0 || node.DisplayWith == -1) &&
+		(node.Oid == uint32(defines.MYSQL_TYPE_FLOAT) || node.Oid == uint32(defines.MYSQL_TYPE_DOUBLE))
 }
 
 // sql type

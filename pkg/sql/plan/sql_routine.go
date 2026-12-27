@@ -80,7 +80,7 @@ func unsafeRoutineOperand(arg *Expr) bool {
 func CompileSQLRoutine(ctx context.Context, cf *tree.CreateFunction, mode string) (string, error) {
 	c := routineCompiler{
 		ctx:       ctx,
-		opts:      []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithReplayableComparisonOps(), tree.WithByteExactBinaryLiterals()},
+		opts:      []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithReplayableComparisonOps(), tree.WithByteExactBinaryLiterals(), tree.WithExplicitFloatZeroScale()},
 		remaining: 1 << 20,
 	}
 	if mysql.ParseSQLModeFlags(mode).Has(mysql.SQLModeNoBackslashEscapes) {

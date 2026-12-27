@@ -265,6 +265,7 @@ func (interpreter *Interpreter) setReplayMode(mode string) {
 	opts := []tree.FmtCtxOption{
 		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(),
 		tree.WithReplayableComparisonOps(), tree.WithByteExactBinaryLiterals(),
+		tree.WithExplicitFloatZeroScale(),
 	}
 	if mysql.ParseSQLModeFlags(mode).Has(mysql.SQLModeNoBackslashEscapes) {
 		opts = append(opts, tree.WithNoBackslashEscape())

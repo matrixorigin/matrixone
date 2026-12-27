@@ -45,6 +45,7 @@ type FmtCtx struct {
 	identifierNeedsQuotes         func(string) bool
 	replayableComparisonOps       bool
 	byteExactBinaryLiterals       bool
+	explicitFloatZeroScale        bool
 	paramExprOffset               bool
 	normalizeExprNames            bool
 	legacyCheckConstraintNames    bool
@@ -136,6 +137,13 @@ func (ctx *FmtCtx) NoBackslashEscape() bool { return ctx.noBackslashEscape }
 // WithByteExactBinaryLiterals keeps quoted binary bytes intact while deparsing.
 func WithByteExactBinaryLiterals() FmtCtxOption {
 	return func(ctx *FmtCtx) { ctx.byteExactBinaryLiterals = true }
+}
+
+// WithExplicitFloatZeroScale keeps an explicit zero scale on floating-point
+// types (e.g. FLOAT(8, 0), DOUBLE(10, 0), REAL(10, 0)) so reparsing retains
+// fixed-scale rounding semantics instead of collapsing to precision-only syntax.
+func WithExplicitFloatZeroScale() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.explicitFloatZeroScale = true }
 }
 
 func WithModeIndependentStringLiterals() FmtCtxOption {
