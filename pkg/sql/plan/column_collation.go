@@ -139,15 +139,30 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 		if b := scope.bindingByTag[rel]; b != nil {
 			return int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
 		}
-		// The synthetic result column carries the physical type and rank.
-		// Resolve the original SELECT expression (including LOWER or an
-		// explicit COLLATE) in its own scope, before any sort projection.
-		if (rel == scope.rootTag() || rel == scope.projectTag) && int(pos) < len(scope.projects) {
-			project := scope.projects[pos]
-			if col := project.GetCol(); col == nil || col.RelPos != rel {
-				return scope.unicodeCIResult(project)
-			}
+		// A reference to a materialized slot retains the physical type
+		// and coercibility, but its logical collation belongs to the
+		// expression that produced it. Only follow the window value,
+		// never its partition or ordering keys.
+		if rel <= 0 {
+			return false
 		}
+		var source *Expr
+		switch {
+		case (rel == scope.rootTag() || rel == scope.projectTag) && int(pos) < len(scope.projects):
+			source = scope.projects[pos]
+		case rel == scope.groupTag && int(pos) < len(scope.groups):
+			source = scope.groups[pos]
+		case rel == scope.aggregateTag && int(pos) < len(scope.aggregates):
+			source = scope.aggregates[pos]
+		case rel == scope.windowTag && int(pos) < len(scope.windows):
+			source = scope.windows[pos].GetW().GetWindowFunc()
+		default:
+			continue
+		}
+		if col := source.GetCol(); col != nil && col.RelPos == rel {
+			return false
+		}
+		return scope.unicodeCIResult(source)
 	}
 	return false
 }

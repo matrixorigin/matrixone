@@ -912,6 +912,11 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		returnExpr.GetSub().Typ = plan.SubqueryRef_EXISTS
 	} else if rowSize == 1 {
 		returnExpr.Typ = subCtx.results[0].Typ
+		// A scalar result has no column tag in the outer query. Carry
+		// its logical Unicode identity before leaving the owning scope.
+		if subCtx.memberConsumer == scalarMember && subCtx.unicodeCIResult(subCtx.results[0]) {
+			b.ctx.rememberUnicodeCI(returnExpr, true)
+		}
 		if display, ok := subCtx.quotients.display[0]; ok && subCtx.division.working {
 			b.division.remember(returnExpr, display)
 		}
