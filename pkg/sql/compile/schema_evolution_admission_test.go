@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -42,6 +43,7 @@ import (
 )
 
 type fakeSchemaEvolutionCatalogReader struct {
+	columnReads  int
 	hasScopeKind bool
 	hasQueryDef  bool
 	pubs         []SchemaEvolutionPubRow
@@ -55,8 +57,9 @@ type fakeSchemaEvolutionCatalogReader struct {
 	cdcQueries      []string
 }
 
-func (f *fakeSchemaEvolutionCatalogReader) QueryMoPubsColumns(context.Context) (bool, bool, error) {
-	return f.hasScopeKind, f.hasQueryDef, nil
+func (f *fakeSchemaEvolutionCatalogReader) QueryMoPubsColumns(ctx context.Context) (PublicationCatalogLayout, error) {
+	f.columnReads++
+	return ResolvePublicationCatalogLayout(ctx, f.hasScopeKind, f.hasQueryDef)
 }
 
 func (f *fakeSchemaEvolutionCatalogReader) QueryMoPubs(_ context.Context, sql string) ([]SchemaEvolutionPubRow, error) {
@@ -541,4 +544,155 @@ func TestCheckClonedEvolvedTableSkipsNonEvolvedAndDefersBatch(t *testing.T) {
 	sql := BuildListedViewsPointQuerySQL(42, []string{"v1", "v2"}, 0)
 	require.True(t, strings.Contains(sql, "relkind = 'v'"))
 	require.True(t, strings.Contains(sql, "relname in ('v1','v2')"))
+}
+
+func TestPublicationCatalogLayout(t *testing.T) {
+	injected := moerr.NewInternalErrorNoCtx("catalog read failed")
+	for _, tc := range []struct {
+		name          string
+		dbErr, relErr error
+		cols          []string
+		want          PublicationCatalogLayout
+	}{
+		{name: "database error", dbErr: injected},
+		{name: "relation error", relErr: injected},
+		{name: "missing definition"},
+		{name: "empty definition", cols: []string{}},
+		{name: "legacy", cols: []string{"pub_name"}, want: PublicationCatalogLegacy},
+		{name: "scope only", cols: []string{"scope_kind"}, want: PublicationCatalogScope},
+		{name: "definition only", cols: []string{"query_definition"}},
+		{name: "complete", cols: []string{"scope_kind", "query_definition"}, want: PublicationCatalogQuery},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			proc.Base.TxnOperator = op
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			rel := mock_frontend.NewMockRelation(ctrl)
+			eng.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, op).Return(db, tc.dbErr)
+			if tc.dbErr == nil {
+				db.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(rel, tc.relErr)
+				if tc.relErr == nil {
+					var def *plan.TableDef
+					if tc.cols != nil {
+						def = &plan.TableDef{}
+						for _, name := range tc.cols {
+							def.Cols = append(def.Cols, &plan.ColDef{Name: name})
+						}
+					}
+					rel.EXPECT().GetTableDef(gomock.Any()).Return(def)
+				}
+			}
+			reader := compileSchemaEvolutionCatalogReader{c: &Compile{e: eng, proc: proc}}
+			layout, err := reader.QueryMoPubsColumns(defines.AttachAccountId(t.Context(), 9))
+			require.Equal(t, tc.want, layout)
+			switch {
+			case tc.dbErr != nil || tc.relErr != nil:
+				require.ErrorIs(t, err, injected)
+			case tc.want == 0:
+				require.Error(t, err)
+			default:
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestDeferredSchemaEvolutionCoverage(t *testing.T) {
+	ctx := t.Context()
+	target := SchemaEvolutionTarget{AccountID: 7, DatabaseID: 42, Database: "app", Table: "first"}
+	second := target
+	second.Table = "second"
+	second.PhysicalID = 2000
+	second.LogicalID = 1000
+	pair := []SchemaEvolutionTarget{target, second}
+	check := func(t *testing.T, r *fakeSchemaEvolutionCatalogReader, targets []SchemaEvolutionTarget) error {
+		t.Helper()
+		op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+		op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1}).AnyTimes()
+		return CheckDeferredSchemaEvolutionTables(ctx, r, op, targets, 2)
+	}
+	t.Run("group boundaries include account zero", func(t *testing.T) {
+		r := &fakeSchemaEvolutionCatalogReader{}
+		other := target
+		other.DatabaseID, other.Database = 43, "next"
+		sys := other
+		sys.AccountID = 0
+		require.NoError(t, check(t, r, []SchemaEvolutionTarget{target, second, other, sys, sys, target}))
+		require.Equal(t, 1, r.columnReads)
+		require.Len(t, r.pubQueries, 4)
+		require.Len(t, r.cdcQueries, 3)
+		require.Contains(t, r.pubQueries[1], "database_id = 43")
+		require.Contains(t, r.pubQueries[2], "account_id = 0")
+		require.Contains(t, r.cdcQueries[1], "account_id = 0")
+	})
+	t.Run("snapshot advance invalidates all reads", func(t *testing.T) {
+		r := &fakeSchemaEvolutionCatalogReader{}
+		op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+		gomock.InOrder(
+			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1}),
+			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 2}),
+		)
+		require.NoError(t, CheckDeferredSchemaEvolutionTables(ctx, r, op, pair, 2))
+		require.Equal(t, 2, r.columnReads)
+		require.Len(t, r.pubQueries, 2)
+		require.Len(t, r.cdcQueries, 2)
+	})
+	t.Run("query publication matches second physical identity", func(t *testing.T) {
+		raw := encodeQueryPubDef(t, &pubsub.QueryPublicationDefinition{
+			Version: pubsub.QueryPublicationVersion, SQL: "select a from old",
+			Sources: []pubsub.QueryPublicationSource{{Name: "old", LogicalID: 7, PhysicalID: 2000}},
+		})
+		r := &fakeSchemaEvolutionCatalogReader{hasScopeKind: true, hasQueryDef: true,
+			pubs: []SchemaEvolutionPubRow{{PubName: "query", ScopeKind: pubsub.PublicationScopeQuery, QueryDefinition: raw}}}
+		require.ErrorContains(t, check(t, r, pair), "query publication 'query' covers table app.second")
+		require.Len(t, r.pubQueries, 1)
+		require.Len(t, r.cdcQueries, 1)
+	})
+	t.Run("exclusion applied to each target", func(t *testing.T) {
+		encoded := encodeCDCPatterns(t, &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "app", Table: "*"}}}})
+		r := &fakeSchemaEvolutionCatalogReader{cdcTasks: []SchemaEvolutionCDCRow{{TaskName: "app_changes", Tables: encoded, Filters: "^app[.]first$"}}}
+		require.ErrorContains(t, check(t, r, pair), "CDC task 'app_changes' covers table app.second")
+		require.Len(t, r.cdcQueries, 1)
+	})
+	t.Run("publication blocks before malformed CDC", func(t *testing.T) {
+		r := &fakeSchemaEvolutionCatalogReader{pubs: []SchemaEvolutionPubRow{{PubName: "p", TableList: "FIRST"}}, cdcTasks: []SchemaEvolutionCDCRow{{Tables: "bad"}}}
+		require.ErrorContains(t, check(t, r, pair), "publication 'p' lists table app.first")
+		require.Empty(t, r.cdcQueries)
+	})
+	t.Run("other database advances snapshot before CDC", func(t *testing.T) {
+		r := &fakeSchemaEvolutionCatalogReader{}
+		op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+		gomock.InOrder(
+			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1}).Times(2),
+			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 2}),
+		)
+		other := second
+		other.DatabaseID, other.Database = 43, "next"
+		require.NoError(t, CheckDeferredSchemaEvolutionTables(ctx, r, op, []SchemaEvolutionTarget{target, other}, 2))
+		require.Len(t, r.cdcQueries, 2)
+	})
+	t.Run("one view point query and a later explicit match", func(t *testing.T) {
+		r := &fakeSchemaEvolutionCatalogReader{pubs: []SchemaEvolutionPubRow{{PubName: "p", TableList: "other,SECOND"}}}
+		targets := []SchemaEvolutionTarget{target, target, second}
+		require.ErrorContains(t, check(t, r, targets), "publication 'p' lists table app.second")
+		require.Len(t, r.viewQueries, 1)
+		require.Len(t, r.cdcQueries, 1)
+	})
+	t.Run("without an operator retain no reads", func(t *testing.T) {
+		r := &fakeSchemaEvolutionCatalogReader{}
+		require.NoError(t, CheckDeferredSchemaEvolutionTables(ctx, r, nil, pair, 2))
+		require.Equal(t, 2, r.columnReads)
+		require.Len(t, r.pubQueries, 2)
+		require.Len(t, r.cdcQueries, 2)
+	})
+	t.Run("cancel before catalog read", func(t *testing.T) {
+		r := &fakeSchemaEvolutionCatalogReader{}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		require.ErrorIs(t, CheckDeferredSchemaEvolutionTables(canceled, r, nil, pair, 2), context.Canceled)
+		require.Zero(t, r.columnReads)
+	})
 }
