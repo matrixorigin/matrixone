@@ -22,10 +22,29 @@ import (
 
 func init() {
 
-	registerNodePool((*CreateStage).reset)
-	registerNodePool((*DropStage).reset)
-	registerNodePool((*AlterStage).reset)
-	registerNodePool((*RemoveStageFiles).reset)
+	reuse.CreatePool[CreateStage](
+		func() *CreateStage { return &CreateStage{} },
+		func(c *CreateStage) { c.reset() },
+		reuse.DefaultOptions[CreateStage](), //.
+	) //WithEnableChecker()
+
+	reuse.CreatePool[DropStage](
+		func() *DropStage { return &DropStage{} },
+		func(d *DropStage) { d.reset() },
+		reuse.DefaultOptions[DropStage](), //.
+	) //WithEnableChecker()
+
+	reuse.CreatePool[AlterStage](
+		func() *AlterStage { return &AlterStage{} },
+		func(a *AlterStage) { a.reset() },
+		reuse.DefaultOptions[AlterStage](), //.
+	) //WithEnableChecker()
+
+	reuse.CreatePool[RemoveStageFiles](
+		func() *RemoveStageFiles { return &RemoveStageFiles{} },
+		func(r *RemoveStageFiles) { r.reset() },
+		reuse.DefaultOptions[RemoveStageFiles](), //.
+	) //WithEnableChecker()
 
 }
 

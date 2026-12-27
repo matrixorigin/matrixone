@@ -249,7 +249,8 @@ func isSliceOf(expr ast.Expr, name string) bool {
 }
 
 func (s *treeSource) registration(entry ast.Expr, ids map[string]int) (string, []signature, error) {
-	if expr := s.declaration(entry, "FuncNew"); expr != nil {
+	switch expr := entry.(type) {
+	case *ast.CompositeLit:
 		id, ok := field(expr, "functionId").(*ast.Ident)
 		if ok {
 			if _, known := ids[id.Name]; known {
@@ -260,7 +261,7 @@ func (s *treeSource) registration(entry ast.Expr, ids map[string]int) (string, [
 				return id.Name, s.overloads(calls), nil
 			}
 		}
-	} else if expr, ok := entry.(*ast.CallExpr); ok {
+	case *ast.CallExpr:
 		for _, arg := range expr.Args {
 			if id, ok := arg.(*ast.Ident); ok {
 				if _, found := ids[id.Name]; found {
@@ -334,10 +335,9 @@ func singleReturn(body *ast.BlockStmt) ast.Expr {
 	return nil
 }
 
-// Expand a single returned literal only when the fields that identify its
-// persisted slots are passed directly. Keep the fingerprint for factories
-// that construct or transform those fields.
-func (s *treeSource) declaration(e ast.Expr, kind string) *ast.CompositeLit {
+// Read transparent overload constructors from the inspected revision. Only
+// inline a direct field-for-parameter copy. Keep anything computed opaque.
+func (s *treeSource) slotLiteral(e ast.Expr) *ast.CompositeLit {
 	call, ok := e.(*ast.CallExpr)
 	if !ok {
 		lit, _ := e.(*ast.CompositeLit)
@@ -352,7 +352,7 @@ func (s *treeSource) declaration(e ast.Expr, kind string) *ast.CompositeLit {
 		return nil
 	}
 	lit, ok := singleReturn(fn.Body).(*ast.CompositeLit)
-	if !ok || printed(lit.Type) != kind {
+	if !ok || printed(lit.Type) != "overload" {
 		return nil
 	}
 	values := make(map[string]ast.Expr, len(call.Args))
@@ -367,9 +367,6 @@ func (s *treeSource) declaration(e ast.Expr, kind string) *ast.CompositeLit {
 		kv, ok := item.(*ast.KeyValueExpr)
 		if !ok {
 			return nil
-		}
-		if kind == "FuncNew" && printed(kv.Key) != "functionId" && printed(kv.Key) != "Overloads" {
-			continue
 		}
 		id, ok := kv.Value.(*ast.Ident)
 		if !ok || values[id.Name] == nil {
@@ -426,7 +423,7 @@ func (s *treeSource) overloads(node ast.Expr) []signature {
 	}
 	calls := make([]signature, 0, len(lit.Elts))
 	for _, e := range lit.Elts {
-		ov := s.declaration(e, "overload")
+		ov := s.slotLiteral(e)
 		if ov == nil {
 			calls = append(calls, signature{args: s.fingerprint(e)})
 			continue

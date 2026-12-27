@@ -2184,171 +2184,178 @@ var supportedOperators = []FuncNew{
 	},
 
 	// operator `coalesce`
-	strictBuiltin(COALESCE, coalesceCheck, []overload{
-		{
-			overloadId: 0,
-			args:       []types.T{types.T_varchar},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceStringReturnType(types.T_varchar, parameters)
+	{
+		functionId: COALESCE,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    coalesceCheck,
+
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceStringReturnType(types.T_varchar, parameters)
+				},
+				eval: CoalesceStr,
 			},
-			eval: CoalesceStr,
+			{
+				overloadId: 1,
+				args:       []types.T{types.T_char},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceStringReturnType(types.T_char, parameters)
+				},
+				eval: CoalesceStr,
+			},
+			{
+				overloadId: 2,
+				args:       []types.T{types.T_int8},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int8.ToType()
+				},
+				eval: CoalesceGeneral[int8],
+			},
+			{
+				overloadId: 3,
+				args:       []types.T{types.T_int16},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int16.ToType()
+				},
+				eval: CoalesceGeneral[int16],
+			},
+			scalarOverload(4, []types.T{types.T_int32}, returnsInt32, CoalesceGeneral[int32]),
+			scalarOverload(5, []types.T{types.T_int64}, returnsInt64, CoalesceGeneral[int64]),
+			scalarOverload(6, []types.T{types.T_uint8}, returnsUint8, CoalesceGeneral[uint8]),
+			{
+				overloadId: 7,
+				args:       []types.T{types.T_uint16},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_uint16.ToType()
+				},
+				eval: CoalesceGeneral[uint16],
+			}, scalarOverload(8, []types.T{types.T_uint32}, returnsUint32, CoalesceGeneral[uint32]),
+			scalarOverload(9, []types.T{types.T_uint64}, returnsUint64, CoalesceGeneral[uint64]),
+			scalarOverload(10, []types.T{types.T_float32}, returnsFloat32, CoalesceGeneral[float32]),
+			scalarOverload(11, []types.T{types.T_float64}, returnsFloat64, CoalesceGeneral[float64]),
+			scalarOverload(12, []types.T{types.T_bool}, returnsBool, CoalesceGeneral[bool]),
+			{
+				overloadId: 13,
+				args:       []types.T{types.T_datetime},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceTemporalReturnType(types.T_datetime, parameters)
+				},
+				eval: CoalesceGeneral[types.Datetime],
+			},
+			{
+				overloadId: 14,
+				args:       []types.T{types.T_timestamp},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceTemporalReturnType(types.T_timestamp, parameters)
+				},
+				eval: CoalesceGeneral[types.Timestamp],
+			},
+			{
+				overloadId: 15,
+				args:       []types.T{types.T_decimal64},
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[0]
+				},
+				eval: CoalesceGeneral[types.Decimal64],
+			},
+			{
+				overloadId: 16,
+				args:       []types.T{types.T_decimal128},
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[0]
+				},
+				eval: CoalesceGeneral[types.Decimal128],
+			},
+			{
+				overloadId: 100,
+				args:       []types.T{types.T_decimal256},
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[0]
+				},
+				eval: CoalesceGeneral[types.Decimal256],
+			},
+			scalarOverload(17, []types.T{types.T_date}, returnsDate, CoalesceGeneral[types.Date]),
+			scalarOverload(18, []types.T{types.T_uuid}, returnsUUID, CoalesceGeneral[types.Uuid]),
+			{
+				overloadId: 19,
+				args:       []types.T{types.T_time},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceTemporalReturnType(types.T_time, parameters)
+				},
+				eval: CoalesceGeneral[types.Time],
+			},
+			scalarOverload(20, []types.T{types.T_json}, returnsJSON, CoalesceStr),
+			scalarOverload(21, []types.T{types.T_blob}, returnsBlob, CoalesceStr),
+			{
+				overloadId: 22,
+				args:       []types.T{types.T_text},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceStringReturnType(types.T_text, parameters)
+				},
+				eval: CoalesceStr,
+			},
+			scalarOverload(23, []types.T{types.T_array_float32}, coalesceVectorReturnType, CoalesceStr),
+			scalarOverload(24, []types.T{types.T_array_float64}, coalesceVectorReturnType, CoalesceStr),
+			scalarOverload(25, []types.T{types.T_array_bf16}, coalesceVectorReturnType, CoalesceStr),
+			scalarOverload(26, []types.T{types.T_array_float16}, coalesceVectorReturnType, CoalesceStr),
+			scalarOverload(27, []types.T{types.T_array_int8}, coalesceVectorReturnType, CoalesceStr),
+			scalarOverload(28, []types.T{types.T_array_uint8}, coalesceVectorReturnType, CoalesceStr),
+			{
+				overloadId: 30,
+				args:       []types.T{types.T_binary},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceBinaryStringReturnType(types.T_binary, parameters)
+				},
+				eval: CoalesceStr,
+			},
+			{
+				overloadId: 31,
+				args:       []types.T{types.T_varbinary},
+				retType: func(parameters []types.Type) types.Type {
+					return coalesceBinaryStringReturnType(types.T_varbinary, parameters)
+				},
+				eval: CoalesceStr,
+			},
+			{
+				overloadId: 32,
+				args:       []types.T{types.T_bf16},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bf16.ToType()
+				},
+				eval: CoalesceGeneral[types.BF16],
+			},
+			{
+				overloadId: 33,
+				args:       []types.T{types.T_float16},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_float16.ToType()
+				},
+				eval: CoalesceGeneral[types.Float16],
+			},
+			{
+				overloadId: 34,
+				args:       []types.T{types.T_float8},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_float8.ToType()
+				},
+				eval: CoalesceGeneral[types.Float8],
+			},
+			{
+				overloadId: 35,
+				args:       []types.T{types.T_float4},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_float4.ToType()
+				},
+				eval: CoalesceGeneral[types.Float4],
+			},
+			scalarOverload(36, []types.T{types.T_array_float8}, coalesceVectorReturnType, CoalesceStr),
+			scalarOverload(37, []types.T{types.T_array_float4}, coalesceVectorReturnType, CoalesceStr),
 		},
-		{
-			overloadId: 1,
-			args:       []types.T{types.T_char},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceStringReturnType(types.T_char, parameters)
-			},
-			eval: CoalesceStr,
-		},
-		{
-			overloadId: 2,
-			args:       []types.T{types.T_int8},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_int8.ToType()
-			},
-			eval: CoalesceGeneral[int8],
-		},
-		{
-			overloadId: 3,
-			args:       []types.T{types.T_int16},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_int16.ToType()
-			},
-			eval: CoalesceGeneral[int16],
-		},
-		scalarOverload(4, []types.T{types.T_int32}, returnsInt32, CoalesceGeneral[int32]),
-		scalarOverload(5, []types.T{types.T_int64}, returnsInt64, CoalesceGeneral[int64]),
-		scalarOverload(6, []types.T{types.T_uint8}, returnsUint8, CoalesceGeneral[uint8]),
-		{
-			overloadId: 7,
-			args:       []types.T{types.T_uint16},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_uint16.ToType()
-			},
-			eval: CoalesceGeneral[uint16],
-		}, scalarOverload(8, []types.T{types.T_uint32}, returnsUint32, CoalesceGeneral[uint32]),
-		scalarOverload(9, []types.T{types.T_uint64}, returnsUint64, CoalesceGeneral[uint64]),
-		scalarOverload(10, []types.T{types.T_float32}, returnsFloat32, CoalesceGeneral[float32]),
-		scalarOverload(11, []types.T{types.T_float64}, returnsFloat64, CoalesceGeneral[float64]),
-		scalarOverload(12, []types.T{types.T_bool}, returnsBool, CoalesceGeneral[bool]),
-		{
-			overloadId: 13,
-			args:       []types.T{types.T_datetime},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceTemporalReturnType(types.T_datetime, parameters)
-			},
-			eval: CoalesceGeneral[types.Datetime],
-		},
-		{
-			overloadId: 14,
-			args:       []types.T{types.T_timestamp},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceTemporalReturnType(types.T_timestamp, parameters)
-			},
-			eval: CoalesceGeneral[types.Timestamp],
-		},
-		{
-			overloadId: 15,
-			args:       []types.T{types.T_decimal64},
-			retType: func(parameters []types.Type) types.Type {
-				return parameters[0]
-			},
-			eval: CoalesceGeneral[types.Decimal64],
-		},
-		{
-			overloadId: 16,
-			args:       []types.T{types.T_decimal128},
-			retType: func(parameters []types.Type) types.Type {
-				return parameters[0]
-			},
-			eval: CoalesceGeneral[types.Decimal128],
-		},
-		{
-			overloadId: 100,
-			args:       []types.T{types.T_decimal256},
-			retType: func(parameters []types.Type) types.Type {
-				return parameters[0]
-			},
-			eval: CoalesceGeneral[types.Decimal256],
-		},
-		scalarOverload(17, []types.T{types.T_date}, returnsDate, CoalesceGeneral[types.Date]),
-		scalarOverload(18, []types.T{types.T_uuid}, returnsUUID, CoalesceGeneral[types.Uuid]),
-		{
-			overloadId: 19,
-			args:       []types.T{types.T_time},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceTemporalReturnType(types.T_time, parameters)
-			},
-			eval: CoalesceGeneral[types.Time],
-		},
-		scalarOverload(20, []types.T{types.T_json}, returnsJSON, CoalesceStr),
-		scalarOverload(21, []types.T{types.T_blob}, returnsBlob, CoalesceStr),
-		{
-			overloadId: 22,
-			args:       []types.T{types.T_text},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceStringReturnType(types.T_text, parameters)
-			},
-			eval: CoalesceStr,
-		},
-		scalarOverload(23, []types.T{types.T_array_float32}, coalesceVectorReturnType, CoalesceStr),
-		scalarOverload(24, []types.T{types.T_array_float64}, coalesceVectorReturnType, CoalesceStr),
-		scalarOverload(25, []types.T{types.T_array_bf16}, coalesceVectorReturnType, CoalesceStr),
-		scalarOverload(26, []types.T{types.T_array_float16}, coalesceVectorReturnType, CoalesceStr),
-		scalarOverload(27, []types.T{types.T_array_int8}, coalesceVectorReturnType, CoalesceStr),
-		scalarOverload(28, []types.T{types.T_array_uint8}, coalesceVectorReturnType, CoalesceStr),
-		{
-			overloadId: 30,
-			args:       []types.T{types.T_binary},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceBinaryStringReturnType(types.T_binary, parameters)
-			},
-			eval: CoalesceStr,
-		},
-		{
-			overloadId: 31,
-			args:       []types.T{types.T_varbinary},
-			retType: func(parameters []types.Type) types.Type {
-				return coalesceBinaryStringReturnType(types.T_varbinary, parameters)
-			},
-			eval: CoalesceStr,
-		},
-		{
-			overloadId: 32,
-			args:       []types.T{types.T_bf16},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_bf16.ToType()
-			},
-			eval: CoalesceGeneral[types.BF16],
-		},
-		{
-			overloadId: 33,
-			args:       []types.T{types.T_float16},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_float16.ToType()
-			},
-			eval: CoalesceGeneral[types.Float16],
-		},
-		{
-			overloadId: 34,
-			args:       []types.T{types.T_float8},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_float8.ToType()
-			},
-			eval: CoalesceGeneral[types.Float8],
-		},
-		{
-			overloadId: 35,
-			args:       []types.T{types.T_float4},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_float4.ToType()
-			},
-			eval: CoalesceGeneral[types.Float4],
-		},
-		scalarOverload(36, []types.T{types.T_array_float8}, coalesceVectorReturnType, CoalesceStr),
-		scalarOverload(37, []types.T{types.T_array_float4}, coalesceVectorReturnType, CoalesceStr),
-	}),
+	},
 
 	// operator `cast`
 	// TODO: we need to migrate the old code later on.

@@ -17,7 +17,11 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	registerNodePool((*Deallocate).reset)
+	reuse.CreatePool[Deallocate](
+		func() *Deallocate { return &Deallocate{} },
+		func(d *Deallocate) { d.reset() },
+		reuse.DefaultOptions[Deallocate](), //.
+	) //WithEnableChecker()
 }
 
 type Deallocate struct {

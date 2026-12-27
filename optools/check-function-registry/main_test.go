@@ -51,8 +51,8 @@ func TestReleaseAndPeerRegistries(t *testing.T) {
 		}
 		write("function_id.go", "const (\n"+declarations+"FUNCTION_END_NUMBER = 600\n)\n")
 		defs := "var builtins = []FuncNew{{functionId:LOAD_TEXT,Overloads:[]overload{" + zero + "}},"
-		for _, entry := range old {
-			defs += entry + ","
+		if len(old) > 0 {
+			defs += "{functionId:OLD,Overloads:" + old[0] + "},"
 		}
 		if casts != "" {
 			defs += "{functionId:CAST_VALUE_TO_INDEX,Overloads:[]overload{" + casts + "}},"
@@ -102,8 +102,7 @@ func TestReleaseAndPeerRegistries(t *testing.T) {
 	}
 	// A previous difference is identified by its exact source and target slots.
 	// Aligning them is safe. Changing either side again needs review.
-	oldFunction := func(slots string) string { return "{functionId:OLD,Overloads:" + slots + "}" }
-	overloads := func(slots string) string { return oldFunction("[]overload{" + slots + "}") }
+	overloads := func(slots string) string { return "[]overload{" + slots + "}" }
 	oldRelease := snapshot(ids, zero+one, overloads(zero+one))
 	oldBase := snapshot(ids, zero+one, overloads(zero+strings.Replace(one, "tag", "date", 1)))
 	newChange := snapshot(ids, zero+one, overloads(zero+strings.Replace(one, "tag", "json", 1)))
@@ -137,21 +136,18 @@ func TestReleaseAndPeerRegistries(t *testing.T) {
 		changed := resolver("input[0]", "func(args []T) T {return result(args[1:])}")
 		require.ErrorContains(t, run([]string{"-base", direct, direct, changed}), "OLD (17) overload 0")
 	})
-	t.Run("transparent function and scalar constructors", func(t *testing.T) {
-		literal := snapshot(ids, zero+one, overloads(zero))
+	t.Run("transparent scalar constructor", func(t *testing.T) {
+		literal := snapshot(ids, zero+one, "[]overload{"+zero+"}")
 		compact := func(id int, arg, result string) string {
 			t.Helper()
 			body := fmt.Sprintf(`package function
-func strict(id int, check matcher, slots []overload) FuncNew {
-	return FuncNew{functionId: id, class: STRICT, layout: STANDARD, checkFn: check, Overloads: slots}
-}
 func scalar(result resolver, id int, inputs []T, fn evalFunc) overload {
 	return overload{args: inputs, retType: result, overloadId: id, eval: fn}
 }
 func fixed([]T) T { return %s }
 `, result)
 			require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
-			return snapshot(ids, zero+one, fmt.Sprintf("strict(OLD, match, []overload{scalar(fixed, %d, []T{%s}, exec)})", id, arg))
+			return snapshot(ids, zero+one, fmt.Sprintf("[]overload{scalar(fixed, %d, []T{%s}, exec)}", id, arg))
 		}
 		same := compact(0, "varchar", "varchar")
 		require.NoError(t, run([]string{"-base", literal, literal, same}))
@@ -162,7 +158,7 @@ func fixed([]T) T { return %s }
 	generated := func(arg, executor string) string {
 		body := fmt.Sprintf("package function\nfunc generated() []overload {return []overload{{args:[]T{%s},%s}}}\n", arg, executor)
 		require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
-		return snapshot(ids, zero+one, oldFunction("generated()"))
+		return snapshot(ids, zero+one, "generated()")
 	}
 	source := generated("varchar", "newOp:execOne")
 	execOnly := generated("varchar", "eval:execTwo")
@@ -172,7 +168,7 @@ func fixed([]T) T { return %s }
 	assigned := func(index int, field, result string) string {
 		body := fmt.Sprintf("package function\nfunc generated() []overload {xs := []overload{{retType:%s}}; xs[%d].%s; return xs}\n", result, index, field)
 		require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
-		return snapshot(ids, zero+one, oldFunction("generated()"))
+		return snapshot(ids, zero+one, "generated()")
 	}
 	old := assigned(0, "newOp = factory", "varchar")
 	require.NoError(t, run([]string{"-base", old, old, assigned(0, "eval = exec", "varchar")}))

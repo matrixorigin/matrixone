@@ -17,7 +17,11 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	registerNodePool((*CreateView).reset)
+	reuse.CreatePool[CreateView](
+		func() *CreateView { return &CreateView{} },
+		func(c *CreateView) { c.reset() },
+		reuse.DefaultOptions[CreateView](), //.
+	) //WithEnableChecker()
 }
 
 type CreateView struct {

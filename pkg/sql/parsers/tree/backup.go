@@ -17,7 +17,11 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	registerNodePool((*BackupStart).reset)
+	reuse.CreatePool[BackupStart](
+		func() *BackupStart { return &BackupStart{} },
+		func(b *BackupStart) { b.reset() },
+		reuse.DefaultOptions[BackupStart](), //.
+	) //WithEnableChecker()
 }
 
 type BackupStart struct {

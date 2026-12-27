@@ -17,7 +17,11 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	registerNodePool((*TruncateTable).reset)
+	reuse.CreatePool[TruncateTable](
+		func() *TruncateTable { return &TruncateTable{} },
+		func(t *TruncateTable) { t.reset() },
+		reuse.DefaultOptions[TruncateTable](), //.
+	) //WithEnableChecker()
 
 }
 

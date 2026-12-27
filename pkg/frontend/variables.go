@@ -1010,8 +1010,6 @@ func (svst SystemVariableStringType) ConvertFromString(value string) (interface{
 }
 
 type SystemVariable struct {
-	Name string
-
 	// scope of the system variable includes Global,Session,Both
 	Scope Scope
 
@@ -1026,10 +1024,6 @@ type SystemVariable struct {
 	Default interface{}
 
 	UpdateSessVar func(context.Context, *Session, *SystemVariables, string, interface{}) error
-}
-
-func (sv SystemVariable) GetName() string {
-	return sv.Name
 }
 
 func (sv SystemVariable) GetScope() Scope {
@@ -1258,7 +1252,7 @@ func systemVariableDefinitions() map[string]SystemVariable {
 	// Both SQL names share a domain and default. canonicalSystemVariableName
 	// resolves them to the same stored value.
 	lockWait := hintVariable(ScopeBoth, intRange(1, 31536000), defaultLockWaitTimeoutSeconds)
-	defs := map[string]SystemVariable{
+	return map[string]SystemVariable{
 		"port":               readOnlyVariable(ScopeGlobal, intRange(0, 65535), int64(6001)),
 		"host":               readOnlyVariable(ScopeGlobal, SystemVariableStringType{}, "0.0.0.0"),
 		"max_allowed_packet": dynamicVariable(ScopeBoth, intRange(1024, 1073741824), int64(67108864)),
@@ -1798,11 +1792,6 @@ func systemVariableDefinitions() map[string]SystemVariable {
 		"sort_spill_mem": dynamicVariable(ScopeBoth, intRange(0, common.TiB), int64(0)),
 		"max_dop":        dynamicVariable(ScopeBoth, intRange(0, math.MaxInt32), int64(0)),
 	}
-	for name, def := range defs {
-		def.Name = name
-		defs[name] = def
-	}
-	return defs
 }
 
 func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {
