@@ -147,9 +147,11 @@ func indexPartTransforms(idx *IndexDef) (map[string]int, error) {
 	}
 	return encoded, nil
 }
+
 func unicodeWeight(ctx context.Context, arg *Expr) (*Expr, error) {
 	return BindFuncExprImplByPlanExpr(ctx, "_unicode_ci_key", []*Expr{arg})
 }
+
 func (b *baseBinder) unicodeCIColumn(arg *Expr) bool {
 	col := arg.GetCol()
 	if col == nil || b.ctx == nil || b.builder == nil || b.builder.qry == nil {

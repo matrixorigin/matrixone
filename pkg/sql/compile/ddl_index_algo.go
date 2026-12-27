@@ -105,8 +105,8 @@ func (c *Compile) precheckAndInsertUniqueIndexTable(
 	if sourceID == 0 {
 		return moerr.NewInternalError(c.proc.Ctx, "index backfill source table ID is missing")
 	}
-	// The backfill source binding exposes stored ENUM and SET values.
-	// Group each non-NULL key part with its SQL equality semantics.
+	// The internal source exposes physical values. Group by exactly the
+	// non-NULL key parts that the backfill will write.
 	duplicateCheckSQL, err := buildCreateUniqueIndexDuplicateCheckSQL(dbName, tableDef, indexDef)
 	if err != nil {
 		return err

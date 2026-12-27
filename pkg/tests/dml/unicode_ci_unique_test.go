@@ -60,6 +60,13 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 				if tc.name == "inline" {
 					exec("create table mixed(id int, u varchar(32) collate utf8mb4_unicode_ci, g varchar(32) collate utf8mb4_general_ci)")
 					exec("insert into mixed values (1,'Maß','MASS'),(2,'Mas','MAS')")
+					// Widening a literal or typing NULL must not give it the
+					// precedence of a user-written CAST.
+					checkEquality("mixed", "if(u is null, 'x', u)", "'Mas'", 2)
+					checkEquality("mixed", "coalesce(null, u)", "'Mass'", 1)
+					checkEquality("mixed", "case when u is null then 'x' else u end", "'Mas'", 2)
+					checkEquality("mixed", "if(u is null, 'x' collate utf8mb4_general_ci, u)", "'Mas'", 1, 2)
+					checkEquality("mixed", "u", "cast('Mas' as char) collate utf8mb4_general_ci", 1, 2)
 					checkEquality("mixed", "lower(u)", "lower(g)", 2)
 					checkEquality("mixed", "lower(u)", "lower(g) collate utf8mb4_unicode_ci", 1, 2)
 					checkEquality("mixed", "lower(u) collate utf8mb4_unicode_ci", "lower(g)", 1, 2)
@@ -67,6 +74,15 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 					_, err := db.ExecContext(ctx, "select id from mixed where lower(u) collate utf8mb4_unicode_ci = lower(g) collate utf8mb4_general_ci")
 					require.ErrorContains(t, err, "Illegal mix of collations")
 
+					// Implicit columns keep their rank through a scalar. Literals
+					// remain weaker, and an explicit COLLATE still wins.
+					checkEquality("t", "customer", "(select g from mixed where id=2)", 41, 42)
+					checkEquality("t cross join (select g from mixed where id=2) d", "customer", "d.g", 41, 42)
+					checkEquality("t", "customer", "(select 'mas')", 42)
+					checkEquality("t", "customer", "(select g collate utf8mb4_unicode_ci from mixed where id=2)", 42)
+					checkEquality("t", "customer", "(select lower((select u from mixed where id=2)))", 42)
+					const single = "select max(u) from mixed where id=2"
+					checkEquality("t", "customer", "("+single+" union "+single+")", 42)
 					checkUnicodeCIGrouping(t, db)
 
 					// CTAS must preserve the original strings when materializing an unindexed column.
@@ -202,6 +218,22 @@ func checkUnicodeCIGrouping(t *testing.T, db *sql.DB) {
 		queryStringRows(t, ctx, db, "select min(id),count(*) from mixed group by g order by min(id)"))
 	require.Equal(t, []int{1}, queryIntColumn(t, ctx, db, "select count(distinct u) from mixed where id<>2"))
 
+	// Flattening must respect an override on the scalar, in either
+	// direction. The two pairs have opposite DISTINCT cardinalities.
+	for _, value := range []string{"u", "(select u)", "(select lower(u))"} {
+		for _, tc := range []struct {
+			collation string
+			mas, mass int
+		}{
+			{"utf8mb4_general_ci", 1, 2},
+			{"utf8mb4_unicode_ci", 2, 1},
+		} {
+			q := "select distinct " + value + " collate " + tc.collation + " from mixed where id in "
+			require.Len(t, queryStringRows(t, ctx, db, q+"(1,2)"), tc.mas, q)
+			require.Len(t, queryStringRows(t, ctx, db, q+"(1,3)"), tc.mass, q)
+		}
+	}
+
 	// The same key governs set membership. A second output column
 	// must still distinguish rows with the same Unicode key.
 	for _, tc := range []struct {
@@ -219,4 +251,25 @@ func checkUnicodeCIGrouping(t *testing.T, db *sql.DB) {
 		q := "select count(*) from (" + tc.body + ") as members"
 		require.Equal(t, []int{tc.rows}, queryIntColumn(t, ctx, db, q), q)
 	}
+}
+
+func TestUnicodeCIRawIndexBackfill(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		for _, tc := range []struct{ name, ddl string }{
+			{"compound", "alter table t add unique key uk(k,c)"},
+			{"prefix", "create unique index uk on t(k(7))"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				db, _ := openBranchTestDatabase(t, c)
+				execSQLDB(t, ctx, db, "create table t(id int primary key, k varchar(16) collate utf8mb4_unicode_ci, c int)")
+				execSQLDB(t, ctx, db, "insert into t values (1,'Maß',3),(2,'Mass',3)")
+				// Neither key uses the full-column Unicode weight encoding.
+				execSQLDB(t, ctx, db, tc.ddl)
+				_, err := db.ExecContext(ctx, "insert into t values (3,'Mass',3)")
+				require.ErrorContains(t, err, "Duplicate entry")
+				require.Equal(t, []int{1, 2}, queryIntColumn(t, ctx, db, "select id from t order by id"))
+			})
+		}
+	})
 }

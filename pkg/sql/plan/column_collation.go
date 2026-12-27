@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -82,21 +81,28 @@ func (b *Binding) markUnicodeCIColumn(pos int) {
 	b.unicodeCI[pos] = true
 }
 
-// Honor explicit overrides on CI columns and their derived text without
-// writing the logical Unicode identity into a vector or a table definition.
 func (bc *BindContext) applyUnicodeCIOverride(expr *Expr, name string) {
-	if name == "" || bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI || !types.T(expr.Typ.Id).IsMySQLString() {
+	if name == "" || bc == nil || expr == nil || !supportsColumnCharset(&expr.Typ) {
 		return
 	}
-	unicode := strings.EqualFold(name, "utf8mb4_unicode_ci")
-	id := types.TextCollationForName(name)
-	if unicode || id == types.CharsetUTF8 {
-		bc.rememberUnicodeCI(expr, unicode)
-		id = types.CharsetUTF8
+	id := uint32(types.TextCollationForName(name))
+	if strings.EqualFold(name, "utf8mb4_unicode_ci") {
+		id = unicodeCILiteralCollation
 	}
 	if id != 0 {
-		(stringCollation{identity: uint32(id), rank: 0}).apply(&expr.Typ)
+		bc.applyTextCollation(expr, stringCollation{identity: id, rank: 0})
 	}
+}
+
+// Both CI domains use one vector encoding. Record either choice, including
+// general_ci when a scalar is replaced by its underlying Unicode column.
+func (bc *BindContext) applyTextCollation(expr *Expr, domain stringCollation) {
+	switch domain.identity {
+	case unicodeCILiteralCollation, types.EnumCollationGeneralCI:
+		bc.rememberUnicodeCI(expr, domain.identity == unicodeCILiteralCollation)
+		domain.identity = types.EnumCollationGeneralCI
+	}
+	domain.apply(&expr.Typ)
 }
 
 func (bc *BindContext) rememberUnicodeCI(expr *Expr, unicode bool) {
@@ -120,10 +126,7 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	// Resolve only arguments that determine the returned text. A CASE
 	// condition, for example, must not influence its result's collation.
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {
-		domain, ok := inheritedStringCollation(strings.ToLower(fn.Func.ObjName), fn.Args, func(arg *Expr) (stringCollation, bool) {
-			return expressionStringCollationForComparison(arg, bc, 0)
-		})
-		return ok && domain.identity == unicodeCILiteralCollation
+		return bc.functionUsesUnicodeCI(strings.ToLower(fn.Func.ObjName), fn.Args)
 	}
 	var rel, pos int32
 	if col := expr.GetCol(); col != nil {
@@ -167,15 +170,34 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	return false
 }
 
+func (bc *BindContext) functionUsesUnicodeCI(name string, args []*Expr) bool {
+	domain, ok := inheritedStringCollation(name, args, func(arg *Expr) (stringCollation, bool) {
+		return expressionStringCollationForComparison(arg, bc, 0)
+	})
+	return ok && domain.identity == unicodeCILiteralCollation
+}
+
+// A projected value can become a scalar and then a join column. Resolve
+// coercibility while the source still has its original expression shape.
+// The logical Unicode identity must never become a vector encoding.
+func (bc *BindContext) inheritTextCollation(dst, src *Expr, owner *BindContext) {
+	if bc == nil || dst == nil || src == nil || !supportsColumnCharset(&dst.Typ) || !supportsColumnCharset(&src.Typ) {
+		return
+	}
+	if domain, ok := expressionStringCollationForComparison(src, owner, 0); ok {
+		bc.applyTextCollation(dst, domain)
+	}
+}
+
 // Quantified set and tuple comparisons can bind an independent copy of
-// an operand. Preserve its explicit choice without changing the wire type.
+// an operand. Preserve its resolved collation without changing the wire type.
 func (bc *BindContext) copyComparisonExpr(expr *Expr) *Expr {
 	clone := DeepCopyExpr(expr)
 	if bc == nil || expr == nil {
 		return clone
 	}
 	preserve := func(src, dst *Expr) {
-		if src.Typ.EnumEncoding == types.EnumCollationGeneralCI && src.Typ.CollationCoercibilitySet && src.Typ.CollationCoercibility == 0 {
+		if src.Typ.EnumEncoding == types.EnumCollationGeneralCI {
 			bc.rememberUnicodeCI(dst, bc.unicodeCIResult(src))
 		}
 	}

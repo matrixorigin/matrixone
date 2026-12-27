@@ -750,8 +750,11 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 			relPos, colPos = role.capture(relPos, colPos, *typ)
 		}
 
-		expr = &plan.Expr{
-			Typ: *typ,
+		expr = &plan.Expr{Typ: *typ}
+		if binding != nil && binding.indexBackfillRaw && supportsColumnCharset(&expr.Typ) {
+			// Backfill groups physical parts, including raw compound and
+			// prefix keys. A weighted index supplies its own key expression.
+			expr.Typ.EnumEncoding = types.EnumCollationLegacy
 		}
 
 		if depth == 0 {
@@ -938,10 +941,12 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		returnExpr.GetSub().Typ = plan.SubqueryRef_EXISTS
 	} else if rowSize == 1 {
 		returnExpr.Typ = subCtx.results[0].Typ
-		// A scalar result has no column tag in the outer query. Carry
-		// its logical Unicode identity before leaving the owning scope.
-		if subCtx.memberConsumer == scalarMember && subCtx.unicodeCIResult(subCtx.results[0]) {
-			b.ctx.rememberUnicodeCI(returnExpr, true)
+		if subCtx.memberConsumer == scalarMember && supportsColumnCharset(&returnExpr.Typ) {
+			// A singleton set can reuse a branch and its original bindings.
+			owner := b.builder.ctxByNode[nodeID]
+			if owner != nil && len(owner.projects) > 0 {
+				b.ctx.inheritTextCollation(returnExpr, owner.projects[0], owner)
+			}
 		}
 		if display, ok := subCtx.quotients.columns[0]; ok && subCtx.division.working {
 			// A selector can depend on the outer row. Local inputs already
@@ -3396,7 +3401,7 @@ func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, e
 	}
 
 	if expression == nil {
-		expression, err = bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
+		expression, err = bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder, b.ctx)
 	}
 	if err == nil && domain.ordinary.Oid != types.T_any && !isNullExpr(expression) {
 		if binding.integerArithmetic == nil {
@@ -4919,11 +4924,11 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 }
 
 func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name string, args []*Expr) (*plan.Expr, error) {
-	return bindFuncExprAndConstFoldMode(ctx, proc, name, args, nil)
+	return bindFuncExprAndConstFoldMode(ctx, proc, name, args, nil, nil)
 }
 
-func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
-	retExpr, err := bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder)
+func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder, bindCtx *BindContext) (*plan.Expr, error) {
+	retExpr, err := bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder, bindCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -5376,10 +5381,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	if builder != nil && builder.compCtx != nil {
 		proc = builder.compCtx.GetProcess()
 	}
-	return bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder)
+	return bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder, nil)
 }
 
-func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
+func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder, bindCtx *BindContext) (*plan.Expr, error) {
 	var err error
 	if name == "prefix_in" {
 		if expr, ok, err := bindPrefixInRowList(ctx, args); ok || err != nil {
@@ -6281,6 +6286,11 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		}
 	}
 
+	// Resolve the logical domain alongside the physical result type.
+	// An implicit cast inserted below can turn a literal or NULL into
+	// an apparently stronger CAST expression.
+	captureCollation := bindCtx != nil && len(argsCastType) != 0 && resultStringType.EnumEncoding == types.EnumCollationGeneralCI
+	unicodeResult := captureCollation && bindCtx.functionUsesUnicodeCI(name, args)
 	if len(argsCastType) != 0 {
 		if len(argsCastType) != argsLength {
 			return nil, moerr.NewInvalidArg(ctx, "cast types length not match args length", "")
@@ -6383,6 +6393,9 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			},
 		},
 		Typ: Typ,
+	}
+	if captureCollation {
+		bindCtx.rememberUnicodeCI(expr, unicodeResult)
 	}
 	if !legacyEpoch && name == "from_unixtime" && len(args) == 1 &&
 		types.T(args[0].Typ.Id) == types.T_decimal256 && Typ.Scale == 0 {
