@@ -87,15 +87,14 @@ func TestUpdateRenameColumnInTableDefRenamesIvfIncludeMetadata(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], `set algo_params = '{"included_columns":"[\\"headline\\",\\"category\\"]","lists":"2","op_type":"vector_l2_ops"}'`)
-	require.Contains(t, sqls[0], "name = 'idx_ivf'")
+	require.Empty(t, sqls, "INCLUDE parameters are published from the final physical definitions")
 
 	for _, indexDef := range tableDef.Indexes {
 		require.Equal(t, []string{"headline", "category"}, indexDef.IncludedColumns)
 		params, err := catalog.IndexParamsStringToMap(indexDef.IndexAlgoParams)
 		require.NoError(t, err)
 		require.Equal(t, `["headline","category"]`, params[catalog.IncludedColumns])
+		require.Equal(t, "2", params[catalog.IndexAlgoParamLists])
 		require.NotContains(t, params, "include_columns")
 	}
 	require.Equal(t, "headline", tableDef.Cols[1].Name)
@@ -123,8 +122,7 @@ func TestRenameIncludedColumnsForAlgoSyncsAlgoParams(t *testing.T) {
 
 	sqls, err := renameIncludedColumnsForAlgo(tableDef, catalog.MoIndexCagraAlgo.ToString(), "title", "headline")
 	require.NoError(t, err)
-	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], `set algo_params = '{"included_columns":"headline,category","op_type":"vector_l2_ops"}'`)
+	require.Empty(t, sqls, "INCLUDE parameters are published from the final physical definitions")
 
 	for _, indexDef := range tableDef.Indexes {
 		require.Equal(t, []string{"headline", "category"}, indexDef.IncludedColumns)
@@ -154,8 +152,7 @@ func TestRenameIncludedColumnsForAlgoFallsBackToLegacyAlgoParams(t *testing.T) {
 
 	sqls, err := renameIncludedColumnsForAlgo(tableDef, catalog.MoIndexCagraAlgo.ToString(), "title", "headline")
 	require.NoError(t, err)
-	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], `set algo_params = '{"included_columns":"headline,category","op_type":"vector_l2_ops"}'`)
+	require.Empty(t, sqls, "INCLUDE parameters are published from the final physical definitions")
 
 	for _, indexDef := range tableDef.Indexes {
 		require.Equal(t, []string{"headline", "category"}, indexDef.IncludedColumns)
@@ -180,7 +177,7 @@ func TestRenameIncludedColumnsForAlgoPreservesIdentifierBytes(t *testing.T) {
 	sqls, err := renameIncludedColumnsForAlgo(
 		tableDef, catalog.MoIndexIvfFlatAlgo.ToString(), "old, name", " new, name ")
 	require.NoError(t, err)
-	require.Len(t, sqls, 1)
+	require.Empty(t, sqls, "INCLUDE parameters are published from the final physical definitions")
 	require.Equal(t, []string{" new, name ", " keep "}, tableDef.Indexes[0].IncludedColumns)
 	params, err := catalog.IndexParamsStringToMap(tableDef.Indexes[0].IndexAlgoParams)
 	require.NoError(t, err)
