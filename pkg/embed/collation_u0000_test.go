@@ -2436,6 +2436,105 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 							// Restore session collation for any subsequent assertions.
 							exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
 						})
+
+						// R25 dual-review wire closures: SQL UDF / correlated alias / volatile GROUP BY / correlated agg CAST,
+						// SELECT DISTINCT ... ORDER BY projectTag, 3-way UNION permutations + equal-width constant,
+						// inferred parent CONCAT/IF with scalar subquery, and weak binary scalar literal (0x61 / b'...' / 0xff).
+						t.Run("R25_dual_review_like_wire", func(t *testing.T) {
+							queryIntTuple := func(q string, n int) []int {
+								t.Helper()
+								rows, qErr := conn.QueryContext(ctx, q)
+								require.NoError(t, qErr, q)
+								defer rows.Close()
+								require.True(t, rows.Next(), q)
+								vals := make([]int, n)
+								ptrs := make([]any, n)
+								for i := range vals {
+									ptrs[i] = &vals[i]
+								}
+								require.NoError(t, rows.Scan(ptrs...), q)
+								require.False(t, rows.Next(), q)
+								require.NoError(t, rows.Err(), q)
+								return vals
+							}
+
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+							exec("CREATE TABLE r25_ai (" +
+								"id INT PRIMARY KEY, " +
+								"p VARCHAR(12), " +
+								"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, " +
+								"b VARCHAR(12) COLLATE utf8mb4_bin, " +
+								"u VARCHAR(12) COLLATE utf8mb4_unicode_ci" +
+								") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("INSERT INTO r25_ai VALUES (1, 'A', 'A', 'a', 'a')")
+							exec("CREATE TABLE r25_plain (id INT PRIMARY KEY, x VARCHAR(12), vb VARBINARY(12))")
+							exec("INSERT INTO r25_plain VALUES (1, 'a', 0x61)")
+
+							// 1. R25-H1: Explicit CAST(... AS CHAR) survives DeepCopyExpr in SQL UDF, correlated alias,
+							// volatile GROUP BY, and correlated scalar aggregate.
+							exec("CREATE FUNCTION r25_id(x VARCHAR) RETURNS VARCHAR LANGUAGE SQL AS '$1'")
+							require.Equal(t, []int{0, 0, 0}, queryIntTuple(
+								"SELECT CAST(p AS CHAR) LIKE 'a', r25_id(CAST(p AS CHAR)) LIKE 'a', 'a' LIKE r25_id(CAST(p AS CHAR)) FROM r25_ai", 3))
+							require.Equal(t, 1, queryInt(
+								"SELECT r25_id(CAST(p AS CHAR) COLLATE utf8mb4_0900_ai_ci) LIKE 'a' FROM r25_ai"))
+							func() {
+								rows, qErr := conn.QueryContext(ctx, "SELECT CAST(p AS CHAR) AS x, (SELECT x LIKE 'a') FROM r25_ai")
+								require.NoError(t, qErr)
+								defer rows.Close()
+								require.True(t, rows.Next())
+								var xVal string
+								var matched int
+								require.NoError(t, rows.Scan(&xVal, &matched))
+								require.False(t, rows.Next())
+								require.NoError(t, rows.Err())
+								require.Equal(t, "A", xVal)
+								require.Equal(t, 0, matched)
+							}()
+							require.Equal(t, 0, queryInt(
+								"SELECT d.x LIKE 'a' FROM (SELECT CAST(p AS CHAR) AS x FROM r25_ai GROUP BY CAST(p AS CHAR), CONCAT(v, RAND())) d"))
+							require.Equal(t, 0, queryInt(
+								"SELECT (SELECT CAST(MAX(r2.p) AS CHAR) FROM r25_ai r2 WHERE r2.id = r1.id) LIKE 'a' FROM r25_ai r1"))
+							require.Equal(t, 0, queryInt(
+								"SELECT (SELECT MAX(CAST(r2.p AS CHAR)) FROM r25_ai r2 WHERE r2.id = r1.id) LIKE 'a' FROM r25_ai r1"))
+
+							// 2. Neon R25-H2: SELECT DISTINCT ... ORDER BY resolves pre-node c.projectTag.
+							exec("CREATE TABLE r25_dist (id INT PRIMARY KEY, p VARCHAR(12), v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(12) COLLATE utf8mb4_unicode_ci) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+							exec("INSERT INTO r25_dist VALUES (1, 'A', 'A', 'a'), (2, 'B', 'B', 'b')")
+							require.Equal(t, []string{"B", "A"}, queryStringList(t,
+								"SELECT DISTINCT p FROM r25_dist ORDER BY p LIKE 'a', p"))
+							distConflict := queryExpectErr(t, "SELECT DISTINCT u, p FROM r25_dist ORDER BY u LIKE p")
+							require.Contains(t, distConflict.Error(), "Illegal mix of collations")
+
+							// 3. Astra R25-H2: Order-independent 3-way set-ops & equal-width constant preservation.
+							require.Equal(t, []string{"A"}, queryStringList(t,
+								"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai UNION ALL SELECT b FROM r25_ai) d WHERE a.v LIKE d.s"))
+							require.Equal(t, []string{"A"}, queryStringList(t,
+								"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT p AS s FROM r25_ai UNION ALL SELECT b FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) d WHERE a.v LIKE d.s"))
+							require.ElementsMatch(t, []string{"A", "A", "a%%%%%%%%%%%"}, queryStringList(t,
+								"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT p AS s FROM r25_ai UNION ALL SELECT v FROM r25_ai UNION ALL SELECT 'a%%%%%%%%%%%') d WHERE a.v LIKE d.s"))
+							nestedConflict := queryExpectErr(t,
+								"SELECT d.s FROM r25_ai a CROSS JOIN (SELECT inner_d.s FROM (SELECT p AS s FROM r25_ai UNION ALL SELECT LOWER(u) FROM r25_ai) inner_d UNION ALL SELECT b FROM r25_ai) d WHERE a.v LIKE d.s")
+							require.Contains(t, nestedConflict.Error(), "Illegal mix of collations")
+
+							// 4. Astra R25-H3: Inferred parent CONCAT / IF resolves nested scalar subquery column collation.
+							require.Equal(t, []int{0, 0, 0}, queryIntTuple(
+								"SELECT CONCAT(v, b) LIKE 'aa', CONCAT(v, (SELECT b FROM r25_ai WHERE id = 1)) LIKE 'aa', 'aa' LIKE CONCAT(v, (SELECT b FROM r25_ai WHERE id = 1)) FROM r25_ai", 3))
+							require.Equal(t, 0, queryInt(
+								"SELECT CONCAT(v, (SELECT x FROM r25_plain WHERE id = 1)) LIKE 'aa' FROM r25_ai"))
+							require.Equal(t, 0, queryInt(
+								"SELECT IF(id = 1, (SELECT b FROM r25_ai WHERE id = 1), v) LIKE 'A' FROM r25_ai"))
+							concatSubConflict := queryExpectErr(t,
+								"SELECT CONCAT(v, (SELECT u FROM r25_ai WHERE id = 1)) LIKE 'aa' FROM r25_ai")
+							require.Contains(t, concatSubConflict.Error(), "Illegal mix of collations")
+
+							// 5. Astra R25-H4: Weak binary scalar literal vs strong binary column / CAST AS BINARY + UTF-8 validation.
+							require.Equal(t, []int{1, 1, 1, 1, 1, 0, 0}, queryIntTuple(
+								"SELECT v LIKE 0x61, v LIKE (SELECT 0x61), (SELECT 0x61) LIKE v, v LIKE (SELECT b'01100001'), v LIKE (SELECT 'a'), v LIKE (SELECT b FROM r25_ai WHERE id = 1), v LIKE (SELECT CAST(0x61 AS BINARY)) FROM r25_ai", 7))
+							utf8Err := queryExpectErr(t, "SELECT v LIKE (SELECT 0xff) FROM r25_ai")
+							require.Contains(t, utf8Err.Error(), "Cannot convert string")
+
+							exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+						})
 					})
 				})
 			})

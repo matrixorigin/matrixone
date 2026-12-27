@@ -319,11 +319,19 @@ func sanitizeNativeVectorCollation(vec *vector.Vector) bool {
 	return true
 }
 
+func isPlannerOnlyStringExplicitCast(expr *plan.Expr) bool {
+	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
+		return false
+	}
+	fn := expr.GetF()
+	return fn != nil && fn.SyntaxExplicitCast && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "cast")
+}
+
 func hasPlannerOnlyCollationExprNode(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if hasPlannerOnlyCollationType(&expr.Typ) {
+	if hasPlannerOnlyCollationType(&expr.Typ) || isPlannerOnlyStringExplicitCast(expr) {
 		return true
 	}
 	switch e := expr.Expr.(type) {
@@ -428,6 +436,9 @@ func sanitizePlanExprCOW(expr *plan.Expr) *plan.Expr {
 	case *plan.Expr_F:
 		if e.F != nil {
 			fnCopy := *e.F
+			if isPlannerOnlyStringExplicitCast(expr) {
+				fnCopy.SyntaxExplicitCast = false
+			}
 			fnCopy.Args = cloneSanitizeExprSliceCOW(e.F.Args)
 			copied.Expr = &plan.Expr_F{F: &fnCopy}
 		}
@@ -522,6 +533,9 @@ func SanitizePlanExprCollations(roots ...*plan.Expr) {
 	for _, root := range roots {
 		_ = visitPlanExprTree(root, func(expr *plan.Expr) error {
 			sanitizePlannerCollationType(&expr.Typ, false)
+			if isPlannerOnlyStringExplicitCast(expr) {
+				expr.GetF().SyntaxExplicitCast = false
+			}
 			if ev := expr.GetVec(); ev != nil && len(ev.Data) > 0 {
 				var vec vector.Vector
 				if err := vec.UnmarshalBinary(ev.Data); err == nil && sanitizeNativeVectorCollation(&vec) {
@@ -1586,14 +1600,28 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			}
 		}
 		if found && selected.identity != types.EnumCollationLegacy {
-			converted, err := coerceWeakerBinaryStrings(ctx, args, selected)
+			coerceArgs := args
+			for i := 0; i < len(operands) && i < len(args); i++ {
+				if operands[i].Typ.EnumEncoding == uint32(types.CharsetBinary) &&
+					operands[i].Typ.CollationCoercibilitySet &&
+					operands[i].Typ.CollationCoercibility > selected.rank &&
+					args[i].Typ.EnumEncoding != uint32(types.CharsetBinary) {
+					if coerceArgs == nil || &coerceArgs[0] == &args[0] {
+						coerceArgs = append([]*Expr(nil), args...)
+					}
+					copied := *args[i]
+					(stringCollation{identity: uint32(types.CharsetBinary), rank: operands[i].Typ.CollationCoercibility}).apply(&copied.Typ)
+					coerceArgs[i] = &copied
+				}
+			}
+			converted, err := coerceWeakerBinaryStrings(ctx, coerceArgs, selected)
 			if err != nil {
 				return nil, err
 			}
 			return enumLikeWithCharset(ctx, converted, selected.identity)
 		}
-		if found && selected.identity == types.EnumCollationLegacy &&
-			(isUCAPlannerCollation(args[0].Typ.EnumEncoding) || isUCAPlannerCollation(operands[0].Typ.EnumEncoding)) {
+		if selected.identity == types.EnumCollationLegacy &&
+			(isUCAPlannerCollation(args[0].Typ.EnumEncoding) || (found && isUCAPlannerCollation(operands[0].Typ.EnumEncoding))) {
 			result := append([]*Expr(nil), args...)
 			subject := DeepCopyExpr(args[0])
 			selected.apply(&subject.Typ)

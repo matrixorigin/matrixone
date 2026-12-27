@@ -124,7 +124,7 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 func exprHasFreshIntegerCast(expr *Expr) bool {
 	found := false
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
-		if fn := node.GetF(); fn != nil && fn.SyntaxExplicitCast {
+		if fn := node.GetF(); fn != nil && fn.SyntaxExplicitCast && !types.T(node.Typ.Id).IsMySQLString() {
 			found = true
 		}
 		return nil

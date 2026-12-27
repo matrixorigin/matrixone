@@ -348,7 +348,7 @@ type QueryBuilder struct {
 	// Domain metadata is reused only while this statement is being planned.
 	enumDomains         map[enumDomainKey]*enumDomainInfo
 	lastEnumDomain      *enumDomainInfo
-	explicitStringCasts map[*plan.Function]struct{}
+	setOpLikeCollations map[[2]int32]likeWalkResult
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32

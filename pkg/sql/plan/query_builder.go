@@ -3841,6 +3841,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// Use COALESCE coercion for each output column. In a comparison
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
+	var setLikeCollations []likeWalkResult
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -3901,6 +3902,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			var setCollation stringCollation
 			var hasSetCollation bool
 			if targetArgType.Oid.IsMySQLString() {
+				if res := builder.resolveSetOpLikeCollation(subCtxList, columnIdx); res.ok {
+					if setLikeCollations == nil {
+						setLikeCollations = make([]likeWalkResult, projectLength)
+					}
+					setLikeCollations[columnIdx] = res
+				}
 				branches := make([]*Expr, len(subCtxList))
 				for i, branch := range subCtxList {
 					branches[i] = branch.results[columnIdx]
@@ -4058,6 +4065,20 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				lastTag,
 			),
 		}, ctx)
+	}
+	if len(setLikeCollations) > 0 {
+		if builder.setOpLikeCollations == nil {
+			builder.setOpLikeCollations = make(map[[2]int32]likeWalkResult)
+		}
+		for colIdx, res := range setLikeCollations {
+			if !res.ok {
+				continue
+			}
+			builder.setOpLikeCollations[[2]int32{lastNodeID, int32(colIdx)}] = res
+			if reuseUnionInput {
+				builder.setOpLikeCollations[[2]int32{reusedOutputID, int32(colIdx)}] = res
+			}
+		}
 	}
 
 	// set ctx base on selects[0] and it's ctx
