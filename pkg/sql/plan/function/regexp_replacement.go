@@ -54,7 +54,12 @@ func invalidRegexpReplacementTemplate() error {
 	return moerr.NewInvalidInputNoCtx("regexp_replace: invalid replacement template")
 }
 
-func parseRegexpReplacementTemplate(replacement string, reg *regexp.Regexp) (regexpReplacementTemplate, error) {
+type regexpCaptureNames interface {
+	NumSubexp() int
+	SubexpIndex(string) int
+}
+
+func parseRegexpReplacementTemplate(replacement string, reg regexpCaptureNames) (regexpReplacementTemplate, error) {
 	template := regexpReplacementTemplate{
 		program: make([]byte, 0, min(len(replacement), 64<<10)),
 	}
@@ -128,7 +133,7 @@ func (t *regexpReplacementTemplate) visit(visit func(group int, literal []byte) 
 	return nil
 }
 
-func parseRegexpReplacementGroup(replacement string, start int, reg *regexp.Regexp) (group, next int, err error) {
+func parseRegexpReplacementGroup(replacement string, start int, reg regexpCaptureNames) (group, next int, err error) {
 	if start >= len(replacement) {
 		return 0, start, invalidRegexpReplacementTemplate()
 	}
@@ -152,7 +157,8 @@ func parseRegexpReplacementGroup(replacement string, start int, reg *regexp.Rege
 	maxGroup := reg.NumSubexp()
 	group = int(replacement[start] - '0')
 	if group > maxGroup {
-		return 0, start, invalidRegexpReplacementTemplate()
+		return 0, start, moerr.WithMySQLDiagnostic(invalidRegexpReplacementTemplate(),
+			moerr.ER_REGEXP_INDEX_OUTOFBOUNDS_ERROR, moerr.MySQLDefaultSqlState)
 	}
 	next = start + 1
 	for next < len(replacement) && replacement[next] >= '0' && replacement[next] <= '9' {

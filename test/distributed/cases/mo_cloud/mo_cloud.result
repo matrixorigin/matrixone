@@ -235,7 +235,18 @@ key_column_usage  ¦  CREATE VIEW information_schema.KEY_COLUMN_USAGE AS
  row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS ORDINAL_POSITION,
  row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
  refer_db_name AS REFERENCED_TABLE_SCHEMA, refer_table_name AS REFERENCED_TABLE_NAME,
- refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys  ¦  utf8mb4  ¦  utf8mb4_general_ci
+ refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys
+ UNION ALL
+ SELECT 'def', t.reldatabase, i.name, 'def', t.reldatabase, t.relname, i.column_name,
+ i.ordinal_position, CAST(NULL AS SIGNED), CAST(NULL AS CHAR(64)),
+ CAST(NULL AS CHAR(64)), CAST(NULL AS CHAR(64))
+ FROM mo_catalog.mo_indexes i
+ JOIN mo_catalog.mo_tables t ON i.table_id = t.rel_id
+ JOIN mo_catalog.mo_columns c ON c.att_relname_id = t.rel_id AND c.account_id = t.account_id
+  AND c.att_database = t.reldatabase AND c.att_relname = t.relname AND c.attname = i.column_name
+ WHERE t.account_id = current_account_id() AND i.type IN ('PRIMARY', 'UNIQUE')
+  AND c.att_is_hidden = 0 AND left(t.relname, 11) <> '__mo_index_' AND not (t.relkind = 'temporary_table' or mo_is_legacy_temporary_table(coalesce(t.relkind, ''), coalesce(t.relname, ''), coalesce(t.reldatabase, ''), coalesce(t.rel_createsql, ''), coalesce(t.extra_info, '')) or (coalesce(t.relkind, '') not in ('r', 'v', 'e', 'm', 's', 'cluster', 'partition', 'S') and regexp_like(t.relname, '^__mo_tmp_[0-9a-f]{32}_')))
+  AND t.relname != '__mo_account_lock' AND t.relkind != 'partition'  ¦  utf8mb4  ¦  utf8mb4_general_ci
 SHOW CREATE TABLE information_schema.keywords;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 keywords  ¦  CREATE TABLE `keywords` (
@@ -507,17 +518,17 @@ SAVEPOINTS  ¦  VARCHAR(3)  ¦  YES  ¦    ¦  null  ¦    ¦
 DESC `information_schema`.`key_column_usage` ;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 constraint_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
-constraint_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+constraint_schema  ¦  VARCHAR(5000)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 constraint_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
 table_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
-table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
-table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+table_schema  ¦  VARCHAR(5000)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+table_name  ¦  VARCHAR(5000)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
 ordinal_position  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
-position_in_unique_constraint  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
-referenced_table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
-referenced_table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
-referenced_column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦    ¦  
+position_in_unique_constraint  ¦  BIGINT(0)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+referenced_table_schema  ¦  VARCHAR(5000)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+referenced_table_name  ¦  VARCHAR(5000)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+referenced_column_name  ¦  VARCHAR(256)  ¦  YES  ¦    ¦  null  ¦    ¦  
 DESC `information_schema`.`keywords` ;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 WORD  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀

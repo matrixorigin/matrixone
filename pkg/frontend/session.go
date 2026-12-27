@@ -1534,43 +1534,50 @@ func (ses *Session) selectAssignmentOutputCallback(
 	}
 }
 
-func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
-	if execCtx != nil {
-		if st, ok := execCtx.stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
-			vars := st.IntoVariables()
-			result := &selectIntoResult{}
-			execCtx.intoResult = result
-			return func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-				if bat == nil || bat.RowCount() == 0 {
-					return nil
-				}
-				result.mu.Lock()
-				defer result.mu.Unlock()
-				if len(bat.Vecs) != len(vars) {
-					return moerr.NewSelectIntoColumns(execCtx.reqCtx)
-				}
-				if result.row != nil || bat.RowCount() > 1 {
-					return moerr.NewSelectIntoRows(execCtx.reqCtx)
-				}
-				result.row = make([]any, len(vars))
-				if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, 0, result.row, false); err != nil {
-					return err
-				}
-				result.types = make([]types.Type, len(vars))
-				for i, vec := range bat.Vecs {
-					// A SELECT row can contain engine values that cannot travel
-					// in the migration snapshot's interface field. Store their
-					// text like SET, keeping NULL and binary values untouched.
-					switch v := result.row[i].(type) {
-					case types.Date, types.MoYear, bytejson.ByteJson, types.Rowid, types.TS:
-						result.row[i] = fmt.Sprint(v)
-					case types.Blockid:
-						result.row[i] = v.String()
-					}
-					result.types[i] = userVariableResultType(result.row[i], vec, nil)
-				}
+func (ses *Session) selectIntoOutputCallback(execCtx *ExecCtx, stmt tree.Statement) func(*batch.Batch, *perfcounter.CounterSet) error {
+	if st, ok := stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
+		vars := st.IntoVariables()
+		result := &selectIntoResult{}
+		execCtx.intoResult = result
+		return func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+			if bat == nil || bat.RowCount() == 0 {
 				return nil
 			}
+			result.mu.Lock()
+			defer result.mu.Unlock()
+			if len(bat.Vecs) != len(vars) {
+				return moerr.NewSelectIntoColumns(execCtx.reqCtx)
+			}
+			if result.row != nil || bat.RowCount() > 1 {
+				return moerr.NewSelectIntoRows(execCtx.reqCtx)
+			}
+			result.row = make([]any, len(vars))
+			if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, 0, result.row, false); err != nil {
+				return err
+			}
+			result.types = make([]types.Type, len(vars))
+			for i, vec := range bat.Vecs {
+				// A SELECT row can contain engine values that cannot travel
+				// in the migration snapshot's interface field. Store their
+				// text like SET, keeping NULL and binary values untouched.
+				switch v := result.row[i].(type) {
+				case types.Date, types.MoYear, bytejson.ByteJson, types.Rowid, types.TS:
+					result.row[i] = fmt.Sprint(v)
+				case types.Blockid:
+					result.row[i] = v.String()
+				}
+				result.types[i] = userVariableResultType(result.row[i], vec, nil)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
+	if execCtx != nil {
+		if fill := ses.selectIntoOutputCallback(execCtx, execCtx.stmt); fill != nil {
+			return fill
 		}
 	}
 	ses.mu.Lock()

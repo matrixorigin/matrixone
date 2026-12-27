@@ -106,4 +106,17 @@ update history_docs set v='[0,0]' where id=2;
 select id from history_docs {snapshot='ivf_pre_l2_history_snap'} where file_id=7 and l2_distance(v,'[0,0]')<=2 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
 select id from history_docs where file_id=7 and l2_distance(v,'[0,0]')<=2 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
 drop snapshot ivf_pre_l2_history_snap;
+-- #36344. An INCLUDE payload is optional in PRE. Qualify PKs through
+-- the scalar index and apply the bound at the entries search.
+drop index idx_v on covered_docs;
+create index idx_v using ivfflat on covered_docs(v) lists=1 op_type 'vector_l2_ops' include(file_id);
+-- @regex("Limit: 2097151",true)
+-- @regex("Index Table Scan.*covered_docs[.]idx_file",true)
+-- @regex("Table Function on ivf_search",true)
+explain analyze select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7
+and l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) <= 1.41421355
+order by d limit 4 by rank with option 'mode=pre';
+select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7
+and l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) <= 1.41421355
+order by d limit 4 by rank with option 'mode=pre';
 drop database ivf_pre_l2_bound;

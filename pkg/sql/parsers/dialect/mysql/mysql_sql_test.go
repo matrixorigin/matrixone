@@ -5943,6 +5943,18 @@ func TestSelectIntoUserVariables(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPrepareSelectIntoUserVariables(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "prepare capture from select total into @amount from bills where id = ?", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	prepare := stmt.(*tree.PrepareStmt)
+	require.NotNil(t, prepare.Parameters)
+	require.Equal(t, 1, prepare.Parameters.Count)
+	vars := prepare.Stmt.(*tree.Select).IntoVariables()
+	require.Len(t, vars, 1)
+	require.Equal(t, "amount", vars[0].Name)
+}
+
 func TestProjectionAssignmentRoundTrip(t *testing.T) {
 	stmt, err := ParseOne(t.Context(), "select @v := 1 + 2", 1)
 	require.NoError(t, err)
