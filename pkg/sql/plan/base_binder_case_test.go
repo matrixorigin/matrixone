@@ -287,6 +287,15 @@ func TestTimeDiffStringLiteralPrecision(t *testing.T) {
 	require.Equal(t, int32(6), rebound.Typ.Scale)
 }
 
+func TestPreparedNestedBitCountMarkers(t *testing.T) {
+	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		"prepare nested_bits from 'select abs(?), n_nationkey + bit_count(?), bit_count(cast(? as char)), concat(n_name, bit_count(?)) from nation'")
+	require.NoError(t, err)
+	numeric, bits := PreparedPlanNumericMarkers(prepared.GetDcl().GetPrepare().Plan)
+	require.Equal(t, []int32{0}, numeric)
+	require.Equal(t, []int32{1, 3}, bits)
+}
+
 func TestPreparedBitCountDefaultsToBinaryAndSpecializesNumericValues(t *testing.T) {
 	ctx := context.Background()
 	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,

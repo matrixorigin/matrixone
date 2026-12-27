@@ -44,7 +44,9 @@ import (
 )
 
 func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node) (dependent.KernelFactory, [][]*plan.Expr, error) {
-	n := plan2.DeepCopyNode(node)
+	// Freeze the consumer decision in the kernel factory before the
+	// compile-local choices go out of scope.
+	n := plan2.DeepCopyNode(c.physicalAntiJoin(node))
 	inputs := make([][]*plan.Expr, len(children))
 	if n.NodeType == plan.Node_FUZZY_FILTER {
 		if len(children) != 2 {

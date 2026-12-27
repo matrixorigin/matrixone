@@ -1,0 +1,46 @@
+drop database if exists fill_value_no_null_33651;
+create database fill_value_no_null_33651;
+use fill_value_no_null_33651;
+create table complete_metrics (ts timestamp primary key, v bigint not null);
+insert into complete_metrics values
+('2026-01-01 00:00:00', 1),
+('2026-01-01 00:00:01', 2),
+('2026-01-01 00:00:02', 3),
+('2026-01-01 00:00:03', 4);
+select _wstart, max(v) from complete_metrics interval(ts, 1, second) fill(value, 0) order by _wstart;
+➤ _wstart[93,64,0]  ¦  max(v)[-5,64,0]  𝄀
+2026-01-01 00:00:00  ¦  1  𝄀
+2026-01-01 00:00:01  ¦  2  𝄀
+2026-01-01 00:00:02  ¦  3  𝄀
+2026-01-01 00:00:03  ¦  4
+select _wstart, max(v) from complete_metrics interval(ts, 1, second) order by _wstart;
+➤ _wstart[93,64,0]  ¦  max(v)[-5,64,0]  𝄀
+2026-01-01 00:00:00  ¦  1  𝄀
+2026-01-01 00:00:01  ¦  2  𝄀
+2026-01-01 00:00:02  ¦  3  𝄀
+2026-01-01 00:00:03  ¦  4
+create table missing_metrics (ts timestamp primary key, v bigint);
+insert into missing_metrics values
+('2026-01-01 00:00:00', 1),
+('2026-01-01 00:00:01', 2),
+('2026-01-01 00:00:02', null),
+('2026-01-01 00:00:03', null),
+('2026-01-01 00:00:04', 3),
+('2026-01-01 00:00:05', 4);
+select _wstart, max(v) from missing_metrics interval(ts, 1, second) fill(value, 0) order by _wstart;
+➤ _wstart[93,64,0]  ¦  max(v)[-5,64,0]  𝄀
+2026-01-01 00:00:00  ¦  1  𝄀
+2026-01-01 00:00:01  ¦  2  𝄀
+2026-01-01 00:00:02  ¦  0  𝄀
+2026-01-01 00:00:03  ¦  0  𝄀
+2026-01-01 00:00:04  ¦  3  𝄀
+2026-01-01 00:00:05  ¦  4
+select _wstart, max(v) from missing_metrics interval(ts, 1, second) order by _wstart;
+➤ _wstart[93,64,0]  ¦  max(v)[-5,64,0]  𝄀
+2026-01-01 00:00:00  ¦  1  𝄀
+2026-01-01 00:00:01  ¦  2  𝄀
+2026-01-01 00:00:02  ¦  null  𝄀
+2026-01-01 00:00:03  ¦  null  𝄀
+2026-01-01 00:00:04  ¦  3  𝄀
+2026-01-01 00:00:05  ¦  4
+drop database fill_value_no_null_33651;

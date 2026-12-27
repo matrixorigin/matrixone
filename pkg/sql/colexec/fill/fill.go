@@ -267,6 +267,18 @@ func processValue(ctr *container, ap *Fill, proc *process.Process, analyzer proc
 		result.Status = vm.ExecStop
 		return result, nil
 	}
+	hasNull := false
+	for i := 0; i < ap.ColLen; i++ {
+		if result.Batch.Vecs[i].HasNull() {
+			hasNull = true
+			break
+		}
+	}
+	if !hasNull {
+		// No value needs replacement, so the input can be returned under the
+		// usual operator lifetime contract without allocating an output batch.
+		return result, nil
+	}
 	if err = ctr.copyToOutput(proc, result.Batch); err != nil {
 		return result, err
 	}

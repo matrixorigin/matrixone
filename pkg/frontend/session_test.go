@@ -32,6 +32,7 @@ import (
 
 	catalog2 "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -2274,6 +2275,26 @@ func TestSessionTemporaryDDLLifetime(t *testing.T) {
 		tables, _ := ses.takeTempTables()
 		require.Len(t, tables, maxSessionTemporaryTableGenerations)
 		require.NoError(t, ses.CheckTemporaryTableCapacity(context.Background()))
+	})
+}
+
+func TestNewSessionWithGlobalCapBelowGuestMmuLimitation(t *testing.T) {
+	const service = "session-global-cap-below-guest-mmu-limitation"
+	sv := &config.FrontendParameters{}
+	sv.SetDefaultValues()
+	// The default guestMmuLimitation is 1 TB, larger than a small [limit] memory.
+	require.Greater(t, sv.GuestMmuLimitation, int64(11*mpool.GB))
+	InitServerLevelVars(service)
+	setPu(service, config.NewParameterUnit(sv, nil, nil, nil))
+	runtime.SetupServiceBasedRuntime(service, runtime.DefaultRuntime())
+
+	old := mpool.GlobalCap()
+	mpool.InitCap(11 * mpool.GB)
+	defer mpool.InitCap(old)
+
+	require.NotPanics(t, func() {
+		ses := NewSession(context.Background(), service, &testMysqlWriter{}, nil)
+		require.NotNil(t, ses)
 	})
 }
 

@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -146,6 +147,47 @@ func TestLocalFSStatFileReturnsNonNotExistError(t *testing.T) {
 
 	_, err = fs.StatFile(ctx, "file/child")
 	require.ErrorIs(t, err, syscall.ENOTDIR)
+}
+
+func TestLocalFSReadAccounting(t *testing.T) {
+	ctx := t.Context()
+	local, err := NewLocalFS(ctx, "local", t.TempDir(), CacheConfig{
+		MemoryCapacity: ptrTo(toml.ByteSize(1 << 20)),
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { local.Close(context.Background()) })
+	require.NoError(t, local.Write(ctx, IOVector{
+		FilePath: "data",
+		Entries:  []IOEntry{{Size: 3, Data: []byte("abc")}},
+		Policy:   SkipAllCache,
+	}))
+	read := func(hit bool) {
+		t.Helper()
+		stats := new(statistic.StatsInfo)
+		counters := new(perfcounter.CounterSet)
+		readCtx := statistic.ContextWithStatsInfo(perfcounter.WithCounterSet(ctx, counters), stats)
+		v := IOVector{FilePath: "data", Entries: []IOEntry{
+			{Size: 1, ToCacheData: CacheOriginalData},
+			{Offset: 1, Size: 2, ToCacheData: CacheOriginalData},
+		}}
+		defer v.Release()
+		require.NoError(t, local.Read(readCtx, &v))
+		require.Equal(t, "a", string(v.Entries[0].CachedData.Bytes()))
+		require.Equal(t, "bc", string(v.Entries[1].CachedData.Bytes()))
+		require.EqualValues(t, 2, counters.FileService.Cache.Memory.Read.Load())
+		if hit {
+			require.EqualValues(t, 2, counters.FileService.Cache.Memory.Hit.Load())
+			require.Zero(t, counters.FileService.DiskReadSize.Load())
+			require.Zero(t, stats.IOAccessTimeConsumption)
+		} else {
+			require.Zero(t, counters.FileService.Cache.Memory.Hit.Load())
+			require.EqualValues(t, 3, counters.FileService.DiskReadSize.Load())
+			require.Positive(t, stats.IOAccessTimeConsumption)
+		}
+	}
+	read(false)
+	read(true)
+	require.Error(t, local.Read(ctx, &IOVector{}))
 }
 
 func TestLocalFSMergeWaitHasBoundedFallback(t *testing.T) {

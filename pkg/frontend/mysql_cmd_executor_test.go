@@ -8263,15 +8263,24 @@ func TestCompilerContextRecordsTheStatsVersionActuallyRead(t *testing.T) {
 	_, firstVersion := ses.getStatsCacheWithVersion(key)
 	require.NotContains(t, ses.statsCacheVersions, tableID,
 		"a failed or uncached stats read must not grow session version metadata")
+	var prepared planStatsDependencies
+	stop := tcc.beginPreparedStats(&prepared)
 	_, _, recordedVersion := tcc.getStatsCacheVersion(key)
 	require.Equal(t, firstVersion, recordedVersion)
-	require.Equal(t, firstVersion, wrapper.optimizerStatsVersions[key])
+	require.Equal(t, firstVersion, wrapper.statsDeps.versions[key])
 
 	advanceOptimizerStatsVersion(ses.GetService(), key)
 	_, _, currentVersion := tcc.getStatsCacheVersion(key)
 	require.NotEqual(t, firstVersion, currentVersion)
-	require.Equal(t, firstVersion, wrapper.optimizerStatsVersions[key],
+	stop()
+	require.Equal(t, firstVersion, wrapper.statsDeps.versions[key],
 		"a plan that read both sides of publication must retain its stale dependency and be rejected")
+	require.Equal(t, map[optimizerStatsTableKey]uint64{key: firstVersion}, prepared.versions)
+	require.False(t, optimizerStatsVersionsCurrent(ses.GetService(), prepared.versions))
+	other := optimizerStatsTableKey{tableID: tableID + 1}
+	tcc.getStatsCacheVersion(other)
+	require.Contains(t, wrapper.statsDeps.versions, other)
+	require.NotContains(t, prepared.versions, other, "later reads must not mutate the prepared generation")
 }
 
 func TestSessionStatsCacheDoesNotAliasSameTableIDAcrossAccounts(t *testing.T) {
@@ -13845,15 +13854,17 @@ func TestWriteExplainJSONMalformedLiteralHasNoResult(t *testing.T) {
 
 func TestOrdinaryCacheStatsAdmissionUsesGenerationBaseline(t *testing.T) {
 	for _, tc := range []struct {
-		name, sql string
-		rows      float64
-		rebuild   bool
+		name, sql     string
+		rows          float64
+		rebuild       bool
+		expiredDomain bool
 	}{
-		{"minor point growth", "select n_name from nation where n_nationkey=1", 129, false},
-		{"material point growth", "select n_name from nation where n_nationkey=1", 256, true},
-		{"stable range", "select n_name from nation where n_nationkey>=1", 128, false},
-		{"minor range growth", "select n_name from nation where n_nationkey>=1", 129, false},
-		{"material range growth", "select n_name from nation where n_nationkey>=1", 256, true},
+		{"minor point growth", "select n_name from nation where n_nationkey=1", 129, false, false},
+		{"material point growth", "select n_name from nation where n_nationkey=1", 256, true, false},
+		{"expired key domain", "select n_name from nation", 128, true, true},
+		{"stable range", "select n_name from nation where n_nationkey>=1", 128, false, false},
+		{"minor range growth", "select n_name from nation where n_nationkey>=1", 129, false, false},
+		{"material range growth", "select n_name from nation where n_nationkey>=1", 256, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := plan.NewMockCompilerContext(false, newPlanTestProcess(t))
@@ -13880,7 +13891,16 @@ func TestOrdinaryCacheStatsAdmissionUsesGenerationBaseline(t *testing.T) {
 			}
 			input := &UserInput{sql: tc.sql}
 			input.genHash()
-			ses.cachePlan(input.getHash(), stmts, []*plan0.Plan{cached})
+			if tc.expiredDomain {
+				// The mock workspace cannot confirm an old analyzed snapshot.
+				compiler := ses.GetTxnCompileCtx()
+				compiler.tcw = initialCW
+				compiler.RecordJoinDomain(plan.JoinDomainDependency{})
+				ses.cachePlanWithSnapshotsAndStatsVersions(input.getHash(), stmts, []*plan0.Plan{cached},
+					[]timestamp.Timestamp{{}}, []planStatsDependencies{initialCW.statsDeps})
+			} else {
+				ses.cachePlan(input.getHash(), stmts, []*plan0.Plan{cached})
+			}
 			defer ses.cleanCache()
 			ec.input = input
 			cws, err := GetComputationWrapper(ec, "tpch", "root", nil, ses.GetProc(), ses)

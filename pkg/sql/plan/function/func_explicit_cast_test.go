@@ -430,6 +430,7 @@ type numericWarning struct {
 
 type numericWarningSession struct {
 	warnings []numericWarning
+	notes    []numericWarning
 }
 
 func (*numericWarningSession) GetTempTable(string, string) (string, bool) { return "", false }
@@ -439,6 +440,10 @@ func (*numericWarningSession) RemoveTempTableByRealName(string)           {}
 func (*numericWarningSession) GetSqlModeNoAutoValueOnZero() (bool, bool)  { return false, false }
 func (s *numericWarningSession) AppendWarningDiagnostic(code uint16, msg string) {
 	s.warnings = append(s.warnings, numericWarning{code: code, msg: msg})
+}
+
+func (s *numericWarningSession) AppendNoteDiagnostic(code uint16, msg string) {
+	s.notes = append(s.notes, numericWarning{code: code, msg: msg})
 }
 
 func TestNumericStringPrefixWarning(t *testing.T) {

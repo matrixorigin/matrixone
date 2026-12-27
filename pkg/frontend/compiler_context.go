@@ -91,7 +91,10 @@ type TxnCompilerContext struct {
 	cachedBackExec BackgroundExec
 	// routineMemo keeps the routine reads of the statement being planned.
 	routineMemo *routineCatalogMemo
-	mu          sync.Mutex
+	// Only set during a synchronous prepared build. Admission reads on the
+	// executing wrapper must never relabel a retained plan.
+	preparedStats *planStatsDependencies
+	mu            sync.Mutex
 }
 
 // NewViewDescriptionCompilerContext returns an isolated mutable binder context
@@ -217,6 +220,33 @@ func (tcc *TxnCompilerContext) GetStatsCache() *plan2.StatsCache {
 	return tcc.execCtx.ses.GetStatsCache()
 }
 
+// RecordJoinDomain is called only after an exact-domain rewrite is accepted.
+// Capture the analyzed timestamp by value, never the cached domain bitmap.
+func (tcc *TxnCompilerContext) RecordJoinDomain(domain plan2.JoinDomainDependency) {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	if deps := tcc.preparedStats; deps != nil {
+		deps.domains = append(deps.domains, domain)
+	} else if wrapper, ok := tcc.tcw.(*TxnComputationWrapper); ok {
+		wrapper.statsDeps.domains = append(wrapper.statsDeps.domains, domain)
+	}
+}
+
+// PREPARE may run without an ordinary cached statement wrapper, or inside
+// another statement. Give each build its own dependencies and restore the
+// surrounding compiler scope even on failure.
+func (tcc *TxnCompilerContext) beginPreparedStats(versions *planStatsDependencies) func() {
+	tcc.mu.Lock()
+	previous := tcc.preparedStats
+	tcc.preparedStats = versions
+	tcc.mu.Unlock()
+	return func() {
+		tcc.mu.Lock()
+		tcc.preparedStats = previous
+		tcc.mu.Unlock()
+	}
+}
+
 func (tcc *TxnCompilerContext) getStatsCacheVersion(
 	key optimizerStatsTableKey,
 ) (*Session, *plan2.StatsCache, uint64) {
@@ -230,15 +260,25 @@ func (tcc *TxnCompilerContext) getStatsCacheForTableDefVersion(
 	tcc.mu.Lock()
 	feSes := tcc.execCtx.ses
 	txnWrapper, _ := tcc.tcw.(*TxnComputationWrapper)
+	preparedStats := tcc.preparedStats
 	tcc.mu.Unlock()
-	if ses, ok := feSes.(*Session); ok {
-		cache, version := ses.getStatsCacheForTableDefVersion(key, tableDefVersion)
-		if txnWrapper != nil {
-			txnWrapper.recordOptimizerStatsVersion(key, version)
+	ses, ok := feSes.(*Session)
+	if !ok {
+		// A procedure can publish a handle on its caller without owning a
+		// session stats cache. Record the same CN's version before storage I/O.
+		if preparedStats != nil {
+			preparedStats.record(key, currentOptimizerStatsVersion(feSes.GetService(), key))
 		}
-		return ses, cache, version
+		return nil, feSes.GetStatsCache(), 0
 	}
-	return nil, feSes.GetStatsCache(), 0
+	cache, version := ses.getStatsCacheForTableDefVersion(key, tableDefVersion)
+	if txnWrapper != nil {
+		txnWrapper.statsDeps.record(key, version)
+	}
+	if preparedStats != nil {
+		preparedStats.record(key, version)
+	}
+	return ses, cache, version
 }
 
 func InitTxnCompilerContext(db string) *TxnCompilerContext {

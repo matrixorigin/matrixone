@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -609,6 +610,91 @@ func TestIsPositivePreparedInteger(t *testing.T) {
 	}
 }
 
+func TestValidatePreparedWindowParamsOriginalDomains(t *testing.T) {
+	build := func(t *testing.T, sql string) *plan.Plan {
+		t.Helper()
+		prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			"prepare window_param from '"+sql+"'")
+		require.NoError(t, err)
+		queryPlan := prepared.GetDcl().GetPrepare().GetPlan()
+		require.NotNil(t, queryPlan)
+		return queryPlan
+	}
+
+	nthPlan := build(t, "select nth_value(n_nationkey, ?) over (order by n_nationkey) from nation")
+	rangePlan := build(t, "select count(*) over (order by n_nationkey range ? preceding) from nation")
+	decimalRangePlan := build(t, "select count(*) over (order by cast(n_nationkey as decimal(10,2)) range ? preceding) from nation")
+	rowsStartPlan := build(t, "select sum(n_nationkey) over (order by n_nationkey rows ? preceding) from nation")
+	rowsEndPlan := build(t, "select sum(n_nationkey) over (order by n_nationkey rows between current row and ? following) from nation")
+	decimalParam := func(value string) ParamValue {
+		return ParamValue{Value: value, SourceType: decimalParamType(value), HasSourceType: true}
+	}
+
+	tests := []struct {
+		name      string
+		plan      *plan.Plan
+		value     any
+		wantErr   bool
+		wrongArgs bool
+	}{
+		{name: "nth integer", plan: nthPlan, value: int64(2)},
+		{name: "nth dynamic null", plan: nthPlan, value: nil},
+		{name: "nth native string integer", plan: nthPlan, value: ParamValue{Value: "2", IsBinaryProtocol: true}},
+		{name: "nth SQL string integer", plan: nthPlan, value: ParamValue{Value: "2"}, wantErr: true, wrongArgs: true},
+		{name: "nth native decimal", plan: nthPlan, value: ParamValue{Value: "2", IsBinaryProtocol: true, SourceType: decimalParamType("2"), HasSourceType: true}, wantErr: true, wrongArgs: true},
+		{name: "nth native string overflow", plan: nthPlan, value: ParamValue{Value: "9223372036854775808", IsBinaryProtocol: true}, wantErr: true, wrongArgs: true},
+		{name: "nth native string zero", plan: nthPlan, value: ParamValue{Value: "0", IsBinaryProtocol: true}, wantErr: true, wrongArgs: true},
+		{name: "nth native string fraction", plan: nthPlan, value: ParamValue{Value: "2.5", IsBinaryProtocol: true}, wantErr: true, wrongArgs: true},
+		{name: "nth zero", plan: nthPlan, value: int64(0), wantErr: true, wrongArgs: true},
+		{name: "nth negative", plan: nthPlan, value: int64(-1), wantErr: true, wrongArgs: true},
+		{name: "nth fraction", plan: nthPlan, value: float64(2.5), wantErr: true, wrongArgs: true},
+		{name: "range negative decimal near zero", plan: rangePlan, value: decimalParam("-0.1"), wantErr: true},
+		{name: "range negative decimal string near zero", plan: rangePlan, value: decimalParam("-0.49"), wantErr: true},
+		{name: "range negative float near zero", plan: rangePlan, value: float64(-0.49), wantErr: true},
+		{name: "range negative integer", plan: rangePlan, value: int64(-1), wantErr: true},
+		{name: "range null", plan: rangePlan, value: nil, wantErr: true},
+		{name: "range zero", plan: rangePlan, value: int64(0)},
+		{name: "range integer", plan: rangePlan, value: int64(1)},
+		{name: "decimal range fraction", plan: decimalRangePlan, value: decimalParam("0.5")},
+		{name: "decimal range zero", plan: decimalRangePlan, value: decimalParam("0.0")},
+		{name: "decimal range negative", plan: decimalRangePlan, value: decimalParam("-0.1"), wantErr: true},
+		{name: "rows start fraction", plan: rowsStartPlan, value: decimalParam("2.3"), wantErr: true},
+		{name: "rows start float", plan: rowsStartPlan, value: float64(2.3), wantErr: true},
+		{name: "rows start null", plan: rowsStartPlan, value: nil, wantErr: true},
+		{name: "rows start negative", plan: rowsStartPlan, value: int64(-1), wantErr: true},
+		{name: "rows start zero", plan: rowsStartPlan, value: int64(0)},
+		{name: "rows start integer", plan: rowsStartPlan, value: int64(2)},
+		{name: "rows slash bytes", plan: rowsStartPlan, value: []byte("2/1"), wantErr: true},
+		{name: "rows slash fraction", plan: rowsStartPlan, value: "1/2", wantErr: true},
+		{name: "rows start slash integer", plan: rowsStartPlan, value: "2/1", wantErr: true},
+		{name: "rows start above uint64", plan: rowsStartPlan, value: decimalParam("18446744073709551616"), wantErr: true},
+		{name: "rows start huge integer", plan: rowsStartPlan, value: decimalParam("1" + strings.Repeat("0", 1000)), wantErr: true},
+		{name: "rows start max uint64", plan: rowsStartPlan, value: decimalParam("18446744073709551615")},
+		{name: "rows start decimal exponent", plan: rowsStartPlan, value: decimalParam("2e0")},
+		{name: "rows end fraction", plan: rowsEndPlan, value: decimalParam("3.4"), wantErr: true},
+		{name: "rows end null", plan: rowsEndPlan, value: nil, wantErr: true},
+		{name: "rows end integer", plan: rowsEndPlan, value: int64(2)},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := ValidatePreparedWindowParams(context.Background(), test.plan, []any{test.value})
+			if !test.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			var moErr *moerr.Error
+			require.ErrorAs(t, err, &moErr)
+			if test.wrongArgs {
+				require.Equal(t, moerr.ER_WRONG_ARGUMENTS, moErr.MySQLCode())
+			} else {
+				require.Equal(t, moerr.ErrInvalidInput, moErr.ErrorCode())
+			}
+		})
+	}
+}
+
 func TestPreparedRuntimeTypeFromString(t *testing.T) {
 	largeInteger := strings.Repeat("9", 80)
 	decimal256Integer := strings.Repeat("9", 65)
@@ -992,40 +1078,53 @@ func TestPreparedDecimalRuntimeDomainsCanonicalMaterialization(t *testing.T) {
 	require.Equal(t, int32(0), expr.GetLit().GetSrc().GetP().Pos)
 }
 
+// AllocsPerRun counts allocations across the process. Scanning a MiB of
+// digits leaves time for background work from earlier tests to affect the
+// result, even with GOMAXPROCS=1. Re-run just the current top-level test in
+// a fresh process for the allocation check. Keep the value checks in both.
+func checkDecimalAllocations(t *testing.T, maxAllocs float64, f func()) {
+	t.Helper()
+	const child = "MO_DECIMAL_ALLOCATION_TEST"
+	if os.Getenv(child) == t.Name() {
+		require.LessOrEqual(t, testing.AllocsPerRun(10, f), maxAllocs)
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), child+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "isolated allocation check for %s: %s", t.Name(), out)
+}
+
 func TestPreparedDecimalRuntimeDomainsTrailingZerosHaveBoundedMaterialization(t *testing.T) {
 	const trailingZeroCount = 1 << 20
 	value := "1" + strings.Repeat("0", trailingZeroCount) + "e-" + strconv.Itoa(trailingZeroCount)
-	assertDomains := func() {
-		normalized, visible, canonical, ok := PreparedDecimalRuntimeDomains(value)
-		require.True(t, ok)
-		require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
-		require.Equal(t, normalized, visible)
-		require.Equal(t, "1", canonical)
-	}
-	assertDomains()
-	require.LessOrEqual(t, testing.AllocsPerRun(10, func() {
+	normalized, visible, canonical, ok := PreparedDecimalRuntimeDomains(value)
+	require.True(t, ok)
+	require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
+	require.Equal(t, normalized, visible)
+	require.Equal(t, "1", canonical)
+	checkDecimalAllocations(t, 1, func() {
 		_, _, canonical, ok := PreparedDecimalRuntimeDomains(value)
 		if !ok || canonical != "1" {
 			panic("large exact DECIMAL lexeme rejected")
 		}
-	}), float64(1))
+	})
 }
 
 func TestPreparedDecimalRuntimeTypesLargeLexemeHasBoundedAllocations(t *testing.T) {
 	value := strings.Repeat("0", 1<<20) + "1.0"
-	assertDomains := func() {
-		normalized, visible, ok := PreparedDecimalRuntimeTypes(value)
-		require.True(t, ok)
-		require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
-		require.Equal(t, types.New(types.T_decimal64, 2, 1), visible)
-	}
-	assertDomains()
-	require.Zero(t, testing.AllocsPerRun(10, func() {
+	normalized, visible, ok := PreparedDecimalRuntimeTypes(value)
+	require.True(t, ok)
+	require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
+	require.Equal(t, types.New(types.T_decimal64, 2, 1), visible)
+	checkDecimalAllocations(t, 0, func() {
 		_, _, ok := PreparedDecimalRuntimeTypes(value)
 		if !ok {
 			panic("large valid DECIMAL lexeme rejected")
 		}
-	}))
+	})
 }
 
 func BenchmarkPreparedDecimalRuntimeTypesLargeLexeme(b *testing.B) {
