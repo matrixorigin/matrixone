@@ -243,8 +243,12 @@ jobs:
     name: Matrixone Utils CI
     needs: preflight
     if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope != 'sdk' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
+    permissions:
+      pull-requests: write
     uses: matrixorigin/CI/.github/workflows/utils-parallel.yaml@main
-    secrets: inherit
+    # GITHUB_TOKEN keeps size labels from triggering another pull_request_target run.
+    secrets:
+      TOKEN_ACTION: ${{ secrets.GITHUB_TOKEN }}
 
   matrixone-coverage-merge:
     name: Matrixone Coverage execution
