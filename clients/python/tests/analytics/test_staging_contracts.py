@@ -6,6 +6,7 @@
 import os
 import threading
 from concurrent.futures import CancelledError
+from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
@@ -108,6 +109,13 @@ def stage(data, tmp_path, limit=1 << 20, cancelled=None, file_format='arrow', sc
         raise
 
 
+def assert_rejected_input(data, tmp_path, schema, column):
+    with pytest.raises(ValueError, match='input column ' + column) as caught:
+        stage(data, tmp_path, schema=schema)
+    for path in caught.value.test_owned_paths:
+        os.unlink(path)
+
+
 @pytest.mark.parametrize(
     'values,target',
     [
@@ -115,34 +123,65 @@ def stage(data, tmp_path, limit=1 << 20, cancelled=None, file_format='arrow', sc
         (pa.array([0.1]), pa.float32()),
         (pa.array([1.25]), pa.decimal128(8, 1)),
         (pa.array([0.1]), pa.decimal128(38, 6)),
+        (pa.array([Decimal(2**64 - 1)], pa.decimal128(20, 0)), pa.decimal128(38, 30)),
+        (pa.array(['1e500']), pa.float64()),
+        (pa.array([b'0.1']), pa.float32()),
         (pa.array([2]), pa.bool_()),
         (pa.array([1], pa.int64()), pa.date64()),
         (pa.array([-1], pa.time64('us')), pa.time64('us')),
     ],
 )
 def test_checked_staging_rejects_inexact_or_invalid_values(tmp_path, values, target):
-    data = pa.table({'v': values})
-    with pytest.raises(ValueError, match='input column v') as caught:
-        stage(data, tmp_path, schema=pa.schema([('v', target)]))
-    for path in caught.value.test_owned_paths:
-        os.unlink(path)
+    assert_rejected_input(pa.table({'v': values}), tmp_path, pa.schema([('v', target)]), 'v')
 
 
 def test_checked_staging_projects_pandas_before_casting(tmp_path):
     pd = pytest.importorskip('pandas')
-    frame = pd.DataFrame({'ignored': [object()], 'amount': [Decimal('1.9')], 'id': [2**64 - 1]}, dtype=object)
-    with pytest.raises(ValueError) as caught:
-        stage(frame, tmp_path, schema=pa.schema([('amount', pa.int64())]))
-    for path in caught.value.test_owned_paths:
-        os.unlink(path)
-    target = pa.schema([('id', pa.uint64()), ('amount', pa.decimal128(3, 1))])
+    import numpy as np
+
+    frame = pd.DataFrame(
+        {
+            'ignored': [object(), object(), object()],
+            'amount': [Decimal('1.9'), 100, None],
+            'whole': [1, 2, None],
+            'id': [np.uint64(2**64 - 1), 1, None],
+        },
+        dtype=object,
+    )
+    assert_rejected_input(frame, tmp_path, pa.schema([('amount', pa.int64())]), 'amount')
+    money = pa.decimal128(8, 2)
+    target = pa.schema([('id', pa.uint64()), ('amount', money), ('whole', money)])
     staged, paths = stage(frame, tmp_path, schema=target)
     try:
         with pa.ipc.open_file(staged.path) as reader:
-            assert reader.read_all().to_pylist() == [{'id': 2**64 - 1, 'amount': Decimal('1.9')}]
+            assert reader.read_all().to_pydict() == {
+                'id': [2**64 - 1, 1, None],
+                'amount': [Decimal('1.90'), Decimal('100.00'), None],
+                'whole': [Decimal('1.00'), Decimal('2.00'), None],
+            }
     finally:
         for path in paths:
             os.unlink(path)
+
+
+@pytest.mark.parametrize(
+    'values,target',
+    [([1, None, 1000000], pa.decimal128(8, 2)), (['0.125', '9007199254740993'], pa.float64())],
+)
+def test_checked_staging_rejects_lossy_pandas_numbers(tmp_path, values, target):
+    pd = pytest.importorskip('pandas')
+    frame = pd.DataFrame({'v': values}, dtype=object)
+    assert_rejected_input(frame, tmp_path, pa.schema([('v', target)]), 'v')
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_checked_staging_rejects_lossy_pandas_time_inference(tmp_path, explicit):
+    pd = pytest.importorskip('pandas')
+    schema = pa.schema([('ts', pa.timestamp('ns'))]) if explicit else None
+    mixed = [date(2024, 6, 7), datetime(2024, 6, 8, 23, 59)]
+    for values in (mixed, mixed[::-1], [None, pd.Timestamp('2026-01-02 11:23:02.123456789')]):
+        frame = pd.DataFrame({'ts': values}, dtype=object)
+        assert_rejected_input(frame, tmp_path, schema, 'ts')
 
 
 def test_checked_staging_keeps_reader_ownership_and_column_order(tmp_path):

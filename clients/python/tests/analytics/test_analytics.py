@@ -239,6 +239,36 @@ def test_decimal_result_float32_range():
 
 
 @pytest.mark.parametrize(
+    "source_type,target_type,exact,inexact",
+    [
+        (pa.int32(), pa.float16(), 2048, 2049),
+        (pa.int64(), pa.float16(), 65504, 65536),
+        (pa.int64(), pa.float32(), 2**25, 2**25 + 1),
+        (pa.uint64(), pa.float64(), 2**63, 2**64 - 1),
+        (pa.string(), pa.float64(), "1.25e-1", "9007199254740993"),
+        (pa.large_string(), pa.float32(), "16777216", "16777217"),
+        (pa.binary(), pa.float64(), b"-0.125", b"1e500"),
+    ],
+)
+def test_exact_numeric_result_preserves_value_or_fails(source_type, target_type, exact, inexact):
+    source = pa.schema([("v", source_type)])
+    target = pa.schema([("v", target_type)])
+    result = _rows_to_batch([(None,), (exact,)], source, target)
+    assert result.column(0).to_pylist() == [None, float(exact)]
+    with pytest.raises(ValueError, match="result column v"):
+        _rows_to_batch([(exact,), (inexact,)], source, target)
+
+
+def test_decimal_result_rescales_large_values_in_both_directions():
+    whole = pa.schema([("v", pa.decimal128(20, 0))])
+    scaled = pa.schema([("v", pa.decimal128(38, 17))])
+    original = Decimal(2**64 - 1)
+    for source, target in [(whole, scaled), (scaled, whole)]:
+        batch = _rows_to_batch([(original,), (None,)], source, target)
+        assert batch.column(0).to_pylist() == [original, None]
+
+
+@pytest.mark.parametrize(
     "source_type,storage_type,valid,expected,invalid",
     [
         (pa.decimal128(30, 11), pa.float64(), Decimal("0.125"), 0.125, Decimal("0.1")),

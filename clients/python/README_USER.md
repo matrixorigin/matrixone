@@ -301,10 +301,14 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
 - When you supply an upload schema, the SDK checks conversions in batches
   before creating or appending to the table. A failed conversion leaves the
   destination untouched. A supplied Arrow reader must already match the schema.
-- Both uploads and queries require exact conversions between decimals and
-  floats. For example, `0.125` fits either float width, while decimal `0.1`
-  raises `ValueError`. Use decimal values for fixed-point data. To allow
-  rounding, round explicitly before calling the SDK.
+- Use a consistent temporal type in each pandas column. Mixing dates and
+  timestamps can discard the time of day. The SDK rejects lossy inference
+  and timestamps with sub-microsecond precision on upload.
+- Queries and uploads check the actual values for exact numeric conversion.
+  For example, `DECIMAL(8,2)` accepts the integer `999999` and rejects
+  `1000000`. Decimal or text `0.125` fits a float exactly. Decimal or text
+  `0.1` raises `ValueError`. To allow rounding, convert explicitly before
+  uploading or cast in SQL before fetching.
 - Results use a PyMySQL **unbuffered cursor**, converted into Arrow batches.
   This is not Arrow Flight or zero-copy result transport. SQL protocol metadata
   preserves empty/all-NULL result types; supply `schema=pa.schema(...)` for an

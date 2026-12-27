@@ -37,11 +37,14 @@ For an Arrow extension field, apply the same checked conversion to its storage
 type, including nested extensions. Wrap the validated array without recasting
 its values. Preserve the requested field metadata and nullability.
 
-For an explicit float32 or float64 result, verify that the driver's decimal
-value equals the exact value of its binary64 conversion. A cast back to the
-source decimal scale could hide rounding. Apply the existing float narrowing
-check for float32. Both stream APIs reject the first inexact batch and release
-the connection. Earlier batches remain valid. Inferred DECIMAL results stay decimal.
+For a floating-point target, compare integer conversions in the source
+integer type. Check decimals and finite ASCII numeric text against the
+exact binary64 value before narrowing. Casting back to the original decimal
+scale could hide rounding. For a decimal target, validate the actual values
+against its precision and scale. Use exact decimal arithmetic when Arrow
+cannot prove a lossless rescale. Both stream APIs reject the first inexact
+batch and release the connection. Earlier batches remain valid. Inferred
+DECIMAL results stay decimal.
 
 ### Timeouts and bounds
 
@@ -69,6 +72,7 @@ Preserve declared/protocol scalar types and NULLs, reject requested lossy conver
 | S10 | Two-second TIME to seconds/milliseconds/microseconds/nanoseconds; default Parquet `time32(ms)`; fractional narrowing | Correct units and NULLs; lossy narrowing closes the stream and allows pool reuse | `test_time_units.py` offline and native cases |
 | S11 | DECIMAL to float32 and float64, including large scales, integer boundaries and overflow | Preserve exact values and NULLs and reject rounding | `test_decimal_result_rejects_inexact_float`, `test_decimal_result_preserves_exact_float_regardless_of_scale`, `test_decimal_result_float32_range` |
 | S12 | Plain and wrapped fields, including a later inexact batch | Enforce the same storage checks, preserve metadata and release the connection on failure | `test_extension_result_checks_storage_values`, `test_inexact_decimal_closes_async_stream_after_exact_batch` |
+| S13 | Integer and text to floats, large decimal rescaling | Accept exactly representable values and reject rounding or overflow | `test_exact_numeric_result_preserves_value_or_fails`, `test_decimal_result_rescales_large_values_in_both_directions` |
 | S13 | Numeric inputs for time and date fields | Preserve integer units and reject invalid clock or date storage before delivery | `test_temporal_result_preserves_integer_units_and_valid_dates`, `test_temporal_result_rejects_loss_and_invalid_storage` |
 
 ## Implementation and validation

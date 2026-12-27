@@ -18,6 +18,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from decimal import Context, Decimal, Inexact, InvalidOperation
+from numbers import Integral, Real
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
@@ -317,16 +318,45 @@ def _merge_schemas(schemas):
     )
 
 
+def _pandas_number(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Integral):
+        return Decimal(int(value))
+    if isinstance(value, Real):
+        number = float(value)
+        if number == value:
+            return Decimal.from_float(number)
+    return value  # Preserve Decimal values and pandas missing markers.
+
+
 def _pandas_column(series):
     pa = _arrow()
-    try:
+    if series.dtype != object:
         return pa.Array.from_pandas(series)
-    except OverflowError:
-        # Inference assumes signed int64 for Python integers in object
-        # columns. Keep the full integer until the requested range is checked.
-        if series.dtype != object:
-            raise
-        return pa.Array.from_pandas(series, type=pa.decimal128(38, 0))
+
+    from pandas.api.types import infer_dtype
+
+    kind = infer_dtype(series, skipna=True)
+    if kind in ("datetime", "datetime64", "timedelta", "timedelta64"):
+        # Preserve the original resolution before Arrow sees Python objects.
+        series = series.infer_objects()
+    try:
+        array = pa.Array.from_pandas(series)
+    except (OverflowError, pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+        if kind in ("integer", "mixed-integer", "mixed-integer-float"):
+            # Inference can assume signed int64 or consider only the Decimal
+            # entries' precision. Retry in one exact domain, never via float.
+            return pa.array([_pandas_number(v) for v in series], from_pandas=True)
+        raise ValueError("Cannot infer input column %s without loss" % series.name) from exc
+
+    # Ambiguous objects can remain, e.g. Arrow infers date32 for a date
+    # followed by a datetime. Reject loss before the original values go away.
+    if series.dtype == object and pa.types.is_temporal(array.type):
+        for original, converted in zip(series, array):
+            if converted.is_valid and original != converted.as_py():
+                raise ValueError("Lossy time inference in input column %s" % series.name)
+    return array
 
 
 def _as_reader(data, schema=None):
@@ -340,12 +370,14 @@ def _as_reader(data, schema=None):
     elif not isinstance(data, pa.Table):
         if hasattr(data, "to_arrow"):
             data = data.to_arrow()  # Polars
-        elif schema is not None:
-            # Project pandas columns in the requested order, but keep their
-            # original types until the bounded staging conversion.
-            data = pa.Table.from_arrays([_pandas_column(data[name]) for name in schema.names], names=schema.names)
         else:
-            data = pa.Table.from_pandas(data, preserve_index=False)
+            # Project only the requested columns. Keep their original types
+            # until the bounded staging conversion.
+            if not data.columns.is_unique:
+                raise ValueError("DataFrame column names must be unique")
+            names = schema.names if schema is not None else data.columns
+            columns = [_pandas_column(data[name]) for name in names]
+            data = pa.Table.from_arrays(columns, names=[str(name) for name in names])
     if schema is not None and data.schema.names != schema.names:
         raise ValueError("Upload schema names/order must match input columns")
     return data.to_reader()
@@ -452,35 +484,94 @@ def _boolean_array(values, column):
     return pa.array([None if v is None else bool(v) for v in values], type=pa.bool_())
 
 
-def _exact_decimal_floats(values, column):
-    # Arrow's decimal cast can round even 0.125 at some source scales.
-    # Compare the exact binary value, since rounding back to the SQL scale
-    # would hide losses such as 0.1. Reuse the detached column's scratch list.
-    for i, value in enumerate(values):
-        if value is None:
-            continue
-        number = float(value)
-        if Decimal.from_float(number) != value:
-            raise ValueError("Lossy decimal-to-float conversion in %s" % column)
-        values[i] = number
-    pa = _arrow()
-    return pa.array(values, type=pa.float64())
+def _decimal_text(value):
+    if isinstance(value, bytes):
+        value = value.decode('ascii')
+    if not isinstance(value, str) or not value.isascii() or '_' in value:
+        raise InvalidOperation
+    number = Decimal(value)
+    if not number.is_finite():
+        raise InvalidOperation
+    return number
 
 
-def _exact_float_decimals(source, target, column):
-    # Check the exact binary value before Arrow can round it to the requested
-    # scale. Keep the caller's decimal context out of schema enforcement.
+def _roundtrip_cast(source, target, column, *, safe=True):
+    """Accept a candidate only if the original typed array is recoverable."""
+    try:
+        array = source.cast(target, safe=safe)
+        if array.cast(source.type, safe=True).equals(source):
+            return array
+    except ValueError as exc:
+        raise ValueError("Cannot represent %s exactly as %s" % (column, target)) from exc
+    raise ValueError("Lossy conversion of %s to %s" % (column, target))
+
+
+def _exact_decimals(source, target, column):
     pa = _arrow()
+    if pa.types.is_integer(source.type):
+        # An integer cast checks the whole source type's range. Every Arrow
+        # integer fits 20 digits, so rescale from that exact representation.
+        if target.scale >= 0 and target.precision - target.scale >= 20:
+            return source.cast(target, safe=True)
+        source = source.cast(pa.decimal128(20, 0), safe=True)
+    if pa.types.is_decimal(source.type):
+        # Rescaling can overflow even with safe=True. Arrow can also reject a
+        # valid reverse cast, so verify disputed batches with exact arithmetic.
+        try:
+            return _roundtrip_cast(source, target, column)
+        except ValueError:
+            pass
+
     context = Context(prec=target.precision, traps=[Inexact, InvalidOperation])
     quantum = Decimal("1e%d" % -target.scale)
+    floating = pa.types.is_floating(source.type)
     values = source.to_pylist()
     try:
         for i, value in enumerate(values):
-            if value is not None:
-                values[i] = context.quantize(Decimal.from_float(float(value)), quantum)
+            if value is None:
+                continue
+            if floating:
+                value = Decimal.from_float(float(value))
+            elif not isinstance(value, Decimal):
+                value = _decimal_text(value)
+            values[i] = context.quantize(value, quantum)
         return pa.array(values, type=target, safe=True)
-    except (Inexact, InvalidOperation, pa.ArrowInvalid) as exc:
-        raise ValueError("Lossy float-to-decimal conversion in %s" % column) from exc
+    except (Inexact, InvalidOperation, ValueError) as exc:
+        raise ValueError("Invalid or inexact decimal in %s" % column) from exc
+
+
+def _exact_floats(source, target, column, values):
+    pa = _arrow()
+    if pa.types.is_integer(source.type):
+        # Arrow can round to half precision and reject exact powers of two
+        # in wider types. Check the actual result in the source integer type.
+        return _roundtrip_cast(source, target, column, safe=False)
+
+    if not pa.types.is_floating(source.type):
+        # Text and decimals must first be exactly representable in binary64.
+        # Casting back to the source scale would conceal rounding such as 0.1.
+        if values is None:
+            values = source.to_pylist()
+        try:
+            for i, value in enumerate(values):
+                if value is not None:
+                    decimal = value if isinstance(value, Decimal) else _decimal_text(value)
+                    number = float(decimal)
+                    if Decimal.from_float(number) != decimal:
+                        raise Inexact
+                    values[i] = number
+        except (Inexact, InvalidOperation, ValueError) as exc:
+            raise ValueError("Invalid or inexact floating-point value in %s" % column) from exc
+        source = pa.array(values, type=pa.float64())
+
+    array = source.cast(target, safe=True)
+    if source.type.bit_width > target.bit_width:
+        import pyarrow.compute as pc
+
+        equal = pc.or_(pc.equal(source, array.cast(source.type)), pc.is_nan(source))
+        if not pc.all(pc.fill_null(equal, True)).as_py():
+            raise ValueError("Lossy floating-point narrowing in %s" % column)
+    return array
 
 
 def _validate_temporal(array, column):
@@ -522,23 +613,18 @@ def _checked_cast(source, field, column, values=None):
         return source
     if t.is_boolean(target):
         return _boolean_array(values if values is not None else source.to_pylist(), column)
-    if t.is_floating(source.type) and t.is_decimal(target):
-        return _exact_float_decimals(source, target, column)
-    if t.is_decimal(source.type) and target in (pa.float32(), pa.float64()):
-        source = _exact_decimal_floats(values if values is not None else source.to_pylist(), column)
+    if t.is_timestamp(source.type) and t.is_date(target):
+        return _roundtrip_cast(source, target, column)
+    if t.is_decimal(target) or t.is_floating(target):
+        if t.is_null(source.type) or t.is_boolean(source.type) or t.is_temporal(source.type):
+            return source.cast(target, safe=True)
+        if t.is_decimal(target):
+            return _exact_decimals(source, target, column)
+        return _exact_floats(source, target, column, values)
 
     array = source.cast(target, safe=True)
     if t.is_date64(target):
         _validate_temporal(array, column)
-    if t.is_timestamp(source.type) and t.is_date(target):
-        if not array.cast(source.type, safe=True).equals(source):
-            raise ValueError("Lossy timestamp-to-date conversion in %s" % column)
-    if t.is_floating(source.type) and t.is_floating(target) and source.type.bit_width > target.bit_width:
-        import pyarrow.compute as pc
-
-        equal = pc.or_(pc.equal(source, array.cast(source.type)), pc.is_nan(source))
-        if not pc.all(pc.fill_null(equal, True)).as_py():
-            raise ValueError("Lossy floating-point narrowing in %s" % column)
     return array
 
 
@@ -1053,8 +1139,12 @@ def _upload_batch(batch, schema, wire):
             source = source.dictionary_decode() if pa.types.is_dictionary(source.type) else source.storage
         if pa.types.is_dictionary(field.type):
             field = field.with_type(field.type.value_type)
-        array = _checked_cast(source, field, "input column %s" % field.name)
-        arrays.append(array if array.type == dest.type else array.cast(dest.type, safe=True))
+        column = "input column %s" % field.name
+        try:
+            array = _checked_cast(source, field, column)
+            arrays.append(array if array.type == dest.type else array.cast(dest.type, safe=True))
+        except pa.ArrowInvalid as exc:
+            raise pa.ArrowInvalid("Cannot convert %s from %s to %s" % (column, source.type, dest.type)) from exc
     return pa.RecordBatch.from_arrays(arrays, schema=wire)
 
 

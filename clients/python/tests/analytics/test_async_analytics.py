@@ -121,6 +121,33 @@ async def test_pool_wait_cancellation_preserves_borrowed_owner(async_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_checked_upload_dataframe_validates_values_before_append(trial, async_client, asynchronous):
+    pd = pytest.importorskip('pandas')
+    table = trial.table()
+    schema = pa.schema([('amount', pa.decimal128(8, 2)), ('ts', pa.timestamp('ns'))])
+    exact = pd.Timestamp('2026-01-02 11:23:02.123456')
+
+    async def upload(amounts, times, create=False):
+        data = pd.DataFrame({'amount': amounts, 'ts': times}, dtype=object)
+        manager = async_client.analytics if asynchronous else trial.analytics
+        result = manager.upload_dataframe(table, data, trial.directory, schema=schema, batch_size=1, create=create)
+        return await result if asynchronous else result
+
+    assert await upload([1, None, 999999], [exact, None, exact], create=True) == 3
+    for amount, ts in [(1000000, exact), (2, exact + pd.Timedelta(1, unit='ns'))]:
+        with pytest.raises(ValueError) as caught:
+            await upload([2, amount], [exact, ts])
+        assert caught.value.phase == 'staging' and caught.value.committed is False
+        assert not list(trial.directory.glob('mo_py_arrow_*'))
+    rows = trial.query('SELECT * FROM ' + table + ' ORDER BY amount IS NULL, amount')
+    assert rows.to_pydict() == {
+        'amount': [Decimal('1.00'), Decimal('999999.00'), None],
+        'ts': [exact, exact, None],
+    }
+
+
+@pytest.mark.asyncio
 async def test_checked_upload_rejects_inexact_batch_before_create(trial, async_client):
     table = trial.table()
     schema = pa.schema([('amount', pa.float32())])
