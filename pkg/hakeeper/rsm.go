@@ -1018,6 +1018,8 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 	cmd := e.Cmd
 	s.state.Index = e.Index
 	switch parseCmdTag(cmd) {
+	case pb.UpdateGCReader:
+		return s.handleGCReaderUpdate(cmd), nil
 	case pb.TNHeartbeatUpdate:
 		return s.handleTNHeartbeat(cmd), nil
 	case pb.CNHeartbeatUpdate:
@@ -1111,6 +1113,7 @@ func (s *stateMachine) handleScheduleCommandQuery(uuid string) *pb.CommandBatch 
 func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails {
 	cfg.Fill()
 	cd := &pb.ClusterDetails{
+		GCReaders:   s.gcReaderRegistry(),
 		CNStores:    make([]pb.CNStore, 0, len(s.state.CNState.Stores)),
 		TNStores:    make([]pb.TNStore, 0, len(s.state.TNState.Stores)),
 		LogStores:   make([]pb.LogStore, 0, len(s.state.LogState.Stores)),
@@ -1132,6 +1135,7 @@ func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails 
 			WorkState:           info.WorkState,
 			Labels:              info.Labels,
 			QueryAddress:        info.QueryAddress,
+			GCGeneration:        info.GCGeneration,
 			ConfigData:          info.ConfigData,
 			Resource:            info.Resource,
 			UpTime:              info.UpTime,

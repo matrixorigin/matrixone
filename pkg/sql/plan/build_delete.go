@@ -66,6 +66,7 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	if err != nil {
 		return nil, err
 	}
+	query.StmtType = plan.Query_DELETE
 	builder.qry.Steps = append(builder.qry.Steps[:sourceStep], builder.qry.Steps[sourceStep+1:]...)
 
 	// append sink node
@@ -121,7 +122,6 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	reduceSinkSinkScanNodes(query)
 	builder.tempOptimizeForDML()
 	reCheckifNeedLockWholeTable(builder)
-	query.StmtType = plan.Query_DELETE
 	return &Plan{
 		Plan: &plan.Plan_Query{
 			Query: query,

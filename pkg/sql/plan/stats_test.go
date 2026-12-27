@@ -2143,3 +2143,28 @@ func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
 	require.NotNil(t, scan)
 	require.InDelta(t, (45.0-36.0+1)/(99.99-0.09), scan.Stats.Selectivity, 1e-12)
 }
+
+func TestSemiJoinKeepsSharedProducerOffProbeSide(t *testing.T) {
+	// Step 1 reads step 0. If the probe also reads 0, waiting for a
+	// hash table built from step 1 can stall their common producer.
+	typ := Type{Id: int32(types.T_int64)}
+	equal, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*Expr{
+		GetColExpr(typ, 10, 0), GetColExpr(typ, 20, 0),
+	})
+	require.NoError(t, err)
+	q := &Query{Steps: []int32{0, 2, 3}, Nodes: []*Node{
+		{NodeType: planpb.Node_SINK},
+		{NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0}},
+		{NodeType: planpb.Node_SINK, Children: []int32{1}},
+		{NodeType: planpb.Node_SINK},
+		{NodeType: planpb.Node_SINK_SCAN, BindingTags: []int32{10}, SourceStep: []int32{1}, Stats: &Stats{Outcnt: 1}},
+		{NodeType: planpb.Node_SINK_SCAN, BindingTags: []int32{20}, SourceStep: []int32{2}, Stats: &Stats{Outcnt: 1000}},
+		{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_SEMI, Children: []int32{4, 5}, OnList: []*Expr{equal}},
+	}}
+	builder := &QueryBuilder{qry: q}
+	builder.determineBuildAndProbeSide(6, false)
+	require.True(t, q.Nodes[6].IsRightJoin, "independent streams should still use the smaller build")
+	q.Nodes[5].SourceStep[0] = 0
+	builder.determineBuildAndProbeSide(6, false)
+	require.False(t, q.Nodes[6].IsRightJoin)
+}

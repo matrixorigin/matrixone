@@ -544,6 +544,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ColOffset = t.ColOffset
 		op.RejectZeroTemporal = t.RejectZeroTemporal
 		op.PreservedAutoCols = t.PreservedAutoCols
+		op.ValidatePartition = t.ValidatePartition
 		op.SetInfo(&info)
 		return op
 	case vm.Deletion:
@@ -826,6 +827,7 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.Attrs = attrs
 	op.IsOldUpdate = preCtx.IsOldUpdate
 	op.IsNewUpdate = preCtx.IsNewUpdate
+	op.ValidatePartition = preCtx.ValidatePartition
 	op.EstimatedRowCount = int64(nodes[node.Children[0]].Stats.Outcnt)
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
@@ -875,12 +877,10 @@ func constructLockOp(node *plan.Node, eng engine.Engine) (*lockop.LockOp, error)
 			arg.MarkForShare(i)
 		}
 		if target.RequireExactRows {
-			arg.RequireExactRows(target.TableId)
+			arg.MarkExactRows(i)
 		}
-	}
-	for _, target := range node.LockTargets {
 		if target.LockTable {
-			arg.LockTableWithMode(target.TableId, target.Mode, false)
+			arg.MarkTableLock(i, false)
 		}
 	}
 	return arg, nil

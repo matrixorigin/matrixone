@@ -34,6 +34,25 @@ select id from t_ft where match(body) against('foo') order by id;
 replace into t_ft values (4, 40, 'lambda mu');
 select id from t_ft where match(body) against('lambda') order by id;
 
+-- A displaced input can own an old-row deletion without owning an insert.
+-- A real document with ID zero exposes false hits. Read postings directly
+-- as well, since MATCH alone can hide orphan terms and document lengths.
+delete from t_ft;
+insert into t_ft values (0,77,'neutral'),(1,99,'oldword');
+set @ft=(select index_table_name from mo_catalog.mo_indexes where algo='fulltext' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='t_ft') limit 1);
+set @q=concat('select doc_id,pos,word from `',@ft,'` order by doc_id,pos,word');
+prepare postings from @q;
+replace into t_ft values (1,10,'ghostword'),(2,10,'liveword');
+select id,uk,body from t_ft order by id;
+select id from t_ft where match(body) against('+ghostword' in boolean mode);
+select id from t_ft where match(body) against('+liveword' in boolean mode);
+execute postings;
+-- The same inputs without a stored match for the displaced row.
+delete from t_ft where id=2;
+replace into t_ft values (1,10,'ghostword'),(2,10,'liveword');
+execute postings;
+deallocate prepare postings;
+
 drop table if exists t_ft;
 
 -- ============================================================

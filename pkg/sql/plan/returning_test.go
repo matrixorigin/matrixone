@@ -155,7 +155,7 @@ func TestDeleteReturningSinkScanPositionsSurvivePruning(t *testing.T) {
 	require.Positive(t, checked)
 }
 
-func TestRecordReturningIrregularMaintenance(t *testing.T) {
+func TestRecordDeleteIndexMaintenance(t *testing.T) {
 	indexes := []*planpb.IndexDef{{IndexName: "idx"}}
 	objRef := &planpb.ObjectRef{ObjName: "t"}
 	tableDef := &planpb.TableDef{
@@ -170,10 +170,8 @@ func TestRecordReturningIrregularMaintenance(t *testing.T) {
 		{Typ: tableDef.Cols[0].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 9, ColPos: 3}}},
 	}}}
 	builder.qry.Steps = []int32{0}
-	builder.returningSourceStep = 0
-
-	require.NoError(t, builder.recordReturningIrregularMaintenance(nil, tableDef, objRef, 3, false))
-	require.NoError(t, builder.recordReturningIrregularMaintenance(indexes, tableDef, objRef, 3, true))
+	require.NoError(t, builder.recordDeleteIndexMaintenance(0, nil, tableDef, objRef, 3))
+	require.NoError(t, builder.recordDeleteIndexMaintenance(0, indexes, tableDef, objRef, 3))
 	require.Equal(t, int32(0), builder.irregularMaintSourceStep)
 	require.Equal(t, int32(0), builder.irregularMaintDeleteStep)
 	require.Equal(t, [2]int32{9, 3}, builder.irregularMaintDeletePkRef)
@@ -185,11 +183,11 @@ func TestRecordReturningIrregularMaintenance(t *testing.T) {
 
 	missingPkey := *tableDef
 	missingPkey.Pkey = nil
-	require.Error(t, builder.recordReturningIrregularMaintenance(indexes, &missingPkey, objRef, 3, false))
+	require.Error(t, builder.recordDeleteIndexMaintenance(0, indexes, &missingPkey, objRef, 3))
 
 	missingPkColumn := *tableDef
 	missingPkColumn.Name2ColIndex = map[string]int32{}
-	require.Error(t, builder.recordReturningIrregularMaintenance(indexes, &missingPkColumn, objRef, 3, false))
+	require.Error(t, builder.recordDeleteIndexMaintenance(0, indexes, &missingPkColumn, objRef, 3))
 }
 
 func TestDMLReturningRejectsV1NonGoals(t *testing.T) {

@@ -1687,7 +1687,7 @@ func classifyIrregularIndexesForUpdate(
 	return inline, false, nil
 }
 
-func primaryKeyUpdated(tableDef *plan.TableDef, updateCols map[string]tree.Expr) bool {
+func primaryKeyUpdated[T any](tableDef *plan.TableDef, updateCols map[string]T) bool {
 	if tableDef == nil || tableDef.Pkey == nil || len(updateCols) == 0 {
 		return false
 	}
