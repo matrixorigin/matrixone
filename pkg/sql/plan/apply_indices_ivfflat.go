@@ -474,16 +474,7 @@ func buildIvfScanToTableFuncMap(tableFuncTag int32, tableFuncIncludeColumns []st
 	projMap := make(map[[2]int32]*plan.Expr, len(tableFuncIncludeColumns)+1)
 	if scanNode.TableDef.Pkey != nil && len(scanNode.TableDef.Pkey.Names) == 1 {
 		pkPos := scanNode.TableDef.Name2ColIndex[scanNode.TableDef.Pkey.PkeyColName]
-		projMap[[2]int32{scanTag, pkPos}] = &plan.Expr{
-			Typ: scanNode.TableDef.Cols[pkPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tableFuncTag,
-					ColPos: 0,
-					Name:   "pkid",
-				},
-			},
-		}
+		projMap[[2]int32{scanTag, pkPos}] = plan.NewColExpr(scanNode.TableDef.Cols[pkPos].Typ, tableFuncTag, 0, "pkid")
 	}
 
 	for i, colName := range tableFuncIncludeColumns {
@@ -491,16 +482,12 @@ func buildIvfScanToTableFuncMap(tableFuncTag int32, tableFuncIncludeColumns []st
 		if !ok {
 			continue
 		}
-		projMap[[2]int32{scanTag, colPos}] = &plan.Expr{
-			Typ: scanNode.TableDef.Cols[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tableFuncTag,
-					ColPos: int32(2 + i),
-					Name:   catalog.SystemSI_IVFFLAT_IncludeColPrefix + colName,
-				},
-			},
-		}
+		projMap[[2]int32{scanTag, colPos}] = plan.NewColExpr(
+			scanNode.TableDef.Cols[colPos].Typ,
+			tableFuncTag,
+			int32(2+i),
+			catalog.SystemSI_IVFFLAT_IncludeColPrefix+colName,
+		)
 	}
 	return projMap
 }
@@ -1215,16 +1202,7 @@ func (builder *QueryBuilder) buildPkExprFromNode(nodeID int32, pkType plan.Type,
 				colIdx = node.TableDef.Name2ColIndex[node.TableDef.Pkey.PkeyColName]
 			}
 		}
-		return &plan.Expr{
-			Typ: pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: node.BindingTags[0],
-					ColPos: colIdx,
-					Name:   pkName,
-				},
-			},
-		}
+		return plan.NewColExpr(pkType, node.BindingTags[0], colIdx, pkName)
 	case plan.Node_PROJECT:
 		for _, expr := range node.ProjectList {
 			if col := expr.GetCol(); col != nil {

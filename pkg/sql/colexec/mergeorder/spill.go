@@ -669,8 +669,8 @@ func (ctr *container) spillCachedRuns(proc *process.Process, analyzer process.An
 				return err
 			}
 			ctr.spillRuns = append(ctr.spillRuns, run)
-			freeOrderColumns(proc.Mp(), bat, orderCols)
-			ctr.batchList[i].Clean(ctr.residentMP(proc))
+			ctr.freeResidentOrderColumns(proc, i)
+			ctr.releaseResidentBatch(proc, i)
 			ctr.batchList[i] = nil
 			ctr.orderCols[i] = nil
 			continue
@@ -678,8 +678,8 @@ func (ctr *container) spillCachedRuns(proc *process.Process, analyzer process.An
 		if err := ctr.spillBatchWithAppend(proc, bat, keyCols, orderCols, analyzer); err != nil {
 			return err
 		}
-		freeOrderColumns(proc.Mp(), bat, orderCols)
-		ctr.batchList[i].Clean(ctr.residentMP(proc))
+		ctr.freeResidentOrderColumns(proc, i)
+		ctr.releaseResidentBatch(proc, i)
 		ctr.batchList[i] = nil
 		ctr.orderCols[i] = nil
 	}

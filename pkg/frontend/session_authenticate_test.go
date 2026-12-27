@@ -383,8 +383,7 @@ func TestAuthenticateUserWaitsForLogtailBarrierBeforeBackgroundTransaction(t *te
 		feSessionImpl: feSessionImpl{service: service},
 		timestampMap:  make(map[TS]time.Time),
 	}
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	wantErr := moerr.NewInternalErrorNoCtx("stop after transaction begin")
 	bh.sql2err["begin;"] = wantErr
 
@@ -452,8 +451,7 @@ func TestAuthenticateUserMarksCanonicalCatalogRejection(t *testing.T) {
 		rt:            &Routine{},
 		timestampMap:  make(map[TS]time.Time),
 	}
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	tenantSQL, err := getSqlForCheckTenant(t.Context(), "tenant")
 	require.NoError(t, err)
 	tenantResult := mock_frontend.NewMockExecResult(ctrl)
@@ -583,8 +581,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	publicSQL := getSqlForRoleNameOfUserRole(userID, publicRoleID)
 
 	t.Run("granted default role", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{"reader"}})
 
 		roleID, roleName, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)
@@ -601,8 +598,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		"empty default role name",
 	} {
 		t.Run(name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			switch name {
 			case "NULL default role name":
 				bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{nil}})
@@ -630,8 +626,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		{name: "negative catalog default", id: -1, valid: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[publicSQL] = newMrsForRoleName([][]interface{}{{publicRoleName}})
 
 			roleID, roleName, err := resolveImplicitDefaultRole(ctx, bh, userID, tc.id, tc.valid)
@@ -643,8 +638,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	}
 
 	t.Run("regrant restores stored default", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{"reader"}})
 
 		roleID, roleName, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)
@@ -654,8 +648,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	})
 
 	t.Run("missing public grant rejects login", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName(nil)
 		bh.sql2result[publicSQL] = newMrsForRoleName(nil)
 
@@ -672,8 +665,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		{name: "mismatched public role name", value: "reader"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[publicSQL] = newMrsForRoleName([][]interface{}{{tc.value}})
 
 			_, _, err := resolveImplicitDefaultRole(ctx, bh, userID, 0, false)
@@ -682,8 +674,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	}
 
 	t.Run("catalog query error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := moerr.NewInternalErrorNoCtx("role lookup failed")
 		bh.sql2err[readerSQL] = wantErr
 
@@ -693,8 +684,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	})
 
 	t.Run("public fallback query error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName(nil)
 		wantErr := moerr.NewInternalErrorNoCtx("public role lookup failed")
 		bh.sql2err[publicSQL] = wantErr
@@ -706,8 +696,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	})
 
 	t.Run("invalid role name type is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{struct{}{}}})
 
 		_, _, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)
@@ -721,8 +710,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		wantErr := moerr.NewInternalErrorNoCtx("role name NULL check failed")
 		result.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(0)).Return(false, wantErr)
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = result
 
 		_, _, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)

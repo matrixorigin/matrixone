@@ -29,13 +29,7 @@ import (
 func ftAggFn(name string, args ...*planpb.Expr) *planpb.Expr {
 	ftyp := types.T_float32.ToType()
 	fid, _ := function.GetAggregateFunctionIdByName(name)
-	return &planpb.Expr{
-		Typ: makePlan2Type(&ftyp),
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, 0)},
-			Args: args,
-		}},
-	}
+	return planpb.NewFunctionExpr(makePlan2Type(&ftyp), &planpb.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, 0)}, args)
 }
 
 // TestFullTextAggMatchRewrittenToScore pins the #28681 fix: a MATCH that appears INSIDE an aggregate
@@ -108,10 +102,7 @@ func TestFullTextAggMatchRewrittenToScore(t *testing.T) {
 				NodeType:    planpb.Node_PROJECT,
 				Children:    []int32{aggID},
 				BindingTags: []int32{projTag},
-				ProjectList: []*planpb.Expr{{
-					Typ:  makePlan2Type(&ftyp),
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: aggTag, ColPos: 0}},
-				}},
+				ProjectList: []*planpb.Expr{GetColExpr(makePlan2Type(&ftyp), aggTag, 0)},
 			}, ctx)
 
 			newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
@@ -653,10 +644,7 @@ func TestFullTextWindowMatchRewritten(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{winID},
 		BindingTags: []int32{projTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  makePlan2Type(&ityp),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: winTag, ColPos: 0}},
-		}},
+		ProjectList: []*planpb.Expr{GetColExpr(makePlan2Type(&ityp), winTag, 0)},
 	}, ctx)
 
 	newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
@@ -715,10 +703,7 @@ func TestFullTextWindowFilterListMatchRewritten(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{winID},
 		BindingTags: []int32{projTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  makePlan2Type(&ityp),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: winTag, ColPos: 0}},
-		}},
+		ProjectList: []*planpb.Expr{GetColExpr(makePlan2Type(&ityp), winTag, 0)},
 	}, ctx)
 
 	newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
@@ -772,10 +757,7 @@ func TestFullTextOuterFilterAboveWindowMatchRewritten(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{filterID},
 		BindingTags: []int32{projTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  makePlan2Type(&ityp),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: winTag, ColPos: 0}},
-		}},
+		ProjectList: []*planpb.Expr{GetColExpr(makePlan2Type(&ityp), winTag, 0)},
 	}, ctx)
 
 	newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
@@ -833,10 +815,7 @@ func TestFullTextWindowPartitionMatchRewritten(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{winID},
 		BindingTags: []int32{projTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  makePlan2Type(&ityp),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: winTag, ColPos: 0}},
-		}},
+		ProjectList: []*planpb.Expr{GetColExpr(makePlan2Type(&ityp), winTag, 0)},
 	}, ctx)
 
 	newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
@@ -926,10 +905,7 @@ func TestFullTextWindowStackedSpecMatchPropagated(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{outerWinID},
 		BindingTags: []int32{projTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  makePlan2Type(&ityp),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: winTag, ColPos: 0}},
-		}},
+		ProjectList: []*planpb.Expr{GetColExpr(makePlan2Type(&ityp), winTag, 0)},
 	}, ctx)
 
 	newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
@@ -1075,10 +1051,7 @@ func TestFullTextWindowPartitionByMatchServed(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{winID},
 		BindingTags: []int32{projTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  makePlan2Type(&ityp),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: winTag, ColPos: 0}},
-		}},
+		ProjectList: []*planpb.Expr{GetColExpr(makePlan2Type(&ityp), winTag, 0)},
 	}, ctx)
 
 	newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})

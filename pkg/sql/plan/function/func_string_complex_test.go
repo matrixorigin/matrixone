@@ -33,100 +33,43 @@ func Test_BuiltInConcat(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	// Test concatenating 2 strings
-	{
-		tc := tcTemp{
-			info: "select concat(str1, str2)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"Hello", "Good", "", "ABC"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"World", "Morning", "Test", "123"}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"HelloWorld", "GoodMorning", "Test", "ABC123"}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConcat)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInConcat, "select concat(str1, str2)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false,
+			[]string{"HelloWorld", "GoodMorning", "Test", "ABC123"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"Hello", "Good", "", "ABC"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"World", "Morning", "Test", "123"}, nil),
+	)
 
 	// Test concatenating 3 strings
-	{
-		tc := tcTemp{
-			info: "select concat(str1, str2, str3)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"A", "Hello", ""}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"B", " ", "X"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"C", "World", "Y"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"ABC", "Hello World", "XY"}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConcat)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInConcat, "select concat(str1, str2, str3)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"ABC", "Hello World", "XY"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"A", "Hello", ""}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"B", " ", "X"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"C", "World", "Y"}, nil),
+	)
 
 	// Test concat with NULL (any NULL makes result NULL)
-	{
-		tc := tcTemp{
-			info: "select concat(str1, str2) with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"Hello", "Good", ""}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"World", "", "Test"}, []bool{false, true, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"HelloWorld", "", ""}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConcat)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInConcat, "select concat(str1, str2) with NULL",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"HelloWorld", "", ""}, []bool{false, true, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"Hello", "Good", ""}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"World", "", "Test"}, []bool{false, true, false}),
+	)
 
 	// Test concat with 4 strings (testing multi-parameter handling)
-	{
-		tc := tcTemp{
-			info: "select concat(str1, str2, str3, str4)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"A", "Matrix"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"B", "One"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"C", " "}, []bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"D", "Database"}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"ABCD", "MatrixOne Database"}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConcat)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInConcat, "select concat(str1, str2, str3, str4)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"ABCD", "MatrixOne Database"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"A", "Matrix"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"B", "One"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"C", " "}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"D", "Database"}, nil),
+	)
 
 	// Test concat with empty strings
-	{
-		tc := tcTemp{
-			info: "select concat with empty strings",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", "Hello", ""}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", "", "World"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"", "Hello", "World"}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConcat)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInConcat, "select concat with empty strings",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "Hello", "World"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "Hello", ""}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "", "World"}, nil),
+	)
 
 	for _, typ := range []types.Type{types.T_varchar.ToType(), types.T_text.ToType(), types.T_blob.ToType()} {
 		t.Run("byte boundaries/"+typ.Oid.String(), func(t *testing.T) {
@@ -138,12 +81,11 @@ func Test_BuiltInConcat(t *testing.T) {
 				right = append(right, string([]byte{0xfe, 0, 'b'}))
 				want = append(want, string([]byte{0, 0xff, 'a', 0xfe, 0, 'b'}))
 			}
-			tc := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, builtInConcat,
+				NewFunctionTestResult(typ, false, want, nil),
 				NewFunctionTestInput(typ, left, nil),
 				NewFunctionTestInput(typ, right, nil),
-			}, NewFunctionTestResult(typ, false, want, nil), builtInConcat)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 
@@ -182,12 +124,11 @@ func Test_BuiltInConcat(t *testing.T) {
 	})
 
 	t.Run("zero rows", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc, []FunctionTestInput{
+		checkFunction(t, proc, builtInConcat,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{}, nil),
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"!"}, nil),
-		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{}, nil), builtInConcat)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		)
 	})
 }
 
@@ -390,18 +331,10 @@ func Test_BuiltInConcatSingleArgument(t *testing.T) {
 		builtInConcatCheck(nil, []types.Type{types.T_varchar.ToType()}).status)
 
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"hello", "", "ignored"}, []bool{false, false, true}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"hello", "", ""}, []bool{false, false, true}),
-		builtInConcat,
+	checkFunction(t, proc, builtInConcat,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"hello", "", ""}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"hello", "", "ignored"}, []bool{false, false, true}),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 // Test_ConcatWs tests CONCAT_WS function (concat with separator)
@@ -410,70 +343,33 @@ func Test_ConcatWs(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	// Test concat_ws with 2 strings
-	{
-		tc := tcTemp{
-			info: "select concat_ws(sep, str1, str2)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{",", "-", " | "}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"A", "Hello", "X"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"B", "World", "Y"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"A,B", "Hello-World", "X | Y"}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, ConcatWs)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, ConcatWs, "select concat_ws(sep, str1, str2)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"A,B", "Hello-World", "X | Y"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{",", "-", " | "}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"A", "Hello", "X"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"B", "World", "Y"}, nil),
+	)
 
 	// Test concat_ws with 3 strings
-	{
-		tc := tcTemp{
-			info: "select concat_ws(sep, str1, str2, str3)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{",", "-"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"A", "a"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"B", "b"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"C", "c"}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"A,B,C", "a-b-c"}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, ConcatWs)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, ConcatWs, "select concat_ws(sep, str1, str2, str3)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"A,B,C", "a-b-c"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{",", "-"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"A", "a"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"B", "b"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"C", "c"}, nil),
+	)
 
 	// Test concat_ws with NULL separator (result is NULL)
-	{
-		tc := tcTemp{
-			info: "select concat_ws(NULL, str1, str2)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", ""}, []bool{true, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"A", "Hello"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"B", "World"}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"", ""}, []bool{true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, ConcatWs)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, ConcatWs, "select concat_ws(NULL, str1, str2)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", ""}, []bool{true, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"", ""}, []bool{true, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"A", "Hello"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"B", "World"}, nil),
+	)
 
 	// Test concat_ws skipping NULL values in strings (but not separator)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select concat_ws(sep, str1, NULL, str2)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
@@ -489,30 +385,16 @@ func Test_ConcatWs(t *testing.T) {
 				// NULL values are skipped, only non-NULL are concatenated
 				[]string{"A,C", "a-c"}, []bool{false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, ConcatWs)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, ConcatWs, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Test concat_ws with all NULL strings (result is empty string)
-	{
-		tc := tcTemp{
-			info: "select concat_ws(sep, NULL, NULL)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{","}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""}, []bool{true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""}, []bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, ConcatWs)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, ConcatWs, "select concat_ws(sep, NULL, NULL)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{","}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+	)
 }
 
 // Test_SubStringWith3Args tests SUBSTRING function with start and length
@@ -521,124 +403,52 @@ func Test_SubStringWith3Args(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	// Test substring with positive start position
-	{
-		tc := tcTemp{
-			info: "select substring(str, start, length) with positive start",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"HelloWorld", "MatrixOne", "Database"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 1, 5}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 6, 4}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"Hello", "Matrix", "base"}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, SubStringWith3Args)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, SubStringWith3Args, "select substring(str, start, length) with positive start",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"Hello", "Matrix", "base"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"HelloWorld", "MatrixOne", "Database"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 5}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{5, 6, 4}, nil),
+	)
 
 	// Test substring with negative start position (from end)
-	{
-		tc := tcTemp{
-			info: "select substring(str, start, length) with negative start",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"HelloWorld", "MatrixOne", "Database"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-5, -3, -4}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 3, 4}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"World", "One", "base"}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, SubStringWith3Args)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, SubStringWith3Args, "select substring(str, start, length) with negative start",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"World", "One", "base"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"HelloWorld", "MatrixOne", "Database"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-5, -3, -4}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{5, 3, 4}, nil),
+	)
 
 	// Test substring with start position 0 (returns empty string)
-	{
-		tc := tcTemp{
-			info: "select substring(str, 0, length)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"HelloWorld"}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, SubStringWith3Args)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, SubStringWith3Args, "select substring(str, 0, length)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"HelloWorld"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{5}, nil),
+	)
 
 	// Test substring with NULL values
-	{
-		tc := tcTemp{
-			info: "select substring(str, start, length) with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"Hello", "", "World"}, []bool{false, true, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 1, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{3, 5, 3}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"Hel", "", ""}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, SubStringWith3Args)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, SubStringWith3Args, "select substring(str, start, length) with NULL",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"Hel", "", ""}, []bool{false, true, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"Hello", "", "World"}, []bool{false, true, false}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{3, 5, 3}, nil),
+	)
 
 	// Test substring with length 0
-	{
-		tc := tcTemp{
-			info: "select substring(str, start, 0)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"HelloWorld"}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, SubStringWith3Args)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, SubStringWith3Args, "select substring(str, start, 0)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"HelloWorld"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 
 	// Test substring with very large length
-	{
-		tc := tcTemp{
-			info: "select substring(str, start, very_large_length)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"Hello", "World"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{2, 1}, []bool{false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1000, 1000}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"ello", "World"}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, SubStringWith3Args)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, SubStringWith3Args, "select substring(str, start, very_large_length)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"ello", "World"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"Hello", "World"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{2, 1}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1000, 1000}, nil),
+	)
 }
 
 func TestSubStringBinaryWith3ArgsPreservesBytes(t *testing.T) {
@@ -657,16 +467,12 @@ func TestSubStringBinaryWith3ArgsPreservesBytes(t *testing.T) {
 		{name: "from right", start: -2, length: 2, want: raw[2:]},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			caseTest := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(inputType, []string{raw}, []bool{false}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{test.start}, []bool{false}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{test.length}, []bool{false}),
-				},
-				NewFunctionTestResult(resultType, false, []string{test.want}, []bool{false}),
-				SubStringBinaryWith3Args)
-			succeed, info := caseTest.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, SubStringBinaryWith3Args,
+				NewFunctionTestResult(resultType, false, []string{test.want}, nil),
+				NewFunctionTestInput(inputType, []string{raw}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{test.start}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{test.length}, nil),
+			)
 		})
 	}
 }
@@ -694,15 +500,11 @@ func TestSubStringBinaryWith2ArgsBoundaries(t *testing.T) {
 		{name: "null start", start: 1, startNull: true, resultNull: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			caseTest := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(inputType, []string{raw}, []bool{test.inputNull}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{test.start}, []bool{test.startNull}),
-				},
+			checkFunction(t, proc, SubStringBinaryWith2Args,
 				NewFunctionTestResult(resultType, false, []string{test.want}, []bool{test.resultNull}),
-				SubStringBinaryWith2Args)
-			succeed, info := caseTest.RunAndFree()
-			require.True(t, succeed, info)
+				NewFunctionTestInput(inputType, []string{raw}, []bool{test.inputNull}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{test.start}, []bool{test.startNull}),
+			)
 		})
 	}
 }
@@ -731,16 +533,12 @@ func TestSubStringBinaryWith3ArgsBoundaries(t *testing.T) {
 		{name: "null length", start: 1, length: 3, lengthNull: true, resultNull: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			caseTest := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(inputType, []string{raw}, []bool{test.inputNull}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{test.start}, []bool{test.startNull}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{test.length}, []bool{test.lengthNull}),
-				},
+			checkFunction(t, proc, SubStringBinaryWith3Args,
 				NewFunctionTestResult(resultType, false, []string{test.want}, []bool{test.resultNull}),
-				SubStringBinaryWith3Args)
-			succeed, info := caseTest.RunAndFree()
-			require.True(t, succeed, info)
+				NewFunctionTestInput(inputType, []string{raw}, []bool{test.inputNull}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{test.start}, []bool{test.startNull}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{test.length}, []bool{test.lengthNull}),
+			)
 		})
 	}
 }
@@ -782,58 +580,25 @@ func TestSubStringBinaryOverloadsResolveAndExecute(t *testing.T) {
 func Test_BuiltInDateDiff(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	{
-		tc := tcTemp{
-			info: "select datediff(date1, date2)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{100, 200, 365, 1000}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{90, 190, 365, 900}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{10, 10, 0, 100}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInDateDiff)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInDateDiff, "select datediff(date1, date2)",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{10, 10, 0, 100}, nil),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{100, 200, 365, 1000}, nil),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{90, 190, 365, 900}, nil),
+	)
 
 	// Test datediff with NULL
-	{
-		tc := tcTemp{
-			info: "select datediff(date1, date2) with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{100, 0, 0}, []bool{false, true, false}),
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{90, 200, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{10, 0, 0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInDateDiff)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInDateDiff, "select datediff(date1, date2) with NULL",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{10, 0, 0}, []bool{false, true, true}),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{100, 0, 0}, []bool{false, true, false}),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{90, 200, 0}, []bool{false, false, true}),
+	)
 
 	// Test datediff with negative result
-	{
-		tc := tcTemp{
-			info: "select datediff where date1 < date2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{100, 50}, []bool{false, false}),
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{200, 100}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{-100, -50}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInDateDiff)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInDateDiff, "select datediff where date1 < date2",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-100, -50}, nil),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{100, 50}, nil),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{200, 100}, nil),
+	)
 }
 
 // Test_BuiltInChar tests CHAR function
@@ -841,125 +606,47 @@ func Test_BuiltInChar(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	// Test CHAR with basic ASCII codes (3 arguments)
-	{
-		tc := tcTemp{
-			info: "select char(65, 66, 67)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{65},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{66},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{67},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"ABC"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(65, 66, 67)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"ABC"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{65}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{66}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{67}, nil),
+	)
 
 	// Test CHAR with single argument
-	{
-		tc := tcTemp{
-			info: "select char(65)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{65},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"A"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(65)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"A"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{65}, nil),
+	)
 
 	// Test CHAR with multiple arguments (Hello)
-	{
-		tc := tcTemp{
-			info: "select char(72, 101, 108, 108, 111)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{72},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{101},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{108},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{108},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{111},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"Hello"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(72, 101, 108, 108, 111)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"Hello"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{72}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{101}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{108}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{108}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{111}, nil),
+	)
 
 	// Test CHAR with NULL (MySQL skips NULL arguments)
-	{
-		tc := tcTemp{
-			info: "select char(65, 66, NULL)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{65},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{66},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"AB"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(65, 66, NULL)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"AB"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{65}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{66}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
+	)
 
 	// Test CHAR with all NULL arguments (MySQL returns an empty, non-NULL string)
-	{
-		tc := tcTemp{
-			info: "select char(null, null)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{true}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(null, null)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
+	)
 
 	// Test CHAR with varchar arguments (MySQL truncates the numeric prefix)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select char('77.3', '65', 'abc')",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
@@ -977,14 +664,12 @@ func Test_BuiltInChar(t *testing.T) {
 				[]string{"MA\x00"},
 				[]bool{false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, builtInChar, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Test CHAR with leading numeric prefix (MySQL parses leading digits)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select char('65xyz')",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
@@ -996,14 +681,12 @@ func Test_BuiltInChar(t *testing.T) {
 				[]string{"A"},
 				[]bool{false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, builtInChar, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Test CHAR with large integer string (avoids float64 precision loss)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select char('9007199254740993')",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
@@ -1015,14 +698,12 @@ func Test_BuiltInChar(t *testing.T) {
 				[]string{"\x01"},
 				[]bool{false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, builtInChar, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Test CHAR with mixed alphanumeric string (only leading digits parsed)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select char('77abc')",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
@@ -1034,205 +715,73 @@ func Test_BuiltInChar(t *testing.T) {
 				[]string{"M"},
 				[]bool{false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, builtInChar, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Test CHAR with digits
-	{
-		tc := tcTemp{
-			info: "select char(48, 49, 50)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{48},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{49},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{50},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"012"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(48, 49, 50)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"012"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{48}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{49}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{50}, nil),
+	)
 
 	// Test CHAR with UTF-8 multi-byte character (Chinese character "中")
-	{
-		tc := tcTemp{
-			info: "select char(228, 184, 173)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{228},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{184},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{173},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"中"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(228, 184, 173)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"中"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{228}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{184}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{173}, nil),
+	)
 
 	// Test CHAR with NULL varchar argument (skipped like NULL integers)
-	{
-		tc := tcTemp{
-			info: "select char('65', NULL::varchar)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"65"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"A"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char('65', NULL::varchar)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"A"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"65"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+	)
 
 	// Test CHAR with empty string argument (MySQL: CHAR('') → 0x00)
-	{
-		tc := tcTemp{
-			info: "select char('')",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"\x00"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char('')",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"\x00"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, nil),
+	)
 
 	// Test CHAR with multi-byte expansion: 256 → 0x0100
-	{
-		tc := tcTemp{
-			info: "select char(256)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{256},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"\x01\x00"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(256)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"\x01\x00"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{256}, nil),
+	)
 
 	// Test CHAR with larger multi-byte: 65536 → 0x010000
-	{
-		tc := tcTemp{
-			info: "select char(65536)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{65536},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"\x01\x00\x00"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(65536)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"\x01\x00\x00"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{65536}, nil),
+	)
 
 	// Test CHAR with negative integer: -1 → 0xFFFFFFFF
-	{
-		tc := tcTemp{
-			info: "select char(-1)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-1},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"\xff\xff\xff\xff"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(-1)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"\xff\xff\xff\xff"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil),
+	)
 
 	// Test CHAR with negative string: '-65' → 0xFFFFFFBF
-	{
-		tc := tcTemp{
-			info: "select char('-65')",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"-65"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"\xff\xff\xff\xbf"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char('-65')",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"\xff\xff\xff\xbf"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"-65"}, nil),
+	)
 
 	// Test CHAR with string '256' → 0x0100 (multi-byte from string arg)
-	{
-		tc := tcTemp{
-			info: "select char('256')",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"256"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"\x01\x00"},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char('256')",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"\x01\x00"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"256"}, nil),
+	)
 
 	// Test CHAR with single NULL (MySQL returns empty, non-NULL string)
-	{
-		tc := tcTemp{
-			info: "select char(null)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, builtInChar, "select char(null)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
+	)
 }
 
 // Test_EncodeCharBytes tests the helper used by CHAR to convert integer
@@ -1399,23 +948,15 @@ func Test_BuiltInCharNotBin(t *testing.T) {
 func Test_BuiltInCharIntTypes(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := tcTemp{
-		info: "select char(int8, int16, int32, uint8, uint16, uint32)",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_int8.ToType(), []int8{65}, []bool{false}),
-			NewFunctionTestInput(types.T_int16.ToType(), []int16{66}, []bool{false}),
-			NewFunctionTestInput(types.T_int32.ToType(), []int32{67}, []bool{false}),
-			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{68}, []bool{false}),
-			NewFunctionTestInput(types.T_uint16.ToType(), []uint16{69}, []bool{false}),
-			NewFunctionTestInput(types.T_uint32.ToType(), []uint32{70}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"ABCDEF"},
-			[]bool{false}),
-	}
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInChar)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, tc.info, info)
+	checkNamedFunction(t, proc, builtInChar, "select char(int8, int16, int32, uint8, uint16, uint32)",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"ABCDEF"}, nil),
+		NewFunctionTestInput(types.T_int8.ToType(), []int8{65}, nil),
+		NewFunctionTestInput(types.T_int16.ToType(), []int16{66}, nil),
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{67}, nil),
+		NewFunctionTestInput(types.T_uint8.ToType(), []uint8{68}, nil),
+		NewFunctionTestInput(types.T_uint16.ToType(), []uint16{69}, nil),
+		NewFunctionTestInput(types.T_uint32.ToType(), []uint32{70}, nil),
+	)
 }
 
 func TestConcatJSONSerialization(t *testing.T) {

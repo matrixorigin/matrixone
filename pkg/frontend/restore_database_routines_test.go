@@ -32,8 +32,7 @@ func TestForEachRestoredFunctionRevisionInScope(t *testing.T) {
 	for i := range rows {
 		rows[i] = []interface{}{"7", strconv.Itoa(i + 1)}
 	}
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[first] = newMrsForRestoreStringRows([]string{"function_id", "revision"}, rows)
 	bh.sql2result[next] = newMrsForRestoreStringRows([]string{"function_id", "revision"}, [][]interface{}{{"8", "1"}})
 	visited := 0

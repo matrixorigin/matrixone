@@ -118,19 +118,13 @@ func TestRemoteNumericCastWarningAppearsAtExecution(t *testing.T) {
 func TestMixedTemporalConditionalPreservesFractionalValues(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.Base.SessionInfo.TimeZone = time.UTC
-	condition := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	condition := plan.NewColExpr(plan.Type{Id: int32(types.T_bool)}, 0, 0, "")
 	timestamp, err := types.ParseTimestamp(time.UTC, "2024-01-02 12:34:56.123456", 6)
 	require.NoError(t, err)
 	datetime, err := types.ParseDatetime("2024-01-02 12:34:56.654", 3)
 	require.NoError(t, err)
 	value := func(oid types.T, value int64, scale int32) *plan.Expr {
-		result := &plan.Expr{
-			Typ:  plan.Type{Id: int32(oid), Width: scale, Scale: scale},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{}},
-		}
+		result := plan.NewLiteralExpr(plan.Type{Id: int32(oid), Width: scale, Scale: scale}, &plan.Literal{})
 		switch oid {
 		case types.T_timestamp:
 			result.GetLit().Value = &plan.Literal_Timestampval{Timestampval: value}
@@ -174,10 +168,7 @@ func TestRemoteSecToTimeConversionWarningsRemainBounded(t *testing.T) {
 	collector := &remoteWarningCollector{maxRetained: 3}
 	proc.Session = collector
 	sourceType := types.T_varchar.ToType()
-	source := &plan.Expr{
-		Typ:  plan2.MakePlan2Type(&sourceType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-	}
+	source := plan.NewColExpr(plan2.MakePlan2Type(&sourceType), 0, 0, "")
 	expr, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "sec_to_time", []*plan.Expr{source})
 	require.NoError(t, err)
 	executor, err := colexec.NewExpressionExecutor(proc, expr)
@@ -331,10 +322,7 @@ func TestRemoteNumericCoercionWarningsFollowEvaluatedRows(t *testing.T) {
 	session := &remoteWarningSession{}
 	proc.Session = session
 	sourceType := types.T_text.ToType()
-	source := &plan.Expr{
-		Typ:  plan2.MakePlan2Type(&sourceType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-	}
+	source := plan.NewColExpr(plan2.MakePlan2Type(&sourceType), 0, 0, "")
 	targetType := types.T_float64.ToType()
 	cast, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "cast", []*plan.Expr{
 		source,
@@ -390,12 +378,7 @@ func TestFoldVarExprRemoteNumericCastSkipsUnselectedBranchWarning(t *testing.T) 
 	})
 	require.NoError(t, err)
 	zeroType := types.T_int64.ToType()
-	zero := &plan.Expr{
-		Typ: plan2.MakePlan2Type(&zeroType),
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_I64Val{I64Val: 0},
-		}},
-	}
+	zero := plan.NewLiteralExpr(plan2.MakePlan2Type(&zeroType), &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}})
 	condition := makeTestConstBoolExpr(false)
 	iff, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "if", []*plan.Expr{
 		condition, cast, zero,
@@ -1002,14 +985,7 @@ func newResolveVariableProcess(t *testing.T, sqlMode string) *process.Process {
 
 func makeTestConstBoolExpr(v bool) *plan.Expr {
 	typ := types.T_bool.ToType()
-	return &plan.Expr{
-		Typ: plan2.MakePlan2Type(&typ),
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: v},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(plan2.MakePlan2Type(&typ), &plan.Literal{Value: &plan.Literal_Bval{Bval: v}})
 }
 
 // Reflection must inspect expression owners without boxing unrelated mutable

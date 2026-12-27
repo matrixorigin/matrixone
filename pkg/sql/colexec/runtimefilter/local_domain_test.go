@@ -53,7 +53,13 @@ func TestLocalDomainCompleteAndIndependentFanout(t *testing.T) {
 	first, err := d.Begin(proc, 0, 2)
 	require.NoError(t, err)
 	require.NoError(t, first.AddVector(proc.Ctx, keys, 2))
-	first.Complete(false)
+	// The first completion only drains this source. The last completion
+	// also sizes and publishes the filter, which is domain-wide work.
+	_, before, _ := d.Stats()
+	flush := first.Complete(false)
+	_, after, _ := d.Stats()
+	require.Equal(t, after-before, flush)
+	require.Zero(t, first.Complete(false))
 	select {
 	case <-d.done:
 		t.Fatal("partial source domain cannot be published")
@@ -275,6 +281,45 @@ func TestLocalDomainConcurrentSourcesDistinctKeys(t *testing.T) {
 	racing.Close()
 	wg.Wait()
 	require.Zero(t, g.Snapshot().Used)
+}
+
+// A source can finish after another source disabled the filter or the
+// execution closed it. No buffered tail may be written after that point.
+func TestLocalDomainBufferedCompletion(t *testing.T) {
+	proc, g := localDomainTestProcess(t, 16<<20)
+	keys := testutil.MakeInt64Vector([]int64{42}, nil, proc.Mp())
+	t.Cleanup(func() { keys.Free(proc.Mp()) })
+	for _, stop := range []string{"partial", "closed"} {
+		t.Run(stop, func(t *testing.T) {
+			d, _ := NewLocalDomain(types.T_int64, 1000, 2, 1, 100000)
+			require.NotNil(t, d)
+			t.Cleanup(d.Close)
+			a, err := d.Begin(proc, 0, 2)
+			require.NoError(t, err)
+			b, err := d.Begin(proc, 1, 2)
+			require.NoError(t, err)
+			require.NoError(t, a.AddVector(proc.Ctx, keys, 1))
+			if stop == "closed" {
+				d.Close()
+			} else {
+				b.Complete(true)
+			}
+			require.Zero(t, a.Complete(false))
+			require.Zero(t, a.Complete(false))
+			require.Nil(t, a.scratch)
+			if stop == "partial" {
+				mask := []uint8{1}
+				require.True(t, d.bloom.TestFixedVectorInto(keys, mask))
+				require.Zero(t, mask[0], "a disabled domain discards pending hashes")
+			}
+			f, empty, err := d.Wait(proc.Ctx)
+			require.NoError(t, err)
+			require.Nil(t, f)
+			require.False(t, empty)
+			d.Close()
+			require.Zero(t, g.Snapshot().Used)
+		})
+	}
 }
 
 func TestLocalDomainCompletedCardinalityAdmission(t *testing.T) {

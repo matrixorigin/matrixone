@@ -2323,7 +2323,10 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		if err != nil {
 			return nil, err
 		}
-		if lookedUp, err := c.compileRecursiveLookupJoin(node, nodes, curNodeIdx, left); err != nil {
+		// Pagination identifies its owner by the logical node pointer. Only
+		// join operators (including recursive lookup) take the physical copy.
+		physical := c.physicalAntiJoin(node)
+		if lookedUp, err := c.compileRecursiveLookupJoin(physical, nodes, curNodeIdx, left); err != nil {
 			return nil, err
 		} else if lookedUp {
 			return c.compileSort(node, left), nil
@@ -2358,7 +2361,7 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 				c.productL2IgnoredOf[node] = ig
 			}
 		}
-		ss = c.compileSort(node, c.compileJoin(node, nodes[node.Children[0]], nodes[node.Children[1]], left, right))
+		ss = c.compileSort(node, c.compileJoin(physical, nodes[node.Children[0]], nodes[node.Children[1]], left, right))
 		return ss, nil
 	case plan.Node_SORT:
 		ss, err = c.compilePlanScopeWithUnionAllDemand(
@@ -7588,11 +7591,8 @@ func (c *Compile) compileDistributedShuffleJoin(
 		probeScopes, buildScopes = rights, lefts
 		probeIsLogicalLeft = false
 	}
-	shuffleJoins := c.newShuffleJoinScopeListAtSides(
+	shuffleJoins, node := c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, stageNodes, attachRemoteSources, probeIsLogicalLeft)
-	if plain, ok := c.nullAwarePlain[node]; ok {
-		node = plain
-	}
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
@@ -10848,17 +10848,20 @@ func (c *Compile) newShuffleJoinScopeListAt(
 	cnlist engine.Nodes,
 	attachRemoteSources bool,
 ) []*Scope {
-	return c.newShuffleJoinScopeListAtSides(
+	scopes, _ := c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, cnlist, attachRemoteSources, true)
+	return scopes
 }
 
+// Return the effective node as well as the scopes. Reusing a shuffle can
+// change the NULL handling required by both the join and its hash build.
 func (c *Compile) newShuffleJoinScopeListAtSides(
 	probeScopes, buildScopes []*Scope,
 	node *plan.Node,
 	cnlist engine.Nodes,
 	attachRemoteSources bool,
 	probeIsLogicalLeft bool,
-) []*Scope {
+) ([]*Scope, *plan.Node) {
 	if len(cnlist) == 0 {
 		cnlist = c.shuffleStageNodes(probeScopes)
 	}
@@ -10880,12 +10883,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	// hashjoin.ListFacts; the list's shuffle then sends it as a mark.
 	nullAwareRemote := !(len(cnlist) == 1 && sameExecutionAddr(cnlist[0].Addr, c.addr))
 	if nullAwareStaysPlainOnReuse(node, reuse, nullAwareRemote) {
-		plain := plainNullAwareJoin(node)
-		if c.nullAwarePlain == nil {
-			c.nullAwarePlain = make(map[*plan.Node]*plan.Node)
-		}
-		c.nullAwarePlain[node] = plain
-		node = plain
+		node = plainNullAwareJoin(node)
 	}
 	if !reuse {
 		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
@@ -11013,7 +11011,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 		}
 	}
 
-	return shuffleProbes
+	return shuffleProbes, node
 }
 
 // attachShuffleDispatchSource prefers a receiver bucket on the source CN. A

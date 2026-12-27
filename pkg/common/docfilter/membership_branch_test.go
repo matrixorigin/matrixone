@@ -157,6 +157,16 @@ func TestPagedBitmap(t *testing.T) {
 			require.NoError(t, err)
 			defer f.Free()
 			require.IsType(t, tc.want, f)
+			if _, sparse := f.(*CPagedBitmapFilter); sparse {
+				// A sparse build hands the bitmap to f and leaves the collector empty.
+				empty, n, err := p.Build(context.Background(), admission)
+				require.NoError(t, err)
+				require.Nil(t, empty)
+				require.Zero(t, n)
+				v := int64Vec([]int64{99})
+				defer v.Free(mp)
+				require.Error(t, p.Add(v))
+			}
 			distinct := map[int64]bool{}
 			for _, k := range all {
 				distinct[k] = true

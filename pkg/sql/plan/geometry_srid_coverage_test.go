@@ -101,13 +101,7 @@ func TestGeometrySRIDRuntimeValueMatrix(t *testing.T) {
 }
 
 func geometrySRIDFunctionExpr(name string, args ...*planpb.Expr) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_geometry)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name},
-			Args: args,
-		}},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_geometry)}, &planpb.ObjectRef{ObjName: name}, args)
 }
 
 func geometrySRIDParamExpr(pos int32) *planpb.Expr {

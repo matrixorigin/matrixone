@@ -80,8 +80,7 @@ func TestInitialRolePrivilegesPreserveSingleRowContract(t *testing.T) {
 func TestInitialRolePrivilegeBatchFailureStopsTenantInitialization(t *testing.T) {
 	for _, failedRole := range []string{accountAdminRoleName, publicRoleName} {
 		t.Run(failedRole, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			failure := moerr.NewInternalErrorNoCtx("privilege batch rejected")
 			bh.beforeExec = func(sql string) {
 				if strings.HasPrefix(sql, initMoRolePrivPrefix) && strings.Contains(sql, "\""+failedRole+"\"") {

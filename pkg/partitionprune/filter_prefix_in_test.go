@@ -32,12 +32,7 @@ func TestListFilterPrefixInInputEligibility(t *testing.T) {
 	metadata := testStringListMetadata()
 
 	t.Run("constant candidate prunes", func(t *testing.T) {
-		rhs := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_varbinary)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: "a"},
-			}},
-		}
+		rhs := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varbinary)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "a"}})
 		targets, canPrune, err := listFilterExpr(proc, 0, testPrefixInExpr(t, rhs), metadata)
 		require.NoError(t, err)
 		require.True(t, canPrune)
@@ -45,10 +40,7 @@ func TestListFilterPrefixInInputEligibility(t *testing.T) {
 	})
 
 	t.Run("null candidate prunes to empty", func(t *testing.T) {
-		rhs := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_varbinary)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		rhs := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varbinary)}, &plan.Literal{Isnull: true})
 		targets, canPrune, err := listFilterExpr(proc, 0, testPrefixInExpr(t, rhs), metadata)
 		require.NoError(t, err)
 		require.True(t, canPrune)
@@ -56,12 +48,7 @@ func TestListFilterPrefixInInputEligibility(t *testing.T) {
 	})
 
 	t.Run("row dependent candidate fails open", func(t *testing.T) {
-		rhs := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_varbinary)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: 0, ColPos: 1, Name: "row_candidate",
-			}},
-		}
+		rhs := plan.NewColExpr(plan.Type{Id: int32(types.T_varbinary)}, 0, 1, "row_candidate")
 		_, canPrune, err := listFilterExpr(proc, 0, testPrefixInExpr(t, rhs), metadata)
 		require.NoError(t, err)
 		require.False(t, canPrune)
@@ -81,23 +68,16 @@ func TestListFilterPrefixInInputEligibility(t *testing.T) {
 }
 
 func testPrefixInExpr(t *testing.T, rhs *plan.Expr) *plan.Expr {
-	lhs := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 0, ColPos: 0, Name: "a",
-		}},
-	}
+	lhs := plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0, "a")
 	resolved, err := function.GetFunctionByName(context.Background(), "prefix_in", []types.Type{
 		types.T_varchar.ToType(), types.T_varbinary.ToType(),
 	})
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: getFunctionObjRef(resolved.GetEncodedOverloadID(), "prefix_in"),
-			Args: []*plan.Expr{lhs, rhs},
-		}},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		getFunctionObjRef(resolved.GetEncodedOverloadID(), "prefix_in"),
+		[]*plan.Expr{lhs, rhs},
+	)
 }
 
 func testStringListMetadata() partition.PartitionMetadata {
@@ -111,29 +91,13 @@ func testStringListMetadata() partition.PartitionMetadata {
 }
 
 func testStringListExpr(value string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "in", Obj: 506806140934},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_varchar)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 1, ColPos: 0, Name: "a",
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_tuple)},
-					Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_varchar)},
-							Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-								Value: &plan.Literal_Sval{Sval: value},
-							}},
-						},
-					}}},
-				},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "in", Obj: 506806140934}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 1, 0, "a"),
+		{
+			Typ: plan.Type{Id: int32(types.T_tuple)},
+			Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: value}}),
+			}}},
+		},
+	})
 }

@@ -230,7 +230,10 @@ func divOperatorSupports(typ1, typ2 types.Type) bool {
 
 func integerDivOperatorSupports(typ1, typ2 types.Type) bool {
 	if typ1.Oid != typ2.Oid {
-		return false
+		// Keep both physical types. Casting both to DOUBLE would select
+		// the existing same-type DIV kernel and truncate a binary quotient.
+		return (typ1.Oid == types.T_float32 && typ2.Oid == types.T_float64) ||
+			(typ1.Oid == types.T_float64 && typ2.Oid == types.T_float32)
 	}
 	switch typ1.Oid {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -627,11 +630,11 @@ func divFnImpl(parameters []*vector.Vector, result vector.FunctionResultWrapper,
 	// typeswitch:partial divOperatorSupports admits only float32/float64 and vecf32/vecf64 operands
 	switch paramType.Oid {
 	case types.T_float32:
-		return specialTemplateForDivFunction[float32, float32](parameters, result, proc, length, func(v1, v2 float32) (float32, error) {
+		return specialTemplateForDivFunction(parameters, result, proc, length, func(v1, v2 float32) (float32, error) {
 			return divFloat32WithOverflowCheck(proc.Ctx, v1, v2)
 		})
 	case types.T_float64:
-		return specialTemplateForDivFunction[float64, float64](parameters, result, proc, length, func(v1, v2 float64) (float64, error) {
+		return specialTemplateForDivFunction(parameters, result, proc, length, func(v1, v2 float64) (float64, error) {
 			return divFloat64WithOverflowCheck(proc.Ctx, v1, v2)
 		})
 	case types.T_decimal64:
@@ -686,11 +689,21 @@ func integerDivFnImpl(parameters []*vector.Vector, result vector.FunctionResultW
 		// Unsigned integers -> uint64 result
 		return integerDivUnsigned(parameters, result, proc, length)
 	case types.T_float32:
-		return specialTemplateForDivFunction[float32, int64](parameters, result, proc, length, func(v1, v2 float32) (int64, error) {
+		if parameters[1].GetType().Oid == types.T_float64 {
+			return specialTemplateForDivFunction(parameters, result, proc, length, func(v1 float32, v2 float64) (int64, error) {
+				return types.Float64DecimalIntDiv(float64(v1), v2)
+			})
+		}
+		return specialTemplateForDivFunction(parameters, result, proc, length, func(v1, v2 float32) (int64, error) {
 			return floatDivToInt64WithOverflowCheck(proc.Ctx, v1, v2)
 		})
 	case types.T_float64:
-		return specialTemplateForDivFunction[float64, int64](parameters, result, proc, length, func(v1, v2 float64) (int64, error) {
+		if parameters[1].GetType().Oid == types.T_float32 {
+			return specialTemplateForDivFunction(parameters, result, proc, length, func(v1 float64, v2 float32) (int64, error) {
+				return types.Float64DecimalIntDiv(v1, float64(v2))
+			})
+		}
+		return specialTemplateForDivFunction(parameters, result, proc, length, func(v1, v2 float64) (int64, error) {
 			return floatDivToInt64WithOverflowCheck(proc.Ctx, v1, v2)
 		})
 	case types.T_decimal64:

@@ -480,13 +480,7 @@ func TestRewriteGroupingSetExprPreservesSQLBitOrder(t *testing.T) {
 			args[i] = groupingSetCol(
 				planpb.Type{Id: int32(types.T_int64)}, 7, int32(i))
 		}
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_int64)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "grouping"},
-				Args: args,
-			}},
-		}
+		return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_int64)}, &planpb.ObjectRef{ObjName: "grouping"}, args)
 	}
 
 	for _, test := range []struct {

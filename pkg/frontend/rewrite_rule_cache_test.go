@@ -40,8 +40,7 @@ func TestPreparedRefreshFailureReleasesProtocolResources(t *testing.T) {
 				ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 				seedRewriteRuleCacheProofForTest(ses)
 				ses.ruleCache = map[string]string{}
-				bh := &backgroundExecTest{}
-				bh.init()
+				bh := newBackgroundExecTest()
 				bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)
 				want := errors.New("rule read failed")
 				bh.sql2err[getSqlForRoleRulesOfRoleIDs([]int64{10})] = want
@@ -270,8 +269,7 @@ func TestRewriteRuleCacheFreshness(t *testing.T) {
 					ctx := context.Background()
 					ses := newSes(&privilege{}, gomock.NewController(t))
 					ses.SetTenantInfo(&TenantInfo{TenantID: 7, UserID: 42, DefaultRoleID: 10})
-					bh := &backgroundExecTest{}
-					bh.init()
+					bh := newBackgroundExecTest()
 					bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)
 					roleIDs := []int64{10}
 					switch scenario {
@@ -475,8 +473,7 @@ func TestPreparedRoleRuleParserModeChange(t *testing.T) {
 			ctx := context.WithValue(t.Context(), rewritePolicyRequestKey{}, &rewritePolicyRequest{owner: ses})
 			require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", ""))
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(stub.Reset)
 			query := getSqlForRoleRulesOfRoleIDs([]int64{10})
@@ -504,8 +501,7 @@ func TestLoadRuleCacheTransactionFailures(t *testing.T) {
 		t.Run(failing, func(t *testing.T) {
 			ses := newSes(&privilege{}, gomock.NewController(t))
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)
 			bh.sql2result[getSqlForRoleRulesOfRoleIDs([]int64{10})] = newMrsForRewriteRules(nil)
 			failure := errors.New("catalog transaction failed")

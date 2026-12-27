@@ -46,10 +46,7 @@ var generalSubscriberAccounts = []uint32{1}
 func newMrsForPublicationRelations(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 	for _, name := range []string{"relname", "relkind", "viewdef", "rel_id", "rel_version"} {
-		column := &MysqlColumn{}
-		column.SetName(name)
-		column.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-		mrs.AddColumn(column)
+		mrs.AddColumn(resultColumn(name, defines.MYSQL_TYPE_VARCHAR))
 	}
 	for _, row := range rows {
 		// Fixtures that carry no schema identity read as rel_id 0 and
@@ -154,9 +151,7 @@ func addPublicationSystemRelation(bh *backgroundExecTest, database, relation, re
 	}
 	mrs := &MysqlResultSet{}
 	for _, name := range []string{"relkind", "account_id"} {
-		column := &MysqlColumn{}
-		column.SetName(name)
-		column.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		column := resultColumn(name, defines.MYSQL_TYPE_VARCHAR)
 		mrs.AddColumn(column)
 	}
 	for _, row := range rows {
@@ -554,8 +549,7 @@ func TestValidatePublicationTableScope(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			ctx := defines.AttachAccount(context.Background(), sysAccountID, rootID, moAdminRoleID)
 			bh.sql2result[publicationRelationsSQL(testPublicationScopeDatabase, sysAccountID)] =
 				newMrsForPublicationRelations(testCase.relations)
@@ -591,8 +585,7 @@ func TestValidatePublicationTableScopeCatalogErrors(t *testing.T) {
 	ctx := defines.AttachAccount(context.Background(), sysAccountID, rootID, moAdminRoleID)
 
 	t.Run("catalog read failure propagates", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := errors.New("catalog unavailable")
 		bh.sql2err[publicationRelationsSQL(testPublicationScopeDatabase, sysAccountID)] = wantErr
 
@@ -601,8 +594,7 @@ func TestValidatePublicationTableScopeCatalogErrors(t *testing.T) {
 	})
 
 	t.Run("system relation catalog failure propagates", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		viewDef := publicationViewDefWithDependencies(t,
 			"CREATE VIEW v_system AS SELECT user_name FROM mo_catalog.mo_user",
 			[]plan.ViewDependency{publicationDependency("mo_catalog", "mo_user", nil)})
@@ -616,15 +608,13 @@ func TestValidatePublicationTableScopeCatalogErrors(t *testing.T) {
 	})
 
 	t.Run("account must be bound", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		err := validatePublicationTableScope(context.Background(), bh, testPublicationScopeDatabase, []string{"v_only"}, generalSubscriberAccounts, int64(1))
 		require.Error(t, err)
 	})
 
 	t.Run("malformed persisted view definition fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[publicationRelationsSQL(testPublicationScopeDatabase, sysAccountID)] =
 			newMrsForPublicationRelations([][]interface{}{
 				{"v_broken", catalog.SystemViewRel, "{"},
@@ -659,8 +649,7 @@ func TestValidatePublicationTableScopeBindsStoredDefinitions(t *testing.T) {
 	})
 
 	newScopeBh := func(t *testing.T) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[publicationRelationsSQL(testPublicationScopeDatabase, sysAccountID)] = rebindableRelations
 		return bh
 	}
@@ -793,8 +782,7 @@ func TestValidatePublicationTableScopeBindsStoredDefinitions(t *testing.T) {
 	})
 
 	t.Run("plain tables without views bind nothing", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[publicationRelationsSQL(testPublicationScopeDatabase, sysAccountID)] =
 			newMrsForPublicationRelations([][]interface{}{
 				{"base", catalog.SystemOrdinaryRel, ""},
@@ -1082,8 +1070,7 @@ func TestCreatePublicationValidatesViewScope(t *testing.T) {
 	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
 	defer memberLockStub.Reset()
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	// getAccounts
 	bh.sql2result[getAccountIdNamesSql] = newMrsForPublicationColumns(
 		[]string{"account_id", "account_name", "status", "version", "suspended_time"},
@@ -1135,8 +1122,7 @@ func TestCreatePublicationAcceptsCompleteViewScope(t *testing.T) {
 	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
 	defer memberLockStub.Reset()
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getAccountIdNamesSql] = newMrsForPublicationColumns(
 		[]string{"account_id", "account_name", "status", "version", "suspended_time"},
 		[][]interface{}{
@@ -1218,8 +1204,7 @@ func TestPublicationViewRelationRefsSharedSystemRelations(t *testing.T) {
 // tenant publishes a view over system.statement_info to another general
 // account, and the subscription can resolve the relation per account.
 func TestValidatePublicationTableScopeSharedSystemRelationFromGeneralPublisher(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	ctx := defines.AttachAccount(context.Background(), uint32(1), rootID, moAdminRoleID)
 	viewDef := publicationViewDefWithDependencies(t,
 		"CREATE VIEW v_stmt AS SELECT count(*) FROM system.statement_info",
@@ -1237,8 +1222,7 @@ func TestValidatePublicationTableScopeSharedSystemRelationFromGeneralPublisher(t
 // created after the publication: a sys-only relation is unavailable, a
 // per-account relation is available.
 func TestPublicationSystemRelationAvailableForAllAccountsTarget(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	addPublicationSystemRelation(bh, "mo_catalog", "mo_account", catalog.SystemOrdinaryRel, sysAccountID)
 	addPublicationSystemRelation(bh, "mo_catalog", "mo_user", catalog.SystemOrdinaryRel, sysAccountID, uint32(1))
 	allAccounts := []uint32{publicationTargetAnyGeneralAccount}
@@ -1261,8 +1245,7 @@ func TestPublicationSystemRelationAvailableRequiresTargetOwnership(t *testing.T)
 	ctx := context.Background()
 
 	t.Run("the target account's own row resolves the relation", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		addPublicationSystemRelation(bh, "mo_catalog", "mo_user", catalog.SystemOrdinaryRel, sysAccountID, uint32(1), uint32(2))
 		available, err := publicationSystemRelationAvailable(ctx, bh, "mo_catalog", "mo_user", []uint32{1, 2})
 		require.NoError(t, err)
@@ -1270,8 +1253,7 @@ func TestPublicationSystemRelationAvailableRequiresTargetOwnership(t *testing.T)
 	})
 
 	t.Run("a row of another account does not satisfy the target", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		addPublicationSystemRelation(bh, "mo_catalog", "mo_user", catalog.SystemOrdinaryRel, sysAccountID, uint32(1))
 		available, err := publicationSystemRelationAvailable(ctx, bh, "mo_catalog", "mo_user", []uint32{2})
 		require.NoError(t, err)
@@ -1279,8 +1261,7 @@ func TestPublicationSystemRelationAvailableRequiresTargetOwnership(t *testing.T)
 	})
 
 	t.Run("a mixed target set needs a row for every account", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		addPublicationSystemRelation(bh, "mo_catalog", "mo_user", catalog.SystemOrdinaryRel, sysAccountID, uint32(1))
 		available, err := publicationSystemRelationAvailable(ctx, bh, "mo_catalog", "mo_user", []uint32{2, sysAccountID})
 		require.NoError(t, err)
@@ -1288,8 +1269,7 @@ func TestPublicationSystemRelationAvailableRequiresTargetOwnership(t *testing.T)
 	})
 
 	t.Run("a sys target needs the system account's own row", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		addPublicationSystemRelation(bh, "mo_catalog", "mo_user", catalog.SystemOrdinaryRel, uint32(1))
 		available, err := publicationSystemRelationAvailable(ctx, bh, "mo_catalog", "mo_user", []uint32{sysAccountID})
 		require.NoError(t, err)
@@ -1297,8 +1277,7 @@ func TestPublicationSystemRelationAvailableRequiresTargetOwnership(t *testing.T)
 	})
 
 	t.Run("a shared cluster relation resolves for every target", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		addPublicationSystemRelation(bh, "mo_catalog", "mo_view_refresh", catalog.SystemClusterRel, sysAccountID)
 		available, err := publicationSystemRelationAvailable(ctx, bh, "mo_catalog", "mo_view_refresh", []uint32{1, 2})
 		require.NoError(t, err)
@@ -1306,8 +1285,7 @@ func TestPublicationSystemRelationAvailableRequiresTargetOwnership(t *testing.T)
 	})
 
 	t.Run("a publication judging a view over a mismatched-owner relation is rejected", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		viewDef := publicationViewDefWithDependencies(t,
 			"CREATE VIEW v_user AS SELECT user_name FROM mo_catalog.mo_user",
 			[]plan.ViewDependency{publicationDependency("mo_catalog", "mo_user", nil)})
@@ -1372,8 +1350,7 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 	})
 
 	newAdmissionBh := func(t *testing.T) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[fmt.Sprintf(getAccountIdAndStatusFormat, "sys")] = newMrsForPublicationColumns(
 			[]string{"account_id", "status"}, [][]interface{}{{int64(0), "open"}})
 		// the persisted database identity resolves to the publisher's own
@@ -1597,18 +1574,10 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 	newAlterSession := func(t *testing.T) (*Session, *backgroundExecTest) {
 		ctrl := gomock.NewController(t)
 		t.Cleanup(ctrl.Finish)
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses := newSes(nil, ctrl)
 		ses.tenant = tenant
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		mockPublicationTargetRows(bh, 1)
 		mockPublicationTargetRows(bh, 2)
 		mockPublicationTargetRows(bh, 1, 2)
@@ -1770,8 +1739,7 @@ func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
 	defer pubStub.Reset()
 
 	newCommonBh := func(t *testing.T) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[fmt.Sprintf(getAccountIdAndStatusFormat, "sys")] = newMrsForPublicationColumns(
 			[]string{"account_id", "status"}, [][]interface{}{{int64(0), "open"}})
 		bh.sql2result[fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(7), testPublicationScopeDatabase)] =
@@ -1821,8 +1789,7 @@ func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
 // evidence, and that the sys-only relations stay unavailable. Future
 // subscribers resolve such relations from the moment they are created.
 func TestPublicationSystemRelationProvisionedForFutureAccounts(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	// A fresh instance: only the system account owns rows.
 	addPublicationSystemRelation(bh, "mo_catalog", "mo_user", catalog.SystemOrdinaryRel, sysAccountID)
 	addPublicationSystemRelation(bh, "mo_catalog", "mo_account", catalog.SystemOrdinaryRel, sysAccountID)
@@ -1849,8 +1816,7 @@ func TestPublicationSystemRelationProvisionedForFutureAccounts(t *testing.T) {
 	})
 
 	t.Run("an ACCOUNT ALL publication over a provisioned relation is accepted on a fresh instance", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		viewDef := publicationViewDefWithDependencies(t,
 			"CREATE VIEW v_sysuser AS SELECT user_name FROM mo_catalog.mo_user",
 			[]plan.ViewDependency{publicationDependency("mo_catalog", "mo_user", nil)})
@@ -1868,8 +1834,7 @@ func TestPublicationSystemRelationProvisionedForFutureAccounts(t *testing.T) {
 	})
 
 	t.Run("an ACCOUNT ALL publication over a sys-only relation stays rejected", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		viewDef := publicationViewDefWithDependencies(t,
 			"CREATE VIEW v_account AS SELECT account_name FROM mo_catalog.mo_account",
 			[]plan.ViewDependency{publicationDependency("mo_catalog", "mo_account", nil)})
@@ -1891,10 +1856,7 @@ func TestPublicationSystemRelationProvisionedForFutureAccounts(t *testing.T) {
 func newMrsForPublicationColumns(names []string, rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 	for _, name := range names {
-		column := &MysqlColumn{}
-		column.SetName(name)
-		column.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-		mrs.AddColumn(column)
+		mrs.AddColumn(resultColumn(name, defines.MYSQL_TYPE_VARCHAR))
 	}
 	for _, row := range rows {
 		mrs.AddRow(row)
@@ -1933,8 +1895,7 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 	})
 
 	t.Run("a stable definition set validates with one membership and one stability read", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = relationsWithBase
 		relationsReads := 0
 		bh.beforeExec = func(sql string) {
@@ -1948,8 +1909,7 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 	})
 
 	t.Run("a view redefined between the membership walk and the binding probe is revalidated", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = relationsWithBase
 		relationsReads := 0
 		bh.beforeExec = func(sql string) {
@@ -1970,8 +1930,7 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 	})
 
 	t.Run("a relation dropped between the reads is revalidated against the newer catalog", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = relationsWithBase
 		relationsReads := 0
 		bh.beforeExec = func(sql string) {
@@ -1992,8 +1951,7 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 	})
 
 	t.Run("definitions that keep changing fail closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = relationsWithBase
 		relationsReads := 0
 		bh.beforeExec = func(sql string) {
@@ -2029,8 +1987,7 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 	}
 
 	t.Run("the publisher's own database resolves directly", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[dbIDSQL(1)] = dbRows(9)
 		ctx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
@@ -2043,8 +2000,7 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 	})
 
 	t.Run("sys may source a database owned by a target account", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[dbIDSQL(2)] = dbRows(7)
 		ctx := defines.AttachAccount(context.Background(), sysAccountID, rootID, moAdminRoleID)
 
@@ -2057,8 +2013,7 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 	})
 
 	t.Run("an owner-only foreign source of a general publisher resolves", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		// The database exists only in the account that owns it, and that
 		// owner is the publication's sole target: the publication grants no
 		// account visibility the owner lacks.
@@ -2074,8 +2029,7 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 	})
 
 	t.Run("a general publisher cannot expose another account's database to a third account", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[dbIDSQL(2)] = dbRows(7)
 		ctx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
@@ -2086,8 +2040,7 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 	})
 
 	t.Run("a database that exists nowhere still reports it missing", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		// Both the publisher and the target account answer with an empty
 		// catalog: the resolution keeps its stable missing-database error.
 		bh.sql2result[dbIDSQL(1)] = newMrsForPublicationColumns(
@@ -2136,8 +2089,7 @@ func TestCheckSubscriptionValidCommonRejectsUnauthorizedForeignSource(t *testing
 	defer pubStub.Reset()
 
 	newUnauthorizedBh := func(t *testing.T) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[fmt.Sprintf(getAccountIdAndStatusFormat, "acc2")] = newMrsForPublicationColumns(
 			[]string{"account_id", "status"}, [][]interface{}{{int64(2), "open"}})
 		// the publication's sole target is the subscriber, a third account
@@ -2225,8 +2177,7 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 	defer pubStub.Reset()
 
 	newAdmissionBh := func(t *testing.T, owner uint64) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[fmt.Sprintf(getAccountIdAndStatusFormat, "acc2")] = newMrsForPublicationColumns(
 			[]string{"account_id", "status"}, [][]interface{}{{int64(2), "open"}})
 		// the publication's sole target is the subscriber, a third account
@@ -2362,8 +2313,7 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 		}
 		ses := newSes(nil, ctrl)
 		ses.tenant = tenant
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		mockPublicationTargetRows(bh, 2)
 		mockPublicationTargetRows(bh, 3)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -2465,8 +2415,7 @@ func TestResolveSubscriptionSourceAccounts(t *testing.T) {
 	defer pubStub.Reset()
 
 	newMetaBh := func(t *testing.T) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(5), "db1")] =
 			newMrsForPublicationColumns(
 				[]string{"account_id", "dat_type"}, [][]interface{}{{uint64(1), ""}})
@@ -2599,8 +2548,7 @@ func TestValidatePublicationTableScopeRejectsSequenceViews(t *testing.T) {
 	relationsSQL := publicationRelationsSQL(db, sysAccountID)
 
 	newScopeBh := func(t *testing.T, relations [][]interface{}) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = newMrsForPublicationRelations(relations)
 		return bh
 	}
@@ -2702,8 +2650,7 @@ func TestValidatePublicationTableScopeRejectsTableFunctionViews(t *testing.T) {
 	relationsSQL := publicationRelationsSQL(db, sysAccountID)
 
 	newScopeBh := func(t *testing.T, relations [][]interface{}) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = newMrsForPublicationRelations(relations)
 		return bh
 	}
@@ -2890,8 +2837,7 @@ func TestValidatePublicationTableScopeRejectsRelationResolvingScalarFunctions(t 
 	relationsSQL := publicationRelationsSQL(db, sysAccountID)
 
 	newScopeBh := func(t *testing.T, relations [][]interface{}) *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = newMrsForPublicationRelations(relations)
 		return bh
 	}
@@ -3002,16 +2948,14 @@ func TestValidatePublicationTableScopeBaseSchemaStability(t *testing.T) {
 	})
 
 	t.Run("a stable schema set validates once", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = relationsAtV1
 		err := validatePublicationTableScope(ctx, bh, db, []string{"t1", "t2", "v1", "v2"}, generalSubscriberAccounts, int64(1))
 		require.NoError(t, err)
 	})
 
 	t.Run("the two-view interleaving cannot admit incompatible schemas", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = relationsAtV1
 		relationsReads := 0
 		bh.beforeExec = func(sql string) {
@@ -3037,8 +2981,7 @@ func TestValidatePublicationTableScopeBaseSchemaStability(t *testing.T) {
 	})
 
 	t.Run("a compatible schema change revalidates and admits", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = relationsAtV1
 		relationsReads := 0
 		bh.beforeExec = func(sql string) {
@@ -3297,8 +3240,7 @@ func TestValidatePublicationTableScopeRejectsUserDefinedFunctionViews(t *testing
 
 	newFunctionScopeBh := func(t *testing.T, relations [][]interface{}) *backgroundExecTest {
 		t.Helper()
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = newMrsForPublicationRelations(relations)
 		return bh
 	}
@@ -3483,8 +3425,7 @@ func TestValidatePublicationTableScopeInPlaceRenameStability(t *testing.T) {
 
 	newRenameBh := func(t *testing.T, relations [][]interface{}) *backgroundExecTest {
 		t.Helper()
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[relationsSQL] = newMrsForPublicationRelations(relations)
 		return bh
 	}

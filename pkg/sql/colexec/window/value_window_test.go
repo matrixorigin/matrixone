@@ -622,9 +622,7 @@ func TestProcessValueFunc_NthValueWithMaxInt64Position(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 		End: &plan.FrameBound{Type: plan.FrameBound_CURRENT_ROW},
 	}
@@ -660,9 +658,7 @@ func TestProcessValueFunc_NthValueWithOverflowingRowsFrame(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_FOLLOWING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}}),
 		},
 		End: &plan.FrameBound{
 			Type:      plan.FrameBound_FOLLOWING,
@@ -772,11 +768,11 @@ func TestGetInt64FromVec(t *testing.T) {
 	v12.Free(mp)
 }
 
-func TestGetNthValueOffsetRejectsStringOffset(t *testing.T) {
+func TestGetNthValueOffsetRejectsInvalidOffset(t *testing.T) {
 	mp := mpool.MustNewZero()
 
 	valid := testutil.MakeInt64Vector([]int64{2}, nil, mp)
-	value, ok, err := getNthValueOffsetFromVec(context.Background(), valid, 0)
+	value, ok, err := getNthValueOffsetFromVec(context.Background(), valid, 0, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, int64(2), value)
@@ -785,21 +781,103 @@ func TestGetNthValueOffsetRejectsStringOffset(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		value string
-		nulls []uint64
 	}{
 		{name: "integer text", value: "2"},
-		{name: "zero", value: "0"},
-		{name: "negative", value: "-1"},
-		{name: "float", value: "2.5"},
-		{name: "null", nulls: []uint64{0}},
+		{name: "zero text", value: "0"},
+		{name: "negative text", value: "-1"},
+		{name: "float text", value: "2.5"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			vec := testutil.MakeVarcharVector([]string{test.value}, test.nulls, mp)
-			_, _, err := getNthValueOffsetFromVec(context.Background(), vec, 0)
+			vec := testutil.MakeVarcharVector([]string{test.value}, nil, mp)
+			_, _, err := getNthValueOffsetFromVec(context.Background(), vec, 0, false)
 			require.ErrorContains(t, err, "Incorrect arguments to nth_value")
 			vec.Free(mp)
 		})
 	}
+
+	for _, test := range []struct {
+		name string
+		vec  *vector.Vector
+	}{
+		{name: "zero", vec: testutil.MakeInt64Vector([]int64{0}, nil, mp)},
+		{name: "negative", vec: testutil.MakeInt64Vector([]int64{-1}, nil, mp)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, err := getNthValueOffsetFromVec(context.Background(), test.vec, 0, false)
+			require.ErrorContains(t, err, "Incorrect arguments to nth_value")
+			test.vec.Free(mp)
+		})
+	}
+
+	t.Run("fractional", func(t *testing.T) {
+		vec, err := vector.NewConstFixed(types.T_float64.ToType(), float64(2.5), 1, mp)
+		require.NoError(t, err)
+		defer vec.Free(mp)
+		_, _, err = getNthValueOffsetFromVec(context.Background(), vec, 0, false)
+		require.ErrorContains(t, err, "Incorrect arguments to nth_value")
+	})
+
+	t.Run("dynamic null", func(t *testing.T) {
+		vec := testutil.MakeVarcharVector([]string{""}, []uint64{0}, mp)
+		defer vec.Free(mp)
+		value, ok, err := getNthValueOffsetFromVec(context.Background(), vec, 0, false)
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Zero(t, value)
+	})
+}
+
+func TestGetNthValueOffsetFromVecForSource(t *testing.T) {
+	mp := mpool.MustNewZero()
+	nativeParam := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+	implicitCastParam := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{nativeParam})
+	userVariable := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "n"}}}
+
+	for _, test := range []struct {
+		name    string
+		source  types.StringSource
+		offset  *plan.Expr
+		value   string
+		want    int64
+		wantErr bool
+	}{
+		{name: "native integer text", source: types.StringSourceCOMStmt, value: "2", want: 2},
+		{name: "native implicit cast marker", source: types.StringSourceCOMStmt, offset: implicitCastParam, value: " +2 ", want: 2},
+		{name: "native zero", source: types.StringSourceCOMStmt, value: "0", wantErr: true},
+		{name: "native negative", source: types.StringSourceCOMStmt, value: "-1", wantErr: true},
+		{name: "native fraction", source: types.StringSourceCOMStmt, value: "2.5", wantErr: true},
+		{name: "native non-numeric", source: types.StringSourceCOMStmt, value: "bad", wantErr: true},
+		{name: "native user variable string", source: types.StringSourceCOMStmt, offset: userVariable, value: "2", wantErr: true},
+		{name: "SQL string", source: types.StringSourceSQLPrepare, value: "2", wantErr: true},
+		{name: "expression string", source: types.StringSourceExpression, value: "2", wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			vec := testutil.MakeVarcharVector([]string{test.value}, nil, mp)
+			defer vec.Free(mp)
+			offset := test.offset
+			if offset == nil {
+				offset = nativeParam
+			}
+			value, ok, err := getNthValueOffsetFromVec(context.Background(), vec, 0, isNativeNthValueMarker(test.source, offset))
+			if test.wantErr {
+				require.ErrorContains(t, err, "Incorrect arguments to nth_value")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, test.want, value)
+		})
+	}
+
+	t.Run("native dynamic null user variable", func(t *testing.T) {
+		vec := testutil.MakeVarcharVector([]string{""}, []uint64{0}, mp)
+		defer vec.Free(mp)
+		value, ok, err := getNthValueOffsetFromVec(
+			context.Background(), vec, 0, isNativeNthValueMarker(types.StringSourceCOMStmt, userVariable))
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Zero(t, value)
+	})
 }
 
 func TestAppendDefaultOrNull(t *testing.T) {
@@ -984,15 +1062,11 @@ func TestProcessValueFunc_FirstValueWithFrame(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 		End: &plan.FrameBound{
 			Type: plan.FrameBound_FOLLOWING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 	}
 
@@ -1034,15 +1108,11 @@ func TestProcessValueFunc_LastValueWithFrame(t *testing.T) {
 		Type: plan.FrameClause_ROWS,
 		Start: &plan.FrameBound{
 			Type: plan.FrameBound_PRECEDING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 		End: &plan.FrameBound{
 			Type: plan.FrameBound_FOLLOWING,
-			Val: &plan.Expr{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
-			},
+			Val:  plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}),
 		},
 	}
 
@@ -1267,8 +1337,8 @@ func TestProcessValueFunc_NthValueNonConst(t *testing.T) {
 	spec := makeNthValueWindowSpec()
 
 	ctr := &container{bat: bat}
-	// Non-const n vector: [1, 2, 0, 5] — 0 and 5 are invalid/out-of-bounds
-	nVec := testutil.MakeInt64Vector([]int64{1, 2, 0, 5}, nil, mp)
+	// Non-const n vector: [1, 2, 2, 5] — 5 is beyond the frame bounds.
+	nVec := testutil.MakeInt64Vector([]int64{1, 2, 2, 5}, nil, mp)
 	ctr.aggVecs = make([]colexec.ExprEvalVector, 1)
 	ctr.aggVecs[0].Vec = []*vector.Vector{bat.Vecs[0], nVec}
 
@@ -1281,7 +1351,7 @@ func TestProcessValueFunc_NthValueNonConst(t *testing.T) {
 	vals := vector.MustFixedColNoTypeCheck[int32](result)
 	require.Equal(t, int32(10), vals[0]) // nth_value(1) → 10
 	require.Equal(t, int32(20), vals[1]) // nth_value(2) → 20
-	require.True(t, result.IsNull(2))    // nth_value(0) → NULL (< 1)
+	require.Equal(t, int32(20), vals[2]) // nth_value(2) → 20
 	require.True(t, result.IsNull(3))    // nth_value(5) → NULL (out of bounds)
 
 	result.Free(result.MPool())
@@ -1289,6 +1359,91 @@ func TestProcessValueFunc_NthValueNonConst(t *testing.T) {
 	bat.Clean(mp)
 	proc.Free()
 	require.Equal(t, int64(0), mp.CurrNB())
+}
+
+func TestProcessValueFunc_NthValueRejectsUserVariableStringWithNativeMarker(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	// An unrelated native marker sets statement-wide COM_STMT provenance. The
+	// NTH_VALUE offset itself is still a SQL user variable and must not inherit
+	// the native-string exception.
+	proc.SetPrepareParamsStringSource(types.StringSourceCOMStmt)
+	bat := makeInt32Batch(mp, []int32{10, 20, 30, 40})
+	spec := makeNthValueWindowSpec()
+	spec.GetW().WindowFunc.GetF().Args = []*plan.Expr{
+		{},
+		{Typ: plan.Type{Id: int32(types.T_text)}, Expr: &plan.Expr_V{V: &plan.VarRef{Name: "n"}}},
+	}
+	nVec := testutil.MakeVarcharVector([]string{"2", "2", "2", "2"}, nil, mp)
+	defer func() {
+		nVec.Free(mp)
+		bat.Clean(mp)
+		proc.Free()
+		require.Equal(t, int64(0), mp.CurrNB())
+	}()
+
+	ctr := &container{bat: bat, aggVecs: make([]colexec.ExprEvalVector, 1)}
+	ctr.aggVecs[0].Vec = []*vector.Vector{bat.Vecs[0], nVec}
+	ap := &Window{WinSpecList: []*plan.Expr{spec}}
+	result, err := ctr.processValueFunc(0, ap, proc)
+	if result != nil {
+		result.Free(result.MPool())
+	}
+	require.ErrorContains(t, err, "Incorrect arguments to nth_value")
+	require.Nil(t, result)
+}
+
+func TestProcessValueFunc_NthValueAcceptsNativeStringMarker(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	proc.SetPrepareParamsStringSource(types.StringSourceCOMStmt)
+	bat := makeInt32Batch(mp, []int32{10, 20, 30, 40})
+	spec := makeNthValueWindowSpec()
+	spec.GetW().WindowFunc.GetF().Args = []*plan.Expr{
+		{},
+		{Typ: plan.Type{Id: int32(types.T_text)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}},
+	}
+	nVec := testutil.MakeVarcharVector([]string{"2", "2", "2", "2"}, nil, mp)
+	defer func() {
+		nVec.Free(mp)
+		bat.Clean(mp)
+		proc.Free()
+		require.Equal(t, int64(0), mp.CurrNB())
+	}()
+
+	ctr := &container{bat: bat, aggVecs: make([]colexec.ExprEvalVector, 1)}
+	ctr.aggVecs[0].Vec = []*vector.Vector{bat.Vecs[0], nVec}
+	ap := &Window{WinSpecList: []*plan.Expr{spec}}
+	result, err := ctr.processValueFunc(0, ap, proc)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	defer result.Free(result.MPool())
+	require.Equal(t, 4, result.Length())
+	values := vector.MustFixedColNoTypeCheck[int32](result)
+	for _, value := range values {
+		require.Equal(t, int32(20), value)
+	}
+}
+
+func TestProcessValueFunc_NthValueRejectsNonConstZero(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	bat := makeInt32Batch(mp, []int32{10, 20, 30, 40})
+	spec := makeNthValueWindowSpec()
+	nVec := testutil.MakeInt64Vector([]int64{1, 2, 0, 5}, nil, mp)
+	defer func() {
+		nVec.Free(mp)
+		bat.Clean(mp)
+		proc.Free()
+		require.Equal(t, int64(0), mp.CurrNB())
+	}()
+
+	ctr := &container{bat: bat, aggVecs: make([]colexec.ExprEvalVector, 1)}
+	ctr.aggVecs[0].Vec = []*vector.Vector{bat.Vecs[0], nVec}
+	ap := &Window{WinSpecList: []*plan.Expr{spec}}
+	result, err := ctr.processValueFunc(0, ap, proc)
+	require.ErrorContains(t, err, "Incorrect arguments to nth_value")
+	require.Nil(t, result)
 }
 
 // TestProcessValueFunc_FirstValueWithPartition tests first_value with partitions.

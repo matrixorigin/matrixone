@@ -1886,6 +1886,36 @@ func decimal128IntegralFloat64(x float64) (magnitude Decimal128, integral, fits 
 	return magnitude, true, true
 }
 
+// Float64DecimalIntDiv truncates the quotient of the shortest decimal values
+// of x and y. A stored FLOAT must reach this function widened to float64.
+// It is not the same value as its shortest float32 formatting.
+func Float64DecimalIntDiv(x, y float64) (int64, error) {
+	if y == 0 {
+		return 0, moerr.NewDivByZeroNoCtx()
+	}
+	if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
+		return 0, moerr.NewOutOfRangeNoCtxf("BIGINT", "(%v DIV %v)", x, y)
+	}
+	a, p := float64ShortestDecimal(x)
+	b, q := float64ShortestDecimal(y)
+	// floor(a * 10^(p-q) / b) permits truncating the scaled numerator
+	// first, as b is a positive integer. Each coefficient is below 10^17,
+	// so a numerator that overflows Decimal128 cannot yield a BIGINT.
+	n, err := (Decimal128{B0_63: a}).ScaleTruncate(p - q)
+	if err != nil || n.B64_127 >= b {
+		return 0, moerr.NewOutOfRangeNoCtxf("BIGINT", "(%v DIV %v)", x, y)
+	}
+	magnitude, _ := bits.Div64(n.B64_127, n.B0_63, b)
+	negative := (x < 0) != (y < 0)
+	if magnitude > 1<<63 || (magnitude == 1<<63 && !negative) {
+		return 0, moerr.NewOutOfRangeNoCtxf("BIGINT", "(%v DIV %v)", x, y)
+	}
+	if negative {
+		return -int64(magnitude), nil
+	}
+	return int64(magnitude), nil
+}
+
 func Decimal128FromFloat64(x float64, width, scale int32) (y Decimal128, err error) {
 	if math.IsInf(x, 0) || math.IsNaN(x) {
 		return Decimal128{}, moerr.NewInvalidInputNoCtx("Can't convert Float64 To Decimal128, Float64 is Inf or NaN")

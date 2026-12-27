@@ -40,10 +40,7 @@ func TestFoldedHexBitFilterRemoteRoundTrip(t *testing.T) {
 	c, client := expressionProtocolTestCompile(t)
 	t.Cleanup(c.proc.Free)
 	client.version = defines.MORPCLatestVersion
-	column := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_bit), Width: 8},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "v"}},
-	}
+	column := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bit), Width: 8}, 0, 0, "v")
 	hex, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "hex", []*planpb.Expr{column})
 	require.NoError(t, err)
 	filter, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{
@@ -94,14 +91,8 @@ func TestDiagnosticFilterClassificationExcludesStorageCopy(t *testing.T) {
 	t.Cleanup(func() { proc.Free() })
 	warnings := &filterFoldWarningCounter{}
 	proc.WarningSink = warnings
-	column := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_float64)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "d"}},
-	}
-	source := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_text)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "12suffix"}}},
-	}
+	column := planpb.NewColExpr(planpb.Type{Id: int32(types.T_float64)}, 0, 0, "d")
+	source := planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_text)}, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "12suffix"}})
 	target := &planpb.Expr{
 		Typ:  planpb.Type{Id: int32(types.T_float64)},
 		Expr: &planpb.Expr_T{T: &planpb.TargetType{}},
@@ -242,10 +233,7 @@ func TestBuildFoldedFilterExprsRollsBackAndCanRetry(t *testing.T) {
 		params.Free(proc.Mp())
 	})
 	decimalType := types.New(types.T_decimal256, 65, 30)
-	column := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_decimal128), Width: 38, NotNullable: true},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "d"}},
-	}
+	column := planpb.NewColExpr(planpb.Type{Id: int32(types.T_decimal128), Width: 38, NotNullable: true}, 0, 0, "d")
 	zero := decimal128PlanLiteral(t, "0")
 	condition, err := plan2.BindFuncExprImplByPlanExpr(
 		context.Background(), ">", []*planpb.Expr{column, zero},
@@ -334,10 +322,7 @@ func TestPrepareFoldedFilterExprsRefreshesCachedParameter(t *testing.T) {
 		params.Free(proc.Mp())
 	})
 
-	column := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen, NotNullable: true},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "d"}},
-	}
+	column := planpb.NewColExpr(planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen, NotNullable: true}, 0, 0, "d")
 	param := &planpb.Expr{
 		Typ:  planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
@@ -383,15 +368,12 @@ func decimal128PlanLiteral(t *testing.T, value string) *planpb.Expr {
 	t.Helper()
 	decimal, _, err := types.Parse128(value)
 	require.NoError(t, err)
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_decimal128), Width: 38, NotNullable: true},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{
-				A: int64(decimal.B0_63),
-				B: int64(decimal.B64_127),
-			}},
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_decimal128), Width: 38, NotNullable: true}, &planpb.Literal{
+		Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{
+			A: int64(decimal.B0_63),
+			B: int64(decimal.B64_127),
 		}},
-	}
+	})
 }
 
 func assertFoldExecutorIDsInRange(t *testing.T, expr *planpb.Expr, executorCount int) {

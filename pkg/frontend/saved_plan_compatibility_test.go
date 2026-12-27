@@ -87,8 +87,7 @@ func TestSavedV428IndexPlanPrivilege(t *testing.T) {
 		grantSQL, err := getSqlForCheckRoleHasTableLevelPrivilegeWithObjType(ctx, objectTypeTable, int64(moAdminRoleID), PrivilegeTypeSelect, "tpch", "orders")
 		require.NoError(t, err)
 		for _, allow := range []bool{true, false} {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.beforeExec = func(sql string) {
 				if strings.HasPrefix(sql, "select ") {
 					if strings.Contains(sql, "mo_role_grant") {

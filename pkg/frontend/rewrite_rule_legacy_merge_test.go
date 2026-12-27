@@ -35,8 +35,7 @@ func TestRoleRuleMergeAfterAddingRuleToLegacyTarget(t *testing.T) {
 	t.Cleanup(ses.Close)
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)
 	t.Cleanup(stub.Reset)
 
@@ -119,8 +118,7 @@ func TestLoadRuleCacheLegacyTargetComparison(t *testing.T) {
 			t.Cleanup(ses.Close)
 			ses.sesSysVars.Set("lower_case_table_names", tc.mode)
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(stub.Reset)
 			bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{{20, false}})
@@ -157,8 +155,7 @@ func TestRewritePolicyRejectsInvalidLegacyRulesForOrdinaryStatements(t *testing.
 			t.Cleanup(ses.Close)
 			ses.sesSysVars.Set("lower_case_table_names", int64(1))
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(stub.Reset)
 			bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{{20, false}})

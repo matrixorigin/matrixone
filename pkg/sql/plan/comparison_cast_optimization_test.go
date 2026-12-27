@@ -54,7 +54,11 @@ func TestDecimalFloatComparisonUniqueValue(t *testing.T) {
 	converted, ok := floatingComparisonConstant(preciseCast)
 	require.True(t, ok)
 	require.Equal(t, uint64(0x3be1b578c96db19b), math.Float64bits(converted))
-	for _, expr := range []*Expr{nil, {Typ: makeSimplePlan2Type(types.T_float64), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}, GetColExpr(makeSimplePlan2Type(types.T_float64), 0, 0)} {
+	for _, expr := range []*Expr{
+		nil,
+		{Typ: makeSimplePlan2Type(types.T_float64), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
+		GetColExpr(makeSimplePlan2Type(types.T_float64), 0, 0),
+	} {
 		_, ok := floatingComparisonConstant(expr)
 		require.False(t, ok, "only a known non-NULL constant can prove narrowing")
 	}
@@ -170,25 +174,10 @@ func TestComparisonTypeCastOptimization(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create column expression
-			colExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(tt.colType)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			}
+			colExpr := GetColExpr(plan.Type{Id: int32(tt.colType)}, 0, 0)
 
 			// Create constant expression
-			constExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(tt.constType)},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-					},
-				},
-			}
+			constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(tt.constType)}, &plan.Literal{Isnull: false})
 
 			// Set constant value based on type
 			if tt.constValue != nil {
@@ -235,14 +224,8 @@ func TestComparisonTypeCastOptimization(t *testing.T) {
 
 func TestComparisonDoesNotNarrowWideDecimalExpressionToColumn(t *testing.T) {
 	ctx := context.Background()
-	wideExpr := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_decimal256), Width: 39, Scale: 0},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
-	columnExpr := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 0},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-	}
+	wideExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal256), Width: 39, Scale: 0}, &plan.Literal{Isnull: true})
+	columnExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 0}, 0, 0)
 
 	result, err := BindFuncExprImplByPlanExpr(ctx, ">", []*plan.Expr{wideExpr, columnExpr})
 	require.NoError(t, err)
@@ -291,19 +274,7 @@ func TestDecimalScaleCompatibilityInComparison(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create column expression with decimal128 type
-			colExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.colScale,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			}
+			colExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.colScale}, 0, 0)
 
 			// Create constant expression with decimal128 type
 			// All remaining test cases have shouldUseColType=true or constScale <= colScale
@@ -313,21 +284,12 @@ func TestDecimalScaleCompatibilityInComparison(t *testing.T) {
 				constValue *= 10
 			}
 
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
+			constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale}, &plan.Literal{
+				Isnull: false,
+				Value: &plan.Literal_Decimal128Val{
+					Decimal128Val: &plan.Decimal128{A: constValue, B: 0},
 				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{A: constValue, B: 0},
-						},
-					},
-				},
-			}
+			})
 
 			// Call BindFuncExprImplByPlanExpr
 			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})
@@ -419,43 +381,22 @@ func TestDecimalTrailingZerosOptimization(t *testing.T) {
 			t.Logf("Test: %s", tt.description)
 
 			// Create column expression
-			colExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.colScale,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			}
+			colExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.colScale}, 0, 0)
 
 			// Parse the constant value
 			dec, _, err := types.Parse128(tt.constValue)
 			require.NoError(t, err)
 
 			// Create constant expression
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{
-								A: int64(dec.B0_63),
-								B: int64(dec.B64_127),
-							},
-						},
+			constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale}, &plan.Literal{
+				Isnull: false,
+				Value: &plan.Literal_Decimal128Val{
+					Decimal128Val: &plan.Decimal128{
+						A: int64(dec.B0_63),
+						B: int64(dec.B64_127),
 					},
 				},
-			}
+			})
 
 			// Call BindFuncExprImplByPlanExpr
 			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})
@@ -528,52 +469,21 @@ func TestDecimalCastWrappedLiteralOptimization(t *testing.T) {
 			t.Logf("Test: %s", tt.description)
 
 			// Create column expression
-			colExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.colScale,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			}
+			colExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.colScale}, 0, 0)
 
 			// Create a Cast function wrapping a string literal (simulating real SQL parsing)
 			// This is how "price = 99.990000000" appears after parsing
-			innerLit := &plan.Expr{
-				Typ: plan.Type{
-					Id: int32(types.T_varchar),
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Sval{
-							Sval: tt.constValue,
-						},
-					},
-				},
-			}
+			innerLit := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_varchar)},
+				&plan.Literal{Isnull: false, Value: &plan.Literal_Sval{Sval: tt.constValue}},
+			)
 
 			// Wrap in Cast function
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							ObjName: "cast",
-						},
-						Args: []*plan.Expr{innerLit},
-					},
-				},
-			}
+			constExpr := plan.NewFunctionExpr(
+				plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale},
+				&plan.ObjectRef{ObjName: "cast"},
+				[]*plan.Expr{innerLit},
+			)
 
 			// Call BindFuncExprImplByPlanExpr
 			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})
@@ -652,19 +562,7 @@ func TestDecimalLiteralSmartTypeSelection(t *testing.T) {
 			t.Logf("Test: %s", tt.description)
 
 			// Create column expression
-			colExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(tt.colType),
-					Width: 18,
-					Scale: tt.colScale,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			}
+			colExpr := GetColExpr(plan.Type{Id: int32(tt.colType), Width: 18, Scale: tt.colScale}, 0, 0)
 
 			// Parse constant to get its natural type
 			dec, scale, err := types.Parse128(tt.constValue)
@@ -676,40 +574,22 @@ func TestDecimalLiteralSmartTypeSelection(t *testing.T) {
 
 			var constExpr *plan.Expr
 			if isDecimal64 {
-				constExpr = &plan.Expr{
-					Typ: plan.Type{
-						Id:    int32(types.T_decimal64),
-						Width: 18,
-						Scale: scale,
+				constExpr = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal64), Width: 18, Scale: scale}, &plan.Literal{
+					Isnull: false,
+					Value: &plan.Literal_Decimal64Val{
+						Decimal64Val: &plan.Decimal64{A: int64(dec.B0_63)},
 					},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{
-							Isnull: false,
-							Value: &plan.Literal_Decimal64Val{
-								Decimal64Val: &plan.Decimal64{A: int64(dec.B0_63)},
-							},
-						},
-					},
-				}
+				})
 			} else {
-				constExpr = &plan.Expr{
-					Typ: plan.Type{
-						Id:    int32(types.T_decimal128),
-						Width: 38,
-						Scale: scale,
-					},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{
-							Isnull: false,
-							Value: &plan.Literal_Decimal128Val{
-								Decimal128Val: &plan.Decimal128{
-									A: int64(dec.B0_63),
-									B: int64(dec.B64_127),
-								},
-							},
+				constExpr = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale}, &plan.Literal{
+					Isnull: false,
+					Value: &plan.Literal_Decimal128Val{
+						Decimal128Val: &plan.Decimal128{
+							A: int64(dec.B0_63),
+							B: int64(dec.B64_127),
 						},
 					},
-				}
+				})
 			}
 
 			// Verify the constant got the expected type
@@ -774,20 +654,10 @@ func TestDecimalEarlyFalseDetection(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create constant expression
 			val, _ := strconv.ParseInt(tt.constantValue, 10, 64)
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal64),
-					Scale: tt.constantScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal64Val{
-							Decimal64Val: &plan.Decimal64{A: val},
-						},
-					},
-				},
-			}
+			constExpr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_decimal64), Scale: tt.constantScale},
+				&plan.Literal{Isnull: false, Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: val}}},
+			)
 
 			constType := types.New(types.T_decimal64, 18, tt.constantScale)
 			result := isDecimalComparisonAlwaysFalseCore(constExpr, constType, tt.columnType.Scale)
@@ -803,10 +673,7 @@ func TestDecimalEarlyFalseDetection(t *testing.T) {
 func TestDecimalComparisonKeepsWideZeroSuffixAndCarriesProtocolMarker(t *testing.T) {
 	ctx := context.Background()
 	columnType := types.New(types.T_decimal128, 38, 0)
-	column := &plan.Expr{
-		Typ:  makePlan2Type(&columnType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "d"}},
-	}
+	column := plan.NewColExpr(makePlan2Type(&columnType), 0, 0, "d")
 	column.Typ.NotNullable = true
 
 	for _, operator := range []string{"=", "<>"} {
@@ -928,12 +795,9 @@ func TestDecimalSuffixCoercionRecordsProtocolDependency(t *testing.T) {
 			coefficient, scale, err := types.Parse128(tc.text)
 			require.NoError(t, err)
 			constantType := types.New(types.T_decimal128, 30, scale)
-			literal := &plan.Expr{
-				Typ: makePlan2Type(&constantType),
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Decimal128Val{
-					Decimal128Val: &plan.Decimal128{A: int64(coefficient.B0_63), B: int64(coefficient.B64_127)},
-				}}},
-			}
+			literal := plan.NewLiteralExpr(makePlan2Type(&constantType), &plan.Literal{Value: &plan.Literal_Decimal128Val{
+				Decimal128Val: &plan.Decimal128{A: int64(coefficient.B0_63), B: int64(coefficient.B64_127)},
+			}})
 			require.Equal(t, tc.wantSafe, checkNoNeedCast(context.Background(), constantType, types.New(types.T_decimal128, 30, 0), literal))
 			require.Equal(t, tc.wantMarker, literal.GetLit().DecimalLiteralRequiresV82,
 				"record the dependency at the coercion decision, even when coercion is rejected")
@@ -979,10 +843,7 @@ func TestDecimalComparisonLegacyRemainderFenceBoundaries(t *testing.T) {
 func TestDecimalComparisonNegativeDecimal128ZeroSuffixCarriesProtocolMarker(t *testing.T) {
 	ctx := context.Background()
 	columnType := types.New(types.T_decimal128, 30, 2)
-	column := &plan.Expr{
-		Typ:  makePlan2Type(&columnType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "d"}},
-	}
+	column := plan.NewColExpr(makePlan2Type(&columnType), 0, 0, "d")
 	column.Typ.NotNullable = true
 
 	casted, err := appendCastBeforeExpr(ctx, makePlan2StringConstExprWithType("-50.500000"), plan.Type{
@@ -1032,10 +893,7 @@ func TestDecimalComparisonNegativeDecimal128ZeroSuffixCarriesProtocolMarker(t *t
 func TestDecimalComparisonPreservesNullableColumnSemantics(t *testing.T) {
 	ctx := context.Background()
 	columnType := types.New(types.T_decimal128, 38, 0)
-	column := &plan.Expr{
-		Typ:  makePlan2Type(&columnType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "d"}},
-	}
+	column := plan.NewColExpr(makePlan2Type(&columnType), 0, 0, "d")
 	literalText := "12345678901234567890123456789012345678.1"
 
 	for _, operator := range []string{"=", "<>"} {
@@ -1059,10 +917,7 @@ func TestDecimalComparisonPreservesNullableColumnSemantics(t *testing.T) {
 func TestDecimalComparisonDoesNotNarrowExplicitCastWithDifferentSourceScale(t *testing.T) {
 	ctx := context.Background()
 	columnType := types.New(types.T_decimal128, 18, 1)
-	column := &plan.Expr{
-		Typ:  makePlan2Type(&columnType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "d"}},
-	}
+	column := plan.NewColExpr(makePlan2Type(&columnType), 0, 0, "d")
 	column.Typ.NotNullable = true
 
 	for _, operator := range []string{"=", "<>"} {
@@ -1087,10 +942,7 @@ func TestDecimalComparisonDoesNotNarrowExplicitCastWithDifferentSourceScale(t *t
 func TestDecimalComparisonFencesSmallExplicitCastSourceScaleMismatch(t *testing.T) {
 	ctx := context.Background()
 	columnType := types.New(types.T_decimal64, 10, 0)
-	column := &plan.Expr{
-		Typ:  makePlan2Type(&columnType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "d"}},
-	}
+	column := plan.NewColExpr(makePlan2Type(&columnType), 0, 0, "d")
 	column.Typ.NotNullable = true
 
 	for _, operator := range []string{"=", "<>", "<", "<=", ">", ">="} {
@@ -1129,84 +981,34 @@ func TestUnwrapCast(t *testing.T) {
 		expected string
 	}{
 		{
-			name: "Direct literal - no unwrap needed",
-			expr: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value:  &plan.Literal_I64Val{I64Val: 100},
-					},
-				},
-			},
+			name:     "Direct literal - no unwrap needed",
+			expr:     plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 100}}),
 			expected: "literal",
 		},
 		{
-			name: "Direct column - no unwrap needed",
-			expr: &plan.Expr{
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{Name: "price"},
-				},
-			},
+			name:     "Direct column - no unwrap needed",
+			expr:     plan.NewColExpr(plan.Type{}, 0, 0, "price"),
 			expected: "column",
 		},
 		{
 			name: "Cast(Literal) - should unwrap",
-			expr: &plan.Expr{
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "cast"},
-						Args: []*plan.Expr{
-							{
-								Expr: &plan.Expr_Lit{
-									Lit: &plan.Literal{
-										Isnull: false,
-										Value:  &plan.Literal_I64Val{I64Val: 100},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
+			expr: plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{
+				plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 100}}),
+			}),
 			expected: "literal",
 		},
 		{
 			name: "Cast(Column) - should unwrap",
-			expr: &plan.Expr{
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "cast"},
-						Args: []*plan.Expr{
-							{
-								Expr: &plan.Expr_Col{
-									Col: &plan.ColRef{Name: "price"},
-								},
-							},
-						},
-					},
-				},
-			},
+			expr: plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{
+				plan.NewColExpr(plan.Type{}, 0, 0, "price"),
+			}),
 			expected: "column",
 		},
 		{
 			name: "Non-cast function - no unwrap",
-			expr: &plan.Expr{
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "abs"},
-						Args: []*plan.Expr{
-							{
-								Expr: &plan.Expr_Lit{
-									Lit: &plan.Literal{
-										Isnull: false,
-										Value:  &plan.Literal_I64Val{I64Val: 100},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
+			expr: plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "abs"}, []*plan.Expr{
+				plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 100}}),
+			}),
 			expected: "function",
 		},
 		{
@@ -1264,35 +1066,17 @@ func TestEarlyFalseDetectionWithCast(t *testing.T) {
 			name: "Cast(Column) = Literal - always false",
 			setupExprs: func() (*plan.Expr, *plan.Expr) {
 				// Cast(price DECIMAL(10,2) AS DECIMAL(10,9))
-				colExpr := &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 9},
-					Expr: &plan.Expr_F{
-						F: &plan.Function{
-							Func: &plan.ObjectRef{ObjName: "cast"},
-							Args: []*plan.Expr{
-								{
-									Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-									Expr: &plan.Expr_Col{
-										Col: &plan.ColRef{Name: "price"},
-									},
-								},
-							},
-						},
-					},
-				}
+				colExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 9}, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{
+					plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "price"),
+				})
 
 				// Literal: 99.991234567
-				constExpr := &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 9},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{
-							Isnull: false,
-							Value: &plan.Literal_Decimal64Val{
-								Decimal64Val: &plan.Decimal64{A: 99991234567},
-							},
-						},
+				constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 9}, &plan.Literal{
+					Isnull: false,
+					Value: &plan.Literal_Decimal64Val{
+						Decimal64Val: &plan.Decimal64{A: 99991234567},
 					},
-				}
+				})
 
 				return colExpr, constExpr
 			},
@@ -1303,35 +1087,17 @@ func TestEarlyFalseDetectionWithCast(t *testing.T) {
 			name: "Cast(Column) = Literal with trailing zeros - not always false",
 			setupExprs: func() (*plan.Expr, *plan.Expr) {
 				// Cast(price DECIMAL(10,2) AS DECIMAL(10,9))
-				colExpr := &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 9},
-					Expr: &plan.Expr_F{
-						F: &plan.Function{
-							Func: &plan.ObjectRef{ObjName: "cast"},
-							Args: []*plan.Expr{
-								{
-									Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-									Expr: &plan.Expr_Col{
-										Col: &plan.ColRef{Name: "price"},
-									},
-								},
-							},
-						},
-					},
-				}
+				colExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 9}, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{
+					plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "price"),
+				})
 
 				// Literal: 99.990000000 (trailing zeros)
-				constExpr := &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 9},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{
-							Isnull: false,
-							Value: &plan.Literal_Decimal64Val{
-								Decimal64Val: &plan.Decimal64{A: 99990000000},
-							},
-						},
+				constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 9}, &plan.Literal{
+					Isnull: false,
+					Value: &plan.Literal_Decimal64Val{
+						Decimal64Val: &plan.Decimal64{A: 99990000000},
 					},
-				}
+				})
 
 				return colExpr, constExpr
 			},
@@ -1342,23 +1108,13 @@ func TestEarlyFalseDetectionWithCast(t *testing.T) {
 			name: "Non-decimal comparison - not always false",
 			setupExprs: func() (*plan.Expr, *plan.Expr) {
 				// Integer column
-				colExpr := &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{Name: "id"},
-					},
-				}
+				colExpr := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "id")
 
 				// Integer literal
-				constExpr := &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{
-							Isnull: false,
-							Value:  &plan.Literal_I64Val{I64Val: 100},
-						},
-					},
-				}
+				constExpr := plan.NewLiteralExpr(
+					plan.Type{Id: int32(types.T_int64)},
+					&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 100}},
+				)
 
 				return colExpr, constExpr
 			},
@@ -1421,39 +1177,14 @@ func TestDecimalNotEqualAlwaysTrue(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create column expression
-			colExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:          int32(types.T_decimal64),
-					Width:       10,
-					Scale:       tt.colScale,
-					NotNullable: true,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   "price",
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: tt.colScale, NotNullable: true}, 0, 0, "price")
 
 			// Create constant expression
 			val, _ := strconv.ParseInt(tt.constValue, 10, 64)
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal64),
-					Width: 18,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal64Val{
-							Decimal64Val: &plan.Decimal64{A: val},
-						},
-					},
-				},
-			}
+			constExpr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_decimal64), Width: 18, Scale: tt.constScale},
+				&plan.Literal{Isnull: false, Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: val}}},
+			)
 
 			// Call BindFuncExprImplByPlanExpr with "<>"
 			result, err := BindFuncExprImplByPlanExpr(ctx, "<>", []*plan.Expr{colExpr, constExpr})
@@ -1576,27 +1307,13 @@ func TestIntegerRangeCheckInComparison(t *testing.T) {
 				colTyp.Width = 8 // bit(8)
 			}
 
-			colExpr := &plan.Expr{
-				Typ: colTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   "col",
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(colTyp, 0, 0, "col")
 
 			// Create constant expression (int64)
-			constExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value:  &plan.Literal_I64Val{I64Val: tt.constValue},
-					},
-				},
-			}
+			constExpr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_int64)},
+				&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: tt.constValue}},
+			)
 
 			// Call BindFuncExprImplByPlanExpr
 			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})
@@ -1685,26 +1402,12 @@ func TestFloatPrecisionCheck(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			colExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(tt.colType)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   "col",
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(plan.Type{Id: int32(tt.colType)}, 0, 0, "col")
 
-			constExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value:  &plan.Literal_I64Val{I64Val: tt.constValue},
-					},
-				},
-			}
+			constExpr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_int64)},
+				&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: tt.constValue}},
+			)
 
 			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})
 			require.NoError(t, err)

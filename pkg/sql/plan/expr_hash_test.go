@@ -32,28 +32,15 @@ import (
 // schemas, or databases) must hash and compare as distinct; otherwise
 // applyDistributivity can factor them as a common subexpression.
 func TestExprStructuralHashDistinguishesObjectRef(t *testing.T) {
-	colExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 	litExpr := MakePlan2Int64ConstExprWithType(1)
 
 	mkFn := func(schema string, obj int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{
-						ObjName:    "foo",
-						SchemaName: schema,
-						Obj:        obj,
-					},
-					Args: []*planpb.Expr{DeepCopyExpr(colExpr), DeepCopyExpr(litExpr)},
-				},
-			},
-		}
+		return planpb.NewFunctionExpr(
+			planpb.Type{Id: int32(types.T_bool)},
+			&planpb.ObjectRef{ObjName: "foo", SchemaName: schema, Obj: obj},
+			[]*planpb.Expr{DeepCopyExpr(colExpr), DeepCopyExpr(litExpr)},
+		)
 	}
 
 	a := mkFn("db_a", 100)
@@ -144,46 +131,26 @@ func TestExprStructuralIdentityIncludesNegativeAuxID(t *testing.T) {
 }
 
 func int64Lit(v int64) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_int64)}, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}})
 }
 
 func uint64Lit(v uint64) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_uint64)},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_uint64)}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: v}})
 }
 
 func strLit(v string) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 64},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_varchar), Width: 64},
+		&planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}},
+	)
 }
 
 func boolLit(v bool) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_Bval{Bval: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.Literal{Value: &planpb.Literal_Bval{Bval: v}})
 }
 
 func nullLit() *planpb.Expr {
-	return &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_int64)}, &planpb.Literal{Isnull: true})
 }
 
 // TestExprStructuralHashLiteralVariants walks every literal variant the hash
@@ -230,12 +197,10 @@ func TestExprStructuralHashLiteralVariants(t *testing.T) {
 }
 
 func binStrLit(v string) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 64},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}, IsBin: true},
-		},
-	}
+	return planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_varchar), Width: 64},
+		&planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}, IsBin: true},
+	)
 }
 
 func TestExprStructuralHashDistinguishesIsBin(t *testing.T) {
@@ -272,11 +237,10 @@ func TestExprStructuralIdentityNormalizesTextFormOnlyInTextDomain(t *testing.T) 
 		{name: "binary domain", typ: types.T_varbinary.ToType(), equal: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			none := &planpb.Expr{Typ: planpb.Type{
-				Id: int32(test.typ.Oid), Charset: uint32(test.typ.Charset),
-			}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Sval{Sval: "same"},
-			}}}
+			none := planpb.NewLiteralExpr(
+				planpb.Type{Id: int32(test.typ.Oid), Charset: uint32(test.typ.Charset)},
+				&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "same"}},
+			)
 			text := DeepCopyExpr(none)
 			text.GetLit().LiteralForm = planpb.StringLiteralForm_STRING_LITERAL_TEXT
 
@@ -298,12 +262,10 @@ func TestExprStructuralHashIgnoresDiagnosticProvenance(t *testing.T) {
 	require.Equal(t, exprStructuralHash(literal), exprStructuralHash(serializedLiteral))
 	require.True(t, exprStructuralEqual(literal, serializedLiteral))
 
-	decimalLiteral := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_decimal64), Width: 8, Scale: 2},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 1234}},
-		}},
-	}
+	decimalLiteral := planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_decimal64), Width: 8, Scale: 2},
+		&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 1234}}},
+	)
 	serializedDecimal := DeepCopyExpr(decimalLiteral)
 	serializedDecimal.GetLit().IsSerialized = true
 	require.Equal(t, exprStructuralHash(decimalLiteral), exprStructuralHash(serializedDecimal),
@@ -345,12 +307,10 @@ func TestExprStructuralHashIgnoresDiagnosticProvenance(t *testing.T) {
 }
 
 func TestExprStructuralHashIncludesDecimalProtocolProvenance(t *testing.T) {
-	literal := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_decimal64), Width: 8, Scale: 2},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 125}},
-		}},
-	}
+	literal := planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_decimal64), Width: 8, Scale: 2},
+		&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 125}}},
+	)
 	markedLiteral := DeepCopyExpr(literal)
 	markedLiteral.GetLit().DecimalLiteralRequiresV82 = true
 	require.NotEqual(t, exprStructuralHash(literal), exprStructuralHash(markedLiteral))
@@ -380,22 +340,12 @@ func TestExprStructuralEqualNullAndTypeMismatch(t *testing.T) {
 	require.False(t, exprStructuralEqual(n1, int64Lit(0)),
 		"null literal must not equal a non-null literal of the same type")
 
-	col := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	col := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 	require.False(t, exprStructuralEqual(col, int64Lit(0)),
 		"column and literal must not compare equal")
 
 	// Same Col shape but different RelPos/ColPos must differ.
-	col2 := &planpb.Expr{
-		Typ: col.Typ,
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 1, ColPos: 0, Name: "a"},
-		},
-	}
+	col2 := planpb.NewColExpr(col.Typ, 1, 0, "a")
 	require.False(t, exprStructuralEqual(col, col2))
 	require.NotEqual(t, exprStructuralHash(col), exprStructuralHash(col2))
 
@@ -420,12 +370,7 @@ func TestExprStructuralEqualNullAndTypeMismatch(t *testing.T) {
 // TestExprStructuralFunctionAndList covers Expr_F arg recursion (differences
 // only in deep child nodes must propagate) and Expr_List ordering.
 func TestExprStructuralFunctionAndList(t *testing.T) {
-	col := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	col := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 	mkIn := func(values ...int64) *planpb.Expr {
 		vs := make([]*planpb.Expr, 0, len(values))
 		for _, v := range values {
@@ -435,15 +380,11 @@ func TestExprStructuralFunctionAndList(t *testing.T) {
 			Typ:  col.Typ,
 			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: vs}},
 		}
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "in"},
-					Args: []*planpb.Expr{DeepCopyExpr(col), list},
-				},
-			},
-		}
+		return planpb.NewFunctionExpr(
+			planpb.Type{Id: int32(types.T_bool)},
+			&planpb.ObjectRef{ObjName: "in"},
+			[]*planpb.Expr{DeepCopyExpr(col), list},
+		)
 	}
 	a := mkIn(1, 2, 3)
 	b := mkIn(1, 2, 4)
@@ -627,38 +568,21 @@ func TestObjectRefEqualNil(t *testing.T) {
 func TestApplyDistributivityIsBinNotFactored(t *testing.T) {
 	ctx := context.Background()
 
-	col := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	col := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 
 	mkEq := func(isBin bool) *planpb.Expr {
-		lit := &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_varchar), Width: 1},
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}, IsBin: isBin},
-			},
-		}
+		lit := planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_varchar), Width: 1},
+			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}, IsBin: isBin},
+		)
 		eq, _ := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
 			DeepCopyExpr(col), lit,
 		})
 		return eq
 	}
 
-	p := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 1, ColPos: 0, Name: "p"},
-		},
-	}
-	q := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 1, ColPos: 1, Name: "q"},
-		},
-	}
+	p := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 0, "p")
+	q := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 1, "q")
 
 	// (eq_binary AND p) OR (eq_text AND q)
 	left, _ := BindFuncExprImplByPlanExpr(ctx, "and", []*planpb.Expr{mkEq(true), p})
@@ -679,25 +603,15 @@ func TestApplyDistributivityIsBinNotFactored(t *testing.T) {
 func TestApplyDistributivityDoesNotFactorCrossDomainTextOverride(t *testing.T) {
 	ctx := context.Background()
 	varbinaryType := planpb.Type{Id: int32(types.T_varbinary), Charset: uint32(types.CharsetBinary)}
-	col := &planpb.Expr{Typ: varbinaryType, Expr: &planpb.Expr_Col{
-		Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-	}}
+	col := planpb.NewColExpr(varbinaryType, 0, 0, "a")
 	mkEq := func(form planpb.StringLiteralForm) *planpb.Expr {
-		return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{
-			F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "="}, Args: []*planpb.Expr{
-				DeepCopyExpr(col),
-				{Typ: varbinaryType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-					Value: &planpb.Literal_Sval{Sval: "same"}, LiteralForm: form,
-				}}},
-			}},
-		}}
+		return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+			DeepCopyExpr(col),
+			planpb.NewLiteralExpr(varbinaryType, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "same"}, LiteralForm: form}),
+		})
 	}
-	p := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_Col{
-		Col: &planpb.ColRef{RelPos: 1, ColPos: 0, Name: "p"},
-	}}
-	q := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_Col{
-		Col: &planpb.ColRef{RelPos: 1, ColPos: 1, Name: "q"},
-	}}
+	p := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 0, "p")
+	q := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 1, "q")
 	left, err := BindFuncExprImplByPlanExpr(ctx, "and", []*planpb.Expr{
 		mkEq(planpb.StringLiteralForm_STRING_LITERAL_TEXT), p,
 	})
@@ -719,14 +633,10 @@ func TestApplyDistributivityFindsJoinKeyBesideTernaryPredicate(t *testing.T) {
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	boolType := planpb.Type{Id: int32(types.T_bool)}
 	col := func(rel, pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: rel, ColPos: pos},
-		}}
+		return GetColExpr(intType, rel, pos)
 	}
 	lit := func(value int64) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}},
-		}}
+		return planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}})
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
@@ -756,9 +666,7 @@ func TestApplyDistributivityFactorsSafeSubsetOfCommonPredicates(t *testing.T) {
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	boolType := planpb.Type{Id: int32(types.T_bool)}
 	col := func(rel, pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: rel, ColPos: pos},
-		}}
+		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
@@ -767,10 +675,7 @@ func TestApplyDistributivityFactorsSafeSubsetOfCommonPredicates(t *testing.T) {
 	}
 
 	joinKey := bind("=", col(0, 0), col(1, 0))
-	fallible := &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: "fallible_test_predicate"},
-		Args: []*planpb.Expr{col(1, 1)},
-	}}}
+	fallible := planpb.NewFunctionExpr(boolType, &planpb.ObjectRef{ObjName: "fallible_test_predicate"}, []*planpb.Expr{col(1, 1)})
 	leftOnly := bind("=", col(0, 2), col(1, 2))
 	rightOnly := bind("=", col(0, 3), col(1, 3))
 	orExpr := bind("or",
@@ -795,9 +700,7 @@ func TestApplyDistributivityFactorsCommonWideningCharPredicate(t *testing.T) {
 	ctx := context.Background()
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	intCol := func(rel, pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: rel, ColPos: pos},
-		}}
+		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
@@ -811,9 +714,7 @@ func TestApplyDistributivityFactorsCommonWideningCharPredicate(t *testing.T) {
 		Width:   25,
 		Charset: uint32(types.CharsetUTF8),
 	}
-	shipInstructCol := &planpb.Expr{Typ: shipInstructType, Expr: &planpb.Expr_Col{
-		Col: &planpb.ColRef{RelPos: 1, ColPos: 1},
-	}}
+	shipInstructCol := GetColExpr(shipInstructType, 1, 1)
 	wideningCharLiteral := func(value string, target planpb.Type) *planpb.Expr {
 		literal, err := makePlan2CastExpr(
 			ctx, makePlan2StringConstExprWithType(value), target,
@@ -826,9 +727,7 @@ func TestApplyDistributivityFactorsCommonWideningCharPredicate(t *testing.T) {
 	shipModeType := planpb.Type{
 		Id: int32(types.T_char), Width: 10, Charset: uint32(types.CharsetUTF8),
 	}
-	shipModeCol := &planpb.Expr{Typ: shipModeType, Expr: &planpb.Expr_Col{
-		Col: &planpb.ColRef{RelPos: 1, ColPos: 2},
-	}}
+	shipModeCol := GetColExpr(shipModeType, 1, 2)
 	shipModes := &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_tuple)},
 		Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
@@ -862,14 +761,10 @@ func TestApplyDistributivityKeepsSingleTableDNFForKeyFolding(t *testing.T) {
 	ctx := context.Background()
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	col := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: pos},
-		}}
+		return GetColExpr(intType, 0, pos)
 	}
 	lit := func(value int64) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}},
-		}}
+		return planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}})
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
@@ -892,19 +787,14 @@ func TestApplyDistributivityDoesNotFactorFallibleCommonPredicate(t *testing.T) {
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	boolType := planpb.Type{Id: int32(types.T_bool)}
 	col := func(rel, pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: rel, ColPos: pos},
-		}}
+		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
 		require.NoError(t, err)
 		return expr
 	}
-	fallible := &planpb.Expr{Typ: intType, Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: "fallible_test_function"},
-		Args: []*planpb.Expr{col(1, 0)},
-	}}}
+	fallible := planpb.NewFunctionExpr(intType, &planpb.ObjectRef{ObjName: "fallible_test_function"}, []*planpb.Expr{col(1, 0)})
 	common := bind("=", fallible, col(0, 0))
 	orExpr := bind("or",
 		bind("and", DeepCopyExpr(common), bind("=", col(0, 1), col(1, 1))),
@@ -920,9 +810,7 @@ func TestApplyDistributivityRollbackUsesLegacyRelationGate(t *testing.T) {
 	ctx := context.Background()
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	col := func(rel, pos int32) *planpb.Expr {
-		return &planpb.Expr{Typ: intType, Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: rel, ColPos: pos},
-		}}
+		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)

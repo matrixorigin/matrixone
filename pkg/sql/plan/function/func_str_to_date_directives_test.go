@@ -137,7 +137,5 @@ func TestMoLogDateAcrossRows(t *testing.T) {
 	want := NewFunctionTestResult(types.T_date.ToType(), false,
 		[]types.Date{types.DateFromCalendar(2024, 2, 29), 0, 0, types.DateFromCalendar(2025, 1, 3)},
 		[]bool{false, true, true, false})
-	tc := NewFunctionTestCase(testutil.NewProcess(t), []FunctionTestInput{input}, want, builtInMoLogDate)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, testutil.NewProcess(t), builtInMoLogDate, want, input)
 }

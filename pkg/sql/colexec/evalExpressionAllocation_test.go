@@ -151,17 +151,9 @@ func TestAccountedExpressionTreeCoversNestedAndSelectedResults(t *testing.T) {
 	selection, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
 	require.NoError(t, err)
 	typ := types.T_varchar.ToType()
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(typ.Oid), Width: typ.Width},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width}, 0, 0, "")
 
-	literal := &plan.Expr{
-		Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "-"},
-		}},
-	}
+	literal := plan.NewLiteralExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "-"}})
 	expression := bindTestFunction(t, proc, "concat", bindTestFunction(t, proc, "lower", column), column, literal)
 	executor, err := NewExpressionExecutorWithAllocation(proc, expression, selection)
 	require.NoError(t, err)
@@ -237,12 +229,7 @@ func TestAccountedExpressionTreeCoversNestedAndSelectedResults(t *testing.T) {
 	// input deliberately retains a NULL beyond both the current four-row batch
 	// and the result's external bitmap capacity. The in-range NULL must still
 	// propagate without growing the result to the source's stale logical length.
-	equalLiteral := &plan.Expr{
-		Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "AA"},
-		}},
-	}
+	equalLiteral := plan.NewLiteralExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "AA"}})
 	equalExecutor, err := NewExpressionExecutorWithAllocation(
 		proc, bindTestFunction(t, proc, "=", column, equalLiteral), selection,
 	)
@@ -279,9 +266,7 @@ func TestAccountedExpressionTreeCoversNestedAndSelectedResults(t *testing.T) {
 		defer first.Free()
 		require.Positive(t, account.Snapshot().Used)
 	}()
-	invalid := &plan.Expr{Typ: typ.PlanType(), Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-		Value: &plan.Literal_Sval{Sval: "invalid source"}, StringSource: 257,
-	}}}
+	invalid := plan.NewLiteralExpr(typ.PlanType(), &plan.Literal{Value: &plan.Literal_Sval{Sval: "invalid source"}, StringSource: 257})
 	partial, err := NewExpressionExecutorWithAllocation(proc,
 		bindTestFunction(t, proc, "concat", literal, invalid), selection)
 	if partial != nil {
@@ -317,13 +302,10 @@ func TestAccountedFixedCrossDomainConstBroadcastUsesPhysicalMetadata(t *testing.
 	})
 	selection, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
 	require.NoError(t, err)
-	expression := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varbinary)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value:       &plan.Literal_Sval{Sval: "selected"},
-			LiteralForm: plan.StringLiteralForm_STRING_LITERAL_TEXT,
-		}},
-	}
+	expression := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varbinary)}, &plan.Literal{
+		Value:       &plan.Literal_Sval{Sval: "selected"},
+		LiteralForm: plan.StringLiteralForm_STRING_LITERAL_TEXT,
+	})
 	executor, err := NewExpressionExecutorWithAllocation(proc, expression, selection)
 	require.NoError(t, err)
 	t.Cleanup(func() {

@@ -372,9 +372,7 @@ func TestStRelationEmptySelectionAndConstants(t *testing.T) {
 		}
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
 			[]bool{true, false, false}, []bool{false, true, false})
-		fcTC := NewFunctionTestCase(proc, inputs, expect, StIntersects)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, info)
+		checkFunction(t, proc, StIntersects, expect, inputs...)
 	})
 	t.Run("const empty with malformed row keeps error", func(t *testing.T) {
 		// The constant EMPTY left operand must still decode/validate the
@@ -419,9 +417,7 @@ func TestStRelationEmptySelectionAndConstants(t *testing.T) {
 		}
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
 			[]bool{true, false, false}, []bool{false, true, true})
-		fcTC := NewFunctionTestCase(proc, inputs, expect, StDisjoint)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, info)
+		checkFunction(t, proc, StDisjoint, expect, inputs...)
 	})
 }
 
@@ -536,9 +532,7 @@ func TestStRelationLegacyTextInvalidOperand(t *testing.T) {
 			}
 			expect := NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{want}, []bool{wantNull})
-			fcTC := NewFunctionTestCase(proc, inputs, expect, fn)
-			s, info := fcTC.RunAndFree()
-			require.True(t, s, info)
+			checkFunction(t, proc, fn, expect, inputs...)
 		}
 		pair(StIntersects, g32("POINT(0 0)"), g32("POINT(0 0)"), true, false)
 		pair(StIntersects, g32("POINT(0 0)"), g32("POINT(1 1)"), false, false)

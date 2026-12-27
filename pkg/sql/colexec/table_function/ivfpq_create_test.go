@@ -139,14 +139,8 @@ func makeBatchIvfpqCreate(proc *process.Process) *batch.Batch {
 func makeConstInputExprsIvfpqCreate() []*plan.Expr {
 	tblcfg := `{"db":"db","src":"src","metadata":"__meta","index":"__index","index_capacity":100}`
 	return []*plan.Expr{
-		{
-			Typ:  plan.Type{Id: int32(types.T_varchar), Width: 512},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}}},
-		},
-		{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar), Width: 512}, &plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}}),
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 		plan2.MakePlan2Vecf32ConstExprWithType("[1,2,3,4]", 4),
 	}
 }
@@ -269,14 +263,8 @@ func TestIvfpqCreateIndexTableConfigFail(t *testing.T) {
 
 	makeArgs := func(tblcfg string, idTyp types.T, vecTyp types.T, vecDim int32) ([]*plan.Expr, *batch.Batch) {
 		args := []*plan.Expr{
-			{
-				Typ:  plan.Type{Id: int32(types.T_varchar), Width: 512},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}}},
-			},
-			{
-				Typ:  plan.Type{Id: int32(idTyp)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-			},
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar), Width: 512}, &plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}}),
+			plan.NewLiteralExpr(plan.Type{Id: int32(idTyp)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 			plan2.MakePlan2Vecf32ConstExprWithType("[1,2,3,4]", vecDim),
 		}
 		bat := batch.NewWithSize(3)
@@ -318,18 +306,9 @@ func TestIvfpqCreateIndexTableConfigFail(t *testing.T) {
 	{
 		tblcfg := goodTblcfg
 		args := []*plan.Expr{
-			{
-				Typ:  plan.Type{Id: int32(types.T_varchar), Width: 512},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}}},
-			},
-			{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-			},
-			{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-			},
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar), Width: 512}, &plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}}),
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 		}
 		bat := batch.NewWithSize(3)
 		bat.Vecs[0] = vector.NewVec(types.New(types.T_varchar, 128, 0), mpool.MustNewZero())

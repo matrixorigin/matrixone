@@ -56,14 +56,8 @@ func localRankSpec(
 	return &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_uint64)},
 		Expr: &plan.Expr_W{W: &plan.WindowSpec{
-			Name: name,
-			WindowFunc: &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_uint64)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: name},
-					Args: fnArgs,
-				}},
-			},
+			Name:        name,
+			WindowFunc:  plan.NewFunctionExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.ObjectRef{ObjName: name}, fnArgs),
 			OrderBy:     orderBy,
 			PartitionBy: partitionBy,
 		}},
@@ -82,17 +76,11 @@ func nullMarkedCount() *plan.Expr {
 // rawStringIntervalUnit builds the raw unit literal (MySQL-string, T_varchar)
 // that marks a raw (un-normalized) published width pair.
 func rawStringIntervalUnit(unit string) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: unit}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: unit}})
 }
 
 func rawStringIntervalCount(text string) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: text}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: text}})
 }
 
 // runLocalRankWindow runs the window operator over the supplied batches and
@@ -1642,11 +1630,10 @@ func TestLocalRankAdapterDistinguishesTypedWidths(t *testing.T) {
 
 	decBits, decErr := types.Decimal64FromFloat64(1.5, 10, 1)
 	require.NoError(t, decErr)
-	decSource := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 1},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(decBits)}}}},
-	}
+	decSource := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_decimal64), Scale: 1},
+		&plan.Literal{Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(decBits)}}},
+	)
 	textSource := rawStringIntervalCount("1.5")
 	unitDay := rawStringIntervalUnit("day")
 

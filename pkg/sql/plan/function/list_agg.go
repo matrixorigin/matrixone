@@ -56,10 +56,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				aggName: "count",
+				retType:    returnsInt64,
+				aggName:    "count",
 			},
 		},
 	},
@@ -83,10 +81,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				aggName: "count(*)",
+				retType:    returnsInt64,
+				aggName:    "count(*)",
 			},
 		},
 	},
@@ -257,10 +253,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				aggName: "json_arrayagg",
+				retType:    returnsJSON,
+				aggName:    "json_arrayagg",
 			},
 		},
 	},
@@ -296,10 +290,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				aggName: "json_objectagg",
+				retType:    returnsJSON,
+				aggName:    "json_objectagg",
 			},
 		},
 	},
@@ -322,10 +314,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_uint64.ToType()
-				},
-				aggName: "approx_count",
+				retType:    returnsUint64,
+				aggName:    "approx_count",
 			},
 		},
 	},
@@ -349,10 +339,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_uint64.ToType()
-				},
-				aggName: "approx_count_distinct",
+				retType:    returnsUint64,
+				aggName:    "approx_count_distinct",
 			},
 		},
 	},
@@ -711,9 +699,7 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varbinary.ToType()
-				},
+				retType:    returnsVarbinary,
 
 				isAgg:   true,
 				aggName: "bitmap_construct_agg",
@@ -734,9 +720,7 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varbinary.ToType()
-				},
+				retType:    returnsVarbinary,
 
 				isAgg:   true,
 				aggName: "bitmap_or_agg",
@@ -763,10 +747,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varbinary.ToType()
-				},
-				aggName: "hll_add_agg",
+				retType:    returnsVarbinary,
+				aggName:    "hll_add_agg",
 			},
 		},
 	},
@@ -784,10 +766,8 @@ var supportedAggInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isAgg:      true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varbinary.ToType()
-				},
-				aggName: "hll_merge_agg",
+				retType:    returnsVarbinary,
+				aggName:    "hll_merge_agg",
 			},
 		},
 	},

@@ -229,10 +229,7 @@ func TestImplicitGeneratedColFillExpr(t *testing.T) {
 // colRefForTest builds a row-local column reference like a generated-column
 // expression stores it.
 func colRefForTest(pos int32, typ plan.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ:  typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos}},
-	}
+	return GetColExpr(typ, 0, pos)
 }
 
 // TestCoalesceGeneratedColIgnoreFillRefsRewritesFillTargets pins the
@@ -264,10 +261,7 @@ func TestCoalesceGeneratedColIgnoreFillRefsRewritesFillTargets(t *testing.T) {
 		}
 	}
 	plusOf := func(args ...*plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ:  int64Typ,
-			Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{}, Args: args}},
-		}
+		return plan.NewFunctionExpr(int64Typ, &plan.ObjectRef{}, args)
 	}
 	t.Run("wrapped reference inside function arguments", func(t *testing.T) {
 		expr := plusOf(colRefForTest(0, int64Typ), makePlan2Int64ConstExprWithType(1))

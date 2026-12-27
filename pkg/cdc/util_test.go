@@ -42,8 +42,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 	"github.com/matrixorigin/mysql"
 )
+
+// Keep the scalar conversion fixtures on the same reader as live batches.
+func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []any, offset int) error {
+	return changebatch.ReadRow(ctx, &batch.Batch{Vecs: []*vector.Vector{vec}}, offset, row[i:i+1], nil)
+}
 
 var (
 	_ func(context.Context, client.TxnOperator, string) func()          = EnterRunSql
@@ -523,7 +529,8 @@ func Test_extractRowFromEveryVector(t *testing.T) {
 	bat.Vecs[2] = testutil.MakeInt32Vector([]int32{1, 2, 3}, nil, mp)
 
 	row := make([]any, 3)
-	err = extractRowFromEveryVector(context.Background(), bat, 0, row)
+	defer bat.Clean(mp)
+	err = changebatch.ReadRow(context.Background(), bat, 0, row, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []any{nil, int64(1), int32(1)}, row)
 }

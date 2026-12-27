@@ -19,7 +19,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -113,18 +112,9 @@ func TestRespStatusCreateDatabaseWritesCompatibilityOnlyAfterCreation(t *testing
 				seqLastValue:  new(string),
 				feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}},
 			}
-			ses.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			ses.SetTenantInfo(GetBackgroundTenant())
 
-			bh := &backgroundExecTest{}
-			bh.init()
-			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+			bh, bhStub := stubBackgroundExec()
 			defer bhStub.Reset()
 
 			writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}

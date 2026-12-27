@@ -376,10 +376,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			value := &planpb.Expr{
-				Typ:  planpb.Type{Id: int32(test.typ.Oid), Width: test.typ.Width, Scale: test.typ.Scale},
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-			}
+			value := GetColExpr(planpb.Type{Id: int32(test.typ.Oid), Width: test.typ.Width, Scale: test.typ.Scale}, 0, 0)
 			expr, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{
 				makePlan2StringConstExprWithType("x"),
 				makePlan2Int64ConstExprWithType(1),
@@ -392,10 +389,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 	}
 
 	t.Run("json uses unbounded text", func(t *testing.T) {
-		value := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_json)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-		}
+		value := GetColExpr(planpb.Type{Id: int32(types.T_json)}, 0, 0)
 		expr, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{
 			makePlan2StringConstExprWithType("x"),
 			makePlan2Int64ConstExprWithType(1),
@@ -596,10 +590,7 @@ func TestBuildControlFlowTemporalFSPMetadata(t *testing.T) {
 func TestBindControlFlowTemporalFSPMetadataProtocolFence(t *testing.T) {
 	ctx := context.Background()
 	condition := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return GetColExpr(planpb.Type{Id: int32(types.T_bool)}, 0, pos)
 	}
 	timestamp := func() *planpb.Expr {
 		expr := makePlan2TimestampConstExprWithType(0)

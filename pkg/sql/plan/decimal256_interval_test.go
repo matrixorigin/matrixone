@@ -195,13 +195,7 @@ func TestDecimal256IntervalUnarySignPreservesFractionalSeconds(t *testing.T) {
 func TestDecimal256IntervalUnaryMinusRejectsNegativeWindowBound(t *testing.T) {
 	proc := testutil.NewProc(t)
 	source := makeWideDecimalIntervalExpr(t, "0."+strings.Repeat("0", 38)+"1")
-	negative := &plan.Expr{
-		Typ: source.Typ,
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "unary_minus"},
-			Args: []*plan.Expr{source},
-		}},
-	}
+	negative := plan.NewFunctionExpr(source.Typ, &plan.ObjectRef{ObjName: "unary_minus"}, []*plan.Expr{source})
 
 	got, err := resetWindowIntervalExpr(context.Background(), proc,
 		makeIntervalExpr(negative, "SECOND"))
@@ -350,13 +344,11 @@ func TestDecimal256IntervalCoversDecimalCastCarriers(t *testing.T) {
 		}
 	}
 
-	invalid := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_decimal256), Width: 40, Scale: 2},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "cast"},
-			Args: []*plan.Expr{makeStringConst("not-a-decimal")},
-		}},
-	}
+	invalid := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_decimal256), Width: 40, Scale: 2},
+		&plan.ObjectRef{ObjName: "cast"},
+		[]*plan.Expr{makeStringConst("not-a-decimal")},
+	)
 	_, err := resetIntervalFunctionArgs(context.Background(), makeIntervalExpr(invalid, "SECOND"))
 	require.Error(t, err)
 
@@ -426,12 +418,10 @@ func TestDecimal256IntervalSourceLiteralForms(t *testing.T) {
 		{name: "positive half", text: "0.0000005", want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_decimal256), Scale: 7},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{Sval: tc.text},
-				}},
-			}
+			expr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_decimal256), Scale: 7},
+				&plan.Literal{Value: &plan.Literal_Sval{Sval: tc.text}},
+			)
 			value, negative, handled, err := normalizeDecimalIntervalValue(expr, types.Second)
 			require.NoError(t, err)
 			require.True(t, handled)
@@ -447,9 +437,7 @@ func TestDecimal256IntervalGuardsAndProtocolPaths(t *testing.T) {
 
 	for _, expr := range []*plan.Expr{
 		nil,
-		{Typ: plan.Type{Id: int32(types.T_decimal256)}, Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{Isnull: true},
-		}},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal256)}, &plan.Literal{Isnull: true}),
 		{Typ: plan.Type{Id: int32(types.T_decimal256)}, Expr: &plan.Expr_F{
 			F: &plan.Function{Func: &plan.ObjectRef{ObjName: "lower"}},
 		}},
@@ -459,16 +447,8 @@ func TestDecimal256IntervalGuardsAndProtocolPaths(t *testing.T) {
 		require.False(t, ok)
 	}
 
-	marked := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			DecimalLiteralRequiresV82: true,
-		}},
-	}
-	unmarked := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{}},
-	}
+	marked := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{DecimalLiteralRequiresV82: true})
+	unmarked := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{})
 	require.False(t, decimalIntervalRequiresProtocol(nil))
 	require.True(t, decimalIntervalRequiresProtocol(marked))
 	require.False(t, decimalIntervalRequiresProtocol(unmarked))

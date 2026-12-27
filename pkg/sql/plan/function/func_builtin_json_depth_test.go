@@ -77,12 +77,10 @@ func TestJsonDepthTextAndTypedJSON(t *testing.T) {
 
 	for _, typ := range []types.Type{types.T_varchar.ToType(), types.T_char.ToType(), types.T_text.ToType()} {
 		t.Run(typ.String(), func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(typ, texts, nil)},
+			checkFunction(t, proc, JsonDepth,
 				NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
-				JsonDepth)
-			succeed, info := fc.RunAndFree()
-			require.True(t, succeed, info)
+				NewFunctionTestInput(typ, texts, nil),
+			)
 		})
 	}
 
@@ -113,20 +111,13 @@ func TestJsonDepthRejectsMalformedTypeAndBinaryDomain(t *testing.T) {
 		NewFunctionTestInput(types.T_bool.ToType(), []bool{true}, nil),
 		NewFunctionTestInput(types.T_binary.ToType(), []string{`1`}, nil),
 	} {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{input},
-			NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
-			JsonDepth)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, JsonDepth, wantFunctionError(types.T_int64.ToType()), input)
 	}
 
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.NewWithCharset(types.T_varchar, 16, 0, types.CharsetBinary), []string{`1`}, nil)},
-		NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
-		JsonDepth)
-	succeed, info := fc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, JsonDepth,
+		wantFunctionError(types.T_int64.ToType()),
+		NewFunctionTestInput(types.NewWithCharset(types.T_varchar, 16, 0, types.CharsetBinary), []string{`1`}, nil),
+	)
 }
 
 func TestJsonDepthRejectsEmptyTypedPayloadWithoutPanic(t *testing.T) {

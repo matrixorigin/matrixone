@@ -154,11 +154,8 @@ func TestNewMergeTopScopeGroupsRemoteCrossTreeDependenciesByCN(t *testing.T) {
 
 			limitExpr := plan2.MakePlan2Uint64ConstExprWithType(20_000)
 			node := &plan.Node{
-				Limit: limitExpr,
-				OrderBy: []*plan.OrderBySpec{{Expr: &plan.Expr{
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-					Typ:  plan.Type{Id: int32(types.T_int64)},
-				}}},
+				Limit:   limitExpr,
+				OrderBy: []*plan.OrderBySpec{{Expr: plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")}},
 			}
 			result := c.compileTop(node, limitExpr, []*Scope{producer, owner})
 			require.Len(t, result, 1)
@@ -197,11 +194,8 @@ func TestNewMergeTopScopePreservesIndependentRemoteInputs(t *testing.T) {
 	}
 	limitExpr := plan2.MakePlan2Uint64ConstExprWithType(20_000)
 	node := &plan.Node{
-		Limit: limitExpr,
-		OrderBy: []*plan.OrderBySpec{{Expr: &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-		}}},
+		Limit:   limitExpr,
+		OrderBy: []*plan.OrderBySpec{{Expr: plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")}},
 	}
 
 	result := c.compileTop(node, limitExpr, inputs)

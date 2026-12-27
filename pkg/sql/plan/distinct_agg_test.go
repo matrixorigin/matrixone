@@ -44,13 +44,7 @@ func distinctAggTestExpr(
 	if distinct {
 		id = int64(uint64(id) | function.Distinct)
 	}
-	return &planpb.Expr{
-		Typ: resultType,
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: id},
-			Args: args,
-		}},
-	}
+	return planpb.NewFunctionExpr(resultType, &planpb.ObjectRef{Obj: id}, args)
 }
 
 func newDistinctAggTestBuilder(

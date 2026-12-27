@@ -55,13 +55,7 @@ func TestExplainSequenceFunctionAsGroupKey(t *testing.T) {
 			registered, err := function.GetFunctionByName(context.Background(), tc.name, tc.args)
 			require.NoError(t, err)
 
-			expr := &plan.Expr{
-				Typ: strType,
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: tc.name},
-					Args: tc.exprs,
-				}},
-			}
+			expr := plan.NewFunctionExpr(strType, &plan.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: tc.name}, tc.exprs)
 
 			var buf bytes.Buffer
 			require.NoError(t, describeExpr(context.Background(), expr, &ExplainOptions{}, &buf))

@@ -3419,8 +3419,6 @@ func createPrepareStmtInSession(
 		}
 	}
 
-	fixedIntegerParamPositions, hasPaginationParams, hasLagLeadParams :=
-		preparedFixedIntegerParamPositions(prepareControl.Plan)
 	numericMarkers, bitCountMarkers := plan2.PreparedPlanNumericMarkers(prepareControl.Plan)
 	prepareStmt := &PrepareStmt{
 		groupConcatMaxLenFloor:   groupConcatFloor,
@@ -3458,13 +3456,11 @@ func createPrepareStmtInSession(
 			prepareControl.Plan),
 		jsonMemberOfParamPositions: plan2.PreparedJSONMemberOfParamPositions(
 			prepareControl.Plan),
-		fixedIntegerParamPositions: fixedIntegerParamPositions,
-		hasPaginationParams:        hasPaginationParams,
-		hasLagLeadParams:           hasLagLeadParams,
-		getFromSendLongData:        make(map[int]struct{}),
-		schedulingSQLMode:          sqlMode,
-		storedSQLMode:              storedSQLMode,
+		getFromSendLongData: make(map[int]struct{}),
+		schedulingSQLMode:   sqlMode,
+		storedSQLMode:       storedSQLMode,
 	}
+	prepareStmt.refreshOffsetMetadata(prepareControl.Plan)
 	prepareStmt.refreshGenerateSeriesParamMetadata(prepareControl.Plan)
 	if execCtx.input != nil && execCtx.input.rewritePolicy != nil &&
 		execCtx.input.rewritePolicy.captured {

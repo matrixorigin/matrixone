@@ -400,6 +400,59 @@ func TestValidateNthValueArgsAllowsParamWithoutProcess(t *testing.T) {
 	require.Equal(t, int32(1), args[1].GetP().Pos)
 }
 
+func TestValidateNthValueArgsAllowsUserVariableWithoutProcess(t *testing.T) {
+	variable := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_int64)},
+		Expr: &plan.Expr_V{V: &plan.VarRef{Name: "n"}},
+	}
+	args := []*plan.Expr{makePlan2Int64ConstExprWithType(1), variable}
+
+	require.NoError(t, validateNthValueArgs(context.Background(), nil, args))
+	require.Same(t, variable, args[1])
+}
+
+func TestNthValueOffsetUsesCurrentUserVariableType(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		variable string
+		current  types.T
+	}{
+		{name: "integer prepare text execute", variable: "int_var", current: types.T_text},
+		{name: "text prepare integer execute", variable: "str_var", current: types.T_int64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			sql := "select ?,n_nationkey,nth_value(n_nationkey,@" + tc.variable + ") over " +
+				"(order by n_nationkey rows between unbounded preceding and unbounded following) from nation"
+			seed, err := runOneStmt(optimizer, t, "prepare seed from '"+sql+"'")
+			require.NoError(t, err)
+			prepared := seed.GetDcl().GetPrepare().GetPlan()
+			require.NotNil(t, prepared)
+
+			optimizer.ctxt.ResolveVariableTypeFunc = func(name string, _, _ bool) (Type, error) {
+				if strings.EqualFold(name, tc.variable) {
+					return makeSimplePlan2Type(tc.current), nil
+				}
+				return Type{}, nil
+			}
+			optimizer.CurrentContext().SetContext(
+				WithPreparedUserVariableBindings(context.Background(), prepared))
+			stmt, err := parsers.ParseOne(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			bound, err := BuildPreparedExecutionPlan(optimizer.CurrentContext(), stmt,
+				[]PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}},
+				[]any{&ParamValue{Value: int64(7), IsBinaryProtocol: true}})
+			require.NoError(t, err)
+			require.True(t, bound.ValueDependent)
+			spec := firstWindowSpec(t, bound.Plan)
+			offset := spec.WindowFunc.GetF().Args[1]
+			require.NotNil(t, offset.GetV())
+			require.Equal(t, int32(tc.current), offset.Typ.Id)
+		})
+	}
+}
+
 func TestBindSQLUDFUsesStoredParserMode(t *testing.T) {
 	binder := NewDefaultBinder(context.Background(), nil, nil, plan.Type{}, nil)
 
@@ -1433,9 +1486,7 @@ func TestReplaceSQLUdfArgMarkers(t *testing.T) {
 
 func TestCorrelateSQLUdfArgumentTraversesNestedExpressions(t *testing.T) {
 	column := func(relPos, colPos int32) *plan.Expr {
-		return &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: relPos, ColPos: colPos}},
-		}
+		return GetColExpr(plan.Type{}, relPos, colPos)
 	}
 
 	original := &plan.Expr{
@@ -1552,18 +1603,7 @@ func TestCombinePlanExprsBalancedHasLogarithmicDepth(t *testing.T) {
 
 	exprs := make([]*plan.Expr, leafCount)
 	for i := range exprs {
-		exprs[i] = &plan.Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: true,
-			},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: int32(i),
-				},
-			},
-		}
+		exprs[i] = GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, 0, int32(i))
 	}
 
 	combined, err := combinePlanExprsBalanced(context.Background(), "or", exprs)
@@ -1608,18 +1648,7 @@ func TestHandleTupleInBuildsBalancedTree(t *testing.T) {
 }
 
 func makeTupleInTestColumn(colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: colPos,
-			},
-		},
-	}
+	return GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 0, colPos)
 }
 
 func planExprDepthAndLeaves(expr *plan.Expr) (int, int) {
@@ -2299,15 +2328,7 @@ func TestBindFuncExprImplByPlanExpr_JsonValid(t *testing.T) {
 	})
 
 	t.Run("json_valid with json column ref", func(t *testing.T) {
-		arg := &plan.Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_json),
-				NotNullable: true,
-			},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{ColPos: 0, Name: "a"},
-			},
-		}
+		arg := plan.NewColExpr(plan.Type{Id: int32(types.T_json), NotNullable: true}, 0, 0, "a")
 		result, err := BindFuncExprImplByPlanExpr(ctx, "json_valid", []*plan.Expr{arg})
 		require.NoError(t, err)
 		require.NotNil(t, result)
@@ -2335,12 +2356,7 @@ func TestBindMemberOfOperator(t *testing.T) {
 }
 
 func TestBindFuncExprImplByPlanExpr_DatetimeTimestampComparisonRemainsCrossTyped(t *testing.T) {
-	datetimeColumn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0, Name: "request_at"},
-		},
-	}
+	datetimeColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
 	timestampValue, err := BindFuncExprImplByPlanExpr(context.Background(), "now", nil)
 	require.NoError(t, err)
 
@@ -2357,18 +2373,8 @@ func TestBindFuncExprImplByPlanExpr_DatetimeTimestampComparisonRemainsCrossTyped
 }
 
 func TestBindFuncExprImplByPlanExpr_NonConstantTemporalComparisonUsesCommonKeyType(t *testing.T) {
-	datetimeColumn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "d"},
-		},
-	}
-	timestampColumn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_timestamp), Scale: 3},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: "t"},
-		},
-	}
+	datetimeColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "d")
+	timestampColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_timestamp), Scale: 3}, 1, 0, "t")
 
 	comparison, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{
 		datetimeColumn,
@@ -2428,12 +2434,7 @@ func TestBindFuncExprImplByPlanExpr_JsonComparisonWithDynamicParam(t *testing.T)
 	ctx := context.Background()
 
 	makeJsonExpr := func() *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_json)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{ColPos: 0, Name: "j"},
-			},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_json)}, 0, 0, "j")
 	}
 	makeParamExpr := func(pos int32) *plan.Expr {
 		return &plan.Expr{

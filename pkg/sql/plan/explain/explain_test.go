@@ -108,10 +108,7 @@ func TestAssertConditionExplainLabel(t *testing.T) {
 
 func TestPartitionTopNExplain(t *testing.T) {
 	column := func(pos int32) *plan2.Expr {
-		return &plan2.Expr{
-			Typ:  plan2.Type{Id: int32(types.T_int64)},
-			Expr: &plan2.Expr_Col{Col: &plan2.ColRef{RelPos: 0, ColPos: pos, Name: fmt.Sprintf("c%d", pos)}},
-		}
+		return plan2.NewColExpr(plan2.Type{Id: int32(types.T_int64)}, 0, pos, fmt.Sprintf("c%d", pos))
 	}
 	node := &plan2.Node{
 		NodeType: plan2.Node_PARTITION,
@@ -895,12 +892,7 @@ func TestPositionFunctionExplain(t *testing.T) {
 	options := NewExplainDefaultOptions()
 
 	literal := func(s string) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_varchar)},
-			Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
-				Value: &plan2.Literal_Sval{Sval: s},
-			}},
-		}
+		return plan2.NewLiteralExpr(plan2.Type{Id: int32(types.T_varchar)}, &plan2.Literal{Value: &plan2.Literal_Sval{Sval: s}})
 	}
 	badExpr := func() *plan2.Expr {
 		return &plan2.Expr{
@@ -911,16 +903,11 @@ func TestPositionFunctionExplain(t *testing.T) {
 		}
 	}
 	positionExpr := func(args ...*plan2.Expr) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_int64)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{
-					Obj:     function.EncodeOverloadID(function.POSITION, 0),
-					ObjName: "position",
-				},
-				Args: args,
-			}},
-		}
+		return plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_int64)},
+			&plan2.ObjectRef{Obj: function.EncodeOverloadID(function.POSITION, 0), ObjName: "position"},
+			args,
+		)
 	}
 
 	tests := []struct {
@@ -970,12 +957,7 @@ func TestLikeWithEscapeExplain(t *testing.T) {
 	ctx := context.Background()
 	options := NewExplainDefaultOptions()
 	literal := func(s string) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_varchar)},
-			Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
-				Value: &plan2.Literal_Sval{Sval: s},
-			}},
-		}
+		return plan2.NewLiteralExpr(plan2.Type{Id: int32(types.T_varchar)}, &plan2.Literal{Value: &plan2.Literal_Sval{Sval: s}})
 	}
 	operator := func(name string) *plan2.Expr {
 		registered, err := function.GetFunctionByName(ctx, name, []types.Type{
@@ -986,26 +968,22 @@ func TestLikeWithEscapeExplain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve %s: %v", name, err)
 		}
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_bool)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: name},
-				Args: []*plan2.Expr{literal("a_b"), literal("a!_b"), literal("!")},
-			}},
-		}
+		return plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_bool)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: name},
+			[]*plan2.Expr{literal("a_b"), literal("a!_b"), literal("!")},
+		)
 	}
 	not := func(arg *plan2.Expr) *plan2.Expr {
 		registered, err := function.GetFunctionByName(ctx, "not", []types.Type{types.T_bool.ToType()})
 		if err != nil {
 			t.Fatalf("resolve not: %v", err)
 		}
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_bool)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "not"},
-				Args: []*plan2.Expr{arg},
-			}},
-		}
+		return plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_bool)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "not"},
+			[]*plan2.Expr{arg},
+		)
 	}
 
 	tests := []struct {
@@ -1067,14 +1045,8 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 					Obj:     test.id,
 				},
 				Args: []*plan2.Expr{
-					{
-						Typ:  plan2.Type{Id: int32(types.T_varchar)},
-						Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.v"}},
-					},
-					{
-						Typ:  plan2.Type{Id: int32(types.T_int64)},
-						Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.k"}},
-					},
+					plan2.NewColExpr(plan2.Type{Id: int32(types.T_varchar)}, 0, 0, "tw.v"),
+					plan2.NewColExpr(plan2.Type{Id: int32(types.T_int64)}, 0, 0, "tw.k"),
 				},
 				AggConfig: &plan2.AggregateConfig{Kind: &plan2.AggregateConfig_GroupConcat{
 					GroupConcat: &plan2.GroupConcatConfig{
@@ -1139,10 +1111,7 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 
 func TestExplainOrderedPercentile(t *testing.T) {
 	ctx := context.Background()
-	value := &plan2.Expr{
-		Typ:  plan2.Type{Id: int32(types.T_int64)},
-		Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.v"}},
-	}
+	value := plan2.NewColExpr(plan2.Type{Id: int32(types.T_int64)}, 0, 0, "tw.v")
 	percentile := plan.MakePlan2Float64ConstExprWithType(0.95)
 
 	for _, tc := range []struct {
@@ -1187,15 +1156,11 @@ func TestExplainOrderedPercentile(t *testing.T) {
 		registered, err := function.GetFunctionByName(ctx, "approx_percentile",
 			[]types.Type{types.T_int64.ToType(), types.T_float64.ToType()})
 		require.NoError(t, err)
-		expr := &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_float64)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{
-					Obj: registered.GetEncodedOverloadID(), ObjName: "approx_percentile",
-				},
-				Args: []*plan2.Expr{value, percentile},
-			}},
-		}
+		expr := plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_float64)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "approx_percentile"},
+			[]*plan2.Expr{value, percentile},
+		)
 		buf := bytes.NewBuffer(nil)
 		require.NoError(t, describeExpr(ctx, expr, &ExplainOptions{}, buf))
 		require.Equal(t, "approx_percentile(tw.v, 0.95)", buf.String())

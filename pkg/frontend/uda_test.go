@@ -59,8 +59,7 @@ func TestUdaDependents(t *testing.T) {
 	series := `{"definition_schema_version":1,"stype":[{"oid":23},{"oid":23}],"columns":[{"oid":23}],` +
 		`"initfunc":{"db":"d","name":"sinit","arg_types":["bigint","bigint"]},` +
 		`"nextfunc":{"db":"d","name":"snext","arg_types":["bigint","bigint"]}}`
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[udaDependentsSQL] = udaDependentsResult([][]interface{}{
 		{"d", "agg", step, "aggregate"},
 		{"d", "mov", moving, "aggregate"},

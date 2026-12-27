@@ -797,10 +797,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 				return
 			}
 			componentProbeExprs[i] = probeComponents[slot]
-			serialArg := &plan.Expr{
-				Typ:  buildExprs[slot].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: int32(slot)}},
-			}
+			serialArg := GetColExpr(buildExprs[slot].Typ, -1, int32(slot))
 			if makeTypeByPlan2Expr(serialArg) != makeTypeByPlan2Expr(componentProbeExprs[i]) {
 				var err error
 				serialArg, err = appendCastBeforeExpr(builder.GetContext(), serialArg, componentProbeExprs[i].Typ)
@@ -968,15 +965,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		if !builder.rightSingleLocalDeliveryIsSafe(node, rightChild, inLimit) {
 			return
 		}
-		buildExpr := &plan.Expr{
-			Typ: buildExprs[0].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: -1,
-					ColPos: int32(buildSlot),
-				},
-			},
-		}
+		buildExpr := GetColExpr(buildExprs[0].Typ, -1, int32(buildSlot))
 		rfTag := builder.genNewMsgTag()
 		probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(
 			rfTag, false, inLimit, probeExprs[0], buildExpr, notOnPk)

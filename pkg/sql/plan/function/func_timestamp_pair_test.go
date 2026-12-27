@@ -411,9 +411,10 @@ func TestUnaryTimestampDatetimeResults(t *testing.T) {
 			fn, err := GetFunctionByName(proc.Ctx, "timestamp", []types.Type{tc.input.typ})
 			require.NoError(t, err)
 			require.Equal(t, types.New(types.T_datetime, tc.fsp, tc.fsp), fn.GetReturnType())
-			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.input}, NewFunctionTestResult(fn.GetReturnType(), false, []types.Datetime{tc.want}, nil), timestampAsDatetime)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, timestampAsDatetime,
+				NewFunctionTestResult(fn.GetReturnType(), false, []types.Datetime{tc.want}, nil),
+				tc.input,
+			)
 		})
 	}
 	for _, offset := range []int{0, 8} {
@@ -422,8 +423,9 @@ func TestUnaryTimestampDatetimeResults(t *testing.T) {
 		value, err := types.ParseTimestamp(time.UTC, "2024-02-29 12:34:56.123", 3)
 		require.NoError(t, err)
 		wanted := types.DatetimeFromClock(2024, 2, 29, uint8(12+offset), 34, 56, 123000)
-		c := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{value}, nil)}, NewFunctionTestResult(types.New(types.T_datetime, 3, 3), false, []types.Datetime{wanted}, nil), timestampAsDatetime)
-		ok, info := c.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, timestampAsDatetime,
+			NewFunctionTestResult(types.New(types.T_datetime, 3, 3), false, []types.Datetime{wanted}, nil),
+			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{value}, nil),
+		)
 	}
 }

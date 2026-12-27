@@ -599,16 +599,10 @@ func TestConditionMatcherPairConditionSuspendResume(t *testing.T) {
 func TestConditionMatcherAllJoinTypesSemantics(t *testing.T) {
 	int32Type := types.T_int32.ToType()
 	boolLit := func(val bool) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: val}}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: val}})
 	}
 	boolNullLit := func() *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Isnull: true})
 	}
 	nullableEqCond := func(t testing.TB) *plan.Expr {
 		return loopJoinIssuePredicate(t, "=", []types.Type{int32Type, int32Type},
