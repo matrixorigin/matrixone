@@ -15672,7 +15672,7 @@ func TestDateStringInterval(t *testing.T) {
 				NewFunctionTestConstInput(tc.typ.ToType(), []string{tc.input}, nil),
 				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.diff}, nil),
 				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(tc.unit)}, nil),
-			}, NewFunctionTestResult(tc.typ.ToType(), false, []string{tc.want}, []bool{tc.null}), executeLogicOfOverload(op.newOp()))
+			}, NewFunctionTestResult(tc.typ.ToType(), false, []string{tc.want}, []bool{tc.null}), op.testEval(t))
 			defer c.Free()
 			ok, info := c.Run()
 			require.True(t, ok, info)

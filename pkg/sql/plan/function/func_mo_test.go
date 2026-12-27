@@ -49,7 +49,7 @@ func TestCastIndexToValueDisplaysEnumErrorMemberAsEmptyString(t *testing.T) {
 func TestEnumDisplayToIndexReleasedDomains(t *testing.T) {
 	registered, err := GetFunctionById(t.Context(), EncodeOverloadID(568, 0))
 	require.NoError(t, err)
-	eval := registered.newOp()
+	eval := registered.testEval(t)
 	varchar := types.T_varchar.ToType()
 	int64Type := types.T_int64.ToType()
 	enumType := types.T_enum.ToType()
@@ -91,7 +91,7 @@ func TestEnumDisplayToIndexReleasedDomains(t *testing.T) {
 		}
 		assignment, err := GetFunctionById(t.Context(), EncodeOverloadID(306, 1))
 		require.NoError(t, err)
-		check = NewFunctionTestCase(testutil.NewProcess(t), inputs, NewFunctionTestResult(enumType, false, expected, nil), assignment.newOp())
+		check = NewFunctionTestCase(testutil.NewProcess(t), inputs, NewFunctionTestResult(enumType, false, expected, nil), assignment.testEval(t))
 		ok, info = check.RunAndFree()
 		require.True(t, ok, info)
 	})
@@ -127,7 +127,7 @@ func TestTaggedEnumOverloads(t *testing.T) {
 		f, err := GetFunctionById(t.Context(), EncodeOverloadID(fid, 1))
 		require.NoError(t, err)
 		inputs := []FunctionTestInput{NewFunctionTestInput(varchar, domains, nil), value, tags}
-		check := NewFunctionTestCase(proc, inputs, want, f.newOp())
+		check := NewFunctionTestCase(proc, inputs, want, f.testEval(t))
 		ok, info := check.RunAndFree()
 		require.True(t, ok, info)
 	}
@@ -561,7 +561,7 @@ func BenchmarkTaggedEnumBatch(b *testing.B) {
 				require.NoError(b, err)
 				c := NewFunctionTestCase(testutil.NewProcess(b), []FunctionTestInput{
 					domain.input(text, payloads, nil), kernel.value, domain.input(types.T_int64.ToType(), tags, nil),
-				}, NewFunctionTestResult(kernel.result, false, nil, nil), fn.newOp())
+				}, NewFunctionTestResult(kernel.result, false, nil, nil), fn.testEval(b))
 				defer c.Free()
 				b.ReportAllocs()
 				for b.Loop() {

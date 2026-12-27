@@ -589,7 +589,7 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 			overloadId: oid,
 			args:       []types.T{t},
 			retType:    func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-			newOp:      func() executeLogicOfOverload { return fn },
+			eval:       fn,
 		}
 	}
 	return FuncNew{
@@ -613,7 +613,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_float64},
 				retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:      func() executeLogicOfOverload { return formatBytes },
+				eval:       formatBytes,
 			},
 		},
 	},
@@ -627,7 +627,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_float64},
 				retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:      func() executeLogicOfOverload { return formatPicoTime },
+				eval:       formatPicoTime,
 			},
 		},
 	},
@@ -649,9 +649,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiString
-				},
+				eval: AsciiString,
 			},
 			{
 				overloadId: 1,
@@ -659,9 +657,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiString
-				},
+				eval: AsciiString,
 			},
 			{
 				overloadId: 2,
@@ -669,9 +665,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiString
-				},
+				eval: AsciiString,
 			},
 			{
 				overloadId: 3,
@@ -679,9 +673,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiInt[int8]
-				},
+				eval: AsciiInt[int8],
 			},
 			{
 				overloadId: 4,
@@ -689,9 +681,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiInt[int16]
-				},
+				eval: AsciiInt[int16],
 			},
 			{
 				overloadId: 5,
@@ -699,9 +689,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiInt[int32]
-				},
+				eval: AsciiInt[int32],
 			},
 			{
 				overloadId: 6,
@@ -709,9 +697,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiInt[int64]
-				},
+				eval: AsciiInt[int64],
 			},
 			{
 				overloadId: 7,
@@ -719,9 +705,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiUint[uint8]
-				},
+				eval: AsciiUint[uint8],
 			},
 			{
 				overloadId: 8,
@@ -729,9 +713,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiUint[uint16]
-				},
+				eval: AsciiUint[uint16],
 			},
 			{
 				overloadId: 9,
@@ -739,9 +721,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiUint[uint32]
-				},
+				eval: AsciiUint[uint32],
 			},
 			{
 				overloadId: 10,
@@ -749,9 +729,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AsciiUint[uint64]
-				},
+				eval: AsciiUint[uint64],
 			},
 		},
 	},
@@ -770,9 +748,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_binary.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BinaryLegacy
-				},
+				eval: BinaryLegacy,
 			},
 			{
 				overloadId: 1,
@@ -780,9 +756,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binaryStringResultType(declaredStringByteBound(parameters[0]))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Binary
-				},
+				eval: Binary,
 			},
 		},
 	},
@@ -801,9 +775,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Ord
-				},
+				eval: Ord,
 			},
 			{
 				overloadId: 1,
@@ -811,9 +783,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Ord
-				},
+				eval: Ord,
 			},
 			{
 				overloadId: 2,
@@ -821,9 +791,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Ord
-				},
+				eval: Ord,
 			},
 		},
 	},
@@ -842,9 +810,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitLengthFunc
-				},
+				eval: BitLengthFunc,
 			},
 		},
 	},
@@ -860,9 +826,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    concatReturnType,
-				newOp: func() executeLogicOfOverload {
-					return builtInConcat
-				},
+				eval:       builtInConcat,
 			},
 		},
 	},
@@ -880,9 +844,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binaryStringResultType(stringResultBound{bytes: uint64(len(parameters)) * 4})
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInChar
-				},
+				eval: builtInChar,
 			},
 		},
 	},
@@ -899,9 +861,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{},
 				retType:    concatWsReturnType,
-				newOp: func() executeLogicOfOverload {
-					return ConcatWs
-				},
+				eval:       ConcatWs,
 			},
 		},
 	},
@@ -921,9 +881,7 @@ var supportedStringBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         convertReturnType,
-				newOp: func() executeLogicOfOverload {
-					return builtInConvertUsingCharset
-				},
+				eval:            builtInConvertUsingCharset,
 			},
 		},
 	},
@@ -942,9 +900,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Empty
-				},
+				eval: Empty,
 			},
 		},
 	},
@@ -963,9 +919,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return EndsWith
-				},
+				eval: EndsWith,
 			},
 		},
 	},
@@ -984,9 +938,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyExtract
-				},
+				eval: legacyExtract,
 			},
 			{
 				overloadId: 1,
@@ -994,9 +946,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyExtractFromDate
-				},
+				eval: legacyExtractFromDate,
 			},
 			{
 				overloadId: 2,
@@ -1004,9 +954,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyExtract
-				},
+				eval: legacyExtract,
 			},
 			{
 				overloadId: 3,
@@ -1014,9 +962,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyExtract
-				},
+				eval: legacyExtract,
 			},
 			{
 				overloadId: 4,
@@ -1024,9 +970,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyExtract
-				},
+				eval: legacyExtract,
 			},
 			{
 				overloadId: 5,
@@ -1034,9 +978,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ExtractFromDatetime
-				},
+				eval: ExtractFromDatetime,
 			},
 			{
 				overloadId: 6,
@@ -1044,9 +986,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ExtractFromDate
-				},
+				eval: ExtractFromDate,
 			},
 			{
 				overloadId: 7,
@@ -1054,9 +994,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ExtractFromTime
-				},
+				eval: ExtractFromTime,
 			},
 			{
 				overloadId: 8,
@@ -1064,9 +1002,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ExtractFromVarchar
-				},
+				eval: ExtractFromVarchar,
 			},
 			{
 				overloadId: 9,
@@ -1074,9 +1010,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ExtractFromTimestamp
-				},
+				eval: ExtractFromTimestamp,
 			},
 		},
 	},
@@ -1095,16 +1029,12 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return selectedStringReturnType(parameters, 1)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Elt
-				},
+				eval: Elt,
 			},
 			{
 				overloadId: 1,
 				retType:    jsonStringConsumerReturnType,
-				newOp: func() executeLogicOfOverload {
-					return Elt
-				},
+				eval:       Elt,
 			},
 		},
 	},
@@ -1123,9 +1053,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return makeSetReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return MakeSet
-				},
+				eval: MakeSet,
 			},
 		},
 	},
@@ -1144,9 +1072,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return exportSetReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return ExportSet
-				},
+				eval: ExportSet,
 			},
 		},
 	},
@@ -1165,9 +1091,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldString
-				},
+				eval: FieldString,
 			},
 			{
 				overloadId: 1,
@@ -1175,9 +1099,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[int8]
-				},
+				eval: FieldNumber[int8],
 			},
 			{
 				overloadId: 2,
@@ -1185,9 +1107,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[int16]
-				},
+				eval: FieldNumber[int16],
 			},
 			{
 				overloadId: 3,
@@ -1195,9 +1115,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[int32]
-				},
+				eval: FieldNumber[int32],
 			},
 			{
 				overloadId: 4,
@@ -1205,9 +1123,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[int64]
-				},
+				eval: FieldNumber[int64],
 			},
 			{
 				overloadId: 5,
@@ -1215,9 +1131,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[uint8]
-				},
+				eval: FieldNumber[uint8],
 			},
 			{
 				overloadId: 6,
@@ -1225,9 +1139,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[uint16]
-				},
+				eval: FieldNumber[uint16],
 			},
 			{
 				overloadId: 7,
@@ -1235,9 +1147,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[uint32]
-				},
+				eval: FieldNumber[uint32],
 			},
 			{
 				overloadId: 8,
@@ -1245,9 +1155,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[uint64]
-				},
+				eval: FieldNumber[uint64],
 			},
 			{
 				overloadId: 9,
@@ -1255,9 +1163,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[float32]
-				},
+				eval: FieldNumber[float32],
 			},
 			{
 				overloadId: 10,
@@ -1265,9 +1171,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldNumber[float64]
-				},
+				eval: FieldNumber[float64],
 			},
 			{
 				overloadId: 11,
@@ -1275,9 +1179,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldDecimal128
-				},
+				eval: FieldDecimal128,
 			},
 			{
 				overloadId: 12,
@@ -1285,9 +1187,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldDecimal256
-				},
+				eval: FieldDecimal256,
 			},
 			{
 				overloadId: 13,
@@ -1295,9 +1195,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FieldInteger
-				},
+				eval: FieldInteger,
 			},
 		},
 	},
@@ -1320,9 +1218,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FindInSet
-				},
+				eval: FindInSet,
 			},
 			{
 				overloadId: 1,
@@ -1334,9 +1230,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FindInSet
-				},
+				eval: FindInSet,
 			},
 		},
 	},
@@ -1357,9 +1251,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith2Args
-				},
+				eval: FormatWith2Args,
 			},
 			{
 				overloadId:           1,
@@ -1368,22 +1260,20 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith3Args
-				},
+				eval: FormatWith3Args,
 			},
 			{
 				overloadId: FormatIntegerPrecisionOverload,
 				args:       []types.T{types.T_varchar, types.T_int64},
 				retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:      func() executeLogicOfOverload { return formatIntegerPrecision },
+				eval:       formatIntegerPrecision,
 			},
 			{
 				overloadId:           FormatIntegerPrecisionLocaleOverload,
 				rowScopedDiagnostics: true,
 				args:                 []types.T{types.T_varchar, types.T_int64, types.T_varchar},
 				retType:              func([]types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:                func() executeLogicOfOverload { return formatIntegerPrecision },
+				eval:                 formatIntegerPrecision,
 			},
 		},
 	},
@@ -1401,41 +1291,33 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return greatestFn
-				},
+				eval: greatestFn,
 			},
 			{
 				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return greatestTemporalFn
-				},
+				eval: greatestTemporalFn,
 			},
 			{
 				overloadId: 2,
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return greatestJSONTemporalFn
-				},
+				eval: greatestJSONTemporalFn,
 			},
 			{
 				overloadId: 3,
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return greatestYearNumericFn
-				},
+				eval: greatestYearNumericFn,
 			},
 			{
 				overloadId: LeastGreatestCollationOverload,
 				retType:    leastGreatestReturnType,
-				newOp:      func() executeLogicOfOverload { return greatestCollatedFn },
+				eval:       greatestCollatedFn,
 			},
 		},
 	},
@@ -1464,8 +1346,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().iLikeFn
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().iLikeFn}
 				},
 			},
 			{
@@ -1473,8 +1355,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().iLikeFn
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().iLikeFn}
 				},
 			},
 		},
@@ -1494,9 +1376,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Instr
-				},
+				eval: Instr,
 			},
 		},
 	},
@@ -1514,8 +1394,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonExtract().jsonExtract
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonExtract().jsonExtract}
 				},
 			},
 		},
@@ -1534,8 +1414,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonExtract().jsonExtractString
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonExtract().jsonExtractString}
 				},
 			},
 		},
@@ -1554,8 +1434,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonExtract().jsonExtractFloat64
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonExtract().jsonExtractFloat64}
 				},
 			},
 		},
@@ -1573,9 +1453,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar},
 				retType:    jsonQuoteReturnType,
-				newOp: func() executeLogicOfOverload {
-					return JsonQuote
-				},
+				eval:       JsonQuote,
 			},
 		},
 	},
@@ -1592,33 +1470,25 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_json},
 				retType:    jsonUnquoteReturnType,
-				newOp: func() executeLogicOfOverload {
-					return JsonUnquote
-				},
+				eval:       JsonUnquote,
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar},
 				retType:    jsonUnquoteReturnType,
-				newOp: func() executeLogicOfOverload {
-					return JsonUnquote
-				},
+				eval:       JsonUnquote,
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_char},
 				retType:    jsonUnquoteReturnType,
-				newOp: func() executeLogicOfOverload {
-					return JsonUnquote
-				},
+				eval:       JsonUnquote,
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_text},
 				retType:    jsonUnquoteReturnType,
-				newOp: func() executeLogicOfOverload {
-					return JsonUnquote
-				},
+				eval:       JsonUnquote,
 			},
 		},
 	},
@@ -1639,8 +1509,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonRow().jsonRow
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonRow().jsonRow}
 				},
 			},
 		},
@@ -1667,8 +1537,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonArray().jsonArray
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonArray().jsonArray}
 				},
 			},
 		},
@@ -1697,8 +1567,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonObject().jsonObject
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonObject().jsonObject}
 				},
 			},
 		},
@@ -1726,8 +1596,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonType().jsonTypeLegacy
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonType().jsonTypeLegacy}
 				},
 			},
 			{
@@ -1735,8 +1605,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonType().jsonType
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonType().jsonType}
 				},
 			},
 		},
@@ -1756,9 +1626,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonValid
-				},
+				eval: JsonValid,
 			},
 			{
 				overloadId: 1,
@@ -1766,9 +1634,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonValid
-				},
+				eval: JsonValid,
 			},
 			{
 				overloadId: 2,
@@ -1776,9 +1642,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonValid
-				},
+				eval: JsonValid,
 			},
 			{
 				overloadId: 3,
@@ -1786,9 +1650,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonValid
-				},
+				eval: JsonValid,
 			},
 		},
 	},
@@ -1807,9 +1669,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonLength
-				},
+				eval: JsonLength,
 			},
 			{
 				overloadId: 1,
@@ -1817,9 +1677,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonLength
-				},
+				eval: JsonLength,
 			},
 			{
 				overloadId: 2,
@@ -1827,9 +1685,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonLength
-				},
+				eval: JsonLength,
 			},
 			{
 				overloadId: 3,
@@ -1837,9 +1693,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonLength
-				},
+				eval: JsonLength,
 			},
 		},
 	},
@@ -1858,9 +1712,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonStorageSize
-				},
+				eval: JsonStorageSize,
 			},
 			{
 				overloadId: 1,
@@ -1868,9 +1720,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonStorageSize
-				},
+				eval: JsonStorageSize,
 			},
 		},
 	},
@@ -1889,9 +1739,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonStorageFree
-				},
+				eval: JsonStorageFree,
 			},
 			{
 				overloadId: 1,
@@ -1899,9 +1747,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonStorageFree
-				},
+				eval: JsonStorageFree,
 			},
 		},
 	},
@@ -1921,9 +1767,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonAggToDouble
-				},
+				eval: JsonAggToDouble,
 			},
 		},
 	},
@@ -1942,9 +1786,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonKeys
-				},
+				eval: JsonKeys,
 			},
 			{
 				overloadId: 1,
@@ -1952,9 +1794,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonKeys
-				},
+				eval: JsonKeys,
 			},
 			{
 				overloadId: 2,
@@ -1962,9 +1802,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonKeys
-				},
+				eval: JsonKeys,
 			},
 			{
 				overloadId: 3,
@@ -1972,9 +1810,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonKeys
-				},
+				eval: JsonKeys,
 			},
 		},
 	},
@@ -1993,9 +1829,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonPretty
-				},
+				eval: JsonPretty,
 			},
 			{
 				overloadId: 1,
@@ -2003,9 +1837,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonPretty
-				},
+				eval: JsonPretty,
 			},
 		},
 	},
@@ -2024,9 +1856,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValid
-				},
+				eval: JsonSchemaValid,
 			},
 			{
 				overloadId: 1,
@@ -2034,9 +1864,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValid
-				},
+				eval: JsonSchemaValid,
 			},
 			{
 				overloadId: 2,
@@ -2044,9 +1872,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValid
-				},
+				eval: JsonSchemaValid,
 			},
 			{
 				overloadId: 3,
@@ -2054,9 +1880,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValid
-				},
+				eval: JsonSchemaValid,
 			},
 		},
 	},
@@ -2075,9 +1899,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValidationReport
-				},
+				eval: JsonSchemaValidationReport,
 			},
 			{
 				overloadId: 1,
@@ -2085,9 +1907,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValidationReport
-				},
+				eval: JsonSchemaValidationReport,
 			},
 			{
 				overloadId: 2,
@@ -2095,9 +1915,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValidationReport
-				},
+				eval: JsonSchemaValidationReport,
 			},
 			{
 				overloadId: 3,
@@ -2105,9 +1923,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonSchemaValidationReport
-				},
+				eval: JsonSchemaValidationReport,
 			},
 		},
 	},
@@ -2126,9 +1942,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonValue
-				},
+				eval: JsonValue,
 			},
 			{
 				overloadId: 1,
@@ -2136,9 +1950,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonValue
-				},
+				eval: JsonValue,
 			},
 		},
 	},
@@ -2156,8 +1968,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonContains().jsonContains
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonContains().jsonContains}
 				},
 			},
 		},
@@ -2176,9 +1988,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return jsonOverlaps
-				},
+				eval: jsonOverlaps,
 			},
 		},
 	},
@@ -2196,9 +2006,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return jsonMemberOf
-				},
+				eval: jsonMemberOf,
 			},
 		},
 	},
@@ -2216,8 +2024,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonContainsPath().jsonContainsPath
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonContainsPath().jsonContainsPath}
 				},
 			},
 		},
@@ -2240,9 +2048,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_time, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 1,
@@ -2254,9 +2060,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_time, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 2,
@@ -2268,9 +2072,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 3,
@@ -2282,9 +2084,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 4,
@@ -2296,9 +2096,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, scale, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 5,
@@ -2310,9 +2108,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, scale, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 6,
@@ -2320,9 +2116,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyAddTimeString
-				},
+				eval: legacyAddTimeString,
 			},
 			{
 				overloadId: 7,
@@ -2330,9 +2124,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyAddTimeString
-				},
+				eval: legacyAddTimeString,
 			},
 			{
 				overloadId: 8,
@@ -2340,9 +2132,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacyAddTimeString
-				},
+				eval: legacyAddTimeString,
 			},
 			{
 				overloadId: 9,
@@ -2350,9 +2140,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 10,
@@ -2360,9 +2148,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 			{
 				overloadId: 11,
@@ -2370,9 +2156,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddTime
-				},
+				eval: AddTime,
 			},
 		},
 	},
@@ -2395,9 +2179,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_time, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 1,
@@ -2409,9 +2191,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_time, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 2,
@@ -2423,9 +2203,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 3,
@@ -2437,9 +2215,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, 0, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 4,
@@ -2451,9 +2227,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, scale, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 5,
@@ -2465,9 +2239,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return types.New(types.T_datetime, scale, scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 6,
@@ -2475,9 +2247,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacySubTimeString
-				},
+				eval: legacySubTimeString,
 			},
 			{
 				overloadId: 7,
@@ -2485,9 +2255,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacySubTimeString
-				},
+				eval: legacySubTimeString,
 			},
 			{
 				overloadId: 8,
@@ -2495,9 +2263,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacySubTimeString
-				},
+				eval: legacySubTimeString,
 			},
 			{
 				overloadId: 9,
@@ -2505,9 +2271,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacySubTimeString
-				},
+				eval: legacySubTimeString,
 			},
 			{
 				overloadId: 10,
@@ -2515,9 +2279,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_datetime, 0, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return legacySubTimeString
-				},
+				eval: legacySubTimeString,
 			},
 			{
 				overloadId: 11,
@@ -2525,9 +2287,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 12,
@@ -2535,9 +2295,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 13,
@@ -2545,9 +2303,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 14,
@@ -2555,9 +2311,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 			{
 				overloadId: 15,
@@ -2565,9 +2319,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_varchar, 29, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubTime
-				},
+				eval: SubTime,
 			},
 		},
 	},
@@ -2587,9 +2339,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 1,
@@ -2597,9 +2347,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 2,
@@ -2607,9 +2355,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 3,
@@ -2617,9 +2363,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 4,
@@ -2627,9 +2371,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 5,
@@ -2637,9 +2379,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 6,
@@ -2647,9 +2387,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 7,
@@ -2657,9 +2395,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 8,
@@ -2667,9 +2403,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 9,
@@ -2677,9 +2411,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 10,
@@ -2687,9 +2419,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 11,
@@ -2697,9 +2427,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				overloadId: 12,
@@ -2707,9 +2435,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 			{
 				// Conv dispatches the first vector at execution time for an
@@ -2720,9 +2446,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return convReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Conv
-				},
+				eval: Conv,
 			},
 		},
 	},
@@ -2740,8 +2464,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJq().jq
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJq().jq}
 				},
 			},
 		},
@@ -2760,8 +2484,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJq().tryJq
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJq().tryJq}
 				},
 			},
 		},
@@ -2781,9 +2505,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					op := newOpBuiltInWasm()
-					return op.wasm, op.Reset, op.Close, nil
+					return Execution{Eval: op.wasm, Reset: op.Reset, Free: op.Close}
 				},
 			},
 		},
@@ -2803,9 +2527,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					op := newOpBuiltInWasm()
-					return op.tryWasm, op.Reset, op.Close, nil
+					return Execution{Eval: op.tryWasm, Reset: op.Reset, Free: op.Close}
 				},
 			},
 		},
@@ -2829,9 +2553,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					op := newOpOnnxRun()
-					return op.onnxRun, op.Reset, op.Close, nil
+					return Execution{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
 				},
 			},
 			{
@@ -2842,9 +2566,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					op := newOpOnnxRun()
-					return op.onnxRun, op.Reset, op.Close, nil
+					return Execution{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
 				},
 			},
 		},
@@ -2863,8 +2587,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInStarlark().starlark
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInStarlark().starlark}
 				},
 			},
 		},
@@ -2883,8 +2607,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInStarlark().tryStarlark
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInStarlark().tryStarlark}
 				},
 			},
 		},
@@ -2906,9 +2630,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					op := newOpScriptUdfAlias(udf.LanguageStarlark)
-					return op.eval, nil, op.free, nil
+					return Execution{Eval: op.eval, Free: op.free}
 				},
 				newMultiOp: func() executeMultiLogicOfOverload {
 					return newOpScriptUdfAlias(udf.LanguageStarlark).evalMulti
@@ -2930,9 +2654,9 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					op := newOpScriptUdfAlias(udf.LanguageJq)
-					return op.eval, nil, op.free, nil
+					return Execution{Eval: op.eval, Free: op.free}
 				},
 				newMultiOp: func() executeMultiLogicOfOverload {
 					return newOpScriptUdfAlias(udf.LanguageJq).evalMulti
@@ -2958,10 +2682,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_any.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error {
-						return moerr.NewInternalErrorNoCtx("a native function call has no routine")
-					}
+				eval: func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error {
+					return moerr.NewInternalErrorNoCtx("a native function call has no routine")
 				},
 			},
 		},
@@ -2980,8 +2702,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInLlmFunction().llmChat
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInLlmFunction().llmChat}
 				},
 			},
 		},
@@ -3000,8 +2722,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInLlmFunction().llmEmbedding
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInLlmFunction().llmEmbedding}
 				},
 			},
 		},
@@ -3020,8 +2742,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonSet().buildJsonSet
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonSet().buildJsonSet}
 				},
 			},
 		},
@@ -3040,8 +2762,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonSet().buildJsonInsert
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonSet().buildJsonInsert}
 				},
 			},
 		},
@@ -3061,8 +2783,8 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_json.ToType()
 
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonSet().buildJsonReplace
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonSet().buildJsonReplace}
 				},
 			},
 		},
@@ -3081,8 +2803,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonSet().buildJsonArrayAppend
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonSet().buildJsonArrayAppend}
 				},
 			},
 		},
@@ -3101,8 +2823,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonSet().buildJsonArrayInsert
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonSet().buildJsonArrayInsert}
 				},
 			},
 		},
@@ -3121,8 +2843,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonRemove().buildJsonRemove
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonRemove().buildJsonRemove}
 				},
 			},
 		},
@@ -3141,8 +2863,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonMerge().buildJsonMergePatch
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonMerge().buildJsonMergePatch}
 				},
 			},
 		},
@@ -3161,8 +2883,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInJsonMerge().buildJsonMergePreserve
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInJsonMerge().buildJsonMergePreserve}
 				},
 			},
 		},
@@ -3181,9 +2903,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return jsonLength
-				},
+				eval: jsonLength,
 			},
 		},
 	},
@@ -3201,9 +2921,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return JsonDepth
-				},
+				eval: JsonDepth,
 			},
 		},
 	},
@@ -3221,41 +2939,33 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return leastFn
-				},
+				eval: leastFn,
 			},
 			{
 				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return leastTemporalFn
-				},
+				eval: leastTemporalFn,
 			},
 			{
 				overloadId: 2,
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return leastJSONTemporalFn
-				},
+				eval: leastJSONTemporalFn,
 			},
 			{
 				overloadId: 3,
 				retType: func(parameters []types.Type) types.Type {
 					return leastGreatestReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return leastYearNumericFn
-				},
+				eval: leastYearNumericFn,
 			},
 			{
 				overloadId: LeastGreatestCollationOverload,
 				retType:    leastGreatestReturnType,
-				newOp:      func() executeLogicOfOverload { return leastCollatedFn },
+				eval:       leastCollatedFn,
 			},
 		},
 	},
@@ -3275,9 +2985,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Left
-				},
+				eval: Left,
 			},
 			{
 				overloadId: 1,
@@ -3285,9 +2993,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_char)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Left
-				},
+				eval: Left,
 			},
 		},
 	},
@@ -3307,9 +3013,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Right
-				},
+				eval: Right,
 			},
 			{
 				overloadId: 1,
@@ -3317,9 +3021,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_char)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Right
-				},
+				eval: Right,
 			},
 		},
 	},
@@ -3338,9 +3040,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Length
-				},
+				eval: Length,
 			},
 			{
 				overloadId: 1,
@@ -3348,9 +3048,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Length
-				},
+				eval: Length,
 			},
 			{
 				overloadId: 2,
@@ -3358,9 +3056,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Length
-				},
+				eval: Length,
 			},
 			{
 				overloadId: 3,
@@ -3368,9 +3064,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Length
-				},
+				eval: Length,
 			},
 			{
 				// BIT(M) counts its fixed-width binary string form:
@@ -3380,9 +3074,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthBit
-				},
+				eval: LengthBit,
 			},
 		},
 	},
@@ -3401,9 +3093,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthUTF8
-				},
+				eval: LengthUTF8,
 			},
 			{
 				overloadId: 1,
@@ -3411,9 +3101,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthUTF8
-				},
+				eval: LengthUTF8,
 			},
 			{
 				overloadId: 2,
@@ -3421,9 +3109,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthUTF8
-				},
+				eval: LengthUTF8,
 			},
 			{
 				overloadId: 3,
@@ -3431,9 +3117,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthBinary
-				},
+				eval: LengthBinary,
 			},
 			{
 				overloadId: 4,
@@ -3441,9 +3125,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthBinary
-				},
+				eval: LengthBinary,
 			},
 			{
 				overloadId: 5,
@@ -3451,9 +3133,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthBinary
-				},
+				eval: LengthBinary,
 			},
 			{
 				// BIT(M) counts its fixed-width binary string form:
@@ -3464,9 +3144,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LengthBit
-				},
+				eval: LengthBit,
 			},
 		},
 	},
@@ -3486,9 +3164,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return expandingStringReturnType(parameters, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLpad
-				},
+				eval: builtInLpad,
 			},
 			{
 				overloadId: 1,
@@ -3496,9 +3172,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLpad
-				},
+				eval: builtInLpad,
 			},
 			{
 				overloadId: 2,
@@ -3506,9 +3180,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLpad
-				},
+				eval: builtInLpad,
 			},
 		},
 	},
@@ -3527,9 +3199,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Ltrim
-				},
+				eval: Ltrim,
 			},
 			{
 				overloadId: 0,
@@ -3537,9 +3207,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameter []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Ltrim
-				},
+				eval: Ltrim,
 			},
 		},
 	},
@@ -3559,8 +3227,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInNotRegMatch
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInNotRegMatch}
 				},
 			},
 		},
@@ -3580,9 +3248,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return replacementStringReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Replace
-				},
+				eval: Replace,
 			},
 		},
 	},
@@ -3602,9 +3268,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return insertStringReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Insert
-				},
+				eval: Insert,
 			},
 			{
 				overloadId: 1,
@@ -3612,9 +3276,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return insertStringReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Insert
-				},
+				eval: Insert,
 			},
 		},
 	},
@@ -3634,8 +3296,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegMatch
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegMatch}
 				},
 			},
 		},
@@ -3657,8 +3319,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpInstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
@@ -3667,8 +3329,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpInstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
@@ -3677,8 +3339,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpInstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
@@ -3687,8 +3349,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpInstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 			{
@@ -3697,8 +3359,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpInstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpInstr}
 				},
 			},
 		},
@@ -3719,8 +3381,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpLike
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpLike}
 				},
 			},
 			{
@@ -3729,8 +3391,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpLike
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpLike}
 				},
 			},
 		},
@@ -3752,8 +3414,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpReplace
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 			{
@@ -3762,8 +3424,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpReplace
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 			{
@@ -3772,8 +3434,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpReplace
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 			{
@@ -3782,8 +3444,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpReplaceReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpReplace
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
 			},
 		},
@@ -3805,8 +3467,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpSubstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 
@@ -3816,8 +3478,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpSubstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 
@@ -3827,8 +3489,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpSubstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 			{
@@ -3837,8 +3499,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return regexpSubstrReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().builtInRegexpSubstr
+				newOp: func() Execution {
+					return Execution{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
 			},
 		},
@@ -3859,9 +3521,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return expandingStringReturnType(parameters, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInRepeat
-				},
+				eval: builtInRepeat,
 			},
 		},
 	},
@@ -3880,9 +3540,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Reverse
-				},
+				eval: Reverse,
 			},
 			{
 				overloadId: 1,
@@ -3890,9 +3548,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Reverse
-				},
+				eval: Reverse,
 			},
 			{
 				overloadId: 2,
@@ -3900,9 +3556,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameter []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Reverse
-				},
+				eval: Reverse,
 			},
 		},
 	},
@@ -3922,9 +3576,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return expandingStringReturnType(parameters, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInRpad
-				},
+				eval: builtInRpad,
 			},
 			{
 				overloadId: 1,
@@ -3932,9 +3584,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInRpad
-				},
+				eval: builtInRpad,
 			},
 			{
 				overloadId: 2,
@@ -3942,9 +3592,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInRpad
-				},
+				eval: builtInRpad,
 			},
 		},
 	},
@@ -3963,9 +3611,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Rtrim
-				},
+				eval: Rtrim,
 			},
 			{
 				overloadId: 0,
@@ -3973,9 +3619,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameter []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Rtrim
-				},
+				eval: Rtrim,
 			},
 		},
 	},
@@ -3996,9 +3640,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					opSerial := newOpSerial()
-					return opSerial.BuiltInSerial, opSerial.Reset, opSerial.Close, opSerial.RetainedBytes
+					return Execution{Eval: opSerial.BuiltInSerial, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -4020,9 +3664,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					opSerial := newOpSerial()
-					return opSerial.BuiltInSerialFull, opSerial.Reset, opSerial.Close, opSerial.RetainedBytes
+					return Execution{Eval: opSerial.BuiltInSerialFull, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -4045,9 +3689,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					opSerial := newOpSerial()
-					return opSerial.BuiltInPhysicalSerial, opSerial.Reset, opSerial.Close, opSerial.RetainedBytes
+					return Execution{Eval: opSerial.BuiltInPhysicalSerial, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -4068,9 +3712,9 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    serializedTupleReturnType,
-				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+				newOp: func() Execution {
 					opSerial := newOpSerial()
-					return opSerial.BuiltInPhysicalSerialFull, opSerial.Reset, opSerial.Close, opSerial.RetainedBytes
+					return Execution{Eval: opSerial.BuiltInPhysicalSerialFull, Reset: opSerial.Reset, Free: opSerial.Close, Retained: opSerial.RetainedBytes}
 				},
 			},
 		},
@@ -4088,9 +3732,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_char},
 				retType:    physicalCollationKeyReturnType,
-				newOp: func() executeLogicOfOverload {
-					return BuiltInPhysicalCollationKey
-				},
+				eval:       BuiltInPhysicalCollationKey,
 			},
 		},
 	},
@@ -4120,9 +3762,7 @@ var supportedStringBuiltIns = []FuncNew{
 					}
 					return result
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSerialExtract
-				},
+				eval: builtInSerialExtract,
 			},
 		},
 	},
@@ -4143,9 +3783,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_text, types.MaxLongTextLen, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SpaceNumber[uint64]
-				},
+				eval: SpaceNumber[uint64],
 			},
 			{
 				overloadId: 1,
@@ -4153,9 +3791,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_text, types.MaxLongTextLen, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SpaceNumber[int64]
-				},
+				eval: SpaceNumber[int64],
 			},
 			{
 				overloadId: 2,
@@ -4163,9 +3799,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_text, types.MaxLongTextLen, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SpaceDecimal64
-				},
+				eval: SpaceDecimal64,
 			},
 			{
 				overloadId: 3,
@@ -4173,9 +3807,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_text, types.MaxLongTextLen, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SpaceDecimal128
-				},
+				eval: SpaceDecimal128,
 			},
 			{
 				overloadId: 4,
@@ -4183,9 +3815,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_text, types.MaxLongTextLen, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SpaceDecimal256
-				},
+				eval: SpaceDecimal256,
 			},
 		},
 	},
@@ -4205,9 +3835,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SplitPart
-				},
+				eval: SplitPart,
 			},
 		},
 	},
@@ -4226,9 +3854,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StartsWith
-				},
+				eval: StartsWith,
 			},
 		},
 	},
@@ -4247,9 +3873,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PrefixEq
-				},
+				eval: PrefixEq,
 			},
 		},
 	},
@@ -4268,8 +3892,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newImplPrefixIn().doPrefixIn
+				newOp: func() Execution {
+					return Execution{Eval: newImplPrefixIn().doPrefixIn}
 				},
 			},
 			{
@@ -4278,8 +3902,8 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newImplPrefixIn().doPrefixIn
+				newOp: func() Execution {
+					return Execution{Eval: newImplPrefixIn().doPrefixIn}
 				},
 			},
 			{
@@ -4288,9 +3912,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return prefixInScalar
-				},
+				eval: prefixInScalar,
 			},
 		},
 	},
@@ -4316,7 +3938,7 @@ var supportedStringBuiltIns = []FuncNew{
 			overloadId: 0,
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
-			newOp:      func() executeLogicOfOverload { return prefixInRow },
+			eval:       prefixInRow,
 		}},
 	},
 
@@ -4334,9 +3956,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PrefixBetween
-				},
+				eval: PrefixBetween,
 			},
 		},
 	},
@@ -4388,9 +4008,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return inRangeImpl
-				},
+				eval: inRangeImpl,
 			},
 		},
 	},
@@ -4409,9 +4027,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PrefixInRange
-				},
+				eval: PrefixInRange,
 			},
 		},
 	},
@@ -4428,9 +4044,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar},
 				retType:    base64ReturnType,
-				newOp: func() executeLogicOfOverload {
-					return ToBase64
-				},
+				eval:       ToBase64,
 			},
 			{
 				overloadId: 1,
@@ -4438,9 +4052,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ToBase64
-				},
+				eval: ToBase64,
 			},
 			{
 				overloadId: 2,
@@ -4448,33 +4060,25 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ToBase64
-				},
+				eval: ToBase64,
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_binary},
 				retType:    base64ReturnType,
-				newOp: func() executeLogicOfOverload {
-					return ToBase64
-				},
+				eval:       ToBase64,
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_varbinary},
 				retType:    base64ReturnType,
-				newOp: func() executeLogicOfOverload {
-					return ToBase64
-				},
+				eval:       ToBase64,
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_blob},
 				retType:    base64ReturnType,
-				newOp: func() executeLogicOfOverload {
-					return ToBase64
-				},
+				eval:       ToBase64,
 			},
 		},
 	},
@@ -4493,9 +4097,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FromBase64
-				},
+				eval: FromBase64,
 			},
 		},
 	},
@@ -4514,9 +4116,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VecFromBase64[float32]
-				},
+				eval: VecFromBase64[float32],
 			},
 		},
 	},
@@ -4535,9 +4135,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VecFromBase64[float64]
-				},
+				eval: VecFromBase64[float64],
 			},
 		},
 	},
@@ -4556,9 +4154,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_bf16.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VecFromBase64[types.BF16]
-				},
+				eval: VecFromBase64[types.BF16],
 			},
 		},
 	},
@@ -4577,9 +4173,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float16.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VecFromBase64[types.Float16]
-				},
+				eval: VecFromBase64[types.Float16],
 			},
 		},
 	},
@@ -4598,9 +4192,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_int8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VecFromBase64[int8]
-				},
+				eval: VecFromBase64[int8],
 			},
 		},
 	},
@@ -4619,9 +4211,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VecFromBase64[uint8]
-				},
+				eval: VecFromBase64[uint8],
 			},
 		},
 	},
@@ -4640,9 +4230,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return compressReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
+				eval: Compress,
 			},
 			{
 				overloadId: 1,
@@ -4650,9 +4238,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return compressReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
+				eval: Compress,
 			},
 			{
 				overloadId: 2,
@@ -4660,9 +4246,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return compressReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
+				eval: Compress,
 			},
 			{
 				overloadId: 3,
@@ -4670,9 +4254,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return compressReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
+				eval: Compress,
 			},
 		},
 	},
@@ -4695,9 +4277,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
+				eval: Uncompress,
 			},
 			{
 				overloadId:      1,
@@ -4707,9 +4287,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
+				eval: Uncompress,
 			},
 			{
 				overloadId:      2,
@@ -4719,9 +4297,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
+				eval: Uncompress,
 			},
 			{
 				overloadId:      3,
@@ -4731,9 +4307,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Uncompress
-				},
+				eval: Uncompress,
 			},
 		},
 	},
@@ -4754,9 +4328,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
+				eval: UncompressedLength,
 			},
 			{
 				overloadId:      1,
@@ -4766,9 +4338,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
+				eval: UncompressedLength,
 			},
 			{
 				overloadId:      2,
@@ -4778,9 +4348,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
+				eval: UncompressedLength,
 			},
 			{
 				overloadId:      3,
@@ -4790,9 +4358,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
+				eval: UncompressedLength,
 			},
 		},
 	},
@@ -4814,9 +4380,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RandomBytes
-				},
+				eval: RandomBytes,
 			},
 			{
 				overloadId: 1,
@@ -4825,9 +4389,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RandomBytes
-				},
+				eval: RandomBytes,
 			},
 			{
 				overloadId: 2,
@@ -4836,9 +4398,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RandomBytes
-				},
+				eval: RandomBytes,
 			},
 		},
 	},
@@ -4857,9 +4417,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ValidatePasswordStrength
-				},
+				eval: ValidatePasswordStrength,
 			},
 			{
 				overloadId: 1,
@@ -4867,9 +4425,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ValidatePasswordStrength
-				},
+				eval: ValidatePasswordStrength,
 			},
 			{
 				overloadId: 2,
@@ -4877,9 +4433,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ValidatePasswordStrength
-				},
+				eval: ValidatePasswordStrength,
 			},
 		},
 	},
@@ -4898,9 +4452,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StrCmp
-				},
+				eval: StrCmp,
 			},
 		},
 	},
@@ -4920,9 +4472,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith2Args
-				},
+				eval: SubStringWith2Args,
 			},
 			{
 				overloadId: 1,
@@ -4930,9 +4480,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_char)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith2Args
-				},
+				eval: SubStringWith2Args,
 			},
 			{
 				overloadId: 2,
@@ -4940,9 +4488,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith3Args
-				},
+				eval: SubStringWith3Args,
 			},
 			{
 				overloadId: 3,
@@ -4950,9 +4496,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_char)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith3Args
-				},
+				eval: SubStringWith3Args,
 			},
 			{
 				overloadId: 4,
@@ -4960,9 +4504,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith3Args
-				},
+				eval: SubStringWith3Args,
 			},
 			{
 				overloadId: 5,
@@ -4970,9 +4512,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_text)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith3Args
-				},
+				eval: SubStringWith3Args,
 			},
 			{
 				overloadId: 6,
@@ -4980,9 +4520,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith2Args
-				},
+				eval: SubStringWith2Args,
 			},
 			{
 				overloadId: 7,
@@ -4990,9 +4528,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_binary)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith2Args
-				},
+				eval: SubStringWith2Args,
 			},
 			{
 				overloadId: 8,
@@ -5000,9 +4536,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varbinary)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith2Args
-				},
+				eval: SubStringWith2Args,
 			},
 			{
 				overloadId: 9,
@@ -5010,9 +4544,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_binary)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith3Args
-				},
+				eval: SubStringWith3Args,
 			},
 			{
 				overloadId: 10,
@@ -5020,9 +4552,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varbinary)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStringWith3Args
-				},
+				eval: SubStringWith3Args,
 			},
 		},
 	},
@@ -5043,9 +4573,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStrIndex[float64]
-				},
+				eval: SubStrIndex[float64],
 			},
 			{
 				overloadId: 1,
@@ -5053,9 +4581,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStrIndex[uint64]
-				},
+				eval: SubStrIndex[uint64],
 			},
 			{
 				overloadId: 1,
@@ -5063,9 +4589,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubStrIndex[int64]
-				},
+				eval: SubStrIndex[int64],
 			},
 		},
 	},
@@ -5084,9 +4608,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Encode
-				},
+				eval: Encode,
 			},
 		},
 	},
@@ -5105,9 +4627,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Decode
-				},
+				eval: Decode,
 			},
 		},
 	},
@@ -5148,9 +4668,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 2, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return trimLegacy
-				},
+				eval: trimLegacy,
 			},
 			{
 				overloadId: trimLeadingFirstOverload,
@@ -5158,9 +4676,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 2, types.T_varchar)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Trim
-				},
+				eval: Trim,
 			},
 		},
 	},
@@ -5179,9 +4695,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return caseConversionReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInToLower
-				},
+				eval: builtInToLower,
 			},
 		},
 	},
@@ -5200,9 +4714,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return caseConversionReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInToUpper
-				},
+				eval: builtInToUpper,
 			},
 		},
 	},
@@ -5222,9 +4734,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInLocate2Args
-				},
+				eval: buildInLocate2Args,
 			},
 			{
 				overloadId: 1,
@@ -5232,9 +4742,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInLocate2Args
-				},
+				eval: buildInLocate2Args,
 			},
 			{
 				overloadId: 2,
@@ -5242,9 +4750,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInLocate3Args
-				},
+				eval: buildInLocate3Args,
 			},
 			{
 				overloadId: 3,
@@ -5252,9 +4758,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInLocate3Args
-				},
+				eval: buildInLocate3Args,
 			},
 		},
 	},
@@ -5274,9 +4778,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInLocate2Args
-				},
+				eval: buildInLocate2Args,
 			},
 			{
 				overloadId: 1,
@@ -5284,9 +4786,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInLocate2Args
-				},
+				eval: buildInLocate2Args,
 			},
 		},
 	},
@@ -5305,9 +4805,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return quoteReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Quote
-				},
+				eval: Quote,
 			},
 			{
 				overloadId: 1,
@@ -5315,9 +4813,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return quoteReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Quote
-				},
+				eval: Quote,
 			},
 			{
 				overloadId: 2,
@@ -5325,9 +4821,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return quoteReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Quote
-				},
+				eval: Quote,
 			},
 		},
 	},
@@ -5346,9 +4840,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StAsText
-				},
+				eval: StAsText,
 			},
 			{
 				overloadId: 1,
@@ -5356,9 +4848,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StAsText
-				},
+				eval: StAsText,
 			},
 		},
 	},
@@ -5377,9 +4867,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StAsWKB
-				},
+				eval: StAsWKB,
 			},
 			{
 				overloadId: 1,
@@ -5387,9 +4875,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StAsWKB
-				},
+				eval: StAsWKB,
 			},
 		},
 	},
@@ -5408,9 +4894,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromWKB
-				},
+				eval: StGeomFromWKB,
 			},
 			{
 				overloadId: 1,
@@ -5418,9 +4902,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromWKB
-				},
+				eval: StGeomFromWKB,
 			},
 			{
 				overloadId: 2,
@@ -5428,9 +4910,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromWKB
-				},
+				eval: StGeomFromWKB,
 			},
 			{
 				overloadId: 3,
@@ -5438,9 +4918,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromWKBWithSRID
-				},
+				eval: StGeomFromWKBWithSRID,
 			},
 			{
 				overloadId: 4,
@@ -5448,9 +4926,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromWKBWithSRID
-				},
+				eval: StGeomFromWKBWithSRID,
 			},
 			{
 				overloadId: 5,
@@ -5458,9 +4934,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromWKBWithSRID
-				},
+				eval: StGeomFromWKBWithSRID,
 			},
 		},
 	},
@@ -5475,7 +4949,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_float64, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StPoint }},
+				eval:    StPoint},
 		},
 	},
 	{
@@ -5486,7 +4960,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_float64, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StPoint32 }},
+				eval:    StPoint32},
 		},
 	},
 
@@ -5499,7 +4973,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StPointFromText }},
+				eval:    StPointFromText},
 		},
 	},
 	{
@@ -5510,7 +4984,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StLineFromText }},
+				eval:    StLineFromText},
 		},
 	},
 	{
@@ -5521,7 +4995,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StPolyFromText }},
+				eval:    StPolyFromText},
 		},
 	},
 	{
@@ -5532,7 +5006,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StMPointFromText }},
+				eval:    StMPointFromText},
 		},
 	},
 	{
@@ -5543,7 +5017,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StMLineFromText }},
+				eval:    StMLineFromText},
 		},
 	},
 	{
@@ -5554,7 +5028,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StMPolyFromText }},
+				eval:    StMPolyFromText},
 		},
 	},
 	{
@@ -5565,7 +5039,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StGeomCollFromText }},
+				eval:    StGeomCollFromText},
 		},
 	},
 
@@ -5587,10 +5061,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StLongitude }},
+				eval:    StLongitude},
 			{overloadId: 1, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StLongitude32 }},
+				eval:    StLongitude32},
 		},
 	},
 	{
@@ -5601,10 +5075,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StLatitude }},
+				eval:    StLatitude},
 			{overloadId: 1, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StLatitude32 }},
+				eval:    StLatitude32},
 		},
 	},
 	{
@@ -5615,10 +5089,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StSwapXY }},
+				eval:    StSwapXY},
 			{overloadId: 1, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StSwapXY }},
+				eval:    StSwapXY},
 		},
 	},
 	{
@@ -5629,10 +5103,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StValidate }},
+				eval:    StValidate},
 			{overloadId: 1, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StValidate }},
+				eval:    StValidate},
 		},
 	},
 	{
@@ -5643,7 +5117,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StMakeEnvelope }},
+				eval:    StMakeEnvelope},
 		},
 	},
 	{
@@ -5654,10 +5128,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StDistanceSphere }},
+				eval:    StDistanceSphere},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StDistanceSphere32 }},
+				eval:    StDistanceSphere32},
 		},
 	},
 
@@ -5670,10 +5144,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:   func() executeLogicOfOverload { return StGeoHashFromPoint }},
+				eval:    StGeoHashFromPoint},
 			{overloadId: 1, args: []types.T{types.T_float64, types.T_float64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:   func() executeLogicOfOverload { return StGeoHashFromLonLat }},
+				eval:    StGeoHashFromLonLat},
 		},
 	},
 	{
@@ -5684,7 +5158,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StLatFromGeoHash }},
+				eval:    StLatFromGeoHash},
 		},
 	},
 	{
@@ -5695,7 +5169,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StLongFromGeoHash }},
+				eval:    StLongFromGeoHash},
 		},
 	},
 	{
@@ -5706,7 +5180,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_varchar, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StPointFromGeoHash }},
+				eval:    StPointFromGeoHash},
 		},
 	},
 
@@ -5719,7 +5193,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBRContains }},
+				eval:    MBRContains},
 		},
 	},
 	{
@@ -5730,7 +5204,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBRCoveredBy }},
+				eval:    MBRCoveredBy},
 		},
 	},
 	{
@@ -5741,7 +5215,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBRCovers }},
+				eval:    MBRCovers},
 		},
 	},
 	{
@@ -5752,7 +5226,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBRDisjoint }},
+				eval:    MBRDisjoint},
 		},
 	},
 	{
@@ -5763,7 +5237,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBREquals }},
+				eval:    MBREquals},
 		},
 	},
 	{
@@ -5774,7 +5248,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBRIntersects }},
+				eval:    MBRIntersects},
 		},
 	},
 	{
@@ -5785,7 +5259,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBROverlaps }},
+				eval:    MBROverlaps},
 		},
 	},
 	{
@@ -5796,7 +5270,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBRTouches }},
+				eval:    MBRTouches},
 		},
 	},
 	{
@@ -5807,7 +5281,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return MBRWithin }},
+				eval:    MBRWithin},
 		},
 	},
 
@@ -5820,16 +5294,16 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:   func() executeLogicOfOverload { return StAsGeoJSON }},
+				eval:    StAsGeoJSON},
 			{overloadId: 1, args: []types.T{types.T_geometry, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:   func() executeLogicOfOverload { return StAsGeoJSONPrec }},
+				eval:    StAsGeoJSONPrec},
 			{overloadId: 2, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:   func() executeLogicOfOverload { return StAsGeoJSON }},
+				eval:    StAsGeoJSON},
 			{overloadId: 3, args: []types.T{types.T_geometry32, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:   func() executeLogicOfOverload { return StAsGeoJSONPrec }},
+				eval:    StAsGeoJSONPrec},
 		},
 	},
 	{
@@ -5846,10 +5320,10 @@ var supportedStringBuiltIns = []FuncNew{
 					t.Width = 4327
 					return t
 				},
-				newOp: func() executeLogicOfOverload { return StGeomFromGeoJSON }},
+				eval: StGeomFromGeoJSON},
 			{overloadId: 1, args: []types.T{types.T_varchar, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return StGeomFromGeoJSONWithSRID }},
+				eval:    StGeomFromGeoJSONWithSRID},
 		},
 	},
 
@@ -5862,10 +5336,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StConvexHull }},
+				eval:    StConvexHull},
 			{overloadId: 1, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StConvexHull }},
+				eval:    StConvexHull},
 		},
 	},
 	{
@@ -5876,10 +5350,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StSimplify }},
+				eval:    StSimplify},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StSimplify }},
+				eval:    StSimplify},
 		},
 	},
 	{
@@ -5890,10 +5364,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StCollect }},
+				eval:    StCollect},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StCollect }},
+				eval:    StCollect},
 		},
 	},
 
@@ -5906,16 +5380,16 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StBuffer }},
+				eval:    StBuffer},
 			{overloadId: 1, args: []types.T{types.T_geometry, types.T_float64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StBufferQS }},
+				eval:    StBufferQS},
 			{overloadId: 2, args: []types.T{types.T_geometry32, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StBuffer }},
+				eval:    StBuffer},
 			{overloadId: 3, args: []types.T{types.T_geometry32, types.T_float64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StBufferQS }},
+				eval:    StBufferQS},
 		},
 	},
 
@@ -5929,10 +5403,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellId }},
+				eval:    S2CellId},
 			{overloadId: 1, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellId }},
+				eval:    S2CellId},
 		},
 	},
 	{
@@ -5943,7 +5417,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_int32.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellIdLevel }},
+				eval:    S2CellIdLevel},
 		},
 	},
 	{
@@ -5954,7 +5428,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellIdCenter }},
+				eval:    S2CellIdCenter},
 		},
 	},
 	{
@@ -5965,7 +5439,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellIdArea }},
+				eval:    S2CellIdArea},
 		},
 	},
 	{
@@ -5976,7 +5450,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellIdParent }},
+				eval:    S2CellIdParent},
 		},
 	},
 	{
@@ -5987,7 +5461,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_json.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellIdEdgeNeighbors }},
+				eval:    S2CellIdEdgeNeighbors},
 		},
 	},
 	{
@@ -5998,7 +5472,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_json.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellIdAllNeighbors }},
+				eval:    S2CellIdAllNeighbors},
 		},
 	},
 	{
@@ -6009,7 +5483,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64, types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return S2CellIdAreNeighbors }},
+				eval:    S2CellIdAreNeighbors},
 		},
 	},
 
@@ -6023,16 +5497,16 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3Index }},
+				eval:    H3H3Index},
 			{overloadId: 1, args: []types.T{types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3Index }},
+				eval:    H3H3Index},
 			{overloadId: 2, args: []types.T{types.T_geometry, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexWithRes }},
+				eval:    H3H3IndexWithRes},
 			{overloadId: 3, args: []types.T{types.T_geometry32, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexWithRes }},
+				eval:    H3H3IndexWithRes},
 		},
 	},
 	{
@@ -6043,7 +5517,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_int32.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexResolution }},
+				eval:    H3H3IndexResolution},
 		},
 	},
 	{
@@ -6054,7 +5528,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexCenter }},
+				eval:    H3H3IndexCenter},
 		},
 	},
 	{
@@ -6065,7 +5539,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_geometry.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexBoundary }},
+				eval:    H3H3IndexBoundary},
 		},
 	},
 	{
@@ -6076,10 +5550,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexParent }},
+				eval:    H3H3IndexParent},
 			{overloadId: 1, args: []types.T{types.T_uint64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexParentAtRes }},
+				eval:    H3H3IndexParentAtRes},
 		},
 	},
 	{
@@ -6090,7 +5564,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_json.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexNeighbors }},
+				eval:    H3H3IndexNeighbors},
 		},
 	},
 	{
@@ -6101,7 +5575,7 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_uint64, types.T_uint64},
 				retType: func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
-				newOp:   func() executeLogicOfOverload { return H3H3IndexAreNeighbors }},
+				eval:    H3H3IndexAreNeighbors},
 		},
 	},
 
@@ -6114,10 +5588,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StUnion }},
+				eval:    StUnion},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StUnion }},
+				eval:    StUnion},
 		},
 	},
 	{
@@ -6128,10 +5602,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StIntersection }},
+				eval:    StIntersection},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StIntersection }},
+				eval:    StIntersection},
 		},
 	},
 	{
@@ -6142,10 +5616,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StDifference }},
+				eval:    StDifference},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StDifference }},
+				eval:    StDifference},
 		},
 	},
 	{
@@ -6156,10 +5630,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StSymDifference }},
+				eval:    StSymDifference},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StSymDifference }},
+				eval:    StSymDifference},
 		},
 	},
 
@@ -6172,22 +5646,22 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StFrechetDistance }},
+				eval:    StFrechetDistance},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StFrechetDistance32 }},
+				eval:    StFrechetDistance32},
 			{overloadId: 2, args: []types.T{types.T_geometry, types.T_geometry, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StFrechetDistanceWithUnit }},
+				eval:    StFrechetDistanceWithUnit},
 			{overloadId: 3, args: []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StFrechetDistanceWithUnit32 }},
+				eval:    StFrechetDistanceWithUnit32},
 			{overloadId: 4, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StFrechetDistanceGeodetic }},
+				eval:    StFrechetDistanceGeodetic},
 			{overloadId: 5, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StFrechetDistanceGeodetic32 }},
+				eval:    StFrechetDistanceGeodetic32},
 		},
 	},
 	{
@@ -6198,22 +5672,22 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StHausdorffDistance }},
+				eval:    StHausdorffDistance},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StHausdorffDistance32 }},
+				eval:    StHausdorffDistance32},
 			{overloadId: 2, args: []types.T{types.T_geometry, types.T_geometry, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StHausdorffDistanceWithUnit }},
+				eval:    StHausdorffDistanceWithUnit},
 			{overloadId: 3, args: []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StHausdorffDistanceWithUnit32 }},
+				eval:    StHausdorffDistanceWithUnit32},
 			{overloadId: 4, args: []types.T{types.T_geometry, types.T_geometry},
 				retType: func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:   func() executeLogicOfOverload { return StHausdorffDistanceGeodetic }},
+				eval:    StHausdorffDistanceGeodetic},
 			{overloadId: 5, args: []types.T{types.T_geometry32, types.T_geometry32},
 				retType: func(parameters []types.Type) types.Type { return types.T_float32.ToType() },
-				newOp:   func() executeLogicOfOverload { return StHausdorffDistanceGeodetic32 }},
+				eval:    StHausdorffDistanceGeodetic32},
 		},
 	},
 
@@ -6226,10 +5700,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StLineInterpolatePoint }},
+				eval:    StLineInterpolatePoint},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StLineInterpolatePoint }},
+				eval:    StLineInterpolatePoint},
 		},
 	},
 	{
@@ -6240,10 +5714,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StLineInterpolatePoints }},
+				eval:    StLineInterpolatePoints},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StLineInterpolatePoints }},
+				eval:    StLineInterpolatePoints},
 		},
 	},
 	{
@@ -6254,10 +5728,10 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StPointAtDistance }},
+				eval:    StPointAtDistance},
 			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
 				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				newOp:   func() executeLogicOfOverload { return StPointAtDistance }},
+				eval:    StPointAtDistance},
 		},
 	},
 
@@ -6275,9 +5749,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromText
-				},
+				eval: StGeomFromText,
 			},
 			{
 				overloadId: 1,
@@ -6285,9 +5757,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromText
-				},
+				eval: StGeomFromText,
 			},
 			{
 				overloadId: 2,
@@ -6295,9 +5765,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromText
-				},
+				eval: StGeomFromText,
 			},
 			{
 				overloadId: 3,
@@ -6305,9 +5773,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromTextWithSRID
-				},
+				eval: StGeomFromTextWithSRID,
 			},
 			{
 				overloadId: 4,
@@ -6315,9 +5781,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromTextWithSRID
-				},
+				eval: StGeomFromTextWithSRID,
 			},
 			{
 				overloadId: 5,
@@ -6325,9 +5789,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeomFromTextWithSRID
-				},
+				eval: StGeomFromTextWithSRID,
 			},
 		},
 	},
@@ -6346,9 +5808,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeometryType
-				},
+				eval: StGeometryType,
 			},
 			{
 				// GEOMETRY32 reports the same type names; the type code lives
@@ -6358,9 +5818,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeometryType
-				},
+				eval: StGeometryType,
 			},
 		},
 	},
@@ -6379,9 +5837,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StX
-				},
+				eval: StX,
 			},
 			{
 				overloadId: 1,
@@ -6389,9 +5845,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StX32
-				},
+				eval: StX32,
 			},
 		},
 	},
@@ -6410,9 +5864,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StY
-				},
+				eval: StY,
 			},
 			{
 				overloadId: 1,
@@ -6420,9 +5872,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StY32
-				},
+				eval: StY32,
 			},
 		},
 	},
@@ -6441,9 +5891,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StNumGeometries
-				},
+				eval: StNumGeometries,
 			},
 			{
 				overloadId: 1,
@@ -6451,9 +5899,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StNumGeometries
-				},
+				eval: StNumGeometries,
 			},
 		},
 	},
@@ -6472,9 +5918,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeometryN
-				},
+				eval: StGeometryN,
 			},
 			{
 				overloadId: 1,
@@ -6482,9 +5926,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StGeometryN
-				},
+				eval: StGeometryN,
 			},
 		},
 	},
@@ -6503,9 +5945,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsEmpty
-				},
+				eval: StIsEmpty,
 			},
 			{
 				overloadId: 1,
@@ -6513,9 +5953,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsEmpty
-				},
+				eval: StIsEmpty,
 			},
 		},
 	},
@@ -6534,9 +5972,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDistance
-				},
+				eval: StDistance,
 			},
 			{
 				overloadId: 1,
@@ -6544,9 +5980,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDistanceWithSRID
-				},
+				eval: StDistanceWithSRID,
 			},
 			{
 				overloadId: 2,
@@ -6554,9 +5988,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDistance32
-				},
+				eval: StDistance32,
 			},
 			{
 				overloadId: 3,
@@ -6564,9 +5996,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDistanceWithSRID32
-				},
+				eval: StDistanceWithSRID32,
 			},
 			{
 				overloadId: 4,
@@ -6574,9 +6004,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDistanceWithUnit
-				},
+				eval: StDistanceWithUnit,
 			},
 			{
 				overloadId: 5,
@@ -6584,9 +6012,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDistanceWithUnit32
-				},
+				eval: StDistanceWithUnit32,
 			},
 		},
 	},
@@ -6605,9 +6031,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StSRID
-				},
+				eval: StSRID,
 			},
 			{
 				overloadId: 1,
@@ -6615,25 +6039,19 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StSRID
-				},
+				eval: StSRID,
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_geometry, types.T_int64},
 				retType:    geometrySetSRIDResultType,
-				newOp: func() executeLogicOfOverload {
-					return StSRIDWithSRID
-				},
+				eval:       StSRIDWithSRID,
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_geometry32, types.T_int64},
 				retType:    geometrySetSRIDResultType,
-				newOp: func() executeLogicOfOverload {
-					return StSRIDWithSRID
-				},
+				eval:       StSRIDWithSRID,
 			},
 		},
 	},
@@ -6652,9 +6070,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StLength
-				},
+				eval: StLength,
 			},
 			{
 				overloadId: 1,
@@ -6662,9 +6078,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StLengthWithSRID
-				},
+				eval: StLengthWithSRID,
 			},
 			{
 				overloadId: 2,
@@ -6672,9 +6086,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StLength32
-				},
+				eval: StLength32,
 			},
 			{
 				overloadId: 3,
@@ -6682,9 +6094,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StLengthWithSRID32
-				},
+				eval: StLengthWithSRID32,
 			},
 		},
 	},
@@ -6703,9 +6113,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StArea
-				},
+				eval: StArea,
 			},
 			{
 				overloadId: 1,
@@ -6713,9 +6121,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StAreaWithSRID
-				},
+				eval: StAreaWithSRID,
 			},
 			{
 				overloadId: 2,
@@ -6723,9 +6129,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StArea32
-				},
+				eval: StArea32,
 			},
 			{
 				overloadId: 3,
@@ -6733,9 +6137,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StAreaWithSRID32
-				},
+				eval: StAreaWithSRID32,
 			},
 		},
 	},
@@ -6754,9 +6156,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StContains
-				},
+				eval: StContains,
 			},
 		},
 	},
@@ -6775,9 +6175,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StWithin
-				},
+				eval: StWithin,
 			},
 		},
 	},
@@ -6796,9 +6194,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIntersects
-				},
+				eval: StIntersects,
 			},
 		},
 	},
@@ -6817,9 +6213,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDisjoint
-				},
+				eval: StDisjoint,
 			},
 		},
 	},
@@ -6838,9 +6232,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StTouches
-				},
+				eval: StTouches,
 			},
 		},
 	},
@@ -6859,9 +6251,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StCrosses
-				},
+				eval: StCrosses,
 			},
 		},
 	},
@@ -6880,9 +6270,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StOverlaps
-				},
+				eval: StOverlaps,
 			},
 		},
 	},
@@ -6901,9 +6289,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StEquals
-				},
+				eval: StEquals,
 			},
 		},
 	},
@@ -6922,9 +6308,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StCovers
-				},
+				eval: StCovers,
 			},
 		},
 	},
@@ -6943,9 +6327,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StCoveredBy
-				},
+				eval: StCoveredBy,
 			},
 		},
 	},
@@ -6964,9 +6346,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StStartPoint
-				},
+				eval: StStartPoint,
 			},
 			{
 				overloadId: 1,
@@ -6974,9 +6354,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StStartPoint
-				},
+				eval: StStartPoint,
 			},
 		},
 	},
@@ -6995,9 +6373,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StEndPoint
-				},
+				eval: StEndPoint,
 			},
 			{
 				overloadId: 1,
@@ -7005,9 +6381,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StEndPoint
-				},
+				eval: StEndPoint,
 			},
 		},
 	},
@@ -7026,9 +6400,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StPointN
-				},
+				eval: StPointN,
 			},
 			{
 				overloadId: 1,
@@ -7036,9 +6408,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StPointN
-				},
+				eval: StPointN,
 			},
 		},
 	},
@@ -7057,9 +6427,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StExteriorRing
-				},
+				eval: StExteriorRing,
 			},
 			{
 				overloadId: 1,
@@ -7067,9 +6435,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StExteriorRing
-				},
+				eval: StExteriorRing,
 			},
 		},
 	},
@@ -7088,9 +6454,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StNumInteriorRings
-				},
+				eval: StNumInteriorRings,
 			},
 			{
 				overloadId: 1,
@@ -7098,9 +6462,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StNumInteriorRings
-				},
+				eval: StNumInteriorRings,
 			},
 		},
 	},
@@ -7119,9 +6481,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StInteriorRingN
-				},
+				eval: StInteriorRingN,
 			},
 			{
 				overloadId: 1,
@@ -7129,9 +6489,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StInteriorRingN
-				},
+				eval: StInteriorRingN,
 			},
 		},
 	},
@@ -7150,9 +6508,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StNumPoints
-				},
+				eval: StNumPoints,
 			},
 			{
 				overloadId: 1,
@@ -7160,9 +6516,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StNumPoints
-				},
+				eval: StNumPoints,
 			},
 		},
 	},
@@ -7181,9 +6535,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsClosed
-				},
+				eval: StIsClosed,
 			},
 			{
 				overloadId: 1,
@@ -7191,9 +6543,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsClosed
-				},
+				eval: StIsClosed,
 			},
 		},
 	},
@@ -7212,9 +6562,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsCollection
-				},
+				eval: StIsCollection,
 			},
 			{
 				overloadId: 1,
@@ -7222,9 +6570,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsCollection
-				},
+				eval: StIsCollection,
 			},
 		},
 	},
@@ -7243,9 +6589,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDimension
-				},
+				eval: StDimension,
 			},
 			{
 				overloadId: 1,
@@ -7253,9 +6597,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StDimension
-				},
+				eval: StDimension,
 			},
 		},
 	},
@@ -7274,9 +6616,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsSimple
-				},
+				eval: StIsSimple,
 			},
 			{
 				overloadId: 1,
@@ -7284,9 +6624,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsSimple
-				},
+				eval: StIsSimple,
 			},
 		},
 	},
@@ -7305,9 +6643,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsRing
-				},
+				eval: StIsRing,
 			},
 			{
 				overloadId: 1,
@@ -7315,9 +6651,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsRing
-				},
+				eval: StIsRing,
 			},
 		},
 	},
@@ -7336,9 +6670,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StEnvelope
-				},
+				eval: StEnvelope,
 			},
 			{
 				overloadId: 1,
@@ -7346,9 +6678,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StEnvelope
-				},
+				eval: StEnvelope,
 			},
 		},
 	},
@@ -7367,9 +6697,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StCentroid
-				},
+				eval: StCentroid,
 			},
 			{
 				overloadId: 1,
@@ -7377,9 +6705,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StCentroid
-				},
+				eval: StCentroid,
 			},
 		},
 	},
@@ -7398,9 +6724,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StBoundary
-				},
+				eval: StBoundary,
 			},
 			{
 				overloadId: 1,
@@ -7408,9 +6732,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StBoundary
-				},
+				eval: StBoundary,
 			},
 		},
 	},
@@ -7429,9 +6751,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsValid
-				},
+				eval: StIsValid,
 			},
 			{
 				overloadId: 1,
@@ -7439,9 +6759,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StIsValid
-				},
+				eval: StIsValid,
 			},
 		},
 	},
@@ -7460,9 +6778,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StPointOnSurface
-				},
+				eval: StPointOnSurface,
 			},
 			{
 				overloadId: 1,
@@ -7470,9 +6786,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return geometryResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return StPointOnSurface
-				},
+				eval: StPointOnSurface,
 			},
 		},
 	},
@@ -7491,9 +6805,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return soundexReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Soundex
-				},
+				eval: Soundex,
 			},
 			{
 				overloadId: 1,
@@ -7501,9 +6813,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return soundexReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Soundex
-				},
+				eval: Soundex,
 			},
 			{
 				overloadId: 2,
@@ -7511,9 +6821,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return soundexReturnType(jsonStringConsumerResultParameters(parameters))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Soundex
-				},
+				eval: Soundex,
 			},
 		},
 	},
@@ -7534,9 +6842,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedVarcharReturnType(128)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SHA2Func
-				},
+				eval: SHA2Func,
 			},
 			{
 				overloadId: 1,
@@ -7544,9 +6850,7 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SHA2StringLengthFunc
-				},
+				eval: SHA2StringLengthFunc,
 			},
 		},
 	},
@@ -7569,9 +6873,7 @@ var supportedArrayOperations = []FuncNew{
 					// NOTE summation(vecf32) --> float64
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SummationArray[float32]
-				},
+				eval: SummationArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7579,33 +6881,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SummationArray[float64]
-				},
+				eval: SummationArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return SummationNarrowArray[types.BF16] },
+				eval:       SummationNarrowArray[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return SummationNarrowArray[types.Float16] },
+				eval:       SummationNarrowArray[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return SummationNarrowArray[int8] },
+				eval:       SummationNarrowArray[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return SummationNarrowArray[uint8] },
+				eval:       SummationNarrowArray[uint8],
 			},
 		},
 	},
@@ -7624,9 +6924,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L1NormArray[float32]
-				},
+				eval: L1NormArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7634,33 +6932,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L1NormArray[float64]
-				},
+				eval: L1NormArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1NormNarrowArray[types.BF16] },
+				eval:       L1NormNarrowArray[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1NormNarrowArray[types.Float16] },
+				eval:       L1NormNarrowArray[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1NormNarrowArray[int8] },
+				eval:       L1NormNarrowArray[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1NormNarrowArray[uint8] },
+				eval:       L1NormNarrowArray[uint8],
 			},
 		},
 	},
@@ -7679,9 +6975,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L2NormArray[float32]
-				},
+				eval: L2NormArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7689,33 +6983,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L2NormArray[float64]
-				},
+				eval: L2NormArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2NormNarrowArray[types.BF16] },
+				eval:       L2NormNarrowArray[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2NormNarrowArray[types.Float16] },
+				eval:       L2NormNarrowArray[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2NormNarrowArray[int8] },
+				eval:       L2NormNarrowArray[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2NormNarrowArray[uint8] },
+				eval:       L2NormNarrowArray[uint8],
 			},
 		},
 	},
@@ -7734,9 +7026,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VectorDimsArray[float32]
-				},
+				eval: VectorDimsArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7744,45 +7034,43 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return VectorDimsArray[float64]
-				},
+				eval: VectorDimsArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return VectorDimsArray[types.BF16] },
+				eval:       VectorDimsArray[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return VectorDimsArray[types.Float16] },
+				eval:       VectorDimsArray[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return VectorDimsArray[int8] },
+				eval:       VectorDimsArray[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return VectorDimsArray[uint8] },
+				eval:       VectorDimsArray[uint8],
 			},
 			{
 				overloadId: 6,
 				args:       []types.T{types.T_array_float8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return VectorDimsVecBlock },
+				eval:       VectorDimsVecBlock,
 			},
 			{
 				overloadId: 7,
 				args:       []types.T{types.T_array_float4},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return VectorDimsVecBlock },
+				eval:       VectorDimsVecBlock,
 			},
 		},
 	},
@@ -7801,9 +7089,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return InnerProductArray[float32]
-				},
+				eval: InnerProductArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7811,33 +7097,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return InnerProductArray[float64]
-				},
+				eval: InnerProductArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return InnerProductArrayViaF32[types.BF16] },
+				eval:       InnerProductArrayViaF32[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16, types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return InnerProductArrayViaF32[types.Float16] },
+				eval:       InnerProductArrayViaF32[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8, types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return InnerProductArrayViaF32[int8] },
+				eval:       InnerProductArrayViaF32[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return InnerProductArrayViaF32[uint8] },
+				eval:       InnerProductArrayViaF32[uint8],
 			},
 		}, vecBlockBinaryOverloads(6, InnerProductVecBlock)...),
 	},
@@ -7856,9 +7140,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CosineSimilarityArray[float32]
-				},
+				eval: CosineSimilarityArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7866,33 +7148,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CosineSimilarityArray[float64]
-				},
+				eval: CosineSimilarityArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineSimilarityArrayViaF32[types.BF16] },
+				eval:       CosineSimilarityArrayViaF32[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16, types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineSimilarityArrayViaF32[types.Float16] },
+				eval:       CosineSimilarityArrayViaF32[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8, types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineSimilarityArrayViaF32[int8] },
+				eval:       CosineSimilarityArrayViaF32[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineSimilarityArrayViaF32[uint8] },
+				eval:       CosineSimilarityArrayViaF32[uint8],
 			},
 		}, vecBlockBinaryOverloads(6, CosineSimilarityVecBlock)...),
 	},
@@ -7911,9 +7191,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L1DistanceArray[float32]
-				},
+				eval: L1DistanceArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7921,33 +7199,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L1DistanceArray[float64]
-				},
+				eval: L1DistanceArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1DistanceArrayViaF32[types.BF16] },
+				eval:       L1DistanceArrayViaF32[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16, types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1DistanceArrayViaF32[types.Float16] },
+				eval:       L1DistanceArrayViaF32[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8, types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1DistanceArrayViaF32[int8] },
+				eval:       L1DistanceArrayViaF32[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L1DistanceArrayViaF32[uint8] },
+				eval:       L1DistanceArrayViaF32[uint8],
 			},
 		}, vecBlockBinaryOverloads(6, L1DistanceVecBlock)...),
 	},
@@ -7966,9 +7242,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L2DistanceArray[float32]
-				},
+				eval: L2DistanceArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -7976,33 +7250,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L2DistanceArray[float64]
-				},
+				eval: L2DistanceArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceArrayViaF32[types.BF16] },
+				eval:       L2DistanceArrayViaF32[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16, types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceArrayViaF32[types.Float16] },
+				eval:       L2DistanceArrayViaF32[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8, types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceArrayViaF32[int8] },
+				eval:       L2DistanceArrayViaF32[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceArrayViaF32[uint8] },
+				eval:       L2DistanceArrayViaF32[uint8],
 			},
 		}, vecBlockBinaryOverloads(6, L2DistanceVecBlock)...),
 	},
@@ -8048,9 +7320,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L2DistanceSqArray[float32]
-				},
+				eval: L2DistanceSqArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -8058,33 +7328,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return L2DistanceSqArray[float64]
-				},
+				eval: L2DistanceSqArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceSqArrayViaF32[types.BF16] },
+				eval:       L2DistanceSqArrayViaF32[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16, types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceSqArrayViaF32[types.Float16] },
+				eval:       L2DistanceSqArrayViaF32[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8, types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceSqArrayViaF32[int8] },
+				eval:       L2DistanceSqArrayViaF32[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return L2DistanceSqArrayViaF32[uint8] },
+				eval:       L2DistanceSqArrayViaF32[uint8],
 			},
 		}, vecBlockBinaryOverloads(6, L2DistanceSqVecBlock)...),
 	},
@@ -8130,9 +7398,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CosineDistanceArray[float32]
-				},
+				eval: CosineDistanceArray[float32],
 			},
 			{
 				overloadId: 1,
@@ -8140,33 +7406,31 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CosineDistanceArray[float64]
-				},
+				eval: CosineDistanceArray[float64],
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineDistanceArrayViaF32[types.BF16] },
+				eval:       CosineDistanceArrayViaF32[types.BF16],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_float16, types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineDistanceArrayViaF32[types.Float16] },
+				eval:       CosineDistanceArrayViaF32[types.Float16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_int8, types.T_array_int8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineDistanceArrayViaF32[int8] },
+				eval:       CosineDistanceArrayViaF32[int8],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				newOp:      func() executeLogicOfOverload { return CosineDistanceArrayViaF32[uint8] },
+				eval:       CosineDistanceArrayViaF32[uint8],
 			},
 		}, vecBlockBinaryOverloads(6, CosineDistanceVecBlock)...),
 	},
@@ -8182,13 +7446,13 @@ var supportedArrayOperations = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_array_float8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_text.ToType() },
-				newOp:      func() executeLogicOfOverload { return VecBlockJSON },
+				eval:       VecBlockJSON,
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_array_float4},
 				retType:    func(parameters []types.Type) types.Type { return types.T_text.ToType() },
-				newOp:      func() executeLogicOfOverload { return VecBlockJSON },
+				eval:       VecBlockJSON,
 			},
 		},
 	},
@@ -8204,13 +7468,13 @@ var supportedArrayOperations = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_array_float8},
 				retType:    func(parameters []types.Type) types.Type { return types.T_blob.ToType() },
-				newOp:      func() executeLogicOfOverload { return VecBlockBinary },
+				eval:       VecBlockBinary,
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_array_float4},
 				retType:    func(parameters []types.Type) types.Type { return types.T_blob.ToType() },
-				newOp:      func() executeLogicOfOverload { return VecBlockBinary },
+				eval:       VecBlockBinary,
 			},
 		},
 	},
@@ -8229,9 +7493,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return NormalizeL2Array[float32]
-				},
+				eval: NormalizeL2Array[float32],
 			},
 			{
 				overloadId: 2,
@@ -8239,21 +7501,19 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return NormalizeL2Array[float64]
-				},
+				eval: NormalizeL2Array[float64],
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_array_bf16},
 				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				newOp:      func() executeLogicOfOverload { return NormalizeL2Array[types.BF16] },
+				eval:       NormalizeL2Array[types.BF16],
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_float16},
 				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				newOp:      func() executeLogicOfOverload { return NormalizeL2Array[types.Float16] },
+				eval:       NormalizeL2Array[types.Float16],
 			},
 			{
 				// int8/uint8 normalize to a unit vector, which cannot be represented
@@ -8263,7 +7523,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload { return NormalizeL2Array[int8] },
+				eval: NormalizeL2Array[int8],
 			},
 			{
 				overloadId: 6,
@@ -8271,19 +7531,19 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload { return NormalizeL2Array[uint8] },
+				eval: NormalizeL2Array[uint8],
 			},
 			{
 				overloadId: 7,
 				args:       []types.T{types.T_array_float8},
 				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				newOp:      func() executeLogicOfOverload { return NormalizeL2VecBlock },
+				eval:       NormalizeL2VecBlock,
 			},
 			{
 				overloadId: 8,
 				args:       []types.T{types.T_array_float4},
 				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				newOp:      func() executeLogicOfOverload { return NormalizeL2VecBlock },
+				eval:       NormalizeL2VecBlock,
 			},
 		},
 	},
@@ -8302,9 +7562,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubVectorWith2Args[float32]
-				},
+				eval: SubVectorWith2Args[float32],
 			},
 			{
 				overloadId: 1,
@@ -8312,9 +7570,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubVectorWith2Args[float64]
-				},
+				eval: SubVectorWith2Args[float64],
 			},
 			{
 				overloadId: 2,
@@ -8322,9 +7578,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubVectorWith3Args[float32]
-				},
+				eval: SubVectorWith3Args[float32],
 			},
 			{
 				overloadId: 3,
@@ -8332,58 +7586,56 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_array_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SubVectorWith3Args[float64]
-				},
+				eval: SubVectorWith3Args[float64],
 			},
 			// narrow vectors are sliced as they are, so the result keeps their type
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_array_bf16, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_bf16.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith2Args[types.BF16] },
+				eval:       SubVectorWith2Args[types.BF16],
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_array_float16, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_float16.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith2Args[types.Float16] },
+				eval:       SubVectorWith2Args[types.Float16],
 			},
 			{
 				overloadId: 6,
 				args:       []types.T{types.T_array_int8, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_int8.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith2Args[int8] },
+				eval:       SubVectorWith2Args[int8],
 			},
 			{
 				overloadId: 7,
 				args:       []types.T{types.T_array_uint8, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_uint8.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith2Args[uint8] },
+				eval:       SubVectorWith2Args[uint8],
 			},
 			{
 				overloadId: 8,
 				args:       []types.T{types.T_array_bf16, types.T_int64, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_bf16.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith3Args[types.BF16] },
+				eval:       SubVectorWith3Args[types.BF16],
 			},
 			{
 				overloadId: 9,
 				args:       []types.T{types.T_array_float16, types.T_int64, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_float16.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith3Args[types.Float16] },
+				eval:       SubVectorWith3Args[types.Float16],
 			},
 			{
 				overloadId: 10,
 				args:       []types.T{types.T_array_int8, types.T_int64, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_int8.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith3Args[int8] },
+				eval:       SubVectorWith3Args[int8],
 			},
 			{
 				overloadId: 11,
 				args:       []types.T{types.T_array_uint8, types.T_int64, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_array_uint8.ToType() },
-				newOp:      func() executeLogicOfOverload { return SubVectorWith3Args[uint8] },
+				eval:       SubVectorWith3Args[uint8],
 			},
 		},
 	},
@@ -8404,9 +7656,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsInt64
-				},
+				eval: AbsInt64,
 			},
 			{
 				overloadId: 1,
@@ -8414,9 +7664,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsUInt64
-				},
+				eval: AbsUInt64,
 			},
 			{
 				overloadId: 2,
@@ -8424,9 +7672,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsFloat64
-				},
+				eval: AbsFloat64,
 			},
 			{
 				overloadId: 3,
@@ -8434,9 +7680,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsDecimal64
-				},
+				eval: AbsDecimal64,
 			},
 			{
 				overloadId: 4,
@@ -8444,9 +7688,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsDecimal128
-				},
+				eval: AbsDecimal128,
 			},
 			{
 				overloadId: 5,
@@ -8454,9 +7696,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsDecimal256
-				},
+				eval: AbsDecimal256,
 			},
 			{
 				overloadId: 6,
@@ -8464,9 +7704,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsArray[float32]
-				},
+				eval: AbsArray[float32],
 			},
 			{
 				overloadId: 7,
@@ -8474,9 +7712,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return AbsArray[float64]
-				},
+				eval: AbsArray[float64],
 			},
 		},
 	},
@@ -8494,9 +7730,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSqrt
-				},
+				eval: builtInSqrt,
 			},
 			{
 				overloadId: 1,
@@ -8504,9 +7738,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_array_float64, parameters[0].Width, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSqrtArray[float32]
-				},
+				eval: builtInSqrtArray[float32],
 			},
 			{
 				overloadId: 2,
@@ -8514,9 +7746,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_array_float64, parameters[0].Width, 0)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSqrtArray[float64]
-				},
+				eval: builtInSqrtArray[float64],
 			},
 		},
 	},
@@ -8534,9 +7764,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SignInt64
-				},
+				eval: SignInt64,
 			},
 			{
 				overloadId: 1,
@@ -8544,9 +7772,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SignUInt64
-				},
+				eval: SignUInt64,
 			},
 			{
 				overloadId: 2,
@@ -8554,9 +7780,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SignFloat64
-				},
+				eval: SignFloat64,
 			},
 			{
 				overloadId: 3,
@@ -8564,9 +7788,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SignDecimal64
-				},
+				eval: SignDecimal64,
 			},
 			{
 				overloadId: 4,
@@ -8574,9 +7796,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SignDecimal128
-				},
+				eval: SignDecimal128,
 			},
 			{
 				overloadId: 5,
@@ -8584,9 +7804,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return SignDecimal256
-				},
+				eval: SignDecimal256,
 			},
 		},
 	},
@@ -8604,9 +7822,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInACos
-				},
+				eval: builtInACos,
 			},
 		},
 	},
@@ -8625,9 +7841,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInASin
-				},
+				eval: builtInASin,
 			},
 		},
 	},
@@ -8646,9 +7860,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInATan
-				},
+				eval: builtInATan,
 			},
 
 			{
@@ -8657,9 +7869,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInATan2
-				},
+				eval: builtInATan2,
 			},
 		},
 	},
@@ -8678,9 +7888,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInATan2
-				},
+				eval: builtInATan2,
 			},
 		},
 	},
@@ -8699,9 +7907,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInDegrees
-				},
+				eval: builtInDegrees,
 			},
 		},
 	},
@@ -8720,9 +7926,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInRadians
-				},
+				eval: builtInRadians,
 			},
 		},
 	},
@@ -8741,9 +7945,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[uint8]
-				},
+				eval: Bin[uint8],
 			},
 			{
 				overloadId: 1,
@@ -8751,9 +7953,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[uint16]
-				},
+				eval: Bin[uint16],
 			},
 			{
 				overloadId: 2,
@@ -8761,9 +7961,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[uint32]
-				},
+				eval: Bin[uint32],
 			},
 			{
 				overloadId: 3,
@@ -8771,9 +7969,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[uint64]
-				},
+				eval: Bin[uint64],
 			},
 			{
 				overloadId: 4,
@@ -8781,9 +7977,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[int8]
-				},
+				eval: Bin[int8],
 			},
 			{
 				overloadId: 5,
@@ -8791,9 +7985,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[int16]
-				},
+				eval: Bin[int16],
 			},
 			{
 				overloadId: 6,
@@ -8801,9 +7993,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[int32]
-				},
+				eval: Bin[int32],
 			},
 			{
 				overloadId: 7,
@@ -8811,9 +8001,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Bin[int64]
-				},
+				eval: Bin[int64],
 			},
 			{
 				overloadId: 8,
@@ -8821,9 +8009,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return BinFloat[float32]
-				},
+				eval: BinFloat[float32],
 			},
 			{
 				overloadId: 9,
@@ -8831,9 +8017,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return BinFloat[float64]
-				},
+				eval: BinFloat[float64],
 			},
 			{
 				overloadId: 10,
@@ -8841,9 +8025,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BinString
-				},
+				eval: BinString,
 			},
 			{
 				// BIN keeps a runtime-owned path for prepared parameters and
@@ -8854,9 +8036,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return binReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return BinDynamic
-				},
+				eval: BinDynamic,
 			},
 		},
 	},
@@ -8902,9 +8082,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[uint8]
-				},
+				eval: BitCountInteger[uint8],
 			},
 			{
 				overloadId: 1,
@@ -8912,9 +8090,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[uint16]
-				},
+				eval: BitCountInteger[uint16],
 			},
 			{
 				overloadId: 2,
@@ -8922,9 +8098,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[uint32]
-				},
+				eval: BitCountInteger[uint32],
 			},
 			{
 				overloadId: 3,
@@ -8932,9 +8106,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[uint64]
-				},
+				eval: BitCountInteger[uint64],
 			},
 			{
 				overloadId: 4,
@@ -8942,9 +8114,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[int8]
-				},
+				eval: BitCountInteger[int8],
 			},
 			{
 				overloadId: 5,
@@ -8952,9 +8122,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[int16]
-				},
+				eval: BitCountInteger[int16],
 			},
 			{
 				overloadId: 6,
@@ -8962,9 +8130,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[int32]
-				},
+				eval: BitCountInteger[int32],
 			},
 			{
 				overloadId: 7,
@@ -8972,9 +8138,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountInteger[int64]
-				},
+				eval: BitCountInteger[int64],
 			},
 			{
 				overloadId: BitCountRoundedFloat32Overload,
@@ -8982,9 +8146,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return bitCountRoundedFloat[float32]
-				},
+				eval: bitCountRoundedFloat[float32],
 			},
 			{
 				overloadId: BitCountRoundedFloat64Overload,
@@ -8992,9 +8154,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return bitCountRoundedFloat[float64]
-				},
+				eval: bitCountRoundedFloat[float64],
 			},
 			{
 				overloadId: 10,
@@ -9002,9 +8162,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountDecimal64
-				},
+				eval: BitCountDecimal64,
 			},
 			{
 				overloadId: 11,
@@ -9012,9 +8170,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountDecimal128
-				},
+				eval: BitCountDecimal128,
 			},
 			{
 				overloadId: 12,
@@ -9022,9 +8178,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountDecimal256
-				},
+				eval: BitCountDecimal256,
 			},
 			{
 				overloadId: 13,
@@ -9035,9 +8189,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountNonBinaryString
-				},
+				eval: BitCountNonBinaryString,
 			},
 			{
 				overloadId: 14,
@@ -9045,28 +8197,26 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCountBinaryString
-				},
+				eval: BitCountBinaryString,
 			},
 			{
 				overloadId: bitCountTruncatedFloat32Overload,
 				args:       []types.T{types.T_float32},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:      func() executeLogicOfOverload { return bitCountTruncatedFloat[float32] },
+				eval:       bitCountTruncatedFloat[float32],
 			},
 			{
 				overloadId: bitCountTruncatedFloat64Overload,
 				args:       []types.T{types.T_float64},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:      func() executeLogicOfOverload { return bitCountTruncatedFloat[float64] },
+				eval:       bitCountTruncatedFloat[float64],
 			},
 			{
 				// Match the reference x86 FLOAT field conversion on signed overflow.
 				overloadId: BitCountFloat32FieldOverload,
 				args:       []types.T{types.T_float32},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:      func() executeLogicOfOverload { return bitCountFloatField[float32](0x1p63, math.MinInt64, false) },
+				newOp:      func() Execution { return Execution{Eval: bitCountFloatField[float32](0x1p63, math.MinInt64, false)} },
 			},
 			{
 				// DOUBLE field conversion emits one truncation warning per selected row
@@ -9075,8 +8225,8 @@ var supportedMathBuiltIns = []FuncNew{
 				rowScopedDiagnostics: true,
 				args:                 []types.T{types.T_float64},
 				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp: func() executeLogicOfOverload {
-					return bitCountFloatField[float64](0x1.fffffffffffffp62, math.MaxInt64, true)
+				newOp: func() Execution {
+					return Execution{Eval: bitCountFloatField[float64](0x1.fffffffffffffp62, math.MaxInt64, true)}
 				},
 			},
 			{
@@ -9084,22 +8234,22 @@ var supportedMathBuiltIns = []FuncNew{
 				args:                 []types.T{types.T_float32},
 				rowScopedDiagnostics: true,
 				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:                func() executeLogicOfOverload { return bitCountFloatExpression[float32] },
+				eval:                 bitCountFloatExpression[float32],
 			},
 			{
 				overloadId:           BitCountFloat64ExpressionOverload,
 				args:                 []types.T{types.T_float64},
 				rowScopedDiagnostics: true,
 				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:                func() executeLogicOfOverload { return bitCountFloatExpression[float64] },
+				eval:                 bitCountFloatExpression[float64],
 			},
 			{
 				// Real literals clamp at 2^63 without a field warning.
 				overloadId: BitCountFloat64LiteralOverload,
 				args:       []types.T{types.T_float64},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp: func() executeLogicOfOverload {
-					return bitCountFloatField[float64](0x1p63, math.MaxInt64, false)
+				newOp: func() Execution {
+					return Execution{Eval: bitCountFloatField[float64](0x1p63, math.MaxInt64, false)}
 				},
 			},
 			{
@@ -9108,8 +8258,8 @@ var supportedMathBuiltIns = []FuncNew{
 				overloadId: BitCountFloat64ParamOverload,
 				args:       []types.T{types.T_float64},
 				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp: func() executeLogicOfOverload {
-					return bitCountFloatField[float64](0x1p63, math.MinInt64, false)
+				newOp: func() Execution {
+					return Execution{Eval: bitCountFloatField[float64](0x1p63, math.MinInt64, false)}
 				},
 			},
 		},
@@ -9130,9 +8280,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilUint64
-				},
+				eval: CeilUint64,
 			},
 			{
 				overloadId: 1,
@@ -9140,9 +8288,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilUint64
-				},
+				eval: CeilUint64,
 			},
 			{
 				overloadId: 2,
@@ -9150,9 +8296,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilInt64
-				},
+				eval: CeilInt64,
 			},
 			{
 				overloadId: 3,
@@ -9160,9 +8304,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilInt64
-				},
+				eval: CeilInt64,
 			},
 			{
 				overloadId: 4,
@@ -9170,9 +8312,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilFloat64
-				},
+				eval: CeilFloat64,
 			},
 			{
 				overloadId: 5,
@@ -9180,9 +8320,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilFloat64
-				},
+				eval: CeilFloat64,
 			},
 			{
 				overloadId: 6,
@@ -9190,9 +8328,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilDecimal64
-				},
+				eval: CeilDecimal64,
 			},
 			{
 				overloadId: 7,
@@ -9200,9 +8336,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilDecimal64
-				},
+				eval: CeilDecimal64,
 			},
 			{
 				overloadId: 8,
@@ -9210,9 +8344,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilDecimal128
-				},
+				eval: CeilDecimal128,
 			},
 			{
 				overloadId: 9,
@@ -9220,9 +8352,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilDecimal128
-				},
+				eval: CeilDecimal128,
 			},
 			{
 				overloadId: 10,
@@ -9230,9 +8360,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilDecimal256
-				},
+				eval: CeilDecimal256,
 			},
 			{
 				overloadId: 11,
@@ -9240,9 +8368,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilDecimal256
-				},
+				eval: CeilDecimal256,
 			},
 			{
 				overloadId: 12,
@@ -9250,9 +8376,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CeilStr
-				},
+				eval: CeilStr,
 			},
 		},
 	},
@@ -9271,9 +8395,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCos
-				},
+				eval: builtInCos,
 			},
 		},
 	},
@@ -9292,9 +8414,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCot
-				},
+				eval: builtInCot,
 			},
 		},
 	},
@@ -9315,8 +8435,8 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return newCrc32ExecContext().builtInCrc32
+				newOp: func() Execution {
+					return Execution{Eval: newCrc32ExecContext().builtInCrc32}
 				},
 			},
 		},
@@ -9336,9 +8456,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInExp
-				},
+				eval: builtInExp,
 			},
 		},
 	},
@@ -9358,9 +8476,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorUInt64
-				},
+				eval: FloorUInt64,
 			},
 			{
 				overloadId: 1,
@@ -9368,9 +8484,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorUInt64
-				},
+				eval: FloorUInt64,
 			},
 			{
 				overloadId: 2,
@@ -9378,9 +8492,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorInt64
-				},
+				eval: FloorInt64,
 			},
 			{
 				overloadId: 3,
@@ -9388,9 +8500,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorInt64
-				},
+				eval: FloorInt64,
 			},
 			{
 				overloadId: 4,
@@ -9398,9 +8508,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorFloat64
-				},
+				eval: FloorFloat64,
 			},
 			{
 				overloadId: 5,
@@ -9408,9 +8516,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorFloat64
-				},
+				eval: FloorFloat64,
 			},
 			{
 				overloadId: 6,
@@ -9418,9 +8524,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorDecimal64
-				},
+				eval: FloorDecimal64,
 			},
 			{
 				overloadId: 7,
@@ -9428,9 +8532,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorDecimal64
-				},
+				eval: FloorDecimal64,
 			},
 			{
 				overloadId: 8,
@@ -9438,9 +8540,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorDecimal128
-				},
+				eval: FloorDecimal128,
 			},
 			{
 				overloadId: 9,
@@ -9448,9 +8548,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorDecimal128
-				},
+				eval: FloorDecimal128,
 			},
 			{
 				overloadId: 10,
@@ -9458,9 +8556,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorDecimal256
-				},
+				eval: FloorDecimal256,
 			},
 			{
 				overloadId: 11,
@@ -9468,9 +8564,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorDecimal256
-				},
+				eval: FloorDecimal256,
 			},
 			{
 				overloadId: 12,
@@ -9478,9 +8572,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FloorStr
-				},
+				eval: FloorStr,
 			},
 		},
 	},
@@ -9501,9 +8593,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return stringHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexString
-				},
+				eval: HexString,
 			},
 			{
 				overloadId: 1,
@@ -9511,9 +8601,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return stringHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexString
-				},
+				eval: HexString,
 			},
 			{
 				overloadId: 2,
@@ -9521,9 +8609,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexInt64
-				},
+				eval: HexInt64,
 			},
 			{
 				overloadId: 3,
@@ -9531,9 +8617,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexUint64
-				},
+				eval: HexUint64,
 			},
 			{
 				overloadId: 4,
@@ -9541,9 +8625,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexLegacyFloat32
-				},
+				eval: HexLegacyFloat32,
 			},
 			{
 				overloadId: 5,
@@ -9551,9 +8633,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexLegacyFloat64
-				},
+				eval: HexLegacyFloat64,
 			},
 			{
 				overloadId: 6,
@@ -9561,9 +8641,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return arrayHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexArray
-				},
+				eval: HexArray,
 			},
 			{
 				overloadId: 7,
@@ -9571,9 +8649,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return arrayHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexArray
-				},
+				eval: HexArray,
 			},
 			{
 				overloadId: HexMySQLNumericOverloadStart,
@@ -9581,9 +8657,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexDecimal64
-				},
+				eval: HexDecimal64,
 			},
 			{
 				overloadId: 9,
@@ -9591,9 +8665,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexDecimal128
-				},
+				eval: HexDecimal128,
 			},
 			{
 				overloadId: 10,
@@ -9601,9 +8673,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexDecimal256
-				},
+				eval: HexDecimal256,
 			},
 			{
 				overloadId: HexFloat32Overload,
@@ -9611,9 +8681,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexFloat32
-				},
+				eval: HexFloat32,
 			},
 			{
 				overloadId: HexFloat64Overload,
@@ -9621,9 +8689,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexFloat64
-				},
+				eval: HexFloat64,
 			},
 			{
 				overloadId: HexExplicitFloat32Overload,
@@ -9631,9 +8697,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexExplicitFloat32
-				},
+				eval: HexExplicitFloat32,
 			},
 			{
 				overloadId: HexExplicitFloat64Overload,
@@ -9641,9 +8705,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return numericHexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return HexExplicitFloat64
-				},
+				eval: HexExplicitFloat64,
 			},
 		},
 	},
@@ -9662,9 +8724,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return unhexReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Unhex
-				},
+				eval: Unhex,
 			},
 		},
 	},
@@ -9683,9 +8743,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedVarcharReturnType(32)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Md5
-				},
+				eval: Md5,
 			},
 			{
 				overloadId: 1,
@@ -9693,9 +8751,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedVarcharReturnType(32)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Md5
-				},
+				eval: Md5,
 			},
 			{
 				overloadId: 2,
@@ -9703,9 +8759,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedVarcharReturnType(32)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Md5
-				},
+				eval: Md5,
 			},
 		},
 	},
@@ -9725,9 +8779,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLn
-				},
+				eval: builtInLn,
 			},
 		},
 	},
@@ -9747,9 +8799,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLn
-				},
+				eval: builtInLn,
 			},
 			{
 				overloadId:           1,
@@ -9758,9 +8808,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLog
-				},
+				eval: builtInLog,
 			},
 		},
 	},
@@ -9780,9 +8828,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLog2
-				},
+				eval: builtInLog2,
 			},
 		},
 	},
@@ -9802,9 +8848,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInLog10
-				},
+				eval: builtInLog10,
 			},
 		},
 	},
@@ -9823,9 +8867,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[uint8]
-				},
+				eval: Oct[uint8],
 			},
 			{
 				overloadId: 1,
@@ -9833,9 +8875,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[uint16]
-				},
+				eval: Oct[uint16],
 			},
 			{
 				overloadId: 2,
@@ -9843,9 +8883,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[uint32]
-				},
+				eval: Oct[uint32],
 			},
 			{
 				overloadId: 3,
@@ -9853,9 +8891,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[uint64]
-				},
+				eval: Oct[uint64],
 			},
 			{
 				overloadId: 4,
@@ -9863,9 +8899,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[int8]
-				},
+				eval: Oct[int8],
 			},
 			{
 				overloadId: 5,
@@ -9873,9 +8907,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[int16]
-				},
+				eval: Oct[int16],
 			},
 			{
 				overloadId: 6,
@@ -9883,9 +8915,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[int32]
-				},
+				eval: Oct[int32],
 			},
 			{
 				overloadId: 7,
@@ -9893,9 +8923,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[int64]
-				},
+				eval: Oct[int64],
 			},
 			{
 				overloadId: 8,
@@ -9903,9 +8931,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctFloat[float32]
-				},
+				eval: OctFloat[float32],
 			},
 			{
 				overloadId: 9,
@@ -9913,9 +8939,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctFloat[float64]
-				},
+				eval: OctFloat[float64],
 			},
 			{
 				overloadId: 10,
@@ -9923,9 +8947,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctDate
-				},
+				eval: OctDate,
 			},
 			{
 				overloadId: 11,
@@ -9933,9 +8955,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctDatetime
-				},
+				eval: OctDatetime,
 			},
 			{
 				overloadId: 12,
@@ -9943,9 +8963,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctString
-				},
+				eval: OctString,
 			},
 			{
 				overloadId: 13,
@@ -9953,9 +8971,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctString
-				},
+				eval: OctString,
 			},
 			{
 				overloadId: 14,
@@ -9963,9 +8979,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctString
-				},
+				eval: OctString,
 			},
 			{
 				overloadId: 15,
@@ -9973,9 +8987,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctTime
-				},
+				eval: OctTime,
 			},
 			{
 				overloadId: 16,
@@ -9983,9 +8995,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Oct[uint64]
-				},
+				eval: Oct[uint64],
 			},
 			{
 				overloadId: 17,
@@ -9993,9 +9003,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctString
-				},
+				eval: OctString,
 			},
 			{
 				overloadId: 18,
@@ -10003,9 +9011,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctString
-				},
+				eval: OctString,
 			},
 			{
 				overloadId: 19,
@@ -10013,9 +9019,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return octalResultType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return OctString
-				},
+				eval: OctString,
 			},
 		}),
 	},
@@ -10034,9 +9038,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Pi
-				},
+				eval: Pi,
 			},
 		},
 	},
@@ -10057,9 +9059,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return powerLegacy
-				},
+				eval: powerLegacy,
 			},
 			{
 				overloadId: powerNullOnNonFiniteOverload,
@@ -10067,9 +9067,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Power
-				},
+				eval: Power,
 			},
 		},
 	},
@@ -10090,9 +9088,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInRand
-				},
+				eval: builtInRand,
 			},
 		},
 	},
@@ -10112,9 +9108,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundUint64
-				},
+				eval: RoundUint64,
 			},
 			{
 				overloadId: 1,
@@ -10122,9 +9116,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundUint64
-				},
+				eval: RoundUint64,
 			},
 			{
 				overloadId: 2,
@@ -10132,9 +9124,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundInt64
-				},
+				eval: RoundInt64,
 			},
 			{
 				overloadId: 3,
@@ -10142,9 +9132,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundInt64
-				},
+				eval: RoundInt64,
 			},
 			{
 				overloadId: 4,
@@ -10152,9 +9140,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundFloat64
-				},
+				eval: RoundFloat64,
 			},
 			{
 				overloadId: 5,
@@ -10162,9 +9148,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundFloat64
-				},
+				eval: RoundFloat64,
 			},
 			{
 				overloadId: 6,
@@ -10172,9 +9156,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundDecimal64
-				},
+				eval: RoundDecimal64,
 			},
 			{
 				overloadId: 7,
@@ -10182,9 +9164,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundDecimal64
-				},
+				eval: RoundDecimal64,
 			},
 			{
 				overloadId: 8,
@@ -10192,9 +9172,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundDecimal128
-				},
+				eval: RoundDecimal128,
 			},
 			{
 				overloadId: 9,
@@ -10202,9 +9180,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundDecimal128
-				},
+				eval: RoundDecimal128,
 			},
 			{
 				overloadId: 10,
@@ -10212,9 +9188,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundDecimal256
-				},
+				eval: RoundDecimal256,
 			},
 			{
 				overloadId: 11,
@@ -10222,9 +9196,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return RoundDecimal256
-				},
+				eval: RoundDecimal256,
 			},
 		},
 	},
@@ -10244,9 +9216,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateUint64
-				},
+				eval: TruncateUint64,
 			},
 			{
 				overloadId: 1,
@@ -10254,9 +9224,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateUint64
-				},
+				eval: TruncateUint64,
 			},
 			{
 				overloadId: 2,
@@ -10264,9 +9232,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateInt64
-				},
+				eval: TruncateInt64,
 			},
 			{
 				overloadId: 3,
@@ -10274,9 +9240,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateInt64
-				},
+				eval: TruncateInt64,
 			},
 			{
 				overloadId: 4,
@@ -10284,9 +9248,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateFloat64
-				},
+				eval: TruncateFloat64,
 			},
 			{
 				overloadId: 5,
@@ -10294,9 +9256,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateFloat64
-				},
+				eval: TruncateFloat64,
 			},
 			{
 				overloadId: 6,
@@ -10304,9 +9264,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateDecimal64
-				},
+				eval: TruncateDecimal64,
 			},
 			{
 				overloadId: 7,
@@ -10314,9 +9272,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateDecimal64
-				},
+				eval: TruncateDecimal64,
 			},
 			{
 				overloadId: 8,
@@ -10324,9 +9280,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateDecimal128
-				},
+				eval: TruncateDecimal128,
 			},
 			{
 				overloadId: 9,
@@ -10334,9 +9288,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateDecimal128
-				},
+				eval: TruncateDecimal128,
 			},
 			{
 				overloadId: 10,
@@ -10344,9 +9296,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateDecimal256
-				},
+				eval: TruncateDecimal256,
 			},
 			{
 				overloadId: 11,
@@ -10354,9 +9304,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateDecimal256
-				},
+				eval: TruncateDecimal256,
 			},
 		},
 	},
@@ -10375,9 +9323,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSin
-				},
+				eval: builtInSin,
 			},
 		},
 	},
@@ -10396,9 +9342,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSinh
-				},
+				eval: builtInSinh,
 			},
 		},
 	},
@@ -10417,9 +9361,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInTan
-				},
+				eval: builtInTan,
 			},
 		},
 	},
@@ -10437,9 +9379,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInTanh
-				},
+				eval: builtInTanh,
 			},
 		},
 	},
@@ -10457,9 +9397,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCosh
-				},
+				eval: builtInCosh,
 			},
 		},
 	},
@@ -10477,9 +9415,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInASinh
-				},
+				eval: builtInASinh,
 			},
 		},
 	},
@@ -10497,9 +9433,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInACosh
-				},
+				eval: builtInACosh,
 			},
 		},
 	},
@@ -10517,9 +9451,7 @@ var supportedMathBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInATanh
-				},
+				eval: builtInATanh,
 			},
 		},
 	},
@@ -10552,9 +9484,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					typ.Scale = 6
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return TSToTimestamp
-				},
+				eval: TSToTimestamp,
 			},
 		},
 	},
@@ -10573,9 +9503,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return ConvertTz
-				},
+				eval: ConvertTz,
 			},
 		},
 	},
@@ -10595,9 +9523,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CurrentDate
-				},
+				eval: CurrentDate,
 			},
 		},
 	},
@@ -10617,9 +9543,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return UtcDate
-				},
+				eval: UtcDate,
 			},
 		},
 	},
@@ -10648,9 +9572,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					typ.Scale = 0
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentTimestamp
-				},
+				eval: builtInCurrentTimestamp,
 			},
 		},
 	},
@@ -10679,9 +9601,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					typ.Scale = 0
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentTimestamp
-				},
+				eval: builtInCurrentTimestamp,
 			},
 		},
 	},
@@ -10711,9 +9631,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					typ.Scale = 0
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSysdate
-				},
+				eval: builtInSysdate,
 			},
 		},
 	},
@@ -10742,9 +9660,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					typ.Scale = 0
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentTime
-				},
+				eval: builtInCurrentTime,
 			},
 		},
 	},
@@ -10775,9 +9691,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					typ.Scale = 0
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUtcTime
-				},
+				eval: builtInUtcTime,
 			},
 		},
 	},
@@ -10796,9 +9710,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToDate
-				},
+				eval: DateToDate,
 			},
 			{
 				overloadId: 1,
@@ -10806,9 +9718,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeToDate
-				},
+				eval: TimeToDate,
 			},
 			{
 				overloadId: 2,
@@ -10816,9 +9726,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToDate
-				},
+				eval: DatetimeToDate,
 			},
 			{
 				overloadId: 3,
@@ -10826,9 +9734,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToDate
-				},
+				eval: DateStringToDate,
 			},
 			{
 				overloadId: 4,
@@ -10836,9 +9742,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToDate
-				},
+				eval: DateStringToDate,
 			},
 		},
 	},
@@ -10857,9 +9761,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateAdd
-				},
+				eval: DateAdd,
 			},
 			{
 				overloadId: 1,
@@ -10867,9 +9769,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeAdd
-				},
+				eval: DatetimeAdd,
 			},
 			{
 				overloadId: 2,
@@ -10877,9 +9777,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringAdd
-				},
+				eval: DateStringAdd,
 			},
 			{
 				overloadId: 3,
@@ -10887,9 +9785,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_char.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringAdd
-				},
+				eval: DateStringAdd,
 			},
 			{
 				overloadId: 4,
@@ -10897,9 +9793,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAdd
-				},
+				eval: TimestampAdd,
 			},
 			{
 				overloadId: 5,
@@ -10907,9 +9801,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeAdd
-				},
+				eval: TimeAdd,
 			},
 			{
 				overloadId: 6,
@@ -10917,9 +9809,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringAdd
-				},
+				eval: DateStringAdd,
 			},
 			{
 				overloadId: 7,
@@ -10927,21 +9817,19 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateIntAdd
-				},
+				eval: DateIntAdd,
 			},
 			// Raw interval parsing is deterministic for its inputs. Keeping these
 			// overloads foldable also lets statement-constant JOIN diagnostics
 			// retain one execution owner; genuinely row-scoped inputs stay dynamic.
-			{overloadId: 8, args: []types.T{types.T_time, types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
-			{overloadId: 9, args: []types.T{types.T_time, types.T_char, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
-			{overloadId: 10, args: []types.T{types.T_time, types.T_text, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
-			{overloadId: 11, args: []types.T{types.T_time, types.T_float32, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
-			{overloadId: 12, args: []types.T{types.T_time, types.T_float64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
-			{overloadId: 13, args: []types.T{types.T_time, types.T_decimal64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
-			{overloadId: 14, args: []types.T{types.T_time, types.T_decimal128, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
-			{overloadId: 15, args: []types.T{types.T_time, types.T_decimal256, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeAddRaw }},
+			{overloadId: 8, args: []types.T{types.T_time, types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
+			{overloadId: 9, args: []types.T{types.T_time, types.T_char, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
+			{overloadId: 10, args: []types.T{types.T_time, types.T_text, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
+			{overloadId: 11, args: []types.T{types.T_time, types.T_float32, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
+			{overloadId: 12, args: []types.T{types.T_time, types.T_float64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
+			{overloadId: 13, args: []types.T{types.T_time, types.T_decimal64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
+			{overloadId: 14, args: []types.T{types.T_time, types.T_decimal128, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
+			{overloadId: 15, args: []types.T{types.T_time, types.T_decimal256, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeAddRaw},
 		},
 	},
 
@@ -10959,9 +9847,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateFormat
-				},
+				eval: DateFormat,
 			},
 			{
 				overloadId: 1,
@@ -10969,11 +9855,9 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateFormat
-				},
+				eval: DateFormat,
 			},
-			{overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varchar.ToType() }, newOp: func() executeLogicOfOverload { return DateFormat }},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varchar.ToType() }, eval: DateFormat},
 		},
 	},
 
@@ -10991,9 +9875,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeFormat
-				},
+				eval: TimeFormat,
 			},
 			{
 				overloadId: 1,
@@ -11001,9 +9883,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeFormat
-				},
+				eval: TimeFormat,
 			},
 		},
 	},
@@ -11030,9 +9910,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					// The binder refines the scale when the unit literal is available.
 					return types.T_datetime.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddDate
-				},
+				eval: TimestampAddDate,
 			},
 			{
 				overloadId: 1,
@@ -11040,9 +9918,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToTypeWithScale(parameters[2].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddDatetime
-				},
+				eval: TimestampAddDatetime,
 			},
 			{
 				overloadId: 2,
@@ -11050,9 +9926,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToTypeWithScale(parameters[2].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddTimestamp
-				},
+				eval: TimestampAddTimestamp,
 			},
 			{
 				overloadId: 3,
@@ -11063,9 +9937,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					// The actual value format (DATE or DATETIME) depends on input string format and unit
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddString
-				},
+				eval: TimestampAddString,
 			},
 			{
 				overloadId: 4,
@@ -11073,9 +9945,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[2]
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddDate
-				},
+				eval: TimestampAddDate,
 			},
 			{
 				overloadId: 5,
@@ -11083,9 +9953,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToTypeWithScale(parameters[2].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddDatetime
-				},
+				eval: TimestampAddDatetime,
 			},
 			{
 				overloadId: 6,
@@ -11093,9 +9961,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToTypeWithScale(parameters[2].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddTimestamp
-				},
+				eval: TimestampAddTimestamp,
 			},
 			{
 				overloadId: 7,
@@ -11103,9 +9969,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampAddString
-				},
+				eval: TimestampAddString,
 			},
 		},
 	},
@@ -11124,9 +9988,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateSub
-				},
+				eval: DateSub,
 			},
 			{
 				overloadId: 1,
@@ -11134,9 +9996,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeSub
-				},
+				eval: DatetimeSub,
 			},
 			{
 				overloadId: 2,
@@ -11144,9 +10004,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringSub
-				},
+				eval: DateStringSub,
 			},
 			{
 				overloadId: 3,
@@ -11154,9 +10012,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_char.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringSub
-				},
+				eval: DateStringSub,
 			},
 			{
 				overloadId: 4,
@@ -11164,9 +10020,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampSub
-				},
+				eval: TimestampSub,
 			},
 			{
 				overloadId: 5,
@@ -11174,9 +10028,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringSub
-				},
+				eval: DateStringSub,
 			},
 			{
 				overloadId: 6,
@@ -11184,9 +10036,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeSub
-				},
+				eval: TimeSub,
 			},
 			{
 				overloadId: 7,
@@ -11194,18 +10044,16 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateIntSub
-				},
+				eval: DateIntSub,
 			},
-			{overloadId: 8, args: []types.T{types.T_time, types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
-			{overloadId: 9, args: []types.T{types.T_time, types.T_char, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
-			{overloadId: 10, args: []types.T{types.T_time, types.T_text, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
-			{overloadId: 11, args: []types.T{types.T_time, types.T_float32, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
-			{overloadId: 12, args: []types.T{types.T_time, types.T_float64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
-			{overloadId: 13, args: []types.T{types.T_time, types.T_decimal64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
-			{overloadId: 14, args: []types.T{types.T_time, types.T_decimal128, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
-			{overloadId: 15, args: []types.T{types.T_time, types.T_decimal256, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, newOp: func() executeLogicOfOverload { return TimeSubRaw }},
+			{overloadId: 8, args: []types.T{types.T_time, types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
+			{overloadId: 9, args: []types.T{types.T_time, types.T_char, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
+			{overloadId: 10, args: []types.T{types.T_time, types.T_text, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
+			{overloadId: 11, args: []types.T{types.T_time, types.T_float32, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
+			{overloadId: 12, args: []types.T{types.T_time, types.T_float64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
+			{overloadId: 13, args: []types.T{types.T_time, types.T_decimal64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
+			{overloadId: 14, args: []types.T{types.T_time, types.T_decimal128, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
+			{overloadId: 15, args: []types.T{types.T_time, types.T_decimal256, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_time.ToType() }, eval: TimeSubRaw},
 		},
 	},
 
@@ -11225,13 +10073,11 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInDateDiff
-				},
+				eval: builtInDateDiff,
 			},
-			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return stringDateDiff }},
-			{overloadId: 2, args: []types.T{types.T_varchar, types.T_date}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return stringDateDiff }},
-			{overloadId: 3, args: []types.T{types.T_date, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return stringDateDiff }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: stringDateDiff},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_date}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: stringDateDiff},
+			{overloadId: 3, args: []types.T{types.T_date, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: stringDateDiff},
 		},
 	},
 
@@ -11249,9 +10095,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToDay
-				},
+				eval: DateToDay,
 			},
 			{
 				overloadId: 1,
@@ -11259,9 +10103,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToDay
-				},
+				eval: DatetimeToDay,
 			},
 			{
 				overloadId: 2,
@@ -11269,9 +10111,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func([]types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToDay
-				},
+				eval: DateStringToDay,
 			},
 		},
 	},
@@ -11290,9 +10130,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DayOfYear
-				},
+				eval: DayOfYear,
 			},
 		},
 	},
@@ -11309,33 +10147,25 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_int64},
 				retType:    fromUnixTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeInt64
-				},
+				eval:       FromUnixTimeInt64,
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_uint64},
 				retType:    fromUnixTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeUint64
-				},
+				eval:       FromUnixTimeUint64,
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_float64},
 				retType:    fromUnixTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeFloat64
-				},
+				eval:       FromUnixTimeFloat64,
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_decimal256},
 				retType:    fromUnixTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeDecimal256
-				},
+				eval:       FromUnixTimeDecimal256,
 			},
 			{
 				overloadId: 4,
@@ -11343,9 +10173,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeInt64Format
-				},
+				eval: FromUnixTimeInt64Format,
 			},
 			{
 				overloadId: 5,
@@ -11353,9 +10181,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeUint64Format
-				},
+				eval: FromUnixTimeUint64Format,
 			},
 			{
 				overloadId: 6,
@@ -11363,9 +10189,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeFloat64Format
-				},
+				eval: FromUnixTimeFloat64Format,
 			},
 			{
 				overloadId: 7,
@@ -11373,9 +10197,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeDecimal256Format
-				},
+				eval: FromUnixTimeDecimal256Format,
 			},
 		},
 	},
@@ -11394,9 +10216,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToHour
-				},
+				eval: TimestampToHour,
 			},
 			{
 				overloadId: 1,
@@ -11404,9 +10224,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToHour
-				},
+				eval: DatetimeToHour,
 			},
 			{
 				overloadId: 2,
@@ -11414,9 +10232,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeToHour
-				},
+				eval: TimeToHour,
 			},
 			{
 				overloadId: 3,
@@ -11424,9 +10240,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToHour
-				},
+				eval: StringToHour,
 			},
 			{
 				overloadId: 4,
@@ -11434,9 +10248,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToHour
-				},
+				eval: StringToHour,
 			},
 			{
 				overloadId: 5,
@@ -11444,9 +10256,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToHour
-				},
+				eval: StringToHour,
 			},
 		},
 	},
@@ -11465,9 +10275,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToMinute
-				},
+				eval: TimestampToMinute,
 			},
 			{
 				overloadId: 1,
@@ -11475,9 +10283,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToMinute
-				},
+				eval: DatetimeToMinute,
 			},
 			{
 				overloadId: 2,
@@ -11485,9 +10291,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeToMinute
-				},
+				eval: TimeToMinute,
 			},
 			{
 				overloadId: 3,
@@ -11495,9 +10299,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToMinute
-				},
+				eval: StringToMinute,
 			},
 			{
 				overloadId: 4,
@@ -11505,9 +10307,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToMinute
-				},
+				eval: StringToMinute,
 			},
 			{
 				overloadId: 5,
@@ -11515,9 +10315,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToMinute
-				},
+				eval: StringToMinute,
 			},
 		},
 	},
@@ -11538,9 +10336,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInMoLogDate
-				},
+				eval: builtInMoLogDate,
 			},
 		},
 	},
@@ -11560,9 +10356,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInPurgeLog
-				},
+				eval: builtInPurgeLog,
 			},
 		},
 	},
@@ -11582,9 +10376,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalGetAdminName
-				},
+				eval: builtInInternalGetAdminName,
 			},
 		},
 	},
@@ -11604,9 +10396,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoFeatureRegistryUpsert
-				},
+				eval: MoFeatureRegistryUpsert,
 			},
 		},
 	},
@@ -11626,9 +10416,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoFeatureLimitUpsert
-				},
+				eval: MoFeatureLimitUpsert,
 			},
 		},
 	},
@@ -11648,9 +10436,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInMOCU
-				},
+				eval: buildInMOCU,
 			},
 			{
 				overloadId: 0,
@@ -11659,9 +10445,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInMOCU
-				},
+				eval: buildInMOCU,
 			},
 		},
 	},
@@ -11679,9 +10463,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInMOCUv1
-				},
+				eval: buildInMOCUv1,
 			},
 			{
 				overloadId: 0,
@@ -11690,9 +10472,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInMOCUv1
-				},
+				eval: buildInMOCUv1,
 			},
 		},
 	},
@@ -11712,9 +10492,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInM0ExplainPhy
-				},
+				eval: buildInM0ExplainPhy,
 			},
 			{
 				overloadId:      0,
@@ -11724,9 +10502,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return buildInM0ExplainPhy
-				},
+				eval: buildInM0ExplainPhy,
 			},
 		},
 	},
@@ -11745,9 +10521,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToMonth
-				},
+				eval: DateToMonth,
 			},
 			{
 				overloadId: 1,
@@ -11755,9 +10529,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToMonth
-				},
+				eval: DatetimeToMonth,
 			},
 			{
 				overloadId: 2,
@@ -11765,9 +10537,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToMonth
-				},
+				eval: DateStringToMonth,
 			},
 		},
 	},
@@ -11786,9 +10556,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeToSec
-				},
+				eval: TimeToSec,
 			},
 		},
 	},
@@ -11807,9 +10575,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToQuarter
-				},
+				eval: DateToQuarter,
 			},
 			{
 				overloadId: 1,
@@ -11817,9 +10583,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToQuarter
-				},
+				eval: DatetimeToQuarter,
 			},
 			{
 				overloadId: 2,
@@ -11827,9 +10591,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToQuarter
-				},
+				eval: TimestampToQuarter,
 			},
 			{
 				overloadId: 3,
@@ -11837,9 +10599,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToQuarter
-				},
+				eval: DateStringToQuarter,
 			},
 		},
 	},
@@ -11858,9 +10618,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToSecond
-				},
+				eval: TimestampToSecond,
 			},
 			{
 				overloadId: 1,
@@ -11868,9 +10626,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToSecond
-				},
+				eval: DatetimeToSecond,
 			},
 			{
 				overloadId: 2,
@@ -11878,9 +10634,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeToSecond
-				},
+				eval: TimeToSecond,
 			},
 			{
 				overloadId: 3,
@@ -11888,9 +10642,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToSecond
-				},
+				eval: StringToSecond,
 			},
 			{
 				overloadId: 4,
@@ -11898,9 +10650,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToSecond
-				},
+				eval: StringToSecond,
 			},
 			{
 				overloadId: 5,
@@ -11908,9 +10658,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToSecond
-				},
+				eval: StringToSecond,
 			},
 		},
 	},
@@ -11929,9 +10677,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToDayName
-				},
+				eval: DateToDayName,
 			},
 			{
 				overloadId: 1,
@@ -11939,9 +10685,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToDayName
-				},
+				eval: DatetimeToDayName,
 			},
 			{
 				overloadId: 2,
@@ -11949,9 +10693,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToDayName
-				},
+				eval: TimestampToDayName,
 			},
 			{
 				overloadId: 3,
@@ -11959,9 +10701,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToDayName
-				},
+				eval: DateStringToDayName,
 			},
 		},
 	},
@@ -11980,9 +10720,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToMonthName
-				},
+				eval: DateToMonthName,
 			},
 			{
 				overloadId: 1,
@@ -11990,9 +10728,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToMonthName
-				},
+				eval: DatetimeToMonthName,
 			},
 			{
 				overloadId: 2,
@@ -12000,9 +10736,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToMonthName
-				},
+				eval: TimestampToMonthName,
 			},
 			{
 				overloadId: 3,
@@ -12010,9 +10744,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToMonthName
-				},
+				eval: DateStringToMonthName,
 			},
 		},
 	},
@@ -12031,9 +10763,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToDay
-				},
+				eval: DateToDay,
 			},
 			{
 				overloadId: 1,
@@ -12041,9 +10771,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToDay
-				},
+				eval: DatetimeToDay,
 			},
 			{
 				overloadId: 2,
@@ -12051,9 +10779,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToDay
-				},
+				eval: TimestampToDay,
 			},
 			{
 				overloadId: 3,
@@ -12061,9 +10787,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToDay
-				},
+				eval: DateStringToDay,
 			},
 		},
 	},
@@ -12082,9 +10806,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToMicrosecond
-				},
+				eval: TimestampToMicrosecond,
 			},
 			{
 				overloadId: 1,
@@ -12092,9 +10814,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToMicrosecond
-				},
+				eval: DatetimeToMicrosecond,
 			},
 			{
 				overloadId: 2,
@@ -12102,9 +10822,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeToMicrosecond
-				},
+				eval: TimeToMicrosecond,
 			},
 			{
 				overloadId: 3,
@@ -12112,9 +10830,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToMicrosecond
-				},
+				eval: StringToMicrosecond,
 			},
 			{
 				overloadId: 4,
@@ -12122,9 +10838,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToMicrosecond
-				},
+				eval: StringToMicrosecond,
 			},
 			{
 				overloadId: 5,
@@ -12132,9 +10846,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StringToMicrosecond
-				},
+				eval: StringToMicrosecond,
 			},
 		},
 	},
@@ -12155,9 +10867,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.New(types.T_datetime, 0, normalizeStrToDateScale(parameters[2].Scale))
 				},
 
-				newOp: func() executeLogicOfOverload {
-					return builtInStrToDatetime
-				},
+				eval: builtInStrToDatetime,
 			},
 
 			{
@@ -12168,9 +10878,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_date.ToType()
 				},
 
-				newOp: func() executeLogicOfOverload {
-					return builtInStrToDate
-				},
+				eval: builtInStrToDate,
 			},
 
 			{
@@ -12181,9 +10889,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.New(types.T_time, 0, normalizeStrToDateScale(parameters[2].Scale))
 				},
 
-				newOp: func() executeLogicOfOverload {
-					return builtInStrToTime
-				},
+				eval: builtInStrToTime,
 			},
 		},
 	},
@@ -12202,9 +10908,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeToTime
-				},
+				eval: TimeToTime,
 			},
 			{
 				overloadId: 1,
@@ -12212,9 +10916,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToTime
-				},
+				eval: DateToTime,
 			},
 			{
 				overloadId: 2,
@@ -12222,9 +10924,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToTime
-				},
+				eval: DatetimeToTime,
 			},
 			{
 				overloadId: 3,
@@ -12232,9 +10932,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Int64ToTime
-				},
+				eval: Int64ToTime,
 			},
 			{
 				overloadId: 4,
@@ -12242,9 +10940,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(min(max(parameters[0].Scale, 0), 6))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Decimal128ToTime
-				},
+				eval: Decimal128ToTime,
 			},
 			{
 				overloadId: 5,
@@ -12252,9 +10948,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToTime
-				},
+				eval: DateStringToTime,
 			},
 			{
 				overloadId: 6,
@@ -12262,9 +10956,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToTime
-				},
+				eval: DateStringToTime,
 			},
 			{
 				overloadId: 7,
@@ -12272,9 +10964,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToTime
-				},
+				eval: DateStringToTime,
 			},
 			{
 				overloadId: 8,
@@ -12282,9 +10972,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToTime
-				},
+				eval: DateStringToTime,
 			},
 			{
 				overloadId: 9,
@@ -12292,9 +10980,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(parameters[0].Scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToTime
-				},
+				eval: TimestampToTime,
 			},
 			{
 				overloadId: 10,
@@ -12302,9 +10988,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(min(max(parameters[0].Scale, 0), 6))
 				},
-				newOp: func() executeLogicOfOverload {
-					return Decimal256ToTime
-				},
+				eval: Decimal256ToTime,
 			},
 		},
 	},
@@ -12324,9 +11008,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					scale := max(parameters[0].Scale, parameters[1].Scale)
 					return types.T_time.ToTypeWithScale(scale)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiff[types.Time]
-				},
+				eval: TimeDiff[types.Time],
 			},
 			{
 				overloadId: 1,
@@ -12334,9 +11016,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(max(parameters[0].Scale, parameters[1].Scale))
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiff[types.Datetime]
-				},
+				eval: TimeDiff[types.Datetime],
 			},
 			{
 				overloadId: 2,
@@ -12344,9 +11024,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_time, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiffString
-				},
+				eval: TimeDiffString,
 			},
 			{
 				overloadId: 3,
@@ -12354,9 +11032,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_time, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiffString
-				},
+				eval: TimeDiffString,
 			},
 			{
 				overloadId: 4,
@@ -12364,9 +11040,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_time, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiffString
-				},
+				eval: TimeDiffString,
 			},
 			{
 				overloadId: 5,
@@ -12374,9 +11048,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_time, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiffString
-				},
+				eval: TimeDiffString,
 			},
 			{
 				overloadId: 6,
@@ -12384,9 +11056,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_time, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiffString
-				},
+				eval: TimeDiffString,
 			},
 			{
 				overloadId: 7,
@@ -12394,9 +11064,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_time, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiffString
-				},
+				eval: TimeDiffString,
 			},
 			{
 				overloadId: 8,
@@ -12404,9 +11072,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_time, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimeDiffString
-				},
+				eval: TimeDiffString,
 			},
 		},
 	},
@@ -12426,9 +11092,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_timestamp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToTimestamp
-				},
+				eval: DateToTimestamp,
 			},
 			{
 				overloadId: 1,
@@ -12436,9 +11100,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_timestamp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToTimestamp
-				},
+				eval: DatetimeToTimestamp,
 			},
 			{
 				overloadId: 2,
@@ -12446,9 +11108,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_timestamp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToTimestamp
-				},
+				eval: TimestampToTimestamp,
 			},
 			{
 				overloadId: 3,
@@ -12456,9 +11116,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_timestamp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToTimestamp
-				},
+				eval: DateStringToTimestamp,
 			},
 			{
 				overloadId: 4,
@@ -12466,57 +11124,43 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_timestamp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToTimestamp
-				},
+				eval: DateStringToTimestamp,
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_any, types.T_any},
 				retType:    timestampPairReturnType,
-				newOp: func() executeLogicOfOverload {
-					return timestampWithTime
-				},
+				eval:       timestampWithTime,
 			},
 			{
 				overloadId: 6,
 				args:       []types.T{types.T_date},
 				retType:    timestampPairReturnType,
-				newOp: func() executeLogicOfOverload {
-					return timestampAsDatetime
-				},
+				eval:       timestampAsDatetime,
 			},
 			{
 				overloadId: 7,
 				args:       []types.T{types.T_datetime},
 				retType:    timestampPairReturnType,
-				newOp: func() executeLogicOfOverload {
-					return timestampAsDatetime
-				},
+				eval:       timestampAsDatetime,
 			},
 			{
 				overloadId: 8,
 				args:       []types.T{types.T_timestamp},
 				retType:    timestampPairReturnType,
-				newOp: func() executeLogicOfOverload {
-					return timestampAsDatetime
-				},
+				eval:       timestampAsDatetime,
 			},
 			{
 				overloadId: 9,
 				args:       []types.T{types.T_varchar},
 				retType:    timestampPairReturnType,
-				newOp: func() executeLogicOfOverload {
-					return timestampAsDatetime
-				},
+				eval:       timestampAsDatetime,
 			},
 			{
 				overloadId: 10,
 				args:       []types.T{types.T_char},
 				retType:    timestampPairReturnType,
-				newOp: func() executeLogicOfOverload {
-					return timestampAsDatetime
-				},
+				eval:       timestampAsDatetime,
 			},
 		},
 	},
@@ -12535,9 +11179,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiff
-				},
+				eval: TimestampDiff,
 			},
 			{
 				overloadId: 1,
@@ -12545,9 +11187,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffDate
-				},
+				eval: TimestampDiffDate,
 			},
 			{
 				overloadId: 2,
@@ -12555,9 +11195,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffTimestamp
-				},
+				eval: TimestampDiffTimestamp,
 			},
 			{
 				overloadId: 3,
@@ -12565,9 +11203,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffString
-				},
+				eval: TimestampDiffString,
 			},
 			{
 				overloadId: 4,
@@ -12575,9 +11211,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiff
-				},
+				eval: TimestampDiff,
 			},
 			{
 				overloadId: 5,
@@ -12585,9 +11219,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffDate
-				},
+				eval: TimestampDiffDate,
 			},
 			{
 				overloadId: 6,
@@ -12595,9 +11227,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffTimestamp
-				},
+				eval: TimestampDiffTimestamp,
 			},
 			{
 				overloadId: 7,
@@ -12605,9 +11235,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffString
-				},
+				eval: TimestampDiffString,
 			},
 			{
 				overloadId: 8,
@@ -12615,9 +11243,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffDateString
-				},
+				eval: TimestampDiffDateString,
 			},
 			{
 				overloadId: 9,
@@ -12625,9 +11251,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffStringDate
-				},
+				eval: TimestampDiffStringDate,
 			},
 			{
 				overloadId: 10,
@@ -12635,9 +11259,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffTimestampDate
-				},
+				eval: TimestampDiffTimestampDate,
 			},
 			{
 				overloadId: 11,
@@ -12645,9 +11267,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampDiffDateTimestamp
-				},
+				eval: TimestampDiffDateTimestamp,
 			},
 		},
 	},
@@ -12666,11 +11286,9 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInToDays
-				},
+				eval: builtInToDays,
 			},
-			{overloadId: 1, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return stringToDays }},
+			{overloadId: 1, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: stringToDays},
 		},
 	},
 
@@ -12689,9 +11307,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInFromDays
-				},
+				eval: builtInFromDays,
 			},
 		},
 	},
@@ -12710,9 +11326,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetFormat
-				},
+				eval: GetFormat,
 			},
 			{
 				overloadId: 1,
@@ -12720,9 +11334,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetFormat
-				},
+				eval: GetFormat,
 			},
 			{
 				overloadId: 2,
@@ -12730,9 +11342,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetFormat
-				},
+				eval: GetFormat,
 			},
 			{
 				overloadId: 3,
@@ -12740,9 +11350,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetFormat
-				},
+				eval: GetFormat,
 			},
 		},
 	},
@@ -12761,11 +11369,9 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInToSeconds
-				},
+				eval: builtInToSeconds,
 			},
-			{overloadId: 1, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return stringToSeconds }},
+			{overloadId: 1, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: stringToSeconds},
 		},
 	},
 
@@ -12785,9 +11391,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestamp
-				},
+				eval: builtInUnixTimestamp,
 			},
 			{
 				overloadId:      1,
@@ -12800,9 +11404,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					}
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampLegacy
-				},
+				eval: builtInUnixTimestampLegacy,
 			},
 			{
 				overloadId:      2,
@@ -12812,9 +11414,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToInt64Legacy
-				},
+				eval: builtInUnixTimestampVarcharToInt64Legacy,
 			},
 			{
 				overloadId:      3,
@@ -12824,9 +11424,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_decimal128, 38, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToDecimal128Legacy
-				},
+				eval: builtInUnixTimestampVarcharToDecimal128Legacy,
 			},
 			{
 				overloadId:      4,
@@ -12839,9 +11437,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					}
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampDatetimeLegacy
-				},
+				eval: builtInUnixTimestampDatetimeLegacy,
 			},
 			// IDs 0..4 belong to persisted expressions. New bindings use these
 			// range-corrected overloads without changing old defaults on upgrade.
@@ -12856,9 +11452,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					}
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestamp
-				},
+				eval: builtInUnixTimestamp,
 			},
 			{
 				overloadId:      6,
@@ -12868,9 +11462,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToInt64
-				},
+				eval: builtInUnixTimestampVarcharToInt64,
 			},
 			{
 				overloadId:      7,
@@ -12880,9 +11472,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_decimal128, 38, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToDecimal128
-				},
+				eval: builtInUnixTimestampVarcharToDecimal128,
 			},
 			{
 				overloadId:      8,
@@ -12895,9 +11485,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					}
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampDatetime
-				},
+				eval: builtInUnixTimestampDatetime,
 			},
 		},
 	},
@@ -12935,9 +11523,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					typ.Scale = scale
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return UTCTimestamp
-				},
+				eval: UTCTimestamp,
 			},
 		},
 	},
@@ -12958,9 +11544,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToWeek
-				},
+				eval: DateToWeek,
 			},
 			{
 				overloadId:      1,
@@ -12969,9 +11553,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToWeek
-				},
+				eval: DatetimeToWeek,
 			},
 			{
 				overloadId: 2,
@@ -12979,9 +11561,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToWeek
-				},
+				eval: DateToWeek,
 			},
 			{
 				overloadId: 3,
@@ -12989,12 +11569,10 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToWeek
-				},
+				eval: DatetimeToWeek,
 			},
-			{overloadId: 4, args: []types.T{types.T_varchar}, realTimeRelated: true, retType: func([]types.Type) types.Type { return types.T_int32.ToType() }, newOp: func() executeLogicOfOverload { return stringWeek }},
-			{overloadId: 5, args: []types.T{types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int32.ToType() }, newOp: func() executeLogicOfOverload { return stringWeek }},
+			{overloadId: 4, args: []types.T{types.T_varchar}, realTimeRelated: true, retType: func([]types.Type) types.Type { return types.T_int32.ToType() }, eval: stringWeek},
+			{overloadId: 5, args: []types.T{types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int32.ToType() }, eval: stringWeek},
 		},
 	},
 
@@ -13012,9 +11590,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToWeekOfYear
-				},
+				eval: DateToWeekOfYear,
 			},
 			{
 				overloadId: 1,
@@ -13022,9 +11598,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToWeekOfYear
-				},
+				eval: DatetimeToWeekOfYear,
 			},
 			{
 				overloadId: 2,
@@ -13032,9 +11606,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToWeekOfYear
-				},
+				eval: TimestampToWeekOfYear,
 			},
 			{
 				overloadId: 3,
@@ -13042,9 +11614,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToWeekOfYear
-				},
+				eval: DateStringToWeekOfYear,
 			},
 		},
 	},
@@ -13063,9 +11633,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToWeekday
-				},
+				eval: DateToWeekday,
 			},
 			{
 				overloadId: 1,
@@ -13073,9 +11641,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToWeekday
-				},
+				eval: DatetimeToWeekday,
 			},
 		},
 	},
@@ -13094,9 +11660,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToDayOfWeek
-				},
+				eval: DateToDayOfWeek,
 			},
 			{
 				overloadId: 1,
@@ -13104,9 +11668,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToDayOfWeek
-				},
+				eval: DatetimeToDayOfWeek,
 			},
 			{
 				overloadId: 2,
@@ -13114,11 +11676,9 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TimestampToDayOfWeek
-				},
+				eval: TimestampToDayOfWeek,
 			},
-			{overloadId: 3, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return stringDayOfWeek }},
+			{overloadId: 3, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: stringDayOfWeek},
 		},
 	},
 
@@ -13137,9 +11697,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekDate
-				},
+				eval: YearWeekDate,
 			},
 			{
 				overloadId: 1,
@@ -13147,9 +11705,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekDate
-				},
+				eval: YearWeekDate,
 			},
 			{
 				overloadId: 2,
@@ -13157,9 +11713,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekDatetime
-				},
+				eval: YearWeekDatetime,
 			},
 			{
 				overloadId: 3,
@@ -13167,9 +11721,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekDatetime
-				},
+				eval: YearWeekDatetime,
 			},
 			{
 				overloadId: 4,
@@ -13177,9 +11729,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekTimestamp
-				},
+				eval: YearWeekTimestamp,
 			},
 			{
 				overloadId: 5,
@@ -13187,9 +11737,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekTimestamp
-				},
+				eval: YearWeekTimestamp,
 			},
 			{
 				overloadId: 6,
@@ -13197,9 +11745,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekString
-				},
+				eval: YearWeekString,
 			},
 			{
 				overloadId: 7,
@@ -13207,9 +11753,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekString
-				},
+				eval: YearWeekString,
 			},
 			{
 				overloadId: 8,
@@ -13217,9 +11761,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekString
-				},
+				eval: YearWeekString,
 			},
 			{
 				overloadId: 9,
@@ -13227,9 +11769,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekString
-				},
+				eval: YearWeekString,
 			},
 			{
 				overloadId: 10,
@@ -13237,9 +11777,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekString
-				},
+				eval: YearWeekString,
 			},
 			{
 				overloadId: 11,
@@ -13247,9 +11785,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return YearWeekString
-				},
+				eval: YearWeekString,
 			},
 		},
 	},
@@ -13268,9 +11804,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateToYear
-				},
+				eval: DateToYear,
 			},
 			{
 				overloadId: 1,
@@ -13278,9 +11812,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DatetimeToYear
-				},
+				eval: DatetimeToYear,
 			},
 			{
 				overloadId: 2,
@@ -13288,9 +11820,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateStringToYear
-				},
+				eval: DateStringToYear,
 			},
 		},
 	},
@@ -13300,13 +11830,13 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: EXTRACTVALUE, class: plan.Function_STRICT, layout: STANDARD_FUNCTION,
 		checkFn: xmlFunctionCheck,
 		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar},
-			volatile: true, executionStable: true, retType: xmlFunctionReturnType, newOp: func() executeLogicOfOverload { return ExtractValue }}},
+			volatile: true, executionStable: true, retType: xmlFunctionReturnType, eval: ExtractValue}},
 	},
 	{
 		functionId: UPDATEXML, class: plan.Function_STRICT, layout: STANDARD_FUNCTION,
 		checkFn: xmlFunctionCheck,
 		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-			volatile: true, executionStable: true, retType: xmlFunctionReturnType, newOp: func() executeLogicOfOverload { return UpdateXML }}},
+			volatile: true, executionStable: true, retType: xmlFunctionReturnType, eval: UpdateXML}},
 	},
 
 	// function `date_trunc`
@@ -13323,9 +11853,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_datetime.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateTrunc
-				},
+				eval: DateTrunc,
 			},
 			{
 				overloadId: 1,
@@ -13333,9 +11861,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateTruncDate
-				},
+				eval: DateTruncDate,
 			},
 			{
 				overloadId: 2,
@@ -13343,9 +11869,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_timestamp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DateTruncTimestamp
-				},
+				eval: DateTruncTimestamp,
 			},
 		},
 	},
@@ -13453,9 +11977,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return AddFaultPoint
-				},
+				eval: AddFaultPoint,
 			},
 		},
 	},
@@ -13474,9 +11996,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return DisableFaultInjection
-				},
+				eval: DisableFaultInjection,
 			},
 		},
 	},
@@ -13495,9 +12015,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return EnableFaultInjection
-				},
+				eval: EnableFaultInjection,
 			},
 		},
 	},
@@ -13518,9 +12036,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FaultInject
-				},
+				eval: FaultInject,
 			},
 		},
 	},
@@ -13541,9 +12057,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return moLogtailAppliedTime
-				},
+				eval: moLogtailAppliedTime,
 			},
 		},
 	},
@@ -13564,9 +12078,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoCtl
-				},
+				eval: MoCtl,
 			},
 		},
 	},
@@ -13586,9 +12098,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoEnableMemUsageDetail
-				},
+				eval: MoEnableMemUsageDetail,
 			},
 		},
 	},
@@ -13608,9 +12118,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoDisableMemUsageDetail
-				},
+				eval: MoDisableMemUsageDetail,
 			},
 		},
 	},
@@ -13630,9 +12138,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RemoveFaultPoint
-				},
+				eval: RemoveFaultPoint,
 			},
 		},
 	},
@@ -13653,9 +12159,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Sleep[uint64]
-				},
+				eval: Sleep[uint64],
 			},
 			{
 				overloadId:      0,
@@ -13665,9 +12169,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameter []types.Type) types.Type {
 					return types.T_uint8.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Sleep[float64]
-				},
+				eval: Sleep[float64],
 			},
 		},
 	},
@@ -13687,9 +12189,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetLock
-				},
+				eval: GetLock,
 			},
 			{
 				overloadId:      1,
@@ -13699,9 +12199,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetLock
-				},
+				eval: GetLock,
 			},
 			{
 				overloadId:      2,
@@ -13711,9 +12209,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetLock
-				},
+				eval: GetLock,
 			},
 			{
 				overloadId:      3,
@@ -13723,9 +12219,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GetLock
-				},
+				eval: GetLock,
 			},
 		},
 	},
@@ -13746,9 +12240,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ReleaseLock
-				},
+				eval: ReleaseLock,
 			},
 		},
 	},
@@ -13769,9 +12261,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsFreeLock
-				},
+				eval: IsFreeLock,
 			},
 		},
 	},
@@ -13792,9 +12282,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsUsedLock
-				},
+				eval: IsUsedLock,
 			},
 		},
 	},
@@ -13815,9 +12303,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ReleaseAllLocks
-				},
+				eval: ReleaseAllLocks,
 			},
 		},
 	},
@@ -13837,9 +12323,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return TriggerFaultPoint
-				},
+				eval: TriggerFaultPoint,
 			},
 		},
 	},
@@ -13865,9 +12349,7 @@ var supportedControlBuiltIns = []FuncNew{
 					}
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return Truncate
-				},
+				eval: Truncate,
 			},
 			{
 				overloadId:      1,
@@ -13882,9 +12364,7 @@ var supportedControlBuiltIns = []FuncNew{
 					}
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return TruncateTimestamp
-				},
+				eval: TruncateTimestamp,
 			},
 		},
 	},
@@ -13906,9 +12386,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Divisor
-				},
+				eval: Divisor,
 			},
 		},
 	},
@@ -13927,9 +12405,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LastDay
-				},
+				eval: LastDay,
 			},
 			{
 				overloadId: 1,
@@ -13937,16 +12413,14 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_date.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LastDay
-				},
+				eval: LastDay,
 			},
 			{overloadId: 2, args: []types.T{types.T_date},
 				retType: func([]types.Type) types.Type { return types.T_date.ToType() },
-				newOp:   func() executeLogicOfOverload { return LastDay }},
+				eval:    LastDay},
 			{overloadId: 3, args: []types.T{types.T_datetime},
 				retType: func([]types.Type) types.Type { return types.T_date.ToType() },
-				newOp:   func() executeLogicOfOverload { return LastDay }},
+				eval:    LastDay},
 		},
 	},
 
@@ -13963,21 +12437,19 @@ var supportedControlBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp: func() executeLogicOfOverload {
-					return MakeDateString
-				},
+				eval:       MakeDateString,
 			},
 			{
 				overloadId: MakeDateIntegerOverload,
 				args:       []types.T{types.T_int64, types.T_int64},
 				retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:      func() executeLogicOfOverload { return makeDateInteger },
+				eval:       makeDateInteger,
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_int64, types.T_int64},
 				retType:    func([]types.Type) types.Type { return types.T_date.ToType() },
-				newOp:      func() executeLogicOfOverload { return makeDateIntegerDate },
+				eval:       makeDateIntegerDate,
 			},
 		},
 	},
@@ -13995,259 +12467,235 @@ var supportedControlBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_int64, types.T_int64, types.T_int64},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_uint64, types.T_uint64, types.T_uint64},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_float64, types.T_float64, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_int32, types.T_int32, types.T_int32},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 4,
 				args:       []types.T{types.T_uint32, types.T_uint32, types.T_uint32},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 5,
 				args:       []types.T{types.T_varchar, types.T_float64, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 6,
 				args:       []types.T{types.T_float64, types.T_varchar, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 7,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 8,
 				args:       []types.T{types.T_float64, types.T_float64, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 9,
 				args:       []types.T{types.T_varchar, types.T_float64, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 10,
 				args:       []types.T{types.T_float64, types.T_varchar, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 11,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return MakeTime
-				},
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 12,
 				args:       []types.T{types.T_decimal128, types.T_float64, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 13,
 				args:       []types.T{types.T_decimal128, types.T_varchar, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 14,
 				args:       []types.T{types.T_decimal128, types.T_decimal128, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 15,
 				args:       []types.T{types.T_decimal128, types.T_float64, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 16,
 				args:       []types.T{types.T_decimal128, types.T_varchar, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 17,
 				args:       []types.T{types.T_decimal128, types.T_decimal128, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 18,
 				args:       []types.T{types.T_float64, types.T_decimal128, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 19,
 				args:       []types.T{types.T_varchar, types.T_decimal128, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 20,
 				args:       []types.T{types.T_float64, types.T_decimal128, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 21,
 				args:       []types.T{types.T_varchar, types.T_decimal128, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 22,
 				args:       []types.T{types.T_decimal256, types.T_float64, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 23,
 				args:       []types.T{types.T_decimal256, types.T_varchar, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 24,
 				args:       []types.T{types.T_decimal256, types.T_decimal128, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 25,
 				args:       []types.T{types.T_decimal256, types.T_decimal256, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 26,
 				args:       []types.T{types.T_decimal256, types.T_float64, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 27,
 				args:       []types.T{types.T_decimal256, types.T_varchar, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 28,
 				args:       []types.T{types.T_decimal256, types.T_decimal128, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 29,
 				args:       []types.T{types.T_decimal256, types.T_decimal256, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 30,
 				args:       []types.T{types.T_float64, types.T_decimal256, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 31,
 				args:       []types.T{types.T_varchar, types.T_decimal256, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 32,
 				args:       []types.T{types.T_decimal128, types.T_decimal256, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 33,
 				args:       []types.T{types.T_float64, types.T_decimal256, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 34,
 				args:       []types.T{types.T_varchar, types.T_decimal256, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: 35,
 				args:       []types.T{types.T_decimal128, types.T_decimal256, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: MakeTimeIntegerFloatOverload,
 				args:       []types.T{types.T_int64, types.T_int64, types.T_float64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: MakeTimeIntegerExactOverload,
 				args:       []types.T{types.T_int64, types.T_int64, types.T_varchar},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 			{
 				overloadId: MakeTimeIntegerUnsignedOverload,
 				args:       []types.T{types.T_int64, types.T_int64, types.T_uint64},
 				retType:    makeTimeReturnType,
-				newOp:      func() executeLogicOfOverload { return MakeTime },
+				eval:       MakeTime,
 			},
 		},
 	},
@@ -14267,9 +12715,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
+				eval: PeriodAdd,
 			},
 			{
 				overloadId: 1,
@@ -14277,9 +12723,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
+				eval: PeriodAdd,
 			},
 			{
 				overloadId: 2,
@@ -14287,9 +12731,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
+				eval: PeriodAdd,
 			},
 			{
 				overloadId: 3,
@@ -14297,9 +12739,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
+				eval: PeriodAdd,
 			},
 			{
 				overloadId: 4,
@@ -14307,9 +12747,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
+				eval: PeriodAdd,
 			},
 			{
 				overloadId: 5,
@@ -14317,9 +12755,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
+				eval: PeriodAdd,
 			},
 			{
 				overloadId: 6,
@@ -14327,9 +12763,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
+				eval: PeriodAdd,
 			},
 		},
 	},
@@ -14349,9 +12783,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
+				eval: PeriodDiff,
 			},
 			{
 				overloadId: 1,
@@ -14359,9 +12791,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
+				eval: PeriodDiff,
 			},
 			{
 				overloadId: 2,
@@ -14369,9 +12799,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
+				eval: PeriodDiff,
 			},
 			{
 				overloadId: 3,
@@ -14379,9 +12807,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
+				eval: PeriodDiff,
 			},
 			{
 				overloadId: 4,
@@ -14389,9 +12815,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
+				eval: PeriodDiff,
 			},
 			{
 				overloadId: 5,
@@ -14399,9 +12823,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
+				eval: PeriodDiff,
 			},
 			{
 				overloadId: 6,
@@ -14409,9 +12831,7 @@ var supportedControlBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
+				eval: PeriodDiff,
 			},
 		},
 	},
@@ -14427,41 +12847,31 @@ var supportedControlBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_int64},
 				retType:    secToTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return SecToTime
-				},
+				eval:       SecToTime,
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_uint64},
 				retType:    secToTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return SecToTime
-				},
+				eval:       SecToTime,
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_float64},
 				retType:    secToTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return SecToTime
-				},
+				eval:       SecToTime,
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_varchar},
 				retType:    secToTimeReturnType,
-				newOp: func() executeLogicOfOverload {
-					return SecToTime
-				},
+				eval:       SecToTime,
 			},
 			{
 				overloadId: secToTimeTemporalFloatOverload,
 				args:       []types.T{types.T_float64},
 				retType:    secToTimeTemporalReturnType,
-				newOp: func() executeLogicOfOverload {
-					return SecToTime
-				},
+				eval:       SecToTime,
 			},
 		},
 	},
@@ -14481,7 +12891,7 @@ func fkIgnoreCheckBuiltin(id int) FuncNew {
 			retType: func([]types.Type) types.Type {
 				return types.T_bool.ToType()
 			},
-			newOp: func() executeLogicOfOverload { return fkIgnoreCheck },
+			eval: fkIgnoreCheck,
 		}},
 	}
 }
@@ -14495,14 +12905,14 @@ var supportedOthersBuiltIns = []FuncNew{
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
-			{overloadId: 1, args: []types.T{types.T_char}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
-			{overloadId: 2, args: []types.T{types.T_text}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
-			{overloadId: 3, args: []types.T{types.T_float32}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
-			{overloadId: 4, args: []types.T{types.T_float64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
-			{overloadId: 5, args: []types.T{types.T_decimal64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
-			{overloadId: 6, args: []types.T{types.T_decimal128}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
-			{overloadId: 7, args: []types.T{types.T_decimal256}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return TimestampAddSecondInterval }},
+			{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
+			{overloadId: 1, args: []types.T{types.T_char}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
+			{overloadId: 2, args: []types.T{types.T_text}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
+			{overloadId: 3, args: []types.T{types.T_float32}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
+			{overloadId: 4, args: []types.T{types.T_float64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
+			{overloadId: 5, args: []types.T{types.T_decimal64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
+			{overloadId: 6, args: []types.T{types.T_decimal128}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
+			{overloadId: 7, args: []types.T{types.T_decimal256}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: TimestampAddSecondInterval},
 		},
 	},
 	{
@@ -14511,14 +12921,14 @@ var supportedOthersBuiltIns = []FuncNew{
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
-			{overloadId: 1, args: []types.T{types.T_char, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
-			{overloadId: 2, args: []types.T{types.T_text, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
-			{overloadId: 3, args: []types.T{types.T_float32, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
-			{overloadId: 4, args: []types.T{types.T_float64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
-			{overloadId: 5, args: []types.T{types.T_decimal64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
-			{overloadId: 6, args: []types.T{types.T_decimal128, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
-			{overloadId: 7, args: []types.T{types.T_decimal256, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return ToIntervalMicrosecond }},
+			{overloadId: 0, args: []types.T{types.T_varchar, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
+			{overloadId: 1, args: []types.T{types.T_char, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
+			{overloadId: 2, args: []types.T{types.T_text, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
+			{overloadId: 3, args: []types.T{types.T_float32, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
+			{overloadId: 4, args: []types.T{types.T_float64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
+			{overloadId: 5, args: []types.T{types.T_decimal64, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
+			{overloadId: 6, args: []types.T{types.T_decimal128, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
+			{overloadId: 7, args: []types.T{types.T_decimal256, types.T_int64}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, eval: ToIntervalMicrosecond},
 		},
 	},
 	// Internal helper used by the interval binder for dynamic string values.
@@ -14532,19 +12942,19 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return ToInterval },
+				eval:       ToInterval,
 			},
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_char, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return ToInterval },
+				eval:       ToInterval,
 			},
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_text, types.T_int64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return ToInterval },
+				eval:       ToInterval,
 			},
 		},
 	},
@@ -14564,9 +12974,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_timestamp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BuildVersion
-				},
+				eval: BuildVersion,
 			},
 		},
 	},
@@ -14585,9 +12993,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Charset
-				},
+				eval: Charset,
 			},
 		},
 	},
@@ -14606,9 +13012,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Collation
-				},
+				eval: Collation,
 			},
 		},
 	},
@@ -14629,9 +13033,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedBinaryResultType(16)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Inet6Aton
-				},
+				eval: Inet6Aton,
 			},
 			{
 				overloadId: 1,
@@ -14639,9 +13041,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedBinaryResultType(16)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Inet6Aton
-				},
+				eval: Inet6Aton,
 			},
 			{
 				overloadId: 2,
@@ -14649,9 +13049,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedBinaryResultType(16)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Inet6Aton
-				},
+				eval: Inet6Aton,
 			},
 		},
 	},
@@ -14670,9 +13068,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inet6NtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Inet6Ntoa
-				},
+				eval: Inet6Ntoa,
 			},
 			{
 				overloadId: 1,
@@ -14680,9 +13076,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inet6NtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Inet6Ntoa
-				},
+				eval: Inet6Ntoa,
 			},
 			{
 				overloadId: 2,
@@ -14690,9 +13084,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inet6NtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return Inet6Ntoa
-				},
+				eval: Inet6Ntoa,
 			},
 		},
 	},
@@ -14711,9 +13103,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetAton
-				},
+				eval: InetAton,
 			},
 			{
 				overloadId: 1,
@@ -14721,9 +13111,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetAton
-				},
+				eval: InetAton,
 			},
 			{
 				overloadId: 2,
@@ -14731,9 +13119,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetAton
-				},
+				eval: InetAton,
 			},
 		},
 	},
@@ -14752,9 +13138,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 1,
@@ -14762,9 +13146,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 2,
@@ -14772,9 +13154,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 3,
@@ -14782,9 +13162,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 4,
@@ -14792,9 +13170,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 5,
@@ -14802,9 +13178,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 6,
@@ -14812,9 +13186,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 7,
@@ -14822,9 +13194,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 8,
@@ -14832,121 +13202,91 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return inetNtoaReturnType(parameters)
 				},
-				newOp: func() executeLogicOfOverload {
-					return InetNtoa
-				},
+				eval: InetNtoa,
 			},
 			{
 				overloadId: 9,
 				args:       []types.T{types.T_any},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 10,
 				args:       []types.T{types.T_bool},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 11,
 				args:       []types.T{types.T_date},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 12,
 				args:       []types.T{types.T_datetime},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 13,
 				args:       []types.T{types.T_timestamp},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 14,
 				args:       []types.T{types.T_time},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 15,
 				args:       []types.T{types.T_json},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 16,
 				args:       []types.T{types.T_char},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 17,
 				args:       []types.T{types.T_varchar},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 18,
 				args:       []types.T{types.T_text},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 19,
 				args:       []types.T{types.T_binary},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 20,
 				args:       []types.T{types.T_varbinary},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 21,
 				args:       []types.T{types.T_blob},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 			{
 				overloadId: 22,
 				args:       []types.T{types.T_year},
 				retType:    inetNtoaReturnType,
-				newOp: func() executeLogicOfOverload {
-					return InetNtoaDynamic
-				},
+				eval:       InetNtoaDynamic,
 			},
 		},
 	},
@@ -14963,9 +13303,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInterval
-				},
+				eval: builtInInterval,
 			},
 		},
 	},
@@ -14984,9 +13322,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4
-				},
+				eval: IsIPv4,
 			},
 			{
 				overloadId: 1,
@@ -14994,9 +13330,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4
-				},
+				eval: IsIPv4,
 			},
 			{
 				overloadId: 2,
@@ -15004,9 +13338,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4
-				},
+				eval: IsIPv4,
 			},
 		},
 	},
@@ -15025,9 +13357,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv6
-				},
+				eval: IsIPv6,
 			},
 			{
 				overloadId: 1,
@@ -15035,9 +13365,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv6
-				},
+				eval: IsIPv6,
 			},
 			{
 				overloadId: 2,
@@ -15045,9 +13373,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv6
-				},
+				eval: IsIPv6,
 			},
 		},
 	},
@@ -15066,9 +13392,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4Compat
-				},
+				eval: IsIPv4Compat,
 			},
 			{
 				overloadId: 1,
@@ -15076,9 +13400,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4Compat
-				},
+				eval: IsIPv4Compat,
 			},
 			{
 				overloadId: 2,
@@ -15086,9 +13408,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4Compat
-				},
+				eval: IsIPv4Compat,
 			},
 		},
 	},
@@ -15107,9 +13427,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4Mapped
-				},
+				eval: IsIPv4Mapped,
 			},
 			{
 				overloadId: 1,
@@ -15117,9 +13435,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4Mapped
-				},
+				eval: IsIPv4Mapped,
 			},
 			{
 				overloadId: 2,
@@ -15127,9 +13443,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return IsIPv4Mapped
-				},
+				eval: IsIPv4Mapped,
 			},
 		},
 	},
@@ -15149,9 +13463,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ConnectionID
-				},
+				eval: ConnectionID,
 			},
 		},
 	},
@@ -15170,9 +13482,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentAccountID
-				},
+				eval: builtInCurrentAccountID,
 			},
 		},
 	},
@@ -15191,9 +13501,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentAccountName
-				},
+				eval: builtInCurrentAccountName,
 			},
 		},
 	},
@@ -15212,9 +13520,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentRole
-				},
+				eval: builtInCurrentRole,
 			},
 		},
 	},
@@ -15234,9 +13540,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentRoleID
-				},
+				eval: builtInCurrentRoleID,
 			},
 		},
 	},
@@ -15255,9 +13559,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentUserID
-				},
+				eval: builtInCurrentUserID,
 			},
 		},
 	},
@@ -15277,9 +13579,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentRoleName
-				},
+				eval: builtInCurrentRoleName,
 			},
 		},
 	},
@@ -15298,9 +13598,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInCurrentUserName
-				},
+				eval: builtInCurrentUserName,
 			},
 		},
 	},
@@ -15322,9 +13620,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInDatabase
-				},
+				eval: builtInDatabase,
 			},
 		},
 	},
@@ -15345,9 +13641,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return FoundRows
-				},
+				eval: FoundRows,
 			},
 		},
 	},
@@ -15367,9 +13661,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GitVersion
-				},
+				eval: GitVersion,
 			},
 		},
 	},
@@ -15393,9 +13685,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInHash
-				},
+				eval: builtInHash,
 			},
 		},
 	},
@@ -15418,9 +13708,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInHashPartition
-				},
+				eval: builtInHashPartition,
 			},
 		},
 	},
@@ -15446,9 +13734,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					}
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInNameConst
-				},
+				eval: builtInNameConst,
 			},
 		},
 	},
@@ -15467,9 +13753,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return ICULIBVersion
-				},
+				eval: ICULIBVersion,
 			},
 		},
 	},
@@ -15485,9 +13769,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				retType:    iffReturnType,
-				newOp: func() executeLogicOfOverload {
-					return iffFn
-				},
+				eval:       iffFn,
 			},
 		},
 	},
@@ -15508,9 +13790,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalAutoIncrement
-				},
+				eval: builtInInternalAutoIncrement,
 			},
 		},
 	},
@@ -15531,9 +13811,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInIsLegacyTemporaryTable
-				},
+				eval: builtInIsLegacyTemporaryTable,
 			},
 		},
 	},
@@ -15551,9 +13829,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInIsPhysicalIndex
-				},
+				eval: builtInIsPhysicalIndex,
 			},
 		},
 	},
@@ -15574,9 +13850,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInViewDefinition
-				},
+				eval: builtInViewDefinition,
 			},
 		},
 	},
@@ -15597,9 +13871,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInViewCheckOption
-				},
+				eval: builtInViewCheckOption,
 			},
 		},
 	},
@@ -15623,9 +13895,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalIndexSubPart
-				},
+				eval: builtInInternalIndexSubPart,
 			},
 		},
 	},
@@ -15646,9 +13916,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalCharLength
-				},
+				eval: builtInInternalCharLength,
 			},
 			// Declared ENUM/SET labels derive the label-aware character
 			// metadata of information_schema.COLUMNS.
@@ -15660,9 +13928,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalCharLength
-				},
+				eval: builtInInternalCharLength,
 			},
 		},
 	},
@@ -15683,9 +13949,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalCharSize
-				},
+				eval: builtInInternalCharSize,
 			},
 			// Declared ENUM/SET labels derive the label-aware octet metadata
 			// of information_schema.COLUMNS.
@@ -15697,9 +13961,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalCharSize
-				},
+				eval: builtInInternalCharSize,
 			},
 		},
 	},
@@ -15716,7 +13978,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			executionStable: true,
 			args:            []types.T{types.T_varchar},
 			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-			newOp:           func() executeLogicOfOverload { return builtInInternalTableCollation },
+			eval:            builtInInternalTableCollation,
 		}},
 	},
 
@@ -15736,9 +13998,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalCharacterSet
-				},
+				eval: builtInInternalCharacterSet,
 			},
 		},
 	},
@@ -15753,7 +14013,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			overloadId: 0, args: []types.T{types.T_timestamp, types.T_int32, types.T_int32, types.T_int32},
 			executionStable: true, realTimeRelated: true,
 			retType: func([]types.Type) types.Type { return types.T_datetime.ToType() },
-			newOp:   func() executeLogicOfOverload { return temporalDatetimeBound },
+			eval:    temporalDatetimeBound,
 		}},
 	},
 	{
@@ -15766,7 +14026,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			overloadId: 0, args: []types.T{types.T_datetime, types.T_int32, types.T_int32, types.T_int32},
 			executionStable: true, realTimeRelated: true,
 			retType: func([]types.Type) types.Type { return types.T_timestamp.ToType() },
-			newOp:   func() executeLogicOfOverload { return temporalTimestampBound },
+			eval:    temporalTimestampBound,
 		}},
 	},
 
@@ -15786,9 +14046,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalDatetimeScale
-				},
+				eval: builtInInternalDatetimeScale,
 			},
 		},
 	},
@@ -15809,9 +14067,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalNumericPrecision
-				},
+				eval: builtInInternalNumericPrecision,
 			},
 			// Declared ENUM/SET labels suppress SET's bitmap backing-store
 			// numeric identity.
@@ -15823,9 +14079,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalNumericPrecision
-				},
+				eval: builtInInternalNumericPrecision,
 			},
 		},
 	},
@@ -15846,9 +14100,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalNumericScale
-				},
+				eval: builtInInternalNumericScale,
 			},
 			// Declared ENUM/SET labels suppress SET's bitmap backing-store
 			// numeric identity.
@@ -15860,9 +14112,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInInternalNumericScale
-				},
+				eval: builtInInternalNumericScale,
 			},
 		},
 	},
@@ -15884,9 +14134,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_uint64.ToType()
 				},
 				realTimeRelated: true,
-				newOp: func() executeLogicOfOverload {
-					return LastInsertID
-				},
+				eval:            LastInsertID,
 			},
 		},
 	},
@@ -15910,9 +14158,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_int64.ToType()
 				},
 				realTimeRelated: true,
-				newOp: func() executeLogicOfOverload {
-					return builtInLastKafkaMessageID
-				},
+				eval:            builtInLastKafkaMessageID,
 			},
 		},
 	},
@@ -15935,9 +14181,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LastQueryIDWithoutParam
-				},
+				eval: LastQueryIDWithoutParam,
 			},
 			{
 				overloadId:      1,
@@ -15948,9 +14192,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LastQueryID
-				},
+				eval: LastQueryID,
 			},
 		},
 	},
@@ -15971,9 +14213,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LoadFile
-				},
+				eval: LoadFile,
 			},
 			{
 				overloadId: 1,
@@ -15982,9 +14222,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LoadFile
-				},
+				eval: LoadFile,
 			},
 			{
 				overloadId: 2,
@@ -15993,9 +14231,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LoadFileDatalink
-				},
+				eval: LoadFileDatalink,
 			},
 		},
 	},
@@ -16015,8 +14251,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return unzipFile(openUnzipFilePath)
+				newOp: func() Execution {
+					return Execution{Eval: unzipFile(openUnzipFilePath)}
 				},
 			},
 			{
@@ -16026,8 +14262,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return unzipFile(openUnzipFilePath)
+				newOp: func() Execution {
+					return Execution{Eval: unzipFile(openUnzipFilePath)}
 				},
 			},
 			{
@@ -16037,8 +14273,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return unzipFile(openUnzipFileDatalink)
+				newOp: func() Execution {
+					return Execution{Eval: unzipFile(openUnzipFileDatalink)}
 				},
 			},
 		},
@@ -16053,7 +14289,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			overloadId: 0, volatile: true,
 			args:    []types.T{types.T_datalink, types.T_bool},
 			retType: func(_ []types.Type) types.Type { return types.T_bool.ToType() },
-			newOp:   func() executeLogicOfOverload { return CheckAsyncDatalinkSource },
+			eval:    CheckAsyncDatalinkSource,
 		}},
 	},
 	// function `load_text`
@@ -16074,9 +14310,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LoadText
-				},
+				eval: LoadText,
 			},
 			{
 				overloadId: 1,
@@ -16085,9 +14319,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LoadText
-				},
+				eval: LoadText,
 			},
 			{
 				overloadId: 2,
@@ -16096,9 +14328,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return LoadText
-				},
+				eval: LoadText,
 			},
 		},
 	},
@@ -16119,9 +14349,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return WriteFileDatalink
-				},
+				eval: WriteFileDatalink,
 			},
 			{
 				overloadId: 1,
@@ -16130,9 +14358,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return WriteFileDatalink
-				},
+				eval: WriteFileDatalink,
 			},
 			{
 				overloadId: 2,
@@ -16141,9 +14367,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return WriteFileDatalink
-				},
+				eval: WriteFileDatalink,
 			},
 		},
 	},
@@ -16164,9 +14388,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoMemUsage
-				},
+				eval: MoMemUsage,
 			},
 		},
 	},
@@ -16185,9 +14407,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoMemory
-				},
+				eval: MoMemory,
 			},
 		},
 	},
@@ -16206,9 +14426,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoCPU
-				},
+				eval: MoCPU,
 			},
 		},
 	},
@@ -16227,9 +14445,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoCPUDump
-				},
+				eval: MoCPUDump,
 			},
 		},
 	},
@@ -16250,9 +14466,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInMoShowVisibleBin
-				},
+				eval: builtInMoShowVisibleBin,
 			},
 		},
 	},
@@ -16273,9 +14487,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInMoShowVisibleBinEnum
-				},
+				eval: builtInMoShowVisibleBinEnum,
 			},
 		},
 	},
@@ -16296,9 +14508,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInMoShowColUnique
-				},
+				eval: builtInMoShowColUnique,
 			},
 		},
 	},
@@ -16312,7 +14522,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			overloadId: 0,
 			args:       []types.T{types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
-			newOp:      func() executeLogicOfOverload { return enumGeneralCIKey },
+			eval:       enumGeneralCIKey,
 		}},
 	},
 	{
@@ -16324,7 +14534,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			overloadId: 0,
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
-			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+			eval:       enumGeneralCICompare,
 		}},
 	},
 
@@ -16345,9 +14555,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastIndexToValue
-				},
+				eval: CastIndexToValue,
 			},
 			{
 				overloadId:      1,
@@ -16356,7 +14564,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_varchar.ToType() },
-				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexToValue },
+				eval:            castTaggedEnumIndexToValue,
 			},
 		},
 	},
@@ -16378,9 +14586,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_enum.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastValueToIndex
-				},
+				eval: CastValueToIndex,
 			},
 			{
 				overloadId:      1,
@@ -16389,7 +14595,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castTaggedEnumValueToIndex },
+				eval:            castTaggedEnumValueToIndex,
 			},
 			{
 				overloadId:      2,
@@ -16398,7 +14604,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castCollatedEnumValueToIndex },
+				eval:            castCollatedEnumValueToIndex,
 			},
 			{
 				overloadId: 3,
@@ -16408,7 +14614,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castEnumToEnum },
+				eval:            castEnumToEnum,
 			},
 			{
 				overloadId:      4,
@@ -16417,7 +14623,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return validateEnumOrdinal },
+				eval:            validateEnumOrdinal,
 			},
 		},
 	},
@@ -16435,7 +14641,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			executionStable: true,
 			realTimeRelated: true,
 			retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
-			newOp:           func() executeLogicOfOverload { return EnumDisplayToIndex },
+			eval:            EnumDisplayToIndex,
 		}},
 	},
 
@@ -16451,7 +14657,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_enum, types.T_enum},
 				retType:    func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:      func() executeLogicOfOverload { return enumIgnoreFill },
+				eval:       enumIgnoreFill,
 			},
 		},
 	},
@@ -16473,9 +14679,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_enum.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastIndexValueToIndex
-				},
+				eval: CastIndexValueToIndex,
 			},
 			{
 				overloadId:      1,
@@ -16484,7 +14688,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexValueToIndex },
+				eval:            castTaggedEnumIndexValueToIndex,
 			},
 			{
 				overloadId:      2,
@@ -16493,7 +14697,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castIntegerToEnum[int64] },
+				eval:            castIntegerToEnum[int64],
 			},
 
 			{
@@ -16503,7 +14707,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castIntegerToEnum[uint64] },
+				eval:            castIntegerToEnum[uint64],
 			},
 			{
 				overloadId:      4,
@@ -16512,7 +14716,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[int64] },
+				eval:            castTaggedIntegerToEnum[int64],
 			},
 			{
 				overloadId:      5,
@@ -16521,7 +14725,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
-				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[uint64] },
+				eval:            castTaggedIntegerToEnum[uint64],
 			},
 		},
 	},
@@ -16543,9 +14747,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastSetIndexToValue
-				},
+				eval: CastSetIndexToValue,
 			},
 		},
 	},
@@ -16567,9 +14769,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastSetValueToIndex
-				},
+				eval: CastSetValueToIndex,
 			},
 		},
 	},
@@ -16591,9 +14791,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastSetIndexValueToIndex
-				},
+				eval: CastSetIndexValueToIndex,
 			},
 			{
 				overloadId:      1,
@@ -16602,7 +14800,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:           func() executeLogicOfOverload { return castIntegerToSet[int64] },
+				eval:            castIntegerToSet[int64],
 			},
 		},
 	},
@@ -16624,9 +14822,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastGeometryToSubtype
-				},
+				eval: CastGeometryToSubtype,
 			},
 			{
 				// GEOMETRY32 source (e.g. inserting st_point32(...) into a
@@ -16640,9 +14836,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_geometry32.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastGeometryToSubtype
-				},
+				eval: CastGeometryToSubtype,
 			},
 		},
 	},
@@ -16664,9 +14858,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_json.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastJsonToArray
-				},
+				eval: CastJsonToArray,
 			},
 		},
 	},
@@ -16688,9 +14880,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastNanoToTimestamp
-				},
+				eval: CastNanoToTimestamp,
 			},
 		},
 	},
@@ -16708,9 +14898,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return CastRangeValueUnit
-				},
+				eval: CastRangeValueUnit,
 			},
 		},
 	},
@@ -16731,9 +14919,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoTableRows
-				},
+				eval: MoTableRows,
 			},
 		},
 	},
@@ -16754,9 +14940,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoTableSize
-				},
+				eval: MoTableSize,
 			},
 		},
 	},
@@ -16777,9 +14961,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoTableColMax
-				},
+				eval: MoTableColMax,
 			},
 		},
 	},
@@ -16800,9 +14982,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoTableColMin
-				},
+				eval: MoTableColMin,
 			},
 		},
 	},
@@ -16821,9 +15001,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RolesGraphml
-				},
+				eval: RolesGraphml,
 			},
 		},
 	},
@@ -16845,9 +15023,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return RowCount
-				},
+				eval: RowCount,
 			},
 		},
 	},
@@ -16869,9 +15045,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Nextval
-				},
+				eval: Nextval,
 			},
 			{
 				overloadId:      1,
@@ -16881,9 +15055,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Nextval
-				},
+				eval: Nextval,
 			},
 		},
 	},
@@ -16906,9 +15078,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Setval
-				},
+				eval: Setval,
 			},
 			{
 				overloadId: 1,
@@ -16922,9 +15092,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Setval
-				},
+				eval: Setval,
 			},
 			{
 				overloadId: 2,
@@ -16939,9 +15107,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Setval
-				},
+				eval: Setval,
 			},
 		},
 	},
@@ -16961,9 +15127,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Currval
-				},
+				eval: Currval,
 			},
 			{
 				overloadId:      1,
@@ -16973,9 +15137,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Currval
-				},
+				eval: Currval,
 			},
 		},
 	},
@@ -16995,9 +15157,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Lastval
-				},
+				eval: Lastval,
 			},
 		},
 	},
@@ -17018,9 +15178,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return User
-				},
+				eval: User,
 			},
 		},
 	},
@@ -17040,9 +15198,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInEsqlTvfConnect
-				},
+				eval: builtInEsqlTvfConnect,
 			},
 		},
 	},
@@ -17059,9 +15215,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSqlTvfConnect
-				},
+				eval: builtInSqlTvfConnect,
 			},
 		},
 	},
@@ -17078,9 +15232,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInEsqlTvfDisconnect
-				},
+				eval: builtInEsqlTvfDisconnect,
 			},
 		},
 	},
@@ -17097,9 +15249,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInSqlTvfDisconnect
-				},
+				eval: builtInSqlTvfDisconnect,
 			},
 		},
 	},
@@ -17113,7 +15263,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			overloadId: 0,
 			volatile:   true,
 			retType:    func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
-			newOp:      func() executeLogicOfOverload { return builtInUUIDShort },
+			eval:       builtInUUIDShort,
 		}},
 	},
 	// function `uuid`
@@ -17130,9 +15280,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUUID
-				},
+				eval: builtInUUID,
 			},
 			{
 				overloadId: 1,
@@ -17140,8 +15288,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return makeBuiltInUUIDBoundary(7)
+				newOp: func() Execution {
+					return Execution{Eval: makeBuiltInUUIDBoundary(7)}
 				},
 			},
 			{
@@ -17151,8 +15299,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return makeBuiltInUUIDShifted(7)
+				newOp: func() Execution {
+					return Execution{Eval: makeBuiltInUUIDShifted(7)}
 				},
 			},
 		},
@@ -17172,9 +15320,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUUIDV1
-				},
+				eval: builtInUUIDV1,
 			},
 			{
 				overloadId: 1,
@@ -17182,8 +15328,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return makeBuiltInUUIDBoundary(1)
+				newOp: func() Execution {
+					return Execution{Eval: makeBuiltInUUIDBoundary(1)}
 				},
 			},
 			{
@@ -17193,8 +15339,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return makeBuiltInUUIDShifted(1)
+				newOp: func() Execution {
+					return Execution{Eval: makeBuiltInUUIDShifted(1)}
 				},
 			},
 		},
@@ -17214,9 +15360,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUUIDV4
-				},
+				eval: builtInUUIDV4,
 			},
 		},
 	},
@@ -17235,9 +15379,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUUIDV6
-				},
+				eval: builtInUUIDV6,
 			},
 			{
 				overloadId: 1,
@@ -17245,8 +15387,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return makeBuiltInUUIDBoundary(6)
+				newOp: func() Execution {
+					return Execution{Eval: makeBuiltInUUIDBoundary(6)}
 				},
 			},
 			{
@@ -17256,8 +15398,8 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uuid.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return makeBuiltInUUIDShifted(6)
+				newOp: func() Execution {
+					return Execution{Eval: makeBuiltInUUIDShifted(6)}
 				},
 			},
 		},
@@ -17277,9 +15419,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int16.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUUIDExtractVersion
-				},
+				eval: builtInUUIDExtractVersion,
 			},
 		},
 	},
@@ -17298,9 +15438,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_timestamp, 6, 6)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUUIDExtractTimestamp
-				},
+				eval: builtInUUIDExtractTimestamp,
 			},
 		},
 	},
@@ -17319,9 +15457,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInIsUUID
-				},
+				eval: builtInIsUUID,
 			},
 			{
 				overloadId: 1,
@@ -17329,9 +15465,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInIsUUID
-				},
+				eval: builtInIsUUID,
 			},
 		},
 	},
@@ -17368,9 +15502,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedBinaryResultType(16)
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInUUIDToBin
-				},
+				eval: builtInUUIDToBin,
 			},
 		},
 	},
@@ -17409,9 +15541,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return builtInBinToUUID
-				},
+				eval: builtInBinToUUID,
 			},
 		},
 	},
@@ -17434,9 +15564,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return Values
-				},
+				eval: Values,
 			},
 		},
 	},
@@ -17456,9 +15584,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return Version
-				},
+				eval: Version,
 			},
 		},
 	},
@@ -17498,26 +15624,24 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
-						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
-						value2, null := errMsgs.GetStrValue(0)
-						if null {
-							return moerr.NewInternalError(proc.Ctx, "the second parameter of assert() should not be null")
-						}
-						errMsg := functionUtil.QuickBytesToStr(value2)
-
-						res := vector.MustFunctionResult[bool](result)
-						for i := uint64(0); i < uint64(length); i++ {
-							flag, isNull := checkFlags.GetValue(i)
-							if isNull || !flag {
-								return moerr.NewInternalError(proc.Ctx, errMsg)
-							}
-							res.AppendMustValue(true)
-						}
-						return nil
+				eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
+					errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
+					value2, null := errMsgs.GetStrValue(0)
+					if null {
+						return moerr.NewInternalError(proc.Ctx, "the second parameter of assert() should not be null")
 					}
+					errMsg := functionUtil.QuickBytesToStr(value2)
+
+					res := vector.MustFunctionResult[bool](result)
+					for i := uint64(0); i < uint64(length); i++ {
+						flag, isNull := checkFlags.GetValue(i)
+						if isNull || !flag {
+							return moerr.NewInternalError(proc.Ctx, errMsg)
+						}
+						res.AppendMustValue(true)
+					}
+					return nil
 				},
 			},
 			{
@@ -17525,59 +15649,57 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
-						sourceValues := vector.GenerateFunctionStrParameter(parameters[1])
-						columnNames := vector.GenerateFunctionStrParameter(parameters[2])
-						columnTypes := vector.GenerateFunctionStrParameter(parameters[3])
-						// do a safe check
-						if columnNames.WithAnyNullValue() {
-							return moerr.NewInternalError(proc.Ctx, "the third parameter of assert() should not be null")
-						}
-						res := vector.MustFunctionResult[bool](result)
-						loopLength := uint64(length)
-
-						// bad design.
-						castFlag := parameters[1].GetType().Width == types.MaxVarcharLen
-						if castFlag {
-							for i := uint64(0); i < loopLength; i++ {
-								flag, null1 := checkFlags.GetValue(i)
-								if null1 || !flag {
-									value, null2 := sourceValues.GetStrValue(i)
-									col, _ := columnNames.GetStrValue(i)
-									coltypes, _ := columnTypes.GetStrValue(i)
-									if !null2 {
-										tuples, _, schema, err := types.DecodeTuple(value)
-										scales := make([]int32, max(len(coltypes), len(schema)))
-										for j := range coltypes {
-											scales[j] = int32(coltypes[j])
-										}
-										if err == nil { // complex key
-											return moerr.NewDuplicateEntry(proc.Ctx, tuples.ErrString(scales), string(col))
-										}
-										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
-									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
-								}
-								res.AppendMustValue(true)
-							}
-						} else {
-							for i := uint64(0); i < loopLength; i++ {
-								flag, null1 := checkFlags.GetValue(i)
-								if null1 || !flag {
-									value, null2 := sourceValues.GetStrValue(i)
-									col, _ := columnNames.GetStrValue(i)
-									if !null2 {
-										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
-									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
-								}
-								res.AppendMustValue(true)
-							}
-						}
-						return nil
+				eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
+					sourceValues := vector.GenerateFunctionStrParameter(parameters[1])
+					columnNames := vector.GenerateFunctionStrParameter(parameters[2])
+					columnTypes := vector.GenerateFunctionStrParameter(parameters[3])
+					// do a safe check
+					if columnNames.WithAnyNullValue() {
+						return moerr.NewInternalError(proc.Ctx, "the third parameter of assert() should not be null")
 					}
+					res := vector.MustFunctionResult[bool](result)
+					loopLength := uint64(length)
+
+					// bad design.
+					castFlag := parameters[1].GetType().Width == types.MaxVarcharLen
+					if castFlag {
+						for i := uint64(0); i < loopLength; i++ {
+							flag, null1 := checkFlags.GetValue(i)
+							if null1 || !flag {
+								value, null2 := sourceValues.GetStrValue(i)
+								col, _ := columnNames.GetStrValue(i)
+								coltypes, _ := columnTypes.GetStrValue(i)
+								if !null2 {
+									tuples, _, schema, err := types.DecodeTuple(value)
+									scales := make([]int32, max(len(coltypes), len(schema)))
+									for j := range coltypes {
+										scales[j] = int32(coltypes[j])
+									}
+									if err == nil { // complex key
+										return moerr.NewDuplicateEntry(proc.Ctx, tuples.ErrString(scales), string(col))
+									}
+									return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
+								}
+								return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+							}
+							res.AppendMustValue(true)
+						}
+					} else {
+						for i := uint64(0); i < loopLength; i++ {
+							flag, null1 := checkFlags.GetValue(i)
+							if null1 || !flag {
+								value, null2 := sourceValues.GetStrValue(i)
+								col, _ := columnNames.GetStrValue(i)
+								if !null2 {
+									return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
+								}
+								return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+							}
+							res.AppendMustValue(true)
+						}
+					}
+					return nil
 				},
 			},
 			{
@@ -17585,47 +15707,45 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
-						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
-						errTypes := vector.GenerateFunctionStrParameter(parameters[2])
-						value2, null := errMsgs.GetStrValue(0)
-						if null {
-							return moerr.NewInternalError(proc.Ctx, "the second parameter of assert() should not be null")
-						}
-						errMsg := functionUtil.QuickBytesToStr(value2)
-						value3, null := errTypes.GetStrValue(0)
-						if null {
-							return moerr.NewInternalError(proc.Ctx, "the third parameter of assert() should not be null")
-						}
-						errType := functionUtil.QuickBytesToStr(value3)
-
-						res := vector.MustFunctionResult[bool](result)
-						for i := uint64(0); i < uint64(length); i++ {
-							flag, isNull := checkFlags.GetValue(i)
-							if isNull || !flag {
-								if errType == "unsupported_dml" {
-									return moerr.NewUnsupportedDML(proc.Ctx, "%s", errMsg)
-								}
-								if errType == "odku_pk_mutation" {
-									return moerr.NewUnsupportedDML(proc.Ctx, "update primary key on duplicate")
-								}
-								if errType == "fk_no_referenced_row" {
-									return moerr.NewErrFKNoReferencedRow2(proc.Ctx)
-								}
-								if errType == "fk_row_is_referenced" {
-									return moerr.NewErrFKRowIsReferenced(proc.Ctx)
-								}
-								if errType == "fk_ambiguous_parent_mapping" {
-									return moerr.NewNotSupported(proc.Ctx, errMsg)
-								}
-								return moerr.NewInternalError(proc.Ctx, errMsg)
-							}
-							res.AppendMustValue(true)
-						}
-						return nil
+				eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
+					errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
+					errTypes := vector.GenerateFunctionStrParameter(parameters[2])
+					value2, null := errMsgs.GetStrValue(0)
+					if null {
+						return moerr.NewInternalError(proc.Ctx, "the second parameter of assert() should not be null")
 					}
+					errMsg := functionUtil.QuickBytesToStr(value2)
+					value3, null := errTypes.GetStrValue(0)
+					if null {
+						return moerr.NewInternalError(proc.Ctx, "the third parameter of assert() should not be null")
+					}
+					errType := functionUtil.QuickBytesToStr(value3)
+
+					res := vector.MustFunctionResult[bool](result)
+					for i := uint64(0); i < uint64(length); i++ {
+						flag, isNull := checkFlags.GetValue(i)
+						if isNull || !flag {
+							if errType == "unsupported_dml" {
+								return moerr.NewUnsupportedDML(proc.Ctx, "%s", errMsg)
+							}
+							if errType == "odku_pk_mutation" {
+								return moerr.NewUnsupportedDML(proc.Ctx, "update primary key on duplicate")
+							}
+							if errType == "fk_no_referenced_row" {
+								return moerr.NewErrFKNoReferencedRow2(proc.Ctx)
+							}
+							if errType == "fk_row_is_referenced" {
+								return moerr.NewErrFKRowIsReferenced(proc.Ctx)
+							}
+							if errType == "fk_ambiguous_parent_mapping" {
+								return moerr.NewNotSupported(proc.Ctx, errMsg)
+							}
+							return moerr.NewInternalError(proc.Ctx, errMsg)
+						}
+						res.AppendMustValue(true)
+					}
+					return nil
 				},
 			},
 		},
@@ -17648,9 +15768,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StatementDigestText
-				},
+				eval: StatementDigestText,
 			},
 			{
 				overloadId:      1,
@@ -17660,9 +15778,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StatementDigestText
-				},
+				eval: StatementDigestText,
 			},
 			{
 				overloadId:      2,
@@ -17672,9 +15788,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StatementDigestText
-				},
+				eval: StatementDigestText,
 			},
 			{
 				overloadId:      3,
@@ -17684,9 +15798,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StatementDigestTextUndisclosed
-				},
+				eval: StatementDigestTextUndisclosed,
 			},
 			{
 				overloadId:      4,
@@ -17696,9 +15808,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StatementDigestTextUndisclosed
-				},
+				eval: StatementDigestTextUndisclosed,
 			},
 			{
 				overloadId:      5,
@@ -17708,9 +15818,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_text.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return StatementDigestTextUndisclosed
-				},
+				eval: StatementDigestTextUndisclosed,
 			},
 		},
 	},
@@ -17727,7 +15835,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:        true,
 				executionStable: true,
 				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				newOp:           func() executeLogicOfOverload { return StatementDigest },
+				eval:            StatementDigest,
 			},
 			{
 				overloadId:      1,
@@ -17735,7 +15843,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:        true,
 				executionStable: true,
 				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				newOp:           func() executeLogicOfOverload { return StatementDigest },
+				eval:            StatementDigest,
 			},
 			{
 				overloadId:      2,
@@ -17743,7 +15851,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:        true,
 				executionStable: true,
 				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				newOp:           func() executeLogicOfOverload { return StatementDigest },
+				eval:            StatementDigest,
 			},
 			{
 				overloadId:      3,
@@ -17751,7 +15859,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:        true,
 				executionStable: true,
 				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				newOp:           func() executeLogicOfOverload { return StatementDigestUndisclosed },
+				eval:            StatementDigestUndisclosed,
 			},
 			{
 				overloadId:      4,
@@ -17759,7 +15867,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:        true,
 				executionStable: true,
 				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				newOp:           func() executeLogicOfOverload { return StatementDigestUndisclosed },
+				eval:            StatementDigestUndisclosed,
 			},
 			{
 				overloadId:      5,
@@ -17767,7 +15875,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				volatile:        true,
 				executionStable: true,
 				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				newOp:           func() executeLogicOfOverload { return StatementDigestUndisclosed },
+				eval:            StatementDigestUndisclosed,
 			},
 		},
 	},
@@ -17783,7 +15891,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			retType: func([]types.Type) types.Type {
 				return types.T_bool.ToType()
 			},
-			newOp: func() executeLogicOfOverload { return moAssertSnapshotAfter },
+			eval: moAssertSnapshotAfter,
 		}},
 	},
 
@@ -17804,45 +15912,43 @@ var supportedOthersBuiltIns = []FuncNew{
 			retType: func(parameters []types.Type) types.Type {
 				return types.T_bool.ToType()
 			},
-			newOp: func() executeLogicOfOverload {
-				return func(
-					parameters []*vector.Vector,
-					result vector.FunctionResultWrapper,
-					proc *process.Process,
-					length int,
-				) error {
-					flags, message := parameters[0], parameters[1]
-					if message.IsNull(0) {
-						return moerr.NewInternalError(
-							proc.Ctx,
-							"the CHECK constraint error message should not be null",
-						)
-					}
-					res := vector.MustFunctionResult[bool](result)
-					var errMsg string
-					var warnings process.WarningAccumulator
-					for i := range length {
-						// A SQL CHECK accepts TRUE and UNKNOWN.
-						ok := flags.IsNull(uint64(i)) || vector.GetFixedAtNoTypeCheck[bool](flags, i)
-						if !ok {
-							if warnings.Total == 0 {
-								// The diagnostic can outlive the input vector.
-								errMsg = string(message.GetBytesAt(0))
-								if !statementIgnore(proc) {
-									return moerr.NewConstraintViolation(proc.Ctx, errMsg)
-								}
-								warnings.SetWarningRetentionForProcess(proc)
-								defer warnings.Reset()
-							}
-							warnings.Add(moerr.ER_CHECK_CONSTRAINT_VIOLATED, errMsg)
-						}
-						res.AppendMustValue(ok)
-					}
-					if warnings.Total != 0 {
-						warnings.Flush(proc)
-					}
-					return nil
+			eval: func(
+				parameters []*vector.Vector,
+				result vector.FunctionResultWrapper,
+				proc *process.Process,
+				length int,
+			) error {
+				flags, message := parameters[0], parameters[1]
+				if message.IsNull(0) {
+					return moerr.NewInternalError(
+						proc.Ctx,
+						"the CHECK constraint error message should not be null",
+					)
 				}
+				res := vector.MustFunctionResult[bool](result)
+				var errMsg string
+				var warnings process.WarningAccumulator
+				for i := range length {
+					// A SQL CHECK accepts TRUE and UNKNOWN.
+					ok := flags.IsNull(uint64(i)) || vector.GetFixedAtNoTypeCheck[bool](flags, i)
+					if !ok {
+						if warnings.Total == 0 {
+							// The diagnostic can outlive the input vector.
+							errMsg = string(message.GetBytesAt(0))
+							if !statementIgnore(proc) {
+								return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+							}
+							warnings.SetWarningRetentionForProcess(proc)
+							defer warnings.Reset()
+						}
+						warnings.Add(moerr.ER_CHECK_CONSTRAINT_VIOLATED, errMsg)
+					}
+					res.AppendMustValue(ok)
+				}
+				if warnings.Total != 0 {
+					warnings.Flush(proc)
+				}
+				return nil
 			},
 		}},
 	},
@@ -17864,38 +15970,36 @@ var supportedOthersBuiltIns = []FuncNew{
 			retType: func([]types.Type) types.Type {
 				return types.T_bool.ToType()
 			},
-			newOp: func() executeLogicOfOverload {
-				return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-					input, column := parameters[0], parameters[1]
-					res := vector.MustFunctionResult[bool](result)
-					if length > 0 && input.HasNull() {
-						if column.IsNull(0) {
-							return moerr.NewInternalError(proc.Ctx, "the NOT NULL constraint column name should not be null")
-						}
-						err := moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
-						if !statementIgnore(proc) {
-							return err
-						}
-						// Preserve the assertion's filter result and one warning
-						// per rejected row when the statement uses IGNORE.
-						var warnings process.WarningAccumulator
-						warnings.SetWarningRetentionForProcess(proc)
-						defer warnings.Reset()
-						for i := range length {
-							ok := !input.IsNull(uint64(i))
-							if !ok {
-								warnings.Add(err.MySQLCode(), err.Error())
-							}
-							res.AppendMustValue(ok)
-						}
-						warnings.Flush(proc)
-						return nil
+			eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+				input, column := parameters[0], parameters[1]
+				res := vector.MustFunctionResult[bool](result)
+				if length > 0 && input.HasNull() {
+					if column.IsNull(0) {
+						return moerr.NewInternalError(proc.Ctx, "the NOT NULL constraint column name should not be null")
 					}
-					for range length {
-						res.AppendMustValue(true)
+					err := moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
+					if !statementIgnore(proc) {
+						return err
 					}
+					// Preserve the assertion's filter result and one warning
+					// per rejected row when the statement uses IGNORE.
+					var warnings process.WarningAccumulator
+					warnings.SetWarningRetentionForProcess(proc)
+					defer warnings.Reset()
+					for i := range length {
+						ok := !input.IsNull(uint64(i))
+						if !ok {
+							warnings.Add(err.MySQLCode(), err.Error())
+						}
+						res.AppendMustValue(ok)
+					}
+					warnings.Flush(proc)
 					return nil
 				}
+				for range length {
+					res.AppendMustValue(true)
+				}
+				return nil
 			},
 		}},
 	},
@@ -17918,15 +16022,13 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-						isEmpty := parameters[0].Length() == 0
-						res := vector.MustFunctionResult[bool](result)
-						for i := uint64(0); i < uint64(length); i++ {
-							res.AppendMustValue(isEmpty)
-						}
-						return nil
+				eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					isEmpty := parameters[0].Length() == 0
+					res := vector.MustFunctionResult[bool](result)
+					for i := uint64(0); i < uint64(length); i++ {
+						res.AppendMustValue(isEmpty)
 					}
+					return nil
 				},
 			},
 		},
@@ -17953,40 +16055,38 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-						leftRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[0])
-						rightRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[1])
-						res := vector.MustFunctionResult[bool](result)
+				eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					leftRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[0])
+					rightRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[1])
+					res := vector.MustFunctionResult[bool](result)
 
-						var rightRowIdMap map[types.Rowid]struct{}
-						if rightRow.WithAnyNullValue() {
-							rightRowIdMap = make(map[types.Rowid]struct{})
-						} else {
-							// XXX not sure, but row_id may not be duplicated I think.
-							rightRowIdMap = make(map[types.Rowid]struct{}, length)
-						}
-
-						loopLength := uint64(length)
-						for i := uint64(0); i < loopLength; i++ {
-							rightRowId, isNull := rightRow.GetValue(i)
-							if !isNull {
-								rightRowIdMap[rightRowId] = struct{}{}
-							}
-						}
-
-						for i := uint64(0); i < loopLength; i++ {
-							leftRowId, isNull := leftRow.GetValue(i)
-							notInRows := false
-							if !isNull {
-								if _, ok := rightRowIdMap[leftRowId]; !ok {
-									notInRows = true
-								}
-							}
-							res.AppendMustValue(notInRows)
-						}
-						return nil
+					var rightRowIdMap map[types.Rowid]struct{}
+					if rightRow.WithAnyNullValue() {
+						rightRowIdMap = make(map[types.Rowid]struct{})
+					} else {
+						// XXX not sure, but row_id may not be duplicated I think.
+						rightRowIdMap = make(map[types.Rowid]struct{}, length)
 					}
+
+					loopLength := uint64(length)
+					for i := uint64(0); i < loopLength; i++ {
+						rightRowId, isNull := rightRow.GetValue(i)
+						if !isNull {
+							rightRowIdMap[rightRowId] = struct{}{}
+						}
+					}
+
+					for i := uint64(0); i < loopLength; i++ {
+						leftRowId, isNull := leftRow.GetValue(i)
+						notInRows := false
+						if !isNull {
+							if _, ok := rightRowIdMap[leftRowId]; !ok {
+								notInRows = true
+							}
+						}
+						res.AppendMustValue(notInRows)
+					}
+					return nil
 				},
 			},
 		},
@@ -18006,9 +16106,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				// context or maintain process-local state, so planning must never
 				// execute it once and broadcast the result to all rows.
 				volatile: true,
-				newOp: func() executeLogicOfOverload {
-					return rejectPythonJSONPlan
-				},
+				eval:     rejectPythonJSONPlan,
 			},
 		},
 	},
@@ -18027,9 +16125,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitmapBitPosition
-				},
+				eval: BitmapBitPosition,
 			},
 		},
 	},
@@ -18048,9 +16144,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitmapBucketNumber
-				},
+				eval: BitmapBucketNumber,
 			},
 		},
 	},
@@ -18069,9 +16163,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitmapCount
-				},
+				eval: BitmapCount,
 			},
 		},
 	},
@@ -18091,9 +16183,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return HllCardinality
-				},
+				eval: HllCardinality,
 			},
 		},
 	},
@@ -18112,9 +16202,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return fixedVarcharReturnType(40)
 				},
-				newOp: func() executeLogicOfOverload {
-					return SHA1Func
-				},
+				eval: SHA1Func,
 			},
 		},
 	},
@@ -18138,9 +16226,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return GroupingFunc
-				},
+				eval: GroupingFunc,
 			},
 		},
 	},
@@ -18177,12 +16263,17 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					return MoTupleExpr
-				},
+				eval: MoTupleExpr,
 			},
 		},
 	},
+}
+
+func fullTextEvaluator(result types.T) executeLogicOfOverload {
+	if result == types.T_bool {
+		return fullTextMatch
+	}
+	return fullTextMatchScore
 }
 
 // fulltext_match supports varchar, char and text.  Expand the function signature to all possible combination of input types
@@ -18202,13 +16293,7 @@ func fulltext_expand_overload(rettyp types.T) []overload {
 			retType: func(parameters []types.Type) types.Type {
 				return rettyp.ToType()
 			},
-			newOp: func() executeLogicOfOverload {
-				if rettyp == types.T_bool {
-					return fullTextMatch
-				} else {
-					return fullTextMatchScore
-				}
-			},
+			eval: fullTextEvaluator(rettyp),
 		}
 
 		overloads = append(overloads, o)
@@ -18224,13 +16309,7 @@ func fulltext_expand_overload(rettyp types.T) []overload {
 				retType: func(parameters []types.Type) types.Type {
 					return rettyp.ToType()
 				},
-				newOp: func() executeLogicOfOverload {
-					if rettyp == types.T_bool {
-						return fullTextMatch
-					} else {
-						return fullTextMatchScore
-					}
-				},
+				eval: fullTextEvaluator(rettyp),
 			}
 
 			overloads = append(overloads, o)
@@ -18248,13 +16327,7 @@ func fulltext_expand_overload(rettyp types.T) []overload {
 					retType: func(parameters []types.Type) types.Type {
 						return rettyp.ToType()
 					},
-					newOp: func() executeLogicOfOverload {
-						if rettyp == types.T_bool {
-							return fullTextMatch
-						} else {
-							return fullTextMatchScore
-						}
-					},
+					eval: fullTextEvaluator(rettyp),
 				}
 
 				overloads = append(overloads, o)

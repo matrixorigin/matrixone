@@ -123,15 +123,24 @@ func TestReleaseAndPeerRegistries(t *testing.T) {
 		})
 	}
 	generated := func(arg, executor string) string {
-		body := fmt.Sprintf("package function\nfunc generated() []overload {return []overload{{args:[]T{%s},newOp:%s}}}\n", arg, executor)
+		body := fmt.Sprintf("package function\nfunc generated() []overload {return []overload{{args:[]T{%s},%s}}}\n", arg, executor)
 		require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
 		return snapshot(ids, zero+one, "generated()")
 	}
-	source := generated("varchar", "execOne")
-	execOnly := generated("varchar", "execTwo")
-	newArgs := generated("int64", "execTwo")
+	source := generated("varchar", "newOp:execOne")
+	execOnly := generated("varchar", "eval:execTwo")
+	newArgs := generated("int64", "eval:execTwo")
 	require.NoError(t, run([]string{"-base", source, source, execOnly, source}))
 	require.ErrorContains(t, run([]string{"-base", source, source, newArgs}), "OLD (17) overload 0")
+	assigned := func(index int, field, result string) string {
+		body := fmt.Sprintf("package function\nfunc generated() []overload {xs := []overload{{retType:%s}}; xs[%d].%s; return xs}\n", result, index, field)
+		require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
+		return snapshot(ids, zero+one, "generated()")
+	}
+	old := assigned(0, "newOp = factory", "varchar")
+	require.NoError(t, run([]string{"-base", old, old, assigned(0, "eval = exec", "varchar")}))
+	require.ErrorContains(t, run([]string{"-base", old, old, assigned(1, "eval = exec", "varchar")}), "OLD (17) overload 0")
+	require.ErrorContains(t, run([]string{"-base", old, old, assigned(0, "eval = exec", "int64")}), "OLD (17) overload 0")
 	require.ErrorContains(t, run([]string{"missing-ref", source}), "resolve")
 
 }

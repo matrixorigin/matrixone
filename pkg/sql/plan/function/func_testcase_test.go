@@ -34,6 +34,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testEval binds an overload for tests that only need its evaluator.
+func (ov *overload) testEval(t testing.TB) executeLogicOfOverload {
+	t.Helper()
+	eval, reset, free, _ := ov.GetExecuteMethod()
+	if free != nil {
+		t.Cleanup(func() { require.NoError(t, free()) })
+	}
+	if reset != nil {
+		t.Cleanup(func() { require.NoError(t, reset()) })
+	}
+	return eval
+}
+
 // newMemoryFunctionTestProcess binds memory-backed dependencies to the test lifetime.
 func newMemoryFunctionTestProcess(t testing.TB) *process.Process {
 	t.Helper()

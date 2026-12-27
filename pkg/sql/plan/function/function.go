@@ -1543,20 +1543,12 @@ type overload struct {
 	// parameters are the params actually received when the overload is executed.
 	retType func(parameters []types.Type) types.Type
 
-	// the execution logic.
-	newOp func() executeLogicOfOverload
+	// Use eval for a stateless function or newOp for expression-local state.
+	// The factory binds the evaluator and its lifecycle hooks to one instance.
+	eval  executeLogicOfOverload
+	newOp func() Execution
 
-	// the execution logic and free logic.
-	// NOTE: use either newOp or newOpWithFree.
-	newOpWithFree func() (
-		executeLogicOfOverload,
-		executeResetOfOverload,
-		executeFreeOfOverload,
-		executeRetainedBytesOfOverload,
-	)
-
-	// newCallableOp is the execution logic of a function that calls an
-	// xcall.Callable. NOTE: use one of newOp, newOpWithFree and newCallableOp.
+	// A callable also offers borrowed output for whole-batch evaluation.
 	newCallableOp func() CallableOp
 
 	// newMultiOp is the execution logic of a function that returns several
@@ -1626,16 +1618,15 @@ func (ov *overload) GetExecuteMethod() (
 	executeFreeOfOverload,
 	executeRetainedBytesOfOverload,
 ) {
-	if ov.newOpWithFree != nil {
-		return ov.newOpWithFree()
+	if ov.eval != nil {
+		return ov.eval, nil, nil, nil
 	}
 	if ov.newCallableOp != nil {
 		op := ov.newCallableOp()
 		return op.Eval, op.Reset, op.Free, op.RetainedBytes
 	}
-
-	fn := ov.newOp()
-	return fn, nil, nil, nil
+	e := ov.newOp()
+	return e.Eval, e.Reset, e.Free, e.Retained
 }
 
 // Execution is how an executor runs one bound call. Output is set only for

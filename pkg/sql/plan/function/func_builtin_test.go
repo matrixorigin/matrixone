@@ -724,7 +724,7 @@ func TestToIntervalStringTypesRegistered(t *testing.T) {
 		}
 	}
 	require.NotNil(t, textOverload)
-	require.NotNil(t, textOverload.newOp())
+	require.NotNil(t, textOverload.testEval(t))
 }
 
 func TestToIntervalNormalizesDynamicStrings(t *testing.T) {
@@ -3885,7 +3885,7 @@ func TestUUIDFunctionRegistrations(t *testing.T) {
 			}
 			rt := ov.retType(argTs)
 			require.NotEqual(t, types.T_any, rt.Oid)
-			require.NotNil(t, ov.newOp())
+			require.NotNil(t, ov.testEval(t))
 		}
 	}
 }

@@ -171,7 +171,7 @@ func TestBitCountReleasedFloatOverloads(t *testing.T) {
 			require.NoError(t, err)
 			fc := NewFunctionTestCase(proc,
 				[]FunctionTestInput{NewFunctionTestInput(typ, tc.values, nulls)},
-				NewFunctionTestResult(types.T_uint64.ToType(), false, want, nulls), released.newOp())
+				NewFunctionTestResult(types.T_uint64.ToType(), false, want, nulls), released.testEval(t))
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
 		})

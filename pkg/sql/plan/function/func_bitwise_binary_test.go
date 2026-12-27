@@ -120,7 +120,7 @@ func TestBitwiseBinaryOperatorsMatchBinaryDomain(t *testing.T) {
 func assertBitwiseExecFactory(t *testing.T, result FuncGetResult) {
 	t.Helper()
 	overload := allSupportedFunctions[result.fid].Overloads[result.overloadId]
-	require.NotNil(t, overload.newOp())
+	require.NotNil(t, overload.testEval(t))
 }
 
 func TestBitwiseStringLengthMismatchReturnsTypedError(t *testing.T) {

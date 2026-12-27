@@ -108,6 +108,10 @@ type treeSource struct {
 	ids       *ast.File
 }
 
+func evaluatorField(name string) bool {
+	return name == "eval" || name == "newOp"
+}
+
 // Load a single Git subtree. Reading the package together also finds overload
 // factories and return-type helpers kept outside the four registration files.
 func loadRegistry(ref string) (registry, error) {
@@ -139,15 +143,25 @@ func loadRegistry(ref string) (registry, error) {
 			return registry{}, err
 		}
 		for n := range ast.Preorder(f) {
-			if lit, ok := n.(*ast.CompositeLit); ok {
+			switch lit := n.(type) {
+			case *ast.CompositeLit:
 				lit.Elts = slices.DeleteFunc(lit.Elts, func(e ast.Expr) bool {
 					pair, ok := e.(*ast.KeyValueExpr)
 					if !ok {
 						return false
 					}
 					key, ok := pair.Key.(*ast.Ident)
-					return ok && (key.Name == "newOp" || key.Name == "checkFn")
+					return ok && (evaluatorField(key.Name) || key.Name == "checkFn")
 				})
+			case *ast.AssignStmt:
+				// A factory may rebind an evaluator after copying a slot.
+				// Preserve the target and index in the signature, not the implementation.
+				if lit.Tok == token.ASSIGN && len(lit.Lhs) == 1 && len(lit.Rhs) == 1 {
+					if dst, ok := lit.Lhs[0].(*ast.SelectorExpr); ok && evaluatorField(dst.Sel.Name) {
+						dst.Sel = ast.NewIdent("eval")
+						lit.Rhs[0] = ast.NewIdent("_")
+					}
+				}
 			}
 		}
 		if path.Base(entry.Name) == "function_id.go" {

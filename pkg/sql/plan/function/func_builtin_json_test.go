@@ -440,7 +440,7 @@ func TestJsonTypeOverloadCompatibility(t *testing.T) {
 						require.NoError(t, err)
 						testCase := NewFunctionTestCase(proc, []FunctionTestInput{
 							NewFunctionTestInput(source.typ.ToType(), []string{source.value}, []bool{false}),
-						}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{binding.want}, []bool{false}), registered.newOp())
+						}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{binding.want}, []bool{false}), registered.testEval(t))
 						ok, info := testCase.RunAndFree()
 						require.True(t, ok, info)
 					})
@@ -454,7 +454,7 @@ func TestJsonTypeOverloadCompatibility(t *testing.T) {
 		require.NoError(t, err)
 		testCase := NewFunctionTestCase(proc, []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), registered.newOp())
+		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), registered.testEval(t))
 		ok, info := testCase.RunAndFree()
 		require.True(t, ok, info)
 	}

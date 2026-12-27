@@ -108,7 +108,7 @@ func TestCRC32ExecutionIdentityPreservesLegacyJSON(t *testing.T) {
 	encoded := makeJSONEncodedFromText(t, []string{`{"t1":"a"}`}, nil)
 	f, err := GetFunctionById(proc.Ctx, EncodeOverloadID(CRC32, 0))
 	require.NoError(t, err)
-	run := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), encoded, nil)}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3719146973}, nil), f.newOp())
+	run := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), encoded, nil)}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3719146973}, nil), f.testEval(t))
 	ok, info := run.RunAndFree()
 	require.True(t, ok, info)
 	_, err = GetFunctionById(proc.Ctx, EncodeOverloadID(CRC32, 1))

@@ -134,7 +134,7 @@ func TestBinaryLegacyOverloadRetainsReleaseBehavior(t *testing.T) {
 		tc := NewFunctionTestCase(proc,
 			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), values, nulls)},
 			NewFunctionTestResult(types.T_binary.ToType(), false, want, nulls),
-			executeLogicOfOverload(ov.newOp()))
+			ov.testEval(t))
 		ok, info := tc.RunAndFree()
 		require.True(t, ok, info)
 	})

@@ -311,15 +311,13 @@ func (op *opOperatorIntegerIn[T]) free() error {
 	return nil
 }
 
-// newIntegerInWithFree registers op's IN or NOT IN with its free hook.
-func newIntegerInWithFree[T constraints.Integer](negate bool) (
-	executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload,
-) {
+func newIntegerIn[T constraints.Integer](negate bool) Execution {
 	op := newOpOperatorIntegerIn[T]()
+	eval := op.operatorIn
 	if negate {
-		return op.operatorNotIn, nil, op.free, nil
+		eval = op.operatorNotIn
 	}
-	return op.operatorIn, nil, op.free, nil
+	return Execution{Eval: eval, Free: op.free}
 }
 
 // initBitmap builds the bitmap from mp, or reports false to use the map.

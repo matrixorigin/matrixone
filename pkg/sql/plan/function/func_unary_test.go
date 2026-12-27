@@ -5021,7 +5021,7 @@ func TestSpaceLargeResultTypesAndDecimalCounts(t *testing.T) {
 			testCase := NewFunctionTestCase(proc,
 				[]FunctionTestInput{NewFunctionTestInput(inputType, values, nil)},
 				NewFunctionTestResult(resultType, false, []string{strings.Repeat(" ", 65536)}, nil),
-				overload.newOp())
+				overload.testEval(t))
 			succeeded, info := testCase.RunAndFree()
 			require.True(t, succeeded, info)
 		})

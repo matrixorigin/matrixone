@@ -143,8 +143,7 @@ func TestForeignTvfKindConstantsMatchPlan(t *testing.T) {
 }
 
 // TestForeignTvfRegistration goes through the registration table
-// (GetFunctionByName runs checkFn + retType; RunFunctionDirectly invokes
-// newOp), which the direct-call tests above never touch. Disconnect executes
+// using the resolver and RunFunctionDirectly, including evaluator binding.
 // fully against the fake session cache; connect executes its closure and fails
 // cleanly on an unsupported driver.
 func TestForeignTvfRegistration(t *testing.T) {

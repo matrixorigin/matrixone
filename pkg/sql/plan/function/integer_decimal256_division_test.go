@@ -67,14 +67,8 @@ func boundDecimal256SlashExecution(
 	require.NoError(t, err)
 	overload, err := GetFunctionById(context.Background(), bound.GetEncodedOverloadID())
 	require.NoError(t, err)
-	if overload.newOpWithFree != nil {
-		exec, reset, free, retained := overload.newOpWithFree()
-		t.Cleanup(func() { _ = free() })
-		t.Cleanup(func() { _ = reset() })
-		_ = retained
-		return bound.GetReturnType(), exec
-	}
-	return bound.GetReturnType(), overload.newOp()
+
+	return bound.GetReturnType(), overload.testEval(t)
 }
 
 func TestIntegerOverDecimal256DivisionBinding(t *testing.T) {

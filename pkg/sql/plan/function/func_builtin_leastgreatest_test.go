@@ -276,7 +276,7 @@ func TestLeastGreatestNativeCollationPreservesValue(t *testing.T) {
 			fn, err := GetFunctionById(t.Context(), EncodeOverloadID(tc.id, tc.overload))
 			require.NoError(t, err)
 			result := NewFunctionTestResult(typ, false, tc.want, []bool{false, false, false})
-			fc := NewFunctionTestCase(proc, inputs, result, fn.newOp())
+			fc := NewFunctionTestCase(proc, inputs, result, fn.testEval(t))
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
 		})

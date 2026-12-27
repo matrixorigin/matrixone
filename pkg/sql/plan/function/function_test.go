@@ -1925,7 +1925,7 @@ func TestUserLevelLockBuiltinRegistration(t *testing.T) {
 				require.True(t, overload.volatile)
 				require.True(t, overload.realTimeRelated)
 				require.Equal(t, tc.ret, overload.retType(nil))
-				require.NotNil(t, overload.newOp())
+				require.NotNil(t, overload.testEval(t))
 			}
 		})
 	}
