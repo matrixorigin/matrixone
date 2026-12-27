@@ -670,9 +670,7 @@ func TestRoutineManagerRejectsMissingParameterUnit(t *testing.T) {
 
 func TestRoutineManagerPublishesContextParameterUnit(t *testing.T) {
 	service := newRoutineManagerTestService(t)
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
+	pu := newTestParameterUnit()
 	ctx := context.WithValue(context.Background(), config.ParameterUnitKey, pu)
 
 	rm, err := NewRoutineManager(ctx, service)
@@ -720,9 +718,7 @@ func TestRoutineManagerFailedInitializationDoesNotPublishParameterUnit(t *testin
 	require.ErrorContains(t, err, "cert file or key file is empty")
 	require.Nil(t, getPuIfPresent(service))
 
-	validPU := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	validPU.SV.SetDefaultValues()
-	validPU.SV.KillRountinesInterval = 0
+	validPU := newTestParameterUnit()
 	ctx = context.WithValue(context.Background(), config.ParameterUnitKey, validPU)
 
 	rm, err = NewRoutineManager(ctx, service)

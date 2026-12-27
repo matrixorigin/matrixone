@@ -3421,15 +3421,12 @@ func Test_BuildTableDefFromMoColumns(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		bhStub := gostub.StubFunc(&NewShareTxnBackgroundExec, bh)
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
+		pu := newTestParameterUnit()
 		setPu("", pu)
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(0))
@@ -3438,14 +3435,7 @@ func Test_BuildTableDefFromMoColumns(t *testing.T) {
 		assert.Nil(t, err)
 		ses.rm = rm
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
@@ -3501,33 +3491,19 @@ func Test_BuildTableDefFromMoColumns(t *testing.T) {
 func newMrsForTableColumnDef(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("attname")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col1 := resultColumn("attname", defines.MYSQL_TYPE_VARCHAR)
 
-	col2 := &MysqlColumn{}
-	col2.SetName("atttyp")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col2 := resultColumn("atttyp", defines.MYSQL_TYPE_VARCHAR)
 
-	col3 := &MysqlColumn{}
-	col3.SetName("attnum")
-	col3.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col3 := resultColumn("attnum", defines.MYSQL_TYPE_LONGLONG)
 
-	col4 := &MysqlColumn{}
-	col4.SetName("attnotnull")
-	col4.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col4 := resultColumn("attnotnull", defines.MYSQL_TYPE_LONGLONG)
 
-	col5 := &MysqlColumn{}
-	col5.SetName("att_default")
-	col5.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col5 := resultColumn("att_default", defines.MYSQL_TYPE_VARCHAR)
 
-	col6 := &MysqlColumn{}
-	col6.SetName("att_is_auto_increment")
-	col6.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col6 := resultColumn("att_is_auto_increment", defines.MYSQL_TYPE_LONGLONG)
 
-	col7 := &MysqlColumn{}
-	col7.SetName("att_is_hidden")
-	col7.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col7 := resultColumn("att_is_hidden", defines.MYSQL_TYPE_LONGLONG)
 
 	mrs.AddColumn(col1)
 	mrs.AddColumn(col2)
@@ -3536,15 +3512,9 @@ func newMrsForTableColumnDef(rows [][]interface{}) *MysqlResultSet {
 	mrs.AddColumn(col5)
 	mrs.AddColumn(col6)
 	mrs.AddColumn(col7)
-	kind := &MysqlColumn{}
-	kind.SetName("relkind")
-	kind.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(kind)
+	mrs.AddColumn(resultColumn("relkind", defines.MYSQL_TYPE_VARCHAR))
 	for _, name := range []string{"rel_id", "rel_version", "reldatabase_id"} {
-		column := &MysqlColumn{}
-		column.SetName(name)
-		column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-		mrs.AddColumn(column)
+		mrs.AddColumn(resultColumn(name, defines.MYSQL_TYPE_LONGLONG))
 	}
 
 	for _, row := range rows {

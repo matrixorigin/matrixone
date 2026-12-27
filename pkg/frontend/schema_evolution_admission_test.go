@@ -47,8 +47,7 @@ func TestRejectEvolvedPublicationTables(t *testing.T) {
 	plainExtra := string(api.MustMarshalTblExtra(&api.SchemaExtra{}))
 
 	t.Run("DATABASE * rejects evolved user table in publisher account", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		q := fmt.Sprintf(
 			"select reldatabase, relname, extra_info from mo_catalog.mo_tables where account_id = 7 and relkind = '%s' and reldatabase not in (%s)",
 			catalog.SystemOrdinaryRel, quotedSystemDatabasesSQL(),
@@ -66,8 +65,7 @@ func TestRejectEvolvedPublicationTables(t *testing.T) {
 	})
 
 	t.Run("DATABASE db ALL TABLES rejects evolved table in dbId", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		q := fmt.Sprintf("select relname, extra_info from mo_catalog.mo_tables where reldatabase_id = 42 and relkind = '%s'", catalog.SystemOrdinaryRel)
 		bh.sql2result[q] = newMrsForRestoreStringRows(
 			[]string{"relname", "extra_info"},
@@ -79,8 +77,7 @@ func TestRejectEvolvedPublicationTables(t *testing.T) {
 	})
 
 	t.Run("explicit table list rejects evolved listed table and allows non-evolved listed table", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		q := "select relname, relkind, extra_info from mo_catalog.mo_tables where reldatabase_id = 42 and relname in ('t1','t2')"
 		bh.sql2result[q] = newMrsForRestoreStringRows(
 			[]string{"relname", "relkind", "extra_info"},
@@ -94,8 +91,7 @@ func TestRejectEvolvedPublicationTables(t *testing.T) {
 		require.ErrorContains(t, err, "appdb.t2")
 
 		// Only non-evolved table listed -> succeeds without scanning the whole DB.
-		bh2 := &backgroundExecTest{}
-		bh2.init()
+		bh2 := newBackgroundExecTest()
 		q2 := "select relname, relkind, extra_info from mo_catalog.mo_tables where reldatabase_id = 42 and relname in ('t1')"
 		bh2.sql2result[q2] = newMrsForRestoreStringRows(
 			[]string{"relname", "relkind", "extra_info"},
@@ -106,8 +102,7 @@ func TestRejectEvolvedPublicationTables(t *testing.T) {
 	})
 
 	t.Run("explicit table list containing a view rejects if DB has any evolved table without parsing view SQL", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		memberSQL := "select relname, relkind, extra_info from mo_catalog.mo_tables where reldatabase_id = 42 and relname in ('v_pub')"
 		bh.sql2result[memberSQL] = newMrsForRestoreStringRows(
 			[]string{"relname", "relkind", "extra_info"},
@@ -149,8 +144,7 @@ func TestAlterPublicationEvolutionChecksPreserveRevokeAndCommentOnly(t *testing.
 			DefaultRole:   moAdminRoleName,
 			DefaultRoleID: 0,
 		})
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubs := gostub.New()
 		defer stubs.Reset()
 		stubs.StubFunc(&NewBackgroundExec, bh)
@@ -363,8 +357,7 @@ func TestExclusivePublicationDatabaseEvolutionDoesNotScan(t *testing.T) {
 	batch.RecordCreatedDatabase(42)
 	batch.RecordCreatedDatabase(43)
 	batch.AddTable(compile.SchemaEvolutionTarget{AccountID: 7, DatabaseID: 42, Database: "evolved", Table: "t"})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.beforeExec = func(sql string) { require.NotContains(t, sql, "select relname, extra_info from mo_catalog.mo_tables") }
 	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 42, "evolved", "*", 0), "schema-evolved table evolved.t")
 	require.NoError(t, rejectEvolvedPublicationTables(ctx, bh, 7, 43, "ordinary", "*", 0))
@@ -385,8 +378,7 @@ func TestExclusivePublicationDatabaseEvolutionDoesNotScan(t *testing.T) {
 // A legacy catalog is confirmed by two successful probes with no rows.
 // An unspecified result in backgroundExecTest is a malformed result set.
 func newLegacyAdmissionExec() *backgroundExecTest {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	for _, name := range []string{"scope_kind", "query_definition"} {
 		sql := fmt.Sprintf("select 1 from mo_catalog.mo_columns where account_id = %d and att_database = '%s' and att_relname = '%s' and attname = '%s'", catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS, name)
 		bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"1"}, nil)
@@ -449,8 +441,7 @@ func TestExclusiveAccountPublicationReplay(t *testing.T) {
 	ctx, batch := compile.WithSchemaEvolutionDeferredBatch(defines.AttachAccountId(context.Background(), 7))
 	ctx = withSchemaEvolutionExclusiveAdmission(ctx)
 	batch.RecordCreatedDatabase(42)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	q := fmt.Sprintf("select dat_id from mo_catalog.mo_database where account_id = 7 and datname not in (%s) and coalesce(dat_type, '') <> '%s'", quotedSystemDatabasesSQL(), catalog.SystemDBTypeSubscription)
 	bh.sql2result[q] = newMrsForRestoreStringRows([]string{"dat_id"}, [][]interface{}{{42}, {43}})
 
@@ -467,8 +458,7 @@ func TestExclusiveAccountPublicationReplay(t *testing.T) {
 
 func TestSchemaEvolutionCatalogReader(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 7)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	reader := bgSchemaEvolutionCatalogReader{bh: bh}
 
 	bh.sql2result["pubs"] = newMrsForRestoreStringRows(

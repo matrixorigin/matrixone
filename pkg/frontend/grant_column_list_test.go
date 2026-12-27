@@ -147,8 +147,7 @@ func Test_doGrantPrivilegePlainPrivilegeListStillGrants(t *testing.T) {
 	require.Equal(t, 0, countColumnQualifiedPrivileges(gp.Privileges))
 
 	ses := newSessionForPrivilegeOwner(t, gp)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result["begin;"] = nil
 	bh.sql2result["commit;"] = nil
 	bh.sql2result["rollback;"] = nil
@@ -179,8 +178,7 @@ func Test_doRevokePrivilegePlainPrivilegeListStillRevokes(t *testing.T) {
 	require.Equal(t, 0, countColumnQualifiedPrivileges(rp.Privileges))
 
 	ses := newSessionForPrivilegeOwner(t, rp)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	sql, err := getSqlForRoleIdOfRole(ctx, "r1")
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForRoleIdOfRole([][]interface{}{{int64(5)}})
