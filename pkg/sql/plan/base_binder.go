@@ -2812,6 +2812,32 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		}
 	}
 
+	// A row subquery is scalar: retain the single-row check, unlike IN/ANY.
+	if tuple, ok := leftAst.(*tree.Tuple); ok && len(tuple.Exprs) > 1 {
+		if sub, ok := rightAst.(*tree.Subquery); ok && !sub.Exists {
+			switch op {
+			case "=", "<>", "<", "<=", ">", ">=":
+				left, err := b.impl.BindExpr(astExpr.Left, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				right, err := b.bindQuantifiedRight(astExpr.Right, depth)
+				if err != nil {
+					return nil, err
+				}
+				ref := right.GetSub()
+				if ref == nil || left.GetList() == nil || int(ref.RowSize) != len(left.GetList().List) {
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(tuple.Exprs))
+				}
+				_, ctx := b.subqueryNodeAndContext(right)
+				if ctx == nil || ctx.isCorrelated {
+					return nil, moerr.NewNYI(b.GetContext(), "correlated row subquery comparison")
+				}
+				return b.bindQuantifiedComparison(left, right, plan.SubqueryRef_SCALAR, op)
+			}
+		}
+	}
+
 	args := []tree.Expr{astExpr.Left, astExpr.Right}
 	if (op == "like" || op == "ilike") && astExpr.Escape != nil {
 		args = append(args, astExpr.Escape)
@@ -2877,7 +2903,7 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 
 	sub.Typ = kind
 	sub.Child = left
-	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL {
+	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL || kind == plan.SubqueryRef_SCALAR {
 		sub.Op = op
 	}
 	right.Typ = plan.Type{

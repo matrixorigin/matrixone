@@ -1227,6 +1227,13 @@ func (builder *QueryBuilder) flattenSubquery(
 			}, ctx)
 		}
 
+		// Compare after the scalar join so an empty input yields a NULL
+		// row and multiple rows still trigger the SINGLE join error.
+		if subquery.Child != nil && subquery.RowSize > 1 {
+			comparison, err := builder.generateRowComparison(subquery.Op, subquery.Child, subCtx, false)
+			return nodeID, comparison, err
+		}
+
 		retExpr := scalarMatch
 		if finalizeProjection {
 			retExpr = postJoinProjection
