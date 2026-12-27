@@ -65,3 +65,40 @@ func TestIssue35901RebindKeepsColumnNames(t *testing.T) {
 		})
 	}
 }
+
+func TestIssue35901RebindKeepsPreparedParameterColumnNames(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want []string
+	}{
+		{
+			sql:  "select var_pop(n_regionkey), stddev_samp(n_regionkey) from nation where n_regionkey = ?",
+			want: []string{"var_pop(n_regionkey)", "stddev_samp(n_regionkey)"},
+		},
+		{
+			sql:  "select n_regionkey & ?, n_regionkey << ?, bit_count(n_regionkey) from nation where n_regionkey = 1",
+			want: []string{"n_regionkey & ?", "n_regionkey << ?", "bit_count(n_regionkey)"},
+		},
+		{
+			sql:  "select (? + 0.5) + n_regionkey from nation where n_regionkey = 0",
+			want: []string{"(? + 0.5) + n_regionkey"},
+		},
+		{
+			sql:  "select n_regionkey + (0.5 + ?) from nation where n_regionkey = 0",
+			want: []string{"n_regionkey + (0.5 + ?)"},
+		},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmts, err := mysql.Parse(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+
+			ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+			for i := 0; i < 3; i++ {
+				built, err := BuildPlan(ctx, stmts[0], true, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, built.GetQuery().GetHeadings())
+			}
+		})
+	}
+}
