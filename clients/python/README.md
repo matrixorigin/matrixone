@@ -1708,9 +1708,9 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
   - [MatrixOne Docs (English)](https://docs.matrixorigin.cn/en)
   - [MatrixOne Docs (中文)](https://docs.matrixorigin.cn/)
 
-## Changelog
+## Release history
 
-See [CHANGELOG.md](CHANGELOG.md) for version history and changes.
+Find published SDK versions and release dates in the [PyPI release history](https://pypi.org/project/matrixone-python-sdk/#history).
 
 ---
 

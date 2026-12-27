@@ -118,7 +118,7 @@ make version-update VERSION=1.2.3
 
 - [ ] Test on TestPyPI first
 - [ ] Verify all functionality works
-- [ ] Update CHANGELOG.md
+- [ ] Write release notes covering user-visible changes and any upgrade steps
 - [ ] Set appropriate version number
 - [ ] Run full test suite: `make test`
 - [ ] Check code quality: `make lint`
@@ -206,7 +206,7 @@ pip install matrixone-python-sdk
 1. **Always test on TestPyPI first** before official release
 2. **Use semantic versioning** for official releases
 3. **Keep TestPyPI versions frequent** for testing
-4. **Document changes** in CHANGELOG.md
+4. **Include release notes** with each official release.
 5. **Run full test suite** before any release
 6. **Check code quality** before release
 7. **Verify installation** after release
