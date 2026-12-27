@@ -72,7 +72,7 @@ type Column struct {
 // SupportedType reports whether JSON_TABLE can produce a column of type oid.
 func SupportedType(oid types.T) bool {
 	switch oid {
-	case types.T_bool,
+	case types.T_bool, types.T_bit,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128,
@@ -160,6 +160,23 @@ func ConvertScalar(value bytejson.ByteJson, typ types.Type, loc *time.Location) 
 		return convertUnsigned[uint32](value, math.MaxUint32)
 	case types.T_uint64:
 		return convertUnsigned[uint64](value, math.MaxUint64)
+	case types.T_bit:
+		// MySQL stores the integer's bit pattern. For BIT(64), a
+		// negative signed value therefore fits without losing any bits.
+		if typ.Width < 1 || typ.Width > types.MaxBitLen {
+			return NullValue, OutOfRange
+		}
+		v, failure := convertUnsigned[uint64](value, math.MaxUint64)
+		if failure == OutOfRange {
+			signed, signedFailure := convertSigned[int64](value, math.MinInt64, math.MaxInt64)
+			if signedFailure == NoFailure {
+				v, failure = Value{V: uint64(signed.V.(int64))}, NoFailure
+			}
+		}
+		if failure == NoFailure && v.V.(uint64)>>typ.Width != 0 {
+			return NullValue, OutOfRange
+		}
+		return v, failure
 	case types.T_bool:
 		v, failure := convertSigned[int64](value, math.MinInt64, math.MaxInt64)
 		if failure != NoFailure {
@@ -506,7 +523,7 @@ func ExistsValue(exists bool, typ types.Type, loc *time.Location) (Value, Failur
 // castTypeName is the type name MySQL reports in error 3156.
 func castTypeName(oid types.T) string {
 	switch {
-	case oid.IsInteger() || oid == types.T_bool:
+	case oid.IsInteger() || oid == types.T_bool || oid == types.T_bit:
 		return "INTEGER"
 	case oid == types.T_float32 || oid == types.T_float64:
 		return "DOUBLE"

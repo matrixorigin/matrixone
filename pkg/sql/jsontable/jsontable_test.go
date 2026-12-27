@@ -76,6 +76,33 @@ func TestConvertScalarIntegers(t *testing.T) {
 	require.True(t, value.Null)
 }
 
+func TestConvertScalarBitWidth(t *testing.T) {
+	require.True(t, SupportedType(types.T_bit))
+	for _, tc := range []struct {
+		input   string
+		width   int32
+		want    uint64
+		failure Failure
+	}{
+		{`false`, 1, 0, NoFailure},
+		{`true`, 1, 1, NoFailure},
+		{`2.5`, 2, 2, NoFailure},
+		{`"3"`, 2, 3, NoFailure},
+		{`4`, 2, 0, OutOfRange},
+		{`-1`, 63, 0, OutOfRange},
+		{`-1`, 64, ^uint64(0), NoFailure},
+		{`18446744073709551615`, 64, ^uint64(0), NoFailure},
+		{`"invalid"`, 2, 0, InvalidValue},
+		{`[]`, 2, 0, Composite},
+	} {
+		v, failure := ConvertScalar(parseJSON(t, tc.input), types.New(types.T_bit, tc.width, 0), time.UTC)
+		require.Equal(t, tc.failure, failure, tc.input)
+		if failure == NoFailure {
+			require.Equal(t, tc.want, v.V, tc.input)
+		}
+	}
+}
+
 func TestConvertScalarBinaryWidth(t *testing.T) {
 	fixed := types.New(types.T_binary, 4, 0)
 	varying := types.New(types.T_varbinary, 4, 0)
