@@ -2020,7 +2020,9 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 			return project
 		}
 		return &plan.Expr{
-			Typ: ctx.results[idx].Typ,
+			// Preserve the source's coercibility before it becomes a join
+			// column. A projected literal must not override a column's collation.
+			Typ: *projectedColumnType(ctx.results[idx]),
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{
 				RelPos: ctx.rootTag(),
 				ColPos: int32(idx),

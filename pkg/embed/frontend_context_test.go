@@ -1726,6 +1726,31 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 				require.Equal(t, tc.want, got, tc.query)
 			}()
 		}
+		_, err = conn.ExecContext(ctx, "create table names_24500(id int primary key, ci varchar(15) collate utf8mb4_general_ci, u varchar(15) collate utf8mb4_unicode_ci, b varchar(15) collate utf8mb4_bin)")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "insert into names_24500 values(1,'Alice','Alice','Alice')")
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			col  string
+			want bool
+		}{{"ci", true}, {"u", true}, {"b", false}} {
+			q := fmt.Sprintf("select (id,%[1]s)=(1,'alice'), (id,%[1]s)=(select 1,'alice'), (id,%[1]s)<(select 1,'alice') from names_24500", tc.col)
+			check := func(row *sql.Row) {
+				t.Helper()
+				var direct, projected, less bool
+				require.NoError(t, row.Scan(&direct, &projected, &less), q)
+				require.Equal(t, tc.want, direct, q)
+				require.Equal(t, direct, projected, q)
+				require.Equal(t, !tc.want, less, q)
+			}
+			check(conn.QueryRowContext(ctx, q))
+			func() {
+				prepared, err := conn.PrepareContext(ctx, q)
+				require.NoError(t, err)
+				defer prepared.Close()
+				check(prepared.QueryRowContext(ctx))
+			}()
+		}
 		_, err = conn.ExecContext(ctx, "create sequence seq_24500 start with 1")
 		require.NoError(t, err)
 		require.NoError(t, conn.QueryRowContext(ctx, "select nextval('seq_24500')").Scan(&id))
