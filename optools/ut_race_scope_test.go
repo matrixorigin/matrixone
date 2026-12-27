@@ -655,6 +655,36 @@ diff <(printf '%s' "$WANT_RUNS") "$CASE_DIR/runs.sorted" >&2 || exit 94
 	}
 }
 
+func TestPlanRejectsTruncatedInventory(t *testing.T) {
+	t.Parallel()
+	// An input error looks like EOF to a Bash read loop. Cut the input
+	// after one real root, both before and during shard construction.
+	script := `source ./run_ut.sh UT
+printf '%s\n' TestA TestB > "$CASE_DIR/inventory" || exit 90
+reads=0
+function read() {
+ if [[ "${FUNCNAME[1]}" == "$READER" ]] && (( ++reads == 2 )); then
+  builtin read "$@" < /dev/null
+  return
+ fi
+ builtin read "$@"
+}
+status=0
+PLAN_RACE_SHARDS=2
+run_plan_race_shards "$PKG" || status=$?
+[[ "$reads" == 2 && "$status" == 2 ]] || exit 91
+[[ ! -e "$CASE_DIR/runs" && ! -e "$PLAN_RACE_REPORT.ready" ]] || exit 92
+`
+	for _, reader := range []string{"partition_plan_test_inventory", "partition_race_test_inventory"} {
+		t.Run(reader, func(t *testing.T) {
+			if out, err := scheduleHarnessWithMock(t, script, prebuiltRotationMock,
+				"PKG=example/plan", "READER="+reader); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
 func TestPlanRotationBoundsExecArguments(t *testing.T) {
 	t.Parallel()
 	// Both selections exceed Linux's single-argument limit even after

@@ -2104,7 +2104,7 @@ function partition_plan_test_inventory(){
     local -a dirs=("${plan_package_dir}") dir_roots=()
     local -a shard_patterns=() shard_counts=() shard_costs=() shard_unknown=()
     local -a roots=("" "") counts=(0 0)
-    local all=1 rows kind name binary groups i pattern max_bytes test_count
+    local all=1 rows kind name binary groups i pattern max_bytes test_count assigned=0
     if [[ "${UT_RACE_SCOPE}" == rotate && -x "${plan_norace_binary}" ]] && classify_race_roots; then
         all=0
     fi
@@ -2113,14 +2113,20 @@ function partition_plan_test_inventory(){
     local selected=${dir_roots[0]:-}
     rows=$(LC_ALL=C awk -v all="${all}" '
         FILENAME == "-" { selected[$0] = 1; next }
-        /^(Test|Fuzz|Example)/ { print (all || ($0 in selected) ? 1 : 0) "\t" $0 }
+        /^(Test|Fuzz|Example)/ { print (all || ($0 in selected) ? 1 : 0) "\t" $0; total++ }
+        END { print "total\t" (total + 0) }
     ' - "${test_list}" <<< "${selected//|/$'\n'}") || return 2
-    [[ -n "${rows}" ]] || return 2
+    # read cannot distinguish EOF from an I/O error. Require the producer's
+    # final count and check it against the jobs we actually queue.
     while IFS=$'\t' read -r kind name; do
+        if [[ "${kind}" == total ]]; then
+            plan_count=${name}
+            break
+        fi
         roots[kind]+="${name}"$'\n'
         counts[kind]=$((counts[kind] + 1))
-    done <<< "${rows}"
-    plan_count=$((counts[0] + counts[1]))
+    done <<< "${rows}" || return 2
+    (( plan_count > 0 )) || return 2
 
     local LC_ALL=C
     for kind in 1 0; do
@@ -2154,8 +2160,10 @@ function partition_plan_test_inventory(){
             plan_patterns+=("${shard_patterns[i]}")
             plan_counts+=("${shard_counts[i]}")
             plan_binaries+=("${binary}")
+            assigned=$((assigned + shard_counts[i]))
         done
     done
+    (( assigned == plan_count )) || return 2
 }
 
 function run_plan_race_shards(){
