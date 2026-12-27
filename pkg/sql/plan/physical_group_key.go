@@ -72,6 +72,9 @@ func PhysicalEqualityKey(ctx context.Context, expr *pbplan.Expr) (*pbplan.Expr, 
 	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
 		return expr, false, nil
 	}
+	if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 1 {
+		return nil, false, (stringCollation{rank: 1}).conflictError(ctx, "GROUP BY")
+	}
 	var name string
 	switch expr.Typ.EnumEncoding {
 	case uint32(types.CharsetUTF8):

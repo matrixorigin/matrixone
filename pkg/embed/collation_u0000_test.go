@@ -2849,6 +2849,182 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 										"CROSS JOIN (SELECT _binary 0x61 AS x) d2 "+
 										"CROSS JOIN (SELECT 0xff AS x) d_bad", 5))
 							})
+
+							// R29 / C17b: Unified collation provenance & weak-binary coercion invariants (Astra + Neon R28).
+							t.Run("R28_unified_collation_invariants_wire", func(t *testing.T) {
+								queryIntTupleT := func(st *testing.T, q string, n int) []int {
+									st.Helper()
+									rows, qErr := conn.QueryContext(ctx, q)
+									require.NoError(st, qErr, q)
+									defer rows.Close()
+									require.True(st, rows.Next(), q)
+									vals := make([]int, n)
+									ptrs := make([]any, n)
+									for i := range vals {
+										ptrs[i] = &vals[i]
+									}
+									require.NoError(st, rows.Scan(ptrs...), q)
+									require.False(st, rows.Next(), q)
+									require.NoError(st, rows.Err(), q)
+									return vals
+								}
+								exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+								exec(`CREATE TABLE r28_text (
+									id INT PRIMARY KEY,
+									t_text TEXT COLLATE utf8mb4_0900_ai_ci
+								) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`)
+								exec("INSERT INTO r28_text VALUES (1, 'A')")
+
+								// 1. Invariant 1 (Astra R28-H1 + Neon R28-M1): All text comparisons agree on derived weak binary.
+								t.Run("Inv1_all_text_comparisons_agree", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+									require.Equal(t, []int{1, 1, 1, 1, 1}, queryIntTupleT(t,
+										"SELECT v LIKE d.x, v = d.x, d.x <=> v, v IN (d.x, 'z'), v BETWEEN d.x AND d.x "+
+											"FROM r27_ai CROSS JOIN (SELECT 0x61 AS x) d", 5))
+									require.Equal(t, []int{1, 1, 1, 1}, queryIntTupleT(t,
+										"SELECT v = d.x, d.x <=> v, v IN (d.x, 'z'), v BETWEEN d.x AND d.x "+
+											"FROM r27_ai CROSS JOIN (SELECT 0x6100 AS x) d", 4))
+									require.Equal(t, []int{1, 1, 1, 1, 1}, queryIntTupleT(t,
+										"SELECT v LIKE d.x, v = d.x, d.x <=> v, v IN (d.x, 'z'), v BETWEEN d.x AND d.x "+
+											"FROM r27_ai CROSS JOIN (SELECT _binary 0x61 AS x) d", 5))
+									require.Equal(t, []int{1, 1, 1, 1}, queryIntTupleT(t,
+										"SELECT v IN (d.x, 1, 'a' COLLATE utf8mb4_0900_ai_ci), "+
+											"('A' COLLATE utf8mb4_0900_ai_ci) REGEXP d.x, "+
+											"('A' COLLATE utf8mb4_0900_ai_ci) REGEXP d2.x, "+
+											"(SELECT COUNT(*) FROM r27_ai a JOIN (SELECT 0x61 AS v) u USING (v)) "+
+											"FROM r27_ai CROSS JOIN (SELECT 0x61 AS x) d CROSS JOIN (SELECT _binary 0x61 AS x) d2", 4))
+
+									for _, badQ := range []string{
+										"SELECT v = d.x FROM r27_ai CROSS JOIN (SELECT 0xff AS x) d",
+										"SELECT d.x <=> v FROM r27_ai CROSS JOIN (SELECT 0xff AS x) d",
+										"SELECT v = d.x FROM r27_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+										"SELECT v IN (d.x, 'z') FROM r27_ai CROSS JOIN (SELECT 0xff AS x) d",
+										"SELECT v IN (d.x, 1, 'a' COLLATE utf8mb4_0900_ai_ci) FROM r27_ai CROSS JOIN (SELECT 0xff AS x) d",
+										"SELECT v BETWEEN d.x AND d.x FROM r27_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+										"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) REGEXP d.x FROM (SELECT 0xff AS x) d",
+									} {
+										err := queryExpectErr(t, badQ)
+										require.Contains(t, err.Error(), "Cannot convert string", badQ)
+									}
+
+									// Strong VARBINARY k and explicit CAST AS BINARY controls stay rank-2 binary.
+									require.Equal(t, []int{0, 0, 0, 0}, queryIntTupleT(t,
+										"SELECT v = k, v IN (k, 'z'), v BETWEEN k AND k, v = d.x "+
+											"FROM r27_ai CROSS JOIN r27_bytes CROSS JOIN (SELECT CAST(0x61 AS BINARY) AS x) d", 4))
+								})
+
+								// 2. Invariant 2 (Astra R28-H4, H5 + Neon R28-H1, H3): Pre-cast weak binary coercion in IF/CASE/IFNULL/COALESCE/CONCAT.
+								t.Run("Inv2_pre_cast_string_funcs_and_lazy_arms", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+									for _, badQ := range []string{
+										"SELECT d.s LIKE '__' FROM (SELECT CONCAT(t.p, z.x) AS s FROM (SELECT p FROM r27_ai) t CROSS JOIN (SELECT 0xff AS x) z) d",
+										"WITH c AS (SELECT p FROM r27_ai) SELECT d.s LIKE '__' FROM (SELECT CONCAT(c.p, z.x) AS s FROM c CROSS JOIN (SELECT 0xff AS x) z) d",
+										"SELECT d.s LIKE '__' FROM (SELECT CONCAT(LOWER(p), z.x) AS s FROM r27_ai CROSS JOIN (SELECT 0xff AS x) z) d",
+										"SELECT d.s LIKE '__' FROM (SELECT CONCAT(v COLLATE utf8mb4_0900_ai_ci, z.x) AS s FROM r27_ai CROSS JOIN (SELECT 0xff AS x) z) d",
+										"SELECT d.s LIKE '___' FROM (SELECT CONCAT_WS(',', t.p, z.x) AS s FROM (SELECT p FROM r27_ai) t CROSS JOIN (SELECT 0xff AS x) z) d",
+										"SELECT v LIKE IF(id = 2, v, d.x) FROM r27_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+										"SELECT v LIKE CASE WHEN id = 2 THEN v ELSE d.x END FROM r27_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+										"SELECT v LIKE IFNULL(NULLIF(v, v), d.x) FROM r27_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+										"SELECT t_text LIKE COALESCE(NULLIF(t_text, t_text), d.x) FROM r28_text CROSS JOIN (SELECT _binary 0xff AS x) d",
+									} {
+										err := queryExpectErr(t, badQ)
+										require.Contains(t, err.Error(), "Cannot convert string", badQ)
+									}
+
+									// Valid _binary 0x61 / 0x61 & lazy untaken _binary 0xff arms succeed with VARCHAR output.
+									require.Equal(t, []int{1, 1, 1, 1, 1, 1, 1, 1}, queryIntTupleT(t,
+										"SELECT v LIKE IF(r27_ai.id = 2, v, d.x), "+
+											"v LIKE CASE WHEN r27_ai.id = 2 THEN v ELSE d.x END, "+
+											"v LIKE IFNULL(NULLIF(v, v), d.x), "+
+											"t_text LIKE COALESCE(NULLIF(t_text, t_text), d.x), "+
+											"v LIKE IF(r27_ai.id = 1, v, d_bad.x), "+
+											"v LIKE CASE WHEN r27_ai.id = 1 THEN v ELSE d_bad.x END, "+
+											"v LIKE IFNULL(v, d_bad.x), "+
+											"t_text LIKE COALESCE(t_text, d_bad.x) "+
+											"FROM r27_ai CROSS JOIN r28_text CROSS JOIN (SELECT _binary 0x61 AS x) d "+
+											"CROSS JOIN (SELECT _binary 0xff AS x) d_bad", 8))
+
+									// Strong binary controls in IF/CASE keep binary semantics.
+									require.Equal(t, []int{0, 0}, queryIntTupleT(t,
+										"SELECT v LIKE IF(id = 2, v, k), v LIKE CASE WHEN id = 2 THEN v ELSE CAST(0x61 AS BINARY) END "+
+											"FROM r27_ai CROSS JOIN r27_bytes", 2))
+								})
+
+								// 3. Invariant 3 (Astra R28-H2): Flat set-op with user variable is order-independent.
+								t.Run("Inv3_flat_set_op_user_var_order_independent", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+									exec("SET @r28_e = 'a'")
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+
+									for _, q := range []string{
+										"SELECT COUNT(*), SUM(a.v LIKE d.s) FROM r27_ai a CROSS JOIN (SELECT v AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai UNION ALL SELECT b FROM r27_ai UNION ALL SELECT @r28_e) d",
+										"SELECT COUNT(*), SUM(a.v LIKE d.s) FROM r27_ai a CROSS JOIN (SELECT v AS s FROM r27_ai UNION ALL SELECT b FROM r27_ai UNION ALL SELECT u FROM r27_ai UNION ALL SELECT @r28_e) d",
+									} {
+										require.Equal(t, []int{4, 1}, queryIntTupleT(t, q, 2), q)
+									}
+
+									_, prepErr := conn.ExecContext(ctx, "PREPARE r28_flat_ps FROM 'SELECT COUNT(*), SUM(a.v LIKE d.s) FROM r27_ai a CROSS JOIN (SELECT v AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai UNION ALL SELECT b FROM r27_ai UNION ALL SELECT @r28_e) d'")
+									require.NoError(t, prepErr)
+									defer exec("DEALLOCATE PREPARE r28_flat_ps")
+									require.Equal(t, []int{4, 1}, queryIntTupleT(t, "EXECUTE r28_flat_ps", 2))
+
+									// Genuine parenthesized nesting still rejects inner v/u conflict.
+									nestErr := queryExpectErr(t,
+										"SELECT a.v LIKE d.s FROM r27_ai a CROSS JOIN ((SELECT v AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai) UNION ALL SELECT b FROM r27_ai UNION ALL SELECT @r28_e) d")
+									require.Contains(t, nestErr.Error(), "Illegal mix of collations")
+								})
+
+								// 4. Invariant 4 (Astra R28-H3 + Neon R28-H2): Unified set-op conflicts & UNION ALL rank-1 NONE.
+								t.Run("Inv4_set_op_conflicts_and_union_all_rank1", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+									exec("SET @r28_g = 'a' COLLATE utf8mb4_general_ci")
+
+									for _, badQ := range []string{
+										"SELECT p FROM r27_ai UNION SELECT u FROM r27_ai",
+										"SELECT p FROM r27_ai INTERSECT SELECT u FROM r27_ai",
+										"SELECT p FROM r27_ai EXCEPT SELECT u FROM r27_ai",
+										"SELECT p FROM r27_ai UNION SELECT @r28_g",
+										"SELECT v FROM r27_ai UNION SELECT @r28_g",
+										"SELECT u FROM r27_ai UNION SELECT s FROM (SELECT p AS s FROM r27_ai) d",
+										"SELECT d.s = 'a' FROM (SELECT v AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai) d",
+										"SELECT d.s LIKE 'a' FROM (SELECT p AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai) d",
+										"SELECT d.s FROM (SELECT v AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai) d ORDER BY d.s",
+										"SELECT d.s FROM (SELECT p AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai) d GROUP BY d.s",
+										"SELECT DISTINCT d.s FROM (SELECT p AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai) d",
+									} {
+										err := queryExpectErr(t, badQ)
+										require.Contains(t, err.Error(), "Illegal mix of collations", badQ)
+									}
+
+									// Pure UNION ALL projection and explicit outer COLLATE override still work.
+									require.Equal(t, []int{2, 2}, queryIntTupleT(t,
+										"SELECT COUNT(*), SUM(d.s COLLATE utf8mb4_0900_ai_ci = 'a') FROM (SELECT p AS s FROM r27_ai UNION ALL SELECT u FROM r27_ai) d", 2))
+								})
+
+								// 5. Invariant 5 (Astra R28-M1): Deeply nested LOWER chains preserve UCA & weak-binary validation.
+								t.Run("Inv5_deep_nested_lower_chains", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+									wrapLower := func(inner string, depth int) string {
+										var sb strings.Builder
+										for range depth {
+											sb.WriteString("LOWER(")
+										}
+										sb.WriteString(inner)
+										for range depth {
+											sb.WriteByte(')')
+										}
+										return sb.String()
+									}
+									require.Equal(t, []int{1, 1}, queryIntTupleT(t,
+										"SELECT "+wrapLower("v", 32)+" = 'A', "+
+											wrapLower("CONCAT(t.p, z.x)", 32)+" = 'AA' "+
+											"FROM r27_ai CROSS JOIN (SELECT p FROM r27_ai) t CROSS JOIN (SELECT 0x61 AS x) z", 2))
+									badDeepErr := queryExpectErr(t,
+										"SELECT "+wrapLower("CONCAT(t.p, z.x)", 32)+" LIKE '__' "+
+											"FROM (SELECT p FROM r27_ai) t CROSS JOIN (SELECT 0xff AS x) z")
+									require.Contains(t, badDeepErr.Error(), "Cannot convert string")
+								})
+							})
 						})
 					})
 				})

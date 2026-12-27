@@ -6371,3 +6371,436 @@ func TestR27AstraCompositionalClosures(t *testing.T) {
 		require.Equal(t, []string{"like"}, rootProjectLikeMatchers(pStrongSet))
 	})
 }
+
+type countingUserVarCompilerCtx struct {
+	*mockUserVarValueCompilerCtx
+	resolveCalls int
+}
+
+func (c *countingUserVarCompilerCtx) ResolveUserVariableType(name string) (vector.PrepareParamKind, uint8, bool, error) {
+	c.resolveCalls++
+	return c.mockUserVarValueCompilerCtx.ResolveUserVariableType(name)
+}
+
+func TestR28UnifiedCollationInvariants(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	registerDDL := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		p, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := p.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+
+	buildWithCtx := func(compCtx CompilerContext, sql string) (*planpb.Plan, error) {
+		t.Helper()
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		defer stmt.Free()
+		return BuildPlan(compCtx, stmt, false)
+	}
+
+	rootProjectLikeMatchers := func(p *planpb.Plan) []string {
+		qry := p.GetQuery()
+		if qry == nil {
+			qry = p.GetDcl().GetPrepare().GetPlan().GetQuery()
+		}
+		require.NotNil(t, qry)
+		root := qry.Nodes[qry.Steps[len(qry.Steps)-1]]
+		out := make([]string, 0, len(root.ProjectList))
+		for _, proj := range root.ProjectList {
+			matched := ""
+			var walk func(*planpb.Expr)
+			walk = func(cur *planpb.Expr) {
+				if cur == nil || matched != "" {
+					return
+				}
+				if fn := cur.GetF(); fn != nil && fn.Func != nil {
+					switch fn.Func.ObjName {
+					case "like", "_uca0900_ai_ci_like":
+						matched = fn.Func.ObjName
+						return
+					case "_unicode_ci_like":
+						if len(fn.Args) == 4 && fn.Args[3].GetLit() != nil && fn.Args[3].GetLit().GetBval() {
+							matched = "_unicode_ci_like:as_cs"
+						} else {
+							matched = "_unicode_ci_like:uni"
+						}
+						return
+					}
+					for _, a := range fn.Args {
+						walk(a)
+					}
+				}
+			}
+			walk(proj)
+			out = append(out, matched)
+		}
+		return out
+	}
+
+	exprHasValidatingUTF8Cast := func(e *planpb.Expr) bool {
+		found := false
+		var walk func(*planpb.Expr)
+		walk = func(cur *planpb.Expr) {
+			if cur == nil || found {
+				return
+			}
+			if fn := cur.GetF(); fn != nil {
+				if fn.Func != nil && fn.Func.ObjName == "cast" && len(fn.Args) == 2 &&
+					types.T(cur.Typ.Id) == types.T_varchar &&
+					fn.Args[1].Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+					srcOID := types.T(fn.Args[0].Typ.Id)
+					if srcOID == types.T_blob || srcOID == types.T_varbinary || srcOID == types.T_binary ||
+						(fn.Args[0].GetLit() != nil && fn.Args[0].GetLit().IsBin) {
+						found = true
+						return
+					}
+				}
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+			if list := cur.GetList(); list != nil {
+				for _, item := range list.List {
+					walk(item)
+				}
+			}
+		}
+		walk(e)
+		return found
+	}
+
+	exprContainsFunc := func(e *planpb.Expr, name string) bool {
+		found := false
+		var walk func(*planpb.Expr)
+		walk = func(cur *planpb.Expr) {
+			if cur == nil || found {
+				return
+			}
+			if fn := cur.GetF(); fn != nil {
+				if fn.Func != nil && fn.Func.ObjName == name {
+					found = true
+					return
+				}
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+			if list := cur.GetList(); list != nil {
+				for _, item := range list.List {
+					walk(item)
+				}
+			}
+		}
+		walk(e)
+		return found
+	}
+
+	planContainsFunc := func(p *planpb.Plan, name string) bool {
+		qry := p.GetQuery()
+		if qry == nil {
+			qry = p.GetDcl().GetPrepare().GetPlan().GetQuery()
+		}
+		if qry == nil {
+			return false
+		}
+		for _, n := range qry.Nodes {
+			for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.OnList, n.GroupBy, n.AggList} {
+				for _, e := range list {
+					if exprContainsFunc(e, name) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	planHasValidatingUTF8Cast := func(p *planpb.Plan) bool {
+		qry := p.GetQuery()
+		if qry == nil {
+			qry = p.GetDcl().GetPrepare().GetPlan().GetQuery()
+		}
+		if qry == nil {
+			return false
+		}
+		for _, n := range qry.Nodes {
+			for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.OnList} {
+				for _, e := range list {
+					if exprHasValidatingUTF8Cast(e) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	registerDDL("r28_ai",
+		"CREATE TABLE r28_ai ("+
+			"id INT PRIMARY KEY, "+
+			"p VARCHAR(12), "+
+			"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, "+
+			"b VARCHAR(12) COLLATE utf8mb4_bin, "+
+			"u VARCHAR(12) COLLATE utf8mb4_unicode_ci, "+
+			"t_text TEXT COLLATE utf8mb4_0900_ai_ci"+
+			") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+		9281)
+	registerDDL("r28_bytes",
+		"CREATE TABLE r28_bytes (k VARBINARY(12))",
+		9282)
+
+	// Invariant 1 (Astra R28-H1 + Neon R28-M1): Single logical provenance resolver
+	// across ALL text comparison operators (=, <=>, IN, BETWEEN, LIKE, REGEXP, USING).
+	t.Run("Inv1_SingleProvenanceAcrossAllComparisons", func(t *testing.T) {
+		pAll, err := buildSingleStmt(mock, t,
+			"SELECT v LIKE d.x, v = d.x, d.x <=> v, v IN (d.x, 'z'), v BETWEEN d.x AND d.x "+
+				"FROM r28_ai CROSS JOIN (SELECT 0x61 AS x) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pAll)
+		root := pAll.GetQuery().Nodes[pAll.GetQuery().Steps[len(pAll.GetQuery().Steps)-1]]
+		require.Len(t, root.ProjectList, 5)
+		require.Equal(t, "_uca0900_ai_ci_like", rootProjectLikeMatchers(pAll)[0])
+		for idx := 1; idx < 5; idx++ {
+			require.True(t, exprContainsFunc(root.ProjectList[idx], "_uca0900_ai_ci_key"), "col %d missing UCA key", idx)
+			require.True(t, exprHasValidatingUTF8Cast(root.ProjectList[idx]), "col %d missing UTF-8 cast", idx)
+		}
+
+		// Derived _binary introducer and invalid 0xff across =, <=>, IN, BETWEEN, mixed IN, REGEXP, USING.
+		for _, sql := range []string{
+			"SELECT v = d.x FROM r28_ai CROSS JOIN (SELECT _binary 0x61 AS x) d",
+			"SELECT v = d.x FROM r28_ai CROSS JOIN (SELECT 0xff AS x) d",
+			"SELECT v = d.x FROM r28_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+			"SELECT v IN (d.x, 1, 'a' COLLATE utf8mb4_0900_ai_ci) FROM r28_ai CROSS JOIN (SELECT 0xff AS x) d",
+			"SELECT v BETWEEN d.x AND d.x FROM r28_ai CROSS JOIN (SELECT _binary 0xff AS x) d",
+			"SELECT a.id FROM r28_ai a JOIN (SELECT 0x61 AS v) d USING (v)",
+		} {
+			p, qErr := buildSingleStmt(mock, t, sql)
+			require.NoError(t, qErr, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.True(t, planContainsFunc(p, "_uca0900_ai_ci_key"), sql)
+			require.True(t, planHasValidatingUTF8Cast(p), sql)
+		}
+
+		// Explicit collated REGEXP against derived weak binary validates UTF-8.
+		pReg, err := buildSingleStmt(mock, t,
+			"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) REGEXP d.x FROM (SELECT 0xff AS x) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pReg)
+		require.True(t, planHasValidatingUTF8Cast(pReg))
+
+		// Strong VARBINARY column k & explicit CAST AS BINARY keep strong rank-2 binary semantics.
+		pStrong, err := buildSingleStmt(mock, t,
+			"SELECT v = k, v IN (k, 'z'), v BETWEEN k AND k, v = d.x "+
+				"FROM r28_ai CROSS JOIN r28_bytes CROSS JOIN (SELECT CAST(0x61 AS BINARY) AS x) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pStrong)
+		require.False(t, planContainsFunc(pStrong, "_uca0900_ai_ci_key"))
+		require.False(t, planHasValidatingUTF8Cast(pStrong))
+	})
+
+	// Invariant 2 (Astra R28-H4, R28-H5 + Neon R28-H1, R28-H3): Resolve logical collation &
+	// coerce weaker binary arms BEFORE common physical type casting (IF/CASE/IFNULL/COALESCE/CONCAT).
+	t.Run("Inv2_PreCastWeakBinaryCoercionInStringFuncs", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT d.s LIKE '__' FROM (SELECT CONCAT(t.p, z.x) AS s FROM (SELECT p FROM r28_ai) t CROSS JOIN (SELECT 0xff AS x) z) d",
+			"WITH c AS (SELECT p FROM r28_ai) SELECT d.s LIKE '__' FROM (SELECT CONCAT(c.p, z.x) AS s FROM c CROSS JOIN (SELECT 0xff AS x) z) d",
+			"SELECT d.s LIKE '__' FROM (SELECT CONCAT(LOWER(p), z.x) AS s FROM r28_ai CROSS JOIN (SELECT 0xff AS x) z) d",
+			"SELECT d.s LIKE '__' FROM (SELECT CONCAT(v COLLATE utf8mb4_0900_ai_ci, z.x) AS s FROM r28_ai CROSS JOIN (SELECT 0xff AS x) z) d",
+			"SELECT d.s LIKE '___' FROM (SELECT CONCAT_WS(',', t.p, z.x) AS s FROM (SELECT p FROM r28_ai) t CROSS JOIN (SELECT 0xff AS x) z) d",
+		} {
+			p, qErr := buildSingleStmt(mock, t, sql)
+			require.NoError(t, qErr, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, []string{"_uca0900_ai_ci_like"}, rootProjectLikeMatchers(p), sql)
+			require.True(t, planHasValidatingUTF8Cast(p), "missing UTF-8 cast in %s", sql)
+		}
+
+		// _binary 0xff inside IF, CASE, IFNULL, COALESCE must NOT downgrade result to VARBINARY/BLOB
+		// and must place the validating UTF-8 cast lazily inside the weak binary arm only.
+		pCond, err := buildSingleStmt(mock, t,
+			"SELECT v LIKE IF(id = 2, v, d.x), "+
+				"v LIKE CASE WHEN id = 2 THEN v ELSE d.x END, "+
+				"v LIKE IFNULL(NULLIF(v, v), d.x), "+
+				"v LIKE COALESCE(t_text, d.x) "+
+				"FROM r28_ai CROSS JOIN (SELECT _binary 0xff AS x) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pCond)
+		require.Equal(t,
+			[]string{"_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like", "_uca0900_ai_ci_like"},
+			rootProjectLikeMatchers(pCond))
+		condRoot := pCond.GetQuery().Nodes[pCond.GetQuery().Steps[len(pCond.GetQuery().Steps)-1]]
+		for idx, wantFn := range []string{"if", "case", "case", "coalesce"} {
+			armExpr := condRoot.ProjectList[idx].GetF().Args[1]
+			require.True(t, isCharacterPlanOID(types.T(armExpr.Typ.Id)), "col %d downgraded to binary OID %v", idx, types.T(armExpr.Typ.Id))
+			// Unwrap a non-validating character-to-character CAST (e.g. T_text -> T_varchar
+			// inserted by _uca0900_ai_ci_like) while verifying the inner expression itself
+			// never downgraded to VARBINARY/BLOB.
+			if cfn := armExpr.GetF(); cfn != nil && cfn.Func != nil && strings.EqualFold(cfn.Func.ObjName, "cast") &&
+				len(cfn.Args) >= 1 && isCharacterPlanOID(types.T(cfn.Args[0].Typ.Id)) {
+				armExpr = cfn.Args[0]
+			}
+			require.True(t, isCharacterPlanOID(types.T(armExpr.Typ.Id)), "col %d inner expr downgraded to binary OID %v", idx, types.T(armExpr.Typ.Id))
+			fn := armExpr.GetF()
+			require.NotNil(t, fn)
+			require.Equal(t, wantFn, fn.Func.ObjName)
+			if wantFn == "if" || wantFn == "case" {
+				// Arm 2 is d.x for IF/CASE (and arm 1 is d.x for lowered IFNULL).
+				if idx == 2 {
+					require.True(t, exprHasValidatingUTF8Cast(fn.Args[1]), "IFNULL fallback arm must validate UTF-8")
+					require.False(t, exprHasValidatingUTF8Cast(fn.Args[2]), "IFNULL primary arm must stay uncast")
+				} else {
+					require.False(t, exprHasValidatingUTF8Cast(fn.Args[1]), "selected arm v must stay uncast in col %d", idx)
+					require.True(t, exprHasValidatingUTF8Cast(fn.Args[2]), "weak binary arm d.x must validate UTF-8 in col %d", idx)
+				}
+			} else {
+				require.False(t, exprHasValidatingUTF8Cast(fn.Args[0]))
+				require.True(t, exprHasValidatingUTF8Cast(fn.Args[1]))
+			}
+		}
+
+		// Strong VARBINARY k and explicit CAST AS BINARY still produce binary IF/CASE without UCA LIKE.
+		pStrongCond, err := buildSingleStmt(mock, t,
+			"SELECT v LIKE IF(id = 2, v, k), v LIKE CASE WHEN id = 2 THEN v ELSE CAST(0x61 AS BINARY) END "+
+				"FROM r28_ai CROSS JOIN r28_bytes")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pStrongCond)
+		require.Equal(t, []string{"like", "like"}, rootProjectLikeMatchers(pStrongCond))
+		require.False(t, planHasValidatingUTF8Cast(pStrongCond))
+	})
+
+	// Invariant 3 (Astra R28-H2): Distinguish hasUserVar vs varsResolved in setOpLikeCollations
+	// so flat set-ops with user variables never degrade to order-dependent left-deep walking.
+	t.Run("Inv3_FlatSetOpUserVarCacheOrderIndependence", func(t *testing.T) {
+		uvCtx := &mockUserVarValueCompilerCtx{
+			mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+				CompilerContext: mock.CurrentContext(),
+				vars: map[string]struct {
+					kind     vector.PrepareParamKind
+					identity uint8
+				}{
+					"r28_e":   {kind: vector.PrepareParamNone, identity: 0},
+					"r28_gen": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+				},
+			},
+		}
+		for _, sql := range []string{
+			"SELECT a.v LIKE d.s FROM r28_ai a CROSS JOIN (SELECT v AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai UNION ALL SELECT b FROM r28_ai UNION ALL SELECT @r28_e) d",
+			"SELECT a.v LIKE d.s FROM r28_ai a CROSS JOIN (SELECT v AS s FROM r28_ai UNION ALL SELECT b FROM r28_ai UNION ALL SELECT u FROM r28_ai UNION ALL SELECT @r28_e) d",
+			"SELECT a.v LIKE d.s FROM r28_ai a CROSS JOIN (SELECT p AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai UNION ALL SELECT b FROM r28_ai UNION ALL SELECT @r28_e) d",
+			"SELECT a.v LIKE d.s FROM r28_ai a CROSS JOIN (SELECT @r28_e AS s UNION ALL SELECT v FROM r28_ai UNION ALL SELECT u FROM r28_ai UNION ALL SELECT b FROM r28_ai) d",
+		} {
+			p, err := buildWithCtx(uvCtx, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			require.Equal(t, []string{"like"}, rootProjectLikeMatchers(p), sql)
+		}
+
+		// Genuine parenthesized/subquery nesting still preserves inner v/u conflict.
+		_, err := buildWithCtx(uvCtx,
+			"SELECT a.v LIKE d.s FROM r28_ai a CROSS JOIN ((SELECT v AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) UNION ALL SELECT b FROM r28_ai UNION ALL SELECT @r28_e) d")
+		require.ErrorContains(t, err, "Illegal mix of collations")
+	})
+
+	// Invariant 4 (Astra R28-H3 + Neon R28-H2): Unified set-op conflict handling across
+	// comparing set-ops (UNION/INTERSECT/EXCEPT) and rank-1 NONE propagation for UNION ALL.
+	t.Run("Inv4_UnifiedSetOpConflictHandling", func(t *testing.T) {
+		uvCtx := &mockUserVarValueCompilerCtx{
+			mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+				CompilerContext: mock.CurrentContext(),
+				vars: map[string]struct {
+					kind     vector.PrepareParamKind
+					identity uint8
+				}{
+					"r28_gen": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+				},
+			},
+		}
+		for _, sql := range []string{
+			"SELECT p FROM r28_ai UNION SELECT u FROM r28_ai",
+			"SELECT p FROM r28_ai INTERSECT SELECT u FROM r28_ai",
+			"SELECT p FROM r28_ai EXCEPT SELECT u FROM r28_ai",
+			"SELECT p FROM r28_ai INTERSECT ALL SELECT u FROM r28_ai",
+			"SELECT p FROM r28_ai EXCEPT ALL SELECT u FROM r28_ai",
+			"SELECT p FROM r28_ai UNION SELECT @r28_gen",
+			"SELECT v FROM r28_ai UNION SELECT @r28_gen",
+			"SELECT u FROM r28_ai UNION SELECT s FROM (SELECT p AS s FROM r28_ai) d",
+			"SELECT d.s = 'a' FROM (SELECT v AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d",
+			"SELECT d.s LIKE 'a' FROM (SELECT p AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d",
+			"SELECT d.s FROM (SELECT v AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d ORDER BY d.s",
+			"SELECT d.s FROM (SELECT p AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d GROUP BY d.s",
+			"SELECT DISTINCT d.s FROM (SELECT p AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d",
+		} {
+			_, err := buildWithCtx(uvCtx, sql)
+			require.ErrorContains(t, err, "Illegal mix of collations", sql)
+		}
+
+		// Pure UNION ALL pass-through and explicit outer COLLATE override still succeed.
+		for _, sql := range []string{
+			"SELECT d.s FROM (SELECT p AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d",
+			"SELECT d.s COLLATE utf8mb4_0900_ai_ci = 'a' FROM (SELECT p AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d",
+			"SELECT d.s FROM (SELECT p AS s FROM r28_ai UNION ALL SELECT u FROM r28_ai) d ORDER BY d.s COLLATE utf8mb4_0900_ai_ci",
+		} {
+			p, err := buildWithCtx(uvCtx, sql)
+			require.NoError(t, err, sql)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+		}
+	})
+
+	// Invariant 5 (Astra R28-M1): O(k) linear memoization for deeply nested function chains.
+	t.Run("Inv5_LinearMemoizedNestedFunctionChains", func(t *testing.T) {
+		buildNestedLower := func(inner string, depth int) string {
+			var sb strings.Builder
+			for range depth {
+				sb.WriteString("LOWER(")
+			}
+			sb.WriteString(inner)
+			for range depth {
+				sb.WriteByte(')')
+			}
+			return "SELECT " + sb.String() + " FROM r28_ai"
+		}
+
+		countUserVarResolves := func(depth int) int {
+			cntCtx := &countingUserVarCompilerCtx{
+				mockUserVarValueCompilerCtx: &mockUserVarValueCompilerCtx{
+					mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+						CompilerContext: mock.CurrentContext(),
+						vars: map[string]struct {
+							kind     vector.PrepareParamKind
+							identity uint8
+						}{
+							"r28_e": {kind: vector.PrepareParamNone, identity: 0},
+						},
+					},
+				},
+			}
+			p, err := buildWithCtx(cntCtx, buildNestedLower("CONCAT(v, @r28_e)", depth))
+			require.NoError(t, err)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			return cntCtx.resolveCalls
+		}
+
+		calls16 := countUserVarResolves(16)
+		calls64 := countUserVarResolves(64)
+		require.LessOrEqual(t, calls16, 16, "depth-16 nested LOWER re-walked @r28_e %d times", calls16)
+		require.LessOrEqual(t, calls64, 16, "depth-64 nested LOWER re-walked @r28_e %d times (expected O(1) memo hit)", calls64)
+
+		// Direct builder visit count on plain depth-64 LOWER(LOWER(...(v)...)) must be O(k).
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, buildNestedLower("v", 64), 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, true)
+		_, err = builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
+		require.NoError(t, err)
+		visitsField := reflect.ValueOf(builder).Elem().FieldByName("likeResolveUncachedVisits")
+		require.True(t, visitsField.IsValid(), "QueryBuilder must track memoized uncached resolveExpr visits")
+		visits := visitsField.Int()
+		require.Greater(t, visits, int64(0))
+		require.LessOrEqual(t, visits, int64(4*64), "depth-64 LOWER chain performed %d uncached visits (expected O(k) <= %d)", visits, 4*64)
+	})
+}

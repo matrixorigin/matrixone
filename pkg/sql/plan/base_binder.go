@@ -785,10 +785,11 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		}
 
 		expr = &plan.Expr{Typ: *typ}
-		if binding != nil && binding.indexBackfillRaw && binding.isUnicodeCIColumn(colPos) {
-			// Unicode indexes supply their own weight expression. Raw
-			// Unicode parts use bytes. Other collations retain their
-			// existing duplicate checks, including materialized expressions.
+		if binding != nil && binding.indexBackfillRaw &&
+			(binding.isUnicodeCIColumn(colPos) || isUCAPlannerCollation(expr.Typ.EnumEncoding)) {
+			// Unicode/UCA indexes supply their own weight expression. Raw
+			// parts use bytes. Other collations retain their existing
+			// duplicate checks, including materialized expressions.
 			expr.Typ.EnumEncoding = types.EnumCollationLegacy
 		}
 
@@ -1079,7 +1080,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasRangeCollation(args) {
+	if hasResolvedRangeCollation(b.GetContext(), args, b.ctx, b.builder) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err
@@ -4286,10 +4287,17 @@ func (b *baseBinder) bindFuncWithArgs(
 	if isRegexpMatchTypeValueFunc(name, len(args)) &&
 		(name == "regexp_substr" || name == "regexp_replace") &&
 		enumTextOperand(args[0]) && enumTextOperand(args[1]) {
-		logicalRegexpCollation, hasLogicalRegexpCollation, err = b.ctx.stringResultCollation(b.GetContext(), name, args, types.T_varchar)
+		_, cmpRegexp, _ := resolveTextComparisonOperands(b.GetContext(), args[:2], b.ctx, b.builder)
+		logicalRegexpCollation, hasLogicalRegexpCollation, err = b.ctx.stringResultCollation(b.GetContext(), name, cmpRegexp, types.T_varchar)
 		if err != nil {
 			return nil, err
 		}
+	}
+	var resolvedFuncCollation stringCollation
+	var hasResolvedFuncCollation bool
+	args, resolvedFuncCollation, hasResolvedFuncCollation, err = b.coerceCollatedStringFuncArgs(name, args)
+	if err != nil {
+		return nil, err
 	}
 	if name == "between" {
 		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx, b.builder)
@@ -4394,6 +4402,15 @@ func (b *baseBinder) bindFuncWithArgs(
 			b.ctx.applyTextCollation(expr, logicalRegexpCollation)
 		}
 	}
+	applyResolvedFuncCollation := func(expr *plan.Expr) {
+		if !hasResolvedFuncCollation || expr == nil || !types.T(expr.Typ.Id).IsMySQLString() || hasExplicitCollation(expr) {
+			return
+		}
+		if resolvedFuncCollation.hasConflict() || resolvedFuncCollation.rank != 4 ||
+			!stringCollationIsTypeDefault(resolvedFuncCollation.identity, types.T(expr.Typ.Id)) {
+			b.ctx.applyTextCollation(expr, resolvedFuncCollation)
+		}
+	}
 	if b.builder != nil {
 		if name == "/" && len(args) == 2 && b.builder.queryPublication == nil {
 			if q, err := b.bindExactDivision(args[0], args[1]); err != nil || q != nil {
@@ -4466,9 +4483,7 @@ func (b *baseBinder) bindFuncWithArgs(
 				e.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
 			applyLogicalRegexpResult(e)
-			if e, err = b.refineCollatedStringFunc(e); err != nil {
-				return nil, err
-			}
+			applyResolvedFuncCollation(e)
 			builtinResult = true
 			return e, nil
 		}
@@ -4484,6 +4499,7 @@ func (b *baseBinder) bindFuncWithArgs(
 				builtinExpr.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
 			applyLogicalRegexpResult(builtinExpr)
+			applyResolvedFuncCollation(builtinExpr)
 			builtinResult = true
 			return builtinExpr, nil
 		}
@@ -5014,7 +5030,7 @@ func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, na
 	// A binary or legacy operand can win a collated range. The string
 	// operator handles row and NULL bounds directly. Keep it intact so
 	// splitting the predicate cannot evaluate the subject twice.
-	bytewiseRange := name == "between" && hasRangeCollation(args)
+	bytewiseRange := name == "between" && hasResolvedRangeCollation(ctx, args, bindCtx, builder)
 	retExpr, err := bindFuncExprImplByPlanExprWithProc(ctx, proc, name, args, builder, bindCtx)
 	if err != nil || bytewiseRange {
 		return retExpr, err
@@ -5878,8 +5894,11 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			textualLeft := enumTextOperand(args[0]) || isEnumPlanType(&args[0].Typ)
 			var domain stringCollation
 			var collated bool
+			var resolveVars bool
 			if textualLeft {
-				domain, collated = enumComparisonCollation(args, bindCtx)
+				var cmpArgs []*Expr
+				_, cmpArgs, resolveVars = resolveTextComparisonOperands(ctx, args, bindCtx, builder)
+				domain, collated = enumComparisonCollation(cmpArgs, bindCtx)
 				if collated {
 					if err := domain.conflictError(ctx, name); err != nil {
 						return nil, err
@@ -5895,10 +5914,14 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 				// domain, before whole-list collation tagging, so original binary
 				// provenance triggers UTF-8 validation without affecting numeric
 				// or temporal IN/NOT IN comparisons.
-				args, err = coerceWeakerBinaryStrings(ctx, args, domain)
-				if err != nil {
-					return nil, err
+				coerced := make([]*Expr, len(args))
+				for i, arg := range args {
+					coerced[i], err = coerceWeakerBinaryExprTree(ctx, arg, domain, bindCtx, builder, resolveVars)
+					if err != nil {
+						return nil, err
+					}
 				}
+				args = coerced
 				rightList = args[1].GetList()
 			}
 			typLeft := makeTypeByPlan2Expr(args[0])
@@ -6076,7 +6099,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		}
 	}
 	var exactCasts []types.Type
-	if err != nil && name == "between" && len(args) == 3 && hasRangeCollation(args) {
+	if err != nil && name == "between" && len(args) == 3 && hasResolvedRangeCollation(ctx, args, bindCtx, builder) {
 		// The two pairwise coercions can choose different string types for
 		// the same subject. BLOB preserves the resolved byte order without
 		// padding, truncation or splitting the range into two comparisons.

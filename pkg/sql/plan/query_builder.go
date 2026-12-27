@@ -3865,6 +3865,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
 	var setLikeCollations []likeWalkResult
+	var setFlatBranches [][]setOpBranchExpr
 	var unicodeOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
@@ -3934,37 +3935,45 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			var setCollation stringCollation
 			var hasSetCollation bool
 			if targetArgType.Oid.IsMySQLString() {
-				setLike, unionCol, hasUnionCol, setResolveVars := builder.resolveSetOpCollation(subCtxList, columnIdx)
-				if setLike.ok {
+				setLike, unionCol, hasUnionCol, setResolveVars, flatBranches := builder.resolveSetOpCollation(subCtxList, columnIdx)
+				if setLike.ok || setLike.hasUserVar {
 					if setLikeCollations == nil {
 						setLikeCollations = make([]likeWalkResult, projectLength)
 					}
 					setLikeCollations[columnIdx] = setLike
+				}
+				if len(flatBranches) > 0 {
+					if setFlatBranches == nil {
+						setFlatBranches = make([][]setOpBranchExpr, projectLength)
+					}
+					setFlatBranches[columnIdx] = flatBranches
 				}
 				branches := make([]*Expr, len(subCtxList))
 				for i, branch := range subCtxList {
 					branches[i] = branch.results[columnIdx]
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
-				if hasUnionCol && !unionCol.hasConflict() {
-					// Keep physical set-operation deduplication, branch coercion,
-					// and consumer LIKE domain unified when resolved provenance
-					// refines raw branch types (e.g. derived weak binary literals
-					// or scalar-subquery tiebreakers).
+				if hasUnionCol {
+					// Always adopt resolved provenance (including conflicts) so
+					// comparing set-ops reject 1267 before physical key selection
+					// and UNION ALL stamps rank-1 NONE rather than a stale branch.
 					setCollation = unionCol
 					hasSetCollation = true
 				}
 				if hasSetCollation {
-					if err := setCollation.conflictError(builder.GetContext(), "UNION"); err != nil {
-						return 0, err
+					hasSetComparison := distinct || slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool {
+						return op != plan.Node_UNION_ALL
+					})
+					if setCollation.hasConflict() && (hasSetComparison || setCollation.rank == 0) {
+						return 0, setCollation.conflictError(builder.GetContext(), "UNION")
 					}
-					if isCollatedTextIdentity(setCollation.identity) &&
+					if !setCollation.hasConflict() && isCollatedTextIdentity(setCollation.identity) &&
 						(targetArgType.Oid == types.T_blob || targetArgType.Oid == types.T_varbinary || targetArgType.Oid == types.T_binary) {
 						targetArgType = types.T_varchar.ToType()
 						targetType = makePlan2Type(&targetArgType)
 					}
 					setCollation.apply(&targetType)
-					if isCollatedTextIdentity(setCollation.identity) {
+					if !setCollation.hasConflict() && isCollatedTextIdentity(setCollation.identity) {
 						for idx, tmpID := range nodes {
 							node := builder.qry.Nodes[tmpID]
 							orig := node.ProjectList[columnIdx]
@@ -3989,8 +3998,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 					// Resolve the logical domain in each branch before casts
 					// erase its provenance. Keep the existing physical type.
-					if setCollation.identity == unicodeCILiteralCollation ||
-						(setCollation.identity == types.EnumCollationGeneralCI && unicodeCISetOutput(subCtxList, columnIdx)) {
+					if !setCollation.hasConflict() && (setCollation.identity == unicodeCILiteralCollation ||
+						(setCollation.identity == types.EnumCollationGeneralCI && unicodeCISetOutput(subCtxList, columnIdx))) {
 						unicodeOutputs = append(unicodeOutputs, columnIdx)
 					}
 				}
@@ -4170,12 +4179,26 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			builder.setOpLikeCollations = make(map[[2]int32]likeWalkResult)
 		}
 		for colIdx, res := range setLikeCollations {
-			if !res.ok {
+			if !res.ok && !res.hasUserVar {
 				continue
 			}
 			builder.setOpLikeCollations[[2]int32{lastNodeID, int32(colIdx)}] = res
 			if reuseUnionInput {
 				builder.setOpLikeCollations[[2]int32{reusedOutputID, int32(colIdx)}] = res
+			}
+		}
+	}
+	if len(setFlatBranches) > 0 {
+		if builder.setOpFlatBranches == nil {
+			builder.setOpFlatBranches = make(map[[2]int32][]setOpBranchExpr)
+		}
+		for colIdx, brs := range setFlatBranches {
+			if len(brs) == 0 {
+				continue
+			}
+			builder.setOpFlatBranches[[2]int32{lastNodeID, int32(colIdx)}] = brs
+			if reuseUnionInput {
+				builder.setOpFlatBranches[[2]int32{reusedOutputID, int32(colIdx)}] = brs
 			}
 		}
 	}
@@ -9921,6 +9944,9 @@ func bindCollatedOrderKey(ctx context.Context, bindCtx *BindContext, expr *plan.
 	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
 		return expr, false, nil
 	}
+	if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 1 {
+		return nil, false, (stringCollation{rank: 1}).conflictError(ctx, "ORDER BY")
+	}
 	enc := expr.Typ.EnumEncoding
 	if enc == types.EnumCollationGeneralCI && bindCtx.unicodeCIResult(expr) {
 		enc = unicodeCILiteralCollation
@@ -10356,13 +10382,25 @@ func (builder *QueryBuilder) appendAggNode(
 		}
 	}
 	if hasVolatilePhysical {
+		origUnicode := make([]bool, len(groups))
+		for i, expr := range groups {
+			origUnicode[i] = ctx.unicodeCIResult(expr)
+		}
 		nodeID, groups, aggList = builder.materializeVolatileGroupExprs(ctx, nodeID, groups, aggList, volatileMask)
 		physical = slices.Clone(groups)
 		for i, expr := range groups {
 			if i < len(groupingFlags) && !groupingFlags[i] {
 				continue
 			}
-			key, ok, keyErr := PhysicalEqualityKey(builder.GetContext(), expr)
+			var key *plan.Expr
+			var ok bool
+			var keyErr error
+			if origUnicode[i] && types.T(expr.Typ.Id).IsMySQLString() {
+				key, keyErr = unicodeWeight(builder.GetContext(), expr)
+				ok = keyErr == nil
+			} else {
+				key, ok, keyErr = PhysicalEqualityKey(builder.GetContext(), expr)
+			}
 			if keyErr != nil {
 				err = keyErr
 				return

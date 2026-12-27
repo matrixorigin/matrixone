@@ -61,6 +61,15 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 		if expr == nil {
 			return false, nil
 		}
+		if _, done := b.builder.boundEnumVarExprs[expr]; done {
+			return false, nil
+		}
+		markBound := func() {
+			if b.builder.boundEnumVarExprs == nil {
+				b.builder.boundEnumVarExprs = make(map[*Expr]struct{})
+			}
+			b.builder.boundEnumVarExprs[expr] = struct{}{}
+		}
 		if variable := b.builder.sourceUserVariable(expr); variable != nil {
 			kind, identity, tracked, err := resolver.ResolveUserVariableType(variable.Name)
 			if !tracked {
@@ -74,6 +83,7 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 			} else if direct := expr.GetV(); direct != nil {
 				direct.ValueKind, direct.ValueKindBound = uint32(kind), true
 			}
+			markBound()
 			if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 {
 				return false, nil
 			}
@@ -110,11 +120,13 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 					fnName == "reg_match" || fnName == "not_reg_match" || fnName == "regexp_like") &&
 				(isCollatedTextIdentity(fn.Args[0].Typ.EnumEncoding) || fn.Args[0].Typ.EnumEncoding == uint32(types.CharsetBinary))
 			valueChanged := false
+			skippedProtected := false
 			var changedValueArgs []*Expr
 			for i, arg := range fn.Args {
 				if i == 0 && matcherSubjectProtected && b.builder.sourceUserVariable(arg) != nil {
 					// Preserve the runtime matching charset already stamped onto
 					// the subject variable by enumLikeWithCharset/regexpOperandWithCollation.
+					skippedProtected = true
 					continue
 				}
 				argChanged, err := bind(arg)
@@ -128,6 +140,9 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 						changedValueArgs = append(changedValueArgs, arg)
 					}
 				}
+			}
+			if !skippedProtected {
+				markBound()
 			}
 			if hasExplicitCollation(expr) {
 				return false, nil
@@ -168,6 +183,8 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 			if fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() {
 				changed = valueChanged
 			}
+		} else {
+			markBound()
 		}
 		return changed, nil
 	}
@@ -1531,15 +1548,43 @@ func hasRangeCollation(args []*Expr) bool {
 	return collated
 }
 
+func hasResolvedRangeCollation(ctx context.Context, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) bool {
+	if len(args) != 3 {
+		return false
+	}
+	for _, arg := range args {
+		if !enumTextOperand(arg) || arg.GetList() != nil {
+			return false
+		}
+	}
+	if hasRangeCollation(args) {
+		return true
+	}
+	if builder == nil || builder.qry == nil {
+		return false
+	}
+	_, cmpOperands, _ := resolveTextComparisonOperands(ctx, args, bindCtx, builder)
+	return hasRangeCollation(cmpOperands)
+}
+
 func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) (string, []*Expr, error) {
 	const name = "between"
-	if len(args) != 3 || !hasRangeCollation(args) {
+	if len(args) != 3 {
 		return "between", args, nil
 	}
-	if err := checkExplicitCollations(ctx, name, args, bindCtx); err != nil {
+	for _, arg := range args {
+		if !enumTextOperand(arg) || arg.GetList() != nil {
+			return "between", args, nil
+		}
+	}
+	_, cmpOperands, resolveVars := resolveTextComparisonOperands(ctx, args, bindCtx, builder)
+	if !hasRangeCollation(cmpOperands) {
+		return "between", args, nil
+	}
+	if err := checkExplicitCollations(ctx, name, cmpOperands, bindCtx); err != nil {
 		return "", nil, err
 	}
-	selected, found := enumComparisonCollation(args, bindCtx)
+	selected, found := enumComparisonCollation(cmpOperands, bindCtx)
 	if found {
 		if err := selected.conflictError(ctx, name); err != nil {
 			return "", nil, err
@@ -1551,7 +1596,7 @@ func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContex
 			operands := make([]*Expr, len(args))
 			for i, arg := range args {
 				var err error
-				operands[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, false)
+				operands[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, resolveVars)
 				if err != nil {
 					return "", nil, err
 				}
@@ -1618,7 +1663,8 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	}
 	if (name == "in" || name == "not_in") && len(args) == 2 && (enumTextOperand(args[0]) || isEnumPlanType(&args[0].Typ)) {
 		if list := args[1].GetList(); list != nil {
-			if selected, found := enumComparisonCollation(args, bindCtx); found {
+			_, cmpArgs, _ := resolveTextComparisonOperands(ctx, args, bindCtx, builder)
+			if selected, found := enumComparisonCollation(cmpArgs, bindCtx); found {
 				if err := selected.conflictError(ctx, name); err != nil {
 					return nil, err
 				}
@@ -1652,23 +1698,33 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		// Match flags are not a collation input. Keep historical defaults when
 		// neither string explicitly selects a collation.
 		operands := args[:2]
+		_, cmpOperands, resolveVars := resolveTextComparisonOperands(ctx, operands, bindCtx, builder)
 		explicitOrUCA := func(e *Expr) bool {
 			return hasExplicitCollation(e) ||
 				(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1) ||
 				isUCAPlannerCollation(e.Typ.EnumEncoding) ||
 				bindCtx.unicodeCIResult(e)
 		}
-		if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) {
-			selected, found := enumComparisonCollation(operands, bindCtx)
+		if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) ||
+			(len(cmpOperands) > 0 && explicitOrUCA(cmpOperands[0])) ||
+			(len(cmpOperands) > 1 && explicitOrUCA(cmpOperands[1])) {
+			selected, found := enumComparisonCollation(cmpOperands, bindCtx)
 			if found {
 				if err := selected.conflictError(ctx, name); err != nil {
 					return nil, err
 				}
 			}
 			if found && selected.identity != types.EnumCollationLegacy {
-				converted, err := coerceWeakerBinaryStrings(ctx, operands, selected)
-				if err != nil {
-					return nil, err
+				converted := operands
+				if isCollatedTextIdentity(selected.identity) {
+					converted = make([]*Expr, len(operands))
+					for i, arg := range operands {
+						var err error
+						converted[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, resolveVars)
+						if err != nil {
+							return nil, err
+						}
+					}
 				}
 				// REGEXP needs case sensitivity only; LIKE also needs the UCA identity.
 				if selected.identity == unicodeCILiteralCollation || selected.identity == uca0900AICollation {
@@ -1676,6 +1732,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 				} else if selected.identity == uca0900ASCSCollation {
 					selected.identity = types.EnumCollationUTF8Bin
 				}
+				var err error
 				converted, err = enumLikeWithCharset(ctx, converted, selected.identity)
 				if err != nil {
 					return nil, err
@@ -1686,7 +1743,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		return args, nil
 	}
 	if isRegexpMatchTypeValueFunc(name, len(args)) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
-		return rewriteRegexpMatchTypeOperands(ctx, name, args, bindCtx)
+		return rewriteRegexpMatchTypeOperands(ctx, name, args, bindCtx, builder)
 	}
 	if name == "like" && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
 		// COLLATE on the escape character must not choose the comparison
@@ -1697,7 +1754,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		}
 		var cmpOperands []*Expr
 		var resolveVars bool
-		operands, cmpOperands, resolveVars = resolveLikeOperands(ctx, operands, bindCtx, builder)
+		operands, cmpOperands, resolveVars = resolveTextComparisonOperands(ctx, operands, bindCtx, builder)
 		selected, found := enumComparisonCollation(cmpOperands, bindCtx)
 		if found {
 			if err := selected.conflictError(ctx, name); err != nil {
@@ -1720,6 +1777,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		}
 		if selected.identity == types.EnumCollationLegacy &&
 			(isUCAPlannerCollation(args[0].Typ.EnumEncoding) ||
+				bindCtx.unicodeCIResult(args[0]) ||
 				(args[0].Typ.CollationCoercibilitySet && args[0].Typ.CollationCoercibility == 1) ||
 				(found && isUCAPlannerCollation(operands[0].Typ.EnumEncoding))) {
 			result := append([]*Expr(nil), args...)
@@ -1763,16 +1821,18 @@ func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stri
 	return converted, nil
 }
 
-func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
+func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
 	operands := args[:2]
+	enriched, cmpOperands, resolveVars := resolveTextComparisonOperands(ctx, operands, bindCtx, builder)
 	explicitOrUCA := func(e *Expr) bool {
 		return hasExplicitCollation(e) ||
 			(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1) ||
 			isUCAPlannerCollation(e.Typ.EnumEncoding) ||
 			bindCtx.unicodeCIResult(e)
 	}
-	if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) {
-		selected, found := enumComparisonCollation(operands, bindCtx)
+	if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) ||
+		explicitOrUCA(enriched[0]) || explicitOrUCA(enriched[1]) {
+		selected, found := enumComparisonCollation(cmpOperands, bindCtx)
 		if found {
 			if err := selected.conflictError(ctx, name); err != nil {
 				return nil, err
@@ -1780,20 +1840,27 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 		}
 		if found && selected.identity == types.EnumCollationLegacy {
 			switch {
-			case hasExplicitUTF8MB4Bin(&operands[0].Typ) || hasExplicitUTF8MB4Bin(&operands[1].Typ):
+			case hasExplicitUTF8MB4Bin(&enriched[0].Typ) || hasExplicitUTF8MB4Bin(&enriched[1].Typ):
 				selected.identity = types.EnumCollationUTF8Bin
-			case operands[0].Typ.EnumEncoding == uca0900ASCSCollation &&
-				!(operands[1].Typ.CollationCoercibilitySet && operands[1].Typ.CollationCoercibility == 0):
+			case enriched[0].Typ.EnumEncoding == uca0900ASCSCollation &&
+				!hasExplicitCollation(enriched[1]):
 				selected.identity = types.EnumCollationUTF8Bin
-			case (operands[0].Typ.EnumEncoding == uca0900AICollation || operands[0].Typ.EnumEncoding == unicodeCILiteralCollation || bindCtx.unicodeCIResult(operands[0])) &&
-				!hasExplicitCollation(operands[1]):
+			case (enriched[0].Typ.EnumEncoding == uca0900AICollation || enriched[0].Typ.EnumEncoding == unicodeCILiteralCollation || bindCtx.unicodeCIResult(operands[0])) &&
+				!hasExplicitCollation(enriched[1]):
 				selected.identity = types.EnumCollationGeneralCI
 			}
 		}
 		if found && selected.identity != types.EnumCollationLegacy {
-			converted, err := coerceWeakerBinaryStrings(ctx, operands, selected)
-			if err != nil {
-				return nil, err
+			converted := operands
+			if isCollatedTextIdentity(selected.identity) {
+				converted = make([]*Expr, len(operands))
+				for i, arg := range operands {
+					var err error
+					converted[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, resolveVars)
+					if err != nil {
+						return nil, err
+					}
+				}
 			}
 			// REGEXP needs case sensitivity only; LIKE also needs the UCA identity.
 			if selected.identity == unicodeCILiteralCollation || selected.identity == uca0900AICollation {
@@ -1801,6 +1868,7 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 			} else if selected.identity == uca0900ASCSCollation {
 				selected.identity = types.EnumCollationUTF8Bin
 			}
+			var err error
 			converted, err = regexpOperandWithCollation(ctx, converted, selected)
 			if err != nil {
 				return nil, err
@@ -1834,7 +1902,8 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 }
 
 func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
-	selected, found := enumComparisonCollation(args, bindCtx)
+	_, cmpOperands, resolveVars := resolveTextComparisonOperands(ctx, args, bindCtx, builder)
+	selected, found := enumComparisonCollation(cmpOperands, bindCtx)
 	if !found {
 		return args, nil
 	}
@@ -1848,7 +1917,7 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 		converted := make([]*Expr, len(args))
 		for i, arg := range args {
 			var err error
-			converted[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, false)
+			converted[i], err = coerceWeakerBinaryExprTree(ctx, arg, selected, bindCtx, builder, resolveVars)
 			if err != nil {
 				return nil, err
 			}
@@ -1921,12 +1990,7 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 
 func bindUsingEqExpr(bc *BindContext, leftEq, rightEq *Expr) (*Expr, error) {
 	eqArgs := []*Expr{leftEq, rightEq}
-	hasUCAOrConflict := func(e *Expr) bool {
-		return e != nil && (isUCAPlannerCollation(e.Typ.EnumEncoding) ||
-			bc.unicodeCIResult(e) ||
-			(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1))
-	}
-	if hasUCAOrConflict(leftEq) || hasUCAOrConflict(rightEq) {
+	if enumTextOperand(leftEq) && enumTextOperand(rightEq) {
 		var builder *QueryBuilder
 		if g, ok := bc.binder.(interface{ getBuilder() *QueryBuilder }); ok {
 			builder = g.getBuilder()

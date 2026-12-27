@@ -502,10 +502,29 @@ type likeNodeSlotKey struct {
 }
 
 type likeWalkResult struct {
-	col        stringCollation
-	ok         bool
-	weak       bool
-	hasUserVar bool
+	col          stringCollation
+	ok           bool
+	weak         bool
+	hasBinary    bool
+	hasUserVar   bool
+	varsResolved bool
+}
+
+type setOpBranchExpr struct {
+	expr *Expr
+	ctx  *BindContext
+}
+
+type likeExprMemoKey struct {
+	expr         *Expr
+	bindCtx      *BindContext
+	resolveVars  bool
+	typID        int32
+	enumEnc      uint32
+	coercRank    uint32
+	coercSet     bool
+	hasUnicodeOv bool
+	unicodeOv    bool
 }
 
 type likeTableDeclCache struct {
@@ -552,9 +571,9 @@ func likeWalkResultHasCollated(res likeWalkResult) bool {
 func (builder *QueryBuilder) resolveSetOpCollation(
 	subCtxList []*BindContext,
 	colIdx int,
-) (setRes likeWalkResult, unionCol stringCollation, hasUnionCol bool, resolveVars bool) {
+) (setRes likeWalkResult, unionCol stringCollation, hasUnionCol bool, resolveVars bool, flatBranches []setOpBranchExpr) {
 	if builder == nil || builder.qry == nil || colIdx < 0 {
-		return likeWalkResult{}, stringCollation{}, false, false
+		return likeWalkResult{}, stringCollation{}, false, false, nil
 	}
 	runPass := func(doResolveVars bool) (likeWalkResult, stringCollation, bool, bool, bool) {
 		walk := &likeCollationWalk{
@@ -570,7 +589,7 @@ func (builder *QueryBuilder) resolveSetOpCollation(
 				continue
 			}
 			expr := branch.results[colIdx]
-			if isEnumPlanType(&expr.Typ) || isCollatedTextIdentity(expr.Typ.EnumEncoding) {
+			if isEnumPlanType(&expr.Typ) || isCollatedTextIdentity(expr.Typ.EnumEncoding) || branch.unicodeCIResult(expr) {
 				hasCollated = true
 			}
 			if cand := walk.resolveExpr(expr, branch); cand.ok {
@@ -586,11 +605,13 @@ func (builder *QueryBuilder) resolveSetOpCollation(
 			}
 		}
 		if !acc.hasAny {
-			return likeWalkResult{hasUserVar: walk.sawUserVar}, stringCollation{}, false, hasCollated, walk.sawUserVar
+			return likeWalkResult{hasUserVar: walk.sawUserVar, varsResolved: !walk.sawUserVar || doResolveVars},
+				stringCollation{}, false, hasCollated, walk.sawUserVar
 		}
 		res := acc.result()
 		adopted := adoptWalkResult(likeWalkResult{col: res, ok: true, weak: minWeak && !res.hasConflict() && res.rank > 2})
 		adopted.hasUserVar = walk.sawUserVar
+		adopted.varsResolved = !walk.sawUserVar || doResolveVars
 		return adopted, res, true, hasCollated, walk.sawUserVar
 	}
 
@@ -599,7 +620,20 @@ func (builder *QueryBuilder) resolveSetOpCollation(
 		setRes, unionCol, hasUnionCol, _, _ = runPass(true)
 		resolveVars = true
 	}
-	return setRes, unionCol, hasUnionCol, resolveVars
+	if setRes.hasUserVar && !setRes.varsResolved {
+		// Preserve pre-rewrite flat branch expressions so a later consumer that
+		// triggers Pass-2 user-variable resolution evaluates this flat group as
+		// a unit rather than falling back to pair-by-pair left-deep AST walking.
+		flatBranches = make([]setOpBranchExpr, 0, len(subCtxList))
+		for _, branch := range subCtxList {
+			if branch == nil || colIdx >= len(branch.results) || branch.results[colIdx] == nil {
+				continue
+			}
+			orig := *branch.results[colIdx]
+			flatBranches = append(flatBranches, setOpBranchExpr{expr: &orig, ctx: branch})
+		}
+	}
+	return setRes, unionCol, hasUnionCol, resolveVars, flatBranches
 }
 
 func groupConcatValueArgCount(fn *plan.Function) int {
@@ -619,7 +653,7 @@ func groupConcatValueArgCount(fn *plan.Function) int {
 	return len(fn.Args) - 1
 }
 
-func resolveLikeOperands(
+func resolveTextComparisonOperands(
 	ctx context.Context,
 	operands []*Expr,
 	bindCtx *BindContext,
@@ -628,77 +662,157 @@ func resolveLikeOperands(
 	if builder == nil || builder.qry == nil {
 		return operands, operands, false
 	}
-	runPass := func(doResolveVars bool) ([]stringCollation, []bool, []likeWalkResult, bool, bool) {
+	type resolvedItem struct {
+		base   stringCollation
+		baseOK bool
+		res    likeWalkResult
+	}
+	type resolvedOperand struct {
+		scalar resolvedItem
+		items  []resolvedItem
+	}
+	inspectOne := func(walk *likeCollationWalk, op *Expr) (resolvedItem, bool) {
+		if op == nil {
+			return resolvedItem{}, false
+		}
+		collated := isEnumPlanType(&op.Typ) || isCollatedTextIdentity(op.Typ.EnumEncoding) || bindCtx.unicodeCIResult(op)
+		base, ok := expressionStringCollation(op)
+		if ok && base.identity == types.EnumCollationGeneralCI && bindCtx.unicodeCIResult(op) {
+			base.identity = unicodeCILiteralCollation
+		}
+		if !ok {
+			return resolvedItem{}, collated
+		}
+		res := walk.resolveExpr(op, bindCtx)
+		if likeWalkResultHasCollated(res) {
+			collated = true
+		}
+		return resolvedItem{base: base, baseOK: true, res: res}, collated
+	}
+	runPass := func(doResolveVars bool) ([]resolvedOperand, bool, bool) {
 		walk := &likeCollationWalk{
 			ctx:         ctx,
 			builder:     builder,
 			resolveVars: doResolveVars,
 		}
-		bases := make([]stringCollation, len(operands))
-		baseOK := make([]bool, len(operands))
-		results := make([]likeWalkResult, len(operands))
+		out := make([]resolvedOperand, len(operands))
 		hasCollated := false
 		for i, op := range operands {
 			if op == nil {
 				continue
 			}
-			if isEnumPlanType(&op.Typ) || isCollatedTextIdentity(op.Typ.EnumEncoding) {
-				hasCollated = true
-			}
-			base, ok := expressionStringCollation(op)
-			bases[i], baseOK[i] = base, ok
-			if !ok {
+			if list := op.GetList(); list != nil {
+				items := make([]resolvedItem, len(list.List))
+				for j, item := range list.List {
+					ri, c := inspectOne(walk, item)
+					items[j] = ri
+					hasCollated = hasCollated || c
+				}
+				out[i].items = items
 				continue
 			}
-			res := walk.resolveExpr(op, bindCtx)
-			results[i] = res
-			if likeWalkResultHasCollated(res) {
-				hasCollated = true
-			}
+			ri, c := inspectOne(walk, op)
+			out[i].scalar = ri
+			hasCollated = hasCollated || c
 		}
-		return bases, baseOK, results, hasCollated, walk.sawUserVar
+		return out, hasCollated, walk.sawUserVar
 	}
 
-	bases, baseOK, results, hasCollated, sawUserVar := runPass(false)
+	resolved, hasCollated, sawUserVar := runPass(false)
 	if hasCollated && sawUserVar {
-		bases, baseOK, results, _, _ = runPass(true)
+		resolved, _, _ = runPass(true)
 		resolveVars = true
 	}
 
-	enriched = operands
-	for i, op := range operands {
-		if !baseOK[i] {
-			if cmpOperands != nil {
-				cmpOperands = append(cmpOperands, op)
-			}
-			continue
+	materializeOne := func(op *Expr, ri resolvedItem) (eff *Expr, keepInCmp bool, changed bool) {
+		if !ri.baseOK {
+			return op, true, false
 		}
-		res := results[i]
-		if !res.ok {
-			if cmpOperands == nil {
-				cmpOperands = make([]*Expr, i, len(operands))
-				copy(cmpOperands, enriched[:i])
-			}
-			continue
+		if !ri.res.ok {
+			return op, false, false
 		}
-		effOp := op
 		bindResolvedVar := resolveVars && op.GetV() != nil && !op.GetV().ValueKindBound
-		if bindResolvedVar || res.col.hasConflict() || res.col.identity != bases[i].identity || res.col.rank != bases[i].rank {
-			if &enriched[0] == &operands[0] {
-				enriched = append([]*Expr(nil), operands...)
-			}
+		if bindResolvedVar || ri.res.col.hasConflict() || ri.res.col.identity != ri.base.identity || ri.res.col.rank != ri.base.rank {
 			copied := *op
 			if bindResolvedVar {
 				copiedVar := *op.GetV()
 				copiedVar.ValueKindBound = true
 				copied.Expr = &plan.Expr_V{V: &copiedVar}
 			}
-			res.col.apply(&copied.Typ)
-			enriched[i] = &copied
-			effOp = &copied
+			ri.res.col.apply(&copied.Typ)
+			return &copied, true, true
+		}
+		return op, true, false
+	}
+
+	enriched = operands
+	for i, op := range operands {
+		if list := op.GetList(); list != nil {
+			var newEnrichedItems []*Expr
+			var newCmpItems []*Expr
+			for j, item := range list.List {
+				eff, keep, changed := materializeOne(item, resolved[i].items[j])
+				if changed {
+					if newEnrichedItems == nil {
+						newEnrichedItems = append([]*Expr(nil), list.List...)
+					}
+					newEnrichedItems[j] = eff
+				}
+				if !keep {
+					if newCmpItems == nil {
+						src := list.List
+						if newEnrichedItems != nil {
+							src = newEnrichedItems
+						}
+						newCmpItems = make([]*Expr, j, len(list.List))
+						copy(newCmpItems, src[:j])
+					}
+					continue
+				}
+				if newCmpItems != nil {
+					newCmpItems = append(newCmpItems, eff)
+				}
+			}
+			effList := op
+			if newEnrichedItems != nil {
+				if &enriched[0] == &operands[0] {
+					enriched = append([]*Expr(nil), operands...)
+				}
+				copied := *op
+				copied.Expr = &plan.Expr_List{List: &plan.ExprList{List: newEnrichedItems}}
+				enriched[i] = &copied
+				effList = &copied
+			}
+			if newCmpItems != nil {
+				if cmpOperands == nil {
+					cmpOperands = make([]*Expr, i, len(operands))
+					copy(cmpOperands, enriched[:i])
+				}
+				copied := *op
+				copied.Expr = &plan.Expr_List{List: &plan.ExprList{List: newCmpItems}}
+				cmpOperands = append(cmpOperands, &copied)
+			} else if cmpOperands != nil {
+				cmpOperands = append(cmpOperands, effList)
+			}
+			continue
+		}
+
+		eff, keep, changed := materializeOne(op, resolved[i].scalar)
+		if changed {
+			if &enriched[0] == &operands[0] {
+				enriched = append([]*Expr(nil), operands...)
+			}
+			enriched[i] = eff
+		}
+		if !keep {
+			if cmpOperands == nil {
+				cmpOperands = make([]*Expr, i, len(operands))
+				copy(cmpOperands, enriched[:i])
+			}
+			continue
 		}
 		if cmpOperands != nil {
-			cmpOperands = append(cmpOperands, effOp)
+			cmpOperands = append(cmpOperands, eff)
 		}
 	}
 	if cmpOperands == nil {
@@ -707,94 +821,104 @@ func resolveLikeOperands(
 	return enriched, cmpOperands, resolveVars
 }
 
-func (b *baseBinder) refineCollatedStringFunc(expr *Expr) (*Expr, error) {
-	if b.builder == nil || b.builder.qry == nil || expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
-		return expr, nil
+// coerceCollatedStringFuncArgs resolves the logical collation across value arms
+// BEFORE overload resolution / common physical type casting (such as
+// binaryStringCommonType or coalesceCheck) can wrap arms into VARBINARY/BLOB.
+// Weaker binary inputs are coerced inside their own arm with UTF-8 validation,
+// preserving lazy evaluation on conditional arms and keeping explicit COLLATE
+// inputs validating weaker binary peers.
+func (b *baseBinder) coerceCollatedStringFuncArgs(
+	name string,
+	args []*Expr,
+) ([]*Expr, stringCollation, bool, error) {
+	if isRegexpMatchTypeValueFunc(name, len(args)) {
+		return args, stringCollation{}, false, nil
 	}
-	if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 {
-		return expr, nil
-	}
-	fn := expr.GetF()
-	if fn == nil || fn.Func == nil {
-		return expr, nil
-	}
-	fnName := strings.ToLower(fn.Func.ObjName)
-	indexes := likeFuncValueIndexes(fnName, fn)
+	indexes := stringResultValueIndexes(name, len(args))
 	if len(indexes) == 0 {
-		return expr, nil
+		return args, stringCollation{}, false, nil
 	}
-	hasCollated := isCollatedTextIdentity(expr.Typ.EnumEncoding) ||
-		(expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 1)
-	if !hasCollated {
-		for _, idx := range indexes {
-			if idx < 0 || idx >= len(fn.Args) || fn.Args[idx] == nil {
-				continue
-			}
-			arg := fn.Args[idx]
-			if isCollatedTextIdentity(arg.Typ.EnumEncoding) || isEnumPlanType(&arg.Typ) ||
-				(arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 1) {
-				hasCollated = true
-				break
-			}
+	hasStringArm := false
+	for _, idx := range indexes {
+		if idx < 0 || idx >= len(args) || args[idx] == nil {
+			continue
+		}
+		arg := args[idx]
+		if types.T(arg.Typ.Id).IsMySQLString() || isEnumPlanType(&arg.Typ) || isNullLiteralExpr(arg) {
+			hasStringArm = true
+			break
 		}
 	}
-	inheritedOnly := false
-	if !hasCollated {
-		if len(b.builder.setOpLikeCollations) > 0 {
-			inheritedOnly = true
-		} else {
-			for _, idx := range indexes {
-				if idx < 0 || idx >= len(fn.Args) || fn.Args[idx] == nil {
-					continue
-				}
-				var relPos int32
-				if col := fn.Args[idx].GetCol(); col != nil {
-					relPos = col.RelPos
-				} else if corr := fn.Args[idx].GetCorr(); corr != nil {
-					relPos = corr.RelPos
-				} else {
-					continue
-				}
-				if nodeID, ok := resolveLikeBindingNodeID(relPos, b.ctx, b.builder); ok {
-					if node := b.builder.qry.Nodes[nodeID]; node != nil && node.NodeType == plan.Node_TABLE_SCAN &&
-						node.TableDef != nil && strings.Contains(strings.ToLower(node.TableDef.Createsql), "collate") {
-						inheritedOnly = true
-						break
-					}
-				}
-			}
-		}
-		if !inheritedOnly {
-			return expr, nil
-		}
+	if !hasStringArm {
+		return args, stringCollation{}, false, nil
 	}
-	base, ok := expressionStringCollation(expr)
-	if !ok {
-		return expr, nil
-	}
-	walk := &likeCollationWalk{
-		ctx:     b.GetContext(),
-		builder: b.builder,
-	}
-	res := walk.resolveExpr(expr, b.ctx)
-	if walk.sawUserVar && (hasCollated || likeWalkResultHasCollated(res)) {
-		walk = &likeCollationWalk{
+	runPass := func(doResolveVars bool) (*likeCollationWalk, stringCollationAccumulator, []likeWalkResult, bool, bool, bool) {
+		walk := &likeCollationWalk{
 			ctx:         b.GetContext(),
 			builder:     b.builder,
-			resolveVars: true,
+			resolveVars: doResolveVars,
 		}
-		res = walk.resolveExpr(expr, b.ctx)
+		var acc stringCollationAccumulator
+		argRes := make([]likeWalkResult, len(indexes))
+		hasCollated := false
+		anyHasBinary := false
+		for k, idx := range indexes {
+			if idx < 0 || idx >= len(args) || args[idx] == nil {
+				continue
+			}
+			arg := args[idx]
+			if isEnumPlanType(&arg.Typ) || isCollatedTextIdentity(arg.Typ.EnumEncoding) || b.ctx.unicodeCIResult(arg) ||
+				(arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 1) {
+				hasCollated = true
+			}
+			cand := walk.resolveExpr(arg, b.ctx)
+			argRes[k] = cand
+			if cand.ok {
+				if likeWalkResultHasCollated(cand) {
+					hasCollated = true
+				}
+				if cand.hasBinary {
+					anyHasBinary = true
+				}
+				acc.add(cand.col)
+			}
+		}
+		return walk, acc, argRes, hasCollated, anyHasBinary, walk.sawUserVar
 	}
-	if !res.ok {
-		return expr, nil
+
+	walk, acc, argRes, hasCollated, anyHasBinary, sawUserVar := runPass(false)
+	if hasCollated && sawUserVar {
+		walk, acc, argRes, _, anyHasBinary, _ = runPass(true)
 	}
-	if hasCollated && (res.col.hasConflict() || res.col.identity != base.identity || res.col.rank != base.rank) {
-		res.col.apply(&expr.Typ)
+	if !acc.hasAny {
+		return args, stringCollation{}, false, nil
 	}
-	if !res.col.hasConflict() && isCollatedTextIdentity(res.col.identity) {
-		return walk.coerceWeakerBinaryExpr(expr, res.col, b.ctx)
+	selected := acc.result()
+	if selected.rank == 0 && selected.hasConflict() {
+		return nil, stringCollation{}, false, selected.conflictError(b.GetContext(), name)
 	}
-	return expr, nil
+	if !selected.hasConflict() && isCollatedTextIdentity(selected.identity) && anyHasBinary {
+		var copiedArgs []*Expr
+		for k, idx := range indexes {
+			if idx < 0 || idx >= len(args) || args[idx] == nil || !argRes[k].hasBinary {
+				continue
+			}
+			next, err := walk.coerceWeakerBinaryExpr(args[idx], selected, b.ctx)
+			if err != nil {
+				return nil, stringCollation{}, false, err
+			}
+			if next != args[idx] {
+				if copiedArgs == nil {
+					copiedArgs = append([]*Expr(nil), args...)
+				}
+				copiedArgs[idx] = next
+			}
+		}
+		if copiedArgs != nil {
+			args = copiedArgs
+		}
+	}
+	return args, selected, true, nil
 }
 
 func (w *likeCollationWalk) resolveTableCollation(table *TableDef, colPos int32) (uint32, bool) {
@@ -839,8 +963,14 @@ func (w *likeCollationWalk) resolveTableCollation(table *TableDef, colPos int32)
 	}
 	switch effectiveColumnCollation(entry.declared, entry.tableDefault, col.Name) {
 	case "utf8mb4_0900_ai_ci":
+		if hasRawTextKey(table, col.Name, false) {
+			return 0, false
+		}
 		return uca0900AICollation, true
 	case "utf8mb4_0900_as_cs":
+		if hasRawTextKey(table, col.Name, false) {
+			return 0, false
+		}
 		return uca0900ASCSCollation, true
 	case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
 		if hasRawTextKey(table, col.Name, true) {
@@ -889,10 +1019,11 @@ func adoptWalkResult(res likeWalkResult) likeWalkResult {
 	if res.col.hasConflict() {
 		return likeWalkResult{col: res.col, ok: true}
 	}
+	isBin := res.col.identity == uint32(types.CharsetBinary)
 	if res.weak && res.col.rank > 2 {
-		return likeWalkResult{col: res.col, ok: true, weak: true}
+		return likeWalkResult{col: res.col, ok: true, weak: true, hasBinary: isBin}
 	}
-	return likeWalkResult{col: stringCollation{identity: res.col.identity, rank: 2}, ok: true}
+	return likeWalkResult{col: stringCollation{identity: res.col.identity, rank: 2}, ok: true, hasBinary: isBin}
 }
 
 func (w *likeCollationWalk) adopt(src *Expr, srcCtx *BindContext, base stringCollation) likeWalkResult {
@@ -968,17 +1099,53 @@ func (w *likeCollationWalk) resolveSetBranch(nodeID, colPos int32, base stringCo
 }
 
 func (w *likeCollationWalk) lookupSetOpCache(nodeID, colPos int32) (likeWalkResult, bool) {
-	cached, ok := w.builder.setOpLikeCollations[[2]int32{nodeID, colPos}]
+	key := [2]int32{nodeID, colPos}
+	cached, ok := w.builder.setOpLikeCollations[key]
 	if !ok {
 		return likeWalkResult{}, false
 	}
 	if cached.hasUserVar {
 		w.sawUserVar = true
 	}
-	if cached.hasUserVar && w.resolveVars {
+	if cached.hasUserVar && !cached.varsResolved {
+		if !w.resolveVars {
+			if !cached.ok {
+				return likeWalkResult{hasUserVar: true}, true
+			}
+			return adoptWalkResult(cached), true
+		}
+		if flat, hasFlat := w.builder.setOpFlatBranches[key]; hasFlat && len(flat) > 0 {
+			var acc stringCollationAccumulator
+			minWeak := false
+			for _, br := range flat {
+				if cand := w.resolveExpr(br.expr, br.ctx); cand.ok {
+					if !acc.hasAny || cand.col.rank < acc.minRank {
+						minWeak = cand.weak
+					} else if cand.col.rank == acc.minRank && !cand.weak {
+						minWeak = false
+					}
+					acc.add(cand.col)
+				}
+			}
+			var resolved likeWalkResult
+			if acc.hasAny {
+				res := acc.result()
+				resolved = adoptWalkResult(likeWalkResult{col: res, ok: true, weak: minWeak && !res.hasConflict() && res.rank > 2})
+			}
+			resolved.hasUserVar = true
+			resolved.varsResolved = true
+			w.builder.setOpLikeCollations[key] = resolved
+			return resolved, true
+		}
 		return likeWalkResult{}, false
 	}
-	return adoptWalkResult(cached), true
+	if !cached.ok {
+		return likeWalkResult{hasUserVar: cached.hasUserVar, varsResolved: cached.varsResolved}, true
+	}
+	out := adoptWalkResult(cached)
+	out.hasUserVar = cached.hasUserVar
+	out.varsResolved = cached.varsResolved
+	return out, true
 }
 
 func (w *likeCollationWalk) resolveNodeOutputUncached(
@@ -1138,6 +1305,57 @@ func (w *likeCollationWalk) resolveUserVariable(
 }
 
 func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWalkResult {
+	if expr == nil {
+		return likeWalkResult{}
+	}
+	var memoKey likeExprMemoKey
+	useMemo := w.builder != nil
+	if useMemo {
+		var hasUniOv, uniOv bool
+		if bindCtx != nil && expr.Typ.EnumEncoding == types.EnumCollationGeneralCI && bindCtx.unicodeCIOverrides != nil {
+			uniOv, hasUniOv = bindCtx.unicodeCIOverrides[expr]
+		}
+		memoKey = likeExprMemoKey{
+			expr:         expr,
+			bindCtx:      bindCtx,
+			resolveVars:  w.resolveVars,
+			typID:        expr.Typ.Id,
+			enumEnc:      expr.Typ.EnumEncoding,
+			coercRank:    expr.Typ.CollationCoercibility,
+			coercSet:     expr.Typ.CollationCoercibilitySet,
+			hasUnicodeOv: hasUniOv,
+			unicodeOv:    uniOv,
+		}
+		if cached, ok := w.builder.likeExprMemo[memoKey]; ok {
+			if cached.hasUserVar {
+				w.sawUserVar = true
+			}
+			return cached
+		}
+		w.builder.likeResolveUncachedVisits++
+	}
+	prevCycle := w.hitCycle
+	prevUserVar := w.sawUserVar
+	w.hitCycle = false
+	w.sawUserVar = false
+
+	res := w.resolveExprUncached(expr, bindCtx)
+
+	subtreeHitCycle := w.hitCycle
+	subtreeUserVar := w.sawUserVar
+	w.hitCycle = prevCycle || subtreeHitCycle
+	w.sawUserVar = prevUserVar || subtreeUserVar
+	res.hasUserVar = res.hasUserVar || subtreeUserVar
+	if useMemo && !subtreeHitCycle {
+		if w.builder.likeExprMemo == nil {
+			w.builder.likeExprMemo = make(map[likeExprMemoKey]likeWalkResult)
+		}
+		w.builder.likeExprMemo[memoKey] = res
+	}
+	return res
+}
+
+func (w *likeCollationWalk) resolveExprUncached(expr *Expr, bindCtx *BindContext) likeWalkResult {
 	base, ok := expressionStringCollation(expr)
 	if !ok {
 		return likeWalkResult{}
@@ -1148,14 +1366,15 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 	if expr.GetP() != nil && base.rank != 0 {
 		return likeWalkResult{}
 	}
+	baseBin := base.identity == uint32(types.CharsetBinary)
 	if isNullLiteralExpr(expr) {
-		return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
+		return likeWalkResult{col: base, ok: true, weak: base.rank > 2, hasBinary: baseBin}
 	}
 	if base.rank == 0 {
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	}
 	if expr.GetLit() != nil {
-		return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
+		return likeWalkResult{col: base, ok: true, weak: base.rank > 2, hasBinary: baseBin}
 	}
 	if isEnumPlanType(&expr.Typ) {
 		return likeWalkResult{col: base, ok: true}
@@ -1164,9 +1383,14 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 		return likeWalkResult{col: base, ok: true}
 	}
 	if variable := w.builder.sourceUserVariable(expr); variable != nil {
-		return w.resolveUserVariable(expr, variable, base)
+		res := w.resolveUserVariable(expr, variable, base)
+		res.hasBinary = res.ok && res.col.identity == uint32(types.CharsetBinary)
+		return res
 	}
 	if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 {
+		if w.builder == nil || w.builder.qry == nil {
+			return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
+		}
 		return w.resolveNodeOutput(sub.NodeId, w.nodeDefaultTag(sub.NodeId), 0, stringCollation{identity: base.identity, rank: 2})
 	}
 
@@ -1178,36 +1402,56 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 	}
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {
 		fnName := strings.ToLower(fn.Func.ObjName)
-		if fnName == "cast" && !fn.SyntaxExplicitCast &&
-			len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1] != nil && isCharacterPlanOID(types.T(expr.Typ.Id)) {
-			if fn.Args[1].Typ.EnumEncoding != types.EnumCollationLegacy || hasExplicitUTF8MB4Bin(&fn.Args[1].Typ) {
-				return likeWalkResult{col: base, ok: true}
+		if fnName == "cast" && !fn.SyntaxExplicitCast && len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1] != nil {
+			oid := types.T(expr.Typ.Id)
+			if isCharacterPlanOID(oid) {
+				if fn.Args[1].Typ.EnumEncoding != types.EnumCollationLegacy || hasExplicitUTF8MB4Bin(&fn.Args[1].Typ) {
+					return likeWalkResult{col: base, ok: true, weak: base.rank > 2, hasBinary: baseBin}
+				}
+				if isNullLiteralExpr(fn.Args[0]) {
+					return likeWalkResult{col: stringCollation{rank: 6}, ok: true, weak: true}
+				}
+				srcOID := types.T(fn.Args[0].Typ.Id)
+				if srcOID.IsMySQLString() || srcOID == types.T_any {
+					return w.resolveExpr(fn.Args[0], bindCtx)
+				}
+				// Compiler-inserted non-string implicit cast (e.g. DATE/BOOL/INT in CONCAT).
+				return likeWalkResult{col: stringCollation{rank: 5}, ok: true, weak: true}
 			}
-			if isNullLiteralExpr(fn.Args[0]) {
-				return likeWalkResult{col: stringCollation{rank: 6}, ok: true, weak: true}
+			if oid == types.T_binary || oid == types.T_varbinary || oid == types.T_blob {
+				// Preserve weak literal provenance across compiler-inserted
+				// common-type binary casts without demoting explicit CAST AS BINARY
+				// or strong binary columns.
+				if srcRes := w.resolveExpr(fn.Args[0], bindCtx); srcRes.ok && srcRes.weak && srcRes.col.rank > 2 {
+					return likeWalkResult{
+						col:       stringCollation{identity: uint32(types.CharsetBinary), rank: srcRes.col.rank},
+						ok:        true,
+						weak:      true,
+						hasBinary: true,
+					}
+				}
+				return likeWalkResult{col: base, ok: true, hasBinary: true}
 			}
-			srcOID := types.T(fn.Args[0].Typ.Id)
-			if srcOID.IsMySQLString() || srcOID == types.T_any {
-				return w.resolveExpr(fn.Args[0], bindCtx)
-			}
-			// Compiler-inserted non-string implicit cast (e.g. DATE/BOOL/INT in CONCAT).
-			return likeWalkResult{col: stringCollation{rank: 5}, ok: true, weak: true}
 		}
 		if isRegexpMatchTypeValueFunc(fnName, len(fn.Args)) && base.identity != types.EnumCollationLegacy {
-			return likeWalkResult{col: base, ok: true}
+			return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 		}
 		indexes := likeFuncValueIndexes(fnName, fn)
 		if len(indexes) == 0 {
-			return likeWalkResult{col: base, ok: true}
+			return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 		}
 		var acc stringCollationAccumulator
 		minWeak := false
 		sawUnknown := false
+		childHasBinary := false
 		for _, idx := range indexes {
 			if idx < 0 || idx >= len(fn.Args) || fn.Args[idx] == nil {
 				continue
 			}
 			if cand := w.resolveExpr(fn.Args[idx], bindCtx); cand.ok {
+				if cand.hasBinary {
+					childHasBinary = true
+				}
 				if !acc.hasAny || cand.col.rank < acc.minRank {
 					minWeak = cand.weak
 				} else if cand.col.rank == acc.minRank && !cand.weak {
@@ -1220,13 +1464,22 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 		}
 		if acc.hasAny {
 			res := acc.result()
-			return likeWalkResult{col: res, ok: true, weak: minWeak && !res.hasConflict() && res.rank > 2}
+			return likeWalkResult{
+				col:       res,
+				ok:        true,
+				weak:      minWeak && !res.hasConflict() && res.rank > 2,
+				hasBinary: childHasBinary || (!res.hasConflict() && res.colIdentityIsBinary()),
+			}
 		}
 		if sawUnknown {
 			return likeWalkResult{}
 		}
 	}
-	return likeWalkResult{col: base, ok: true}
+	return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
+}
+
+func (c stringCollation) colIdentityIsBinary() bool {
+	return c.identity == uint32(types.CharsetBinary)
 }
 
 func (w *likeCollationWalk) coerceWeakerBinaryExpr(
@@ -1240,6 +1493,9 @@ func (w *likeCollationWalk) coerceWeakerBinaryExpr(
 	res := w.resolveExpr(expr, bindCtx)
 	if res.ok && res.col.identity == uint32(types.CharsetBinary) && res.col.rank > selected.rank {
 		return coerceSingleWeakerBinaryExpr(w.ctx, expr, res.col, selected)
+	}
+	if !res.hasBinary {
+		return expr, nil
 	}
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
@@ -1370,6 +1626,15 @@ func (w *likeCollationWalk) resolveColOrCorr(
 	base stringCollation,
 	bindCtx *BindContext,
 ) likeWalkResult {
+	baseBin := base.identity == uint32(types.CharsetBinary)
+	if w.builder == nil || w.builder.qry == nil {
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
+	}
+	for c := bindCtx; c != nil; c = c.parent {
+		if b := c.bindingByTag[relPos]; b != nil && b.indexBackfillRaw {
+			return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
+		}
+	}
 	if nodeID, ok := resolveLikeBindingNodeID(relPos, bindCtx, w.builder); ok {
 		return w.resolveNodeOutput(nodeID, relPos, colPos, base)
 	}
