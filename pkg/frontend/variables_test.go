@@ -92,7 +92,7 @@ func TestWindowPartitionAlgorithmVariable(t *testing.T) {
 }
 
 func TestSystemVariableSetTypeBits2String(t *testing.T) {
-	svst := InitSystemVariableSetType("sql_mode", "ANSI", "TRADITIONAL", "ONLY_FULL_GROUP_BY")
+	svst := setValues("ANSI", "TRADITIONAL", "ONLY_FULL_GROUP_BY")
 
 	tests := []struct {
 		name string

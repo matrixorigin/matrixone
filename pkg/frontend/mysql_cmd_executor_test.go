@@ -11662,7 +11662,7 @@ func Benchmark_RecordStatement_IsTrue(b *testing.B) {
 	var boolVal = false
 	var boolSync atomic.Bool
 	var cnt = 0
-	var boolVar = InitSystemVariableBoolType("_")
+	var boolVar = SystemVariableBoolType{}
 
 	b.Run("SystemVariableBoolType check intVal", func(b *testing.B) {
 		cnt := 0
