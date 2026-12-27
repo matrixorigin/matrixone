@@ -219,10 +219,15 @@ func deletePlanDependsOnForeignKeyChecks(p *plan.Plan) bool {
 	if query.GetStmtType() != plan.Query_DELETE {
 		return false
 	}
-	// Legacy DELETE retains the target definition even when checks are OFF
-	// and the plan can truncate instead of checking referencing rows.
+	// The old plan may have been bound with checks disabled, so inspect
+	// the write targets even if no child actions were emitted.
 	return slices.ContainsFunc(query.Nodes, func(node *plan.Node) bool {
-		return len(node.GetDeleteCtx().GetTableDef().GetRefChildTbls()) != 0
+		if len(node.GetDeleteCtx().GetTableDef().GetRefChildTbls()) != 0 {
+			return true
+		}
+		return slices.ContainsFunc(node.GetUpdateCtxList(), func(target *plan.UpdateCtx) bool {
+			return len(target.GetDeleteCols()) != 0 && len(target.GetTableDef().GetRefChildTbls()) != 0
+		})
 	})
 }
 
