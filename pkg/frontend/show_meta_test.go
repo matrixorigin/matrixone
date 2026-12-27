@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -413,4 +415,80 @@ func TestShowMetaAccountAdminRejectsDoubleQuote(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "got %v", err)
 	require.Empty(t, bh.executedSQLs)
+}
+
+func TestShowMetaProcedureFloatScale(t *testing.T) {
+	ctx := t.Context()
+	marshalArgs := func(ddl string) string {
+		t.Helper()
+		stmt, err := mysql.ParseOne(ctx, ddl, 1)
+		require.NoError(t, err, ddl)
+		defer stmt.Free()
+		cp := stmt.(*tree.CreateProcedure)
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
+		args := make([]tree.ProcedureArgForMarshal, len(cp.Args))
+		for i, a := range cp.Args {
+			decl := a.(*tree.ProcedureArgDecl)
+			name := a.GetName(fmtCtx)
+			fmtCtx.Reset()
+			args[i] = tree.ProcedureArgForMarshal{
+				ArgName:   name,
+				Name:      decl.Name,
+				Type:      decl.Type.(*tree.T),
+				InOutType: decl.InOutType,
+			}
+		}
+		raw, err := json.Marshal(args)
+		require.NoError(t, err)
+		return string(raw)
+	}
+
+	const sourceDDL = "create procedure db.p(" +
+		"in f_plain float, " +
+		"in f_omit float(8), " +
+		"in f_zero float(8, 0), " +
+		"inout f_pos float(8, 2), " +
+		"in d_omit double(10), " +
+		"out d_zero double(10, 0), " +
+		"in d_pos double(10, 2), " +
+		"in r_zero real(0, 0), " +
+		"in fu_zero float(8, 0) unsigned, " +
+		"in du_zero double(10, 0) unsigned zerofill, " +
+		"in arr_zero array(float(8, 0)), " +
+		"in dec_omit decimal(10), " +
+		"in dec_zero decimal(10, 0), " +
+		"in dec_pos decimal(10, 2)" +
+		") 'begin select 1; end'"
+
+	origJSON := marshalArgs(sourceDDL)
+	row := func(argsJSON string) []string {
+		return []string{"db", "p", argsJSON, "sql", "begin select 1; end", "", "utf8mb4", "utf8mb4_bin", "utf8mb4_bin"}
+	}
+	rendered, err := renderProcedure(ctx, row(origJSON), false)
+	require.NoError(t, err)
+
+	for _, want := range []string{
+		"in `f_plain` float,",
+		"in `f_omit` float(8),",
+		"in `f_zero` float(8, 0),",
+		"inout `f_pos` float(8, 2),",
+		"in `d_omit` double(10),",
+		"out `d_zero` double(10, 0),",
+		"in `d_pos` double(10, 2),",
+		"in `r_zero` real(0, 0),",
+		"in `fu_zero` float(8, 0) unsigned,",
+		"in `du_zero` double(10, 0) unsigned zerofill,",
+		"in `arr_zero` array(float(8, 0)),",
+		"in `dec_omit` decimal(10),",
+		"in `dec_zero` decimal(10),",
+		"in `dec_pos` decimal(10, 2))",
+	} {
+		require.Contains(t, rendered, want, rendered)
+	}
+
+	replayedJSON := marshalArgs(rendered)
+	require.Equal(t, origJSON, replayedJSON)
+	reRendered, err := renderProcedure(ctx, row(replayedJSON), false)
+	require.NoError(t, err)
+	require.Equal(t, rendered, reRendered)
 }

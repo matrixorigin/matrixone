@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -158,15 +159,53 @@ func renderProcedure(ctx context.Context, row []string, noBackslash bool) (strin
 		if i > 0 {
 			buf.WriteString(", ")
 		}
+		switch arg.InOutType {
+		case tree.TYPE_IN:
+			buf.WriteString("in ")
+		case tree.TYPE_OUT:
+			buf.WriteString("out ")
+		case tree.TYPE_INOUT:
+			buf.WriteString("inout ")
+		}
 		// The serialized UnresolvedName may lack its private CStr fields.
-		decl := tree.ProcedureArgDecl{Name: tree.NewUnresolvedColName(arg.ArgName), Type: arg.Type, InOutType: arg.InOutType}
-		decl.Format(buf)
+		tree.NewUnresolvedColName(arg.ArgName).Format(buf)
+		buf.WriteByte(' ')
+		formatProcedureArgType(buf, arg.Type)
 	}
 	buf.WriteString(") LANGUAGE ")
 	buf.WriteString(sqlquote.StringWithMode(row[3], noBackslash))
 	buf.WriteByte(' ')
 	buf.WriteString(sqlquote.StringWithMode(row[4], noBackslash))
 	return buf.String(), nil
+}
+
+// formatProcedureArgType preserves explicit zero-scale floating-point
+// declarations (Scale == 0 vs omitted Scale == NotDefineDec) that
+// tree.InternalType.Format otherwise omits.
+func formatProcedureArgType(buf *tree.FmtCtx, t *tree.T) {
+	it := t.InternalType
+	if it.Family == tree.ArrayFamily && it.ArrayContents != nil {
+		buf.WriteString(strings.ToLower(it.FamilyString))
+		buf.WriteByte('(')
+		formatProcedureArgType(buf, it.ArrayContents)
+		buf.WriteByte(')')
+		return
+	}
+	if (it.Oid == uint32(defines.MYSQL_TYPE_FLOAT) || it.Oid == uint32(defines.MYSQL_TYPE_DOUBLE)) &&
+		it.Scale == 0 && (it.DisplayWith > 0 || it.DisplayWith == tree.DefaultDisplayWidth) {
+		buf.WriteString(strings.ToLower(it.FamilyString))
+		buf.WriteByte('(')
+		buf.WriteString(strconv.FormatInt(int64(max(it.DisplayWith, 0)), 10))
+		buf.WriteString(", 0)")
+		if it.Unsigned {
+			buf.WriteString(" unsigned")
+		}
+		if it.Zerofill {
+			buf.WriteString(" zerofill")
+		}
+		return
+	}
+	it.Format(buf)
 }
 
 func canonicalShowHost(host string) string {

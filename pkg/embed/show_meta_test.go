@@ -158,6 +158,60 @@ func TestShowMetaWire(t *testing.T) {
 		require.Equal(t, 42, v)
 	})
 
+	t.Run("procedure_float_scales", func(t *testing.T) {
+		conn := connect(t, "dump:111")
+		mustExecAll(t, ctx, conn,
+			"create procedure meta_db.float_scales("+
+				"in f_plain float, "+
+				"in f_omit float(8), "+
+				"in f_zero float(8, 0), "+
+				"inout f_pos float(8, 2), "+
+				"in d_omit double(10), "+
+				"out d_zero double(10, 0), "+
+				"in d_pos double(10, 2), "+
+				"in r_zero real(12, 0), "+
+				"in fu_zero float(8, 0) unsigned, "+
+				"in du_zero double(10, 0) unsigned zerofill, "+
+				"in dec_omit decimal(10), "+
+				"in dec_zero decimal(10, 0), "+
+				"in dec_pos decimal(10, 2)"+
+				") 'begin select 1; end'",
+		)
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			mustExecAll(t, cleanup, conn, "drop procedure if exists meta_db.float_scales")
+		})
+		var origArgs string
+		require.NoError(t, conn.QueryRowContext(ctx,
+			"select args from mo_catalog.mo_stored_procedure where db = 'meta_db' and name = 'float_scales'").Scan(&origArgs))
+		first := procedure(t, conn, "show create procedure meta_db.float_scales")
+		for _, want := range []string{
+			"in `f_plain` float,",
+			"in `f_omit` float(8),",
+			"in `f_zero` float(8, 0),",
+			"inout `f_pos` float(8, 2),",
+			"in `d_omit` double(10),",
+			"out `d_zero` double(10, 0),",
+			"in `d_pos` double(10, 2),",
+			"in `r_zero` real(12, 0),",
+			"in `fu_zero` float(8, 0) unsigned,",
+			"in `du_zero` double(10, 0) unsigned zerofill,",
+			"in `dec_omit` decimal(10),",
+			"in `dec_zero` decimal(10),",
+			"in `dec_pos` decimal(10, 2))",
+		} {
+			require.Contains(t, first[2], want, first[2])
+		}
+		mustExecAll(t, ctx, conn, "drop procedure meta_db.float_scales", first[2])
+		second := procedure(t, conn, "show create procedure meta_db.float_scales")
+		require.Equal(t, first, second)
+		var replayedArgs string
+		require.NoError(t, conn.QueryRowContext(ctx,
+			"select args from mo_catalog.mo_stored_procedure where db = 'meta_db' and name = 'float_scales'").Scan(&replayedArgs))
+		require.Equal(t, origArgs, replayedArgs)
+	})
+
 	hash := regexp.MustCompile(`\*[0-9a-fA-F]{40}`)
 	user := func(t *testing.T, conn *sql.Conn, stmt, identity string) string {
 		t.Helper()
