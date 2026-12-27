@@ -193,7 +193,7 @@ Release Process
 Releases are managed by maintainers:
 
 1. Update version in ``pyproject.toml``
-2. Update ``CHANGELOG.md``
+2. Write release notes covering user-visible changes and any upgrade steps
 3. Create release tag
 4. Build and publish to PyPI
 
