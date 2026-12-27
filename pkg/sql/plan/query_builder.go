@@ -3813,6 +3813,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
 	var unicodeOutputs []int
+	var literalOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -3886,6 +3887,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					branches[i] = branch.results[columnIdx]
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
+				// Legacy literals need no physical conversion. Preserve their
+				// resolved rank on the set output, even when casts wrap a branch.
+				if !hasSetCollation && setCollation.identity == types.EnumCollationLegacy && setCollation.rank == 4 {
+					literalOutputs = append(literalOutputs, columnIdx)
+				}
 				if hasSetCollation {
 					setCollation.apply(&targetType)
 					// Resolve the logical domain in each branch before casts
@@ -3965,6 +3971,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			if i < len(ctx.headings) {
 				builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
 			}
+		}
+		for _, idx := range literalOutputs {
+			(stringCollation{identity: types.EnumCollationLegacy, rank: 4}).apply(&projectList[idx].Typ)
 		}
 		// Keep the resolved identity on intermediate set outputs too. A
 		// repeated UNION may also become a DISTINCT on this projection.

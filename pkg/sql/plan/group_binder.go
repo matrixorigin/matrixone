@@ -50,7 +50,9 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			}
 		}
 	}
-	if isRoot {
+	// An alias has already selected its projection. Its value is not
+	// a new ordinal or a bare constant written in GROUP BY.
+	if isRoot && !reusesProjection {
 		if numVal, ok := astExpr.(*tree.NumVal); ok {
 			switch numVal.Kind() {
 			case tree.Int:

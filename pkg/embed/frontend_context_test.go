@@ -1771,6 +1771,19 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 				check(prepared.QueryRowContext(ctx))
 			}()
 		}
+		for _, source := range []string{
+			"select id,'alice' as a from t where id=1 group by id,a",
+			"select d.id,d.a from (select 1 id,'alice' a) d",
+			"with d as (select 1 id,'alice' a) select id,a from d",
+			"select 1,'alice' union select 1,'alice'",
+			"select 1,'alice' union all select 1,'alice' order by 1 limit 1",
+		} {
+			var ci, binary bool
+			q := fmt.Sprintf("select (id,ci)=(%[1]s), (id,b)=(%[1]s) from names_24500", source)
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&ci, &binary), q)
+			require.True(t, ci, q)
+			require.False(t, binary, q)
+		}
 		_, err = conn.ExecContext(ctx, "create sequence seq_24500 start with 1")
 		require.NoError(t, err)
 		require.NoError(t, conn.QueryRowContext(ctx, "select nextval('seq_24500')").Scan(&id))
