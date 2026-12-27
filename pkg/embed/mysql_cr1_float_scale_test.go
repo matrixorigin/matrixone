@@ -110,3 +110,17 @@ func TestMySQLRoutineCR1FloatZeroScale(t *testing.T) {
 		})
 	})
 }
+
+func TestMySQLRoutineFloatWidening(t *testing.T) {
+	withRoutineR2(t, func(a, b *sql.Conn) {
+		routineR2Exec(t, a, "create table measurements (v float(8,2))")
+		routineR2Exec(t, a, "insert into measurements values (1.75)")
+		routineR2Exec(t, a, `create function from_local(p float(8,2)) returns double
+			begin declare y double(10,0) default p; return y * 4; end`)
+		routineR2Exec(t, a, "create function from_arg(p double(10,0)) returns double return p * 4")
+		routineR2Exec(t, a, "create function from_ret(p float(8,2)) returns double(10,0) return p")
+		routineR2Row(t, b, `select from_local(v), from_arg(v), from_ret(v) * 4,
+			cast(v as double(10,0)) * 4, cast(v as double(10,1)) * 4, cast(v as double) * 4
+			from measurements`, "8", "8", "8", "8", "7.2", "7")
+	})
+}

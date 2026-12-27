@@ -2007,17 +2007,14 @@ func float32ToOthers(proc *process.Process,
 		return rs.DupFromParameter(source, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		// Preserve scale from source float32(M,D) when casting to float64
-		sourceScale := source.GetType().Scale
-		if sourceScale > 0 && source.GetType().Width > 0 {
-			// Apply source scale to the result type for proper comparison
-			resultType := rs.GetType()
-			resultType.Scale = sourceScale
-			resultType.Width = source.GetType().Width
-			rs.GetResultVector().SetType(resultType)
-			return floatToFixFloat(ctx, source, rs, length, selectList)
+		// An explicit DOUBLE(M,D) owns both rounding and range checks.
+		// Only an unscaled widening inherits FLOAT's comparison precision.
+		src := source.GetType()
+		if (toType.Width <= 0 || toType.Scale < 0) && src.Width > 0 && src.Scale > 0 {
+			toType.Width, toType.Scale = src.Width, src.Scale
 		}
-		if rs.GetType().Scale >= 0 && rs.GetType().Width > 0 {
+		rs.TempSetType(toType)
+		if toType.Width > 0 && toType.Scale >= 0 {
 			return floatToFixFloat(ctx, source, rs, length, selectList)
 		}
 		return numericToNumeric(ctx, source, rs, length, selectList)
@@ -3100,7 +3097,7 @@ func floatToFixFloat[T1, T2 constraints.Float](
 	var dftValue T2
 	for i = 0; i < uint64(length); i++ {
 		v, isnull := from.GetValue(i)
-		if isnull {
+		if isnull || functionRowSkipped(selectList, i) {
 			if err := to.Append(dftValue, true); err != nil {
 				return err
 			}

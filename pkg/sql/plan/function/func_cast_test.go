@@ -345,6 +345,57 @@ func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 	runYearCast("decimal256 invalid year becomes zero", NewFunctionTestInput(types.New(types.T_decimal256, 40, 0), []types.Decimal256{{B0_63: 2156}}, nil))
 }
 
+func TestCastFloatToDoubleScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	src := newVectorByType(proc.Mp(), types.New(types.T_float32, 8, 2), []float32{1.75, 90.01, 0}, nil)
+	defer src.Free(proc.Mp())
+	src.GetNulls().Add(2)
+
+	for _, tc := range []struct {
+		name             string
+		target, wantType types.Type
+		first, second    float64
+	}{
+		{"zero scale", types.New(types.T_float64, 10, 0), types.New(types.T_float64, 10, 0), 2, 90},
+		{"positive scale", types.New(types.T_float64, 10, 1), types.New(types.T_float64, 10, 1), 1.8, 90},
+		{"unscaled", types.New(types.T_float64, 0, -1), types.New(types.T_float64, 8, 2), 1.75, 90.01},
+		{"implicit widening", types.T_float64.ToType(), types.New(types.T_float64, 8, 2), 1.75, 90.01},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := vector.NewConstNull(tc.target, 1, proc.Mp())
+			defer target.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(tc.target, proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(src.Length()))
+			require.NoError(t, NewCast([]*vector.Vector{src, target}, result, proc, src.Length(), nil))
+			out := result.GetResultVector()
+			require.Equal(t, tc.wantType, *out.GetType())
+			require.Equal(t, tc.first, vector.GetFixedAtNoTypeCheck[float64](out, 0))
+			require.Equal(t, tc.second, vector.GetFixedAtNoTypeCheck[float64](out, 1))
+			require.True(t, out.GetNulls().Contains(2))
+		})
+	}
+
+	t.Run("range check only selected rows", func(t *testing.T) {
+		target := vector.NewConstNull(types.New(types.T_float64, 1, 0), 1, proc.Mp())
+		defer target.Free(proc.Mp())
+		result := vector.NewFunctionResultWrapper(*target.GetType(), proc.Mp())
+		defer result.Free()
+		args := []*vector.Vector{src, target}
+		require.NoError(t, result.PreExtendAndReset(src.Length()))
+		err := NewCast(args, result, proc, src.Length(), nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+
+		require.NoError(t, result.PreExtendAndReset(src.Length()))
+		selected := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}}
+		require.NoError(t, NewCast(args, result, proc, src.Length(), selected))
+		out := result.GetResultVector()
+		require.Equal(t, float64(2), vector.GetFixedAtNoTypeCheck[float64](out, 0))
+		require.True(t, out.GetNulls().Contains(1))
+		require.True(t, out.GetNulls().Contains(2))
+	})
+}
+
 func TestStringToFixedFloat32PreservesSourcePrecision(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	targetType := types.New(types.T_float32, 5, 2)
