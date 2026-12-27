@@ -12589,6 +12589,25 @@ func adjustControlFlowMetadata(name string, args []*Expr, argTypes []types.Type,
 	conservativeReturnType := *returnType
 	changed := false
 	switch {
+	case returnType.Oid == types.T_text:
+		// TEXT width bounds storage. Keep the wider result for CTAS without
+		// copying a branch whose only change is a larger byte capacity.
+		if len(argsCastType) != len(args) || len(argTypes) != len(args) {
+			return
+		}
+		for _, idx := range valueIndexes {
+			src, dst := argTypes[idx], argsCastType[idx]
+			// A zero-width expression has no known bound.
+			widens := dst.Width == types.MaxLongTextLen || src.Width > 0 && src.Width < dst.Width
+			if src.Oid != types.T_text || !widens {
+				continue
+			}
+			dst.Width = src.Width
+			if src.Eq(dst) {
+				argsCastType[idx] = src
+			}
+		}
+		return
 	case returnType.Oid == types.T_varchar:
 		changed = adjustControlFlowVarcharMetadata(args, argTypes, valueIndexes, returnType)
 	case returnType.Oid == types.T_varbinary:
