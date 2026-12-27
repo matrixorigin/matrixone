@@ -613,23 +613,28 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr, bin
 	return nil
 }
 
-func hasBoundRangeCollation(args []*Expr, bindCtx *BindContext) bool {
+// Both BETWEEN and its negation must resolve a single collation across
+// all three operands. The column can supply it without an explicit COLLATE.
+func hasRangeCollation(args []*Expr) bool {
 	collated := false
 	for _, arg := range args {
 		if !enumTextOperand(arg) || arg.GetList() != nil {
 			return false
 		}
-		// Bound Unicode columns need the same three-operand UCA comparison
-		// as a literal with an explicit unicode_ci collation.
-		collated = collated || bindCtx.unicodeCIResult(arg) ||
-			hasExplicitCollation(arg)
+		if hasExplicitCollation(arg) {
+			collated = true
+		}
+		switch arg.Typ.EnumEncoding {
+		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin, unicodeCILiteralCollation:
+			collated = true
+		}
 	}
 	return collated
 }
 
 func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
 	const name = "between"
-	if len(args) != 3 || !hasBoundRangeCollation(args, bindCtx) {
+	if len(args) != 3 || !hasRangeCollation(args) {
 		return "between", args, nil
 	}
 	if err := checkExplicitCollations(ctx, name, args, bindCtx); err != nil {

@@ -174,6 +174,23 @@ func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
 	return false
 }
 
+// A derived column retains the precedence of its source. Capture it
+// before a literal or computed value becomes a column reference.
+// Keep the added metadata local to the binding.
+func projectedColumnType(expr *Expr) *Type {
+	typ := &expr.Typ
+	if !supportsColumnCharset(typ) || typ.CollationCoercibilitySet || expr.GetCol() != nil || expr.GetCorr() != nil {
+		return typ
+	}
+	domain, ok := expressionStringCollation(expr)
+	if !ok || domain.rank == 2 {
+		return typ
+	}
+	projected := *typ
+	domain.apply(&projected)
+	return &projected
+}
+
 // A projected value can become a scalar and then a join column. Resolve
 // coercibility while the source still has its original expression shape.
 // The logical Unicode identity must never become a vector encoding.

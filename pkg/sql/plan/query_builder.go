@@ -12587,7 +12587,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			}
 			originCols[i] = cols[i]
 			cols[i] = sqlcompat.ToLower(cols[i])
-			types[i] = &projects[i].Typ
+			types[i] = projectedColumnType(projects[i])
 			colIsHidden[i] = false
 			if orderType := subCtx.mysqlSpecialOrderTypeForProject(int32(i)); orderType != nil {
 				if mysqlSpecialOrderTypes == nil {
