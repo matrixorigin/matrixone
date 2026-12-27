@@ -215,12 +215,10 @@ func TestHashBuildPrepareConvertsTerminalBudgetAdmission(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	proc.SetMessageBoard(message.NewMessageBoard())
 	proc.Base.Lim.Size = 1024
-	literal := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: strings.Repeat("x", 64<<10)},
-		}},
-	}
+	literal := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: strings.Repeat("x", 64<<10)}},
+	)
 	arg := &HashBuild{
 		NeedHashMap: true,
 		Conditions:  []*plan.Expr{literal},
@@ -315,18 +313,7 @@ func BenchmarkBuild(b *testing.B) {
 }
 
 func newExpr(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(typ.Oid),
-			Width: typ.Width,
-			Scale: typ.Scale,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, 0, pos, "")
 }
 
 func newTestCase(t testing.TB, ts []types.Type, cs []*plan.Expr) buildTestCase {

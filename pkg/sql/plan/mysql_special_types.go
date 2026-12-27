@@ -613,24 +613,10 @@ func foldConstEnumOrSetDefaultExpr(ctx context.Context, colTyp plan.Type, expr *
 	typ.NotNullable = true
 	if isEnumPlanType(&colTyp) {
 		ordinal := vector.GetFixedAtWithTypeCheck[types.Enum](vec, 0)
-		return &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_EnumVal{EnumVal: uint32(ordinal)},
-				},
-			},
-		}, true, nil
+		return plan.NewLiteralExpr(typ, &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: uint32(ordinal)}}), true, nil
 	}
 	bits := vector.GetFixedAtWithTypeCheck[uint64](vec, 0)
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_U64Val{U64Val: bits},
-			},
-		},
-	}, true, nil
+	return plan.NewLiteralExpr(typ, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: bits}}), true, nil
 }
 
 // foldConstMySQLSpecialTypeDisplayWrappers folds binder-synthesized ENUM/SET
@@ -660,12 +646,7 @@ func foldConstMySQLSpecialTypeDisplayWrappers(ctx context.Context, expr *plan.Ex
 				outTyp := expr.Typ
 				if lit.Isnull {
 					outTyp.NotNullable = false
-					return &plan.Expr{
-						Typ: outTyp,
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{Isnull: true},
-						},
-					}, nil
+					return plan.NewLiteralExpr(outTyp, &plan.Literal{Isnull: true}), nil
 				}
 				if isEnumPlanType(&operand.Typ) {
 					var ordinal uint64
@@ -698,14 +679,7 @@ func foldConstMySQLSpecialTypeDisplayWrappers(ctx context.Context, expr *plan.Ex
 						label = members[ordinal-1]
 					}
 					outTyp.NotNullable = true
-					return &plan.Expr{
-						Typ: outTyp,
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Value: &plan.Literal_Sval{Sval: label},
-							},
-						},
-					}, nil
+					return plan.NewLiteralExpr(outTyp, &plan.Literal{Value: &plan.Literal_Sval{Sval: label}}), nil
 				}
 				if isSetPlanType(&operand.Typ) {
 					u64, ok := lit.Value.(*plan.Literal_U64Val)
@@ -717,14 +691,7 @@ func foldConstMySQLSpecialTypeDisplayWrappers(ctx context.Context, expr *plan.Ex
 						return nil, err
 					}
 					outTyp.NotNullable = true
-					return &plan.Expr{
-						Typ: outTyp,
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Value: &plan.Literal_Sval{Sval: label},
-							},
-						},
-					}, nil
+					return plan.NewLiteralExpr(outTyp, &plan.Literal{Value: &plan.Literal_Sval{Sval: label}}), nil
 				}
 			}
 		}
@@ -1010,13 +977,11 @@ const enumIgnoreFillName = "mo_enum_ignore_fill"
 // typ. Both must be stored values of that type, such as a column reference
 // and its implicit fill value.
 func enumIgnoreFillExpr(ref, fill *plan.Expr, typ plan.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{Obj: function.EnumIgnoreFillOverloadID(), ObjName: enumIgnoreFillName},
-			Args: []*plan.Expr{ref, fill},
-		}},
-	}
+	return plan.NewFunctionExpr(
+		typ,
+		&ObjectRef{Obj: function.EnumIgnoreFillOverloadID(), ObjName: enumIgnoreFillName},
+		[]*plan.Expr{ref, fill},
+	)
 }
 
 func mysqlSpecialTypeArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {

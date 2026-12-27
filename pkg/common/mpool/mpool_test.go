@@ -1124,3 +1124,17 @@ func TestMakeSliceRejectsEdgeLengthsWithoutPanic(t *testing.T) {
 		require.Equal(t, int64(0), m.CurrNB())
 	}
 }
+
+func TestClampToGlobalCap(t *testing.T) {
+	old := GlobalCap()
+	defer InitCap(old)
+
+	InitCap(4 * GB)
+	require.Equal(t, int64(4*GB), ClampToGlobalCap(1<<40))
+	require.Equal(t, int64(2*GB), ClampToGlobalCap(2*GB))
+	require.Equal(t, int64(4*GB), ClampToGlobalCap(4*GB))
+
+	mp, err := NewMPool("clamped", ClampToGlobalCap(1<<40), NoFixed)
+	require.NoError(t, err)
+	require.Equal(t, int64(4*GB), mp.Cap())
+}

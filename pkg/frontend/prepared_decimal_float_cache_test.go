@@ -78,8 +78,8 @@ func TestPreparedDecimalFloatSingleSlotCache(t *testing.T) {
 			}
 			install := func(p *plan.Plan) *compile.Compile {
 				t.Helper()
-				require.Same(t, p, cw.runtimeCachePlan)
-				require.NotEmpty(t, cw.runtimeCacheDecimalFloatProofs)
+				require.Same(t, p, cw.pendingRuntime.plan)
+				require.NotEmpty(t, cw.pendingRuntime.decimalFloatProofs)
 				comp := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
 				installed := false
 				t.Cleanup(func() {
@@ -90,8 +90,8 @@ func TestPreparedDecimalFloatSingleSlotCache(t *testing.T) {
 				})
 				installed = cw.completeRuntimeCacheCandidate(comp, nil)
 				require.True(t, installed)
-				require.NotEmpty(t, prepared.runtimeDecimalFloatProofs)
-				require.Nil(t, cw.runtimeCacheDecimalFloatProofs)
+				require.NotEmpty(t, prepared.runtime.decimalFloatProofs)
+				require.Nil(t, cw.pendingRuntime.decimalFloatProofs)
 				return comp
 			}
 			bind(first, false, defines.MYSQL_TYPE_LONGLONG)
@@ -116,18 +116,18 @@ func TestPreparedDecimalFloatSingleSlotCache(t *testing.T) {
 				if step.wide == cachedWide {
 					require.Same(t, cachedPlan, p, "same proof class must not replan: %s", step.value)
 					require.Same(t, cached, comp, "repeated values in either class must reuse the compile")
-					require.Nil(t, cw.runtimeCacheTarget)
+					require.Nil(t, cw.pendingRuntime.owner)
 					continue
 				}
 				require.Nil(t, comp)
 				require.NotSame(t, cachedPlan, p, "a different proof class needs exactly one new plan")
-				require.NotEmpty(t, cw.runtimeCacheDecimalFloatProofs)
-				oldProofs := prepared.runtimeDecimalFloatProofs
+				require.NotEmpty(t, cw.pendingRuntime.decimalFloatProofs)
+				oldProofs := prepared.runtime.decimalFloatProofs
 				require.False(t, cw.completeRuntimeCacheCandidate(nil, context.Canceled))
-				require.Same(t, cachedPlan, prepared.runtimePlan)
-				require.Same(t, cached, prepared.runtimeCompile)
-				require.Equal(t, oldProofs, prepared.runtimeDecimalFloatProofs, "failed compile must leave the previous proof paired with its plan")
-				require.Nil(t, cw.runtimeCacheDecimalFloatProofs)
+				require.Same(t, cachedPlan, prepared.runtime.plan)
+				require.Same(t, cached, prepared.runtime.compile)
+				require.Equal(t, oldProofs, prepared.runtime.decimalFloatProofs, "failed compile must leave the previous proof paired with its plan")
+				require.Nil(t, cw.pendingRuntime.decimalFloatProofs)
 				_, p = execute()
 				cached = install(p)
 				cachedPlan = p
@@ -151,20 +151,19 @@ func TestPreparedDecimalFloatSingleSlotCache(t *testing.T) {
 			}
 			// AP keeps only the logical specialization. The same install path
 			// must retain its proof even without a reusable physical Compile.
-			old := prepared.installRuntimeSpecializationCache(prepared.runtimeSpecializationKey,
-				cachedPlan, nil, prepared.runtimeDiagnosticCandidates, prepared.runtimeDecimalFloatProofs, prepared.runtimeColDefData)
+			old := prepared.installRuntimeSpecializationCache(prepared.runtime.preparedSpecialization, nil)
 			require.Same(t, cached, old)
 			prepared.releaseRuntimeCompile(old)
-			require.NotEmpty(t, prepared.runtimeDecimalFloatProofs)
+			require.NotEmpty(t, prepared.runtime.decimalFloatProofs)
 			comp, p := execute()
 			require.Nil(t, comp)
 			require.Same(t, cachedPlan, p)
 			prepared.clearRuntimeSpecializationCache()
-			require.Nil(t, prepared.runtimeDecimalFloatProofs)
+			require.Nil(t, prepared.runtime.decimalFloatProofs)
 			_, p = execute()
 			install(p)
 			closePrepared()
-			require.Nil(t, prepared.runtimeDecimalFloatProofs)
+			require.Nil(t, prepared.runtime.decimalFloatProofs)
 		})
 	}
 }

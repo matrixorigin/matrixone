@@ -290,8 +290,9 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 
 // endScan completes what depends on the whole scan, after its last rows went out.
 func (tableScan *TableScan) endScan(analyzer process.Analyzer) {
-	for _, source := range tableScan.ctr.domainSources {
-		source.producer.Complete(false)
+	for i := range tableScan.ctr.domainSources {
+		source := &tableScan.ctr.domainSources[i]
+		source.elapsed += source.producer.Complete(false)
 	}
 	if analyzer != nil {
 		opStats := analyzer.GetOpStats()
@@ -559,6 +560,12 @@ func (tableScan *TableScan) clearLoadedFilterColumns(
 	bat *batch.Batch,
 	loadedColumns []int,
 ) {
+	if loadedColumns == nil {
+		// Every column is loaded. One that kept its rows would not match the
+		// batch's row count.
+		bat.CleanOnlyData()
+		return
+	}
 	for _, pos := range loadedColumns {
 		bat.Vecs[pos].CleanOnlyData()
 	}

@@ -306,13 +306,13 @@ type container struct {
 	// forever after a normal worker early-stop.
 	roundStatusPublished bool
 
-	// Capture buffers for the REPLACE INTO merged main-table scan. When
-	// OldColCapturePlaceholderIdxList is non-empty, each entry i in the list
-	// owns capturedVecs[i], a vector of length batchRowCount pre-filled with
-	// NULL. When a probe row hits build bucket `sel`, we Copy the probe-side
-	// source column into capturedVecs[i] at position `sel`. In finalize() the
-	// captured values are emitted into the Result slots that point at the
-	// build-side placeholder columns.
+	// Capture buffers for the REPLACE INTO merged main-table scan are allocated
+	// lazily on the first conflict. Once initialized, each entry i owns
+	// capturedVecs[i], a vector of length batchRowCount pre-filled with NULL.
+	// When a probe row hits build bucket `sel`, we Copy the probe-side source
+	// column into capturedVecs[i] at position `sel`. In finalize() the captured
+	// values are emitted into the Result slots that point at the build-side
+	// placeholder columns.
 	capturedVecs []*vector.Vector
 	// resultVecMP is the pool result vectors are created with (resultMP).
 	resultVecMP *mpool.MPool

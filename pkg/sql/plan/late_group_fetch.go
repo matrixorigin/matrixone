@@ -195,15 +195,9 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 		delete(builder.nameByColRef, key)
 		if newPos[i] < 0 {
 			col := expr.GetCol()
-			replace[key] = &plan.Expr{
-				Typ:  expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: fetchTag, ColPos: col.ColPos, Name: col.Name}},
-			}
+			replace[key] = plan.NewColExpr(expr.Typ, fetchTag, col.ColPos, col.Name)
 		} else if newPos[i] != int32(i) {
-			replace[key] = &plan.Expr{
-				Typ:  expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: groupTag, ColPos: newPos[i], Name: names[i]}},
-			}
+			replace[key] = plan.NewColExpr(expr.Typ, groupTag, newPos[i], names[i])
 		}
 	}
 	for i, name := range names {

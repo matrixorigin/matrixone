@@ -114,10 +114,7 @@ func (builder *QueryBuilder) rewriteFilteringExistenceUnion(
 		right := builder.qry.Nodes[branchIDs[branch]].ProjectList
 		project := make([]*plan.Expr, len(left))
 		for i := range left {
-			project[i] = &plan.Expr{
-				Typ:  setOperationOutputType(plan.Node_UNION_ALL, left[i].Typ, right[i].Typ),
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: unionTag, ColPos: int32(i)}},
-			}
+			project[i] = GetColExpr(setOperationOutputType(plan.Node_UNION_ALL, left[i].Typ, right[i].Typ), unionTag, int32(i))
 		}
 		unionTag = builder.genNewBindTag()
 		unionID = builder.appendNode(&plan.Node{
@@ -127,10 +124,7 @@ func (builder *QueryBuilder) rewriteFilteringExistenceUnion(
 	}
 	unionProject := builder.qry.Nodes[unionID].ProjectList
 	unionColumn := func(index int) *plan.Expr {
-		return &plan.Expr{
-			Typ:  unionProject[index].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: unionTag, ColPos: int32(index)}},
-		}
+		return GetColExpr(unionProject[index].Typ, unionTag, int32(index))
 	}
 	joinPredicates := make([]*plan.Expr, 0, len(common)+1)
 	for i, matching := range common {

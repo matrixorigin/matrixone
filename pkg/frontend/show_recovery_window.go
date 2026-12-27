@@ -205,7 +205,7 @@ func constructRecoveryWindow(
 	pitrSearchSQL = fmt.Sprintf(
 		"select "+
 			"	pitr_name, level, account_name, database_name, table_name, "+
-			"	create_time, pitr_length, pitr_unit, pitr_status, pitr_status_changed_time, account_id, obj_id "+
+			"	create_time, pitr_length, pitr_unit, pitr_status, pitr_status_changed_time, account_id, obj_id, pitr_id "+
 			"from "+
 			"`%s`.`%s` "+
 			"	where (%s) AND pitr_name != '%s'",
@@ -540,6 +540,9 @@ func execPitrSearchSQL(
 			if record.objectID, err = sqlRet[0].GetUint64(ctx, i, 11); err != nil {
 				return nil, err
 			}
+			if record.policyID, err = sqlRet[0].GetString(ctx, i, 12); err != nil {
+				return nil, err
+			}
 			records = append(records, record)
 		}
 	}
@@ -635,6 +638,7 @@ func checkShowRecoveryWindowPrivilege(
 }
 
 type tableRecoveryWindow struct {
+	policyID              string
 	pitrName              string
 	level                 string
 	createTime            int64

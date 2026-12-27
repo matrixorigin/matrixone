@@ -689,16 +689,7 @@ func icebergDMLPassthroughExpr(col *plan.ColDef, childPos int32) *plan.Expr {
 }
 
 func icebergDMLPassthroughExprWithRel(col *plan.ColDef, relPos, childPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: col.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: childPos,
-				Name:   col.Name,
-			},
-		},
-	}
+	return plan.NewColExpr(col.Typ, relPos, childPos, col.Name)
 }
 
 func rewriteIcebergUpdateProjection(ctx context.Context, query *plan.Query, rootID int32, builder *QueryBuilder, bindCtx *BindContext, target icebergDeleteTarget, stmt *tree.Update) error {

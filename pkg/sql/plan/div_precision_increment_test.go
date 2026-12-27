@@ -62,13 +62,7 @@ func (c divPrecisionCompilerContext) ResolveVariable(name string, system, global
 func TestQueryBuilderCarriesDivPrecisionIncrementIntoBinding(t *testing.T) {
 	decimalType := types.New(types.T_decimal64, 10, 2)
 	newColumn := func(position int32) *Expr {
-		return &Expr{
-			Typ: makePlan2Type(&decimalType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: position,
-			}},
-		}
+		return GetColExpr(makePlan2Type(&decimalType), 0, position)
 	}
 
 	for _, test := range []struct {
@@ -256,12 +250,10 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 		require.True(t, proto.Equal(originalTarget, target), "DUMP analysis mutated the target schema")
 		t.Run("tampered bound tree", func(t *testing.T) {
 			tampered := DeepCopyTableDef(source, true)
-			tampered.Cols[2].Default.Expr = &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_decimal128), Width: 30, Scale: 12},
-				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-					Value: &planpb.Literal_I64Val{I64Val: 1},
-				}},
-			}
+			tampered.Cols[2].Default.Expr = planpb.NewLiteralExpr(
+				planpb.Type{Id: int32(types.T_decimal128), Width: 30, Scale: 12},
+				&planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}},
+			)
 			_, analyzeErr := AnalyzeTableDumpBindings(compiler, target, tampered)
 			require.ErrorContains(t, analyzeErr, "cannot verify bound default expression")
 		})

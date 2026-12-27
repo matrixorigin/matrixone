@@ -296,9 +296,8 @@ func (c *Compile) Compile(
 	if restorePreparedLimit != nil {
 		defer restorePreparedLimit()
 	}
-	if restore := c.clearNullAwareWithoutFullConsumer(queryPlan.GetQuery()); restore != nil {
-		defer restore()
-	}
+	c.planNullAwareConsumers(queryPlan.GetQuery())
+	defer func() { c.nullAwarePlain = nil }()
 	if offloaded, offloadErr := c.tryCompileSiriusRead(c.proc.GetTopContext(), queryPlan); offloadErr != nil {
 		return offloadErr
 	} else if offloaded {
@@ -1354,6 +1353,9 @@ func (c *Compile) InitPipelineContextToExecuteQuery() {
 
 	// build pipeline context.
 	currentContext := c.proc.BuildPipelineContext(queryContext)
+	if c.recursiveRetirement != nil {
+		c.recursiveRetirement.resetForRun()
+	}
 	for _, pipeline := range c.scopes {
 		if pipeline.Proc == nil {
 			continue
@@ -1373,6 +1375,9 @@ func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 
 	// build pipeline context.
 	currentContext := c.proc.BuildPipelineContext(queryContext)
+	if c.recursiveRetirement != nil {
+		c.recursiveRetirement.resetForRun()
+	}
 	for _, pipeline := range c.scopes {
 		if pipeline.Proc == nil {
 			continue

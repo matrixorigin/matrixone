@@ -66,8 +66,7 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 		"create database subdb from publisher publication p",
 	}
 	fixture := func() *subscriptionRestoreExec {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		rows := [][][]interface{}{
 			{{int64(10), "subscriber", "subdb", "", int64(1), "publisher", "p", "app", "*", "", "", int64(0)}},
 			{{int64(30), "open", uint64(0)}},
@@ -383,8 +382,7 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 }
 
 func TestRestorePublicationsRejectsMissingTarget(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getAccountIdNamesSql] = newMrsForRestoreStringRows(nil, nil)
 	pub := &pubsub.PubInfo{PubAccountId: 1, PubAccountName: "publisher", PubName: "p"}
 	require.ErrorContains(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}, nil), "target account publisher does not exist")
@@ -396,8 +394,7 @@ func TestRestorePublicationsRejectsMissingTarget(t *testing.T) {
 
 func TestCheckAccountPublicationRestoreGeneration(t *testing.T) {
 	const historical = getAllPubInfoSql + " {MO_TS = 42} where account_id = 10 order by pub_name"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[historical] = newMrsForSqlForGetPubs([][]interface{}{
 		{int64(10), "publisher", "p", "app", uint64(300), "*", "subscriber", "", nil, uint64(2), uint64(0), ""},
 	})
@@ -448,8 +445,7 @@ func TestPrepareAccountPublicationRestoreValidatesHistoricalGrant(t *testing.T) 
 			[]string{historical, getAccountIdNamesSql, historicalDB, historicalSubscriber, subscriberLock}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[historical] = newMrsForSqlForGetPubs([][]interface{}{
 				{int64(10), "publisher", "p", "app", uint64(300), "*", tc.scope, "", nil, uint64(2), uint64(0), ""},
 			})
@@ -507,8 +503,7 @@ func TestPrepareAccountPublicationRestoreTracksQuerySources(t *testing.T) {
 	encodedUnavailable, err := json.Marshal(definition)
 	require.NoError(t, err)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	rows := [][]any{
 		{int64(10), "publisher", "live", "app", uint64(300), "", pubsub.AccountAll, "", nil, uint64(2), uint64(0), "", false, pubsub.PublicationScopeQuery, string(encoded)},
 		{int64(10), "publisher", "stale", "app", uint64(300), "", pubsub.AccountAll, "", nil, uint64(2), uint64(0), "", false, pubsub.PublicationScopeQuery, string(encodedUnavailable)},
@@ -544,8 +539,7 @@ func Test_recreatePublicationsAfterDbRestoreTS(t *testing.T) {
 	pubTs := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
 
 	fixture := func() *backgroundExecTest {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[getPubInfoWithPitr(pubTs, 0, "test")] = newMrsForSqlForGetPubs([][]interface{}{
 			{int64(sysAccountID), sysAccountName, "pub01", pubsub.TableAll, uint64(0), pubsub.TableAll, pubsub.AccountAll, "", "", uint64(17), uint64(29), ""},
 		})
@@ -613,8 +607,7 @@ func TestSnapshotDatabaseWorkerReportsRecreation(t *testing.T) {
 		{name: "create_failed", failSQL: createDatabaseIfNotExistsSQL(db)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0", ts, db)] =
 				newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{db, "create database " + db, ""}})
 			bh.sql2result[masterSQL] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
@@ -645,8 +638,7 @@ func TestSnapshotDatabaseWorkerReportsRecreation(t *testing.T) {
 			}
 		})
 	}
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	recreated, err := restoreToDatabase(ctx, "", bh, "s", moCatalog, 0, nil, nil, ts, 0, false, nil, nil)
 	require.NoError(t, err)
 	require.False(t, recreated)

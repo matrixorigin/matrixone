@@ -203,7 +203,7 @@ func TestSequenceHiddenOverloadExecutors(t *testing.T) {
 			require.Greater(t, len(fn.Overloads), test.overloadID)
 			overload := fn.Overloads[test.overloadID]
 			require.Equal(t, test.args, overload.args)
-			require.NotNil(t, overload.newOp())
+			require.NotNil(t, overload.testEval(t))
 		})
 	}
 }

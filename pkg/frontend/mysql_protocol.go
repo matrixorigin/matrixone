@@ -25,6 +25,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -4211,7 +4212,10 @@ func (mp *MysqlProtocolImpl) MakeEOFPayload(warnings, status uint16) []byte {
 func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) error {
 	// Direct clients wait for our greeting. Only probe for the first byte.
 	reader := bufio.NewReader(rs.RawConn())
-	if err := rs.RawConn().SetReadDeadline(time.Now().Add(defaultSaltReadTimeout)); err != nil {
+	addr, _ := netip.ParseAddrPort(rs.RemoteAddress())
+	peer := addr.Addr().Unmap()
+	timeout := mp.ses.getRoutineManager().proxyProbeTimeout(peer)
+	if err := rs.RawConn().SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		mp.ses.Debugf(mp.ctx, "failed to set deadline for salt updating: %v", err)
 		return err
 	}
@@ -4244,6 +4248,7 @@ func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) error {
 	}
 
 	// must from proxy if extraInfo is received
+	rs.proxyPeer = peer
 	mp.GetSession().fromProxy = true
 	mp.SetSalt(i.Salt)
 	mp.connectionID = i.ConnectionID

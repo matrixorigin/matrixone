@@ -33,16 +33,7 @@ func setupInDomainRewriteTest(t *testing.T) (*MockCompilerContext, *QueryBuilder
 	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.GenNewBindTag()
-	colExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{
-				RelPos: tag,
-				ColPos: 0,
-				Name:   "a",
-			},
-		},
-	}
+	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, tag, 0, "a")
 	return ctx, builder, tag, colExpr
 }
 
@@ -642,16 +633,7 @@ func TestRewriteInDomainOrBranchNotIn(t *testing.T) {
 func TestRewriteInDomainIgnoresOtherColumn(t *testing.T) {
 	ctx, builder, tag, colExpr := setupInDomainRewriteTest(t)
 
-	otherCol := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{
-				RelPos: tag,
-				ColPos: 1,
-				Name:   "b",
-			},
-		},
-	}
+	otherCol := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, tag, 1, "b")
 	inExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3)
 	otherNotEqual := makeInt64NotEqualExpr(t, ctx, otherCol, 99)
 	setSingleScanFilters(builder, tag, inExpr, otherNotEqual)
@@ -1014,16 +996,7 @@ func setupStringInDomainRewriteTest(t *testing.T) (*MockCompilerContext, *QueryB
 	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.GenNewBindTag()
-	colExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 16},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{
-				RelPos: tag,
-				ColPos: 0,
-				Name:   "a",
-			},
-		},
-	}
+	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_varchar), Width: 16}, tag, 0, "a")
 	return ctx, builder, tag, colExpr
 }
 
@@ -1382,12 +1355,7 @@ func setupUint8InDomainRewriteTest(t *testing.T) (*MockCompilerContext, *QueryBu
 	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.GenNewBindTag()
-	colExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_uint8)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: tag, ColPos: 0, Name: "u"},
-		},
-	}
+	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_uint8)}, tag, 0, "u")
 	return ctx, builder, tag, colExpr
 }
 
@@ -1396,12 +1364,7 @@ func makeUint8InExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Exp
 
 	listValues := make([]*planpb.Expr, 0, len(values))
 	for _, v := range values {
-		listValues = append(listValues, &planpb.Expr{
-			Typ: colExpr.Typ,
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_U8Val{U8Val: uint32(v)}},
-			},
-		})
+		listValues = append(listValues, planpb.NewLiteralExpr(colExpr.Typ, &planpb.Literal{Value: &planpb.Literal_U8Val{U8Val: uint32(v)}}))
 	}
 	listExpr := &planpb.Expr{
 		Typ: colExpr.Typ,
@@ -1508,12 +1471,10 @@ func TestRewriteInDomainCastBinaryLiteralNotFolded(t *testing.T) {
 	castExpr, err := appendCastBeforeExpr(ctx.GetContext(), DeepCopyExpr(colExpr), int64Typ)
 	require.NoError(t, err)
 
-	binLit := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 1},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}, IsBin: true},
-		},
-	}
+	binLit := planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_varchar), Width: 1},
+		&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}, IsBin: true},
+	)
 	neqExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "!=", []*planpb.Expr{
 		DeepCopyExpr(castExpr),
 		binLit,

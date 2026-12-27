@@ -32,6 +32,20 @@ type scanUniqueKeyProof struct {
 	columnPositions []int32
 }
 
+// SinglePrimaryKeyColumn resolves simple primary keys in current and upgraded
+// catalogs. ANALYZE uses the same key identity as the optimizer when choosing
+// which columns to summarize.
+func SinglePrimaryKeyColumn(def *pbplan.TableDef) *pbplan.ColDef {
+	if def == nil || len(def.Pkey.GetNames()) > 1 {
+		return nil
+	}
+	positions, ok := primaryKeyColumnPositions(def)
+	if !ok || len(positions) != 1 {
+		return nil
+	}
+	return def.Cols[positions[0]]
+}
+
 func primaryKeyColumnPositions(tableDef *pbplan.TableDef) ([]int32, bool) {
 	if tableDef == nil || tableDef.Pkey == nil || tableDef.Pkey.PkeyColName == "" ||
 		strings.EqualFold(tableDef.Pkey.PkeyColName, catalog.FakePrimaryKeyColName) {

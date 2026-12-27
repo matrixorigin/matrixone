@@ -4051,16 +4051,12 @@ func addClusterGeneratedInsertTableForTest(mock *MockOptimizer) {
 			Default: &plan.Default{NullAbility: true}},
 		&plan.ColDef{ColId: 2, Name: "stored_value", OriginName: "stored_value", Typ: intType,
 			Default: &plan.Default{NullAbility: true}, GeneratedCol: &plan.GeneratedCol{
-				Expr: &plan.Expr{Typ: intType, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 0, ColPos: 1, Name: "base_value",
-				}}},
+				Expr:     plan.NewColExpr(intType, 0, 1, "base_value"),
 				IsStored: true,
 			}},
 		&plan.ColDef{ColId: 3, Name: "virtual_value", OriginName: "virtual_value", Typ: intType,
 			Default: &plan.Default{NullAbility: true}, GeneratedCol: &plan.GeneratedCol{
-				Expr: &plan.Expr{Typ: intType, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 0, ColPos: 1, Name: "base_value",
-				}}},
+				Expr:     plan.NewColExpr(intType, 0, 1, "base_value"),
 				IsStored: false,
 			}},
 		&plan.ColDef{ColId: 4, Name: "account_id", OriginName: "account_id", Typ: accountType, NotNull: true,
@@ -5633,16 +5629,7 @@ func setMockGeneratedColumn(t *testing.T, mock *MockOptimizer, tableName, genera
 	}
 
 	generatedCol.GeneratedCol = &plan.GeneratedCol{
-		Expr: &plan.Expr{
-			Typ: sourceCol.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: sourcePos,
-					Name:   sourceName,
-				},
-			},
-		},
+		Expr:     plan.NewColExpr(sourceCol.Typ, 0, sourcePos, sourceName),
 		IsStored: true,
 	}
 }
@@ -5684,14 +5671,7 @@ func requireMockColumn(t *testing.T, mock *MockOptimizer, tableName, colName str
 }
 
 func makeStringConstExpr(typ plan.Type, value string) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: value},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(typ, &plan.Literal{Value: &plan.Literal_Sval{Sval: value}})
 }
 
 func hasUpdateFromDedupAnyValueAgg(query *Query, groupByLen int) bool {
@@ -6268,16 +6248,7 @@ func TestReplaceRewritesLegacyGeneratedColumnCast(t *testing.T) {
 	}
 	require.NotNil(t, source)
 	require.NotNil(t, generated)
-	sourceExpr := &plan.Expr{
-		Typ: source.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: sourcePos,
-				Name:   source.Name,
-			},
-		},
-	}
+	sourceExpr := plan.NewColExpr(source.Typ, 0, sourcePos, source.Name)
 	legacyExpr, err := forceCastExprWithName(t.Context(), sourceExpr, generated.Typ, "cast_strict")
 	require.NoError(t, err)
 	generated.GeneratedCol = &plan.GeneratedCol{Expr: legacyExpr, IsStored: true}
@@ -6458,12 +6429,7 @@ func TestInsertAddsCheckConstraintFilter(t *testing.T) {
 		tableDef := mock.ctxt.tables["fake_pk_t"]
 		tableDef.Indexes = nil
 		colPos := tableDef.Name2ColIndex["a"]
-		colExpr := &plan.Expr{
-			Typ: tableDef.Cols[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: colPos},
-			},
-		}
+		colExpr := GetColExpr(tableDef.Cols[colPos].Typ, 0, colPos)
 		checkExpr, err := BindFuncExprImplByPlanExpr(
 			t.Context(),
 			">",
@@ -7083,10 +7049,7 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 				}
 			}
 			require.NotEqual(t, int32(-1), colPos, "column %s.%s", tableName, colName)
-			colExpr := &plan.Expr{
-				Typ:  tableDef.Cols[colPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: colPos}},
-			}
+			colExpr := GetColExpr(tableDef.Cols[colPos].Typ, 0, colPos)
 			checkExpr, err := BindFuncExprImplByPlanExpr(
 				t.Context(), ">", []*plan.Expr{colExpr, MakePlan2Int64ConstExprWithType(0)})
 			require.NoError(t, err)
@@ -8584,9 +8547,7 @@ func TestReplaceRecursiveCascadeLocksReferencedUniqueIndexKey(t *testing.T) {
 	sourceTag := builder.genNewBindTag()
 	sourceProject := make([]*plan.Expr, len(cascadeChild.Cols))
 	for i, col := range cascadeChild.Cols {
-		sourceProject[i] = &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: sourceTag, ColPos: int32(i), Name: col.Name,
-		}}}
+		sourceProject[i] = plan.NewColExpr(col.Typ, sourceTag, int32(i), col.Name)
 	}
 	sourceNodeID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_TABLE_SCAN, ObjRef: mock.ctxt.objects[cascadeChild.Name],
@@ -10224,10 +10185,7 @@ func TestOnlyFullGroupByUsesStructuredBoundColumns(t *testing.T) {
 	unsafeBinding := NewBinding(2, 1, "", "u", 0, []string{"unsafe"}, nil, nil, false, nil)
 	ctx := &BindContext{
 		bindingByTag: map[int32]*Binding{binding.tag: binding, unsafeBinding.tag: unsafeBinding},
-		groups: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: binding.tag,
-			ColPos: 0,
-		}}}},
+		groups:       []*plan.Expr{GetColExpr(plan.Type{}, binding.tag, 0)},
 		groupingFlag: []bool{true},
 	}
 

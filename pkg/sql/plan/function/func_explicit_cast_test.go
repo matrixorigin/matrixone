@@ -63,12 +63,11 @@ func TestExplicitCastRangeDiagnostics(t *testing.T) {
 					sink := &numericWarningSession{}
 					proc.WarningSink = sink
 					proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return sqlMode, nil })
-					fc := NewFunctionTestCase(proc, []FunctionTestInput{
+					checkFunction(t, proc, NewExplicitCast,
+						NewFunctionTestResult(tc.target, false, tc.want, nil),
 						NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nil),
 						NewFunctionTestInput(tc.target, emptyCastTargetValues(tc.target), nil),
-					}, NewFunctionTestResult(tc.target, false, tc.want, nil), NewExplicitCast)
-					ok, info := fc.RunAndFree()
-					require.True(t, ok, info)
+					)
 					require.Equal(t, tc.warnings, sink.warnings)
 				})
 			}
@@ -114,12 +113,12 @@ func TestExplicitCastLexicalIntegerDiagnostics(t *testing.T) {
 				sink := &numericWarningSession{}
 				proc.WarningSink = sink
 				proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return sqlMode, nil })
-				fc := NewFunctionTestCase(proc, []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc", "", "123tail", "42", "ignored"}, []bool{false, false, false, false, true}),
+				checkFunction(t, proc, NewExplicitCast,
+					NewFunctionTestResult(tc.target, false, tc.want, []bool{false, false, false, false, true}),
+					NewFunctionTestInput(types.T_varchar.ToType(),
+						[]string{"abc", "", "123tail", "42", "ignored"}, []bool{false, false, false, false, true}),
 					NewFunctionTestInput(tc.target, emptyCastTargetValues(tc.target), nil),
-				}, NewFunctionTestResult(tc.target, false, tc.want, []bool{false, false, false, false, true}), NewExplicitCast)
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				)
 				require.Len(t, sink.warnings, 3)
 				require.Equal(t, []numericWarning{
 					{1292, "Truncated incorrect INTEGER value: 'abc'"},
@@ -363,9 +362,7 @@ func TestExplicitCastStringIntegerOverflow(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc, test.inputs, test.expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, test.expect, test.inputs...)
 		})
 	}
 }
@@ -399,9 +396,7 @@ func TestExplicitCastStringIntegerPrefix(t *testing.T) {
 				NewFunctionTestInput(test.target, test.zero, nil),
 			}
 			expect := NewFunctionTestResult(test.target, false, test.expect, nil)
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 	}
 
@@ -418,9 +413,7 @@ func TestExplicitCastStringFloatPrefix(t *testing.T) {
 		NewFunctionTestInput(types.T_float64.ToType(), []float64{}, nil),
 	}
 	expect := NewFunctionTestResult(types.T_float64.ToType(), false, []float64{-1.5, 12}, nil)
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 type numericWarning struct {
@@ -430,6 +423,7 @@ type numericWarning struct {
 
 type numericWarningSession struct {
 	warnings []numericWarning
+	notes    []numericWarning
 }
 
 func (*numericWarningSession) GetTempTable(string, string) (string, bool) { return "", false }
@@ -439,6 +433,10 @@ func (*numericWarningSession) RemoveTempTableByRealName(string)           {}
 func (*numericWarningSession) GetSqlModeNoAutoValueOnZero() (bool, bool)  { return false, false }
 func (s *numericWarningSession) AppendWarningDiagnostic(code uint16, msg string) {
 	s.warnings = append(s.warnings, numericWarning{code: code, msg: msg})
+}
+
+func (s *numericWarningSession) AppendNoteDiagnostic(code uint16, msg string) {
+	s.notes = append(s.notes, numericWarning{code: code, msg: msg})
 }
 
 func TestNumericStringPrefixWarning(t *testing.T) {
@@ -464,15 +462,11 @@ func TestImplicitStringToIntegerUsesIntegerPrefixDiagnostics(t *testing.T) {
 	session := &numericWarningSession{}
 	proc.Session = session
 	inputs := []string{"2tail", "2.9", "2e1", "abc", ""}
-	testCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), inputs, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-		},
+	checkFunction(t, proc, NewComparisonCast,
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2, 2, 2, 0, 0}, nil),
-		NewComparisonCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+		NewFunctionTestInput(types.T_varchar.ToType(), inputs, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+	)
 
 	require.Len(t, session.warnings, 4)
 	for _, warning := range session.warnings {
@@ -498,18 +492,14 @@ func TestImplicitStringToIntegerNegativeRangeDiagnostics(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	session := &numericWarningSession{}
 	proc.Session = session
-	testCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{
+	checkFunction(t, proc, NewComparisonCast,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{math.MinInt64, math.MinInt64}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{
 				"-9223372036854775808", "-9223372036854775809",
 			}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false,
-			[]int64{math.MinInt64, math.MinInt64}, nil),
-		NewComparisonCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
+	)
 	require.Len(t, session.warnings, 1)
 	require.Equal(t, moerr.ER_TRUNCATED_WRONG_VALUE, session.warnings[0].code)
 	require.Contains(t, session.warnings[0].msg, "INTEGER")
@@ -524,9 +514,7 @@ func TestExplicitCastFloatToUnsigned(t *testing.T) {
 	}
 	expect := NewFunctionTestResult(types.T_uint64.ToType(), false,
 		[]uint64{math.MaxUint64, 0, 1, 2, 0}, []bool{false, false, false, false, true})
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 func TestExplicitCastFloatToSigned(t *testing.T) {
@@ -538,9 +526,7 @@ func TestExplicitCastFloatToSigned(t *testing.T) {
 	}
 	expect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-1, 0, 1, 2, 0},
 		[]bool{false, false, false, false, true})
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 func TestExplicitCastFloatRoundingToEven(t *testing.T) {
@@ -558,17 +544,13 @@ func TestExplicitCastFloatRoundingToEven(t *testing.T) {
 		t.Run(source.name+" to signed", func(t *testing.T) {
 			inputs := []FunctionTestInput{source.input, NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}
 			expect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 2, 2, 0, -2, -2}, nil)
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 		t.Run(source.name+" to unsigned", func(t *testing.T) {
 			inputs := []FunctionTestInput{source.input, NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil)}
 			expect := NewFunctionTestResult(types.T_uint64.ToType(), false,
 				[]uint64{0, 2, 2, 0, math.MaxUint64 - 1, math.MaxUint64 - 1}, nil)
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 	}
 }
@@ -585,11 +567,7 @@ func TestExplicitCastPreparedNumericUsesSourceType(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			sink := &numericWarningSession{}
 			proc.WarningSink = sink
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{input, target},
-				NewFunctionTestResult(target.typ, false, want, nil), NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, NewFunctionTestResult(target.typ, false, want, nil), input, target)
 			if noWarnings {
 				require.Empty(t, sink.warnings)
 			}
@@ -642,9 +620,7 @@ func TestExplicitCastFloatOverflowErrors(t *testing.T) {
 				NewFunctionTestInput(test.target, test.zero, nil),
 			}
 			expect := NewFunctionTestResult(test.target, true, test.zero, []bool{false})
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 	}
 }
@@ -686,9 +662,7 @@ func TestExplicitCastDecimalsToUnsigned(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			expect := NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxUint64, 0}, []bool{false, true})
-			testCase := NewFunctionTestCase(proc, test.inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, test.inputs...)
 		})
 	}
 }
@@ -721,9 +695,7 @@ func TestExplicitCastDecimalsToSigned(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			expect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-1, 0}, []bool{false, true})
-			testCase := NewFunctionTestCase(proc, test.inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, test.inputs...)
 		})
 	}
 }
@@ -758,18 +730,14 @@ func TestExplicitCastDecimalRoundingToIntegers(t *testing.T) {
 			inputs := []FunctionTestInput{test.input, NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}
 			expect := NewFunctionTestResult(types.T_int64.ToType(), false,
 				[]int64{-3, -2, -2, -1, -1, 1, 1, 2, 2, 3, 0}, nulls)
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 		t.Run(test.name+" to unsigned", func(t *testing.T) {
 			inputs := []FunctionTestInput{test.input, NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil)}
 			expect := NewFunctionTestResult(types.T_uint64.ToType(), false,
 				[]uint64{math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64 - 1, math.MaxUint64,
 					math.MaxUint64, 1, 1, 2, 2, 3, 0}, nulls)
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 	}
 }
@@ -803,9 +771,7 @@ func TestExplicitCastDecimalRoundingAtSignedBoundaries(t *testing.T) {
 			inputs := []FunctionTestInput{test.input, NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)}
 			expect := NewFunctionTestResult(types.T_int64.ToType(), false,
 				[]int64{math.MaxInt64, math.MaxInt64, math.MinInt64, math.MinInt64}, nil)
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 	}
 }
@@ -832,9 +798,7 @@ func TestExplicitCastDecimalPositiveOverflowToSigned(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			expect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{math.MaxInt64}, nil)
-			testCase := NewFunctionTestCase(proc, test.inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, test.inputs...)
 		})
 	}
 }
@@ -847,9 +811,7 @@ func TestExplicitCastNegativeIntegerToUnsigned(t *testing.T) {
 	}
 	expect := NewFunctionTestResult(types.T_uint64.ToType(), false,
 		[]uint64{math.MaxUint64, 0, 1}, nil)
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 func TestExplicitCastUnsignedIntegerToSigned(t *testing.T) {
@@ -859,9 +821,7 @@ func TestExplicitCastUnsignedIntegerToSigned(t *testing.T) {
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
 	}
 	expect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-1, 0, 1}, nil)
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 func TestExplicitCastStringDecimalOverflow(t *testing.T) {
@@ -874,9 +834,7 @@ func TestExplicitCastStringDecimalOverflow(t *testing.T) {
 	}
 	expect := NewFunctionTestResult(target, false,
 		[]types.Decimal64{999999, types.Decimal64(999999).Minus(), types.Decimal64(999999).Minus(), 999999}, nil)
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 func TestExplicitCastStringDecimal128Overflow(t *testing.T) {
@@ -890,9 +848,7 @@ func TestExplicitCastStringDecimal128Overflow(t *testing.T) {
 		NewFunctionTestInput(target, []types.Decimal128{}, nil),
 	}
 	expect := NewFunctionTestResult(target, false, []types.Decimal128{max, max.Minus()}, nil)
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 func TestExplicitCastStringDecimal256Overflow(t *testing.T) {
@@ -906,9 +862,7 @@ func TestExplicitCastStringDecimal256Overflow(t *testing.T) {
 		NewFunctionTestInput(target, []types.Decimal256{}, nil),
 	}
 	expect := NewFunctionTestResult(target, false, []types.Decimal256{max, max.Minus()}, nil)
-	testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 }
 
 func TestExplicitCastStringDecimalRejectsNonFinite(t *testing.T) {
@@ -930,9 +884,7 @@ func TestExplicitCastStringDecimalRejectsNonFinite(t *testing.T) {
 					NewFunctionTestInput(test.target, test.zero, nil),
 				}
 				expect := NewFunctionTestResult(test.target, true, test.zero, nil)
-				testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-				succeed, info := testCase.RunAndFree()
-				require.True(t, succeed, info)
+				checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 			})
 		}
 	}
@@ -1015,9 +967,7 @@ func TestExplicitCastNumericDecimalOverflow(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc, test.inputs, test.expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, test.expect, test.inputs...)
 		})
 	}
 }
@@ -1044,9 +994,7 @@ func TestExplicitCastFloatToDecimalPreservesInRangeValues(t *testing.T) {
 				NewFunctionTestInput(test.target, []types.Decimal64{}, nil),
 			}
 			expect := NewFunctionTestResult(test.target, false, []types.Decimal64{test.want}, nil)
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewExplicitCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewExplicitCast, expect, inputs...)
 		})
 	}
 }
@@ -1067,17 +1015,11 @@ func TestExplicitCastFloat64ToDecimal128PreservesScaledIntegerPrecision(t *testi
 		[]types.Decimal128{base, base.Minus(), lower, higher, twoTo64, twoTo64.Minus(), {}},
 		[]bool{false, false, false, false, false, false, true},
 	)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), inputs, []bool{false, false, false, false, false, false, true}),
-			NewFunctionTestInput(target, []types.Decimal128{}, nil),
-		},
+	checkFunction(t, proc, NewExplicitCast,
 		expect,
-		NewExplicitCast,
+		NewFunctionTestInput(types.T_float64.ToType(), inputs, []bool{false, false, false, false, false, false, true}),
+		NewFunctionTestInput(target, []types.Decimal128{}, nil),
 	)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
 	require.Empty(t, sink.warnings)
 }
 
@@ -1152,17 +1094,11 @@ func TestExplicitCastFloat64ToDecimal128ClampsRoundedOverflow(t *testing.T) {
 	max := types.Decimal128{B0_63: 99999}
 	inputs := []float64{999.995, -999.995}
 	expect := NewFunctionTestResult(target, false, []types.Decimal128{max, max.Minus()}, nil)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), inputs, nil),
-			NewFunctionTestInput(target, []types.Decimal128{}, nil),
-		},
+	checkFunction(t, proc, NewExplicitCast,
 		expect,
-		NewExplicitCast,
+		NewFunctionTestInput(types.T_float64.ToType(), inputs, nil),
+		NewFunctionTestInput(target, []types.Decimal128{}, nil),
 	)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
 	require.Equal(t, []numericWarning{
 		{1264, "Out of range value for column 'decimal' at row 1"},
 		{1264, "Out of range value for column 'decimal' at row 2"},
@@ -1255,9 +1191,7 @@ func TestMatrixOneExtendedIntegerTargetsRemainStrict(t *testing.T) {
 				NewFunctionTestInput(test.target, test.zero, nil),
 			}
 			expect := NewFunctionTestResult(test.target, true, test.zero, []bool{false})
-			testCase := NewFunctionTestCase(proc, inputs, expect, NewCast)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewCast, expect, inputs...)
 		})
 	}
 }

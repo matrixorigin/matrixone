@@ -15,6 +15,7 @@
 package pubsub
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -23,44 +24,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
-
-type MockTxnExecutor struct {
-	mp *mpool.MPool
-}
-
-func (mock *MockTxnExecutor) Use(db string) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (mock *MockTxnExecutor) LockTable(table string) error {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (mock *MockTxnExecutor) Exec(sql string, options executor.StatementOption) (executor.Result, error) {
-	bat := batch.NewWithSize(5)
-	bat.Vecs[0] = testutil.MakeInt32Vector([]int32{1}, nil, mock.mp)
-	bat.Vecs[1] = testutil.MakeVarcharVector([]string{"Name"}, nil, mock.mp)
-	bat.Vecs[2] = testutil.MakeVarcharVector([]string{"Status"}, nil, mock.mp)
-	bat.Vecs[3] = testutil.MakeUint64Vector([]uint64{1}, nil, mock.mp)
-	bat.Vecs[4] = vector.NewConstNull(types.T_timestamp.ToType(), 1, mock.mp)
-	bat.SetRowCount(1)
-	return executor.Result{
-		Batches: []*batch.Batch{bat},
-		Mp:      mock.mp,
-	}, nil
-}
-
-func (MockTxnExecutor) Txn() client.TxnOperator {
-	//TODO implement me
-	panic("implement me")
-}
 
 func TestAddSingleQuotesJoin(t *testing.T) {
 	type args struct {
@@ -348,15 +314,33 @@ func TestJoinAccountIds(t *testing.T) {
 }
 
 func TestGetAccounts(t *testing.T) {
-	mock := &MockTxnExecutor{
-		mp: mpool.MustNewZeroNoFixed(),
-	}
-	defer mpool.DeleteMPool(mock.mp)
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	txn := executor.NewMemTxnExecutor(func(string) (executor.Result, error) {
+		bat := batch.NewWithTypes([]types.Type{
+			types.T_int32.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(),
+			types.T_uint64.ToType(), types.T_timestamp.ToType(),
+		}, mp)
+		if err := errors.Join(
+			vector.AppendFixed(bat.Vecs[0], int32(1), false, mp),
+			vector.AppendBytes(bat.Vecs[1], []byte("Name"), false, mp),
+			vector.AppendBytes(bat.Vecs[2], []byte("Status"), false, mp),
+			vector.AppendFixed(bat.Vecs[3], uint64(7), false, mp),
+			vector.AppendFixed(bat.Vecs[4], types.Timestamp(0), true, mp),
+		); err != nil {
+			bat.Clean(mp)
+			return executor.Result{}, err
+		}
+		bat.SetRowCount(1)
+		return executor.Result{Batches: []*batch.Batch{bat}, Mp: mp}, nil
+	}, nil)
 
-	nameInfoMap, idInfoMap, err := GetAccounts(mock)
-	assert.NoError(t, err)
-	assert.Equal(t, 1, len(nameInfoMap))
-	assert.Equal(t, 1, len(idInfoMap))
+	byName, byID, err := GetAccounts(txn)
+	require.NoError(t, err)
+	want := &AccountInfo{Id: 1, Name: "Name", Status: "Status", Version: 7}
+	require.Equal(t, map[string]*AccountInfo{"Name": want}, byName)
+	require.Equal(t, map[int32]*AccountInfo{1: want}, byID)
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestMembershipListEdgeCases(t *testing.T) {

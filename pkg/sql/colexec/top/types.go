@@ -72,6 +72,7 @@ type container struct {
 	poses      []int32            // the input column of each ORDER BY key
 	batPoses   []int32            // the column of bat of each ORDER BY key
 	cmps       vector.SQLCompares // the order of each ORDER BY key
+	cmpsStart  int                // leading keys proven equal for every compared row
 
 	// The ORDER BY columns of the batch being processed and of bat.
 	inputKeys, retainedKeys []vector.SQLColumn
@@ -464,6 +465,7 @@ func (ctr *container) reset(proc *process.Process) {
 	ctr.batPoses = nil
 	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
+	ctr.cmpsStart = 0
 	ctr.limit = 0
 	if ctr.limitExecutor != nil {
 		if ctr.allocationAccount != nil {
@@ -519,6 +521,7 @@ func (ctr *container) free(proc *process.Process) {
 	ctr.batPoses = nil
 	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
+	ctr.cmpsStart = 0
 	ctr.budget = nil
 	_ = ctr.releaseRecoveryCapacity()
 	// Views of the deleted pool are rebuilt on the next pool.
@@ -582,17 +585,20 @@ func appendKeys(keys []vector.SQLColumn, bat *batch.Batch, poses []int32) []vect
 
 // compareRetained orders two retained rows by the ORDER BY keys.
 func (ctr *container) compareRetained(i, j int64) int {
-	return ctr.cmps.Compare(ctr.retainedKeys, i, ctr.retainedKeys, j)
+	start := ctr.cmpsStart
+	return ctr.cmps[start:].Compare(ctr.retainedKeys[start:], i, ctr.retainedKeys[start:], j)
 }
 
 // compareInput orders an input row against a retained one.
 func (ctr *container) compareInput(row, retained int64) int {
-	return ctr.cmps.Compare(ctr.inputKeys, row, ctr.retainedKeys, retained)
+	start := ctr.cmpsStart
+	return ctr.cmps[start:].Compare(ctr.inputKeys[start:], row, ctr.retainedKeys[start:], retained)
 }
 
 // compareInputRows orders two input rows.
 func (ctr *container) compareInputRows(i, j int64) int {
-	return ctr.cmps.Compare(ctr.inputKeys, i, ctr.inputKeys, j)
+	start := ctr.cmpsStart
+	return ctr.cmps[start:].Compare(ctr.inputKeys[start:], i, ctr.inputKeys[start:], j)
 }
 
 func (ctr *container) Len() int {

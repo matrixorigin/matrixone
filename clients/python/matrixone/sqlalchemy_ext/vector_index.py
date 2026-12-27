@@ -23,6 +23,8 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
 from sqlalchemy.sql.ddl import CreateIndex as SQLAlchemyCreateIndex
 
+from .._sql_literals import integer_or_none
+
 
 def _exec_sql_safe(connection, sql: str):
     """
@@ -65,19 +67,11 @@ class _PositiveIndexOption:
         return self if instance is None else instance.__dict__[self.name]
 
     def __set__(self, instance, value):
-        import operator
-        from numpy import bool_
-
         if value is None:
             instance.__dict__[self.name] = None
             return
-        if isinstance(value, (bool, bool_)):
-            raise ValueError(self.name + ' must be a positive signed 64-bit integer')
-        try:
-            number = operator.index(value)
-        except TypeError:
-            raise ValueError(self.name + ' must be a positive signed 64-bit integer') from None
-        if not 1 <= number <= 2**63 - 1:
+        number = integer_or_none(value)
+        if number is None or not 1 <= number <= 2**63 - 1:
             raise ValueError(self.name + ' must be a positive signed 64-bit integer')
         instance.__dict__[self.name] = number
 

@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"go.uber.org/zap"
 )
@@ -188,7 +189,24 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 		propDef = &PropertiesDef{Properties: make([]Property, 0)}
 		exeDefs = append(exeDefs, propDef)
 	}
+	var nextColSeqnum uint32
+	if features.IsSchemaEvolved(tableDef.FeatureFlag) {
+		var nonRowIDCols uint32
+		for _, col := range tableDef.Cols {
+			if col.Name == "__mo_rowid" || col.Seqnum == uint32(objectio.SEQNUM_ROWID) {
+				continue
+			}
+			nonRowIDCols++
+			if col.Seqnum+1 > nextColSeqnum {
+				nextColSeqnum = col.Seqnum + 1
+			}
+		}
+		if nonRowIDCols > nextColSeqnum {
+			nextColSeqnum = nonRowIDCols
+		}
+	}
 	extra := &api.SchemaExtra{
+		NextColSeqnum:          nextColSeqnum,
 		FeatureFlag:            tableDef.FeatureFlag,
 		AutoIncrOffset:         tableDef.AutoIncrOffset,
 		AutoIncrEpoch:          tableDef.AutoIncrEpoch,

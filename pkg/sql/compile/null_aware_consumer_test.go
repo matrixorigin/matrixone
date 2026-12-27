@@ -18,8 +18,11 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dependent"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,7 +46,7 @@ func naQuery(equality bool, parents ...*plan.Node) (*plan.Query, *plan.Node) {
 	return &plan.Query{Nodes: nodes, Steps: []int32{0}}, join
 }
 
-func TestNullAwareKeptOnlyUnderFullConsumer(t *testing.T) {
+func TestNullAwareUnprovenProbeNeedsFullConsumer(t *testing.T) {
 	limit := &plan.Expr{}
 	project := func(l *plan.Expr) *plan.Node { return &plan.Node{NodeType: plan.Node_PROJECT, Limit: l} }
 	for _, tc := range []struct {
@@ -60,17 +63,19 @@ func TestNullAwareKeptOnlyUnderFullConsumer(t *testing.T) {
 		{"window", true, []*plan.Node{project(nil), {NodeType: plan.Node_WINDOW}}, false},
 		{"sample", true, []*plan.Node{project(nil), {NodeType: plan.Node_SAMPLE}}, false},
 		{"write", true, []*plan.Node{{NodeType: plan.Node_MULTI_UPDATE}, {NodeType: plan.Node_PRE_INSERT}, project(nil)}, true},
+		{"write through lock", true, []*plan.Node{{NodeType: plan.Node_MULTI_UPDATE}, {NodeType: plan.Node_LOCK_OP}, {NodeType: plan.Node_PRE_INSERT}, project(nil)}, true},
+		{"limited write keeps early-stop path through lock", true, []*plan.Node{{NodeType: plan.Node_MULTI_UPDATE}, {NodeType: plan.Node_LOCK_OP}, {NodeType: plan.Node_PRE_INSERT}, project(limit)}, false},
 		{"all under a limit keeps #35958's facts", false, []*plan.Node{project(limit)}, true},
 		{"all under a window keeps #35958's facts", false, []*plan.Node{project(nil), {NodeType: plan.Node_WINDOW}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			qry, join := naQuery(tc.equality, tc.parents...)
 			c := &Compile{}
-			restore := c.clearNullAwareWithoutFullConsumer(qry)
-			require.Equal(t, tc.keeps, join.NullAwareOuter && join.NullAwareList)
-			require.NotNil(t, restore)
-			restore()
-			require.True(t, join.NullAwareOuter && join.NullAwareList, "the plan is restored")
+			c.planNullAwareConsumers(qry)
+			physical := c.physicalAntiJoin(join)
+			require.Equal(t, tc.keeps, physical.NullAwareOuter)
+			require.Equal(t, tc.keeps, physical.NullAwareList)
+			require.True(t, join.NullAwareOuter && join.NullAwareList, "logical join was changed")
 		})
 	}
 }
@@ -99,9 +104,9 @@ func TestNullAwareUnderJoins(t *testing.T) {
 				tc.join.Children = []int32{1, 3}
 			}
 			c := &Compile{}
-			restore := c.clearNullAwareWithoutFullConsumer(qry)
-			require.Equal(t, tc.keeps, anti.NullAwareOuter)
-			restore()
+			c.planNullAwareConsumers(qry)
+			require.Equal(t, tc.keeps, c.physicalAntiJoin(anti).NullAwareOuter)
+			require.True(t, anti.NullAwareOuter)
 		})
 	}
 }
@@ -127,12 +132,165 @@ func TestNullAwareSessionLimitOfPreparedCompile(t *testing.T) {
 			proc.Base.SessionInfo.ApplySQLSelectLimit = true
 			proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return tc.limit, nil })
 			c := &Compile{isPrepare: true, proc: proc}
-			restore := c.clearNullAwareWithoutFullConsumer(qry)
-			require.Equal(t, tc.keeps, join.NullAwareOuter && join.NullAwareList)
+			c.planNullAwareConsumers(qry)
+			physical := c.physicalAntiJoin(join)
+			require.Equal(t, tc.keeps, physical.NullAwareOuter)
+			require.Equal(t, tc.keeps, physical.NullAwareList)
+			require.True(t, join.NullAwareOuter && join.NullAwareList, "logical join was changed")
 			sensitive, limited := c.NullAwareSessionLimit()
 			require.Equal(t, tc.sensitive, sensitive)
 			require.Equal(t, tc.limited, limited)
-			restore()
 		})
 	}
+}
+
+// The list may produce a NULL despite a declared NOT NULL type, as with
+// MAX over zero rows. Its input is already drained by the hash build.
+func scanAntiQuery() (*plan.Query, *plan.Node, *plan.Node) {
+	q, join := naQuery(true, &plan.Node{NodeType: plan.Node_PROJECT})
+	q.StmtType = plan.Query_SELECT
+	join.OnList = newShuffleJoinTestNode(1).OnList
+	join.Children = []int32{2, 3}
+	key := join.OnList[0].GetF().Args[0]
+	scan := &plan.Node{
+		NodeType:    plan.Node_TABLE_SCAN,
+		ProjectList: []*plan.Expr{key},
+		TableDef:    &plan.TableDef{Cols: []*plan.ColDef{{Typ: key.Typ}}},
+	}
+	list := &plan.Node{NodeType: plan.Node_AGG, ProjectList: []*plan.Expr{key}}
+	q.Nodes = append(q.Nodes, scan, list)
+	return q, join, scan
+}
+
+func TestNullAwareLimitedProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(q *plan.Query, join, scan *plan.Node)
+		keep   bool
+	}{
+		{"direct scan", nil, true},
+		{"commuted key", func(_ *plan.Query, j, _ *plan.Node) {
+			args := j.OnList[0].GetF().Args
+			args[0], args[1] = args[1], args[0]
+		}, true},
+		{"unary probe", func(q *plan.Query, j, s *plan.Node) {
+			q.Nodes = append(q.Nodes, &plan.Node{NodeType: plan.Node_FILTER, Children: []int32{2}, ProjectList: s.ProjectList})
+			j.Children[0] = 4
+		}, true},
+		{"right anti has its own distribution rules", func(_ *plan.Query, j, _ *plan.Node) {
+			j.IsRightJoin = true
+		}, true},
+		{"recursive input", func(_ *plan.Query, _, s *plan.Node) { s.NodeType = plan.Node_RECURSIVE_SCAN }, false},
+		{"multi step", func(q *plan.Query, _, _ *plan.Node) { q.Steps = []int32{3, 0} }, false},
+		{"correlation", func(q *plan.Query, _, _ *plan.Node) { q.Correlation = &plan.CorrelationSpec{} }, false},
+		{"limited lock", func(q *plan.Query, _, _ *plan.Node) { q.Nodes[0].NodeType = plan.Node_LOCK_OP }, false},
+		{"write", func(q *plan.Query, _, _ *plan.Node) { q.StmtType = plan.Query_UPDATE }, false},
+		{"scan barrier", func(_ *plan.Query, _, s *plan.Node) { s.FilterIsBarrier = true }, false},
+		{"runtime filter", func(_ *plan.Query, _, s *plan.Node) { s.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{Tag: 1}} }, false},
+		{"unbound key", func(_ *plan.Query, j, _ *plan.Node) {
+			j.OnList[0].GetF().Args[1].GetCol().ColPos = 1
+		}, false},
+		{"fallible key", func(_ *plan.Query, j, _ *plan.Node) {
+			j.OnList[0].GetF().Args[0] = &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: "*"}}}}
+		}, false},
+		{"variable predicate", func(_ *plan.Query, _, s *plan.Node) {
+			s.FilterList = []*plan.Expr{{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "x"}}}}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, join, scan := scanAntiQuery()
+			q.Nodes[0].Limit = &plan.Expr{}
+			if tc.change != nil {
+				tc.change(q, join, scan)
+			}
+			c := &Compile{}
+			c.planNullAwareConsumers(q)
+			op := c.physicalAntiJoin(join)
+			require.Equal(t, tc.keep, op.NullAwareOuter)
+			require.Equal(t, tc.keep, op.NullAwareList)
+			require.True(t, join.NullAwareOuter && join.NullAwareList)
+		})
+	}
+}
+
+func TestNullAwarePreparedConsumerIsolation(t *testing.T) {
+	q, join, scan := scanAntiQuery()
+	q.ApplySqlSelectLimit = true
+	prepare := func(limit uint64, calls *int) *Compile {
+		proc := testutil.NewProcess(t)
+		proc.Base.SessionInfo.ApplySQLSelectLimit = true
+		proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
+			*calls += 1
+			return limit, nil
+		})
+		return &Compile{isPrepare: true, proc: proc}
+	}
+	var calls int
+	finite := prepare(1, &calls)
+	unlimited := prepare(^uint64(0), &calls)
+	join.NullAwareOuter = false
+	finite.planNullAwareConsumers(q)
+	require.Same(t, join, finite.physicalAntiJoin(join))
+	sensitive, _ := finite.NullAwareSessionLimit()
+	require.False(t, sensitive)
+	require.Zero(t, calls, "both session limits use the same operators")
+
+	scan.FilterIsBarrier = true
+	finite.planNullAwareConsumers(q)
+	unlimited.planNullAwareConsumers(q)
+	require.Equal(t, 2, calls)
+	require.False(t, finite.physicalAntiJoin(join).NullAwareList)
+	require.True(t, unlimited.physicalAntiJoin(join).NullAwareList)
+	require.False(t, join.NullAwareOuter)
+	require.True(t, join.NullAwareList)
+	finite.planNullAwareConsumers(nil)
+	require.Same(t, join, finite.physicalAntiJoin(join), "do not carry a fallback into the next compile")
+	sensitive, _ = finite.NullAwareSessionLimit()
+	require.False(t, sensitive)
+}
+
+func TestNullAwareShuffleChoiceIsLocalToLayout(t *testing.T) {
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{{Addr: "cn1:6001", Mcpu: 2}})
+	node := newShuffleJoinTestNode(2)
+	node.JoinType, node.IsRightJoin, node.NullAwareList = plan.Node_ANTI, true, true
+	for _, reuse := range []bool{true, false} {
+		var probes []*Scope
+		if reuse {
+			probes = []*Scope{newShuffleJoinTestScope(t, c.cnList[0], 1), newShuffleJoinTestScope(t, c.cnList[0], 1)}
+		} else {
+			probes = []*Scope{newShuffleJoinTestScope(t, c.cnList[0], 2)}
+		}
+		build := newShuffleJoinTestScope(t, c.cnList[0], 2)
+		scopes, physical := c.newShuffleJoinScopeListAtSides(probes, []*Scope{build}, node, c.cnList, false, true)
+		t.Cleanup(func() { ReleaseScopes(scopes) })
+		require.Len(t, scopes, 2)
+		require.Equal(t, !reuse, physical.NullAwareList)
+		require.True(t, node.NullAwareList)
+	}
+}
+
+func TestNullAwareDependentFactoryRetainsConsumerChoice(t *testing.T) {
+	q, join, scan := scanAntiQuery()
+	q.Correlation = &plan.CorrelationSpec{}
+	q.Nodes[0].Limit = &plan.Expr{}
+	c := NewMockCompile(t)
+	c.planNullAwareConsumers(q)
+	factory, _, err := c.compileDependentKernel(join, []*plan.Node{scan, q.Nodes[3]})
+	require.NoError(t, err)
+	c.planNullAwareConsumers(nil)
+	op, err := factory(c.proc, []*dependent.DemandInput{{}, {}})
+	require.NoError(t, err)
+	root := op.(*dependent.JoinKernel)
+	defer func() {
+		root.Free(c.proc, false, nil)
+		root.Join.Free(c.proc, false, nil)
+		root.Build.Free(c.proc, false, nil)
+		root.Join.Release()
+		root.Build.Release()
+	}()
+	hash := root.Join.(*hashjoin.HashJoin)
+	require.False(t, hash.NullAwareList)
+	require.False(t, hash.NullAwareOuter)
+	require.False(t, root.Build.TrackNullKeys)
+	require.True(t, join.NullAwareList && join.NullAwareOuter)
 }

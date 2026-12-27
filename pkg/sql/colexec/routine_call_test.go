@@ -267,10 +267,7 @@ func TestCoalesceKeepsSelectionInBatchRowDomain(t *testing.T) {
 	runtime := &routineCallCaptureRuntime{}
 	proc.Base.UdfService = runtime
 	column := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_int64)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: pos}},
-		}
+		return planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, pos, "")
 	}
 	first := bindTestFunction(t, proc, "+", column(0), makePlan2Int64ConstExprWithType(1))
 	call := testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler)
@@ -343,10 +340,7 @@ func TestNewExpressionExecutorDispatchesTypedRoutineCall(t *testing.T) {
 	expression := &planpb.Expr{
 		Typ: call.ReturnType,
 		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Args: []*planpb.Expr{{
-				Typ:  *call.ArgumentTypes[0],
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-			}},
+			Args:        []*planpb.Expr{planpb.NewColExpr(*call.ArgumentTypes[0], 0, 0, "")},
 			RoutineCall: call,
 		}},
 	}

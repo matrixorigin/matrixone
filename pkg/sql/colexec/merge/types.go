@@ -48,6 +48,7 @@ type Merge struct {
 
 	MaterializedSource   *materialized.Source
 	MaterializedReaderID int
+	ConsumerRetire       func()
 	vm.OperatorBase
 }
 
@@ -131,6 +132,9 @@ func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error)
 	}
 	if merge.ctr.receiver == nil {
 		_ = merge.Prepare(proc)
+	}
+	if merge.SinkScan && merge.ConsumerRetire != nil {
+		merge.ConsumerRetire()
 	}
 	if !merge.waitEnd(proc, pipelineFailed) {
 		state := merge.ctr.receiver.State()

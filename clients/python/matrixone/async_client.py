@@ -468,6 +468,7 @@ class AsyncClient(BaseMatrixOneClient):
             if self._analytics is not None:
                 self._analytics._workers.set_open(False)
             engine, self._engine = self._engine, None
+            self._login_info = None
             if engine is not None:
                 try:
                     await engine.dispose()
@@ -695,6 +696,7 @@ class AsyncClient(BaseMatrixOneClient):
 
         assert_not_in_hook(self)
         self._reset_compatibility()
+        self._login_info = None
         import asyncio
         import inspect
 
@@ -727,6 +729,7 @@ class AsyncClient(BaseMatrixOneClient):
         if self._analytics is not None:
             self._analytics._workers.set_open(False)
         self._reset_compatibility()
+        self._login_info = None
         if self._engine:
             try:
                 # Try to close the connection pool synchronously

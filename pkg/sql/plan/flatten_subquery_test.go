@@ -294,10 +294,7 @@ func TestPushdownScalarAggregateKeysRejectsMalformedShapes(t *testing.T) {
 		{name: "predicate is not a function", pred: makePlan2BoolConstExprWithType(true)},
 		{
 			name: "istrue with non-function argument",
-			pred: &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "istrue"},
-				Args: []*plan.Expr{makePlan2BoolConstExprWithType(true)},
-			}}},
+			pred: plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "istrue"}, []*plan.Expr{makePlan2BoolConstExprWithType(true)}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -510,15 +507,12 @@ func TestOnlyRootCorrelatedExistenceLimitIsRemoved(t *testing.T) {
 			},
 		}
 		builder.ctxByNode = []*BindContext{nil, nil}
-		predicate := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				innerKey,
-				{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Corr{
-					Corr: &plan.CorrColRef{RelPos: outerTag, ColPos: 0, Depth: 1},
-				}},
-			},
-		}}}
+		predicate := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+			innerKey,
+			{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Corr{
+				Corr: &plan.CorrColRef{RelPos: outerTag, ColPos: 0, Depth: 1},
+			}},
+		})
 		return builder, &BindContext{}, []*plan.Expr{predicate}
 	}
 
@@ -559,10 +553,7 @@ func TestCorrelatedPaginationValidatesUnsafeBoundaries(t *testing.T) {
 		}
 	}
 	equalityPredicate := func(inner, outer *plan.Expr) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{inner, outer},
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{inner, outer})
 	}
 
 	tests := []struct {
@@ -718,10 +709,7 @@ func TestCorrelatedPaginationRootAndDeepScalarBoundaries(t *testing.T) {
 		}
 	}
 	equality := func(inner, outer *plan.Expr) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{inner, outer},
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{inner, outer})
 	}
 
 	t.Run("existential root rejects malformed sort", func(t *testing.T) {
@@ -807,10 +795,7 @@ func TestCorrelatedPaginationPartitionKeyHelpers(t *testing.T) {
 		Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: outerTag, ColPos: 0, Depth: 1}},
 	}
 	equality := func(name string, left, right *plan.Expr) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name},
-			Args: []*plan.Expr{left, right},
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: name}, []*plan.Expr{left, right})
 	}
 
 	keys, ok := correlatedPaginationPartitionKeys([]*plan.Expr{equality("=", corr, inner)})
@@ -2193,13 +2178,7 @@ func TestPrepareCorrelatedScalarAggregatePostJoinProjection(t *testing.T) {
 			Depth:  1,
 		}},
 	})
-	projection := &plan.Expr{
-		Typ: aggregateType(types.T_int64),
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "case"},
-			Args: projectionArgs,
-		}},
-	}
+	projection := plan.NewFunctionExpr(aggregateType(types.T_int64), &plan.ObjectRef{ObjName: "case"}, projectionArgs)
 	correlationKey := GetColExpr(plan.Type{Id: int32(types.T_int32)}, groupTag, 0)
 
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
@@ -2944,18 +2923,7 @@ func TestGenerateRowComparisonRejectsEmptyTuple(t *testing.T) {
 }
 
 func newRowComparisonTestColumn(relPos, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-			},
-		},
-	}
+	return GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, relPos, colPos)
 }
 
 func hasJoinType(query *plan.Query, joinType plan.Node_JoinType) bool {
@@ -3007,27 +2975,14 @@ func reachablePlanHasNode(query *plan.Query, match func(*plan.Node) bool) bool {
 }
 
 func newFlattenSubqueryTestColExpr(tag int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: tag,
-			},
-		},
-	}
+	return GetColExpr(plan.Type{}, tag, 0)
 }
 
 func newTransparentDerivedEquality(corr *plan.CorrColRef, localTag int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "="},
-				Args: []*plan.Expr{
-					{Expr: &plan.Expr_Corr{Corr: corr}},
-					newFlattenSubqueryTestColExpr(localTag),
-				},
-			},
-		},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		{Expr: &plan.Expr_Corr{Corr: corr}},
+		newFlattenSubqueryTestColExpr(localTag),
+	})
 }
 
 func TestPullupPreservesFoldableScalars(t *testing.T) {

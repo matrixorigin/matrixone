@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -206,8 +207,8 @@ func TestAuditMergeCTERecursiveErrorThenRetryDoesNotEmitStaleBatch(t *testing.T)
 	arg.AppendChild(colexec.NewMockOperator())
 	arg.AppendChild(&failAfterBatchesOperator{
 		MockOperator: colexec.NewMockOperator().WithBatchs([]*batch.Batch{
-			colexec.MakeMockBatchs(proc.Mp()),
-			colexec.MakeMockBatchs(proc.Mp()),
+			testbatch.Mixed(proc.Mp()),
+			testbatch.Mixed(proc.Mp()),
 		}),
 		failAfter: 2,
 		err:       firstErr,
@@ -227,7 +228,7 @@ func TestAuditMergeCTERecursiveErrorThenRetryDoesNotEmitStaleBatch(t *testing.T)
 	require.Nil(t, arg.ctr.bats)
 	require.Nil(t, arg.ctr.buf)
 	freeMergeCTEChildren(arg, proc, true)
-	retryLast := colexec.MakeMockBatchs(proc.Mp())
+	retryLast := testbatch.Mixed(proc.Mp())
 	retryLast.SetLast()
 	arg.AppendChild(colexec.NewMockOperator())
 	arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{retryLast}))
@@ -278,7 +279,7 @@ func TestMergeCTEResetReusesChangedBatchLayout(t *testing.T) {
 
 	arg.Reset(proc, false, nil)
 	freeMergeCTEChildren(arg, proc, false)
-	initial := colexec.MakeMockBatchs(proc.Mp())
+	initial := testbatch.Mixed(proc.Mp())
 	arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{initial}))
 	arg.AppendChild(colexec.NewMockOperator())
 	require.NoError(t, arg.Prepare(proc))
@@ -775,7 +776,7 @@ func freeMergeCTEChildren(arg *MergeCTE, proc *process.Process, pipelineFailed b
 
 func resetChildren(arg *MergeCTE, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)

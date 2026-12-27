@@ -539,8 +539,7 @@ func TestCaptureRewritePolicyReloadsAfterInFlightInvalidation(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] =
 		newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 	ruleSQL := getSqlForRoleRulesOfRoleIDs([]int64{10})
@@ -644,10 +643,7 @@ func TestLoadRuleCacheIncludesSecondaryRoles(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ses := newSes(&privilege{}, ctrl)
@@ -705,10 +701,7 @@ func TestRewritePolicyReturnsParseErrorForConflictingRules(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ses := newSes(&privilege{}, ctrl)
@@ -741,9 +734,7 @@ func TestCaptureRewritePolicyValidatesExistingPreparedHandlesOnReload(t *testing
 	for _, mandatory := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mandatory=%v", mandatory), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			bh := &backgroundExecTest{}
-			bh.init()
-			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+			bh, bhStub := stubBackgroundExec()
 			defer bhStub.Reset()
 			ses := newSes(&privilege{}, ctrl)
 			t.Cleanup(ses.Close)
@@ -778,10 +769,7 @@ func TestRewriteSQLPropagatesRuleCacheLoadError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ses := newSes(&privilege{}, ctrl)
@@ -1428,10 +1416,7 @@ func TestHandleAlterRoleAddRuleRejectsInvalidRuleSQLBeforeWriting(t *testing.T) 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ctx := context.Background()
@@ -1861,10 +1846,7 @@ func TestHandleAlterRoleAddRuleWritesValidRuleAndInvalidatesCache(t *testing.T) 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(0))
@@ -1920,8 +1902,7 @@ func TestHandleAlterRoleRuleCommitFailuresPreserveCache(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			writeErr := fmt.Errorf("%s rule write failed", action)
 			wantCommit := action != "insert failure"
 			if wantCommit {
@@ -1991,9 +1972,7 @@ func TestHandleAlterRoleDropRuleMatchesTargetInSessionCaseMode(t *testing.T) {
 			ctx := t.Context()
 			ses := newSes(&privilege{}, gomock.NewController(t))
 			ses.sesSysVars.Set("lower_case_table_names", tc.lower)
-			bh := &backgroundExecTest{}
-			bh.init()
-			stub := gostub.StubFunc(&NewBackgroundExec, bh)
+			bh, stub := stubBackgroundExec()
 			defer stub.Reset()
 			roleSQL, err := getSqlForRoleIdOfRole(ctx, "role10")
 			require.NoError(t, err)
@@ -2026,10 +2005,7 @@ func TestHandleAlterRoleAddRuleRejectsNonSelectRuleSQLBeforeWriting(t *testing.T
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ctx := context.Background()
@@ -2810,27 +2786,9 @@ func TestRewriteRuleMergeShapeForRule(t *testing.T) {
 }
 
 func newMrsForRewriteRules(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("rule_name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("rule")
-	col3.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows,
+		resultColumn("role_id", defines.MYSQL_TYPE_LONGLONG),
+		resultColumn("rule_name", defines.MYSQL_TYPE_VARCHAR),
+		resultColumn("rule", defines.MYSQL_TYPE_VARCHAR),
+	)
 }

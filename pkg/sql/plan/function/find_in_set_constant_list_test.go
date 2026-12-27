@@ -71,12 +71,11 @@ func TestFindInSetConstantListBuildsOnlyAfterExtraScanWork(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			probe := &findInSetProbeContext{Context: proc.Ctx}
 			proc.Ctx = probe
-			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, FindInSet,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, tc.nulls),
 				NewFunctionTestInput(text, tc.needles, tc.nulls),
 				NewFunctionTestConstInput(text, []string{list}, nil),
-			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, tc.nulls), FindInSet)
-			ok, info := caseData.RunAndFree()
-			require.True(t, ok, info)
+			)
 			// A long streaming scan and index construction each check context at
 			// the 1024th member; early hits and NULL rows do neither.
 			require.Equal(t, tc.checks, probe.checks)
@@ -152,12 +151,11 @@ func TestFindInSetShortConstantListAdmission(t *testing.T) {
 			if tc.binary {
 				text.Charset = types.CharsetLegacy
 			}
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, evaluate,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, want, tc.nulls),
 				NewFunctionTestInput(text, needles, tc.nulls),
 				NewFunctionTestConstInput(text, []string{tc.list}, nil),
-			}, NewFunctionTestResult(types.T_uint64.ToType(), false, want, tc.nulls), evaluate)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			)
 			if tc.indexed {
 				require.NotNil(t, state.indexed, "repeated useful short-list scans must construct the index")
 				require.Equal(t, uint64(511), state.indexed.exact[members[510]])
@@ -176,12 +174,11 @@ func TestFindInSetSmallMixedBatchDoesNotIndexLargeList(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	probe := &findInSetProbeContext{Context: proc.Ctx}
 	proc.Ctx = probe
-	test := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, FindInSet,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1025, 1}, nil),
 		NewFunctionTestInput(text, []string{"target", "a"}, nil),
 		NewFunctionTestConstInput(text, []string{list}, nil),
-	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1025, 1}, nil), FindInSet)
-	ok, info := test.RunAndFree()
-	require.True(t, ok, info)
+	)
 	require.Equal(t, 1, probe.checks, "must not scan the entire list to build an index")
 }
 
@@ -242,12 +239,11 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 			probe := &findInSetProbeContext{Context: proc.Ctx}
 			proc.Ctx = probe
 			list := strings.Repeat("x,", 1500) + "A,a"
-			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, FindInSet,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil),
 				NewFunctionTestInput(text, []string{"A", "a", "A", "a", "A", "a", "A", "a"}, nil),
 				NewFunctionTestConstInput(listType, []string{list}, nil),
-			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
-			ok, info := caseData.RunAndFree()
-			require.True(t, ok, info)
+			)
 			// Folded matches stop on A before the final member. A byte-wise
 			// hit on the terminal a learns the size without the size probe.
 			require.Equal(t, tc.checks, probe.checks, "completed hits avoid redundant size learning")
@@ -277,12 +273,11 @@ func TestFindInSetBoundaryHitDoesNotReadListTail(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			probe := &findInSetProbeContext{Context: proc.Ctx}
 			proc.Ctx = probe
-			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, FindInSet,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil),
 				NewFunctionTestInput(text, tc.needles, nil),
 				NewFunctionTestConstInput(text, []string{list}, nil),
-			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
-			ok, info := caseData.RunAndFree()
-			require.True(t, ok, info)
+			)
 			// Each row needs one checkpoint. Repeated prefix hits do not
 			// justify reading the untouched tail to price an index.
 			require.Equal(t, tc.checks, probe.checks)
@@ -315,12 +310,11 @@ func TestFindInSetMissLearnsThresholdWithoutRereadingList(t *testing.T) {
 		state = findInSetConstantListState{workThreshold: 1024}
 		return findInSetResultWithState(inputs, result, proc, length, func(v uint64) uint64 { return v }, &state)
 	}
-	caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, evaluate,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 2100, 2100, 2100}, nil),
 		NewFunctionTestInput(text, needles, nil),
 		NewFunctionTestConstInput(text, []string{list.String()}, nil),
-	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 2100, 2100, 2100}, nil), evaluate)
-	ok, info := caseData.RunAndFree()
-	require.True(t, ok, info)
+	)
 	// Two complete scans (four checkpoints), then enough current-row
 	// work to justify promotion (two), plus index construction (two).
 	require.Equal(t, 8, probe.checks)
@@ -389,17 +383,11 @@ func TestFindInSetConstantListIndex(t *testing.T) {
 			if test.constantNull {
 				listInput = NewFunctionTestConstInput(text, []string{""}, []bool{true})
 			}
-			caseData := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(text, test.needles, test.needleNulls),
-					listInput,
-				},
+			checkFunction(t, proc, FindInSet,
 				NewFunctionTestResult(types.T_uint64.ToType(), false, test.want, test.wantNulls),
-				FindInSet,
+				NewFunctionTestInput(text, test.needles, test.needleNulls),
+				listInput,
 			)
-			succeed, info := caseData.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -425,17 +413,11 @@ func TestFindInSetConstantListCollationPosition(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			caseData := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(text, test.needles, nil),
-					NewFunctionTestConstInput(test.listType, []string{test.list}, nil),
-				},
+			checkFunction(t, proc, FindInSet,
 				NewFunctionTestResult(types.T_uint64.ToType(), false, test.want, nil),
-				FindInSet,
+				NewFunctionTestInput(text, test.needles, nil),
+				NewFunctionTestConstInput(test.listType, []string{test.list}, nil),
 			)
-			succeed, info := caseData.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -443,17 +425,11 @@ func TestFindInSetConstantListCollationPosition(t *testing.T) {
 func TestFindInSetDynamicListAfterConstantIndex(t *testing.T) {
 	text := types.T_varchar.ToType()
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(text, []string{"a", "y", "z", ""}, nil),
-			NewFunctionTestInput(text, []string{"a,b", "x,y", "a,b", ""}, nil),
-		},
+	checkFunction(t, proc, FindInSet,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 2, 0, 0}, nil),
-		FindInSet,
+		NewFunctionTestInput(text, []string{"a", "y", "z", ""}, nil),
+		NewFunctionTestInput(text, []string{"a,b", "x,y", "a,b", ""}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestFindInSetCompletedHitLearnsThresholdWithoutRereading(t *testing.T) {
@@ -476,12 +452,11 @@ func TestFindInSetCompletedHitLearnsThresholdWithoutRereading(t *testing.T) {
 			probe := &findInSetProbeContext{Context: proc.Ctx}
 			proc.Ctx = probe
 			text := types.T_varchar.ToType()
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, FindInSet,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil),
 				NewFunctionTestInput(text, tc.needles, nil),
 				NewFunctionTestConstInput(text, []string{list}, nil),
-			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			)
 			// The only check is at member 1,024. A redundant size probe over
 			// the 1 MiB list adds checks at each 64 KiB chunk boundary.
 			require.Equal(t, 1, probe.checks, "a complete hit already knows the member count")

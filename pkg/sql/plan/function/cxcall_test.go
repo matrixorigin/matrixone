@@ -47,10 +47,8 @@ func bindOp(t *testing.T, name string, args []types.Type) boundOp {
 	if ov.newCallableOp != nil {
 		c := ov.newCallableOp()
 		op.exec, op.reset, op.free, op.retained, op.output = c.Eval, c.Reset, c.Free, c.RetainedBytes, c.Output
-	} else if ov.newOpWithFree != nil {
-		op.exec, op.reset, op.free, op.retained = ov.newOpWithFree()
 	} else {
-		op.exec = ov.newOp()
+		op.exec, op.reset, op.free, op.retained = ov.GetExecuteMethod()
 	}
 	return op
 }

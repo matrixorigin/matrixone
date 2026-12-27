@@ -170,13 +170,7 @@ func TestDetermineHashOnPKRequiresDirectColumnEquality(t *testing.T) {
 			rightKey := joinFn.Args[1]
 			rightKey.GetCol().RelPos = 0
 			if test.wrapRightKey {
-				joinFn.Args[1] = &plan.Expr{
-					Typ: rightKey.Typ,
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: getFunctionObjRef(0, "cast"),
-						Args: []*plan.Expr{rightKey},
-					}},
-				}
+				joinFn.Args[1] = plan.NewFunctionExpr(rightKey.Typ, getFunctionObjRef(0, "cast"), []*plan.Expr{rightKey})
 			}
 
 			determineHashOnPK(2, builder)
@@ -261,15 +255,11 @@ func buildHashOnPKTestBuilder(leftNotNullable bool, rightNotNullable bool) *Quer
 
 	leftExpr := GetColExpr(leftType, 1, 0)
 	rightExpr := GetColExpr(rightType, 2, 0)
-	eqExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-				Args: []*plan.Expr{leftExpr, rightExpr},
-			},
-		},
-	}
+	eqExpr := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool), NotNullable: true},
+		getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
+		[]*plan.Expr{leftExpr, rightExpr},
+	)
 
 	return &QueryBuilder{
 		qry: &plan.Query{
@@ -320,15 +310,7 @@ func TestRemapWindowClause(t *testing.T) {
 	}
 
 	t.Run("current window output maps to appended column", func(t *testing.T) {
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 1,
-				},
-			},
-		}
+		expr := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 7, 1)
 		b.nameByColRef[[2]int32{7, 1}] = "rank_in_product"
 
 		err := b.remapWindowClause(expr, 7, 1, 3, map[[2]int32][2]int32{}, nil)
@@ -339,15 +321,7 @@ func TestRemapWindowClause(t *testing.T) {
 	})
 
 	t.Run("previous window output remaps through child projection", func(t *testing.T) {
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_decimal128)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 0,
-				},
-			},
-		}
+		expr := GetColExpr(plan.Type{Id: int32(types.T_decimal128)}, 7, 0)
 		b.nameByColRef[[2]int32{7, 0}] = "product_total"
 
 		colMap := map[[2]int32][2]int32{
@@ -361,80 +335,24 @@ func TestRemapWindowClause(t *testing.T) {
 	})
 
 	t.Run("function expression remaps current and previous window outputs", func(t *testing.T) {
-		prevExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_decimal128)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 0,
-				},
-			},
-		}
-		currExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 1,
-				},
-			},
-		}
+		prevExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128)}, 7, 0)
+		currExpr := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 7, 1)
 		b.nameByColRef[[2]int32{7, 0}] = "product_total"
 		b.nameByColRef[[2]int32{7, 1}] = "rank_in_product"
 
-		filterExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: getFunctionObjRef(0, "and"),
-					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_bool)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: getFunctionObjRef(0, ">"),
-									Args: []*plan.Expr{
-										prevExpr,
-										{
-											Typ: plan.Type{Id: int32(types.T_decimal128)},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_Decimal128Val{
-														Decimal128Val: &plan.Decimal128{
-															A: 500,
-															B: 0,
-														},
-													},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-						{
-							Typ: plan.Type{Id: int32(types.T_bool)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: getFunctionObjRef(0, "="),
-									Args: []*plan.Expr{
-										currExpr,
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_I64Val{I64Val: 1},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
+		filterExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, getFunctionObjRef(0, "and"), []*plan.Expr{
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, getFunctionObjRef(0, ">"), []*plan.Expr{
+				prevExpr,
+				plan.NewLiteralExpr(
+					plan.Type{Id: int32(types.T_decimal128)},
+					&plan.Literal{Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{A: 500, B: 0}}},
+				),
+			}),
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, getFunctionObjRef(0, "="), []*plan.Expr{
+				currExpr,
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+			}),
+		})
 
 		colMap := map[[2]int32][2]int32{
 			{7, 0}: {0, 2},
@@ -450,16 +368,7 @@ func TestRemapWindowClause(t *testing.T) {
 	})
 
 	t.Run("missing remap still returns error", func(t *testing.T) {
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_timestamp)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 3,
-					ColPos: 3,
-					Name:   "test",
-				},
-			},
-		}
+		expr := plan.NewColExpr(plan.Type{Id: int32(types.T_timestamp)}, 3, 3, "test")
 
 		f := &Expr{
 			Expr: &plan.Expr_F{
@@ -567,11 +476,8 @@ func TestReplaceColumnsForExprTraversesEveryNestedExpressionContainer(t *testing
 		wantReplacements int
 	}{
 		{
-			name: "literal source",
-			expr: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 1},
-				Src:   oldCol(),
-			}}},
+			name:             "literal source",
+			expr:             plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}, Src: oldCol()}),
 			wantReplacements: 1,
 		},
 		{

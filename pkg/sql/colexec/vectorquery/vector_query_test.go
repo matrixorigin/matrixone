@@ -25,9 +25,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -52,7 +52,7 @@ func newFixture(t *testing.T, limit uint64) *fixture {
 	require.NoError(t, err)
 	op := NewArgument()
 	op.Source = materialized.NewSource(2)
-	op.LimitExpr = plan2.MakePlan2Uint64ConstExprWithType(limit)
+	op.LimitExpr = testexpr.Uint64(limit)
 	child := merge.NewArgument().WithPartial(0, 0)
 	op.AppendChild(child)
 	f := &fixture{op: op, child: child, proc: proc, account: account}

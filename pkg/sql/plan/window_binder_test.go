@@ -243,7 +243,10 @@ func TestWindowFrameOrderingDiagnostics(t *testing.T) {
 		{name: "unbounded end", frame: "rows between unbounded preceding and unbounded preceding", wantErr: "SQL parser error: Window '<unnamed window>': frame end cannot be UNBOUNDED PRECEDING."},
 		// Keep the ordering domain valid so this case reaches value validation.
 		{name: "negative interval", frame: "range between interval -1 day preceding and current row", orderBy: "cast('2026-01-01' as datetime)", wantErr: valueError},
+		{name: "rows fractional start", frame: "rows 3.14 preceding", wantErr: valueError},
+		{name: "rows fractional end", frame: "rows between current row and 3.4 following", wantErr: valueError},
 		{name: "valid rows", frame: "rows between 1 preceding and current row"},
+		{name: "valid zero rows", frame: "rows 0 preceding"},
 		{name: "valid range", frame: "range between current row and 1 following"},
 		{name: "same direction preceding", frame: "rows between 2 preceding and 3 preceding"},
 		{name: "same direction following", frame: "rows between 3 following and 2 following"},
@@ -330,6 +333,20 @@ func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
 		{
 			name: "constant positive expression",
 			sql:  "select nth_value(a, 1 + 1) over (order by a) from select_test.bind_select",
+		},
+		{
+			name: "positive user variable",
+			sql:  "select nth_value(a, @n) over (order by a) from select_test.bind_select",
+		},
+		{
+			name:    "null offset",
+			sql:     "select nth_value(a, null) over (order by a) from select_test.bind_select",
+			wantErr: true,
+		},
+		{
+			name:    "fractional offset",
+			sql:     "select nth_value(a, 2.5) over (order by a) from select_test.bind_select",
+			wantErr: true,
 		},
 		{
 			name: "warning-free speculative constant",
@@ -444,9 +461,8 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	}{
 		{name: "zero", value: int64(0)},
 		{name: "negative", value: int64(-1)},
-		{name: "null", value: nil},
 		{name: "float", value: float64(2.5)},
-		{name: "string", value: "2"},
+		{name: "SQL string", value: "2"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{test.value})
@@ -454,6 +470,18 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 			require.Equal(t, moerr.ER_WRONG_ARGUMENTS, err.(*moerr.Error).MySQLCode())
 		})
 	}
+
+	nullFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{nil})
+	require.NoError(t, err)
+	require.True(t, firstWindowSpec(t, nullFilled).WindowFunc.GetF().Args[1].GetLit().GetIsnull())
+
+	binaryStringFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{
+		ParamValue{Value: "2", IsBinaryProtocol: true},
+	})
+	require.NoError(t, err)
+	binaryStringOffset := firstWindowSpec(t, binaryStringFilled).WindowFunc.GetF().Args[1]
+	require.Equal(t, int32(types.T_int64), binaryStringOffset.Typ.Id)
+	require.Equal(t, int64(2), binaryStringOffset.GetLit().GetI64Val())
 
 	binaryFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{comStmtIntParam(2)})
 	require.NoError(t, err)
@@ -1892,13 +1920,7 @@ func TestBindWindowFuncExprValidationAndHelpers(t *testing.T) {
 	t.Run("bound window result in frame is rejected", func(t *testing.T) {
 		binder := testWindowValidationBinder()
 		binder.makeFrameValueFunc = func(tree.Expr, *planpb.Type) (*planpb.Expr, error) {
-			return &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_int64)},
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: 9,
-					ColPos: 0,
-				}},
-			}, nil
+			return GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 9, 0), nil
 		}
 		ctx := &BindContext{windowTag: 9, windowByAst: make(map[string]int32)}
 		ws := testRowsWindowSpec()
@@ -2250,21 +2272,13 @@ func TestContainsTagCoversWindowSubAndCorrBranches(t *testing.T) {
 	windowExpr := &planpb.Expr{
 		Expr: &planpb.Expr_W{
 			W: &planpb.WindowSpec{
-				WindowFunc: &planpb.Expr{
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{RelPos: 1},
-					},
-				},
+				WindowFunc: GetColExpr(planpb.Type{}, 1, 0),
 				PartitionBy: []*planpb.Expr{
 					{
 						Expr: &planpb.Expr_List{
 							List: &planpb.ExprList{
 								List: []*planpb.Expr{
-									{
-										Expr: &planpb.Expr_Col{
-											Col: &planpb.ColRef{RelPos: 2},
-										},
-									},
+									GetColExpr(planpb.Type{}, 2, 0),
 								},
 							},
 						},
@@ -2291,11 +2305,7 @@ func TestContainsTagCoversWindowSubAndCorrBranches(t *testing.T) {
 	require.True(t, containsTag(&planpb.Expr{
 		Expr: &planpb.Expr_Sub{
 			Sub: &planpb.SubqueryRef{
-				Child: &planpb.Expr{
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{RelPos: 4},
-					},
-				},
+				Child: GetColExpr(planpb.Type{}, 4, 0),
 			},
 		},
 	}, 4))

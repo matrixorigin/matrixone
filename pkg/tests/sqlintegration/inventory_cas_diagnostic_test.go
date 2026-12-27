@@ -199,7 +199,7 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 		var name, ddl string
 		require.NoError(t, db.QueryRowContext(ctx, "show create table "+table).Scan(&name, &ddl))
 		t.Logf("CAS_SCHEMA table=%s ddl=%q", table, ddl)
-		read := func(label string) [][3]uint64 {
+		read := func(ctx context.Context, label string) [][3]uint64 {
 			t.Helper()
 			// A fresh session and autocommit read, not either writer's workspace.
 			conn, e := db.Conn(ctx)
@@ -218,7 +218,7 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 			t.Logf("CAS_ROWS stage=%s records=%v", label, records)
 			return records
 		}
-		require.Equal(t, [][3]uint64{{0, 42, 1}}, read("before"))
+		require.Equal(t, [][3]uint64{{0, 42, 1}}, read(ctx, "before"))
 		query := "update " + table + " set epoch=epoch+1 where account_id=0 and database_id=42 and epoch=1"
 		var commits [2]error
 		var ids [2]string
@@ -370,8 +370,8 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 		service := cn.RawService().(cnservice.Service)
 		_, err = service.GetTxnClient().WaitLogTailAppliedAt(ctx, service.GetTxnClient().GetLatestCommitTS())
 		require.NoError(t, err)
-		final := read("committed")
-		require.Equal(t, final, read("fresh-session-reread"))
+		final := read(ctx, "committed")
+		require.Equal(t, final, read(ctx, "fresh-session-reread"))
 		// Record the complete result before any conflict assertion can stop us.
 		require.NotEqual(t, ids[0], ids[1])
 		require.NoError(t, commits[first])
@@ -386,9 +386,14 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 			return true
 		})
 		if restart {
+			// Restart reacquires cluster admission. Queue time must not consume
+			// the next generation's SQL deadline.
+			cancel()
 			require.NoError(t, c.Stop())
 			require.NoError(t, c.Start())
-			require.Equal(t, [][3]uint64{{0, 42, 2}}, read("restart"))
+			restartCtx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+			defer stop()
+			require.Equal(t, final, read(restartCtx, "restart"))
 			// The internal executor belongs to the previous CN generation.
 			v, ok := moruntime.ServiceRuntime(cn.ServiceID()).GetGlobalVariables(moruntime.InternalSQLExecutor)
 			require.True(t, ok)

@@ -268,6 +268,36 @@ func TestLocalDomainScanSourceAndProbe(t *testing.T) {
 	}
 }
 
+// endScan flushes this producer before releaseLocalDomains records stats.
+// Leave another source outstanding so completion does no domain-wide work.
+func TestScanReportsBufferedFlush(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetMessageBoard(message.NewMessageBoard())
+	domain, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 2, 1, 1e6)
+	require.NotNil(t, domain)
+	t.Cleanup(domain.Close)
+	scan := &TableScan{Attrs: []string{"key"}, Types: []plan.Type{{Id: int32(types.T_int64)}}}
+	scan.resetAnalyzer()
+	scan.SetMaxParallel(2)
+	scan.LocalDomainBuilds = []runtimefilter.LocalDomainBinding{{Domain: domain, Column: "key"}}
+	require.NoError(t, scan.prepareLocalDomains(proc))
+	require.Len(t, scan.ctr.domainSources, 1)
+	bat := batch.NewWithSize(1)
+	t.Cleanup(func() { bat.Clean(proc.Mp()) })
+	bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp())
+	bat.SetRowCount(2)
+	scan.ctr.buf = bat
+	require.NoError(t, scan.applyLocalDomains(proc))
+	add := scan.ctr.domainSources[0].elapsed
+	_, before, _ := domain.Stats()
+	scan.endScan(nil)
+	scan.releaseLocalDomains()
+	_, after, _ := domain.Stats()
+	stats := scan.OpAnalyzer.GetOpStats().ExtraStats
+	require.Equal(t, int64(2), stats["RuntimeDomainBuildRows"])
+	require.Equal(t, int64(add+after-before), stats["RuntimeDomainBuildElapsedNs"])
+}
+
 func TestLocalDomainProbeConstantAndShape(t *testing.T) {
 	for _, name := range []string{"constant", "full constant", "constant NULL", "full constant NULL", "wrong type", "short flat vector"} {
 		t.Run(name, func(t *testing.T) {

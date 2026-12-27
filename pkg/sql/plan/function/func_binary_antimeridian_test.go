@@ -64,12 +64,10 @@ func TestWGS84AntimeridianTopologyPredicates(t *testing.T) {
 			if tc.name == "within" || tc.name == "coveredby" {
 				left, right = right, left
 			}
-			fc := NewFunctionTestCase(proc,
-				wgs84GeometryInputs(left, right),
-				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, []bool{false, false}),
-				tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, nil),
+				wgs84GeometryInputs(left, right)...,
+			)
 		})
 	}
 }
@@ -118,11 +116,10 @@ func TestWGS84AntimeridianTopologyIsOperandOrderIndependent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, pair := range [][2]string{{antimeridianOuter, antimeridianInner}, {antimeridianInner, antimeridianOuter}} {
-				fc := NewFunctionTestCase(proc,
-					wgs84GeometryInputs([]string{pair[0]}, []string{pair[1]}),
-					NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.want}, []bool{false}), tc.fn)
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, tc.fn,
+					NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.want}, nil),
+					wgs84GeometryInputs([]string{pair[0]}, []string{pair[1]})...,
+				)
 			}
 		})
 	}

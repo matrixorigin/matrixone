@@ -570,10 +570,9 @@ func doCreatePitr(ctx context.Context, ses *Session, stmt *tree.CreatePitr) (err
 		}
 		getTableIdFunc := func(dbName, tblName string) (tblId uint64, rtnErr error) {
 			var erArray []ExecResult
-			sql, rtnErr = getSqlForCheckDatabaseTable(ctx, dbName, tblName)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
+			// PITR, like INTERNAL CREATE, protects the physical generation.
+			sql = fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = %s and reldatabase = %s and account_id = %d;",
+				escapeSQLString(tblName), escapeSQLString(dbName), createAcc)
 			bh.ClearExecResultSet()
 			rtnErr = bh.Exec(ctx, sql)
 			if rtnErr != nil {
@@ -982,6 +981,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	var (
 		restoreLevel             tree.RestoreLevel
 		ts                       int64
+		verifiedPolicy           string
 		pitrExist                bool
 		sortedFkTbls             []string
 		fkTableMap               map[string]*tableInfo
@@ -1010,6 +1010,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	defer func() {
 		if err == nil {
 			err = flushRestoredBranchOrigins(ctx, bh)
+		}
+		if err == nil {
+			err = rebindRestoredPitrs(ctx, ses, bh, ts, verifiedPolicy)
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
@@ -1051,6 +1054,41 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	if err = checkPitrInValidDurtion(ts, pitr, ses.GetTimeZone(), time.Now()); err != nil {
 		return stats, err
 	}
+	// At SHOW's first valid instant CREATE may not have committed yet.
+	// In that gap require a binding from the UUID's change history.
+	if pitr.hasStatus && (pitr.level == "database" || pitr.level == "table") {
+		source, id, logical := compile.PitrRestoreSource(pitr.level == "database", ts)
+		sysCtx := defines.AttachAccountId(ctx, sysAccountID)
+		rows, err := historicalLineageQuery(sysCtx, bh, fmt.Sprintf(
+			"select if(h.obj_id is null,ifnull(%s,0),0), ifnull(%s,0) from mo_catalog.mo_pitr p %s"+
+				"where p.create_account = %d and p.pitr_id = '%s' and (p.pitr_status = 1 or p.pitr_status_changed_time >= %d) "+
+				"and (%s is null or h.obj_id is null or h.obj_id in (%s,%s))",
+			id, logical, source, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts, id, id, logical))
+		if err != nil {
+			return stats, err
+		}
+		if !execResultArrayHasData(rows) {
+			return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
+		}
+		sourceID, err := rows[0].GetUint64(sysCtx, 0, 0)
+		if err != nil {
+			return stats, err
+		}
+		if sourceID != 0 && sourceID != pitr.objId {
+			logicalID, err := rows[0].GetUint64(sysCtx, 0, 1)
+			if err != nil {
+				return stats, err
+			}
+			versions := map[uint64]bool{pitr.objId: true}
+			if err = collectPitrVersions(sysCtx, ses, bh, ts, backgroundExecTxnOperator(bh).SnapshotTS().PhysicalTime-1, map[string]map[uint64]bool{pitr.pitrId: versions}); err != nil {
+				return stats, err
+			}
+			if !versions[sourceID] && !versions[logicalID] {
+				return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
+			}
+			verifiedPolicy = pitr.pitrId
+		}
+	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT && len(accountName) > 0 {
 		fromAccount := string(stmt.SrcAccountName)
@@ -1083,6 +1121,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 		if err = preflightIcebergAccountRestore(ctx, bh, ts, uint32(accountRecord.accountId), targetAccount, targetExists); err != nil {
 			return stats, err
+		}
+		if targetExists && targetAccount == uint32(accountRecord.accountId) {
+			ctx = compile.WithPitrRestore(ctx)
 		}
 		if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
 			return stats, err
@@ -1155,6 +1196,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 
+	ctx = compile.WithPitrRestore(ctx)
 	restoreLevel = stmt.Level
 
 	// restore self account

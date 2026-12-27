@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -151,11 +152,11 @@ func TestProductPassesRecursiveMarker(t *testing.T) {
 				colexec.NewResultPos(0, 0),
 				colexec.NewResultPos(1, 0),
 			})
-			marker := colexec.MakeMockBatchs(tc.proc.Mp())
+			marker := testbatch.Mixed(tc.proc.Mp())
 			marker.SetLast()
 			probeBatches := []*batch.Batch{marker}
 			if test.probeData {
-				probeBatches = append([]*batch.Batch{colexec.MakeMockBatchs(tc.proc.Mp())}, marker)
+				probeBatches = append([]*batch.Batch{testbatch.Mixed(tc.proc.Mp())}, marker)
 			}
 			probe := colexec.NewMockOperator().WithBatchs(probeBatches)
 			freeTestChildren(tc.arg)
@@ -200,9 +201,9 @@ func TestProductConsumesMultipleBuildBatchesWithoutCopy(t *testing.T) {
 			colexec.NewResultPos(1, 0),
 		},
 	)
-	probe := colexec.MakeMockBatchs(tc.proc.Mp())
-	build1 := colexec.MakeMockBatchs(tc.proc.Mp())
-	build2 := colexec.MakeMockBatchs(tc.proc.Mp())
+	probe := testbatch.Mixed(tc.proc.Mp())
+	build1 := testbatch.Mixed(tc.proc.Mp())
+	build2 := testbatch.Mixed(tc.proc.Mp())
 	freeTestChildren(tc.arg)
 	tc.arg.Children = nil
 	tc.arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{probe}))
@@ -264,7 +265,7 @@ func newTestCase(t *testing.T, rp []colexec.ResultPos) productTestCase {
 	return tc
 }
 func resetChildren(arg *Product, m *mpool.MPool) {
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	freeTestChildren(arg)
 	arg.Children = nil
@@ -272,7 +273,7 @@ func resetChildren(arg *Product, m *mpool.MPool) {
 }
 
 func resetHashBuildChildren(arg *hashbuild.HashBuild, m *mpool.MPool) {
-	bat := colexec.MakeMockBatchs(m)
+	bat := testbatch.Mixed(m)
 	resetHashBuildChildrenWithBatch(arg, bat)
 }
 

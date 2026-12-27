@@ -630,16 +630,5 @@ func TestRightDedupJoin(t *testing.T) {
 }
 
 func newExpr(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Scale: typ.Scale,
-			Width: typ.Width,
-			Id:    int32(typ.Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Scale: typ.Scale, Width: typ.Width, Id: int32(typ.Oid)}, 0, pos, "")
 }

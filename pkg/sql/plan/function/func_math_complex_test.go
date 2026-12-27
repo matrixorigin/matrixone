@@ -31,26 +31,15 @@ func Test_RoundUint64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	// Round to 0 decimal places (no change for integers)
-	{
-		tc := tcTemp{
-			info: "select round(uint64_col, 0)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{123, 456, 789, 1000}, []bool{false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{123, 456, 789, 1000}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundUint64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, RoundUint64, "select round(uint64_col, 0)",
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{123, 456, 789, 1000}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{123, 456, 789, 1000}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 
 	// Round to negative decimal places (round to tens)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select round(uint64_col, -1)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_uint64.ToType(),
@@ -62,14 +51,12 @@ func Test_RoundUint64(t *testing.T) {
 				// 123->120, 456->460, 785->790
 				[]uint64{120, 460, 790}, []bool{false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundUint64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, RoundUint64, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Round to hundreds
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select round(uint64_col, -2)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_uint64.ToType(),
@@ -81,9 +68,7 @@ func Test_RoundUint64(t *testing.T) {
 				// 1004->1000, 1995->2000
 				[]uint64{1000, 2000}, []bool{false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundUint64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, RoundUint64, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -93,7 +78,7 @@ func Test_RoundInt64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select round(int64_col, -1)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
@@ -105,14 +90,12 @@ func Test_RoundInt64(t *testing.T) {
 				// Exact multiples stay fixed and signed ties round away from zero.
 				[]int64{120, -460, 790, 0, 0, -10, -10, -10, -10, -10, -20, -20, 0}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, RoundInt64, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Round to hundreds
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select round(int64_col, -2)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
@@ -124,28 +107,15 @@ func Test_RoundInt64(t *testing.T) {
 				// -1004->-1000, 1995->2000, 1050->1100
 				[]int64{-1000, 2000, 1100}, []bool{false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, RoundInt64, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Round to 0 decimal places
-	{
-		tc := tcTemp{
-			info: "select round(int64_col, 0)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{100, -200, 0}, []bool{false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{100, -200, 0}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, RoundInt64, "select round(int64_col, 0)",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{100, -200, 0}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{100, -200, 0}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 }
 
 func TestRoundInt64Boundaries(t *testing.T) {
@@ -205,44 +175,22 @@ func Test_RoundFloat64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	// Round to 0 decimal places
-	{
-		tc := tcTemp{
-			info: "select round(float64_col, 0)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.4, 1.5, 1.6, -1.4, -1.5, -1.6}, []bool{false, false, false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1.0, 2.0, 2.0, -1.0, -2.0, -2.0}, []bool{false, false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, RoundFloat64, "select round(float64_col, 0)",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1.0, 2.0, 2.0, -1.0, -2.0, -2.0}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.4, 1.5, 1.6, -1.4, -1.5, -1.6}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 
 	// Round to positive decimal places
-	{
-		tc := tcTemp{
-			info: "select round(float64_col, 2)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.234, 1.235, 1.236, -1.234, -1.235}, []bool{false, false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{2}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1.23, 1.24, 1.24, -1.23, -1.24}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, RoundFloat64, "select round(float64_col, 2)",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1.23, 1.24, 1.24, -1.23, -1.24}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.234, 1.235, 1.236, -1.234, -1.235}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+	)
 
 	// Round to negative decimal places (uses banker's rounding - RoundToEven)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select round(float64_col, -1)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_float64.ToType(),
@@ -254,9 +202,7 @@ func Test_RoundFloat64(t *testing.T) {
 				// 14->10, 15->20, 16->20, 24->20, 26->30 (RoundToEven: 1.5->2, 2.5->2)
 				[]float64{10.0, 20.0, 20.0, 20.0, 30.0}, []bool{false, false, false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, RoundFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, RoundFloat64, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -266,40 +212,18 @@ func Test_CeilFloat64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	// Ceil with 0 decimal places
-	{
-		tc := tcTemp{
-			info: "select ceil(float64_col, 0)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.1, 1.9, -1.1, -1.9, 0.0, 5.5}, []bool{false, false, false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{2.0, 2.0, -1.0, -1.0, 0.0, 6.0}, []bool{false, false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, CeilFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, CeilFloat64, "select ceil(float64_col, 0)",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{2.0, 2.0, -1.0, -1.0, 0.0, 6.0}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.1, 1.9, -1.1, -1.9, 0.0, 5.5}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 
 	// Ceil with positive decimal places
-	{
-		tc := tcTemp{
-			info: "select ceil(float64_col, 1)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.12, 1.19, -1.12, -1.19}, []bool{false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{1}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1.2, 1.2, -1.1, -1.1}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, CeilFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, CeilFloat64, "select ceil(float64_col, 1)",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1.2, 1.2, -1.1, -1.1}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.12, 1.19, -1.12, -1.19}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1}, nil),
+	)
 }
 
 // Test_FloorFloat64 tests FLOOR function for float64
@@ -308,58 +232,25 @@ func Test_FloorFloat64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	// Floor with 0 decimal places
-	{
-		tc := tcTemp{
-			info: "select floor(float64_col, 0)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.1, 1.9, -1.1, -1.9, 0.0, 5.5}, []bool{false, false, false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1.0, 1.0, -2.0, -2.0, 0.0, 5.0}, []bool{false, false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, FloorFloat64, "select floor(float64_col, 0)",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1.0, 1.0, -2.0, -2.0, 0.0, 5.0}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.1, 1.9, -1.1, -1.9, 0.0, 5.5}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 
 	// Floor with positive decimal places
-	{
-		tc := tcTemp{
-			info: "select floor(float64_col, 1)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.12, 1.19, -1.12, -1.19}, []bool{false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{1}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1.1, 1.1, -1.2, -1.2}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, FloorFloat64, "select floor(float64_col, 1)",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1.1, 1.1, -1.2, -1.2}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.12, 1.19, -1.12, -1.19}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1}, nil),
+	)
 
 	// Floor with negative decimal places
-	{
-		tc := tcTemp{
-			info: "select floor(float64_col, -1)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{14.0, 15.0, 19.0, -14.0, -19.0}, []bool{false, false, false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{-1}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{10.0, 10.0, 10.0, -20.0, -20.0}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorFloat64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, FloorFloat64, "select floor(float64_col, -1)",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{10.0, 10.0, 10.0, -20.0, -20.0}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{14.0, 15.0, 19.0, -14.0, -19.0}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-1}, nil),
+	)
 }
 
 // Test_CeilInt64 tests CEIL function for int64
@@ -368,7 +259,7 @@ func Test_CeilInt64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select ceil(int64_col, -1)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
@@ -380,9 +271,7 @@ func Test_CeilInt64(t *testing.T) {
 				// 14->20, 15->20, 19->20, -14->-10, -19->-10, 11->20, -11->-10
 				[]int64{20, 20, 20, -10, -10, 20, -10}, []bool{false, false, false, false, false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, CeilInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, CeilInt64, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -392,7 +281,7 @@ func Test_FloorInt64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select floor(int64_col, -1)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
@@ -404,28 +293,15 @@ func Test_FloorInt64(t *testing.T) {
 				// 14->10, 15->10, 19->10, -14->-20, -19->-20, 11->10, -11->-20
 				[]int64{10, 10, 10, -20, -20, 10, -20}, []bool{false, false, false, false, false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, FloorInt64, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Floor with precision 0
-	{
-		tc := tcTemp{
-			info: "select floor(int64_col, 0)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{123, -456, 0}, []bool{false, false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{123, -456, 0}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, FloorInt64, "select floor(int64_col, 0)",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{123, -456, 0}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{123, -456, 0}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 }
 
 // Test_FloorUint64 tests FLOOR function for uint64
@@ -434,7 +310,7 @@ func Test_FloorUint64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select floor(uint64_col, -1)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_uint64.ToType(),
@@ -446,14 +322,12 @@ func Test_FloorUint64(t *testing.T) {
 				// 14->10, 15->10, 19->10, 11->10, 99->90
 				[]uint64{10, 10, 10, 10, 90}, []bool{false, false, false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorUInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, FloorUInt64, tc.info, tc.expect, tc.inputs...)
 	}
 
 	// Floor with precision -2
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select floor(uint64_col, -2)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_uint64.ToType(),
@@ -465,9 +339,7 @@ func Test_FloorUint64(t *testing.T) {
 				// 149->100, 150->100, 199->100, 250->200
 				[]uint64{100, 100, 100, 200}, []bool{false, false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorUInt64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, FloorUInt64, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -477,7 +349,7 @@ func Test_CeilUint64(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			info: "select ceil(uint64_col, -1)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_uint64.ToType(),
@@ -489,8 +361,6 @@ func Test_CeilUint64(t *testing.T) {
 				// 11->20, 14->20, 15->20, 19->20, 20->20
 				[]uint64{20, 20, 20, 20, 20}, []bool{false, false, false, false, false}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, CeilUint64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, CeilUint64, tc.info, tc.expect, tc.inputs...)
 	}
 }

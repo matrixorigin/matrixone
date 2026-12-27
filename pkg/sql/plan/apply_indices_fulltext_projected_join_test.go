@@ -171,28 +171,20 @@ func TestAggPullupSkipsRightScanColumnsUnderFullTextMatch(t *testing.T) {
 		join := &planpb.Node{
 			NodeId: 3, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER,
 			Children: []int32{1, 2},
-			OnList: []*planpb.Expr{{
-				Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-					Args: []*planpb.Expr{GetColExpr(intType, 20, 0), GetColExpr(intType, 30, 0)},
-				}},
-			}},
+			OnList: []*planpb.Expr{planpb.NewFunctionExpr(
+				planpb.Type{Id: int32(types.T_bool), NotNullable: true},
+				getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
+				[]*planpb.Expr{GetColExpr(intType, 20, 0), GetColExpr(intType, 30, 0)},
+			)},
 			Stats: &planpb.Stats{Outcnt: 1},
 		}
 		projected := GetColExpr(planpb.Type{Id: int32(types.T_text)}, 30, 1)
 		if withMatch {
-			projected = &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "fulltext_match"},
-					Args: []*planpb.Expr{
-						makePlan2StringConstExprWithType("anchor", false),
-						makePlan2Int64ConstExprWithType(0),
-						GetColExpr(planpb.Type{Id: int32(types.T_text)}, 30, 1),
-					},
-				}},
-			}
+			projected = planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "fulltext_match"}, []*planpb.Expr{
+				makePlan2StringConstExprWithType("anchor", false),
+				makePlan2Int64ConstExprWithType(0),
+				GetColExpr(planpb.Type{Id: int32(types.T_text)}, 30, 1),
+			})
 		}
 		proj := &planpb.Node{
 			NodeId: 4, NodeType: planpb.Node_PROJECT, Children: []int32{3},

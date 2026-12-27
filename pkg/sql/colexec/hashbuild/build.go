@@ -231,6 +231,39 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 	}
 }
 
+func evaluateMarkWitness(
+	proc *process.Process,
+	exec colexec.ExpressionExecutor,
+	bat *batch.Batch,
+) (bool, error) {
+	if exec == nil || bat == nil || bat.RowCount() == 0 {
+		return false, nil
+	}
+	vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+	if err != nil {
+		return false, err
+	}
+	if vec == nil || vec.GetType().Oid != types.T_bool {
+		return false, nil
+	}
+	if vec.IsConst() {
+		if vec.IsConstNull() {
+			return false, nil
+		}
+		vals := vector.MustFixedColNoTypeCheck[bool](vec)
+		return len(vals) > 0 && vals[0], nil
+	}
+	vals := vector.MustFixedColNoTypeCheck[bool](vec)
+	nsp := vec.GetNulls()
+	n := min(bat.RowCount(), len(vals))
+	for i := 0; i < n; i++ {
+		if !nsp.Contains(uint64(i)) && vals[i] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // sendJoinMap serializes terminal publication with Reset and Free. The defer
 // is part of the lifecycle contract: allocation, spill-payload, and message
 // hooks may panic, and cleanup must never deadlock trying to reacquire this
@@ -511,6 +544,22 @@ func (hashBuild *HashBuild) build(
 	if err := hashBuild.startMembershipKeys(proc); err != nil {
 		return err
 	}
+	// A MARK predicate is ordinarily evaluated by LoopJoin, and only if a
+	// probe row exists. Borrow the execution context but keep speculative
+	// warnings private. Both the executor and its sink live for one build.
+	var witness colexec.ExpressionExecutor
+	var witnessProc *process.Process
+	if hashBuild.MarkWitnessCond != nil {
+		witnessProc = proc.NewNoContextChildProc(0)
+		witnessProc.Ctx = proc.Ctx
+		witnessProc.WarningSink = &process.WarningProbe{}
+		var err error
+		witness, err = colexec.NewExpressionExecutor(witnessProc, hashBuild.MarkWitnessCond)
+		if err != nil {
+			return err
+		}
+		defer witness.Free()
+	}
 	for {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
@@ -609,6 +658,18 @@ func (hashBuild *HashBuild) build(
 				if err := startSpill(); err != nil {
 					return err
 				}
+			}
+		}
+		if witness != nil {
+			found, evalErr := evaluateMarkWitness(witnessProc, witness, result.Batch)
+			if err := checkHashBuildCanceled(proc); err != nil {
+				return err
+			}
+			if evalErr != nil {
+				// Only LoopJoin can decide whether an evaluation error is observable.
+				witness = nil
+			} else if found {
+				break
 			}
 		}
 	}

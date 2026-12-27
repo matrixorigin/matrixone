@@ -211,9 +211,7 @@ func TestIcebergCatalogDropAllowsDropWithoutBlockingDependencies(t *testing.T) {
 
 func TestIcebergCatalogDropLocksCatalogBeforeDependencyCheck(t *testing.T) {
 	ctx := context.Background()
-	bh := &backgroundExecTest{}
-	bh.init()
-	backgroundStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, backgroundStub := stubBackgroundExec()
 	defer backgroundStub.Reset()
 
 	catalogSQL := icebergsql.GetCatalogByNameSQL(0, "ksa") + " for update"

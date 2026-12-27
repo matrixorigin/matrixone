@@ -69,15 +69,7 @@ func (s *SampleFuncCtx) BindSampleColumn(ctx *BindContext, binder *ProjectionBin
 		}
 
 		if colPos, ok := ctx.sampleByAst[astStr]; ok {
-			expr := &plan.Expr{
-				Typ: ctx.sampleFunc.columns[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: ctx.sampleTag,
-						ColPos: colPos,
-					},
-				},
-			}
+			expr := GetColExpr(ctx.sampleFunc.columns[colPos].Typ, ctx.sampleTag, colPos)
 			ctx.projects = append(ctx.projects, expr)
 			continue
 		}
@@ -89,15 +81,7 @@ func (s *SampleFuncCtx) BindSampleColumn(ctx *BindContext, binder *ProjectionBin
 		ctx.sampleByAst[astStr] = colPos
 		s.columns = append(s.columns, expr)
 
-		pList = append(pList, &plan.Expr{
-			Typ: ctx.sampleFunc.columns[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: ctx.sampleTag,
-					ColPos: colPos,
-				},
-			},
-		})
+		pList = append(pList, GetColExpr(ctx.sampleFunc.columns[colPos].Typ, ctx.sampleTag, colPos))
 	}
 	return pList, nil
 }

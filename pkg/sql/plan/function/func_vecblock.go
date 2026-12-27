@@ -161,7 +161,7 @@ func vecBlockBinaryOverloads(first int, op executeLogicOfOverload) []overload {
 			overloadId: first + i,
 			args:       a,
 			retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-			newOp:      func() executeLogicOfOverload { return op },
+			eval:       op,
 		}
 	}
 	return ret

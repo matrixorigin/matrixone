@@ -406,6 +406,11 @@ class PineconeCompatibleIndex:
                 score = float(row['distance'])
                 if not math.isfinite(score):
                     raise ValueError('Vector response score must be finite')
+                # MatrixOne orders by ascending distance, including negative dot product.
+                if info['metric'] == 'ip':
+                    score = -score
+                elif info['metric'] == 'cosine':
+                    score = 1.0 - score
                 fields = {name: row[label] for name, label in metadata.items()}
                 matches.append(VectorMatch(id=str(row[id_label]), score=score, metadata=fields, values=values))
             except (ValueError, TypeError, KeyError, OverflowError) as error:

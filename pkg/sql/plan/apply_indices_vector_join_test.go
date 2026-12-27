@@ -139,102 +139,45 @@ func newVectorJoinIvfIndex() *MultiTableIndex {
 }
 
 func newVectorJoinEqFilter(tag int32, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_varchar)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: tag,
-						ColPos: colPos,
-						Name:   "id",
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_varchar)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-						Value: &plan.Literal_Sval{Sval: "ref"},
-					}},
-				},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, tag, colPos, "id"),
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "ref"}}),
+	})
 }
 
 func newVectorJoinSemiOn(leftTag, rightTag int32) *plan.Expr {
-	return &plan.Expr{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "="}, Args: []*plan.Expr{
-			newVectorJoinColExpr(leftTag, 0, "id", plan.Type{Id: int32(types.T_varchar)}),
-			newVectorJoinColExpr(rightTag, 0, "id", plan.Type{Id: int32(types.T_varchar)}),
-		},
-	}}}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		newVectorJoinColExpr(leftTag, 0, "id", plan.Type{Id: int32(types.T_varchar)}),
+		newVectorJoinColExpr(rightTag, 0, "id", plan.Type{Id: int32(types.T_varchar)}),
+	})
 }
 
 func newVectorJoinIsNotNullFilter(tag int32, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "isnotnull"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: tag,
-						ColPos: colPos,
-						Name:   "v",
-					}},
-				},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, &plan.ObjectRef{ObjName: "isnotnull"}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_array_float32)}, tag, colPos, "v"),
+	})
 }
 
 func newVectorJoinColExpr(tag int32, colPos int32, name string, typ plan.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: tag,
-			ColPos: colPos,
-			Name:   name,
-		}},
-	}
+	return plan.NewColExpr(typ, tag, colPos, name)
 }
 
 func newVectorJoinStringLitExpr() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "ref"},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "ref"}})
 }
 
 func newVectorJoinConstEqFilter(tag int32, colPos int32, name string, typ plan.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				newVectorJoinColExpr(tag, colPos, name, typ),
-				newVectorJoinStringLitExpr(),
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		newVectorJoinColExpr(tag, colPos, name, typ),
+		newVectorJoinStringLitExpr(),
+	})
 }
 
 func newVectorJoinReverseConstEqFilter(tag int32, colPos int32, name string, typ plan.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				newVectorJoinStringLitExpr(),
-				newVectorJoinColExpr(tag, colPos, name, typ),
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		newVectorJoinStringLitExpr(),
+		newVectorJoinColExpr(tag, colPos, name, typ),
+	})
 }
 
 type vectorJoinPlanCase struct {
@@ -293,9 +236,7 @@ func newVectorJoinPlanCase(t *testing.T, opts vectorJoinPlanOptions) vectorJoinP
 	}
 	providerScanNode.FilterList = providerFilters
 	if opts.providerLimitOne {
-		providerScanNode.Limit = &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_U64Val{U64Val: 1},
-		}}}
+		providerScanNode.Limit = plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}})
 	}
 	providerScanNodeID := builder.appendNode(providerScanNode, ctx)
 
@@ -328,31 +269,14 @@ func newVectorJoinPlanCase(t *testing.T, opts vectorJoinPlanOptions) vectorJoinP
 			NodeType: plan.Node_PROJECT,
 			Children: []int32{joinNodeID},
 			ProjectList: []*plan.Expr{
-				{
-					Typ: mainTableDef.Cols[0].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: mainScanNode.BindingTags[0],
-						ColPos: 0,
-						Name:   "id",
-					}},
-				},
-				{
-					Typ: providerTableDef.Cols[1].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: providerScanNode.BindingTags[0],
-						ColPos: 1,
-						Name:   "v",
-					}},
-				},
+				plan.NewColExpr(mainTableDef.Cols[0].Typ, mainScanNode.BindingTags[0], 0, "id"),
+				plan.NewColExpr(providerTableDef.Cols[1].Typ, providerScanNode.BindingTags[0], 1, "v"),
 				{Typ: plan.Type{Id: int32(types.T_float64)}, Expr: &plan.Expr_F{F: distFnExpr}},
 			},
 			BindingTags: []int32{projectTag},
 		}
 		sortChildID = builder.appendNode(projectNode, ctx)
-		sortExpr = &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: 2}},
-		}
+		sortExpr = GetColExpr(plan.Type{Id: int32(types.T_float64)}, projectTag, 2)
 	}
 
 	sortNode := &plan.Node{
@@ -362,9 +286,7 @@ func newVectorJoinPlanCase(t *testing.T, opts vectorJoinPlanOptions) vectorJoinP
 			Expr: sortExpr,
 			Flag: plan.OrderBySpec_ASC,
 		}},
-		Limit: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_U64Val{U64Val: 10},
-		}}},
+		Limit: plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 	}
 	sortNodeID := builder.appendNode(sortNode, ctx)
 
@@ -466,16 +388,10 @@ func TestApplyIndicesForSortUsingIvfflat_SemiMembershipRemapsCoveringIndexColumn
 	}
 	membershipNode := tc.builder.qry.Nodes[tc.builder.qry.Nodes[tc.projNode.Children[0]].Children[0]]
 	providerScan := tc.builder.qry.Nodes[tc.providerNodeID]
-	membershipNode.OnList = []*plan.Expr{{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				newVectorJoinColExpr(mainScan.BindingTags[0], 3, "document_id", varcharType),
-				newVectorJoinColExpr(providerScan.BindingTags[0], 0, "id", varcharType),
-			},
-		}},
-	}}
+	membershipNode.OnList = []*plan.Expr{plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		newVectorJoinColExpr(mainScan.BindingTags[0], 3, "document_id", varcharType),
+		newVectorJoinColExpr(providerScan.BindingTags[0], 0, "id", varcharType),
+	})}
 	mockCtx := tc.builder.compCtx.(*customMockCompilerContext)
 	mockCtx.tables[indexTable] = &plan.TableDef{
 		Name: indexTable,
@@ -890,10 +806,7 @@ func TestVectorProviderNonNullProofBranches(t *testing.T) {
 	require.False(t, builder.providerColIsNonNull(&plan.Node{NodeType: plan.Node_TABLE_SCAN}, scanTag, 1))
 
 	require.True(t, builder.isNonNullVectorProviderArg(scanNode, newVectorJoinColExpr(scanTag, 1, "v", floatTyp)))
-	require.True(t, builder.isNonNullVectorProviderArg(scanNode, &plan.Expr{
-		Typ:  notNullFloatTyp,
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{}},
-	}))
+	require.True(t, builder.isNonNullVectorProviderArg(scanNode, plan.NewLiteralExpr(notNullFloatTyp, &plan.Literal{})))
 	require.False(t, builder.isNonNullVectorProviderArg(scanNode, nil))
 	require.False(t, builder.isNonNullVectorProviderArg(scanNode, newVectorJoinStringLitExpr()))
 
@@ -996,10 +909,7 @@ func TestVectorExprAndTagHelpersBranches(t *testing.T) {
 	require.False(t, exprRefsAnyTag(nil, tags))
 	require.True(t, exprRefsAnyTag(colExpr, tags))
 	require.False(t, exprRefsAnyTag(newVectorJoinColExpr(2, 0, "id", varcharTyp), tags))
-	require.True(t, exprRefsAnyTag(&plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "abs"},
-		Args: []*plan.Expr{colExpr},
-	}}}, tags))
+	require.True(t, exprRefsAnyTag(plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "abs"}, []*plan.Expr{colExpr}), tags))
 	require.True(t, exprRefsAnyTag(&plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{
 		List: []*plan.Expr{colExpr},
 	}}}, tags))
@@ -1066,30 +976,13 @@ func TestVectorJoinGuardHelperBranches(t *testing.T) {
 func TestGetDistRangeFromFiltersWithJoinVectorArg(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, newVectorJoinMockCtx(t), false, true)
 	floatTyp := plan.Type{Id: int32(types.T_array_float32)}
-	filter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "l2_distance"},
-						Args: []*plan.Expr{
-							newVectorJoinColExpr(1, 1, "v", floatTyp),
-							newVectorJoinColExpr(2, 1, "v", floatTyp),
-						},
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-						Value: &plan.Literal_Dval{Dval: 10},
-					}},
-				},
-			},
-		}},
-	}
+	filter := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "<"}, []*plan.Expr{
+		plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float64)}, &plan.ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+			newVectorJoinColExpr(1, 1, "v", floatTyp),
+			newVectorJoinColExpr(2, 1, "v", floatTyp),
+		}),
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_float64)}, &plan.Literal{Value: &plan.Literal_Dval{Dval: 10}}),
+	})
 
 	remainingFilters, distRange := builder.getDistRangeFromFilters(
 		[]*plan.Expr{filter},

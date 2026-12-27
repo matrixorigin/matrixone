@@ -953,8 +953,10 @@ message WorkspaceThresholdResponse {
 }
 
 message MinTimestampResponse {
-  // LatestCommitTS update latest commit ts.
   timestamp.Timestamp MinTimestamp = 1 [(gogoproto.nullable) = false];
+  // An idle replacement at the same address cannot answer for its predecessor.
+  string CNID = 2;
+  uint64 CNGeneration = 3;
 }
 
 message MongoDBClientRetireRequest {

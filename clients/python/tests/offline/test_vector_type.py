@@ -16,14 +16,36 @@
 Offline tests for VectorType SQLAlchemy integration.
 """
 
+import numpy as np
 import pytest
-import sys
-from unittest.mock import Mock
+import sqlalchemy as sa
+
 from matrixone.sqlalchemy_ext import VectorType, Vectorf32, Vectorf64, VectorTypeDecorator
+from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
 
 pytestmark = pytest.mark.vector
 
-# No longer needed - global mocks have been fixed
+
+@pytest.mark.parametrize(
+    'vector_type,expected',
+    [(VectorType, 'vecf32(3)'), (Vectorf32, 'vecf32(3)'), (Vectorf64, 'vecf64(3)'), (VectorTypeDecorator, 'TEXT')],
+)
+def test_vector_dimension(vector_type, expected):
+    class DisplayInt(int):
+        def __format__(self, spec):
+            return '99'
+
+    assert vector_type().dimension is None
+    dialect = MatrixOneDialect()
+    for dimension in (np.int64(3), np.uint32(3), DisplayInt(3)):
+        vector = vector_type(dimension)
+        assert type(vector.dimension) is int and vector.dimension == 3
+        column = sa.schema.CreateColumn(sa.Column('v', vector))
+        assert str(column.compile(dialect=dialect)) == f'v {expected}'
+
+    for dimension in (0, -1, np.int64(-1), 1.5, np.float64(3), True, False, np.bool_(True), '2'):
+        with pytest.raises(ValueError, match='positive integer'):
+            vector_type(dimension)
 
 
 class TestVectorType:

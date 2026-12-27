@@ -5317,7 +5317,14 @@ func (builder *QueryBuilder) hintQueryType() {
 // two; this is a reoptimization policy, not a bound on actual resource demand.
 // Cartesian and resident RIGHT DEDUP plans retain exact admission. Execution
 // ranges, Reset and allocation/spill remain responsible for runtime state.
-func CachedPlanStatsChanged(p *plan.Plan, ctx CompilerContext) (bool, error) {
+func CachedPlanStatsChanged(p *plan.Plan, ctx CompilerContext, domains ...JoinDomainDependency) (bool, error) {
+	// DML can invalidate an exact key set without moving the row count or
+	// publishing a new ANALYZE generation. Recheck the original observation.
+	for _, domain := range domains {
+		if !domain.current(ctx.GetProcess()) {
+			return true, nil
+		}
+	}
 	qry := p.GetQuery()
 	if qry == nil || queryCanSkipStats(qry) {
 		return false, nil

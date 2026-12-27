@@ -556,6 +556,10 @@ type HashBuild struct {
 	DedupDeleteMarkerColIdx   int32
 	DedupDeleteKeepColIdxList []int32
 
+	// MarkWitnessCond is an optional, probe-independent predicate. A TRUE
+	// row fixes the MARK result, so later build batches are unnecessary.
+	MarkWitnessCond *plan.Expr
+
 	vm.OperatorBase
 }
 

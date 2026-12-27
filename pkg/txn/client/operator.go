@@ -272,6 +272,11 @@ type txnOperator struct {
 	terminalCall        atomic.Uint32
 	catalogReadRevision atomic.Uint64
 
+	// Published snapshot writes hold both mu and snapshotMu. GC reads
+	// under snapshotMu alone so it never waits for logtail or RPCs under mu.
+	// Never acquire another lock while holding snapshotMu.
+	snapshotMu sync.Mutex
+
 	mu struct {
 		sync.RWMutex
 		waitActive             bool
@@ -948,11 +953,24 @@ func (tc *txnOperator) SnapshotTS() timestamp.Timestamp {
 	return tc.mu.txn.SnapshotTS
 }
 
+// The caller holds the active shard read lock, excluding removal and restart.
+func (tc *txnOperator) snapshotTSForGC() timestamp.Timestamp {
+	tc.snapshotMu.Lock()
+	defer tc.snapshotMu.Unlock()
+	return tc.mu.txn.SnapshotTS
+}
+
 func (tc *txnOperator) SetSnapshotTS(ts timestamp.Timestamp) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+	tc.setSnapshotTSLocked(ts)
+}
+
+func (tc *txnOperator) setSnapshotTSLocked(ts timestamp.Timestamp) {
 	tc.catalogReadRevision.Add(1)
+	tc.snapshotMu.Lock()
 	tc.mu.txn.SnapshotTS = ts
+	tc.snapshotMu.Unlock()
 }
 
 func (tc *txnOperator) CreateTS() timestamp.Timestamp {
@@ -1028,8 +1046,7 @@ func (tc *txnOperator) updateSnapshot(
 	if err != nil {
 		return err
 	}
-	tc.catalogReadRevision.Add(1)
-	tc.mu.txn.SnapshotTS = next
+	tc.setSnapshotTSLocked(next)
 	return nil
 }
 
@@ -1075,8 +1092,7 @@ func (tc *txnOperator) ApplySnapshot(data []byte) error {
 		}
 	}
 	if tc.mu.txn.SnapshotTS.Less(snapshot.Txn.SnapshotTS) {
-		tc.catalogReadRevision.Add(1)
-		tc.mu.txn.SnapshotTS = snapshot.Txn.SnapshotTS
+		tc.setSnapshotTSLocked(snapshot.Txn.SnapshotTS)
 	}
 	if snapshot.Txn.RequireAutoIncrEpochFenceCommit {
 		tc.mu.txn.RequireAutoIncrEpochFenceCommit = true

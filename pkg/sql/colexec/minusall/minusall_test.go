@@ -27,7 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -309,10 +309,11 @@ func TestMinusAllEmptyBuildConservativeFallback(t *testing.T) {
 		proc := testutil.NewProcess(t)
 		arg := NewArgument()
 		defer arg.Release()
-		key, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "abs", []*plan.Expr{
-			plan2.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0),
-		})
-		require.NoError(t, err)
+		col := &plan.Expr{
+			Typ:  types.T_int64.ToType().PlanType(),
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
+		}
+		key := testexpr.Func(t, proc.Ctx, "abs", col)
 		arg.KeyExprs = []*plan.Expr{key}
 		arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
 			testutil.NewBatchWithVectors([]*vector.Vector{
@@ -322,7 +323,7 @@ func TestMinusAllEmptyBuildConservativeFallback(t *testing.T) {
 		arg.AppendChild(colexec.NewMockOperator())
 		require.NoError(t, arg.Prepare(proc))
 
-		_, err = vm.Exec(arg, proc)
+		_, err := vm.Exec(arg, proc)
 		require.Error(t, err)
 		require.NotNil(t, arg.ctr.bat)
 

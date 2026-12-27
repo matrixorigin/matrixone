@@ -49,8 +49,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 
 	t.Run("ordinary database stays local", func(t *testing.T) {
 		stubBranchSubscriptionMeta(t, nil, nil)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, outOfScope, err := classifySubscriptionOperand(ctx, nil, nil, bh, "localdb", "t1")
 		require.NoError(t, err)
 		require.False(t, outOfScope)
@@ -66,8 +65,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 			Tables:      "*",
 		}
 		stubBranchSubscriptionMeta(t, meta, nil)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, outOfScope, err := classifySubscriptionOperand(ctx, nil, nil, bh, "sub3", "t1")
 		require.NoError(t, err)
 		require.False(t, outOfScope)
@@ -90,8 +88,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 			Tables:      "base,v_x",
 		}
 		stubBranchSubscriptionMeta(t, meta, nil)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, outOfScope, err := classifySubscriptionOperand(ctx, nil, nil, bh, "s_fsrc", "base")
 		require.NoError(t, err)
 		require.False(t, outOfScope)
@@ -109,8 +106,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 			Tables:      "t1,t2",
 		}
 		stubBranchSubscriptionMeta(t, meta, nil)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, outOfScope, err := classifySubscriptionOperand(ctx, nil, nil, bh, "sub3", "t2")
 		require.NoError(t, err)
 		require.False(t, outOfScope)
@@ -126,8 +122,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 			Tables:      "t1",
 		}
 		stubBranchSubscriptionMeta(t, meta, nil)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, outOfScope, err := classifySubscriptionOperand(ctx, nil, nil, bh, "sub3", "t2")
 		require.NoError(t, err)
 		require.True(t, outOfScope)
@@ -142,8 +137,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 	t.Run("liveness failures propagate unchanged", func(t *testing.T) {
 		injected := errors.New("subscription sub3 is invalid: publication pub_account.pub1 is not valid")
 		stubBranchSubscriptionMeta(t, nil, injected)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		_, _, err := classifySubscriptionOperand(ctx, nil, nil, bh, "sub3", "t1")
 		require.ErrorIs(t, err, injected)
 	})
@@ -157,8 +151,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 			Tables:      "t1",
 		}
 		stubBranchSubscriptionMeta(t, meta, nil)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, outOfScope, err := classifySubscriptionOperand(ctx, nil, nil, bh, "sub3", "")
 		require.NoError(t, err)
 		require.False(t, outOfScope)
@@ -204,8 +197,7 @@ func TestRejectSubscriptionBranchWriteDestinationCoversC5(t *testing.T) {
 
 	t.Run("local destination stays admitted", func(t *testing.T) {
 		stubBranchSubscriptionMeta(t, nil, nil)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		require.NoError(t, rejectSubscriptionBranchWriteDestination(
 			ctx, ses, bh, "MERGE", makeBranchTableName("localdb", "t1", nil)))
 	})
@@ -230,8 +222,7 @@ func TestBranchPrivilegeClassificationReportsVisibilityCause(t *testing.T) {
 	ses := newSes(nil, ctrl)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	stub := gostub.Stub(&branchPrivilegeBackExecutor,
 		func(context.Context, *Session, ...*BackgroundExecOption) (BackgroundExec, func(error) error, error) {
 			return bh, nil, nil
@@ -494,8 +485,7 @@ func TestBuildBranchOperandThreadsTheOperandTransaction(t *testing.T) {
 
 	t.Run("the pinned operand operator reaches the classifier on the local path", func(t *testing.T) {
 		pinned := mock_frontend.NewMockTxnOperator(ctrl)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, err := buildBranchOperand(ctx, ses, bh, pinned, "localdb", "t1")
 		require.NoError(t, err)
 		require.False(t, operand.isSubscription)
@@ -506,8 +496,7 @@ func TestBuildBranchOperandThreadsTheOperandTransaction(t *testing.T) {
 	t.Run("a second operand's operator is not aliased with the first", func(t *testing.T) {
 		first := mock_frontend.NewMockTxnOperator(ctrl)
 		second := mock_frontend.NewMockTxnOperator(ctrl)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		_, err := buildBranchOperand(ctx, ses, bh, first, "localdb", "t1")
 		require.NoError(t, err)
 		require.True(t, gotTxn == first)
@@ -528,8 +517,7 @@ func TestBuildBranchOperandThreadsTheOperandTransaction(t *testing.T) {
 				}, nil
 			})
 		t.Cleanup(routeStub.Reset)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		operand, err := buildBranchOperand(ctx, ses, bh, pinned, "sub3", "t1")
 		require.NoError(t, err)
 		require.True(t, operand.isSubscription)
@@ -569,8 +557,7 @@ func TestBranchClassificationUsesPinnedTransactionView(t *testing.T) {
 
 	t.Run("no ts hint classifies under the live statement transaction", func(t *testing.T) {
 		newRecordingResolver(t, func(string) (*plan.SubscriptionMeta, error) { return nil, nil })
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		require.NoError(t, requireBranchClassificationVisible(ctx, ses, bh, nil, "localdb", "t1"))
 		require.True(t, gotTxn == liveTxn,
 			"the current operator must classify unpinned operands, byte-identical to the pre-fix behavior")
@@ -579,8 +566,7 @@ func TestBranchClassificationUsesPinnedTransactionView(t *testing.T) {
 	t.Run("a resolved ts hint classifies under the pinned clone", func(t *testing.T) {
 		newRecordingResolver(t, func(string) (*plan.SubscriptionMeta, error) { return nil, nil })
 		liveTxn.EXPECT().CloneSnapshotOp(*ts).Return(pinnedTxn)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		require.NoError(t, requireBranchClassificationVisible(ctx, ses, bh, pinnedSnapshot, "localdb", "t1"))
 		require.True(t, gotTxn == pinnedTxn,
 			"a ts-pinned operand is classified in its snapshot namespace")
@@ -594,8 +580,7 @@ func TestBranchClassificationUsesPinnedTransactionView(t *testing.T) {
 			}, nil
 		})
 		liveTxn.EXPECT().CloneSnapshotOp(*ts).Return(pinnedTxn)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		err := requireBranchClassificationVisible(ctx, ses, bh, pinnedSnapshot, "sub3", "t2")
 		require.ErrorContains(t, err, "outside the publication's scope")
 		require.True(t, gotTxn == pinnedTxn)
@@ -605,8 +590,7 @@ func TestBranchClassificationUsesPinnedTransactionView(t *testing.T) {
 		injected := errors.New("subscription sub3 is invalid")
 		newRecordingResolver(t, func(string) (*plan.SubscriptionMeta, error) { return nil, injected })
 		liveTxn.EXPECT().CloneSnapshotOp(*ts).Return(pinnedTxn)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		err := requireBranchClassificationVisible(ctx, ses, bh, pinnedSnapshot, "sub3", "t1")
 		require.ErrorIs(t, err, injected)
 		require.True(t, gotTxn == pinnedTxn)

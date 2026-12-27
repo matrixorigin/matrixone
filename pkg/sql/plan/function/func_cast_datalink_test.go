@@ -17,8 +17,6 @@ package function
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
@@ -64,17 +62,11 @@ func TestCastToDatalinkValidatesValues(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_text.ToType(), test.values, test.nulls),
-					NewFunctionTestInput(datalinkType, []string{}, nil),
-				},
+			checkFunction(t, proc, test.cast,
 				NewFunctionTestResult(datalinkType, test.wantErr, test.want, test.wantNulls),
-				test.cast,
+				NewFunctionTestInput(types.T_text.ToType(), test.values, test.nulls),
+				NewFunctionTestInput(datalinkType, []string{}, nil),
 			)
-
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }

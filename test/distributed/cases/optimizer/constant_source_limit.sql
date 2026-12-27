@@ -59,4 +59,26 @@ select result from generate_series(3,1,1) as g limit 1;
 select result from generate_series(1,3,0) as g limit 1;
 select sql_calc_found_rows result from generate_series(1,3) as g limit 1;
 select found_rows() as n;
+
+-- Mixed-key Top may elide only a prefix proven equal for the compared rows.
+set session max_dop=1;
+select result from generate_series(1,8) as g order by repeat('fixed',2),result limit 1;
+select result from generate_series(1,8) as g order by result limit 1;
+-- @regex("Sort Key: .*INTERNAL, g.result INTERNAL",true)
+explain select result from generate_series(1,8) as g order by repeat('fixed',2),result limit 1;
+-- Later keys break ties deterministically even when the prefix is constant.
+select result from generate_series(1,6) as g order by repeat('fixed',2),result%2,result desc limit 3;
+select result from generate_series(1,6) as g order by repeat('fixed',2),result limit 2 offset 1;
+-- DESC keeps its default NULLS LAST collation; the final key orders NULL ties.
+select result from generate_series(1,6) as g order by repeat('fixed',2) desc,case when result%3=0 then null else cast(result as char) end desc,result limit 5;
+select count(*) as n, count(distinct result) as distinct_n, min(result) >= 1 and max(result) <= 3 as in_domain from (select result from generate_series(1,3) as g order by repeat('fixed',2),repeat('same',2) limit 2) as all_constant;
+prepare constant_prefix from 'select result from generate_series(1,6) as g order by repeat(?,2),result limit 1';
+set @prefix_a='a';
+execute constant_prefix using @prefix_a;
+set @prefix_b='b';
+execute constant_prefix using @prefix_b;
+deallocate prepare constant_prefix;
+-- Expression evaluation and its errors are not removed with comparator work.
+select result from generate_series(1,5) as g order by json_extract(case when result=2 then 'bad' else '{}' end,'$'),result limit 1;
+set session max_dop=default;
 drop database constant_source_limit;

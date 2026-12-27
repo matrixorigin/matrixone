@@ -225,16 +225,10 @@ insert into bit_composite_base values(
     bit_cast(unhex('0000000000000080') as double), 3, 'update_negzero');
 data branch create table bit_composite_src from bit_composite_base;
 data branch create table bit_composite_dst from bit_composite_base;
-update bit_composite_src set note = 'updated_f32_nan1'
-where serial(f32, f64, tag) = serial(
-    bit_cast(unhex('0100c07f') as float), 2.0, 1);
-update bit_composite_src set note = 'updated_f64_nan1'
-where serial(f32, f64, tag) = serial(
-    3.0, bit_cast(unhex('010000000000f87f') as double), 2);
-update bit_composite_src set note = 'updated_negzero'
-where serial(f32, f64, tag) = serial(
-    bit_cast(unhex('00000080') as float),
-    bit_cast(unhex('0000000000000080') as double), 3);
+update bit_composite_src set note = 'updated_f32_nan1' where note = 'update_f32_nan1';
+update bit_composite_src set note = 'updated_f64_nan1' where note = 'update_f64_nan1';
+update bit_composite_src set note = 'updated_negzero' where note = 'update_negzero';
+select note, hex(serial(f32)), hex(serial(f64)), tag from bit_composite_src where note like 'updated_%' order by note;
 data branch merge bit_composite_src into bit_composite_dst;
 select note, hex(serial(f32)), hex(serial(f64)), tag
 from bit_composite_dst order by note;

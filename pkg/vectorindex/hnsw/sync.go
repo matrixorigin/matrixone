@@ -466,6 +466,21 @@ func (s *HnswSync[T]) checkContains(sqlproc *sqlexec.SqlProcess, cdc *vectorinde
 }
 
 func (s *HnswSync[T]) insertAllInParallel(sqlproc *sqlexec.SqlProcess, maxcap uint, midx []int, cdc *vectorindex.VectorIndexCdc[T]) error {
+	// Reserve the exceptional row before starting workers. Its native index
+	// allocation and add need no lock and never change the regular cursor.
+	for j, row := range cdc.Data {
+		if row.PKey == -1 && midx[j] == -1 && row.Type != vectorindex.CDC_DELETE {
+			m, err := s.newMinusOneModel()
+			if err != nil {
+				return err
+			}
+			if err := m.Add(row.PKey, row.Vec); err != nil {
+				return err
+			}
+			midx[j] = len(s.indexes) - 1
+		}
+	}
+
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	err_chan := make(chan error, s.tblcfg.ThreadsBuild)
@@ -528,40 +543,28 @@ func (s *HnswSync[T]) insertAllInParallel(sqlproc *sqlexec.SqlProcess, maxcap ui
 func (s *HnswSync[T]) setupModel(sqlproc *sqlexec.SqlProcess, maxcap uint) error {
 
 	s.current = (*HnswModel[T])(nil)
-	s.last = (*HnswModel[T])(nil)
-	if len(s.indexes) == 0 {
-		// create a new model and do insert
+	// A singleton can be the newest model after build or sync. Never
+	// admit ordinary inserts into it, even after its row is deleted.
+	s.last = nil
+	for i := len(s.indexes) - 1; i >= 0; i-- {
+		if !s.indexes[i].minusOneModel() {
+			s.last = s.indexes[i]
+			break
+		}
+	}
+	if s.last == nil || uint(s.last.Len.Load()) >= s.last.MaxCapacity {
 		newmodel, err := s.newModel(maxcap)
 		if err != nil {
 			return err
 		}
 		s.indexes = append(s.indexes, newmodel)
 		s.last = newmodel
-	} else {
-		s.last = s.indexes[len(s.indexes)-1]
-		// last model not load yet so check the last.Len instead of Full()
-		idxlen := uint(s.last.Len.Load())
-		if idxlen >= s.last.MaxCapacity {
-			//os.Stderr.WriteString(fmt.Sprintf("full len %d, cap %d\n", idxlen, last.MaxCapacity))
-			// model is already full, create a new model for insert
-			newmodel, err := s.newModel(maxcap)
-			if err != nil {
-				return err
-			}
-			s.indexes = append(s.indexes, newmodel)
-			s.last = newmodel
-
-		} else {
-			//os.Stderr.WriteString(fmt.Sprintf("load model with index %d\n", len(s.indexes)-1))
-			// load last
-			s.last.LoadIndex(sqlproc, s.idxcfg, s.tblcfg, s.tblcfg.ThreadsBuild, false)
-			if err := s.last.EnsureRoom(s.headroom); err != nil {
-				return err
-			}
-		}
+		return nil
 	}
-
-	return nil
+	if err := s.last.LoadIndex(sqlproc, s.idxcfg, s.tblcfg, s.tblcfg.ThreadsBuild, false); err != nil {
+		return err
+	}
+	return s.last.EnsureRoom(s.headroom)
 }
 
 func (s *HnswSync[T]) sequentialUpdate(sqlproc *sqlexec.SqlProcess, maxcap uint, midx []int, cdc *vectorindex.VectorIndexCdc[T]) error {
@@ -572,7 +575,7 @@ func (s *HnswSync[T]) sequentialUpdate(sqlproc *sqlexec.SqlProcess, maxcap uint,
 		case vectorindex.CDC_UPSERT:
 			if midx[i] == -1 {
 				// cannot find key from existing model. simple insert
-				last, err := s.getLastModel(sqlproc, maxcap)
+				last, err := s.getLastModel(sqlproc, maxcap, row.PKey)
 				if err != nil {
 					return err
 				}
@@ -620,7 +623,7 @@ func (s *HnswSync[T]) sequentialUpdate(sqlproc *sqlexec.SqlProcess, maxcap uint,
 			}
 
 		case vectorindex.CDC_INSERT:
-			last, err := s.getLastModel(sqlproc, maxcap)
+			last, err := s.getLastModel(sqlproc, maxcap, row.PKey)
 			if err != nil {
 				return err
 			}
@@ -833,7 +836,27 @@ func (s *HnswSync[T]) getCurrentModel(sqlproc *sqlexec.SqlProcess, idx int) (*Hn
 	return s.current, nil
 }
 
-func (s *HnswSync[T]) getLastModel(sqlproc *sqlexec.SqlProcess, maxcap uint) (*HnswModel[T], error) {
+// newMinusOneModel reserves a singleton for an insert. Updates and
+// deletes find the existing model through checkContains like any other key.
+func (s *HnswSync[T]) newMinusOneModel() (*HnswModel[T], error) {
+	for _, m := range s.indexes {
+		if m.minusOneModel() && m.Len.Load() != 0 {
+			return nil, moerr.NewInternalErrorNoCtx("duplicate hnsw primary key -1")
+		}
+	}
+	m, err := s.newModel(1)
+	if err != nil {
+		return nil, err
+	}
+	m.Id += minusOneSuffix
+	s.indexes = append(s.indexes, m)
+	return m, nil
+}
+
+func (s *HnswSync[T]) getLastModel(sqlproc *sqlexec.SqlProcess, maxcap uint, key int64) (*HnswModel[T], error) {
+	if key == -1 {
+		return s.newMinusOneModel()
+	}
 
 	full, err := s.last.Full()
 	if err != nil {

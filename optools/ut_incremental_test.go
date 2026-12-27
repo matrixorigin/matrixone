@@ -118,7 +118,11 @@ if [[ "$MODE" == invalid ]]; then
  ! prepare_light_link_gate || exit 90
  exit 0
 fi
-prepare_light_link_gate || exit 91
+if [[ "$MODE" == enabled ]]; then
+ prepare_light_link_gate a b c || exit 83
+ [[ -z "$UT_LINK_DIR" && ${#LIGHT_TOOL_FLAGS[@]} == 0 ]] || exit 84
+fi
+prepare_light_link_gate a b c d || exit 91
 if [[ "$MODE" == enabled ]]; then
  [[ -d "$UT_LINK_DIR" && "${LIGHT_TOOL_FLAGS[0]}" == -toolexec ]] || exit 92
  [[ "$light_stage_parallel" == 6 ]] || exit 93

@@ -106,13 +106,16 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 			}
 			mustExec(t, ctx, conn, "delete from dst where id=1")
 			_, err = stmt.ExecContext(ctx, "2.5")
-			require.Error(t, err)
+			require.NoError(t, err)
 			var count int
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst").Scan(&count))
-			require.Zero(t, count)
+			require.Equal(t, 1, count)
+			var got int64
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
+			require.Equal(t, int64(3), got)
+			mustExec(t, ctx, conn, "delete from dst where id=1")
 			_, err = stmt.ExecContext(ctx, float64(-2.5))
 			require.NoError(t, err)
-			var got int64
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst").Scan(&got))
 			require.Equal(t, int64(-2), got)
 		})
@@ -135,9 +138,11 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 				{name: "integer_again", v: int64(127), u: uint64(math.MaxUint64), wantV: 127, wantU: math.MaxUint64},
 				{name: "null", wantNull: true},
 				{name: "string", v: "7", u: "8", wantV: 7, wantU: 8},
-				{name: "string_fraction", v: "2.5", u: int64(9), wantError: true},
+				{name: "string_fraction", v: "2.5", u: "2.5", wantV: 3, wantU: 3},
+				{name: "string_malformed", v: "malformed", u: int64(1), wantError: true},
 				{name: "signed_overflow", v: int64(128), u: uint64(0), wantError: true},
 				{name: "unsigned_underflow", v: int64(1), u: int64(-1), wantError: true},
+				{name: "unsigned_overflow", v: int64(1), u: "1e100", wantError: true},
 				{name: "recover", v: int64(9), u: uint64(9), wantV: 9, wantU: 9},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -145,12 +150,19 @@ func TestIssue28469IntegerAssignment(t *testing.T) {
 					_, err := stmt.ExecContext(ctx, tc.v, tc.u)
 					if tc.wantError {
 						require.Error(t, err)
-						if tc.name == "signed_overflow" || tc.name == "unsigned_underflow" {
+						if tc.name == "signed_overflow" || tc.name == "unsigned_underflow" || tc.name == "unsigned_overflow" {
 							require.ErrorContains(t, err, "out of range")
 						}
 						var changed int
 						require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from integer_reuse").Scan(&changed))
 						require.Zero(t, changed)
+						_, err = stmt.ExecContext(ctx, int64(9), uint64(9))
+						require.NoError(t, err)
+						var recoveredV int64
+						var recoveredU uint64
+						require.NoError(t, conn.QueryRowContext(ctx, "select v,u from integer_reuse where id=1").Scan(&recoveredV, &recoveredU))
+						require.Equal(t, int64(9), recoveredV)
+						require.Equal(t, uint64(9), recoveredU)
 						return
 					}
 					require.NoError(t, err)

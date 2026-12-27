@@ -198,6 +198,10 @@ message CNStoreHeartbeat {
   uint64          PersistedExpressionProtocolVersion = 25;
   CatalogMetadataCapabilities CatalogMetadataCapabilities = 26;
   CatalogMetadataAck CatalogMetadataAck = 27;
+  // The process generation is ViewMetadataAdmissionGeneration. Legacy
+  // heartbeats replayed during a stopped upgrade carry neither signal.
+  bool RegisterGCReader = 28;
+  bool GCReadersDrained = 29;
 }
 
 // CNAllocateID is the periodic message sent tp the HAKeeper by CN stores.
@@ -677,6 +681,9 @@ message DeleteCNStore {
   string StoreID = 1;
   // Unix nanoseconds chosen before the Raft proposal. Zero denotes a legacy command.
   int64 DownTime = 2;
+  // Explicit confirmation of external fencing after an unclean CN exit.
+  // Never set by the expiry checker. Only retires an unlisted generation.
+  uint64 FencedGCGeneration = 3;
 }
 
 // DeleteProxyStore deletes Proxy store from ProxyState to save hakeeper's memory.
@@ -875,6 +882,8 @@ message ClusterDetails {
   repeated ProxyStore ProxyStores = 4 [(gogoproto.nullable) = false];
   repeated DeletedStore DeletedStores = 5 [(gogoproto.nullable) = false];
   ViewMetadataAdmission ViewMetadataAdmission = 6;
+  // Additional non-routable processes that may still own snapshots.
+  repeated CNStore RetainedGCReaders = 7 [(gogoproto.nullable) = false];
 }
 
 // ClusterInfo provides a global view of all shards in the cluster. It
@@ -1057,6 +1066,17 @@ message HAKeeperRSMState {
   // A nonzero term identifies the committed LogStore expiry policy.
   uint64 LogStoreTimeoutPolicyTerm = 47;
   uint64 LogStoreTimeoutPolicyTicks = 48;
+  // Reader lifetime is independent of routing membership and deleted-store TTL.
+  // Keyed by the cluster-wide CN process generation.
+  map<uint64, GCReader> GCReaders = 49 [(gogoproto.nullable) = false];
+  // Highest retired GC reader generation for each CN UUID. A lower or equal
+  // generation cannot be resurrected by a delayed heartbeat.
+  map<string, uint64> RetiredGCReaderGenerations = 50;
+}
+
+message GCReader {
+  string UUID = 1;
+  string QueryAddress = 2;
 }
 
 // CatalogMetadataBarrierPhase is the durable catalog metadata lifecycle phase.

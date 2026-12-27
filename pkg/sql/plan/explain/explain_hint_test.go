@@ -73,33 +73,13 @@ func TestGetDecimalCastOptimizationHint(t *testing.T) {
 		{
 			name: "No cast - no hint",
 			filterList: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: 19, Width: 10, Scale: 2},
-					Expr: &plan.Expr_F{
-						F: &plan.Function{
-							Func: &plan.ObjectRef{ObjName: "="},
-							Args: []*plan.Expr{
-								{
-									Typ: plan.Type{Id: 19, Width: 10, Scale: 2},
-									Expr: &plan.Expr_Col{
-										Col: &plan.ColRef{Name: "price"},
-									},
-								},
-								{
-									Typ: plan.Type{Id: 19, Width: 10, Scale: 2},
-									Expr: &plan.Expr_Lit{
-										Lit: &plan.Literal{
-											Isnull: false,
-											Value: &plan.Literal_Decimal64Val{
-												Decimal64Val: &plan.Decimal64{A: 9999},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
+				plan.NewFunctionExpr(plan.Type{Id: 19, Width: 10, Scale: 2}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+					plan.NewColExpr(plan.Type{Id: 19, Width: 10, Scale: 2}, 0, 0, "price"),
+					plan.NewLiteralExpr(
+						plan.Type{Id: 19, Width: 10, Scale: 2},
+						&plan.Literal{Isnull: false, Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: 9999}}},
+					),
+				}),
 			},
 			wantHint: false,
 		},
@@ -146,23 +126,12 @@ func TestIsLiteral(t *testing.T) {
 	}{
 		{
 			name: "Literal constant",
-			expr: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value:  &plan.Literal_I64Val{I64Val: 100},
-					},
-				},
-			},
+			expr: plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 100}}),
 			want: true,
 		},
 		{
 			name: "Column reference",
-			expr: &plan.Expr{
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{Name: "price"},
-				},
-			},
+			expr: plan.NewColExpr(plan.Type{}, 0, 0, "price"),
 			want: false,
 		},
 		{
