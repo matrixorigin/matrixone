@@ -178,10 +178,12 @@ func TestIntegerMembershipExpressionLifetime(t *testing.T) {
 	t.Run("first", func(t *testing.T) {
 		first := ov.testEval(t)
 		run(t, first, 0, true)
-		t.Run("second", func(t *testing.T) {
+		secondOK := t.Run("second", func(t *testing.T) {
 			run(t, ov.testEval(t), 16, false)
 		})
-		run(t, first, 0, true)
+		if secondOK {
+			run(t, first, 0, true)
+		}
 	})
 	require.Equal(t, before, proc.Mp().CurrNB())
 }
