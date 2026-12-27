@@ -165,3 +165,50 @@ func TestHnswParamsFromTree_InvalidOpType(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 	require.Contains(t, err.Error(), "invalid op_type")
 }
+
+func TestHnswParamsFromTree_AsyncRejectsNonLowercaseOpType(t *testing.T) {
+	for _, opType := range []string{
+		"VECTOR_L2_OPS", "Vector_L2_OPS",
+		"VECTOR_L2SQ_OPS", "Vector_L2SQ_OPS",
+		"VECTOR_IP_OPS", "Vector_IP_OPS",
+		"VECTOR_COSINE_OPS", "Vector_Cosine_OPS",
+	} {
+		t.Run(opType, func(t *testing.T) {
+			idx := &tree.Index{IndexOption: &tree.IndexOption{
+				AlgoParamVectorOpType: opType,
+				Async:                 true,
+			}}
+			_, err := CatalogHooks{}.ParamsFromTree(idx)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+			require.EqualError(t, err, "internal error: Invalid op_type")
+		})
+	}
+}
+
+func TestHnswParamsFromTree_AsyncOpTypeControls(t *testing.T) {
+	for _, opType := range []string{
+		metric.OpType_L2Distance,
+		metric.OpType_L2sqDistance,
+		metric.OpType_InnerProduct,
+		metric.OpType_CosineDistance,
+	} {
+		t.Run(opType, func(t *testing.T) {
+			idx := &tree.Index{IndexOption: &tree.IndexOption{
+				AlgoParamVectorOpType: opType,
+				Async:                 true,
+			}}
+			got, err := CatalogHooks{}.ParamsFromTree(idx)
+			require.NoError(t, err)
+			require.Equal(t, opType, got[catalog.IndexAlgoParamOpType])
+			require.Equal(t, "true", got[catalog.Async])
+		})
+	}
+
+	// Synchronous DDL retains the raw value here and rejects it in hnsw_create.
+	idx := &tree.Index{IndexOption: &tree.IndexOption{AlgoParamVectorOpType: "VECTOR_L2SQ_OPS"}}
+	got, err := CatalogHooks{}.ParamsFromTree(idx)
+	require.NoError(t, err)
+	require.Equal(t, "VECTOR_L2SQ_OPS", got[catalog.IndexAlgoParamOpType])
+	require.NotContains(t, got, catalog.Async)
+}
