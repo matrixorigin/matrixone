@@ -31,8 +31,7 @@ import (
 func Test_buildShowGrantsResolvesGrantedObjectScope(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	p, err := runOneStmt(mock, t, "show grants for ROLE role1")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "show grants for ROLE role1")
 	require.NotNil(t, p)
 	require.NotNil(t, p.GetQuery())
 

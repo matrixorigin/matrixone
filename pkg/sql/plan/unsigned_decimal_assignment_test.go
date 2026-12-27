@@ -81,12 +81,10 @@ func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 			cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.NotEmpty(t, cols)
 			require.Equal(t, tc.colName, cols[0].Name)
@@ -98,12 +96,9 @@ func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
 	}
 
 	t.Run("integer unsigned channels stay out of the decimal mask axis", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table ud_t8 (a tinyint unsigned, b decimal(10,2))", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "create table ud_t8 (a tinyint unsigned, b decimal(10,2))")
 		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmt)
 		cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 		require.Zero(t, cols[0].Typ.GetNumericAttributes(), "integer columns keep the legacy signedness channel")
 		require.Zero(t, cols[1].Typ.GetNumericAttributes())
@@ -146,17 +141,13 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 			"create table sd_signed (a decimal(10,2) default -1.5)", 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		_, err = BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		mustBuildPlan(t, ctx, stmt)
 	})
 
 	t.Run("constant non-negative default persists the admission composition", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table sd_ok (a decimal(10,2) unsigned default 1.25)", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "create table sd_ok (a decimal(10,2) unsigned default 1.25)")
 		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmt)
 		def := built.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault()
 		require.NotNil(t, def)
 		text := def.GetExpr().String()
@@ -172,8 +163,7 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 			"create table sd_null_u (a decimal(10,2) unsigned default null)",
 			"create table sd_null_s (a decimal(10,2) default null)",
 		} {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			built, err := BuildPlan(ctx, stmt, false, nil)
 			require.NoError(t, err, sql)
 			def := built.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault()
@@ -186,9 +176,7 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 	})
 
 	t.Run("volatile negative-producing default passes authoring", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table sd_vol (a decimal(10,2) unsigned default (-1-rand()))", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "create table sd_vol (a decimal(10,2) unsigned default (-1-rand()))")
 		defer stmt.Free()
 		built, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err, "volatile sources are validated at replay, never at authoring")
@@ -219,8 +207,7 @@ func TestBuildDDLUnsignedDecimalOnUpdateStrictConstant(t *testing.T) {
 
 	parsedExpr := func(t *testing.T, sql string) tree.Expr {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		sel, ok := stmt.(*tree.Select).Select.(*tree.SelectClause)
 		require.True(t, ok)
@@ -311,12 +298,9 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 	newUnsignedDecimalMockTable(ctx)
 
 	t.Run("plain insert composes mode-resolved admission on the attributed column only", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert into ud_ins(a, b) values (-1.5, -2.5)", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "insert into ud_ins(a, b) values (-1.5, -2.5)")
 		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmt)
 		text := built.String()
 		// The composition appears at the VALUES-rowset layer and again at the
 		// projection assignment boundary; the admission is policy-idempotent,
@@ -332,12 +316,9 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 	})
 
 	t.Run("insert ignore switches both boundary layers to the ignore entry", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert ignore into ud_ins(a, b) values (-1.5, -2.5)", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "insert ignore into ud_ins(a, b) values (-1.5, -2.5)")
 		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmt)
 		text := built.String()
 		admissions := strings.Count(text, unsignedDecimalAdmissionIgnoreQuoted)
 		require.GreaterOrEqual(t, admissions, 1, text)
@@ -355,12 +336,9 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 				Default: &plan.Default{NullAbility: true}},
 		)
 		ctx.objects["sd_ins"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "sd_ins"}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert into sd_ins(b) values (-2.5)", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "insert into sd_ins(b) values (-2.5)")
 		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmt)
 		require.Zero(t, strings.Count(built.String(), "unsigned_decimal_admission"),
 			"a plain signed DECIMAL keeps the pre-change assignment shapes")
 	})
@@ -566,8 +544,7 @@ func TestAlterModifyUnsignedDomainForcesCopy(t *testing.T) {
 
 	algorithmOf := func(t *testing.T, sql string) plan.AlterTable_AlgorithmType {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		built, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err, sql)

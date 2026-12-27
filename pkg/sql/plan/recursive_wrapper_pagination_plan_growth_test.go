@@ -34,8 +34,7 @@ func buildPaginationStagePlan(t *testing.T, stages int) string {
 		inner = "(" + inner + " LIMIT 2 OFFSET 1)"
 	}
 	sql := "WITH RECURSIVE q(n) AS (WITH x AS (SELECT 1 AS a) " + inner + ") SELECT n FROM q"
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 	mock := newTestOptimizer(t)
 	query, err := mock.Optimize(stmt)

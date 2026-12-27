@@ -30,10 +30,9 @@ func TestTimeWindowRepeatedBoundaryProjectionKeepsType(t *testing.T) {
 		NotNullable: true,
 	}
 
-	p, err := runOneStmt(mock, t, `select _wstart, _wend, max(b), _wstart
+	p := mustPlan(t, mock, `select _wstart, _wend, max(b), _wstart
 		from select_test.bind_select
 		interval(a, 10, minute) sliding(5, minute) fill(linear)`)
-	require.NoError(t, err)
 	require.NotEmpty(t, p.GetQuery().Nodes)
 
 	root := p.GetQuery().Nodes[len(p.GetQuery().Nodes)-1]

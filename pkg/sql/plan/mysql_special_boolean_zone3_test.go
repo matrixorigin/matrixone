@@ -117,8 +117,7 @@ func TestCrossBlockTruthOverInjectiveDeclarationsStaysExact(t *testing.T) {
 			assert: requireSetStorageIFFCondition},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.sql)
-			require.NoError(t, err, tc.sql)
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), tc.sql)
 			tc.assert(t, p, tc.sql)
 		})
 	}
@@ -392,8 +391,7 @@ func TestNumericSetInListRecoversStorageAcrossBoundaries(t *testing.T) {
 	t.Run("native session keeps base's unconditional numeric contract", func(t *testing.T) {
 		sql := "select v in (2) from (select distinct s as v from set_empty_member_t) d"
 		opt, _ := nativeModeOptimizer(t)
-		p, err := runOneStmt(opt, t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlan(t, opt, sql)
 		storageAssert(t, p, sql)
 	})
 	t.Run("boolean truth bounds stay fail-closed separately", func(t *testing.T) {
@@ -404,8 +402,7 @@ func TestNumericSetInListRecoversStorageAcrossBoundaries(t *testing.T) {
 	})
 	t.Run("empty-label ENUM retains its ordinal", func(t *testing.T) {
 		sql := "select v in (1) from (select distinct e as v from enum_empty_label_t) d"
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 		require.Nil(t, findPlanFunctionExpr(p, moEnumCastValueToIndexFun))
 	})
 }

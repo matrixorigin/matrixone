@@ -80,8 +80,7 @@ func TestShowCreateTableTracksTargetDependency(t *testing.T) {
 	require.NotNil(t, def)
 	def.DbId, def.TblId, def.Version = 42, 100, 7
 
-	p, err := runOneStmt(mock, t, "show create table nation")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "show create table nation")
 	target := showPrepareTargetDependency(t, p, "nation")
 	require.Equal(t, int64(42), target.GetDb())
 	require.Equal(t, int64(100), target.GetObj())
@@ -120,8 +119,7 @@ func TestShowCreateTableTracksForeignKeyParentDependency(t *testing.T) {
 	mock.ctxt.tables["fk_child"] = childDef
 	mock.ctxt.objects["fk_child"] = &plan.ObjectRef{SchemaName: "db", ObjName: "fk_child", Db: 42, Schema: 42, Obj: 200}
 
-	p, err := runOneStmt(mock, t, "show create table fk_child")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "show create table fk_child")
 	target := showPrepareTargetDependency(t, p, "fk_child")
 	require.Equal(t, int64(200), target.GetObj())
 
@@ -158,8 +156,7 @@ func TestShowCreateViewTracksTargetDependency(t *testing.T) {
 			def.TableType = catalog.SystemViewRel
 			def.ViewSql.View = `{"Stmt":"create view v1 as select n_name from nation","DefaultDatabase":"tpch"}`
 
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, sql)
 			target := showPrepareTargetDependency(t, p, "v1")
 			require.Equal(t, int64(52), target.GetDb())
 			require.Equal(t, int64(200), target.GetObj())
@@ -189,8 +186,7 @@ func TestShowIndexTracksTargetDependency(t *testing.T) {
 			require.NotNil(t, def)
 			def.DbId, def.TblId, def.Version = 62, 300, 13
 
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			target := showPrepareTargetDependency(t, p, tc.table)
 			require.Equal(t, int64(62), target.GetDb())
 			require.Equal(t, int64(300), target.GetObj())

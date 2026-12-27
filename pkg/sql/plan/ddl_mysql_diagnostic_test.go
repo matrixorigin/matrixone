@@ -87,8 +87,7 @@ func TestDDLColumnLengthBoundaryAndCastControl(t *testing.T) {
 		"alter table nation change column n_name Renamed255 binary(255)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err = buildSingleStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			mustBuildAndCopy(t, newTestOptimizer(t), sql)
 		})
 	}
 
@@ -139,8 +138,7 @@ func TestRegularIndexMissingColumnValidControls(t *testing.T) {
 		"alter table nation add index idx_valid_alter (n_comment)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := buildSingleStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			mustBuildAndCopy(t, newTestOptimizer(t), sql)
 		})
 	}
 }

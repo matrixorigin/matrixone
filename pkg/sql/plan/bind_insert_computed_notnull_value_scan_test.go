@@ -20,8 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -114,10 +112,8 @@ func TestInsertIgnorePreInsertForComputedNotNull(t *testing.T) {
 func computedDriveValueScan(t *testing.T, ddl string, insertSQL string) *planpb.Node {
 	t.Helper()
 	mock := newTestOptimizer(t)
-	stmt, err := parsers.ParseOne(mock.CurrentContext().GetContext(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
-	createPlan, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), ddl)
+	createPlan := mustBuildPlan(t, mock.CurrentContext(), stmt)
 	stmt.Free()
 	tableDef := createPlan.GetDdl().GetCreateTable().GetTableDef()
 	// The modern INSERT admission check admits targets by durable relkind.
@@ -153,8 +149,7 @@ func computedDriveValueScan(t *testing.T, ddl string, insertSQL string) *planpb.
 	mock.ctxt.legacyObjectOwners[tableName] = qualifiedName
 	mock.ctxt.id2name[tableID] = qualifiedName
 
-	logicPlan, err := runOneStmt(mock, t, insertSQL)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, insertSQL)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	var valueScan *planpb.Node

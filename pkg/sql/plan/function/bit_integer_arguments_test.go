@@ -99,8 +99,7 @@ func TestBitIntegerArgumentCanonicalBinding(t *testing.T) {
 		require.ErrorContains(t, err, "legacy execution only")
 	}
 	for _, source := range []types.T{types.T_array_float32, types.T_array_float64} {
-		resolved, err := GetFunctionByName(context.Background(), "hex", []types.Type{source.ToType()})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "hex", []types.Type{source.ToType()})
 		_, id := DecodeOverloadID(resolved.GetEncodedOverloadID())
 		want := int32(6)
 		if source == types.T_array_float64 {

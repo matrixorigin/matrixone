@@ -40,8 +40,7 @@ func graphPlanBuilder(t *testing.T, joinType planpb.Node_JoinType, rows, ndv flo
 		return expr
 	}
 	bind := func(op string, left, right *planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), op, []*planpb.Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), op, []*planpb.Expr{left, right})
 		return expr
 	}
 	scan := func(id, tag int32) *planpb.Node {
@@ -286,9 +285,8 @@ func TestRightJoinBuildSideNeedsKnownRightInput(t *testing.T) {
 				}
 				// A scan's tag is its node ID plus one.
 				equal := func(leftTag, leftPos, rightTag, rightPos int32) []*planpb.Expr {
-					expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=",
+					expr := mustBindFunction(t, ctx.GetContext(), "=",
 						[]*planpb.Expr{col(leftTag, leftPos), col(rightTag, rightPos)})
-					require.NoError(t, err)
 					return []*planpb.Expr{expr}
 				}
 
@@ -768,9 +766,7 @@ func TestFanoutCeilingRowsOfGroupsAndFilters(t *testing.T) {
 			scan.Stats.Outcnt, scan.Stats.Selectivity = tc.input, tc.input/rows
 			key := DeepCopyExpr(builder.qry.Nodes[5].OnList[0].GetF().Args[1])
 			if tc.key != "" {
-				var err error
-				key, err = BindFuncExprImplByPlanExpr(builder.GetContext(), tc.key, []*planpb.Expr{key})
-				require.NoError(t, err)
+				key = mustBindFunction(t, builder.GetContext(), tc.key, []*planpb.Expr{key})
 			}
 			agg := &planpb.Node{NodeId: 6, NodeType: planpb.Node_AGG, Children: []int32{4}, GroupBy: []*planpb.Expr{key}}
 			if tc.having {

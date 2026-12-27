@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -373,8 +372,7 @@ func TestScalarTotalQuietExprsNeverWarn(t *testing.T) {
 		for i := range args {
 			args[i] = DeepCopyExpr(args[i])
 		}
-		expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, proc.Ctx, name, args)
 		return expr
 	}
 	constant := makePlan2Int64ConstExprWithType
@@ -389,8 +387,7 @@ func TestScalarTotalQuietExprsNeverWarn(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(bat.Vecs[1], dv, null, proc.Mp()))
 		bat.SetRowCount(1)
 		defer bat.Clean(proc.Mp())
-		executor, err := colexec.NewExpressionExecutor(proc, expr)
-		require.NoError(t, err)
+		executor := mustNewExecutor(t, proc, expr)
 		defer executor.Free()
 		vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
 		if err != nil {

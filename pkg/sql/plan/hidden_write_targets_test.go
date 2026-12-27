@@ -40,8 +40,7 @@ func hiddenWriteOptimizer(t *testing.T) *MockOptimizer {
 		"create table hidden_no_key(a int)",
 		"create table hidden_generated(a int,g int generated always as(a+1) stored)",
 	} {
-		built, err := runOneStmt(mock, t, ddl)
-		require.NoError(t, err)
+		built := mustPlan(t, mock, ddl)
 		table := built.GetDdl().GetCreateTable().TableDef
 		table.TblId = uint64(88000 + i)
 		table.TableType = catalog.SystemOrdinaryRel
@@ -271,8 +270,7 @@ func TestHiddenGeneratedCopyTarget(t *testing.T) {
 func TestLoadSetFilteredColumnLookup(t *testing.T) {
 	mock := hiddenWriteOptimizer(t)
 	table := &TableDef{Name: "filtered", Cols: []*ColDef{{Name: "b"}, {Name: "a"}}, Name2ColIndex: map[string]int32{"a": 4, "b": 7}}
-	stmt, err := mysql.ParseOne(t.Context(), "load data inline format='csv',data='1,2' into table filtered (a,b) set A=nullif(a,0),b=nullif(b,0)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "load data inline format='csv',data='1,2' into table filtered (a,b) set A=nullif(a,0),b=nullif(b,0)")
 	defer stmt.Free()
 	param := stmt.(*tree.Load).Param
 	before := tree.String(stmt, dialect.MYSQL)
@@ -305,8 +303,7 @@ func TestHiddenLegacyLoadFilteredColumns(t *testing.T) {
 	table := &TableDef{Name: "filtered", Cols: []*ColDef{a, b, hidden}, Name2ColIndex: map[string]int32{"a": 1, "b": 4, hidden.Name: 7}}
 	for _, columns := range []string{"b,@v,a", "missing", catalog.FakePrimaryKeyColName} {
 		t.Run(columns, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), "load data inline format='csv',data='1' into table filtered ("+columns+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "load data inline format='csv',data='1' into table filtered ("+columns+")")
 			defer stmt.Free()
 			project, positions, inputs, resolved, err := getExternalWithColListProject(stmt.(*tree.Load), &mock.ctxt, table, table.Name)
 			if columns != "b,@v,a" {

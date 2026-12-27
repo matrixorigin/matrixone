@@ -31,8 +31,7 @@ func TestIndexFileChunksInternalOnly(t *testing.T) {
 	opt = newTestOptimizer(t)
 	mc := opt.CurrentContext().(*MockCompilerContext)
 	mc.SetContext(defines.AttachInternalExecutor(mc.GetContext()))
-	p, err := runOneStmt(opt, t, sql)
-	require.NoError(t, err)
+	p := mustPlan(t, opt, sql)
 	var found bool
 	for _, node := range p.GetQuery().GetNodes() {
 		if node.GetTableDef().GetTblFunc().GetName() == indexFileChunksFuncName {

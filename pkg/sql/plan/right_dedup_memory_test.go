@@ -255,8 +255,7 @@ func TestCachedRightDedupGrowthReplansAtMapBoundary(t *testing.T) {
 	stmts, err := mysql.Parse(ctx.GetContext(), "insert into nation select r_regionkey % 100,r_name,r_regionkey,r_comment from region", 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
-	cached, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	cached := mustBuildPlan(t, ctx, stmts[0])
 	findDedup := func(p *planpb.Plan) *planpb.Node {
 		for _, n := range p.GetQuery().Nodes {
 			if n.NodeType == planpb.Node_JOIN && n.JoinType == planpb.Node_DEDUP {
@@ -274,8 +273,7 @@ func TestCachedRightDedupGrowthReplansAtMapBoundary(t *testing.T) {
 	changed, err = CachedPlanStatsChanged(cached, ctx)
 	require.NoError(t, err)
 	require.True(t, changed)
-	fresh, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	fresh := mustBuildPlan(t, ctx, stmts[0])
 	require.False(t, findDedup(fresh).IsRightJoin, "%s", fresh.String())
 	require.True(t, findDedup(cached).IsRightJoin, "admission must not patch the borrowed generation")
 }

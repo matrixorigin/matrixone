@@ -33,14 +33,12 @@ func TestLiteralZeroValueWindowComputedColumn(t *testing.T) {
 			table.Cols[1].Default.NullAbility = true
 			table.Cols[1].Unique = unique
 
-			direct, err := runOneStmt(optimizer, t, "select b as x from bvt_test1.t1 order by x")
-			require.NoError(t, err)
+			direct := mustPlan(t, optimizer, "select b as x from bvt_test1.t1 order by x")
 			directColumn := GetResultColumnsFromPlan(direct)[0]
 			require.Equal(t, "t1", directColumn.OriginTblName)
 			require.Equal(t, unique, directColumn.Unique)
 
-			logical, err := runOneStmt(optimizer, t, "select x from (select lag(b,0) over (partition by c order by a) x from bvt_test1.t1) w order by x")
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, "select x from (select lag(b,0) over (partition by c order by a) x from bvt_test1.t1) w order by x")
 			require.False(t, reachableNodeType(logical.GetQuery(), planpb.Node_WINDOW))
 			columns := GetResultColumnsFromPlan(logical)
 			require.Len(t, columns, 1)
@@ -77,8 +75,7 @@ func TestLiteralZeroValueWindow(t *testing.T) {
 			require.NotNil(t, table)
 			table.Cols[1].Typ.NotNullable = false
 			table.Cols[1].Default.NullAbility = true
-			logical, err := runOneStmt(optimizer, t, tt.sql)
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, tt.sql)
 			query := logical.GetQuery()
 			require.Equal(t, tt.wantWindow, reachableNodeType(query, planpb.Node_WINDOW))
 			if !tt.wantWindow {

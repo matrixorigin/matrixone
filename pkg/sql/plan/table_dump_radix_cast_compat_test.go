@@ -19,8 +19,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 
 	"github.com/gogo/protobuf/proto"
@@ -64,8 +62,7 @@ func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 	// The historical v1 policy can replay the genuinely released narrow
 	// declaration, while a new author must reject that out-of-range cast.
 	const narrowDDL = "create table radix_legacy(a int primary key, d decimal(4,4) default (cast(x'41' as decimal(4,4))), g decimal(4,4) as (cast(x'41' as decimal(4,4))) stored)"
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, narrowDDL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), narrowDDL)
 	defer stmt.Free()
 	_, err = BuildPlan(compiler, stmt, false, nil)
 	require.Error(t, err)
@@ -79,17 +76,14 @@ func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 
 	const wideDDL = "create table radix_current(a int primary key, d decimal(6,4) default (cast(x'41' as decimal(6,4))), g decimal(6,4) as (cast(b'1000001' as decimal(6,4))) stored)"
 	def := tableDumpDDLCreate(t, compiler, wideDDL)
-	sensitive, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	sensitive = mustAnalyzeDumpBindings(t, compiler, def, def)
 	require.True(t, sensitive)
 	compiler.SetContext(function.WithPersistedRadixBinding(original, true))
 	old := tableDumpDDLCreate(t, compiler, wideDDL)
 	compiler.SetContext(original)
 	require.False(t, sameTableDumpBoundExpression(old.Cols[1].Default.Expr, def.Cols[1].Default.Expr))
-	_, err = AnalyzeTableDumpBindings(compiler, old, def)
-	require.NoError(t, err)
-	_, err = AnalyzeTableDumpBindings(compiler, def, old)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, old, def)
+	mustAnalyzeDumpBindings(t, compiler, def, old)
 	recovered, _, err := RecoverTableDumpV1Bindings(compiler, def)
 	require.NoError(t, err)
 	require.NotNil(t, recovered, "a same-declaration new target must restore v1's historical expressions")
@@ -119,14 +113,12 @@ func TestTableDumpReleasedRadixCatalogWire(t *testing.T) {
 	require.NoError(t, def.Cols[1].Default.Unmarshal(d))
 	require.NoError(t, def.Cols[2].GeneratedCol.Unmarshal(g))
 	before := proto.Clone(def).(*pb.TableDef)
-	sensitive, err := AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	sensitive := mustAnalyzeDumpBindings(t, compiler, def, def)
 	require.True(t, sensitive)
 	require.True(t, proto.Equal(before, def))
 	target := tableDumpDDLCreate(t, compiler,
 		"create table t(id int primary key, d decimal(6,4) default (cast(0x41 as decimal(6,4))), g decimal(6,4) as (cast(0x41 as decimal(6,4))) stored, new_d decimal(6,4) default (cast(0x41 as decimal(6,4))))")
-	_, err = AnalyzeTableDumpBindings(compiler, target, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, target, def)
 	forged := DeepCopyTableDef(def, true)
 	forged.Cols[1].Default.Expr.GetLit().GetDecimal64Val().A = 66
 	_, err = AnalyzeTableDumpBindings(compiler, target, forged)

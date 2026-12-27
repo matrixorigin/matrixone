@@ -20,7 +20,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -43,8 +42,7 @@ func TestCRC32DefaultPreserveRejectsConvertedInput(t *testing.T) {
 			Expr:         legacyCRC32Expr(),
 		},
 	}
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 
@@ -78,8 +76,7 @@ func TestCRC32DefaultPreserveKeepsMatchingInput(t *testing.T) {
 			Expr:         legacyCRC32Expr(),
 		},
 	}
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	matching := []*planpb.ColDef{
@@ -148,8 +145,7 @@ func TestCRC32UnchangedDefaultClauseRejectsConvertedSiblingInput(t *testing.T) {
 			Expr:         legacyCRC32Expr(),
 		},
 	}
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t(c bigint unsigned not null default (crc32(j)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t(c bigint unsigned not null default (crc32(j)))")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	preserved, err := unchangedCRC32ColumnClauses(proc.Ctx, source, col, typ, proc)

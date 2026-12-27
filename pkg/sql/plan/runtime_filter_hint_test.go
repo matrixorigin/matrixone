@@ -88,12 +88,11 @@ func TestScalarPredicateRuntimeFilterDisableHint(t *testing.T) {
 			service := optimizer.CurrentContext().GetProcess().GetService()
 			setPlanTestGlobalVariable(t, service, moruntime.MOProtocolVersion, defines.MORPCVersion43)
 			setPlanTestGlobalVariable(t, service, "optimizer_hints", tc.hint)
-			logicPlan, err := runOneStmt(optimizer, t, `
+			logicPlan := mustPlan(t, optimizer, `
 				select n.n_name from tpch.nation n
 				where n.n_regionkey = (
 					select r.r_regionkey from tpch.region r where r.r_name = 'EUROPE'
 				)`)
-			require.NoError(t, err)
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 			var single *planpb.Node

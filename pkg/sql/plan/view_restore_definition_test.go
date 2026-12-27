@@ -252,8 +252,7 @@ func TestStoredViewPowerBinding(t *testing.T) {
 		statements, err := mysql.Parse(compiler.GetContext(), sql, 1)
 		require.NoError(t, err)
 		defer statements[0].Free()
-		p, err := BuildPlan(compiler, statements[0], false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, compiler, statements[0])
 		return p
 	}
 	store := func(name, sql string, def *TableDef, current bool) {

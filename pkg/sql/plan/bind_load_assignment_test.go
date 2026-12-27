@@ -54,17 +54,14 @@ func TestLocalLoadTimeAssignmentAndDecoderPolicies(t *testing.T) {
 		t.Run(fmt.Sprintf("legacy%v", legacy), func(t *testing.T) {
 			proc := testutil.NewPlanProcess(t)
 			ctx := NewMockCompilerContext(true, proc)
-			create, err := mysql.ParseOne(t.Context(), "create table local_time_load(v time(6))", 1)
-			require.NoError(t, err)
+			create := mustParseStmt(t, t.Context(), "create table local_time_load(v time(6))")
 			defer create.Free()
-			ddl, err := BuildPlan(ctx, create, false, nil)
-			require.NoError(t, err)
+			ddl := mustBuildPlan(t, ctx, create)
 			table := ddl.GetDdl().GetCreateTable().TableDef
 			table.TblId = 990004
 			ctx.tables["local_time_load"] = table
 			ctx.objects["local_time_load"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "local_time_load"}
-			parsed, err := mysql.ParseOne(t.Context(), "load data local infile 'client.csv' into table local_time_load", 1)
-			require.NoError(t, err)
+			parsed := mustParseStmt(t, t.Context(), "load data local infile 'client.csv' into table local_time_load")
 			defer parsed.Free()
 			stmt := parsed.(*tree.Load)
 			build := func() (*planpb.Plan, error) {
@@ -104,7 +101,7 @@ func TestLocalLoadTimeAssignmentAndDecoderPolicies(t *testing.T) {
 			// LOCAL Parquet is rejected by both real planner entries before a
 			// reader can run; its nonexistent implicit policy needs no runtime bit.
 			stmt.Param.Format = tree.PARQUET
-			_, err = build()
+			_, err := build()
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
 			require.ErrorContains(t, err, "load parquet local")
 		})
@@ -216,12 +213,10 @@ func TestLegacyLoadTimeAndMediumIntAssignmentBeforeDefaults(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	setLoadAssignmentProtocol(t, proc)
 	ctx := NewMockCompilerContext(true, proc)
-	create, err := mysql.ParseOne(t.Context(),
-		"create table mixed_load(t time(6), m mediumint, u mediumint unsigned, n int, d time(6) default (t))", 1)
-	require.NoError(t, err)
+	create := mustParseStmt(t, t.Context(),
+		"create table mixed_load(t time(6), m mediumint, u mediumint unsigned, n int, d time(6) default (t))")
 	defer create.Free()
-	ddl, err := BuildPlan(ctx, create, false, nil)
-	require.NoError(t, err)
+	ddl := mustBuildPlan(t, ctx, create)
 	table := ddl.GetDdl().GetCreateTable().TableDef
 	table.TblId = 990002
 	table.Name2ColIndex = make(map[string]int32, len(table.Cols))
@@ -230,9 +225,8 @@ func TestLegacyLoadTimeAndMediumIntAssignmentBeforeDefaults(t *testing.T) {
 	}
 	ctx.tables["mixed_load"] = table
 	ctx.objects["mixed_load"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "mixed_load"}
-	load, err := mysql.ParseOne(t.Context(),
-		"load data inline format='csv', data='00:00:00,1,2,3' into table mixed_load fields terminated by ',' (t,m,u,n)", 1)
-	require.NoError(t, err)
+	load := mustParseStmt(t, t.Context(),
+		"load data inline format='csv', data='00:00:00,1,2,3' into table mixed_load fields terminated by ',' (t,m,u,n)")
 	defer load.Free()
 	// Call the legacy planner directly: the modern binder's helper does not
 	// exercise its separate assignment projection loop.
@@ -272,11 +266,9 @@ func TestTextLoadTimeScanTypes(t *testing.T) {
 				proc := testutil.NewPlanProcess(t)
 				setLoadAssignmentProtocol(t, proc)
 				ctx := NewMockCompilerContext(true, proc)
-				create, err := mysql.ParseOne(t.Context(), "create table text_time_load(t time(6), n int)", 1)
-				require.NoError(t, err)
+				create := mustParseStmt(t, t.Context(), "create table text_time_load(t time(6), n int)")
 				defer create.Free()
-				ddl, err := BuildPlan(ctx, create, false, nil)
-				require.NoError(t, err)
+				ddl := mustBuildPlan(t, ctx, create)
 				table := ddl.GetDdl().GetCreateTable().TableDef
 				table.TblId = 990003
 				table.Name2ColIndex = make(map[string]int32, len(table.Cols))
@@ -438,8 +430,7 @@ func TestLoadRuneAssignmentExecution(t *testing.T) {
 				exprs := map[string]*planpb.Expr{"v": expr}
 				require.NoError(t, builder.applyLoadAssignmentCasts(table, exprs, false))
 				require.Equal(t, typ.Id, exprs["v"].Typ.Id)
-				executor, err := colexec.NewExpressionExecutor(proc, exprs["v"])
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, exprs["v"])
 				defer executor.Free()
 				input := batch.NewWithSize(1)
 				input.Vecs[0] = vector.NewVec(inputVecType, proc.Mp())

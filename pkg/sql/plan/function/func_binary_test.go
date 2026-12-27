@@ -2802,19 +2802,17 @@ func TestConvTypeCheckAcceptsNullBase(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = GetFunctionByName(context.Background(), "conv", []types.Type{
+	mustResolveFunction(t, context.Background(), "conv", []types.Type{
 		types.T_varchar.ToType(),
 		types.T_int64.ToType(),
 		types.T_any.ToType(),
 	})
-	require.NoError(t, err)
 
-	parameter, err := GetFunctionByName(ctx, "conv", []types.Type{
+	parameter := mustResolveFunction(t, ctx, "conv", []types.Type{
 		types.T_any.ToType(),
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(13), parameter.overloadId)
 	require.False(t, parameter.needCast)
 }
@@ -4071,8 +4069,7 @@ func TestFromUnixTimeReturnType(t *testing.T) {
 		{name: "decimal scale 9", input: types.New(types.T_decimal256, 65, 9), scale: 6},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "from_unixtime", []types.Type{test.input})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "from_unixtime", []types.Type{test.input})
 			got := resolved.GetReturnType()
 			require.Equal(t, types.T_datetime, got.Oid)
 			require.Equal(t, test.scale, got.Scale)
@@ -4080,8 +4077,7 @@ func TestFromUnixTimeReturnType(t *testing.T) {
 			if test.input.Oid.IsDecimal() {
 				_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 				require.Equal(t, int32(3), overload)
-				formatted, err := GetFunctionByName(context.Background(), "from_unixtime", []types.Type{test.input, types.T_varchar.ToType()})
-				require.NoError(t, err)
+				formatted := mustResolveFunction(t, context.Background(), "from_unixtime", []types.Type{test.input, types.T_varchar.ToType()})
 				_, overload = DecodeOverloadID(formatted.GetEncodedOverloadID())
 				require.Equal(t, int32(7), overload)
 			}
@@ -5308,8 +5304,7 @@ func TestPowerOverloadBinding(t *testing.T) {
 				{types.T_bool.ToType(), types.T_int64.ToType()},
 				{types.New(types.T_decimal64, 10, 2), floatType},
 			} {
-				bound, err := GetFunctionByName(t.Context(), name, inputs)
-				require.NoError(t, err)
+				bound := mustResolveFunction(t, t.Context(), name, inputs)
 				require.Equal(t, EncodeOverloadID(149, 1), bound.GetEncodedOverloadID())
 				require.Equal(t, floatType, bound.GetReturnType())
 				speculative, ok := GetFunctionByNameWithoutError(name, inputs)
@@ -10192,8 +10187,7 @@ func TestTrimBinding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, source := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_varbinary, types.T_int64} {
 				args[2] = source.ToType()
-				fn, err := GetFunctionByName(tc.ctx, "trim", args)
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, tc.ctx, "trim", args)
 				require.Equal(t, tc.want, fn.GetEncodedOverloadID(), source.String())
 			}
 		})
@@ -13076,12 +13070,9 @@ func TestMoWinTruncateTimestampCanonicalizesDSTGapIdempotently(t *testing.T) {
 }
 
 func TestMoWinTruncateTimestampOverloadDoesNotCastToDatetime(t *testing.T) {
-	got, err := GetFunctionByName(
-		context.Background(),
+	got := mustResolveFunction(t, context.Background(),
 		"mo_win_truncate",
-		[]types.Type{types.T_timestamp.ToTypeWithScale(6), types.T_int64.ToType(), types.T_int64.ToType()},
-	)
-	require.NoError(t, err)
+		[]types.Type{types.T_timestamp.ToTypeWithScale(6), types.T_int64.ToType(), types.T_int64.ToType()})
 	_, shouldCast := got.ShouldDoImplicitTypeCast()
 	require.False(t, shouldCast)
 	_, overloadID := DecodeOverloadID(got.GetEncodedOverloadID())
@@ -14444,12 +14435,10 @@ func TestSpatialDistanceUnitOverloadsResolve(t *testing.T) {
 			} else {
 				name = "st_hausdorffdistance"
 			}
-			resolved, err := GetFunctionByName(context.Background(), name, tc.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), name, tc.args)
 			require.Equal(t, tc.want, resolved.overloadId)
 			if tc.legacyArgs != nil {
-				legacy, err := GetFunctionByName(context.Background(), name, tc.legacyArgs)
-				require.NoError(t, err)
+				legacy := mustResolveFunction(t, context.Background(), name, tc.legacyArgs)
 				require.Equal(t, tc.legacyWant, legacy.overloadId)
 			}
 		})
@@ -14540,8 +14529,7 @@ func TestSpatialDistanceRegisteredExecutors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), tc.function, tc.argTypes)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.function, tc.argTypes)
 			inputs := make([]*vector.Vector, len(tc.inputTypes))
 			for i, typ := range tc.inputTypes {
 				input := newVectorByType(mp, typ, tc.values[i], nil)
@@ -14620,8 +14608,7 @@ func TestDecimalPrecisionKernelSelection(t *testing.T) {
 		for _, name := range []string{"ceil", "floor", "round"} {
 			t.Run(oid.String()+"/"+name, func(t *testing.T) {
 				typ := types.New(oid, width, 0)
-				resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{typ, types.T_int64.ToType()})
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{typ, types.T_int64.ToType()})
 				overload, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 				require.NoError(t, err)
 				kernel, _, cleanup, _ := overload.GetExecuteMethod()
@@ -14804,8 +14791,7 @@ func TestDateStringInterval(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			warnings.warnings = nil
-			bound, err := GetFunctionByName(proc.Ctx, tc.op, []types.Type{tc.typ.ToType(), types.T_int64.ToType(), types.T_int64.ToType()})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, proc.Ctx, tc.op, []types.Type{tc.typ.ToType(), types.T_int64.ToType(), types.T_int64.ToType()})
 			require.Equal(t, tc.typ, bound.GetReturnType().Oid)
 			op, err := GetFunctionById(proc.Ctx, bound.GetEncodedOverloadID())
 			require.NoError(t, err)

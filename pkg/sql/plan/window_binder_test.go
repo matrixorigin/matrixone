@@ -298,8 +298,7 @@ func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
 			compiler.SetContext(current)
 			build := func() (*Plan, error) {
 				t.Helper()
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), tc.sql)
 				defer stmt.Free()
 				return BuildPlan(compiler, stmt, false, nil)
 			}
@@ -424,8 +423,7 @@ func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
 
-				_, err = BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, err)
+				mustBuildPlan(t, ctx, stmt)
 			})
 		}
 	}
@@ -433,13 +431,7 @@ func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
 
 func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	ctx := newTestCompiler(t, true)
-	stmt, err := parsers.ParseOne(
-		context.Background(),
-		dialect.MYSQL,
-		"select nth_value(a, ?) over (order by a) from select_test.bind_select",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select nth_value(a, ?) over (order by a) from select_test.bind_select")
 
 	queryPlan, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
@@ -490,12 +482,7 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	require.NotNil(t, offsetLit)
 	require.Equal(t, int64(2), offsetLit.GetI64Val(), offsetLit.String())
 
-	logicPlan, err := runOneStmt(
-		newTestOptimizer(t),
-		t,
-		"prepare nth_param from 'select nth_value(a, ?) over (order by a) from select_test.bind_select'",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "prepare nth_param from 'select nth_value(a, ?) over (order by a) from select_test.bind_select'")
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
@@ -555,9 +542,7 @@ func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
 
 func TestPreparedWindowIntervalFrameMarkers(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare frame_interval from select sum(n_nationkey) over (order by cast('2026-01-01' as datetime) range between interval ? second preceding and interval ? day following) from nation")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare frame_interval from select sum(n_nationkey) over (order by cast('2026-01-01' as datetime) range between interval ? second preceding and interval ? day following) from nation")
 	prepare := prepared.GetDcl().GetPrepare()
 	require.Len(t, prepare.ParamTypes, 2)
 	original := prepare.Plan.String()
@@ -1117,12 +1102,7 @@ func TestPreparedNamedWindowParameterMetadata(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				newTestOptimizer(t),
-				t,
-				"prepare named_window_param from '"+test.sql+"'",
-			)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, "prepare named_window_param from '"+test.sql+"'")
 			prepare := logicPlan.GetDcl().GetPrepare()
 			require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
 			require.Len(t, prepare.Plan.GetQuery().Params, 1)
@@ -1131,17 +1111,12 @@ func TestPreparedNamedWindowParameterMetadata(t *testing.T) {
 	}
 
 	t.Run("nested definitions are globally deduplicated", func(t *testing.T) {
-		logicPlan, err := runOneStmt(
-			newTestOptimizer(t),
-			t,
-			`prepare nested_named_window_param from '
+		logicPlan := mustPlanSQL(t, `prepare nested_named_window_param from '
 				select 1 from nation
 				window outer_w as (order by (
 					select 1 from nation
 					window inner_w as (order by n_nationkey rows ? preceding)
-				))'`,
-		)
-		require.NoError(t, err)
+				))'`)
 		prepare := logicPlan.GetDcl().GetPrepare()
 		require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
 		require.Len(t, prepare.Plan.GetQuery().Params, 1)
@@ -1188,11 +1163,7 @@ func TestNamedWindowValidationRetainsDependencies(t *testing.T) {
 	})
 
 	t.Run("prepare schema invalidation", func(t *testing.T) {
-		logicPlan, err := runOneStmt(
-			newTestOptimizer(t), t,
-			"prepare unused_named_window_dependency from '"+sql+"'",
-		)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "prepare unused_named_window_dependency from '"+sql+"'")
 		prepare := logicPlan.GetDcl().GetPrepare()
 		require.Len(t, prepare.GetSchemas(), 2)
 		refs := map[string]bool{}
@@ -1246,8 +1217,7 @@ func TestOptimizerRetainsNamedWindowValidationPrivilegeCarriers(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 			ctx := newTestCompiler(t, true)
 			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
@@ -2330,8 +2300,7 @@ func TestWindowScalarInputsAreLowered(t *testing.T) {
 			opt := newTestOptimizer(t)
 			stmts, err := parsers.Parse(opt.CurrentContext().GetContext(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			p, err := BuildPlan(opt.CurrentContext(), stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, opt.CurrentContext(), stmts[0])
 			windows := allWindowSpecs(p)
 			require.NotEmpty(t, windows)
 			for _, w := range windows {

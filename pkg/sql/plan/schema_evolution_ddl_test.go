@@ -345,8 +345,7 @@ func TestSchemaEvolvedParsedIndexAdmission(t *testing.T) {
 	//    IndexOption like KEY_BLOCK_SIZE=0), while WithPreserveIndexType()
 	//    losslessly round-trips trailing USING and UNIQUE TYPE/USING clauses.
 	t.Run("non_evolved_index_option_and_format_stability", func(t *testing.T) {
-		fnStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table t add index ix((id + 1)) using hash", 1)
-		require.NoError(t, err)
+		fnStmt := mustParseStmt(t, ctx, "alter table t add index ix((id + 1)) using hash")
 		defer fnStmt.Free()
 		fnIdx := fnStmt.(*tree.AlterTable).Options[0].(*tree.AlterOptionAdd).Def.(*tree.Index)
 		require.Equal(t, tree.INDEX_TYPE_INVALID, fnIdx.KeyType)
@@ -354,8 +353,7 @@ func TestSchemaEvolvedParsedIndexAdmission(t *testing.T) {
 		require.Nil(t, fnIdx.IndexOption, "trailing USING must not fabricate IndexOption for ordinary-table callers")
 		require.False(t, hasUnsupportedNativeUnicodeSecondaryIndex([]*tree.Index{fnIdx}))
 
-		zeroOptStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table t add index ix(v) KEY_BLOCK_SIZE=0", 1)
-		require.NoError(t, err)
+		zeroOptStmt := mustParseStmt(t, ctx, "alter table t add index ix(v) KEY_BLOCK_SIZE=0")
 		defer zeroOptStmt.Free()
 		require.Equal(t, "alter table t add index ix (v) ", tree.String(zeroOptStmt, dialect.MYSQL))
 
@@ -365,8 +363,7 @@ func TestSchemaEvolvedParsedIndexAdmission(t *testing.T) {
 			"alter table t add unique index uk type master (v)",
 			"alter table t add unique index uk(v) using rtree",
 		} {
-			parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, raw, 1)
-			require.NoError(t, err)
+			parsed := mustParseStmt(t, ctx, raw)
 			reserialized := tree.StringWithOpts(parsed, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithPreserveIndexType())
 			parsed.Free()
 

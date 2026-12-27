@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 	"github.com/stretchr/testify/require"
 )
@@ -34,8 +32,7 @@ func TestBindLeastGreatestTemporalScale(t *testing.T) {
 				{Typ: planpb.Type{Id: int32(oid), Width: 64, Scale: 4}},
 			}
 			for _, name := range []string{"greatest", "least"} {
-				expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-				require.NoError(t, err, name)
+				expr := mustBindFunction(t, context.Background(), name, args)
 				require.Equal(t, int32(oid), expr.Typ.Id, name)
 				require.Equal(t, int32(4), expr.Typ.Scale, name)
 			}
@@ -49,8 +46,7 @@ func TestBindLeastGreatestTemporalScale(t *testing.T) {
 			{Typ: planpb.Type{Id: int32(types.T_datetime), Width: 64, Scale: 6}},
 		}
 		for _, name := range []string{"greatest", "least"} {
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-			require.NoError(t, err, name)
+			expr := mustBindFunction(t, context.Background(), name, args)
 			require.Equal(t, int32(types.T_datetime), expr.Typ.Id, name)
 			require.Equal(t, int32(6), expr.Typ.Scale, name)
 		}
@@ -58,12 +54,9 @@ func TestBindLeastGreatestTemporalScale(t *testing.T) {
 }
 
 func TestBuildLeastGreatestTemporalScale(t *testing.T) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select greatest(cast('10:00:00.1' as time(1)), cast('10:00:00.99' as time(2)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select greatest(cast('10:00:00.1' as time(1)), cast('10:00:00.99' as time(2)))")
 
-	pl, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-	require.NoError(t, err)
+	pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 	var result *planpb.Expr
 	for _, node := range pl.GetQuery().Nodes {
@@ -91,9 +84,7 @@ func TestMinMaxMixedTextLeastGreatestPreservesBinaryCollation(t *testing.T) {
 		Charset: uint32(types.CharsetUTF8MB4Bin),
 	}
 
-	p, err := runOneStmt(mock, t,
-		"select min(least(b, c)), max(greatest(c, b)) from select_test.bind_select")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select min(least(b, c)), max(greatest(c, b)) from select_test.bind_select")
 
 	var aggregates []*planpb.Expr
 	for _, node := range p.GetQuery().Nodes {
@@ -149,8 +140,7 @@ func TestMinMaxJSONLeastGreatestPreservesBinaryCollation(t *testing.T) {
 			}
 			mock.ctxt.tables["bind_select"].Cols[2].Typ = planpb.Type{Id: int32(types.T_json)}
 
-			p, err := runOneStmt(mock, t, test.query)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, test.query)
 
 			var aggregates []*planpb.Expr
 			for _, node := range p.GetQuery().Nodes {
@@ -183,12 +173,9 @@ func TestMinMaxJSONLeastGreatestPreservesBinaryCollation(t *testing.T) {
 
 func TestConstantFoldLeastGreatestTemporalScale(t *testing.T) {
 	ctx := newTestCompiler(t, true)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select greatest(cast('10:00:00.1' as time(1)), cast('10:00:00.99' as time(2)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select greatest(cast('10:00:00.1' as time(1)), cast('10:00:00.99' as time(2)))")
 
-	pl, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	pl := mustBuildPlan(t, ctx, stmt)
 
 	var result *planpb.Expr
 	for _, node := range pl.GetQuery().Nodes {
@@ -258,11 +245,9 @@ func TestConstantFoldLeastGreatestBitUsesNumericText(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := newTestCompiler(t, true)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			pl, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, ctx, stmt)
 
 			var result *planpb.Expr
 			for _, node := range pl.GetQuery().Nodes {

@@ -310,8 +310,7 @@ func TestBoundPlanOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	built, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmts[0])
 
 	var firstDimension string
 	var scanTables func(int32) []string
@@ -356,8 +355,7 @@ func TestEqualDimensionsAlwaysGetTheSamePlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			plans := map[string]int{}
 			for range 50 {
-				logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-				require.NoError(t, err)
+				logicPlan := mustPlanSQL(t, sql)
 				plans[logicPlan.GetQuery().String()]++
 			}
 			require.Len(t, plans, 1, "different plans of 50")
@@ -391,8 +389,7 @@ func TestOrderedJoinInstallsOnlyAvailableCrossingPredicates(t *testing.T) {
 		builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{NodeId: i, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{i + 1}, Stats: &plan.Stats{Outcnt: 10, Cost: 10, Selectivity: 1}})
 	}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		e, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, ctx.GetContext(), name, args)
 		return e
 	}
 	a, b, c := GetColExpr(typ, 1, 0), GetColExpr(typ, 2, 0), GetColExpr(typ, 3, 0)
@@ -442,8 +439,7 @@ func TestJoinOrderPrefersAvailablePredicates(t *testing.T) {
 				})
 			}
 			bind := func(name string, args ...*plan.Expr) *plan.Expr {
-				expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-				require.NoError(t, err)
+				expr := mustBindFunction(t, ctx.GetContext(), name, args)
 				return expr
 			}
 			typ := plan.Type{Id: int32(types.T_int64)}
@@ -543,8 +539,7 @@ func TestEquiJoinConditionChecksAllOperands(t *testing.T) {
 		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rel}}}
 	}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), name, args)
 		return expr
 	}
 	key := bind("=", col(1), col(0))
@@ -611,11 +606,10 @@ func TestJoinGraphOneRowExpressionDimension(t *testing.T) {
 // The scalar subquery's single row must reach orders before orders is joined
 // with customer, so the primary key lookup filters orders first.
 func TestBoundPlanJoinsScalarSubqueryExpressionFirst(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		select o_orderkey, c_name from orders, customer
 		where o_custkey = c_custkey
 		  and o_orderkey = (select coalesce(min(l_orderkey), 5) from lineitem where l_partkey = 3)`)
-	require.NoError(t, err)
 	nodes := logicPlan.GetQuery().Nodes
 	isOrdersScan := func(id int32) bool {
 		return nodes[id].NodeType == plan.Node_TABLE_SCAN && nodes[id].TableDef.Name == "orders"

@@ -182,9 +182,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	mock := newTestOptimizer(t)
 
 	t.Run("INSERT IGNORE with ODKU keeps UPDATE action", func(t *testing.T) {
-		p, err := runOneStmt(mock, t,
-			"insert ignore into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = values(loc)")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert ignore into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = values(loc)")
 		dedup := odkuDedupCtx(t, p)
 		require.NotNil(t, dedup)
 	})
@@ -194,9 +192,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		wasAutoIncrement := tableDef.Cols[0].Typ.AutoIncr
 		defer func() { tableDef.Cols[0].Typ.AutoIncr = wasAutoIncrement }()
 		tableDef.Cols[0].Typ.AutoIncr = true
-		p, err := runOneStmt(mock, t,
-			"insert ignore into constraint_test.dept(deptno, dname, loc) values (NULL, 'A', 'B') on duplicate key update loc = values(loc)")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert ignore into constraint_test.dept(deptno, dname, loc) values (NULL, 'A', 'B') on duplicate key update loc = values(loc)")
 		for _, node := range p.GetQuery().Nodes {
 			if preInsert := node.GetPreInsertCtx(); preInsert != nil {
 				require.False(t, preInsert.TrackAutoIncrementGenerated,
@@ -215,9 +211,8 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 			"explain analyze insert": true, "explain analyze insert ignore": false,
 		} {
 			for _, values := range []string{"values (1, 'A', 'B')", "select 1, 'A', 'B'"} {
-				p, err := runOneStmt(mock, t, prefix+
+				p := mustPlan(t, mock, prefix+
 					" into constraint_test.dept(deptno, dname, loc) "+values+" on duplicate key update loc = values(loc)")
-				require.NoError(t, err)
 				require.Equal(t, check, odkuDedupCtx(t, p).CheckLabels, "%s %s", prefix, values)
 			}
 		}
@@ -226,9 +221,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	t.Run("ODKU carries logical count and physical marker", func(t *testing.T) {
 		// dept goes through the dedup-join + MULTI_UPDATE path; loc is not part of
 		// any key, so it is a legal ON DUPLICATE KEY UPDATE target.
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = loc")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = loc")
 		ctx := mainUpdateCtx(t, p)
 		require.False(t, ctx.CountDeleteAffectRows)
 		require.NotNil(t, ctx.AffectedRowsWeightCol)
@@ -242,9 +235,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	})
 
 	t.Run("ODKU unrelated update skips FK action stream", func(t *testing.T) {
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) on duplicate key update sal = sal")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) on duplicate key update sal = sal")
 		ctx := odkuDedupCtx(t, p)
 		require.False(t, ctx.EmitActionRows,
 			"an unrelated update must retain one-row-per-key execution on an FK table")
@@ -255,9 +246,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	})
 
 	t.Run("ODKU affected FK assertion is guarded by tuple eligibility", func(t *testing.T) {
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) on duplicate key update deptno = values(deptno)")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) on duplicate key update deptno = values(deptno)")
 		require.True(t, hasGuardedConstraintAssert(p, "assert"))
 		ctx := odkuDedupCtx(t, p)
 		require.True(t, ctx.EmitActionRows)
@@ -281,9 +270,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	t.Run("ODKU unrelated update skips CHECK action stream", func(t *testing.T) {
 		m := newTestOptimizer(t)
 		addPositiveCheck(t, m, "emp", "deptno")
-		p, err := runOneStmt(m, t,
-			"insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) on duplicate key update sal = sal")
-		require.NoError(t, err)
+		p := mustPlan(t, m, "insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) on duplicate key update sal = sal")
 		ctx := odkuDedupCtx(t, p)
 		require.False(t, ctx.EmitActionRows)
 		require.Empty(t, ctx.UpdateRowChecks)
@@ -312,10 +299,8 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 			m := newMock(t)
 			addPositiveCheck(t, m, "emp", "deptno")
 
-			p, err := runOneStmt(m, t,
-				"insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) "+
-					"on duplicate key update deptno = values(deptno)")
-			require.NoError(t, err)
+			p := mustPlan(t, m, "insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) "+
+				"on duplicate key update deptno = values(deptno)")
 			ctx := odkuDedupCtx(t, p)
 			require.False(t, ctx.EmitActionRows,
 				"checking each duplicate during replay does not require emitting every action")
@@ -339,10 +324,8 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 			}}
 			m.ctxt.tables["t_on_update"] = table
 
-			p, err := runOneStmt(m, t,
-				"insert into constraint_test.t_on_update(id, val) values (1, 10) "+
-					"on duplicate key update val = if(values(val) = 10, null, values(val))")
-			require.NoError(t, err)
+			p := mustPlan(t, m, "insert into constraint_test.t_on_update(id, val) values (1, 10) "+
+				"on duplicate key update val = if(values(val) = 10, null, values(val))")
 			ctx := odkuDedupCtx(t, p)
 			require.True(t, ctx.EmitActionRows,
 				"nullable expression into NOT NULL still requires the ordered action stream")
@@ -361,18 +344,14 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		mock.ctxt.tables["t_on_update"] = table
 		t.Cleanup(func() { mock.ctxt.tables["t_on_update"] = original })
 
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.t_on_update(id, val) values (1, 10), (1, 20) "+
-				"on duplicate key update val = if(values(val) = 10, null, values(val))")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.t_on_update(id, val) values (1, 10), (1, 20) "+
+			"on duplicate key update val = if(values(val) = 10, null, values(val))")
 		require.True(t, odkuDedupCtx(t, p).EmitActionRows)
 		require.True(t, hasActionNotNullAssert(p, "val"),
 			"NOT NULL must be asserted before the final-action filter can discard an invalid intermediate action")
 
-		fastPath, err := runOneStmt(mock, t,
-			"insert into constraint_test.t_on_update(id, val) values (1, 10) "+
-				"on duplicate key update val = values(val)")
-		require.NoError(t, err)
+		fastPath := mustPlan(t, mock, "insert into constraint_test.t_on_update(id, val) values (1, 10) "+
+			"on duplicate key update val = values(val)")
 		require.False(t, odkuDedupCtx(t, fastPath).EmitActionRows,
 			"a proven non-null assignment must retain the one-row-per-key fast path")
 	})
@@ -385,10 +364,8 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		mock.ctxt.tables["fake_pk_t"] = table
 		t.Cleanup(func() { mock.ctxt.tables["fake_pk_t"] = original })
 
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.fake_pk_t(a, b) values (1, 'bad'), (1, 'good') "+
-				"on duplicate key update b = if(values(b) = 'bad', null, values(b))")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.fake_pk_t(a, b) values (1, 'bad'), (1, 'good') "+
+			"on duplicate key update b = if(values(b) = 'bad', null, values(b))")
 		require.True(t, odkuDedupCtx(t, p).EmitActionRows)
 		require.True(t, hasActionNotNullAssert(p, "b"))
 		hasFinalBarrier := false
@@ -405,9 +382,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	})
 
 	t.Run("REPLACE flags main ctx", func(t *testing.T) {
-		p, err := runOneStmt(mock, t,
-			"replace into constraint_test.emp(empno, ename, job) values (1, 'A', 'B')")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "replace into constraint_test.emp(empno, ename, job) values (1, 'A', 'B')")
 		require.True(t, mainUpdateCtx(t, p).CountDeleteAffectRows,
 			"REPLACE main UpdateCtx should set CountDeleteAffectRows")
 		require.False(t, hasNoopFilter(p),
@@ -415,9 +390,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	})
 
 	t.Run("plain INSERT has no no-op filter", func(t *testing.T) {
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.emp(empno, ename, job) values (1, 'A', 'B')")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.emp(empno, ename, job) values (1, 'A', 'B')")
 		require.False(t, hasNoopFilter(p),
 			"plain INSERT must not add a no-op filter")
 	})
@@ -426,9 +399,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		// t_on_update has: id (PK), val, updated_at (ON UPDATE CURRENT_TIMESTAMP).
 		// ODKU with v=v should skip updated_at in the no-op filter so that the
 		// auto-update expression does not defeat the no-op guard.
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.t_on_update(id, val) values (1, 10) on duplicate key update val = val")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.t_on_update(id, val) values (1, 10) on duplicate key update val = val")
 		dedup := odkuDedupCtx(t, p)
 		require.Equal(t, []int32{1}, dedup.UpdateCheckColIdxList,
 			"only explicit val assignment determines whether the logical action changed")
@@ -437,9 +408,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	t.Run("ODKU primary-key-only no-op filters conflicting rows", func(t *testing.T) {
 		for _, assignment := range []string{"id=values(id)", "id=id", "id=1"} {
 			t.Run(assignment, func(t *testing.T) {
-				p, err := runOneStmt(mock, t,
-					"insert into constraint_test.t_on_update(id,val) values (1,10) on duplicate key update "+assignment)
-				require.NoError(t, err)
+				p := mustPlan(t, mock, "insert into constraint_test.t_on_update(id,val) values (1,10) on duplicate key update "+assignment)
 				require.Empty(t, odkuDedupCtx(t, p).UpdateCheckColIdxList,
 					"proven PK identities need no redundant change comparison")
 				require.NotNil(t, mainUpdateCtx(t, p).PhysicalChangedRowsCol)
@@ -454,9 +423,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		// are inserted instead of silently dropped. hasNoopFilter only matches
 		// the or(isnull(rowid), not(...)) shape, so a true result asserts the
 		// guard exists.
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = loc")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = loc")
 		require.NotNil(t, odkuDedupCtx(t, p).PhysicalChangedRowsCol,
 			"DEDUP emits true for a non-conflicting insert without a rowid filter")
 	})
@@ -470,9 +437,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		// written value of loc only — not the immutable PK deptno nor the
 		// conflict-key dname against the raw incoming image, which would
 		// spuriously turn the no-op into a counted update.
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') on duplicate key update loc = loc")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') on duplicate key update loc = loc")
 		require.Equal(t, []int32{2}, odkuDedupCtx(t, p).UpdateCheckColIdxList,
 			"only loc, not immutable deptno/dname, determines whether the update changed")
 	})
@@ -484,9 +449,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		// the expression — otherwise a non-deterministic assignment would be
 		// evaluated twice and the no-op decision could disagree with the value
 		// actually stored.
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = substring(loc, 1, 2)")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = substring(loc, 1, 2)")
 		dedup := odkuDedupCtx(t, p)
 		require.Len(t, dedup.UpdateColExprList, 1,
 			"the computed assignment must be evaluated exactly once")
@@ -494,9 +457,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 	})
 
 	t.Run("DeepCopyNode preserves CountDeleteAffectRows on MULTI_UPDATE", func(t *testing.T) {
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = loc")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.dept(deptno, dname, loc) values (1, 'A', 'B') on duplicate key update loc = loc")
 		var mu *planpb.Node
 		for _, n := range p.GetQuery().Nodes {
 			if n.NodeType == planpb.Node_MULTI_UPDATE {
@@ -519,9 +480,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		// g (stored, g AS (updated_at)). ODKU with val=val must skip both updated_at
 		// and its dependent generated column g, otherwise g's recomputed value would
 		// defeat the no-op guard.
-		p, err := runOneStmt(mock, t,
-			"insert into constraint_test.t_on_update_gen(id, val) values (1, 10) on duplicate key update val = val")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "insert into constraint_test.t_on_update_gen(id, val) values (1, 10) on duplicate key update val = val")
 		require.Equal(t, []int32{1}, odkuDedupCtx(t, p).UpdateCheckColIdxList,
 			"ON UPDATE and its generated dependent must not turn val=val into a change")
 	})

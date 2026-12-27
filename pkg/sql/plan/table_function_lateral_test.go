@@ -44,8 +44,7 @@ func TestCorrelatedTableFunctionInJoinIsApply(t *testing.T) {
 			[]planpb.Node_ApplyType{planpb.Node_OUTERAPPLY}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			var applies []planpb.Node_ApplyType
 			scans, filters := 0, 0
 			for _, node := range p.GetQuery().Nodes {

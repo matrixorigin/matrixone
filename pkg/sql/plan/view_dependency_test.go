@@ -73,8 +73,7 @@ func TestPersistedDecimalLiteralViewProtocolLifecycle(t *testing.T) {
 	const createSQL = "create view v_decimal_literal as select 12345678901234567890123456789012345678.1 as n"
 	parseAndBuild := func(sql string) (*Plan, error) {
 		root := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(root, stmt, false, nil)
 	}
@@ -175,12 +174,10 @@ func TestAuthoritativeViewGenerationCapturesDirectDependency(t *testing.T) {
 	ctx.tables["nation"].LogicalId = 13
 	ctx.tables["nation"].Version = 17
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), rootSQL)
 	defer stmt.Free()
 
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	var data ViewData
 	require.NoError(t, json.Unmarshal(
 		[]byte(p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &data))
@@ -210,11 +207,9 @@ func TestViewDependencyPhysicalOwnerSurvivesRegeneration(t *testing.T) {
 	}
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 7, nil }
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), rootSQL)
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	persisted := p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()
 
 	var created ViewData
@@ -252,11 +247,9 @@ func TestAuthoritativeViewGenerationCapturesViewNotItsSources(t *testing.T) {
 		ViewSql:   &planpb.ViewDef{View: string(viewJSON)},
 	}
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), rootSQL)
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 
 	var data ViewData
 	require.NoError(t, json.Unmarshal(
@@ -278,11 +271,9 @@ func TestAuthoritativeViewGenerationCapturesSnapshotBinding(t *testing.T) {
 	}
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), rootSQL)
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 
 	var data ViewData
 	require.NoError(t, json.Unmarshal(
@@ -361,9 +352,7 @@ func TestRegenerateViewDefinitionUsesReadFloorDuringAuthoringBarrier(t *testing.
 	require.NotNil(t, regenerated.TableDef)
 	require.NotNil(t, regenerated.TableDef.ViewSql)
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create view v as select inet_ntoa(1)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create view v as select inet_ntoa(1)")
 	defer stmt.Free()
 	_, err = BuildPlan(ctx, stmt, false, nil)
 	require.ErrorContains(t, err, "protocol version 72")
@@ -398,8 +387,7 @@ func TestPersistedStringNumericViewProtocolLifecycle(t *testing.T) {
 	const createSQL = "create view v_string_numeric as select char_length(n_name) as n from nation"
 	const alterSQL = "alter view v_string_numeric as select char_length(n_name) as n from nation"
 	parse := func(sql string) tree.Statement {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		return stmt
 	}
 	build := func(sql string, authoringFloor int64) (*Plan, error) {
@@ -587,8 +575,7 @@ func TestPersistedSpatialDistanceViewProtocolLifecycle(t *testing.T) {
 	build := func() (*Plan, error) {
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
 		root := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createSQL}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), createSQL)
 		defer stmt.Free()
 		return BuildPlan(root, stmt, false, nil)
 	}
@@ -658,8 +645,7 @@ where inet_ntoa(cast('"2"' as json)) = '0.0.0.2'`
 	build := func() (*Plan, error) {
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
 		root := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createSQL}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), createSQL)
 		defer stmt.Free()
 		return BuildPlan(root, stmt, false, nil)
 	}
@@ -771,8 +757,7 @@ func TestPersistedDecimalComparisonViewProtocolLifecycle(t *testing.T) {
 	const createSQL = "create view v_decimal_compare as select d = 12345678901234567890123456789012345678.1 as matches from decimal_view_source"
 	buildSQL := func(sql string) (*Plan, error) {
 		root := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(root, stmt, false, nil)
 	}
@@ -931,8 +916,7 @@ func TestPersistedDecimalZeroTailComparisonViewProtocolLifecycle(t *testing.T) {
 			createSQL := "create view v_decimal_zero_tail as select " + tc.predicate + " as matches from decimal_zero_tail_source"
 			build := func() (*Plan, error) {
 				root := &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createSQL}
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), createSQL)
 				defer stmt.Free()
 				return BuildPlan(root, stmt, false, nil)
 			}
@@ -1064,15 +1048,13 @@ func TestRegenerateLegacyViewDefinitionUsesParserDerivedMetadata(t *testing.T) {
 
 			if test.replay {
 				replaySQL := "CREATE VIEW replayed AS " + data.Definition
-				replayStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, replaySQL, 1)
-				require.NoError(t, err)
+				replayStmt := mustParseStmt(t, t.Context(), replaySQL)
 				defer replayStmt.Free()
 				replayCtx := &rootSQLCompilerContext{
 					MockCompilerContext: newTestCompiler(t, false),
 					rootSQL:             replaySQL,
 				}
-				replayed, err := BuildPlan(replayCtx, replayStmt, false, nil)
-				require.NoError(t, err)
+				replayed := mustBuildPlan(t, replayCtx, replayStmt)
 				replayCols := replayed.GetDdl().GetCreateView().GetTableDef().GetCols()
 				require.Len(t, replayCols, 1)
 				require.Equal(t, "view_name", replayCols[0].Name)
@@ -1129,11 +1111,9 @@ func TestAuthoritativeViewGenerationCapturesLimitZeroStarDependency(t *testing.T
 	}
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), rootSQL)
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 
 	var data ViewData
 	require.NoError(t, json.Unmarshal(

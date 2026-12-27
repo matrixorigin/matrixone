@@ -169,8 +169,7 @@ func TestIssue30246MergedCascadeRewiresAllDeleteConsumers(t *testing.T) {
 	mock.ctxt.id2name[mockGrandchildTableID] = "empgc"
 	empTable.RefChildTbls = []uint64{mockGrandchildTableID}
 
-	logicPlan, err := runOneStmt(mock, t, "DELETE FROM dept WHERE deptno = 10")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "DELETE FROM dept WHERE deptno = 10")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	requireQueryStepDependenciesAcyclic(t, query)

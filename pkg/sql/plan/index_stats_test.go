@@ -28,8 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexstats"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
@@ -140,11 +138,9 @@ func indexStatsTestContext(t *testing.T) *MockCompilerContext {
 
 func TestMoIndexStatsPlannerDispatchAndSourceDependency(t *testing.T) {
 	mock := indexStatsTestContext(t)
-	stmt, err := parsers.ParseOne(mock.GetContext(), dialect.MYSQL, "SELECT * FROM mo_index_stats('db','stats_source','idx') AS s", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, mock.GetContext(), "SELECT * FROM mo_index_stats('db','stats_source','idx') AS s")
 	defer stmt.Free()
-	p, err := BuildPlan(mock, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, mock, stmt)
 	// Ordinary cached queries must validate the source behind the function scan.
 	require.Len(t, p.GetQuery().CatalogDependencies, 1)
 	ref := p.GetQuery().CatalogDependencies[0]

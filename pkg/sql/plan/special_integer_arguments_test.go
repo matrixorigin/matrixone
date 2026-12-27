@@ -25,8 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -89,8 +87,7 @@ func TestSpecialIntegerArgumentEvaluation(t *testing.T) {
 		{"cast(maketime(cast('9223372036854775808' as unsigned),0,0) as varchar)", "", false, true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select "+tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "select "+tc.sql)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(proc.Ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -127,8 +124,7 @@ func TestSpecialIntegerArgumentEvaluation(t *testing.T) {
 
 func TestMakeTimeBinarySecondsColumns(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select cast(maketime(1.0,1,s) as varchar)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "select cast(maketime(1.0,1,s) as varchar)")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	for _, oid := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
@@ -169,8 +165,7 @@ func TestSpecialIntegerArgumentPreparedReuse(t *testing.T) {
 		{"cast(maketime(1,?,1.25) as varchar)", [3]string{"01:01:01.25", "01:02:01.25", "01:03:01.25"}},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(planProc), t, "prepare special_integer from 'select "+tc.sql+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, NewMockOptimizer(planProc), "prepare special_integer from 'select "+tc.sql+"'")
 			original := prepared.GetDcl().GetPrepare().Plan
 			snapshot := proto.Clone(original)
 			require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(original))
@@ -222,8 +217,7 @@ func TestPersistedFormatPrecisionCompatibility(t *testing.T) {
 		{"nullif(1.5,a)", "1.1"}, {"cast(1.5 as signed)", "1.12"},
 	} {
 		t.Run(tc.precision, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select format(a,"+tc.precision+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "select format(a,"+tc.precision+")")
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			typ := types.New(types.T_decimal64, 10, 3)
@@ -244,8 +238,7 @@ func TestPersistedFormatPrecisionCompatibility(t *testing.T) {
 			input.Vecs[0] = vector.NewVec(typ, proc.Mp())
 			require.NoError(t, vector.AppendFixed(input.Vecs[0], types.Decimal64(1125), false, proc.Mp()))
 			input.SetRowCount(1)
-			executor, err := colexec.NewExpressionExecutor(proc, restored)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, restored)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)
@@ -253,8 +246,7 @@ func TestPersistedFormatPrecisionCompatibility(t *testing.T) {
 		})
 	}
 	// A nested function owns its own argument contract, not FORMAT's bridge.
-	stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select format('1.125',substring_index('2.9','. ',2.5))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "select format('1.125',substring_index('2.9','. ',2.5))")
 	defer stmt.Free()
 	expr, err := NewDefaultBinder(proc.Ctx, nil, nil, planpb.Type{}, nil).BindExpr(stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr, 0, false)
 	require.NoError(t, err)

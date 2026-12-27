@@ -25,11 +25,9 @@ import (
 )
 
 func TestBuildPerformUsesSelectPlan(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "perform select 1", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "perform select 1")
 
-	queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 	require.Equal(t, planpb.Query_SELECT, queryPlan.GetQuery().GetStmtType())
 }
 

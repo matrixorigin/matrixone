@@ -47,8 +47,7 @@ func TestBinaryLiteralNumericContextThroughPlanner(t *testing.T) {
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			proc := testutil.NewPlanProcess(t)
-			p, err := runOneStmt(NewMockOptimizer(proc), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, NewMockOptimizer(proc), tc.sql)
 			query := p.GetQuery()
 			projections := query.Nodes[query.Steps[query.MainOutputStep()]].ProjectList
 			require.Len(t, projections, len(tc.want))

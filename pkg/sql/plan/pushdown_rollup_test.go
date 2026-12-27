@@ -35,7 +35,7 @@ func TestRollupDerivedFilterPushdownRespectsGroupingFlag(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			useLegacyGroupingSetPlan(t, mock)
-			logicPlan, err := runOneStmt(mock, t, `
+			logicPlan := mustPlan(t, mock, `
 				select grp, total
 				from (
 					select n_comment as grp, sum(n_regionkey) as total
@@ -43,7 +43,6 @@ func TestRollupDerivedFilterPushdownRespectsGroupingFlag(t *testing.T) {
 					group by n_comment with rollup
 				) as rolled
 				where `+test.predicate)
-			require.NoError(t, err)
 
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
@@ -85,9 +84,8 @@ func TestRollupComputedOutputFilterPushdown(t *testing.T) {
 			// Exercise the supported static path at the current protocol. No
 			// superseded shared-plan branch nodes participate in these assertions.
 			setPlanTestGlobalVariable(t, mock.CurrentContext().GetProcess().GetService(), "optimizer_hints", "sharedComputation=1")
-			p, err := runOneStmt(mock, t, "select grp,total from (select "+tc.projection+
+			p := mustPlan(t, mock, "select grp,total from (select "+tc.projection+
 				" grp,sum(n_nationkey) total from nation group by "+tc.keys+" with rollup) r where grp=2")
-			require.NoError(t, err)
 			query := p.GetQuery()
 			var branches []*planpb.Node
 			seen := make(map[int32]bool)
@@ -151,7 +149,7 @@ func TestRollupMultiColumnFilterPushdownRespectsEachBranch(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			useLegacyGroupingSetPlan(t, mock)
-			logicPlan, err := runOneStmt(mock, t, `
+			logicPlan := mustPlan(t, mock, `
 				select grp1, grp2, total
 				from (
 					select n_comment as grp1, n_regionkey as grp2, sum(n_nationkey) as total
@@ -159,7 +157,6 @@ func TestRollupMultiColumnFilterPushdownRespectsEachBranch(t *testing.T) {
 					group by n_comment, n_regionkey with rollup
 				) as rolled
 				where `+test.predicate)
-			require.NoError(t, err)
 
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
@@ -269,11 +266,10 @@ func TestAggFilterPushdownConservativelyKeepsUnsafeGroupRefs(t *testing.T) {
 }
 
 func TestAggFilterPushdownWithoutGroupingFlagsKeepsLegacyPath(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		select grp
 		from (select distinct n_comment as grp from nation) as distinct_rows
 		where grp is null`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)

@@ -191,8 +191,7 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 			require.NoError(t, err)
 			old.GeneratedCol.Expr = legacy
 
-			p, err := runOneStmt(mock, t, "alter table check_t algorithm=copy, "+tc.clause)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "alter table check_t algorithm=copy, "+tc.clause)
 			alter := p.GetDdl().GetAlterTable()
 			require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
 			target := alter.CopyTableDef
@@ -211,8 +210,7 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 				require.Nil(t, entry.generated, "this case must exercise the internal CREATE's fallback binder")
 			}
 			mock.ctxt.SetContext(parent)
-			rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
-			require.NoError(t, err)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql)
 			cols := rebuilt.GetDdl().GetCreateTable().TableDef.Cols
 			expr := FindColumn(cols, tc.column).GeneratedCol.Expr
 			if tc.rounds {
@@ -802,8 +800,7 @@ func TestAlterModifyRebuildsOnlyDirectAndGeneratedDependentIndexes(t *testing.T)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newGeneratedIndexAlterMock(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
@@ -836,9 +833,7 @@ func TestAlterModifyRebuildsOnlyDirectAndGeneratedDependentIndexes(t *testing.T)
 
 func TestAlterAddThenModifyDoesNotSeedOriginalGeneratedDependencies(t *testing.T) {
 	mock := newGeneratedIndexAlterMock(t)
-	logicPlan, err := runOneStmt(mock, t,
-		"alter table constraint_test.t_on_update_gen add column added int not null default 0, modify column added bigint")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen add column added int not null default 0, modify column added bigint")
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.NotNil(t, alter)
@@ -854,9 +849,7 @@ func TestAlterSourceAffectingGeneratedPrimaryKeyRebuildsAllIndexes(t *testing.T)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			addAlterTestIndex(t, mock, base, "idx_pk_payload", "updated_at", true)
 
-			logicPlan, err := runOneStmt(mock, t,
-				"alter table constraint_test.t_on_update_gen "+clause)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen "+clause)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
@@ -878,8 +871,7 @@ func TestAlterPrimaryKeyImpactPersistsAcrossClauses(t *testing.T) {
 	} {
 		t.Run(clause, func(t *testing.T) {
 			mock := newGeneratedIndexAlterMock(t)
-			p, err := runOneStmt(mock, t, "alter table constraint_test.t_on_update_gen "+clause)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen "+clause)
 			alter := p.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			require.NotEmpty(t, alter.CopyTableDef.Indexes)
@@ -908,8 +900,7 @@ func TestAlterCompositePrimaryKeyRebuildsIndexes(t *testing.T) {
 			base.Cols = append(base.Cols, base.Pkey.CompPkeyCol)
 			addAlterTestIndex(t, mock, base, "idx_qty", "ps_availqty", false)
 			addAlterTestIndex(t, mock, base, "idx_cost", "ps_supplycost", true)
-			p, err := runOneStmt(mock, t, "alter table tpch.partsupp "+clause)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "alter table tpch.partsupp "+clause)
 			alter := p.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			require.Len(t, alter.CopyTableDef.Indexes, 2)

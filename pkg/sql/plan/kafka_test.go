@@ -137,9 +137,7 @@ func TestSelectAndAlterKafkaTable(t *testing.T) {
 	require.Len(t, root.ProjectList, 2, "SELECT * hides the synthetic columns")
 
 	// the synthetic columns are directly selectable and usable in WHERE
-	_, err = runOneStmt(mock, t,
-		`select __mo_message_id, __mo_message_key, a from kafka_t where __mo_read_start_id = 100 and __mo_read_size = 10`)
-	require.NoError(t, err)
+	mustPlan(t, mock, `select __mo_message_id, __mo_message_key, a from kafka_t where __mo_read_start_id = 100 and __mo_read_size = 10`)
 
 	// ALTER is cleanly rejected
 	runTestShouldError(mock, t, []string{`alter table kafka_t add column c int`})
@@ -175,6 +173,5 @@ func TestPreexistingKafkaNameColumnsStayVisible(t *testing.T) {
 	q := p.GetQuery()
 	root := q.Nodes[q.Steps[len(q.Steps)-1]]
 	require.Len(t, root.ProjectList, 2, "a real same-named column stays visible in SELECT *")
-	_, err = runOneStmt(mock, t, `select __mo_message_id from legacy_k`)
-	require.NoError(t, err)
+	mustPlan(t, mock, `select __mo_message_id from legacy_k`)
 }

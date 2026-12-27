@@ -52,8 +52,7 @@ func TestUnqualifiedStarRightJoinUsingOrder(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
-			p, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, test.sql)
 			require.Equal(t, test.want, p.GetQuery().Headings)
 		})
 	}
@@ -110,8 +109,7 @@ func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, test.sql)
 			require.Equal(t, test.want, p.GetQuery().Headings)
 		})
 	}

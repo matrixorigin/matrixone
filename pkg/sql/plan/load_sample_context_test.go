@@ -22,7 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -50,8 +49,7 @@ func TestLoadSamplesWithStatementFileAccess(t *testing.T) {
 			// whose on-disk rows are short.
 			table := ctx.tables["nation"]
 			table.Cols[table.Name2ColIndex["n_comment"]].Typ = Type{Id: int32(types.T_blob), Width: 65535}
-			stmt, err := mysql.ParseOne(t.Context(), fmt.Sprintf("load data infile '%s' into table nation fields terminated by ','%s parallel 'true'", file, tc.tail), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), fmt.Sprintf("load data infile '%s' into table nation fields terminated by ','%s parallel 'true'", file, tc.tail))
 			defer stmt.Free()
 			pn, err := BuildPlan(ctx, stmt, false, nil)
 			if tc.denied {

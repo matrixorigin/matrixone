@@ -77,8 +77,7 @@ FROM (
 WHERE x.rn = 2;
 `
 
-	logicPlan, err := runOneStmt(opt, t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, opt, sql)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -117,8 +116,7 @@ FROM (
 WHERE x.second_cum_totalprice > 0;
 `
 
-	logicPlan, err := runOneStmt(opt, t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, opt, sql)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)

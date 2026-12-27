@@ -88,8 +88,7 @@ func TestLikePrefixIndexAccess(t *testing.T) {
 			table := mock.ctxt.tables["index_hint_t"]
 			table.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 40}
 			table.Indexes = table.Indexes[:1]
-			p, err := runOneStmt(likePrefixPlanOptimizer(mock, 32768), t, "select count(*) from index_hint_t where a like '"+tc.pattern+"'")
-			require.NoError(t, err)
+			p := mustPlan(t, likePrefixPlanOptimizer(mock, 32768), "select count(*) from index_hint_t where a like '"+tc.pattern+"'")
 			if tc.indexed {
 				require.Equal(t, "idx_a", findFirstIndexScanName(p))
 			} else {
@@ -259,8 +258,7 @@ func TestPrefixIndexRepresentations(t *testing.T) {
 			if tc.declaredPrefix {
 				table.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"a:2"}`
 			}
-			p, err := runOneStmt(likePrefixPlanOptimizer(mock, 32768), t, "select count(*) from index_hint_t where a like 'abc%'")
-			require.NoError(t, err)
+			p := mustPlan(t, likePrefixPlanOptimizer(mock, 32768), "select count(*) from index_hint_t where a like 'abc%'")
 			scan := findFirstIndexScanNode(p)
 			if !tc.indexed {
 				require.Nil(t, scan)
@@ -435,8 +433,7 @@ func TestPrefixCostPreservesIndependentColumnReduction(t *testing.T) {
 	require.True(t, ok)
 	// The pure LIKE and its exact byte-prefix equivalent have the same row
 	// frequency and physical column dependencies, independent of a=7 access.
-	like, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "like", []*planpb.Expr{DeepCopyExpr(prefix.GetF().Args[0]), makePlan2StringConstExprWithType("abc%")})
-	require.NoError(t, err)
+	like := mustBindFunction(t, builder.GetContext(), "like", []*planpb.Expr{DeepCopyExpr(prefix.GetF().Args[0]), makePlan2StringConstExprWithType("abc%")})
 	like.Selectivity = prefix.Selectivity
 	node.FilterList[1] = like
 	control := builder.newEncodedRegularIndexCostContext(node, refs)
@@ -492,8 +489,7 @@ func TestLikePrefixPlanCostScales(t *testing.T) {
 			if tc.noncover {
 				projection = "sum(b)"
 			}
-			p, err := runOneStmt(optimizer, t, "select "+projection+" from index_hint_t where a like 'abc%'")
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, "select "+projection+" from index_hint_t where a like 'abc%'")
 			if tc.broad || tc.noncover || tc.rows == 500 {
 				require.Empty(t, findFirstIndexScanName(p))
 				return
@@ -572,8 +568,7 @@ func TestLikePrefixKeepsSelectiveINAccess(t *testing.T) {
 		{name: "covering IN", predicate: "a like 'abc%' and a in ('abc1','abc2')", projection: "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query, err := runOneStmt(optimizer, t, "select "+tc.projection+" from index_hint_t where "+tc.predicate)
-			require.NoError(t, err)
+			query := mustPlan(t, optimizer, "select "+tc.projection+" from index_hint_t where "+tc.predicate)
 			require.Equal(t, "idx_a", findFirstIndexScanName(query))
 			require.Equal(t, tc.backfill, planHasIndexJoin(query))
 			index := findFirstIndexScanNode(query)
@@ -588,14 +583,12 @@ func TestLikePrefixKeepsSelectiveINAccess(t *testing.T) {
 		"select b from index_hint_t where a like 'abc%def' and a in ('abc1','abc2')",
 		"prepare guarded_in from 'select b from index_hint_t where a like ''abc%'' and a in (?,?)'",
 	} {
-		query, err := runOneStmt(optimizer, t, sql)
-		require.NoError(t, err)
+		query := mustPlan(t, optimizer, sql)
 		require.True(t, planHasIndexJoin(resolveQueryPlan(query)), "unproved prefix access preserves the ordinary IN candidate")
 	}
 
 	stats.ByteRangeMap = nil
-	query, err := runOneStmt(optimizer, t, "select b from index_hint_t where a like 'abc%' and a in ('abc1','abc2')")
-	require.NoError(t, err)
+	query := mustPlan(t, optimizer, "select b from index_hint_t where a like 'abc%' and a in ('abc1','abc2')")
 	require.True(t, planHasIndexJoin(query), "unavailable prefix statistics cannot hide ordinary IN")
 }
 
@@ -622,8 +615,7 @@ func TestLikePrefixKeepsSelectiveCoveringRange(t *testing.T) {
 		"a >= 'a' and a like 'abc%'",
 	} {
 		t.Run(predicate, func(t *testing.T) {
-			query, err := runOneStmt(optimizer, t, "select a from index_hint_t where "+predicate)
-			require.NoError(t, err)
+			query := mustPlan(t, optimizer, "select a from index_hint_t where "+predicate)
 			index := findFirstIndexScanNode(query)
 			require.NotNil(t, index, "a redundant broad range cannot hide the selective covering prefix")
 			require.False(t, planHasIndexJoin(query))
@@ -631,8 +623,7 @@ func TestLikePrefixKeepsSelectiveCoveringRange(t *testing.T) {
 		})
 	}
 	stats.ByteRangeMap = nil
-	query, err := runOneStmt(optimizer, t, "select a from index_hint_t where a like 'abc%' and a >= 'a'")
-	require.NoError(t, err)
+	query := mustPlan(t, optimizer, "select a from index_hint_t where a like 'abc%' and a >= 'a'")
 	if index := findFirstIndexScanNode(query); index != nil {
 		require.NotEqual(t, "prefix_in_range", index.FilterList[0].GetF().Func.ObjName,
 			"missing prefix statistics must retain the historical access policy")
@@ -686,12 +677,10 @@ func TestLikePrefixBackfillAlternativesUseBothCosts(t *testing.T) {
 			require.NotEmpty(t, matches[1])
 			require.True(t, regularIndexFiltersHaveStableEvaluation(node))
 			originalFilters := node.FilterList
-			throwing, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "regexp_replace", []*planpb.Expr{
+			throwing := mustBindFunction(t, builder.GetContext(), "regexp_replace", []*planpb.Expr{
 				DeepCopyExpr(prefix.GetF().Args[0]), makePlan2StringConstExprWithType("["), makePlan2StringConstExprWithType("y"),
 			})
-			require.NoError(t, err)
-			unsafe, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{throwing, makePlan2StringConstExprWithType("x")})
-			require.NoError(t, err)
+			unsafe := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{throwing, makePlan2StringConstExprWithType("x")})
 			node.FilterList = append(slices.Clone(originalFilters), unsafe)
 			checkHistorical := func(scenario string) {
 				t.Helper()
@@ -715,10 +704,9 @@ func TestLikePrefixBackfillAlternativesUseBothCosts(t *testing.T) {
 				ordinaryPosition = 0
 			}
 			unsafeIN := DeepCopyExpr(originalFilters[ordinaryPosition])
-			badBound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "regexp_replace", []*planpb.Expr{
+			badBound := mustBindFunction(t, builder.GetContext(), "regexp_replace", []*planpb.Expr{
 				makePlan2StringConstExprWithType("x"), makePlan2StringConstExprWithType("["), makePlan2StringConstExprWithType("y"),
 			})
-			require.NoError(t, err)
 			unsafeIN.GetF().Args[1].GetList().List[0] = badBound
 			node.FilterList[ordinaryPosition] = unsafeIN
 			checkHistorical("throwing IN bound")
@@ -924,10 +912,8 @@ func TestLikeLiteralEqualitySelectivity(t *testing.T) {
 			}}}
 			node.FilterList = []*planpb.Expr{expr}
 			if tc.unsafe {
-				bad, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "regexp_replace", []*planpb.Expr{DeepCopyExpr(col), makePlan2StringConstExprWithType("["), makePlan2StringConstExprWithType("y")})
-				require.NoError(t, err)
-				residual, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{bad, makePlan2StringConstExprWithType("x")})
-				require.NoError(t, err)
+				bad := mustBindFunction(t, builder.GetContext(), "regexp_replace", []*planpb.Expr{DeepCopyExpr(col), makePlan2StringConstExprWithType("["), makePlan2StringConstExprWithType("y")})
+				residual := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{bad, makePlan2StringConstExprWithType("x")})
 				node.FilterList = append(node.FilterList, residual)
 			}
 			root := scanID

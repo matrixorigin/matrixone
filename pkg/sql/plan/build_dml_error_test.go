@@ -106,13 +106,10 @@ func TestDMLPlannerRoutesUnsupportedDMLToLegacyPlanner(t *testing.T) {
 
 	for _, statement := range statements {
 		t.Run(statement.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), statement.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), statement.sql)
 			ctx := &dmlUnsupportedOnceCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 
-			plan, err := BuildPlan(ctx, stmt, false, nil)
-
-			require.NoError(t, err)
+			plan := mustBuildPlan(t, ctx, stmt)
 			require.NotNil(t, plan)
 			require.True(t, ctx.modernRejected)
 		})
@@ -120,8 +117,7 @@ func TestDMLPlannerRoutesUnsupportedDMLToLegacyPlanner(t *testing.T) {
 }
 
 func TestUpdatePlannerRejectsUnknownUnsupportedDML(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "update nation set n_name = 'x'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "update nation set n_name = 'x'")
 	ctx := &dmlUnsupportedOnceCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 
 	logicPlan, err := BuildPlan(ctx, stmt, false, nil)

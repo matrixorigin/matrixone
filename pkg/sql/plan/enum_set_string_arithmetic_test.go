@@ -131,6 +131,5 @@ func TestEnumSetStringArithmeticKeepsStoredBinding(t *testing.T) {
 			return nil
 		}))
 	}
-	_, err := AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 }

@@ -35,8 +35,7 @@ func TestDeepExistentialPublicPlans(t *testing.T) {
 		{"outer_gate_anti", `not exists(select 1 from nation i where exists(select 1 from nation j where j.n_nationkey=i.n_nationkey and j.n_regionkey=o.n_regionkey and o.n_nationkey=1))`, 1, 1, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, "select o.n_nationkey from nation o where "+tc.condition)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select o.n_nationkey from nation o where "+tc.condition)
 			q := p.GetQuery()
 			require.NotNil(t, q)
 			semi, anti, scans := 0, 0, 0
@@ -116,8 +115,7 @@ func TestDeepExistentialAdmission(t *testing.T) {
 		{"two_pending", "select 1 from nation o where exists(select 1 from nation i where " + deep + " and " + deep + ")"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			require.NotNil(t, p.GetQuery().Correlation)
 			require.NoError(t, p.GetQuery().ValidateCorrelation())
 		})

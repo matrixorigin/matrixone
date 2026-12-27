@@ -20,8 +20,6 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -45,13 +43,10 @@ func TestTableDumpHistoricalUnaryTildeDefaults(t *testing.T) {
 			require.NoError(t, source.Unmarshal(fixture.TableDef))
 			compiler := newTestCompiler(t, false)
 			// DUMP of a table created before the upgrade re-verifies its catalog.
-			_, err := AnalyzeTableDumpBindings(compiler, &source, &source)
-			require.NoError(t, err)
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fixture.SQL, 1)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, &source, &source)
+			stmt := mustParseStmt(t, t.Context(), fixture.SQL)
 			defer stmt.Free()
-			fresh, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			fresh := mustBuildPlan(t, compiler, stmt)
 			target := fresh.GetDdl().GetCreateTable().GetTableDef()
 			require.True(t, proto.Equal(source.Cols[0].Default, target.Cols[0].Default),
 				"the current planner must bind the historical default identically")
@@ -63,8 +58,7 @@ func TestTableDumpHistoricalUnaryTildeDefaults(t *testing.T) {
 				{"current_payload", target, target},
 			} {
 				t.Run(pair.name, func(t *testing.T) {
-					_, err := AnalyzeTableDumpBindings(compiler, pair.target, pair.supplied)
-					require.NoError(t, err)
+					mustAnalyzeDumpBindings(t, compiler, pair.target, pair.supplied)
 				})
 			}
 		})

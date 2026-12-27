@@ -591,8 +591,7 @@ func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
 	}
 
 	for _, sql := range sqls {
-		_, err := buildSingleStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustBuildAndCopy(t, mock, sql)
 	}
 }
 

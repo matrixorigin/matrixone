@@ -22,7 +22,7 @@ import (
 )
 
 func TestIssue28158CorrelatedScalarAggregateUsesOuterKeyDomain(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		SELECT o.o_orderkey,
 		       CASE WHEN o.o_orderstatus IN ('O', 'F') THEN
 		         (SELECT MAX(l.l_quantity)
@@ -38,7 +38,6 @@ func TestIssue28158CorrelatedScalarAggregateUsesOuterKeyDomain(t *testing.T) {
 		 WHERE o.o_orderkey = 1
 		   AND o.o_custkey = 2
 		 ORDER BY next_event.l_linenumber`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	agg := issue28158FindAggregate(query, "max")
@@ -85,14 +84,13 @@ func TestIssue28158PointPushdownIsOrderIndependent(t *testing.T) {
 		"o.o_custkey = 2 AND o.o_orderkey = 1",
 	}
 	for _, where := range whereClauses {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+		logicPlan := mustPlanSQL(t, `
 			SELECT o.o_orderkey,
 			       (SELECT MAX(l.l_quantity)
 			          FROM lineitem l
 			         WHERE l.l_orderkey = o.o_orderkey)
 			  FROM orders o
 			 WHERE `+where)
-		require.NoError(t, err)
 
 		agg := issue28158FindAggregate(logicPlan.GetQuery(), "max")
 		require.NotNil(t, agg)
@@ -116,11 +114,10 @@ func TestIssue28158WhereScalarPredicateOrderIsIndependent(t *testing.T) {
 		      WHERE l.l_orderkey = o.o_orderkey) > 0`,
 	}
 	for _, where := range whereClauses {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+		logicPlan := mustPlanSQL(t, `
 			SELECT o.o_orderkey
 			  FROM orders o
 			 WHERE `+where)
-		require.NoError(t, err)
 
 		agg := issue28158FindAggregate(logicPlan.GetQuery(), "max")
 		require.NotNil(t, agg)
@@ -135,14 +132,13 @@ func TestIssue28158WhereScalarPredicateOrderIsIndependent(t *testing.T) {
 }
 
 func TestIssue28158SkipsNonPointOuterDomains(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		SELECT n.n_nationkey,
 		       (SELECT MAX(l.l_quantity)
 		          FROM lineitem l
 		         WHERE l.l_partkey = n.n_regionkey)
 		  FROM nation n
 		 WHERE n.n_regionkey = 1`)
-	require.NoError(t, err)
 
 	agg := issue28158FindAggregate(logicPlan.GetQuery(), "max")
 	require.NotNil(t, agg)
@@ -160,7 +156,7 @@ func TestIssue28158SkipsNonPointOuterDomains(t *testing.T) {
 }
 
 func TestIssue28158SkipsCompositeNonPointDomain(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		SELECT ps.ps_partkey,
 		       (SELECT MAX(l.l_quantity)
 		          FROM lineitem l
@@ -168,7 +164,6 @@ func TestIssue28158SkipsCompositeNonPointDomain(t *testing.T) {
 		           AND l.l_suppkey = ps.ps_suppkey)
 		  FROM partsupp ps
 		 WHERE ps.ps_partkey = 1`)
-	require.NoError(t, err)
 
 	agg := issue28158FindAggregate(logicPlan.GetQuery(), "max")
 	require.NotNil(t, agg)
@@ -249,8 +244,7 @@ func TestIssue28158KeepsUnsafeOrUnfilteredShapesUnchanged(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 			agg := issue28158FindAggregate(logicPlan.GetQuery(), "max")
 			require.NotNil(t, agg)
 			require.Len(t, agg.Children, 1)
@@ -263,7 +257,7 @@ func TestIssue28158KeepsUnsafeOrUnfilteredShapesUnchanged(t *testing.T) {
 }
 
 func TestIssue28158CopiesOnlyDeterministicOuterConjunct(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		SELECT o.o_orderkey,
 		       (SELECT MAX(l.l_quantity)
 		          FROM lineitem l
@@ -271,7 +265,6 @@ func TestIssue28158CopiesOnlyDeterministicOuterConjunct(t *testing.T) {
 		  FROM orders o
 		 WHERE o.o_orderkey = 1
 		   AND o.o_custkey > FLOOR(RAND() * 100)`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	agg := issue28158FindAggregate(query, "max")

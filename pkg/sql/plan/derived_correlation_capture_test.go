@@ -59,8 +59,7 @@ func TestDerivedTableCapturesReferenceInNestedSubquery(t *testing.T) {
 		  where a.n_nationkey = o.n_nationkey order by 1 limit 3) g)
 		 from nation o group by o.n_nationkey`,
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlanSQL(t, sql)
 		require.NoError(t, p.GetQuery().ValidateCorrelation(), sql)
 	}
 }

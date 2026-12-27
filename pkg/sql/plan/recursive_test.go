@@ -72,8 +72,7 @@ func TestRecursiveCTEParenthesizedRecursiveOperandLimit(t *testing.T) {
 	require.True(t, ok, "the original wrapper must survive recursive-member discovery")
 	require.NotNil(t, member.Select.Limit)
 
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, sql)
 	hasLimit := false
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.Limit != nil {
@@ -110,8 +109,7 @@ func TestRecursiveCTEParenthesizedRecursiveOperandPlan(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tt.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tt.sql)
 			require.NotNil(t, logicPlan.GetQuery())
 			var recursiveNode *planpb.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -143,8 +141,7 @@ func TestRecursiveUnionDistinctPlan(t *testing.T) {
 					select n + 1 from r where n < 10
 				)
 				select * from r`, test.union)
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, query)
 
 			var recursiveNode *planpb.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -349,8 +346,7 @@ func TestRecursiveCteConsumerAliases(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.query)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.query)
 			require.Equal(t, test.expectedHeadings, logicPlan.GetQuery().Headings)
 		})
 	}
@@ -377,8 +373,7 @@ func TestRecursiveCteCanReferencePrecedingCte(t *testing.T) {
 		)
 		select * from seq`,
 	} {
-		_, err := runOneStmt(newTestOptimizer(t), t, query)
-		require.NoError(t, err)
+		mustPlanSQL(t, query)
 	}
 }
 
@@ -401,8 +396,7 @@ func TestRecursiveCteFilteredPrecedingCteStaysInline(t *testing.T) {
 				where seq.n < 8
 			)
 			%s`, consumer)
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, query)
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.ExtraOptions == materialized.CTESinkOption {
 					require.Equal(t, planpb.Node_SINK, node.NodeType)
@@ -438,8 +432,7 @@ func TestRecursiveCtePrecedingCteReuseStepGraphGuards(t *testing.T) {
 		select count(*) from seq cross join base`,
 	}
 	for _, query := range queries {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, query)
 		for _, node := range logicPlan.GetQuery().Nodes {
 			if node.ExtraOptions == materialized.CTESinkOption {
 				require.Len(t, node.Children, 1)
@@ -467,8 +460,7 @@ func TestRecursiveCteConsumerColumnAliasList(t *testing.T) {
 	aliased := join.Left.(*tree.AliasedTableExpr)
 	aliased.As.Cols = tree.IdentifierList{tree.Identifier("renamed_n")}
 
-	logicPlan, err := BuildPlan(newTestOptimizer(t).CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, newTestOptimizer(t).CurrentContext(), stmt)
 	require.Equal(t, []string{"renamed_n", "renamed_n"}, logicPlan.GetQuery().Headings)
 }
 
@@ -517,8 +509,7 @@ func TestRecursiveCteStringAnchorUsesAssignmentCast(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rt.SetGlobalVariables(runtime.MOProtocolVersion, test.version)
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, query)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, query)
 
 			functionNames := recursivePlanFunctionNames(logicPlan)
 			require.Contains(t, functionNames, test.mustContain)
@@ -530,14 +521,13 @@ func TestRecursiveCteStringAnchorUsesAssignmentCast(t *testing.T) {
 }
 
 func TestRecursiveCteDecimalAnchorKeepsCheckedCast(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		with recursive r(n) as (
 			select cast(999.99 as decimal(5, 2))
 			union all
 			select n + 0.01 from r where n < 1000
 		)
 		select n from r`)
-	require.NoError(t, err)
 
 	var found bool
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -591,8 +581,7 @@ func TestOrdinaryAliasesRemainUnchanged(t *testing.T) {
 		{query: "select n.n_name from nation as n", heading: "n_name"},
 		{query: "select d.n from (select 1 as n) as d", heading: "n"},
 	} {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.query)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, test.query)
 		require.Equal(t, []string{test.heading}, logicPlan.GetQuery().Headings)
 	}
 }
@@ -797,8 +786,7 @@ func TestRecursiveCTEReferenceInJoinStar(t *testing.T) {
 // members have the given number of joins in total, each with a condition.
 func requireRecursiveMemberJoins(t *testing.T, joins int, sql string) *planpb.Query {
 	t.Helper()
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, sql)
 	query := logicPlan.GetQuery()
 
 	var visit func(nodeID int32) (conditions []int, recursive bool)

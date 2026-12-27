@@ -22,8 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -45,8 +43,7 @@ func runeMockContext(t *testing.T, value any) *MockCompilerContext {
 }
 
 func buildRuneDDL(t *testing.T, ctx CompilerContext, sql string) *Plan {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 	p, err := BuildPlan(ctx, stmt, false, nil)
 	require.NoError(t, err, sql)
@@ -130,9 +127,7 @@ func TestRuneRemapScope(t *testing.T) {
 	}
 	require.False(t, marked(withRuneRemap(runeMockContext(t, int64(0)), "db1", false)))
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create external table ext (a char(2)) infile{'filepath'='/tmp/x.csv'}", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create external table ext (a char(2)) infile{'filepath'='/tmp/x.csv'}")
 	defer stmt.Free()
 	require.True(t, createsExternalTable(stmt.(*tree.CreateTable)))
 }
@@ -287,8 +282,7 @@ func TestRuneAdaptReplayedExpr(t *testing.T) {
 	ref := func(pos int32, typ planpb.Type) *Expr {
 		return &Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: pos}}}
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "concat", []*Expr{ref(1, charTyp), ref(0, idTyp)})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "concat", []*Expr{ref(1, charTyp), ref(0, idTyp)})
 	resultTyp := runeTyp.PlanType()
 	got, err := adaptReplayedExpr(ctx, DeepCopyExpr(expr), changes, &resultTyp)
 	require.NoError(t, err)

@@ -68,8 +68,7 @@ func TestUnpivotTableFactor(t *testing.T) {
 		"select a from t.`unpivot`",
 		"select * from t unpivot (1value for 2name in (a)) u",
 	} {
-		stmt, err := ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, t.Context(), sql)
 		stmt.Free()
 	}
 

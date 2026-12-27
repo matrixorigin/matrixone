@@ -79,8 +79,7 @@ func ftCmp(t *testing.T, b *QueryBuilder, op string, match *plan.Expr, bound *pl
 	if flipped {
 		args = []*plan.Expr{bound, match}
 	}
-	e, err := BindFuncExprImplByPlanExpr(b.GetContext(), op, args)
-	require.NoError(t, err)
+	e := mustBindFunction(t, b.GetContext(), op, args)
 	return e
 }
 
@@ -177,11 +176,10 @@ func TestFulltextRuntimeScoreGuard(t *testing.T) {
 	t.Run("AND is descended into", func(t *testing.T) {
 		b := newB()
 		fn := ftMatchFn("body", 1)
-		inner, err := BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{
+		inner := mustBindFunction(t, b.GetContext(), "and", []*plan.Expr{
 			ftCmp(t, b, ">", ftMatchExpr(fn), ftScoreParamExpr(0), false),
 			ftCmp(t, b, ">", ftMatchExpr(fn), ftScoreParamExpr(1), false),
 		})
-		require.NoError(t, err)
 		g, gerr := b.fulltextRuntimeScoreGuard([]*plan.Expr{inner}, fn)
 		require.NoError(t, gerr)
 		require.NotNil(t, g)

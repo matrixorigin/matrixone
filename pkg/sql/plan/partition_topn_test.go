@@ -20,8 +20,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,8 +69,7 @@ func TestPartitionTopNRecognizesLiteralRankBounds(t *testing.T) {
 
 func TestPartitionTopNRecognizesRankWithBoundaryTies(t *testing.T) {
 	sql := formatPartitionTopNFunctionSQL("rank", "rn <= 2")
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, sql)
 	partition := findBoundedPartition(logicPlan.GetQuery())
 	require.NotNil(t, partition)
 	require.True(t, partition.PartitionTopNWithTies)
@@ -100,8 +97,7 @@ func TestPartitionTopNFallsBackForUnsupportedShapes(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 			require.Nil(t, findBoundedPartition(logicPlan.GetQuery()))
 		})
 	}
@@ -109,9 +105,7 @@ func TestPartitionTopNFallsBackForUnsupportedShapes(t *testing.T) {
 
 func TestPartitionTopNPreparedPlanFallsBack(t *testing.T) {
 	ctx := newTestCompiler(t, true)
-	stmt, err := parsers.ParseOne(
-		context.Background(), dialect.MYSQL, formatPartitionTopNSQL("rn <= 2"), 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), formatPartitionTopNSQL("rn <= 2"))
 	logicPlan, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
 	require.Nil(t, findBoundedPartition(logicPlan.GetQuery()))
@@ -121,13 +115,11 @@ func buildPartitionTopNPlan(t *testing.T, predicate string, prepared bool) *plan
 	t.Helper()
 	sql := formatPartitionTopNSQL(predicate)
 	if !prepared {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, sql)
 		return logicPlan.GetQuery()
 	}
 	ctx := newTestCompiler(t, true)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	logicPlan, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
 	return logicPlan.GetQuery()

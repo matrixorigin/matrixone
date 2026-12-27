@@ -26,8 +26,7 @@ import (
 func viewReusePlanShape(t *testing.T, sql string) (lineitemScans, sinks, sinkScans int) {
 	t.Helper()
 	mock := newTestOptimizer(t)
-	logicPlan, err := runOneStmt(mock, t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, sql)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	for nodeID := range cteReachablePlanNodes(query) {

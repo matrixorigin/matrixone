@@ -31,7 +31,6 @@ import (
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -63,8 +62,7 @@ func TestGuardTargetLocalExprPreservesYear(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(input.Vecs[2], []types.MoYear{2020, 70, 2022, 0}, nil, proc.Mp()))
 	input.SetRowCount(4)
 
-	executor, err := colexec.NewExpressionExecutor(proc, guarded)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, guarded)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -403,8 +401,7 @@ func TestModernUpdatePlansAvoidPreInsertKeyStaging(t *testing.T) {
 				require.NoError(t, err)
 				query = builder.qry
 			} else {
-				logicPlan, err := runOneStmt(mock, t, test.sql)
-				require.NoError(t, err)
+				logicPlan := mustPlan(t, mock, test.sql)
 				query = logicPlan.GetQuery()
 			}
 			require.NotNil(t, query)
@@ -440,8 +437,7 @@ func TestModernUpdateAllowsReadOnlyTableListSources(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			logicPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, test.sql)
 			query := logicPlan.GetQuery()
 			require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
 			require.Zero(t, countUpdateFkPlanNodes(query, planpb.Node_PRE_INSERT_UK))
@@ -614,13 +610,7 @@ func TestUpdateIrregularIndexLocksBeforeMaintenanceFanout(t *testing.T) {
 				TableExist:         true,
 			}}
 
-			stmt, err := parsers.ParseOne(
-				mock.CurrentContext().GetContext(),
-				dialect.MYSQL,
-				"UPDATE nation SET n_comment = 'updated' WHERE n_nationkey = 1",
-				1,
-			)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), "UPDATE nation SET n_comment = 'updated' WHERE n_nationkey = 1")
 			defer stmt.Free()
 
 			builder := NewQueryBuilder(planpb.Query_UPDATE, mock.CurrentContext(), false, true)
@@ -718,14 +708,8 @@ func TestUpdateIrregularIndexLockPreservesMultiTargetSelectors(t *testing.T) {
 		TableExist:     true,
 	}}
 
-	stmt, err := parsers.ParseOne(
-		mock.CurrentContext().GetContext(),
-		dialect.MYSQL,
-		"UPDATE nation n JOIN nation2 n2 ON n.n_nationkey = n2.n_nationkey "+
-			"SET n.n_name = 'changed', n2.n_comment = 'z'",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), "UPDATE nation n JOIN nation2 n2 ON n.n_nationkey = n2.n_nationkey "+
+		"SET n.n_name = 'changed', n2.n_comment = 'z'")
 	defer stmt.Free()
 
 	builder := NewQueryBuilder(planpb.Query_UPDATE, mock.CurrentContext(), false, true)
@@ -778,13 +762,7 @@ func TestUpdateIrregularIndexLockPreservesMultiTargetSelectors(t *testing.T) {
 func TestUpdateWithoutIrregularIndexKeepsLockAtDMLInput(t *testing.T) {
 	mock := newTestOptimizer(t)
 	baseTable := mock.ctxt.tables["nation"]
-	stmt, err := parsers.ParseOne(
-		mock.CurrentContext().GetContext(),
-		dialect.MYSQL,
-		"UPDATE nation SET n_name = 'updated' WHERE n_nationkey = 1",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), "UPDATE nation SET n_name = 'updated' WHERE n_nationkey = 1")
 	defer stmt.Free()
 
 	builder := NewQueryBuilder(planpb.Query_UPDATE, mock.CurrentContext(), false, true)
@@ -822,8 +800,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 	t.Run("unrelated child column uses multi update without parent probe", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
-		logicPlan, err := runOneStmt(mock, t, "UPDATE emp SET sal = 1")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE emp SET sal = 1")
 
 		hasMultiUpdate := false
 		hasParentScan := false
@@ -842,8 +819,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 	t.Run("nullable unique update on child table avoids separate preinsert", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
-		logicPlan, err := runOneStmt(mock, t, "UPDATE emp SET ename = 'x'")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE emp SET ename = 'x'")
 
 		query := logicPlan.GetQuery()
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
@@ -854,8 +830,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 	t.Run("affected child column uses multi update with parent mark join", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
-		logicPlan, err := runOneStmt(mock, t, "UPDATE emp SET deptno = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE emp SET deptno = 2")
 
 		hasMultiUpdate := false
 		hasParentScan := false
@@ -895,8 +870,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 			Parts:     []string{"sal"},
 		}}
 
-		logicPlan, err := runOneStmt(mock, t, "UPDATE emp SET deptno = 2, sal = 1")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE emp SET deptno = 2, sal = 1")
 		query := logicPlan.GetQuery()
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
 		require.Equal(t, 1, countUpdateFkAsserts(query))
@@ -944,12 +918,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 			}
 		}
 
-		logicPlan, err := runOneStmt(
-			mock,
-			t,
-			"UPDATE emp SET deptno = if(empno = 1, null, deptno)",
-		)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE emp SET deptno = if(empno = 1, null, deptno)")
 
 		query := logicPlan.GetQuery()
 		require.True(t, query.GetHasForeignKeyAction())
@@ -967,10 +936,8 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 			}
 		}
 
-		logicPlan, err := runOneStmt(mock, t,
-			"UPDATE emp, dept SET emp.deptno = DEFAULT, dept.loc = 'changed' "+
-				"WHERE emp.deptno = dept.deptno")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE emp, dept SET emp.deptno = DEFAULT, dept.loc = 'changed' "+
+			"WHERE emp.deptno = dept.deptno")
 		query := logicPlan.GetQuery()
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_PRE_INSERT))
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
@@ -994,8 +961,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
-		logicPlan, err := runOneStmt(mock, t, "UPDATE dept SET deptno = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE dept SET deptno = 2")
 		query := logicPlan.GetQuery()
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
 		require.Equal(t, 1, countUpdateFkMarkJoins(query))
@@ -1011,8 +977,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
-		logicPlan, err := runOneStmt(mock, t, "DELETE FROM dept WHERE deptno = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "DELETE FROM dept WHERE deptno = 2")
 		query := logicPlan.GetQuery()
 		require.True(t, updateFkPlanContainsTypedAssert(
 			query,
@@ -1025,8 +990,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 		prepareEmpDept(mock)
 		mock.ctxt.tables["emp"].Fkeys[0].OnUpdate = planpb.ForeignKeyDef_SET_DEFAULT
 
-		logicPlan, err := runOneStmt(mock, t, "UPDATE dept SET deptno = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE dept SET deptno = 2")
 		query := logicPlan.GetQuery()
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
 		require.Equal(t, 1, countUpdateFkMarkJoins(query))
@@ -1046,8 +1010,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 			emp := mock.ctxt.tables["emp"]
 			emp.Fkeys[0].OnUpdate = test.action
 
-			logicPlan, err := runOneStmt(mock, t, "UPDATE dept SET deptno = 2")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "UPDATE dept SET deptno = 2")
 			query := logicPlan.GetQuery()
 			require.Equal(t, 2, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
 			require.True(t, query.HasForeignKeyAction)
@@ -1150,8 +1113,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 			"UPDATE emp SET deptno = 2",
 			"UPDATE dept SET deptno = 2",
 		} {
-			logicPlan, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, sql)
 			require.Equal(t, 0, countUpdateFkMarkJoins(logicPlan.GetQuery()))
 			require.Equal(t, 1, countUpdateFkPlanNodes(logicPlan.GetQuery(), planpb.Node_MULTI_UPDATE))
 		}
@@ -1161,8 +1123,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
-		logicPlan, err := runOneStmt(mock, t, "UPDATE dept SET loc = 'x'")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE dept SET loc = 'x'")
 		require.Equal(t, 1, countUpdateFkPlanNodes(logicPlan.GetQuery(), planpb.Node_MULTI_UPDATE))
 		require.Equal(t, 0, countUpdateFkMarkJoins(logicPlan.GetQuery()))
 	})
@@ -1178,8 +1139,7 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 			ForeignCols: []uint64{0},
 		})
 
-		logicPlan, err := runOneStmt(mock, t, "UPDATE emp SET deptno = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE emp SET deptno = 2")
 		require.Equal(t, 1, countUpdateFkMarkJoins(logicPlan.GetQuery()))
 		require.Equal(t, 1, countUpdateFkAsserts(logicPlan.GetQuery()))
 		require.True(t, updateFkPlanContainsTypedAssert(
@@ -1439,15 +1399,13 @@ func TestBindUpdateParentForeignKeySafetyGates(t *testing.T) {
 			return col.Name == "deptno"
 		}))
 		require.GreaterOrEqual(t, deptnoPos, int32(0))
-		checkExpr, err := BindFuncExprImplByPlanExpr(t.Context(), ">", []*planpb.Expr{
+		checkExpr := mustBindFunction(t, t.Context(), ">", []*planpb.Expr{
 			GetColExpr(emp.Cols[deptnoPos].Typ, 0, deptnoPos),
 			MakePlan2Int64ConstExprWithType(0),
 		})
-		require.NoError(t, err)
 		emp.Checks = []*planpb.CheckDef{{Name: "positive_deptno", Check: checkExpr}}
 
-		logicPlan, err := runOneStmt(mock, t, "UPDATE dept SET deptno = 0")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE dept SET deptno = 0")
 		query := logicPlan.GetQuery()
 		require.True(t, slices.ContainsFunc(query.Nodes, func(node *planpb.Node) bool {
 			if node.NodeType != planpb.Node_ASSERT {
@@ -1533,8 +1491,7 @@ func TestBindUpdateForeignKeySensitivityIncludesImplicitFinalRowChanges(t *testi
 					mock.ctxt.GetContext(), defines.DisableFkCheck{}, true))
 			}
 
-			logicPlan, err := runOneStmt(mock, t, "UPDATE emp SET sal = sal + 1")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "UPDATE emp SET sal = sal + 1")
 			require.True(t, logicPlan.GetQuery().HasForeignKeyAction,
 				"implicit ON UPDATE FK column must make prepared plans cache-sensitive")
 		})
@@ -1561,8 +1518,7 @@ func TestUpdateParentForeignKeyLocksPrecedeChildConsumers(t *testing.T) {
 		IndexAlgo: catalog.MoIndexDefaultAlgo.ToString(),
 	})
 
-	logicPlan, err := runOneStmt(mock, t, "update dept set deptno = deptno + 10 where deptno = 1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "update dept set deptno = deptno + 10 where deptno = 1")
 	query := logicPlan.GetQuery()
 	require.Contains(t, query.DetectSqls, "UPDATE_PARENT_PLAN:")
 	parentID := mock.ctxt.tables["dept"].TblId
@@ -1663,8 +1619,7 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 	t.Run("unrelated column stays modern without probe", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareSelfRef(mock)
-		logicPlan, err := runOneStmt(mock, t, "UPDATE self_ref SET name = 'x'")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref SET name = 'x'")
 		require.Equal(t, 1, countUpdateFkPlanNodes(logicPlan.GetQuery(), planpb.Node_MULTI_UPDATE))
 		require.Equal(t, 0, countUpdateFkMarkJoins(logicPlan.GetQuery()))
 	})
@@ -1672,8 +1627,7 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 	t.Run("child key uses self mark probe", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareSelfRef(mock)
-		logicPlan, err := runOneStmt(mock, t, "UPDATE self_ref SET parent_id = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref SET parent_id = 2")
 		require.Equal(t, 1, countUpdateFkPlanNodes(logicPlan.GetQuery(), planpb.Node_MULTI_UPDATE))
 		require.Equal(t, 0, countUpdateFkMarkJoins(logicPlan.GetQuery()))
 		require.Equal(t, 0, countUpdateFkAsserts(logicPlan.GetQuery()))
@@ -1683,8 +1637,7 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 	t.Run("restricted referenced key uses final self validation", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareSelfRef(mock)
-		logicPlan, err := runOneStmt(mock, t, "UPDATE self_ref SET id = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref SET id = 2")
 		query := logicPlan.GetQuery()
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
 		require.Equal(t, 1, countUpdateFkMarkJoins(query))
@@ -1697,8 +1650,7 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareSelfRef(mock)
 		mock.ctxt.tables["self_ref"].Fkeys[0].OnUpdate = planpb.ForeignKeyDef_CASCADE
-		logicPlan, err := runOneStmt(mock, t, "UPDATE self_ref SET id = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref SET id = 2")
 		query := logicPlan.GetQuery()
 		require.True(t, query.GetHasForeignKeyAction())
 		require.Equal(t, 1, countUpdateFkPlanNodes(query, planpb.Node_MULTI_UPDATE))
@@ -1721,9 +1673,7 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 		prepareSelfRef(mock)
 		mock.ctxt.tables["self_ref"].Fkeys[0].OnUpdate = planpb.ForeignKeyDef_CASCADE
 
-		logicPlan, err := runOneStmt(
-			mock, t, "UPDATE self_ref SET id = 10 WHERE id = 1 RETURNING id, parent_id")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref SET id = 10 WHERE id = 1 RETURNING id, parent_id")
 		query := logicPlan.GetQuery()
 		require.True(t, query.GetHasForeignKeyAction())
 		require.GreaterOrEqual(t, query.ReturningStep, int32(0))
@@ -1746,13 +1696,8 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 		defer func() { selfRef.Fkeys[0].ForeignCols = originalForeignCols }()
 		selfRef.Fkeys[0].ForeignCols = []uint64{selfRef.Cols[1].ColId}
 
-		logicPlan, err := runOneStmt(
-			mock,
-			t,
-			"UPDATE self_ref a JOIN self_ref b ON a.id = b.id "+
-				"SET a.parent_id = a.parent_id + 10, b.name = 'explicit-b'",
-		)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref a JOIN self_ref b ON a.id = b.id "+
+			"SET a.parent_id = a.parent_id + 10, b.name = 'explicit-b'")
 		query := logicPlan.GetQuery()
 		require.True(t, query.GetHasForeignKeyAction())
 		var selfCtx *planpb.UpdateCtx
@@ -1787,13 +1732,8 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 		defer func() { selfRef.Fkeys[0].ForeignCols = originalForeignCols }()
 		selfRef.Fkeys[0].ForeignCols = []uint64{selfRef.Cols[1].ColId}
 
-		logicPlan, err := runOneStmt(
-			mock,
-			t,
-			"UPDATE self_ref a JOIN self_ref b ON a.id = b.id "+
-				"SET a.name = 'explicit-a', b.parent_id = b.parent_id + 10",
-		)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref a JOIN self_ref b ON a.id = b.id "+
+			"SET a.name = 'explicit-a', b.parent_id = b.parent_id + 10")
 		require.True(t, logicPlan.GetQuery().GetHasForeignKeyAction())
 	})
 
@@ -1803,13 +1743,8 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 		selfRef := mock.ctxt.tables["self_ref"]
 		selfRef.Fkeys[0].OnUpdate = planpb.ForeignKeyDef_CASCADE
 
-		logicPlan, err := runOneStmt(
-			mock,
-			t,
-			"UPDATE self_ref s JOIN nation n ON s.id = n.n_nationkey "+
-				"SET s.id = s.id + 10, n.n_name = 'changed'",
-		)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref s JOIN nation n ON s.id = n.n_nationkey "+
+			"SET s.id = s.id + 10, n.n_name = 'changed'")
 		query := logicPlan.GetQuery()
 		var selfCtx *planpb.UpdateCtx
 		var input *planpb.Node
@@ -1875,13 +1810,8 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 		mock.ctxt.id2name[child.TblId] = childName
 		selfRef.RefChildTbls = append(selfRef.RefChildTbls, child.TblId)
 
-		logicPlan, err := runOneStmt(
-			mock,
-			t,
-			"UPDATE self_ref s JOIN nation n ON s.id = n.n_nationkey "+
-				"SET s.id = s.id + 10, s.parent_id = s.parent_id + 10, n.n_name = 'changed'",
-		)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref s JOIN nation n ON s.id = n.n_nationkey "+
+			"SET s.id = s.id + 10, s.parent_id = s.parent_id + 10, n.n_name = 'changed'")
 		childWriters := 0
 		for _, node := range logicPlan.GetQuery().Nodes {
 			if node.NodeType != planpb.Node_MULTI_UPDATE {
@@ -1914,8 +1844,7 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 		})
 		selfRef.RefChildTbls = append(selfRef.RefChildTbls, emp.TblId)
 
-		logicPlan, err := runOneStmt(mock, t, "UPDATE self_ref SET id = id + 10")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref SET id = id + 10")
 		query := logicPlan.GetQuery()
 		require.True(t, slices.ContainsFunc(query.Nodes, func(node *planpb.Node) bool {
 			return node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef != nil &&
@@ -1933,8 +1862,7 @@ func TestBindUpdateSelfReferencingForeignKeyRouting(t *testing.T) {
 			defines.DisableFkCheck{},
 			true,
 		))
-		logicPlan, err := runOneStmt(mock, t, "UPDATE self_ref SET parent_id = 99")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE self_ref SET parent_id = 99")
 		require.Empty(t, logicPlan.GetQuery().DetectSqls)
 		require.Equal(t, 0, countUpdateFkMarkJoins(logicPlan.GetQuery()))
 		require.Equal(t, 0, countUpdateFkAsserts(logicPlan.GetQuery()))
@@ -1977,13 +1905,7 @@ func TestBindUpdateAutoIncrementRunsBeforeForeignKeys(t *testing.T) {
 				col.Typ.AutoIncr = true
 			}
 		}
-		stmt, err := parsers.ParseOne(
-			mock.CurrentContext().GetContext(),
-			dialect.MYSQL,
-			"UPDATE emp SET deptno = DEFAULT",
-			1,
-		)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), "UPDATE emp SET deptno = DEFAULT")
 		defer stmt.Free()
 
 		query := bindDirect(t, mock, "UPDATE emp SET deptno = DEFAULT")
@@ -1998,13 +1920,7 @@ func TestBindUpdateAutoIncrementRunsBeforeForeignKeys(t *testing.T) {
 		prepareEmpDept(mock)
 		mock.ctxt.tables["dept"].Cols[0].Typ.AutoIncr = true
 		mock.ctxt.tables["emp"].Fkeys[0].OnUpdate = planpb.ForeignKeyDef_CASCADE
-		stmt, err := parsers.ParseOne(
-			mock.CurrentContext().GetContext(),
-			dialect.MYSQL,
-			"UPDATE dept SET deptno = DEFAULT",
-			1,
-		)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), "UPDATE dept SET deptno = DEFAULT")
 		defer stmt.Free()
 
 		query := bindDirect(t, mock, "UPDATE dept SET deptno = DEFAULT")
@@ -2045,13 +1961,8 @@ func TestBindUpdateSupportsMultipleAutoIncrementTargets(t *testing.T) {
 			}
 		}
 	}
-	queryPlan, err := runOneStmt(
-		mock,
-		t,
-		"UPDATE nation n JOIN nation2 n2 ON n.n_nationkey = n2.n_nationkey "+
-			"SET n.n_regionkey = DEFAULT, n2.r_regionkey = DEFAULT",
-	)
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, "UPDATE nation n JOIN nation2 n2 ON n.n_nationkey = n2.n_nationkey "+
+		"SET n.n_regionkey = DEFAULT, n2.r_regionkey = DEFAULT")
 	require.NotNil(t, queryPlan.GetQuery())
 	preInsertCount := 0
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -2217,13 +2128,7 @@ func TestLegacyInsertForeignKeyUsesTypedAssert(t *testing.T) {
 	emp.Fkeys[0].ForeignCols = []uint64{0}
 	mock.ctxt.id2name[emp.TblId] = "emp"
 
-	stmt, err := parsers.ParseOne(
-		mock.CurrentContext().GetContext(),
-		dialect.MYSQL,
-		"INSERT INTO emp (empno, deptno) VALUES (1, 10)",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), "INSERT INTO emp (empno, deptno) VALUES (1, 10)")
 	defer stmt.Free()
 
 	logicPlan, err := buildInsert(stmt.(*tree.Insert), mock.CurrentContext(), false, false)
@@ -2234,13 +2139,7 @@ func TestLegacyInsertForeignKeyUsesTypedAssert(t *testing.T) {
 
 func TestResolveSingleTablePreservesForeignKeyPolicy(t *testing.T) {
 	mock := newTestOptimizer(t)
-	stmt, err := parsers.ParseOne(
-		mock.CurrentContext().GetContext(),
-		dialect.MYSQL,
-		"UPDATE emp SET sal = 1",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), "UPDATE emp SET sal = 1")
 	defer stmt.Free()
 
 	tableExpr := stmt.(*tree.Update).Tables[0]

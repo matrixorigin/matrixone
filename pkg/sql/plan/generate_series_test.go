@@ -54,9 +54,7 @@ func TestPreparedGenerateSeriesParameterInfo(t *testing.T) {
 	require.True(t, parameterized)
 	require.Equal(t, []int32{0, 1}, positions)
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare series_step from 'select result from generate_series(''2020-01-01'',''2020-01-02'',?) g'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare series_step from 'select result from generate_series(''2020-01-01'',''2020-01-02'',?) g'")
 	positions, parameterized = PreparedPlanGenerateSeriesParameterInfo(
 		prepared.GetDcl().GetPrepare().Plan)
 	require.True(t, parameterized)
@@ -196,9 +194,7 @@ func TestBindGenerateSeriesArgs(t *testing.T) {
 }
 
 func TestPreparedGenerateSeriesEndpointDomain(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare gs from 'select min(result), max(result) from generate_series(?,?,?) g'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare gs from 'select min(result), max(result) from generate_series(?,?,?) g'")
 	original := prepared.GetDcl().GetPrepare().Plan
 	findScan := func(p *planpb.Plan) *planpb.Node {
 		for _, node := range p.GetQuery().Nodes {
@@ -287,9 +283,7 @@ func TestPreparedGenerateSeriesEndpointDomain(t *testing.T) {
 }
 
 func TestPreparedGenerateSeriesMixedTemporalEndpoint(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare gs_mixed from 'select result from generate_series(?,''2020-01-03 00:00:00'',''1 day'') g'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare gs_mixed from 'select result from generate_series(?,''2020-01-03 00:00:00'',''1 day'') g'")
 	original := prepared.GetDcl().GetPrepare().Plan
 	bound, changed, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), original,
 		[]any{ParamValue{Value: "2020-01-01 00:00:00", SourceType: types.T_text.ToType(), HasSourceType: true}})
@@ -310,9 +304,7 @@ func TestPreparedGenerateSeriesMixedTemporalEndpoint(t *testing.T) {
 
 func TestBuildGenerateSeriesOwnsStableResultSchema(t *testing.T) {
 	build := func() *planpb.Node {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-			"select * from generate_series('2020-02-29 23:59:59.124356', '2020-02-29 23:59:59.124360', '1 microsecond') g")
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "select * from generate_series('2020-02-29 23:59:59.124356', '2020-02-29 23:59:59.124360', '1 microsecond') g")
 		resultColumns := GetResultColumnsFromPlan(logicPlan)
 		require.Len(t, resultColumns, 1)
 		require.Equal(t, types.T_varchar, types.T(resultColumns[0].Typ.Id))
@@ -442,8 +434,7 @@ func TestTableFunctionInputDependency(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 
 			query := resolveQueryPlan(logicPlan).GetQuery()
 			functionScan := findFunctionScan(query, test.functionName)

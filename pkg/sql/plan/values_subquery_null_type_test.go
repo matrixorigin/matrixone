@@ -67,8 +67,7 @@ func TestValuesWithSubqueriesTypesBareNullBranches(t *testing.T) {
 		{"insert-empty-scalar-result", "insert into dept(deptno,dname,loc) values (1,(select dname from dept where false),'x'),(2,null,'y')", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 
 			// Anchor 1 (subquery rows, including single-row statements): the
@@ -144,8 +143,7 @@ func TestValuesWithSubqueriesTypedArrayBranches(t *testing.T) {
 		{"vector-literal-literal-row", "insert into docs_vec_raw(id, payload, embedding) values (3,(select 30),null),(-3,5,'[7,8,9]'),(-4,null,null)", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 			arrayID := int32(types.T_array_float32)
 			anchored := false
@@ -227,10 +225,8 @@ func TestValuesWithSubqueriesTypedArrayF64BranchCarrier(t *testing.T) {
 	ctx.objects[twinName] = &twinRef
 
 	sql := "insert into " + twinName + " values (1, '[1,2,3]', (select 3)), (2, null, null)"
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
+	p := mustBuildPlan(t, ctx, stmt)
 	query := p.GetQuery()
 
 	// float64 little-endian bytes of [1.0, 2.0, 3.0].

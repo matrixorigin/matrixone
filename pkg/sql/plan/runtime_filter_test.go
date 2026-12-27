@@ -398,7 +398,7 @@ func TestIrregularDeleteRuntimeFilterDropsLocalConsumerForDistributedIVF(t *test
 }
 
 func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		select n.n_name
 		from tpch.nation n join tpch.region r
 			on n.n_regionkey = r.r_regionkey
@@ -407,7 +407,6 @@ func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
 			from tpch.nation n2
 			where n2.n_name = 'FRANCE'
 		)`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -450,12 +449,11 @@ func TestScalarPredicateRuntimeFilterProtocolGate(t *testing.T) {
 
 	build := func(version int64) *planpb.Query {
 		setPlanTestGlobalVariable(t, ctx.GetProcess().GetService(), moruntime.MOProtocolVersion, version)
-		logicPlan, err := runOneStmt(optimizer, t, `
+		logicPlan := mustPlan(t, optimizer, `
 			select n.n_name from tpch.nation n
 			where n.n_regionkey = (
 				select r.r_regionkey from tpch.region r where r.r_name = 'EUROPE'
 			)`)
-		require.NoError(t, err)
 		return logicPlan.GetQuery()
 	}
 	hasScalarFilter := func(query *planpb.Query) bool {
@@ -478,13 +476,12 @@ func TestScalarPredicateRuntimeFilterProtocolGate(t *testing.T) {
 }
 
 func TestCorrelatedScalarPredicateDoesNotCreateRuntimeFilter(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		select n.n_name from tpch.nation n
 		where n.n_regionkey = (
 			select r.r_regionkey from tpch.region r
 			where r.r_name = n.n_name
 		)`)
-	require.NoError(t, err)
 
 	foundCorrelatedSingle := false
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -821,15 +818,12 @@ func TestExactRuntimeFilterPairRequiresMaterializableShape(t *testing.T) {
 
 	for _, functionName := range []string{"serial", "serial_full"} {
 		t.Run(functionName+" output type is not a composite contract", func(t *testing.T) {
-			build, err := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
+			build := mustBindFunction(t, builder.GetContext(),
 				functionName,
 				[]*planpb.Expr{
 					GetColExpr(intType, -1, 0),
 					GetColExpr(intType, -1, 1),
-				},
-			)
-			require.NoError(t, err)
+				})
 			require.Equal(t, types.T_varchar, types.T(build.Typ.Id))
 
 			probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(
@@ -953,15 +947,12 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 		},
 	} {
 		t.Run(test.functionName, func(t *testing.T) {
-			build, err := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
+			build := mustBindFunction(t, builder.GetContext(),
 				test.functionName,
 				[]*planpb.Expr{
 					GetColExpr(intType, -1, 0),
 					GetColExpr(intType, -1, 1),
-				},
-			)
-			require.NoError(t, err)
+				})
 
 			probeSpec, buildSpec, ok :=
 				builder.makeSerializedExactRuntimeFilterPair(
@@ -1002,12 +993,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 			},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				build, err := BindFuncExprImplByPlanExpr(
-					builder.GetContext(),
+				build := mustBindFunction(t, builder.GetContext(),
 					test.functionName,
-					[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-				)
-				require.NoError(t, err)
+					[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 				_, _, ok := builder.makeSerializedExactRuntimeFilterPair(
 					1,
 					test.wrongPrefix,
@@ -1041,12 +1029,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 			},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				build, err := BindFuncExprImplByPlanExpr(
-					builder.GetContext(),
+				build := mustBindFunction(t, builder.GetContext(),
 					function.SerialFunctionName,
-					[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-				)
-				require.NoError(t, err)
+					[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 				test.mutate(build)
 
 				probeSpec, buildSpec, ok :=
@@ -1067,12 +1052,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 	})
 
 	t.Run("tuple result must retain the production varchar type", func(t *testing.T) {
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFunctionName,
-			[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 		build.Typ = intType
 
 		probeSpec, buildSpec, ok :=
@@ -1097,12 +1079,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 		scale3 := planpb.Type{
 			Id: int32(types.T_decimal64), Width: 18, Scale: 3,
 		}
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFunctionName,
-			[]*planpb.Expr{GetColExpr(scale3, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(scale3, -1, 0)})
 
 		probeSpec, buildSpec, ok :=
 			builder.makeSerializedExactRuntimeFilterPair(
@@ -1121,12 +1100,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 
 	t.Run("float component has no bounded tuple closure", func(t *testing.T) {
 		floatType := planpb.Type{Id: int32(types.T_float64)}
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFullFunctionName,
-			[]*planpb.Expr{GetColExpr(floatType, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(floatType, -1, 0)})
 
 		_, _, ok := builder.makeSerializedExactRuntimeFilterPair(
 			1,
@@ -1142,12 +1118,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 
 	t.Run("pre-rollout deployment omits tuple contract", func(t *testing.T) {
 		setPlanTestGlobalVariable(t, sid, moruntime.MOProtocolVersion, defines.MORPCVersion7)
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFunctionName,
-			[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 
 		_, _, ok := builder.makeSerializedExactRuntimeFilterPair(
 			1,

@@ -259,8 +259,7 @@ func TestInsertSelectMarksTargetPKDedupInputUnique(t *testing.T) {
 	for _, query := range queries {
 		t.Run(query, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			logicPlan, err := runOneStmt(mock, t, query)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, query)
 			require.NotNil(t, logicPlan.GetQuery())
 
 			var marked int
@@ -287,10 +286,8 @@ func TestInsertSelectMarksCrossTableTargetPKDedupInputUnique(t *testing.T) {
 		}
 	}
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.emp (empno, ename, job) "+
-			"select empno, ename, job from constraint_test.employees where empno > 0")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.emp (empno, ename, job) "+
+		"select empno, ename, job from constraint_test.employees where empno > 0")
 	require.NotNil(t, logicPlan.GetQuery())
 
 	keyProvenance := make(map[string]string)
@@ -330,10 +327,8 @@ func TestInsertSelectInputUniqueProofRequiresProtocolVersion21(t *testing.T) {
 	countMarkedDedup := func(version int64) int {
 		t.Helper()
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, version)
-		logicPlan, err := runOneStmt(mock, t,
-			"insert into constraint_test.emp (empno, ename, job) "+
-				"select empno, ename, job from constraint_test.emp where empno > 0")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "insert into constraint_test.emp (empno, ename, job) "+
+			"select empno, ename, job from constraint_test.emp where empno > 0")
 		require.NotNil(t, logicPlan.GetQuery())
 
 		marked := 0

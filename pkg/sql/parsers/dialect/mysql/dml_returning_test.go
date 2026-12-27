@@ -32,12 +32,10 @@ func TestDMLReturningSyntax(t *testing.T) {
 		"delete from t where a > 0 order by a limit 1 returning a, null as n",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			require.Equal(t, tree.RESP_DEFERRED_RESULT_ROW, stmt.StmtKind().RespType())
 			formatted := tree.String(stmt, dialect.MYSQL)
-			roundTrip, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			roundTrip := mustParseStatement(t, context.Background(), formatted)
 			require.Equal(t, formatted, tree.String(roundTrip, dialect.MYSQL))
 			roundTrip.Free()
 			stmt.Free()
@@ -54,8 +52,7 @@ func TestReturningRemainsNonReservedIdentifier(t *testing.T) {
 		"update t set returning = returning + 1",
 		"delete returning from returning",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		stmt.Free()
 	}
 }
@@ -73,8 +70,7 @@ func TestDMLReturningPreservesRejectedSyntaxShape(t *testing.T) {
 	require.Contains(t, tree.String(deleteStmt, dialect.MYSQL), "partition(p0)")
 	stmt.Free()
 
-	stmt, err = ParseOne(context.Background(), "update t, s set t.a = s.a returning t.a", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(), "update t, s set t.a = s.a returning t.a")
 	require.True(t, stmt.(*tree.Update).MultiTable)
 	stmt.Free()
 }
@@ -88,11 +84,9 @@ func TestRejectedDMLReturningSyntaxRoundTrips(t *testing.T) {
 		"replace into t values (1) returning *",
 		"merge into t using s on t.a = s.a when matched then delete returning *",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		formatted := tree.String(stmt, dialect.MYSQL)
-		roundTrip, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTrip := mustParseStatement(t, context.Background(), formatted)
 		require.Equal(t, formatted, tree.String(roundTrip, dialect.MYSQL))
 		switch original := stmt.(type) {
 		case *tree.Insert:

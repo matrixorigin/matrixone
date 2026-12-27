@@ -18,8 +18,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 	"sync"
@@ -303,11 +301,9 @@ func TestRecoverReleasedBitCountRejectsLossyIntegerCheck(t *testing.T) {
 			compiler := newTestCompiler(t, false)
 			ddl := "create table t (id int primary key, s " + tc.columnType +
 				", d double, constraint native_range check (" + tc.predicate + " and bit_count(cast(d as double)) = 1))"
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), ddl)
 			defer stmt.Free()
-			current, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			current := mustBuildPlan(t, compiler, stmt)
 			target := current.GetDdl().GetCreateTable().GetTableDef()
 
 			expressions := tableDumpExpressions(target)

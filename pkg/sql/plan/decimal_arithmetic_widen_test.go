@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -39,10 +38,9 @@ func TestDecimalArithmeticExplicitCastPreservesDeclaredDomain(t *testing.T) {
 		ctx, makePlan2StringConstExprWithType("0.5"), makePlan2Type(&rightType))
 	require.NoError(t, err)
 
-	result, err := BindFuncExprImplByPlanExpr(ctx, "+", []*planpb.Expr{
+	result := mustBindFunction(t, ctx, "+", []*planpb.Expr{
 		decimalArithmeticTestColumn(leftType, 0), right,
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_decimal256), result.Typ.Id)
 	require.Equal(t, int32(57), result.Typ.Width)
 	require.Equal(t, int32(18), result.Typ.Scale)
@@ -82,10 +80,9 @@ func TestDecimalArithmeticWeakStringLiteralUsesCanonicalPrecision(t *testing.T) 
 func TestDecimalArithmeticSmallIntegerLiteralKeepsDecimal128(t *testing.T) {
 	ctx := context.Background()
 	decimalType := types.New(types.T_decimal128, 20, 0)
-	result, err := BindFuncExprImplByPlanExpr(ctx, "*", []*planpb.Expr{
+	result := mustBindFunction(t, ctx, "*", []*planpb.Expr{
 		decimalArithmeticTestColumn(decimalType, 0), makePlan2Int64ConstExprWithType(2),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_decimal128), result.Typ.Id)
 	require.Equal(t, int32(21), result.Typ.Width)
 }
@@ -93,10 +90,9 @@ func TestDecimalArithmeticSmallIntegerLiteralKeepsDecimal128(t *testing.T) {
 func TestDecimalMultiplyIntegerLiteralUsesRefinedCast(t *testing.T) {
 	ctx := context.Background()
 	decimalType := types.New(types.T_decimal64, 10, 2)
-	result, err := BindFuncExprImplByPlanExpr(ctx, "*", []*planpb.Expr{
+	result := mustBindFunction(t, ctx, "*", []*planpb.Expr{
 		decimalArithmeticTestColumn(decimalType, 0), makePlan2Int64ConstExprWithType(8),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_decimal128), result.Typ.Id)
 	require.Equal(t, int32(2), result.Typ.Scale)
 
@@ -111,10 +107,9 @@ func TestDecimalMultiplyIntegerLiteralUsesRefinedCast(t *testing.T) {
 func TestDecimalAddIntegerLiteralRetainsDecimal128Coercion(t *testing.T) {
 	ctx := context.Background()
 	decimalType := types.New(types.T_decimal64, 10, 2)
-	result, err := BindFuncExprImplByPlanExpr(ctx, "+", []*planpb.Expr{
+	result := mustBindFunction(t, ctx, "+", []*planpb.Expr{
 		decimalArithmeticTestColumn(decimalType, 0), makePlan2Int64ConstExprWithType(8),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_decimal128), result.Typ.Id)
 	require.Equal(t, int32(2), result.Typ.Scale)
 
@@ -128,28 +123,24 @@ func TestWideDecimalProductRemainsWideInComparison(t *testing.T) {
 	ctx := context.Background()
 	leftType := types.New(types.T_decimal128, 38, 0)
 	rightType := types.New(types.T_decimal128, 28, 0)
-	product, err := BindFuncExprImplByPlanExpr(ctx, "*", []*planpb.Expr{
+	product := mustBindFunction(t, ctx, "*", []*planpb.Expr{
 		decimalArithmeticTestColumn(leftType, 0),
 		decimalArithmeticTestColumn(rightType, 1),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_decimal256), product.Typ.Id)
 	require.Equal(t, int32(65), product.Typ.Width)
 
-	comparison, err := BindFuncExprImplByPlanExpr(ctx, ">", []*planpb.Expr{
+	comparison := mustBindFunction(t, ctx, ">", []*planpb.Expr{
 		product, decimalArithmeticTestColumn(leftType, 0),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_decimal256), comparison.GetF().Args[0].Typ.Id)
 	require.Equal(t, int32(types.T_decimal256), comparison.GetF().Args[1].Typ.Id)
 }
 
 func TestCTASPublishesDecimal256ProductBoundary(t *testing.T) {
-	logicPlan, err := buildSingleStmt(newTestOptimizer(t), t,
-		"create table decimal_product_boundary as select "+
-			"cast(n_nationkey as decimal(38,0)) * "+
-			"cast(n_nationkey as decimal(27,0)) as product from nation")
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), "create table decimal_product_boundary as select "+
+		"cast(n_nationkey as decimal(38,0)) * "+
+		"cast(n_nationkey as decimal(27,0)) as product from nation")
 
 	columns := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.NotEmpty(t, columns)
@@ -186,8 +177,7 @@ func TestWideFractionalLiteralMultiplicationPreservesHighBits(t *testing.T) {
 
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)

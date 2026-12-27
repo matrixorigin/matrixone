@@ -53,8 +53,7 @@ func TestTimeWindowHavingRepeatedAggregateStaysAfterFill(t *testing.T) {
 				},
 			}
 
-			queryPlan, err := runOneStmt(mock, t, "select series_id, _wstart\nfrom tw_repeated_having\ngroup by series_id\nhaving "+tc.having+"\ninterval(ts, 1, minute) gapfill(partition) fill(linear)\norder by series_id, _wstart")
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, "select series_id, _wstart\nfrom tw_repeated_having\ngroup by series_id\nhaving "+tc.having+"\ninterval(ts, 1, minute) gapfill(partition) fill(linear)\norder by series_id, _wstart")
 
 			var aggNode, timeWindowNode, fillNode, havingFilter *plan.Node
 			for _, node := range queryPlan.GetQuery().Nodes {

@@ -26,8 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -112,11 +110,9 @@ func newShowIndexStatusTestContext(t *testing.T) *iscpLogCompilerContext {
 
 func TestShowIndexStatus(t *testing.T) {
 	cc := newShowIndexStatusTestContext(t)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "show index status from vt where State = 'stopped'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "show index status from vt where State = 'stopped'")
 	defer stmt.Free()
-	p, err := BuildPlan(cc, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, cc, stmt)
 	query := p.GetQuery()
 	require.Equal(t, []string{"Key_name", "Table", "State", "Error_message", "Ignored_rows", "Max_bad_records", "Synced_at"}, query.Headings)
 	// the ignored tables are counted on behalf of vt
@@ -133,11 +129,9 @@ func TestShowIndexStatus(t *testing.T) {
 
 	// a table whose indexes keep no job and no ignored rows has an empty result of the same columns
 	cc.exec.rows = nil
-	stmt2, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "show index status from nation", 1)
-	require.NoError(t, err)
+	stmt2 := mustParseStmt(t, t.Context(), "show index status from nation")
 	defer stmt2.Free()
-	p, err = BuildPlan(cc, stmt2, false, nil)
-	require.NoError(t, err)
+	p = mustBuildPlan(t, cc, stmt2)
 	require.Empty(t, showIndexIgnoredScans(p.GetQuery()))
 	require.Len(t, p.GetQuery().Headings, 7)
 }

@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -89,11 +88,9 @@ func testPointUpdateRuntimeFiltersWithMissingStats(t *testing.T, keyType planpb.
 		ctx.statsCache.Set(indexTable.TblId, stats)
 		indexIDs = append(indexIDs, indexTable.TblId)
 	}
-	stmt, err := mysql.ParseOne(t.Context(), "UPDATE index_hint_t SET a = 9 WHERE "+predicate, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "UPDATE index_hint_t SET a = 9 WHERE "+predicate)
 	t.Cleanup(stmt.Free)
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 	query := built.GetQuery()
 	require.NotNil(t, query)
 	probes := make(map[uint64]*planpb.Node)
@@ -425,11 +422,9 @@ func TestSingleRowOnDupTargetsWithStaleStats(t *testing.T) {
 				ctx.statsByID[table.TblId] = stats
 				ctx.statsCache.Set(table.TblId, stats)
 			}
-			stmt, err := mysql.ParseOne(t.Context(), insert+tc.source+update, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), insert+tc.source+update)
 			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 			query := built.GetQuery()
 			found := make(map[uint64]bool)
 			for id := range cteReachablePlanNodes(query) {

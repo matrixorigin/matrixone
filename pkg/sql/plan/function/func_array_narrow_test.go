@@ -109,8 +109,7 @@ func TestNarrowArrayReductionsAndSubvector(t *testing.T) {
 			for i := range c.inputs {
 				args[i] = c.inputs[i].typ
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, c.function, args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, c.function, args)
 			_, cast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, cast, "the narrow type is taken directly")
 			require.Equal(t, c.expected.typ.Oid, resolved.GetReturnType().Oid)

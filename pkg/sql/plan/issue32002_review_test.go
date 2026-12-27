@@ -62,8 +62,7 @@ func TestReplaceValuesSQLModeLookupDoesNotScaleWithRows(t *testing.T) {
 				for i := range rows {
 					rows[i] = fmt.Sprintf("(%d,12.34,'2026-11-26 01:00:00','ABCDEFGHIJKLMNOPQRSTUVWX')", i+1)
 				}
-				_, err = runOneStmt(mock, t, verb+" into values_mode_t values "+strings.Join(rows, ","))
-				require.NoError(t, err)
+				mustPlan(t, mock, verb+" into values_mode_t values "+strings.Join(rows, ","))
 				return count
 			}
 			single, many := lookups(1), lookups(32)
@@ -80,8 +79,7 @@ func (s *issue32002WarningSink) AppendWarningDiagnostic(code uint16, _ string) {
 
 func TestCTASDegreesFromNotNullColumnIsNullable(t *testing.T) {
 	mock := newTestOptimizer(t)
-	created, err := runOneStmt(mock, t, "create table degrees_source(v double not null)")
-	require.NoError(t, err)
+	created := mustPlan(t, mock, "create table degrees_source(v double not null)")
 	table := created.GetDdl().GetCreateTable().TableDef
 	table.TblId = 32002
 	mock.ctxt.tables["degrees_source"] = table
@@ -89,9 +87,7 @@ func TestCTASDegreesFromNotNullColumnIsNullable(t *testing.T) {
 		SchemaName: "tpch", ObjName: "degrees_source", Obj: 32002,
 	}
 
-	ctas, err := runOneStmt(mock, t,
-		"create table degrees_result as select degrees(v) as d from degrees_source")
-	require.NoError(t, err)
+	ctas := mustPlan(t, mock, "create table degrees_result as select degrees(v) as d from degrees_source")
 	for _, col := range ctas.GetDdl().GetCreateTable().TableDef.Cols {
 		if col.Name == "d" {
 			require.True(t, col.Default.NullAbility,
@@ -112,8 +108,7 @@ func TestStrictDateValuesKeepsClockTextForAssignment(t *testing.T) {
 	})
 	mock := NewMockOptimizer(proc)
 	mock.ctxt.SetSqlModeOverride("STRICT_TRANS_TABLES")
-	created, err := runOneStmt(mock, t, "create table date_target(d date)")
-	require.NoError(t, err)
+	created := mustPlan(t, mock, "create table date_target(d date)")
 	table := created.GetDdl().GetCreateTable().TableDef
 	table.TblId = 32003
 	mock.ctxt.tables["date_target"] = table
@@ -129,9 +124,7 @@ func TestStrictDateValuesKeepsClockTextForAssignment(t *testing.T) {
 		{"2026-10-21 10:20:30", true},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
-			insert, err := runOneStmt(mock, t,
-				fmt.Sprintf("insert into date_target values ('%s')", tc.text))
-			require.NoError(t, err)
+			insert := mustPlan(t, mock, fmt.Sprintf("insert into date_target values ('%s')", tc.text))
 			casts := queryFunctionsNamed(insert.GetQuery(), "cast_assign")
 			require.Len(t, casts, 1, "plain VALUES must retain the assignment cast")
 			require.Equal(t, tc.text, casts[0].GetF().Args[0].GetLit().GetSval())
@@ -171,8 +164,7 @@ func TestDecimalValuesUsesIntegerAssignmentPolicy(t *testing.T) {
 			proc.WarningSink = sink
 			mock := NewMockOptimizer(proc)
 			mock.ctxt.SetSqlModeOverride(tc.mode)
-			created, err := runOneStmt(mock, t, "create table decimal_target(u "+tc.columnType+")")
-			require.NoError(t, err)
+			created := mustPlan(t, mock, "create table decimal_target(u "+tc.columnType+")")
 			table := created.GetDdl().GetCreateTable().TableDef
 			table.TblId = 32004
 			table.TableType = catalog.SystemOrdinaryRel
@@ -183,8 +175,7 @@ func TestDecimalValuesUsesIntegerAssignmentPolicy(t *testing.T) {
 			mock.ctxt.objects["decimal_target"] = &planpb.ObjectRef{
 				SchemaName: "tpch", ObjName: "decimal_target", Obj: 32004,
 			}
-			insert, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			insert := mustPlan(t, mock, tc.sql)
 			casts := queryFunctionsNamed(insert.GetQuery(), tc.cast)
 			require.Len(t, casts, 1)
 			require.True(t, types.T(casts[0].GetF().Args[0].Typ.Id).IsDecimal())

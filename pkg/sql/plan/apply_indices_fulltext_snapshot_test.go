@@ -296,8 +296,7 @@ func TestCoveredFulltext2ScoreLimitOnBoundSQL(t *testing.T) {
 			if tc.wrap {
 				statement = "SELECT id FROM (" + statement + ") AS page"
 			}
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -359,8 +358,7 @@ func TestJoinFulltext2ScoreLimitOnBoundSQL(t *testing.T) {
 				statement += " ORDER BY " + tc.orderBy
 			}
 			statement += " " + tc.pagination
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -399,8 +397,7 @@ func TestFulltext2PeeledIncludeFiltersStayOnBaseScans(t *testing.T) {
 			statement := `SELECT ft.id, ft.title FROM ft
 				WHERE MATCH(title, body) AGAINST('hello' IN BOOLEAN MODE)
 				AND base_id IS NULL` + tc.residual + " " + tc.pagination
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -454,8 +451,7 @@ func TestFulltext2ScoreLimitParityWithIncludeFilters(t *testing.T) {
 				statement += " ORDER BY " + tc.orderBy
 			}
 			statement += " LIMIT 2"
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -495,8 +491,7 @@ func TestFulltext2ScoreLimitParityWithMembershipPrefilter(t *testing.T) {
 		if strings.Contains(limit, "?") {
 			statement = "prepare p from '" + statement + "'"
 		}
-		p, err := runOneStmt(optimizer, t, statement)
-		require.NoError(t, err)
+		p := mustPlan(t, optimizer, statement)
 		query := p.GetQuery()
 		if prepare := p.GetDcl().GetPrepare(); prepare != nil {
 			query = prepare.Plan.GetQuery()

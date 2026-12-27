@@ -167,9 +167,7 @@ func TestEwmBinderAcceptances(t *testing.T) {
 		"select ewmmean(n_nationkey, 1) over (order by n_nationkey) from nation",
 	} {
 		t.Run("", func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 			require.NotEmpty(t, logicPlan.GetQuery().Nodes)
 		})
 	}
@@ -408,8 +406,7 @@ func TestEwmStringDecayRejectsCheckLevel(t *testing.T) {
 // boundEwmWindowFn binds one statement and returns the window function
 // expressions of its window nodes, exactly as the framework stored them.
 func boundEwmWindowFn(t testing.TB, sql string) []*planpb.Function {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, sql)
 	var fns []*planpb.Function
 	for _, node := range logicPlan.GetQuery().Nodes {
 		for _, w := range node.WinSpecList {
@@ -502,9 +499,7 @@ func TestEwmWindowOutputsRemainNullable(t *testing.T) {
 		"select ewmcorr(1e0, 1e0, 1) over (order by n_nationkey) from nation",
 	} {
 		t.Run("", func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 			seen := 0
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if len(node.WinSpecList) == 0 {
@@ -694,8 +689,7 @@ func TestEwmMarkerDecayBindsDecimal256HalfLife(t *testing.T) {
 // a deterministic constant expression stay cacheable.
 func TestEwmRealTimeConfigClassifiesExecutionDependent(t *testing.T) {
 	bindPlan := func(sql string) *planpb.Plan {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, sql)
 		return logicPlan
 	}
 

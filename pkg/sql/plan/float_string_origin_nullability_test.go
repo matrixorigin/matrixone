@@ -19,7 +19,6 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,11 +32,9 @@ import (
 func TestLegacyFloatOriginRejectsForgedRootNullability(t *testing.T) {
 	mock := newTestOptimizer(t)
 	compiler := &mock.ctxt
-	stmt, err := mysql.ParseOne(t.Context(), "select coalesce(cast(x'61' as char), 'fallback')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select coalesce(cast(x'61' as char), 'fallback')")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	q := built.GetQuery()
 	require.NotNil(t, q)
 	var root *planpb.Expr

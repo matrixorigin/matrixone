@@ -143,8 +143,7 @@ func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
 		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
 	}
 	sql := "select id, val from single_idx_t force index(uk_val) where " + strings.Join(arms, " or ")
-	queryPlan, err := runOneStmt(mock, t, sql)
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, sql)
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan, "the ten narrow ranges must drive the unique index")
 	require.Equal(t, "uk_val", indexScan.IndexScanInfo.IndexName)
@@ -177,9 +176,7 @@ func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
 	}
 	require.True(t, originalResidual, "the original SQL comparisons must remain exact residuals")
 
-	mixedPlan, err := runOneStmt(mock, t,
-		"select id from single_idx_t where (val > 9 and val < 20) or (id > 20 and id < 30)")
-	require.NoError(t, err)
+	mixedPlan := mustPlan(t, mock, "select id from single_idx_t where (val > 9 and val < 20) or (id > 20 and id < 30)")
 	require.Empty(t, findFirstIndexScanName(mixedPlan),
 		"an OR arm on a different column cannot be served by the val index")
 }
@@ -192,8 +189,7 @@ func TestIndexHintNonExecutingConsumers(t *testing.T) {
 			var moErr *moerr.Error
 			require.ErrorAs(t, err, &moErr)
 			require.Equal(t, moerr.ER_KEY_DOES_NOT_EXIST, moErr.MySQLCode())
-			_, err = runOneStmt(mock, t, prefix+"select val from single_idx_t force index(idx_val)")
-			require.NoError(t, err)
+			mustPlan(t, mock, prefix+"select val from single_idx_t force index(idx_val)")
 		})
 	}
 }
@@ -220,8 +216,7 @@ func TestIndexVisibilityMetadataDoesNotRejectHint(t *testing.T) {
 	indexDef := mock.ctxt.tables["single_idx_t"].Indexes[0]
 	indexDef.Visible = false
 
-	_, err := runOneStmt(mock, t, "select val from single_idx_t force index(idx_val) where val = 1")
-	require.NoError(t, err)
+	mustPlan(t, mock, "select val from single_idx_t force index(idx_val) where val = 1")
 }
 
 func TestSingleColumnUniqueDecimalRangeUsesIndex(t *testing.T) {
@@ -242,11 +237,10 @@ func TestSingleColumnUniqueDecimalRangeUsesIndex(t *testing.T) {
 	addIndexHintIndexTableForTest(mock, "uk_hint_a", 25365)
 	mock.ctxt.tables["uk_hint_a"].Cols[0].Typ = decimalType
 
-	queryPlan, err := runOneStmt(mock, t, `
+	queryPlan := mustPlan(t, mock, `
 		select b
 		from index_hint_t force index(uk_a)
 		where a > 10.255000`)
-	require.NoError(t, err)
 	require.True(t, planHasIndexJoin(queryPlan))
 	require.Equal(t, "uk_a", findFirstIndexScanName(queryPlan))
 }
@@ -276,11 +270,10 @@ func TestDirectUniqueDecimalRangeResidualFilterUsesDirectKey(t *testing.T) {
 	mock.ctxt.tables["uk_hint_a"].Cols[0].Typ = decimalType
 	addIndexHintIndexTableForTest(mock, "idx_hint_a", 25366)
 
-	queryPlan, err := runOneStmt(mock, t, `
+	queryPlan := mustPlan(t, mock, `
 		select b
 		from index_hint_t force index(uk_a, idx_a)
 		where a >= 10.255000 and a >= 20.255000`)
-	require.NoError(t, err)
 	require.True(t, planHasIndexJoin(queryPlan))
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
@@ -315,21 +308,19 @@ func TestEncodedRegularIndexCostRejectsRoundingDecimalRange(t *testing.T) {
 	}
 
 	t.Run("rounding bounds fall back to the base scan", func(t *testing.T) {
-		queryPlan, err := runOneStmt(makeOptimizer(), t, `
+		queryPlan := mustPlan(t, makeOptimizer(), `
 			select b
 			from index_hint_t force index(idx_a)
 			where a > 10.255000 and a <= 15.755000`)
-		require.NoError(t, err)
 		require.Empty(t, findFirstIndexScanName(queryPlan))
 		require.False(t, planHasIndexJoin(queryPlan))
 	})
 
 	t.Run("lossless bounds retain the forced serialized index", func(t *testing.T) {
-		queryPlan, err := runOneStmt(makeOptimizer(), t, `
+		queryPlan := mustPlan(t, makeOptimizer(), `
 			select b
 			from index_hint_t force index(idx_a)
 			where a > 10.250000 and a <= 15.750000`)
-		require.NoError(t, err)
 		require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 		require.True(t, planHasIndexJoin(queryPlan))
 	})
@@ -863,8 +854,7 @@ func TestIndexHintAffectsRegularIndexChoice(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
-	plan, err := runOneStmt(mock, t, "select a from index_hint_t use index(idx_ab) where a = 1")
-	require.NoError(t, err)
+	plan := mustPlan(t, mock, "select a from index_hint_t use index(idx_ab) where a = 1")
 	require.Equal(t, "idx_ab", findFirstIndexScanName(plan))
 }
 
@@ -891,8 +881,7 @@ func TestIndexHintRuntimeConstantSelectors(t *testing.T) {
 				if reverse {
 					predicate = tc.rhs + " = a"
 				}
-				p, err := runOneStmt(mock, t, "select b from index_hint_t force index(idx_a) where "+predicate)
-				require.NoError(t, err)
+				p := mustPlan(t, mock, "select b from index_hint_t force index(idx_a) where "+predicate)
 				if tc.indexed {
 					require.Equal(t, "idx_a", findFirstIndexScanName(p))
 					require.True(t, planHasIndexJoin(p))
@@ -908,8 +897,7 @@ func TestIndexHintUseEmptyDisablesRegularIndexChoice(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
-	plan, err := runOneStmt(mock, t, "select a from index_hint_t use index() where a = 1")
-	require.NoError(t, err)
+	plan := mustPlan(t, mock, "select a from index_hint_t use index() where a = 1")
 	require.Empty(t, findFirstIndexScanName(plan))
 }
 
@@ -921,8 +909,7 @@ func TestIndexHintOrderScopeSelectsCoveringIndexWithoutFilter(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a from index_hint_t ignore index for order by(idx_a) order by a limit 10")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a from index_hint_t ignore index for order by(idx_a) order by a limit 10")
 	require.NotEqual(t, "idx_a", findFirstIndexScanName(queryPlan))
 }
 
@@ -930,9 +917,7 @@ func TestForceIndexForOrderSQLCalcFoundRowsSkipsOrderedLimit(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t,
-		"select sql_calc_found_rows a from index_hint_t force index for order by(idx_a) where a = 1 order by a limit 1")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, "select sql_calc_found_rows a from index_hint_t force index for order by(idx_a) where a = 1 order by a limit 1")
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
 	require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
@@ -945,9 +930,7 @@ func TestIndexHintOrderScopeKeepsFloatSortLogical(t *testing.T) {
 	addIndexHintChoiceTableForTest(mock)
 	mock.ctxt.tables["index_hint_t"].Cols[1].Typ = planpb.Type{Id: int32(types.T_float64)}
 
-	queryPlan, err := runOneStmt(mock, t,
-		"select a from index_hint_t force index for order by(idx_a) order by a limit 10")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, "select a from index_hint_t force index for order by(idx_a) order by a limit 10")
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
 	require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
@@ -960,8 +943,7 @@ func TestIndexHintOrderScopePreservesCoveringIndexFilters(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t, "select id,a,b from index_hint_t force index for order by(idx_ab) where b = 1 order by a limit 1")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, "select id,a,b from index_hint_t force index for order by(idx_ab) where b = 1 order by a limit 1")
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
 	require.Equal(t, "idx_ab", indexScan.IndexScanInfo.IndexName)
@@ -984,10 +966,8 @@ func TestScopedForceIndexPreservesFilterEvaluationDomain(t *testing.T) {
 				addIndexHintChoiceTableForTest(mock)
 				mock.ctxt.tables["index_hint_t"].Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 32}
 
-				queryPlan, err := runOneStmt(likePrefixPlanOptimizer(mock, 32768), t,
-					"select a from index_hint_t "+test.hint+
-						" where a like 'abc%' and a in ("+inValue+",'abc1') "+test.suffix)
-				require.NoError(t, err)
+				queryPlan := mustPlan(t, likePrefixPlanOptimizer(mock, 32768), "select a from index_hint_t "+test.hint+
+					" where a like 'abc%' and a in ("+inValue+",'abc1') "+test.suffix)
 				indexScan := findFirstIndexScanNode(queryPlan)
 				require.NotNil(t, indexScan)
 				require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
@@ -1035,8 +1015,7 @@ func TestForceIndexOrderAcceptsEqualityFixedLeadingPrefix(t *testing.T) {
 			addIndexHintChoiceTableForTest(mock)
 			addIndexHintPayloadColumnForTest(mock)
 
-			queryPlan, err := runOneStmt(mock, t, tt.sql)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, tt.sql)
 			indexScan := findFirstIndexScanNode(queryPlan)
 			require.NotNil(t, indexScan)
 			require.Equal(t, "idx_ab", indexScan.IndexScanInfo.IndexName)
@@ -1143,8 +1122,7 @@ func TestPlainForceIndexRetainsAccessWhenOrderIsIncompatible(t *testing.T) {
 			addIndexHintChoiceTableForTest(mock)
 			addIndexHintPayloadColumnForTest(mock)
 
-			queryPlan, err := runOneStmt(mock, t, tt.sql)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, tt.sql)
 			indexScan := findFirstIndexScanNode(queryPlan)
 			require.NotNil(t, indexScan)
 			require.Equal(t, "idx_ab", indexScan.IndexScanInfo.IndexName)
@@ -1168,9 +1146,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 			addIndexHintChoiceTableForTest(mock)
 			mock.ctxt.tables["index_hint_t"].Cols[1].Typ = planpb.Type{Id: int32(types.T_float64)}
 
-			queryPlan, err := runOneStmt(mock, t,
-				"select id, a, b from index_hint_t force index for order by(idx_ab) where "+tt.predicate+" order by b, id")
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, "select id, a, b from index_hint_t force index for order by(idx_ab) where "+tt.predicate+" order by b, id")
 			require.Empty(t, findFirstIndexScanName(queryPlan))
 			require.True(t, planHasSort(queryPlan))
 		})
@@ -1180,9 +1156,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t,
-			"select id from index_hint_t force index for order by(idx_ab) where a = 1 order by id")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id from index_hint_t force index for order by(idx_ab) where a = 1 order by id")
 		require.Empty(t, findFirstIndexScanName(queryPlan))
 		require.True(t, planHasSort(queryPlan))
 	})
@@ -1191,9 +1165,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t,
-			"select id from index_hint_t where b = 1 order by b, id")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id from index_hint_t where b = 1 order by b, id")
 		require.Empty(t, findFirstIndexScanName(queryPlan))
 		require.True(t, planHasSort(queryPlan))
 	})
@@ -1202,9 +1174,7 @@ func TestForceIndexOrderIncompatibleControls(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t,
-			"select id from index_hint_t force index(idx_missing) where a = 1 order by b, id")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id from index_hint_t force index(idx_missing) where a = 1 order by b, id")
 		require.Len(t, queryPlan.GetQuery().GetUnresolvedIndexHints(), 1)
 		require.Equal(t, "idx_missing", queryPlan.GetQuery().GetUnresolvedIndexHints()[0].GetIndexName())
 	})
@@ -1231,13 +1201,12 @@ func TestIgnoreIndexForOrderByBlocksCoveringIndexOrderedRead(t *testing.T) {
 		require.False(t, hasMessageType(node.SendMsgList, int32(message.MsgTopValue)))
 	}
 
-	queryPlan, err = runOneStmt(mock, t, `
+	queryPlan = mustPlan(t, mock, `
 		select id, a
 		from index_hint_t
 		where a = 1
 		order by id
 		limit 10`)
-	require.NoError(t, err)
 	indexScan = findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
 	require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
@@ -1259,8 +1228,7 @@ func TestIndexHintOrderScopeBuildsNonCoveringBackfillJoin(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t, "select b from index_hint_t force index for order by(idx_a) order by a")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, "select b from index_hint_t force index for order by(idx_a) order by a")
 	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 	require.True(t, planHasIndexJoin(queryPlan))
 }
@@ -1269,8 +1237,7 @@ func TestIndexHintOrderScopeFindsScanBelowJoin(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t, "select t1.a from index_hint_t t1 force index for order by(idx_a) join index_hint_t t2 on t1.id = t2.id order by t1.a limit 3")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, "select t1.a from index_hint_t t1 force index for order by(idx_a) join index_hint_t t2 on t1.id = t2.id order by t1.a limit 3")
 	index := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, index)
 	require.Equal(t, "idx_a", index.IndexScanInfo.IndexName)
@@ -1285,12 +1252,10 @@ func TestIndexHintPrimaryOrderAndGroupScopes(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select id from index_hint_t ignore index for order by(primary) order by id")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select id from index_hint_t ignore index for order by(primary) order by id")
 	require.Empty(t, findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select id,count(*) from index_hint_t ignore index for group by(primary) group by id")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select id,count(*) from index_hint_t ignore index for group by(primary) group by id")
 	require.Empty(t, findFirstIndexScanName(queryPlan))
 }
 
@@ -1302,40 +1267,32 @@ func TestIndexHintGroupScopeSelectsAndIgnoresCoveringIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a, count(*) from index_hint_t use index for group by(idx_ab) where a = 1 group by a")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a, count(*) from index_hint_t use index for group by(idx_ab) where a = 1 group by a")
 	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a, count(*) from index_hint_t ignore index for group by(idx_a) where a = 1 group by a")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a, count(*) from index_hint_t ignore index for group by(idx_a) where a = 1 group by a")
 	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a, count(*) from index_hint_t force index for group by(idx_a) group by a")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a, count(*) from index_hint_t force index for group by(idx_a) group by a")
 	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a, count(*) from index_hint_t ignore index for group by(idx_a) group by a")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a, count(*) from index_hint_t ignore index for group by(idx_a) group by a")
 	require.NotEqual(t, "idx_a", findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a, count(*) from index_hint_t force index for group by(idx_ab) where b = 1 group by a")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a, count(*) from index_hint_t force index for group by(idx_ab) where b = 1 group by a")
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
 	require.Equal(t, "idx_ab", indexScan.IndexScanInfo.IndexName)
 	require.NotEmpty(t, indexScan.FilterList)
 
-	queryPlan, err = runOneStmt(mock, t, "select a, max(b) from index_hint_t force index for group by(idx_a) group by a")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a, max(b) from index_hint_t force index for group by(idx_a) group by a")
 	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
 	require.True(t, planHasIndexJoin(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a,b from index_hint_t force index for order by(uk_ab) where a is not null and b is not null order by a,b")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a,b from index_hint_t force index for order by(uk_ab) where a is not null and b is not null order by a,b")
 	require.Equal(t, "uk_ab", findFirstIndexScanName(queryPlan))
 
-	queryPlan, err = runOneStmt(mock, t, "select a,b,count(*) from index_hint_t force index for group by(uk_ab) where a is not null and b is not null group by a,b")
-	require.NoError(t, err)
+	queryPlan = mustPlan(t, mock, "select a,b,count(*) from index_hint_t force index for group by(uk_ab) where a is not null and b is not null group by a,b")
 	require.Equal(t, "uk_ab", findFirstIndexScanName(queryPlan))
 }
 
@@ -1429,8 +1386,7 @@ func TestSecondaryIndexHiddenDependenciesSurviveGroupedJoinRemap(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			queryPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, test.sql)
 			indexNames := reachableIndexScanNames(queryPlan.GetQuery())
 			if test.wantIndex {
 				require.Contains(t, indexNames, "idx_tenant_state_id")
@@ -1524,7 +1480,7 @@ func TestGroupedJoinForceIndexCandidateClosure(t *testing.T) {
 			mock := newTestOptimizer(t)
 			addGroupedJoinIndexTablesForTest(mock)
 			addGroupedJoinAlternativeIndexForTest(mock)
-			queryPlan, err := runOneStmt(mock, t, fmt.Sprintf(`
+			queryPlan := mustPlan(t, mock, fmt.Sprintf(`
 				select %s
 				from grouped_join_parent p %s
 				join grouped_join_child c
@@ -1533,7 +1489,6 @@ func TestGroupedJoinForceIndexCandidateClosure(t *testing.T) {
 					and p.state in ('READY', 'HOLD')
 					and c.tag_id = 1
 				%s`, test.selectList, test.hints, test.tail))
-			require.NoError(t, err)
 			indexNames := reachableIndexScanNames(queryPlan.GetQuery())
 			for _, indexName := range test.wantIndexes {
 				require.Contains(t, indexNames, indexName)
@@ -1614,7 +1569,7 @@ func TestForceIndexJoinUsesLeadingCompositePrefix(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addEventIndexReproTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t, `
+	queryPlan := mustPlan(t, mock, `
 		select r.ordinal, max(e.event_idx)
 		from (values row(0, 'owner_a', 'run_a', 1, 10),
 		            row(1, 'owner_b', 'run_b', 2, 10)) r(ordinal, uid, rid, lo, hi)
@@ -1624,7 +1579,6 @@ func TestForceIndexJoinUsesLeadingCompositePrefix(t *testing.T) {
 		 and e.event_idx > r.lo and e.event_idx <= r.hi
 		where e.run_id in ('run_a', 'run_b')
 		group by r.ordinal`)
-	require.NoError(t, err)
 	requireEventIndexLeadingPrefixAccess(t, queryPlan)
 }
 
@@ -1636,7 +1590,7 @@ func TestForceIndexJoinUsesLeadingCompositePrefixFromBuildSide(t *testing.T) {
 	mock.ctxt.SetContext(context.WithValue(
 		mock.ctxt.GetContext(), defines.OptimizerHints{}, "joinOrdering=1"))
 
-	queryPlan, err := runOneStmt(mock, t, `
+	queryPlan := mustPlan(t, mock, `
 		select r.ordinal, max(e.event_idx)
 		from (values row(0, 'owner_a', 'run_a', 0, 25),
 		            row(1, 'owner_b', 'run_b', 0, 25),
@@ -1648,7 +1602,6 @@ func TestForceIndexJoinUsesLeadingCompositePrefixFromBuildSide(t *testing.T) {
 		 and e.event_idx > r.lo and e.event_idx <= r.hi
 		where e.run_id in ('run_a', 'run_b', 'run_c', 'run_missing')
 		group by r.ordinal`)
-	require.NoError(t, err)
 	buildJoin := requireEventIndexLeadingPrefixAccess(t, queryPlan)
 	query := queryPlan.GetQuery()
 	require.True(t, querySubtreeHasNodeType(query, buildJoin.Children[1], planpb.Node_VALUE_SCAN),
@@ -1661,13 +1614,12 @@ func TestForceIndexJoinBuildSideRetainsGenericFallback(t *testing.T) {
 	mock.ctxt.SetContext(context.WithValue(
 		mock.ctxt.GetContext(), defines.OptimizerHints{}, "joinOrdering=1"))
 
-	queryPlan, err := runOneStmt(mock, t, `
+	queryPlan := mustPlan(t, mock, `
 		select r.ordinal, max(e.event_idx)
 		from (values row(0, 'user_intent')) r(ordinal, event_type)
 		join event_index_repro e force index (idx_control)
 		  on e.event_type = r.event_type
 		group by r.ordinal`)
-	require.NoError(t, err)
 
 	var indexScan *planpb.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -1733,12 +1685,11 @@ func TestForceIndexJoinGenericFallbackPreservesCardinalityBuildSide(t *testing.T
 		statsCache:          cache,
 	}}
 
-	queryPlan, err := runOneStmt(&fixedStatsForcedIndexOptimizer{ctx: ctx}, t, `
+	queryPlan := mustPlan(t, &fixedStatsForcedIndexOptimizer{ctx: ctx}, `
 		select count(*)
 		from lineitem l
 		join event_index_repro e force index (idx_control)
 		  on e.event_type = l.l_returnflag`)
-	require.NoError(t, err)
 
 	query := queryPlan.GetQuery()
 	join := requireInnerJoinWithBaseTables(t, query, "lineitem", "event_index_repro")
@@ -2895,12 +2846,11 @@ func TestForceIndexForJoinReplacesRealCoveringFilterScan(t *testing.T) {
 	addIndexHintIndexTableForTest(mock, "idx_hint_filter", 25363)
 	addIndexHintIndexTableForTest(mock, "idx_hint_join", 25364)
 
-	queryPlan, err := runOneStmt(mock, t, `
+	queryPlan := mustPlan(t, mock, `
 		select l.a, r.a, r.b
 		from index_hint_t l
 		join index_hint_t r force index for join(idx_join) on l.b = r.b
 		where r.a = 1`)
-	require.NoError(t, err)
 	reachableIndexes := reachableIndexScanNames(queryPlan.GetQuery())
 	require.Contains(t, reachableIndexes, "idx_join")
 	require.NotContains(t, reachableIndexes, "idx_filter")
@@ -3141,12 +3091,11 @@ func TestForceIndexForJoinDoesNotBlockOuterJoinFilterAccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "idx_left_a", findIndexScanNameForTable(queryPlan.GetQuery(), "left_hint_t"))
 
-	queryPlan, err = runOneStmt(mock, t, `
+	queryPlan = mustPlan(t, mock, `
 		select r.a
 		from left_hint_t l
 		right join right_hint_t r force index for join(idx_right_a) on l.a = r.a
 		where r.a = 1`)
-	require.NoError(t, err)
 	require.Equal(t, "idx_right_a", findIndexScanNameForTable(queryPlan.GetQuery(), "right_hint_t"))
 }
 
@@ -4476,8 +4425,7 @@ func TestEncodedIndexCostBoundaryControls(t *testing.T) {
 		node.FilterList[0].GetF().Args[0].GetCol().Name = "tenant_id"
 		fixtureStats := builder.compCtx.(*encodedIndexCostTestContext).statsCache.Get(encodedIndexCostUnitTableID)
 		fixtureStats.GetStats().ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{Sz: 800_000, Overlap: 0.1}
-		bound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "between", node.FilterList[0].GetF().Args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, builder.GetContext(), "between", node.FilterList[0].GetF().Args)
 		bound.Selectivity = filter.Selectivity
 		node.FilterList[0] = bound
 		require.True(t, ExprIsZonemappable(builder.GetContext(), bound))
@@ -4512,8 +4460,7 @@ func TestEncodedIndexCostBoundaryControls(t *testing.T) {
 		node.FilterList[0].GetF().Args[0].GetCol().Name = "tenant_id"
 		fixtureStats := builder.compCtx.(*encodedIndexCostTestContext).statsCache.Get(encodedIndexCostUnitTableID)
 		fixtureStats.GetStats().ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{Sz: 800_000, Overlap: 0.1}
-		bound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "between", node.FilterList[0].GetF().Args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, builder.GetContext(), "between", node.FilterList[0].GetF().Args)
 		bound.Selectivity = filter.Selectivity
 		node.FilterList[0] = bound
 		require.True(t, ExprIsZonemappable(builder.GetContext(), bound))
@@ -5064,8 +5011,7 @@ func TestEncodedIndexCostChoosesProfitableSiblingIndependentOfDDLOrder(t *testin
 					addCostActivityRegularIndex(t, ctx, "idx_state_narrow", narrowParts, narrowFirst)
 				}
 				optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-				queryPlan, err := runOneStmt(optimizer, t, query.sql)
-				require.NoError(t, err)
+				queryPlan := mustPlan(t, optimizer, query.sql)
 				require.Equal(t, "idx_state_narrow", findFirstIndexScanName(queryPlan))
 				require.True(t, planHasIndexJoin(queryPlan))
 			})
@@ -5090,9 +5036,7 @@ func TestEncodedIndexCostChoosesNarrowCoveringSiblingIndependentOfDDLOrder(t *te
 			addCostActivityRegularIndex(t, ctx, "idx_state_narrow_covering", narrowParts, narrowFirst)
 			addCostActivityRegularIndex(t, ctx, "idx_state_wide_covering", wideParts, !narrowFirst)
 
-			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-				"select state from cost_activity where state = 'READY'")
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "select state from cost_activity where state = 'READY'")
 			require.Equal(t, "idx_state_narrow_covering", findFirstIndexScanName(queryPlan))
 			require.False(t, planHasIndexJoin(queryPlan))
 		})
@@ -5142,9 +5086,7 @@ func TestEncodedIndexCostChoosesAcrossCoveringAndBackfill(t *testing.T) {
 			addCostActivityRegularIndex(t, ctx, covering, append(parts, "amount", pk), false)
 			addCostActivityRegularIndex(t, ctx, backfill, []string{"state", pk}, test.backfillFirst)
 
-			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-				"select amount from cost_activity where state = 'READY'")
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "select amount from cost_activity where state = 'READY'")
 			require.Equal(t, int64(1), queryPlan.GetQuery().MaxDop)
 			require.Equal(t, test.wantIndex, findFirstIndexScanName(queryPlan))
 			require.Equal(t, test.wantIndex == backfill, planHasIndexJoin(queryPlan))
@@ -5168,11 +5110,10 @@ func TestEncodedIndexCostChoosesAcrossPointAndRange(t *testing.T) {
 		"amount", catalog.CreateAlias(catalog.CPrimaryKeyColName),
 	}, false)
 
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		select state, amount, created_at
 		from cost_activity
 		where state = 'READY' and amount between 1 and 2`)
-	require.NoError(t, err)
 	require.Equal(t, "idx_amount_range", findFirstIndexScanName(queryPlan))
 	require.True(t, planHasIndexJoin(queryPlan))
 }
@@ -5216,15 +5157,12 @@ func TestEncodedIndexCostPreparedRangeDoesNotOutrankEqualityByHeuristic(t *testi
 			}
 
 			optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-			literalPlan, err := runOneStmt(optimizer, t, `
+			literalPlan := mustPlan(t, optimizer, `
 				select state from cost_activity
 				where state = 'READY' and amount between 1000 and 5000`)
-			require.NoError(t, err)
 			require.Equal(t, "idx_state_amount_pk", findFirstIndexScanName(literalPlan))
 
-			preparePlan, err := runOneStmt(optimizer, t,
-				"prepare cost_parameter_range from 'select state from cost_activity where state = ? and amount between ? and ?'")
-			require.NoError(t, err)
+			preparePlan := mustPlan(t, optimizer, "prepare cost_parameter_range from 'select state from cost_activity where state = ? and amount between ? and ?'")
 			preparedPlan := resolveQueryPlan(preparePlan)
 			preparedIndex := findFirstIndexScanNode(preparedPlan)
 			require.NotNil(t, preparedIndex)
@@ -5259,13 +5197,12 @@ func TestEncodedIndexCostPreparedRangesUseUncertaintyFromPublicPlan(t *testing.T
 	}, false)
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
 
-	preparePlan, err := runOneStmt(optimizer, t, `
+	preparePlan := mustPlan(t, optimizer, `
 		prepare cost_random_ranges from '
 			select count(amount) from cost_activity
 			where amount between ? and ?
 			   or amount between ? and ?
 			   or amount between ? and ?'`)
-	require.NoError(t, err)
 	preparedPlan := resolveQueryPlan(preparePlan)
 	preparedIndex := findFirstIndexScanNode(preparedPlan)
 	require.NotNil(t, preparedIndex,
@@ -5301,11 +5238,10 @@ func TestEncodedIndexCostPreparedRangeStillUsesNonCoveringIndex(t *testing.T) {
 		"amount", catalog.CreateAlias(catalog.CPrimaryKeyColName),
 	}, false)
 
-	preparePlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	preparePlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		prepare cost_noncovering_range from '
 			select state from cost_activity
 			where amount between ? and ?'`)
-	require.NoError(t, err)
 	preparedPlan := resolveQueryPlan(preparePlan)
 	require.Equal(t, "idx_amount_pk", findFirstIndexScanName(preparedPlan))
 	require.True(t, planHasIndexJoin(preparedPlan),
@@ -5332,12 +5268,11 @@ func TestEncodedIndexCostPreparedMixedOrPreservesKnownWorkFromPublicPlan(t *test
 		catalog.CreateAlias(catalog.CPrimaryKeyColName),
 	}, false)
 
-	preparePlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	preparePlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		prepare cost_mixed_ranges from '
 			select count(amount) from cost_activity
 			where amount between 0 and 60000
 			   or amount between ? and ?'`)
-	require.NoError(t, err)
 	preparedPlan := resolveQueryPlan(preparePlan)
 	require.Empty(t, findFirstIndexScanName(preparedPlan),
 		"the known OR branch alone makes the wide encoded scan more expensive than a base scan")
@@ -5381,9 +5316,7 @@ func TestEncodedIndexCostKeepsCatalogOrderOnEqualScore(t *testing.T) {
 			addCostActivityRegularIndex(t, ctx, first, parts, false)
 			addCostActivityRegularIndex(t, ctx, second, parts, false)
 
-			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-				"select state from cost_activity where state = 'READY'")
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "select state from cost_activity where state = 'READY'")
 			require.Equal(t, first, findFirstIndexScanName(queryPlan))
 		})
 	}
@@ -5412,11 +5345,10 @@ func TestEncodedIndexCostPrefersValidCandidateOverUnscorable(t *testing.T) {
 				addCostActivityRegularIndex(t, ctx, "idx_state_unscorable", invalidParts, false)
 			}
 
-			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+			queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 				select created_at
 				from cost_activity
 				where state = 'READY' and amount = 1`)
-			require.NoError(t, err)
 			require.Equal(t, "idx_amount_valid", findFirstIndexScanName(queryPlan))
 			require.True(t, planHasIndexJoin(queryPlan))
 		})
@@ -5446,13 +5378,12 @@ func TestEncodedIndexCostDoesNotFallbackToUnscorableWhenValidCandidateRejects(t 
 				addCostActivityRegularIndex(t, ctx, "idx_state_unscorable", invalidParts, false)
 			}
 
-			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+			queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 				select activity_id
 				from cost_activity
 				where state = 'READY'
 				  and amount = 1
 				  and created_at = '2026-08-09 00:00:00'`)
-			require.NoError(t, err)
 			require.Empty(t, findFirstIndexScanName(queryPlan),
 				"an unscorable fallback is allowed only when every matching candidate is unscorable")
 			require.False(t, planHasIndexJoin(queryPlan))
@@ -5472,11 +5403,10 @@ func TestEncodedIndexCostKeepsCatalogFallbackWhenAllCandidatesUnscorable(t *test
 		"amount", "missing_amount_suffix", catalog.CreateAlias(catalog.CPrimaryKeyColName),
 	}, false)
 
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		select created_at
 		from cost_activity
 		where state = 'READY' and amount = 1`)
-	require.NoError(t, err)
 	require.Equal(t, "idx_state_unscorable", findFirstIndexScanName(queryPlan))
 	require.True(t, planHasIndexJoin(queryPlan))
 }
@@ -5493,11 +5423,10 @@ func TestEncodedIndexCostChargesBaseRecheckedPushablePredicates(t *testing.T) {
 		"state", "amount", catalog.CreateAlias(catalog.CPrimaryKeyColName),
 	}, false)
 
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		select activity_id
 		from cost_activity
 		where state = 'READY' and amount >= 1`)
-	require.NoError(t, err)
 	require.Empty(t, findFirstIndexScanName(queryPlan),
 		"a hidden residual copy does not remove the predicate from the base child")
 	require.False(t, planHasIndexJoin(queryPlan))
@@ -5510,9 +5439,7 @@ func TestEncodedIndexDuplicatePartsUseCanonicalFilterMapping(t *testing.T) {
 		"state", "state", "activity_id", catalog.CreateAlias(catalog.CPrimaryKeyColName),
 	}, false)
 
-	preparePlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-		"prepare cost_repeat from 'select 1 from cost_activity where state = ?'")
-	require.NoError(t, err)
+	preparePlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "prepare cost_repeat from 'select 1 from cost_activity where state = ?'")
 	queryPlan := resolveQueryPlan(preparePlan)
 	idxNode := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, idxNode)
@@ -5581,13 +5508,12 @@ func newEncodedPaginationPlanTestContext(t testing.TB, stateNDV float64) *encode
 
 func TestEncodedIndexCostDoesNotCapResidualLimit(t *testing.T) {
 	ctx := newEncodedPaginationPlanTestContext(t, 3)
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		select amount, activity_id
 		from cost_activity
 		where state = 'READY' and amount between 1 and 90
 		order by amount, activity_id
 		limit 1000`)
-	require.NoError(t, err)
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
 	require.Equal(t, "idx_state_amount_activity", indexScan.IndexScanInfo.IndexName)
@@ -5604,9 +5530,7 @@ func TestEncodedIndexCostDoesNotCapResidualLimit(t *testing.T) {
 
 func TestEncodedIndexCostDoesNotCapPreparedLimit(t *testing.T) {
 	ctx := newEncodedPaginationPlanTestContext(t, 2)
-	preparePlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-		"prepare cost_limit from 'select state from cost_activity where state = ''READY'' limit ?'")
-	require.NoError(t, err)
+	preparePlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "prepare cost_limit from 'select state from cost_activity where state = ''READY'' limit ?'")
 	queryPlan := resolveQueryPlan(preparePlan)
 	require.Empty(t, findFirstIndexScanName(queryPlan))
 	assert.False(t, planHasIndexJoin(queryPlan))
@@ -5614,24 +5538,22 @@ func TestEncodedIndexCostDoesNotCapPreparedLimit(t *testing.T) {
 
 func TestEncodedIndexCostDoesNotCapOverflowingOffset(t *testing.T) {
 	ctx := newEncodedPaginationPlanTestContext(t, 2)
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		select state
 		from cost_activity
 		where state = 'READY'
 		limit 18446744073709551615 offset 1`)
-	require.NoError(t, err)
 	require.Empty(t, findFirstIndexScanName(queryPlan))
 	assert.False(t, planHasIndexJoin(queryPlan))
 }
 
 func TestEncodedIndexCostForceBypassesUnsafePaginationGuard(t *testing.T) {
 	ctx := newEncodedPaginationPlanTestContext(t, 2)
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, `
+	queryPlan := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, `
 		select amount, activity_id
 		from cost_activity force index (idx_state_amount_activity)
 		where state = 'READY' and amount between 1 and 90
 		limit 1000`)
-	require.NoError(t, err)
 	require.Equal(t, "idx_state_amount_activity", findFirstIndexScanName(queryPlan))
 }
 
@@ -5852,14 +5774,13 @@ func TestEncodedIndexCostChargesSerializedSimplePKResidual(t *testing.T) {
 func TestEncodedIndexCostCountsConsumersAfterProjectionElimination(t *testing.T) {
 	ctx := newEncodedExistsPlanTestContext(t, 600_000)
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-	queryPlan, err := runOneStmt(optimizer, t, `
+	queryPlan := mustPlan(t, optimizer, `
 		select activity_alias, activity_alias, activity_alias, activity_alias, activity_alias, amount
 		from (
 			select activity_id as activity_alias, state, amount
 			from cost_activity
 		) derived
 		where state = 'READY'`)
-	require.NoError(t, err)
 	require.Equal(t, "idx_state_tenant_time_id", findFirstIndexScanName(queryPlan))
 	require.True(t, planHasIndexJoin(queryPlan))
 	require.Zero(t, countPlanFunctionCalls(queryPlan, "serial_extract"))
@@ -6026,9 +5947,7 @@ func TestEncodedIndexCostChargesUnpushableResidualFromPublicPlan(t *testing.T) {
 		[]string{"state", catalog.CreateAlias(catalog.CPrimaryKeyColName)}, true)
 
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select activity_id from cost_activity where state = 'READY' and amount = 7")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select activity_id from cost_activity where state = 'READY' and amount = 7")
 	require.Empty(t, findFirstIndexScanName(queryPlan))
 	require.False(t, planHasIndexJoin(queryPlan))
 }
@@ -6046,9 +5965,7 @@ func TestEncodedIndexCostChargesCompoundPKExtractionFromPublicPlan(t *testing.T)
 		[]string{"state", catalog.CreateAlias(catalog.CPrimaryKeyColName)}, true)
 
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select amount from cost_activity where state = 'READY' and tenant_id != 7")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select amount from cost_activity where state = 'READY' and tenant_id != 7")
 	require.Equal(t, "idx_state_narrow", findFirstIndexScanName(queryPlan))
 	require.True(t, planHasIndexJoin(queryPlan))
 	require.Greater(t, countIndexFilterSerialExtractsFromPhysicalPK(queryPlan), 0,
@@ -6068,9 +5985,7 @@ func TestEncodedIndexCostDeduplicatesRepeatedLeadingPartFromPublicPlan(t *testin
 		}, true)
 
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select activity_id from cost_activity where state = 'READY' and amount = 7")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select activity_id from cost_activity where state = 'READY' and amount = 7")
 	require.Equal(t, "idx_state_repeated", findFirstIndexScanName(queryPlan))
 	require.True(t, planHasIndexJoin(queryPlan))
 	require.Equal(t, 2, firstIndexLookupSerialArgCount(queryPlan),
@@ -6102,8 +6017,7 @@ func TestEncodedIndexCostIsReachableFromExistsPlan(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			optimizer := &encodedIndexPlanTestOptimizer{ctx: newEncodedExistsPlanTestContext(t, test.stateNDV)}
-			queryPlan, err := runOneStmt(optimizer, t, query)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, optimizer, query)
 			if test.wantIndex {
 				require.Equal(t, "idx_state_tenant_time_id", findFirstIndexScanName(queryPlan))
 				require.GreaterOrEqual(t, countPlanFunctionCalls(queryPlan, "serial_extract"), 1)
@@ -6117,7 +6031,7 @@ func TestEncodedIndexCostIsReachableFromExistsPlan(t *testing.T) {
 
 func TestEncodedIndexCostPreparedExistsStillRejectsBroadEncodedAccess(t *testing.T) {
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: newEncodedExistsPlanTestContext(t, 2)}
-	preparePlan, err := runOneStmt(optimizer, t, `
+	preparePlan := mustPlan(t, optimizer, `
 		prepare cost_exists_range from '
 			select count(*), coalesce(sum(a.activity_id), 0)
 			from cost_activity a
@@ -6130,7 +6044,6 @@ func TestEncodedIndexCostPreparedExistsStillRejectsBroadEncodedAccess(t *testing
 				  and t.tag_id = 2
 				  and t.weight >= 50.000
 			  )'`)
-	require.NoError(t, err)
 	queryPlan := resolveQueryPlan(preparePlan)
 	require.Empty(t, findFirstIndexScanName(queryPlan),
 		"unknown range bounds must not mask the stable broad encoded-access cost")
@@ -6144,13 +6057,12 @@ func TestEncodedIndexCostPreparedUnpushableResidualStillRejectsBroadBackfill(t *
 		"state", "created_at", catalog.CreateAlias(catalog.CPrimaryKeyColName),
 	}, false)
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-	preparePlan, err := runOneStmt(optimizer, t, `
+	preparePlan := mustPlan(t, optimizer, `
 		prepare cost_unpushable_range from '
 			select count(*)
 			from cost_activity
 			where state = ''READY''
 			  and amount between ? and ?'`)
-	require.NoError(t, err)
 	queryPlan := resolveQueryPlan(preparePlan)
 	require.Empty(t, findFirstIndexScanName(queryPlan),
 		"an unavailable runtime residual cannot reduce the candidate backfill lower bound")
@@ -6186,8 +6098,7 @@ func TestEncodedIndexCostRejectsBroadBackfillSiblingFromPublicPlan(t *testing.T)
 		t.Run(test.name, func(t *testing.T) {
 			ctx := newEncodedExistsPlanTestContext(t, test.stateNDV)
 			optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-			queryPlan, err := runOneStmt(optimizer, t, query)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, optimizer, query)
 			if test.wantIndex {
 				require.Equal(t, "idx_state_tenant_time_id", findFirstIndexScanName(queryPlan))
 				require.True(t, planHasIndexJoin(queryPlan))
@@ -6216,9 +6127,7 @@ func TestEncodedIndexCostKeepsExactLeadingPaginationFromPublicPlan(t *testing.T)
 				"amount", "activity_id", catalog.CreateAlias(catalog.CPrimaryKeyColName),
 			}, false)
 			optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-			queryPlan, err := runOneStmt(optimizer, t,
-				"select activity_id from cost_activity where amount = 7 "+test.pagination)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, optimizer, "select activity_id from cost_activity where amount = 7 "+test.pagination)
 			idxNode := findFirstIndexScanNode(queryPlan)
 			require.NotNil(t, idxNode)
 			require.Equal(t, "idx_amount_activity", idxNode.IndexScanInfo.IndexName)
@@ -6241,9 +6150,7 @@ func TestEncodedIndexCostDoesNotCapByteStringPrefixResidualFromPublicPlan(t *tes
 	ctx.tables["cost_activity"].ClusterBy = &planpb.ClusterByDef{Name: "state"}
 	ctx.statsByID[ctx.tables["cost_activity"].TblId].ShuffleRangeMap["state"] = &statspb.ShuffleRange{Sz: 600_000, Overlap: 0.1}
 	optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select activity_id from cost_activity where state = 'READY' limit 1000 offset 500")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select activity_id from cost_activity where state = 'READY' limit 1000 offset 500")
 	require.Empty(t, findFirstIndexScanName(queryPlan),
 		"a byte-string prefix candidate needs an exact residual before pagination")
 	require.False(t, planHasIndexJoin(queryPlan))
@@ -7239,8 +7146,7 @@ func ftjColExpr(tableDef *planpb.TableDef, tag, pos int32) *planpb.Expr {
 func ftjMakeEqExpr(t *testing.T, left, right *planpb.Expr) *planpb.Expr {
 	t.Helper()
 
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{left, right})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{left, right})
 	return expr
 }
 
@@ -7291,13 +7197,11 @@ func makeTestRegularIndexPrefixEqWithSerialFunc(t *testing.T, numArgs int, seria
 			&planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: int32(i + 1)}},
 		))
 	}
-	serialExpr, err := BindFuncExprImplByPlanExpr(context.Background(), serialFunc, args)
-	require.NoError(t, err)
-	prefixExpr, err := BindFuncExprImplByPlanExpr(context.Background(), "prefix_eq", []*planpb.Expr{
+	serialExpr := mustBindFunction(t, context.Background(), serialFunc, args)
+	prefixExpr := mustBindFunction(t, context.Background(), "prefix_eq", []*planpb.Expr{
 		GetColExpr(planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, 100, 0),
 		serialExpr,
 	})
-	require.NoError(t, err)
 	return prefixExpr
 }
 
@@ -7313,8 +7217,7 @@ func makeTestRegularIndexPKRange(t *testing.T, op string, tag, colPos int32, val
 	if constFirst {
 		args[0], args[1] = args[1], args[0]
 	}
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), op, args)
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), op, args)
 	return expr
 }
 
@@ -8113,16 +8016,14 @@ func TestHandleMessageFromTopToScanPushesCompositePrimaryKeyOrderedLimit(t *test
 	pkType := planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 	pkExpr := GetColExpr(pkType, tag, pkPos)
 	pkExpr.GetCol().Name = catalog.CPrimaryKeyColName
-	upperBound, err := BindFuncExprImplByPlanExpr(context.Background(), "<=", []*planpb.Expr{
+	upperBound := mustBindFunction(t, context.Background(), "<=", []*planpb.Expr{
 		DeepCopyExpr(pkExpr),
 		makePlan2StringConstExprWithType("upper", true),
 	})
-	require.NoError(t, err)
-	lowerBound, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{
+	lowerBound := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{
 		DeepCopyExpr(pkExpr),
 		makePlan2StringConstExprWithType("cursor", true),
 	})
-	require.NoError(t, err)
 
 	builder := newSelectBuilder(t)
 	scanNode := &planpb.Node{
@@ -8215,11 +8116,10 @@ func TestHandleMessageFromTopToScanRejectsCompositePrimaryKeyOrderedLimitWithRes
 	pkType := planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 	pkExpr := GetColExpr(pkType, tag, pkPos)
 	pkExpr.GetCol().Name = catalog.CPrimaryKeyColName
-	residual, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+	residual := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 		GetColExpr(planpb.Type{Id: int32(types.T_int32)}, tag, 0),
 		makePlan2Int64ConstExprWithType(1),
 	})
-	require.NoError(t, err)
 
 	builder := newSelectBuilder(t)
 	scanNode := &planpb.Node{
@@ -8297,11 +8197,10 @@ func TestHandleMessageFromTopToScanSkipsOrderedLimitAcrossCardinalityReducingJoi
 					{Name: "id", Typ: planpb.Type{Id: int32(types.T_int64)}},
 				}},
 			})
-			joinCond, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+			joinCond := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 				GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 100, 1),
 				GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 300, 0),
 			})
-			require.NoError(t, err)
 
 			joinID := int32(len(builder.qry.Nodes))
 			builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{
@@ -8407,40 +8306,36 @@ func TestRewriteRegularIndexCursorRangeFilter(t *testing.T) {
 	assert.False(t, builder.rewriteRegularIndexCursorRangeFilter(scanNode))
 	assert.True(t, isRegularIndexFullPrefixEquality(scanNode.FilterList[0], 2))
 
-	paramCursor, err := BindFuncExprImplByPlanExpr(context.Background(), "<", []*planpb.Expr{
+	paramCursor := mustBindFunction(t, context.Background(), "<", []*planpb.Expr{
 		GetColExpr(scanNode.TableDef.Cols[1].Typ, 100, 1),
 		{
 			Typ:  scanNode.TableDef.Cols[1].Typ,
 			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 		},
 	})
-	require.NoError(t, err)
 	scanNode.FilterList = []*planpb.Expr{makeTestRegularIndexPrefixEq(t, 2), paramCursor}
 	assert.True(t, builder.rewriteRegularIndexCursorRangeFilter(scanNode))
 
-	computedCursorValue, err := BindFuncExprImplByPlanExpr(context.Background(), "+", []*planpb.Expr{
+	computedCursorValue := mustBindFunction(t, context.Background(), "+", []*planpb.Expr{
 		MakePlan2Int64ConstExprWithType(4899),
 		MakePlan2Int64ConstExprWithType(1),
 	})
-	require.NoError(t, err)
-	computedCursor, err := BindFuncExprImplByPlanExpr(context.Background(), "<", []*planpb.Expr{
+	computedCursor := mustBindFunction(t, context.Background(), "<", []*planpb.Expr{
 		GetColExpr(scanNode.TableDef.Cols[1].Typ, 100, 1),
 		computedCursorValue,
 	})
-	require.NoError(t, err)
 	scanNode.FilterList = []*planpb.Expr{makeTestRegularIndexPrefixEq(t, 2), computedCursor}
 	assert.False(t, builder.rewriteRegularIndexCursorRangeFilter(scanNode))
 	assert.True(t, isRegularIndexFullPrefixEquality(scanNode.FilterList[0], 2))
 
 	scanNode.TableDef.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 64}
-	stringCursor, err := BindFuncExprImplByPlanExpr(context.Background(), "<", []*planpb.Expr{
+	stringCursor := mustBindFunction(t, context.Background(), "<", []*planpb.Expr{
 		GetColExpr(scanNode.TableDef.Cols[1].Typ, 100, 1),
 		planpb.NewLiteralExpr(
 			planpb.Type{Id: int32(types.T_varchar), Width: 11},
 			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "id_00004900"}},
 		),
 	})
-	require.NoError(t, err)
 	scanNode.FilterList = []*planpb.Expr{makeTestRegularIndexPrefixEq(t, 2), stringCursor}
 	assert.True(t, builder.rewriteRegularIndexCursorRangeFilter(scanNode))
 	requireTestRegularIndexCursorRange(t, scanNode.FilterList[0], 2, "<")
@@ -8843,8 +8738,7 @@ func TestScopedForceHintsRejectLossyPrefixIndex(t *testing.T) {
 			tableDef.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 32}
 			tableDef.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"a:3"}`
 
-			queryPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, test.sql)
 			require.Empty(t, findFirstIndexScanName(queryPlan))
 		})
 	}
@@ -9092,8 +8986,7 @@ func TestPrefixedPKSecondaryIndexOptimizerHandling(t *testing.T) {
 	_, indexOnlyOK := builder.matchRegularIndexOnlyScan(vcIdx, scanNode, costCtx)
 	require.False(t, indexOnlyOK, "prefixed PK secondary index must never qualify for index-only scan")
 
-	p, err := runOneStmt(mock, t, "select id, n from v1_opt_pk_pref_vc force index(k) where id = 'ABCD' and n = 1")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select id, n from v1_opt_pk_pref_vc force index(k) where id = 'ABCD' and n = 1")
 	require.Equal(t, "k", findFirstIndexScanName(p))
 	require.True(t, planHasIndexJoin(p), "prefixed PK secondary index must backfill, not run index-only")
 
@@ -9119,8 +9012,7 @@ func TestPrefixedPKSecondaryIndexOptimizerHandling(t *testing.T) {
 			n int,
 			key k (id(2), n)
 		)`)
-	pBin, err := runOneStmt(mock, t, "select id, n from v1_opt_pk_pref_bin force index(k) where id = cast('ABCD' as binary(4)) and n = 1")
-	require.NoError(t, err)
+	pBin := mustPlan(t, mock, "select id, n from v1_opt_pk_pref_bin force index(k) where id = cast('ABCD' as binary(4)) and n = 1")
 	if findFirstIndexScanName(pBin) != "" {
 		require.True(t, planHasIndexJoin(pBin), "BINARY prefixed PK secondary index must never run index-only")
 	}
@@ -9803,8 +9695,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t, "select id, a from index_hint_t force index(idx_a) where a < 10 limit 1")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id, a from index_hint_t force index(idx_a) where a < 10 limit 1")
 		indexScan := findFirstIndexScanNode(queryPlan)
 		require.NotNil(t, indexScan)
 		require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
@@ -9822,8 +9713,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t, "select id from index_hint_t force index(idx_a) where a < 10 or a >= 100")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id from index_hint_t force index(idx_a) where a < 10 or a >= 100")
 		indexScan := findFirstIndexScanNode(queryPlan)
 		require.NotNil(t, indexScan)
 		require.Len(t, indexScan.FilterList, 2)
@@ -9842,8 +9732,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 		addIndexHintChoiceTableForTest(mock)
 		mock.ctxt.tables["index_hint_t"].Cols[1].Typ.NotNullable = true
 
-		queryPlan, err := runOneStmt(mock, t, "select id from index_hint_t force index(idx_a) where a < 10")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id from index_hint_t force index(idx_a) where a < 10")
 		indexScan := findFirstIndexScanNode(queryPlan)
 		require.NotNil(t, indexScan)
 		require.Len(t, indexScan.FilterList, 1)
@@ -9861,8 +9750,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 		})
 		tableDef.Name2ColIndex["payload"] = payloadPos
 
-		queryPlan, err := runOneStmt(mock, t, "select payload from index_hint_t where a < 10")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select payload from index_hint_t where a < 10")
 		require.NotEmpty(t, findFirstIndexScanName(queryPlan))
 		require.True(t, planHasIndexJoin(queryPlan))
 		var baseScan *planpb.Node
@@ -9885,8 +9773,7 @@ func TestNullableStrictUpperBoundRegularIndexPlans(t *testing.T) {
 			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 
-			queryPlan, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, sql)
 			require.Empty(t, findFirstIndexScanName(queryPlan))
 		})
 	}
@@ -10290,9 +10177,7 @@ func TestRegularIndexRangeAccessControls(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t,
-			"select id, a from index_hint_t force index(idx_a) where a between 1 and 10")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id, a from index_hint_t force index(idx_a) where a between 1 and 10")
 		indexScan := findFirstIndexScanNode(queryPlan)
 		require.NotNil(t, indexScan)
 		require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
@@ -10311,9 +10196,7 @@ func TestRegularIndexRangeAccessControls(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t,
-			"select count(distinct a) from index_hint_t force index(idx_a) where a between 1 and 10")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select count(distinct a) from index_hint_t force index(idx_a) where a between 1 and 10")
 		indexScan := findFirstIndexScanNode(queryPlan)
 		require.NotNil(t, indexScan)
 		require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
@@ -10325,11 +10208,10 @@ func TestRegularIndexRangeAccessControls(t *testing.T) {
 		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 
-		queryPlan, err := runOneStmt(mock, t, `
+		queryPlan := mustPlan(t, mock, `
 			select count(*)
 			from index_hint_t t1 join index_hint_t t2 on t1.a = t2.a
 			where t1.a < 100`)
-		require.NoError(t, err)
 		indexScan := findFirstIndexScanNode(queryPlan)
 		require.NotNil(t, indexScan)
 		require.NotEmpty(t, indexScan.FilterList)
@@ -10393,9 +10275,7 @@ func TestRegularIndexCompositeSuffixRangePreservesFilterEvaluationDomain(t *test
 			table.Cols[2].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 32}
 			table.Indexes = table.Indexes[:2]
 
-			queryPlan, err := runOneStmt(mock, t,
-				"select a,b from index_hint_t where a=99 and b>"+tc.bound)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, "select a,b from index_hint_t where a=99 and b>"+tc.bound)
 			indexScan := findFirstIndexScanNode(queryPlan)
 			require.NotNil(t, indexScan)
 			require.Equal(t, "idx_ab", indexScan.IndexScanInfo.IndexName)
@@ -10410,9 +10290,7 @@ func TestRegularIndexCompositeSuffixRange(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t,
-		"select id, a, b from index_hint_t force index(idx_ab) where a = 9 and b > 90")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, mock, "select id, a, b from index_hint_t force index(idx_ab) where a = 9 and b > 90")
 	indexScan := findFirstIndexScanNode(queryPlan)
 	require.NotNil(t, indexScan)
 	require.Equal(t, "idx_ab", indexScan.IndexScanInfo.IndexName)
@@ -10435,9 +10313,7 @@ func TestRegularIndexCompositeSuffixRangeBounds(t *testing.T) {
 		if prepare != nil {
 			prepare(mock)
 		}
-		queryPlan, err := runOneStmt(mock, t,
-			"select id, a, b from index_hint_t force index(idx_ab) where "+where)
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, mock, "select id, a, b from index_hint_t force index(idx_ab) where "+where)
 		indexScan := findFirstIndexScanNode(queryPlan)
 		require.NotNil(t, indexScan)
 		require.Equal(t, "idx_ab", indexScan.IndexScanInfo.IndexName)
@@ -10520,9 +10396,7 @@ func TestRegularIndexCompositeSuffixRangeBounds(t *testing.T) {
 			if tt.index == "uk_ab" {
 				projection = "a, b" // A unique key has no hidden primary-key part.
 			}
-			queryPlan, err := runOneStmt(mock, t,
-				"select "+projection+" from index_hint_t force index("+tt.index+") where "+where)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, "select "+projection+" from index_hint_t force index("+tt.index+") where "+where)
 			indexScan := findFirstIndexScanNode(queryPlan)
 			require.NotNil(t, indexScan)
 			require.Equal(t, tt.index, indexScan.IndexScanInfo.IndexName)
@@ -10637,8 +10511,7 @@ func TestRegularIndexUniqueSuffixRangeRequiresCompleteRowSource(t *testing.T) {
 			tableDef.Indexes = []*planpb.IndexDef{unique}
 			addIndexHintIndexTableForTest(mock, unique.IndexTableName, 25361)
 
-			queryPlan, err := runOneStmt(mock, t, "select a, b from index_hint_t where "+tt.where)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, mock, "select a, b from index_hint_t where "+tt.where)
 			indexScan := findFirstIndexScanNode(queryPlan)
 			if tt.wantIndex {
 				require.NotNil(t, indexScan)
@@ -11608,8 +11481,7 @@ func TestRegularIndexCostRequiresBlockLayoutEvidence(t *testing.T) {
 			prefix.Selectivity = filter.Selectivity
 			node.FilterList = append(node.FilterList, prefix)
 			for i, predicate := range node.FilterList {
-				bound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), predicate.GetF().Func.ObjName, predicate.GetF().Args)
-				require.NoError(t, err)
+				bound := mustBindFunction(t, builder.GetContext(), predicate.GetF().Func.ObjName, predicate.GetF().Args)
 				bound.Selectivity = predicate.Selectivity
 				node.FilterList[i] = bound
 				require.True(t, ExprIsZonemappable(builder.GetContext(), bound))
@@ -11660,9 +11532,7 @@ func TestRegularIndexResidualStaysWithItsScan(t *testing.T) {
 			ctx := newEncodedExistsPlanTestContext(t, 600_000)
 			ctx.tables["cost_activity"].Indexes = nil
 			addCostActivityRegularIndex(t, ctx, "idx_residual", []string{"state", "amount", catalog.CreateAlias(catalog.CPrimaryKeyColName)}, false)
-			query, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-				"select created_at from cost_activity where state='READY' and "+tc.predicate)
-			require.NoError(t, err)
+			query := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "select created_at from cost_activity where state='READY' and "+tc.predicate)
 			require.True(t, planHasIndexJoin(query))
 			for _, node := range query.GetQuery().Nodes {
 				if node.IndexScanInfo.GetIsIndexScan() {
@@ -11728,8 +11598,7 @@ func TestRegularIndexPruningUsesCanonicalIdentity(t *testing.T) {
 		node := builder.qry.Nodes[scanID]
 		filter.GetF().Args[0].GetCol().RelPos = node.BindingTags[0]
 		filter.GetF().Args[0].GetCol().Name = refName
-		bound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", filter.GetF().Args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, builder.GetContext(), "=", filter.GetF().Args)
 		bound.Selectivity = 0.01
 		node.FilterList = []*planpb.Expr{bound}
 		wrapper := builder.compCtx.(*encodedIndexCostTestContext).statsCache.Get(encodedIndexCostUnitTableID)
@@ -11767,8 +11636,7 @@ func TestRegularIndexLayoutRejectsNonBoundPredicates(t *testing.T) {
 			wrapper.GetStats().ShuffleRangeMap["category"] = &statspb.ShuffleRange{Sz: 800_000, Overlap: 0}
 		} else {
 			other := GetColExpr(node.TableDef.Cols[1].Typ, tag, 1)
-			sum, e := BindFuncExprImplByPlanExpr(builder.GetContext(), "+", []*planpb.Expr{other, GetColExpr(node.TableDef.Cols[0].Typ, tag, 0)})
-			require.NoError(t, e)
+			sum := mustBindFunction(t, builder.GetContext(), "+", []*planpb.Expr{other, GetColExpr(node.TableDef.Cols[0].Typ, tag, 0)})
 			predicate, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "<", []*planpb.Expr{GetColExpr(node.TableDef.Cols[0].Typ, tag, 0), sum})
 		}
 		require.NoError(t, err)
@@ -11849,8 +11717,7 @@ func TestRegularIndexObjectInputGranularity(t *testing.T) {
 				primary := makeRangeFilterExpr(tag, 0, "=", 7)
 				bindEncodedIndexCostFilterTypes(t, builder.GetContext(), node.TableDef, primary)
 				primary.Selectivity = 0.001
-				bound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", primary.GetF().Args)
-				require.NoError(t, err)
+				bound := mustBindFunction(t, builder.GetContext(), "=", primary.GetF().Args)
 				bound.Selectivity = 0.001
 				node.FilterList = append(node.FilterList, bound)
 			}
@@ -11859,8 +11726,7 @@ func TestRegularIndexObjectInputGranularity(t *testing.T) {
 			prefix.Selectivity = filter.Selectivity
 			node.FilterList = append(node.FilterList, prefix)
 			for i, predicate := range node.FilterList {
-				bound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), predicate.GetF().Func.ObjName, predicate.GetF().Args)
-				require.NoError(t, err)
+				bound := mustBindFunction(t, builder.GetContext(), predicate.GetF().Func.ObjName, predicate.GetF().Args)
 				bound.Selectivity = predicate.Selectivity
 				node.FilterList[i] = bound
 			}
@@ -11888,8 +11754,7 @@ func TestRegularIndexOverlappingObjectsKeepSparseBackfill(t *testing.T) {
 	stats.ShuffleRangeMap["amount"] = &statspb.ShuffleRange{Sz: 1_000_000, SampleRatio: 1, Overlap: 0.8999902478987395}
 	addCostActivityRegularIndex(t, ctx, "idx_amount", []string{"amount", catalog.CreateAlias(catalog.CPrimaryKeyColName)}, false)
 	for _, predicate := range []string{"amount=731", "amount between 731 and 732"} {
-		query, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, "select created_at from cost_activity where "+predicate)
-		require.NoError(t, err)
+		query := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "select created_at from cost_activity where "+predicate)
 		require.Equal(t, "idx_amount", findFirstIndexScanName(query))
 		require.True(t, planHasIndexJoin(query))
 	}
@@ -12025,8 +11890,7 @@ func TestClassicFullTextScorePage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			opt := newIssue24822Optimizer(t)
 			opt.ctx.fulltextBloomFilterPushdown = tc.prefilter
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, opt, tc.sql)
 			q := p.GetQuery()
 			if prep := p.GetDcl().GetPrepare(); prep != nil {
 				q = prep.Plan.GetQuery()

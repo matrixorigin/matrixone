@@ -117,8 +117,7 @@ func TestRuneComparisonPromotes(t *testing.T) {
 		}
 	}
 	// two RuneX of one kind compare natively, the narrower widened
-	p, err := runOneStmt(mock, t, "select r_id from runes where c1 = c3")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select r_id from runes where c1 = c3")
 	_, args := funcArgs(t, scanFilters(t, p, "runes")[0])
 	for _, a := range args {
 		require.Equal(t, int32(types.T_rune3), a.Typ.Id)
@@ -130,8 +129,7 @@ func TestRuneComparisonPromotes(t *testing.T) {
 // RuneX argument as it is, and MIN / MAX return it.
 func TestRuneAggregatesBindNatively(t *testing.T) {
 	mock := newTestOptimizer(t)
-	p, err := runOneStmt(mock, t, "select min(c1), max(c3), any_value(v1), count(c1), count(distinct c1) from runes group by c1, v1")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select min(c1), max(c3), any_value(v1), count(c1), count(distinct c1) from runes group by c1, v1")
 	found := 0
 	for _, node := range p.GetQuery().GetNodes() {
 		if node.NodeType != plan.Node_AGG {
@@ -190,8 +188,7 @@ func TestRuneOverlongLiteralRewrite(t *testing.T) {
 		require.Equal(t, c.lit, lit.GetLit().GetSval(), c.where)
 	}
 	// <=> with a literal a RuneX cannot hold is false
-	p, err := runOneStmt(mock, t, "select c1 <=> 'RR' from runes")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select c1 <=> 'RR' from runes")
 	for _, node := range p.GetQuery().GetNodes() {
 		if node.NodeType == plan.Node_PROJECT {
 			for _, e := range node.ProjectList {
@@ -310,8 +307,7 @@ func TestRuneGroupConcatOrderKey(t *testing.T) {
 		"select group_concat(c1 order by c1 desc, r_id) from runes",
 		"select group_concat(c3 order by 1) from runes",
 	} {
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustPlan(t, mock, sql)
 	}
 }
 

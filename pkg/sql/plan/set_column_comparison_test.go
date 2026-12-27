@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -67,8 +66,7 @@ func TestSetColumnComparisonUsesMemberValues(t *testing.T) {
 				require.NoError(t, vector.AppendFixed(input.Vecs[2], right[i], i == 6, proc.Mp()))
 			}
 			input.SetRowCount(len(left))
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			defer exec.Free()
 			result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)

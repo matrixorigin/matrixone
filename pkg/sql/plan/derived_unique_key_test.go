@@ -49,8 +49,7 @@ func TestDerivedUniqueKeyJoinsItsFactFirst(t *testing.T) {
 			`with d as (select c_nationkey k from customer where c_name = 'a' group by c_nationkey, c_acctbal) select count(*)` + tail, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			query := logicPlan.GetQuery()
 			tables := func(id int32) map[string]bool {
 				names := make(map[string]bool)
@@ -219,8 +218,7 @@ func TestAttachUniqueDerivedDimensions(t *testing.T) {
 			}
 			setParent(1, tc.factParent, vertices)
 			setParent(0, tc.derivedParent, vertices)
-			on, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, 3, 1), GetColExpr(typ, 1, 0)})
-			require.NoError(t, err)
+			on := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, 3, 1), GetColExpr(typ, 1, 0)})
 			builder.attachUniqueDerivedDimensions(vertices, []*planpb.Expr{on})
 			require.Equal(t, tc.want, vertices[0].parent)
 		})
@@ -275,8 +273,7 @@ func TestAttachUniqueDerivedDimensionsNeedsUniqueDimensions(t *testing.T) {
 			}
 			var conds []*planpb.Expr
 			equal := func(leftTag, leftCol, rightTag, rightCol int32) {
-				on, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, leftTag, leftCol), GetColExpr(typ, rightTag, rightCol)})
-				require.NoError(t, err)
+				on := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, leftTag, leftCol), GetColExpr(typ, rightTag, rightCol)})
 				conds = append(conds, on)
 			}
 			equal(3, other, 1, 0)
@@ -338,8 +335,7 @@ func TestDerivedUniqueKeyWithNearlyUniqueDimension(t *testing.T) {
 				select count(*) from f join t on f.tid = t.id join d on t.k = d.k join `+table+` x on d.z = x.z`, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			built, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmts[0])
 			query := built.GetQuery()
 			var withoutFact bool // t joins the derived side below its join with f
 			var walk func(int32) map[string]bool

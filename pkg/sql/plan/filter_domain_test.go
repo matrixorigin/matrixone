@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -164,8 +163,7 @@ func TestPlanOrOfPrimaryKeyInLists(t *testing.T) {
 		}
 		arms[arm] = "id in (" + strings.Join(values, ",") + ")"
 	}
-	query, err := runOneStmt(mock, t, "select id from index_hint_t where "+strings.Join(arms, " or "))
-	require.NoError(t, err)
+	query := mustPlan(t, mock, "select id from index_hint_t where "+strings.Join(arms, " or "))
 	var filter *planpb.Expr
 	for _, node := range query.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef != nil && node.TableDef.Name == "index_hint_t" {
@@ -214,11 +212,9 @@ func TestNormalizeOrInPreservesThreeValuedResult(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(input.Vecs[0], row.value, row.null, proc.Mp()))
 	}
 	input.SetRowCount(5)
-	before, err := colexec.NewExpressionExecutor(proc, original)
-	require.NoError(t, err)
+	before := mustNewExecutor(t, proc, original)
 	defer before.Free()
-	after, err := colexec.NewExpressionExecutor(proc, rewritten[0])
-	require.NoError(t, err)
+	after := mustNewExecutor(t, proc, rewritten[0])
 	defer after.Free()
 	beforeValues, err := before.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -245,8 +241,7 @@ func TestNormalizeInDomainPreservesValueSensitivePredicates(t *testing.T) {
 					makeInt64InExpr(t, ctx, a, 3, 4),
 				})
 				require.NoError(t, err)
-				predicate, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), operator, []*planpb.Expr{inner})
-				require.NoError(t, err)
+				predicate := mustBindFunction(t, ctx.GetContext(), operator, []*planpb.Expr{inner})
 				filters := []*planpb.Expr{predicate}
 				if outerDomain {
 					filters = append(filters, makeInt64InExpr(t, ctx, b, 7, 8))
@@ -269,11 +264,9 @@ func TestNormalizeInDomainPreservesValueSensitivePredicates(t *testing.T) {
 					require.NoError(t, vector.AppendFixed(input.Vecs[1], row.b, false, proc.Mp()))
 				}
 				input.SetRowCount(5)
-				before, err := colexec.NewExpressionExecutor(proc, original)
-				require.NoError(t, err)
+				before := mustNewExecutor(t, proc, original)
 				defer before.Free()
-				after, err := colexec.NewExpressionExecutor(proc, rewritten)
-				require.NoError(t, err)
+				after := mustNewExecutor(t, proc, rewritten)
 				defer after.Free()
 				want, err := before.Eval(proc, []*batch.Batch{input}, nil)
 				require.NoError(t, err)
@@ -295,12 +288,10 @@ func TestRewriteInDomainORResidualsAndNull(t *testing.T) {
 	ctx, builder, _, outer := setupInDomainRewriteTest(t)
 	fact := DeepCopyExpr(outer)
 	fact.GetCol().ColPos = 1
-	residual, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<", []*planpb.Expr{fact, MakePlan2Int64ConstExprWithType(0)})
-	require.NoError(t, err)
+	residual := mustBindFunction(t, ctx.GetContext(), "<", []*planpb.Expr{fact, MakePlan2Int64ConstExprWithType(0)})
 	null := MakePlan2Int64ConstExprWithType(0)
 	null.GetLit().Isnull = true
-	nullable, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{DeepCopyExpr(fact), null})
-	require.NoError(t, err)
+	nullable := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{DeepCopyExpr(fact), null})
 	terms := []*planpb.Expr{residual, nullable}
 	for i := 0; i < 64; i++ {
 		terms = append(terms, makeInt64EqualExpr(t, ctx, fact, int64(i%2+1)))
@@ -325,8 +316,7 @@ func TestRewriteInDomainORUnchangedIdentity(t *testing.T) {
 	fact.GetCol().ColPos = 1
 	terms := make([]*planpb.Expr, 2)
 	for i := range terms {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<", []*planpb.Expr{DeepCopyExpr(fact), MakePlan2Int64ConstExprWithType(int64(i))})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), "<", []*planpb.Expr{DeepCopyExpr(fact), MakePlan2Int64ConstExprWithType(int64(i))})
 		terms[i] = expr
 	}
 	expr, err := combinePlanDisjunction(ctx.GetContext(), terms)
@@ -344,8 +334,7 @@ func TestRewriteInDomainMaximalAND(t *testing.T) {
 	ctx, builder, _, a := setupInDomainRewriteTest(t)
 	b := DeepCopyExpr(a)
 	b.GetCol().ColPos = 1
-	residual, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*planpb.Expr{b, MakePlan2Int64ConstExprWithType(0)})
-	require.NoError(t, err)
+	residual := mustBindFunction(t, ctx.GetContext(), ">", []*planpb.Expr{b, MakePlan2Int64ConstExprWithType(0)})
 
 	t.Run("merge across nested conjunction", func(t *testing.T) {
 		inner := makeAndExpr(t, ctx, makeInt64InExpr(t, ctx, a, 1, 2, 3), DeepCopyExpr(residual))
@@ -393,11 +382,10 @@ func makeInt64InExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Exp
 			List: &planpb.ExprList{List: listValues},
 		},
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		listExpr,
 	})
-	require.NoError(t, err)
 	return expr
 }
 
@@ -405,27 +393,24 @@ func makeInt64NotInExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.
 	t.Helper()
 
 	inExpr := makeInt64InExpr(t, ctx, colExpr, values...)
-	notExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "not", []*planpb.Expr{inExpr})
-	require.NoError(t, err)
+	notExpr := mustBindFunction(t, ctx.GetContext(), "not", []*planpb.Expr{inExpr})
 	return notExpr
 }
 
 func makeInt64NotEqualExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Expr, value int64) *planpb.Expr {
 	t.Helper()
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "!=", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "!=", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		MakePlan2Int64ConstExprWithType(value),
 	})
-	require.NoError(t, err)
 	return expr
 }
 
 func makeAndExpr(t *testing.T, ctx *MockCompilerContext, left, right *planpb.Expr) *planpb.Expr {
 	t.Helper()
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{left, right})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx.GetContext(), "and", []*planpb.Expr{left, right})
 	return expr
 }
 
@@ -559,11 +544,10 @@ func TestRewriteInDomainMergesTwoInLists(t *testing.T) {
 func TestRewriteInDomainMergesEqualAndIn(t *testing.T) {
 	ctx, builder, tag, colExpr := setupInDomainRewriteTest(t)
 
-	eqExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	eqExpr := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		MakePlan2Int64ConstExprWithType(2),
 	})
-	require.NoError(t, err)
 	inExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3)
 	setSingleScanFilters(builder, tag, eqExpr, inExpr)
 
@@ -594,10 +578,9 @@ func TestRewriteInDomainIsNullContradiction(t *testing.T) {
 	ctx, builder, tag, colExpr := setupInDomainRewriteTest(t)
 
 	inExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3)
-	isNullExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnull", []*planpb.Expr{
+	isNullExpr := mustBindFunction(t, ctx.GetContext(), "isnull", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, inExpr, isNullExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -611,16 +594,14 @@ func TestRewriteInDomainOrBranchNotIn(t *testing.T) {
 
 	domainExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3, 4)
 	notInExpr := makeInt64NotInExpr(t, ctx, colExpr, 2, 3)
-	otherExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	otherExpr := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		MakePlan2Int64ConstExprWithType(99),
 	})
-	require.NoError(t, err)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		notInExpr,
 		otherExpr,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -667,23 +648,21 @@ func TestRewriteInDomainNotInFilterSkipsNullList(t *testing.T) {
 func makeInt64BetweenExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Expr, low, high int64) *planpb.Expr {
 	t.Helper()
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "between", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "between", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		MakePlan2Int64ConstExprWithType(low),
 		MakePlan2Int64ConstExprWithType(high),
 	})
-	require.NoError(t, err)
 	return expr
 }
 
 func makeInt64EqualExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Expr, value int64) *planpb.Expr {
 	t.Helper()
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		MakePlan2Int64ConstExprWithType(value),
 	})
-	require.NoError(t, err)
 	return expr
 }
 
@@ -754,10 +733,9 @@ func TestRewriteInDomainIsNotNullKeepsIn(t *testing.T) {
 	ctx, builder, tag, colExpr := setupInDomainRewriteTest(t)
 
 	inExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3)
-	isNotNullExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*planpb.Expr{
+	isNotNullExpr := mustBindFunction(t, ctx.GetContext(), "isnotnull", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, inExpr, isNotNullExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -785,8 +763,7 @@ func TestRewriteInDomainNonConstListSkipped(t *testing.T) {
 	inExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3)
 	// Replace one literal with a non-constant (function call) to disqualify normalization.
 	castArgs := []*planpb.Expr{MakePlan2Int64ConstExprWithType(2)}
-	nonConst, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "abs", castArgs)
-	require.NoError(t, err)
+	nonConst := mustBindFunction(t, ctx.GetContext(), "abs", castArgs)
 	inExpr.GetF().Args[1].GetList().List[1] = nonConst
 
 	notInExpr := makeInt64NotInExpr(t, ctx, colExpr, 3)
@@ -807,17 +784,15 @@ func TestRewriteInDomainNestedAndInOr(t *testing.T) {
 	domainExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3, 4)
 	eqExpr := makeInt64EqualExpr(t, ctx, colExpr, 5)
 	notInExpr := makeInt64NotInExpr(t, ctx, colExpr, 2, 3)
-	gtExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*planpb.Expr{
+	gtExpr := mustBindFunction(t, ctx.GetContext(), ">", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		MakePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 	innerAnd := makeAndExpr(t, ctx, notInExpr, gtExpr)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		eqExpr,
 		innerAnd,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -841,11 +816,10 @@ func makeInt64NotInFuncExpr(t *testing.T, ctx *MockCompilerContext, colExpr *pla
 			List: &planpb.ExprList{List: listValues},
 		},
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "not_in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "not_in", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		listExpr,
 	})
-	require.NoError(t, err)
 	return expr
 }
 
@@ -873,11 +847,10 @@ func TestRewriteInDomainNotInFuncOrBranch(t *testing.T) {
 	domainExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3, 4)
 	notInExpr := makeInt64NotInFuncExpr(t, ctx, colExpr, 2, 3)
 	eqExpr := makeInt64EqualExpr(t, ctx, colExpr, 99)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		notInExpr,
 		eqExpr,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -894,11 +867,10 @@ func TestRewriteInDomainBareNotEqualInOrBranch(t *testing.T) {
 	domainExpr := makeInt64InExpr(t, ctx, colExpr, 1, 2, 3, 4)
 	neqExpr := makeInt64NotEqualExpr(t, ctx, colExpr, 2)
 	eqExpr := makeInt64EqualExpr(t, ctx, colExpr, 99)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		neqExpr,
 		eqExpr,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -918,11 +890,10 @@ func TestRewriteInDomainNestedAndMergesMultipleIns(t *testing.T) {
 	neqExpr := makeInt64NotEqualExpr(t, ctx, colExpr, 3)
 	innerAnd := makeAndExpr(t, ctx, notInExpr, neqExpr)
 	eqExpr := makeInt64EqualExpr(t, ctx, colExpr, 99)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		innerAnd,
 		eqExpr,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -947,11 +918,10 @@ func TestRewriteInDomainAndMergesMultipleIns(t *testing.T) {
 	// Wrap the inner AND in an OR so it's reached through rewriteExprByInDomains'
 	// default path (which recurses into children, then hits the "and" case).
 	otherExpr := makeInt64EqualExpr(t, ctx, colExpr, 99)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		otherExpr,
 		innerAnd,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -1013,11 +983,10 @@ func makeStringInExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Ex
 			List: &planpb.ExprList{List: listValues},
 		},
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		listExpr,
 	})
-	require.NoError(t, err)
 	return expr
 }
 
@@ -1088,11 +1057,10 @@ func TestNormalizeColumnDomainIgnoresSerializedProvenance(t *testing.T) {
 	require.Len(t, inValues, 2)
 	markConstLiteralSerialized(t, inValues[0])
 
-	eqExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	eqExpr := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		MakePlan2StringConstExprWithType("'"),
 	})
-	require.NoError(t, err)
 
 	filters := builder.normalizeColumnDomain([]*planpb.Expr{inExpr, eqExpr})
 	require.Len(t, filters, 1)
@@ -1139,11 +1107,10 @@ func TestRewriteInDomainCastInInOrBranchUsesOuterStringDomain(t *testing.T) {
 	castExpr := makeStringCastToInt64Expr(t, ctx, colExpr)
 	castInExpr := makeInt64InExpr(t, ctx, castExpr, 2, 3, 9)
 	otherExpr := makeInt64EqualExpr(t, ctx, castExpr, 99)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		castInExpr,
 		otherExpr,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -1173,11 +1140,10 @@ func TestRewriteInDomainCastEqualInOrBranchUsesOuterStringDomain(t *testing.T) {
 	castExpr := makeStringCastToInt64Expr(t, ctx, colExpr)
 	eqExpr := makeInt64EqualExpr(t, ctx, castExpr, 2)
 	otherExpr := makeInt64EqualExpr(t, ctx, castExpr, 99)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		eqExpr,
 		otherExpr,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -1194,16 +1160,14 @@ func TestRewriteInDomainCastEqualOrListBecomesStringIn(t *testing.T) {
 	eq2 := makeInt64EqualExpr(t, ctx, castExpr, 2)
 	eq3 := makeInt64EqualExpr(t, ctx, castExpr, 3)
 	eq9 := makeInt64EqualExpr(t, ctx, castExpr, 9)
-	leftOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	leftOr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		eq2,
 		eq3,
 	})
-	require.NoError(t, err)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{
 		leftOr,
 		eq9,
 	})
-	require.NoError(t, err)
 	setSingleScanFilters(builder, tag, domainExpr, orExpr)
 
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
@@ -1271,8 +1235,7 @@ func TestNormalizeColumnDomainInListExpressionFixpoint(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			mustPlanSQL(t, test.sql)
 		})
 	}
 }
@@ -1295,11 +1258,10 @@ func makeInt64InWithNullExpr(t *testing.T, ctx *MockCompilerContext, colExpr *pl
 			List: &planpb.ExprList{List: listValues},
 		},
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		listExpr,
 	})
-	require.NoError(t, err)
 	return expr
 }
 
@@ -1372,11 +1334,10 @@ func makeUint8InExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Exp
 			List: &planpb.ExprList{List: listValues},
 		},
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		DeepCopyExpr(colExpr),
 		listExpr,
 	})
-	require.NoError(t, err)
 	return expr
 }
 
@@ -1475,11 +1436,10 @@ func TestRewriteInDomainCastBinaryLiteralNotFolded(t *testing.T) {
 		planpb.Type{Id: int32(types.T_varchar), Width: 1},
 		&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}, IsBin: true},
 	)
-	neqExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "!=", []*planpb.Expr{
+	neqExpr := mustBindFunction(t, ctx.GetContext(), "!=", []*planpb.Expr{
 		DeepCopyExpr(castExpr),
 		binLit,
 	})
-	require.NoError(t, err)
 
 	setSingleScanFilters(builder, tag, domainExpr, neqExpr)
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)

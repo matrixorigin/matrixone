@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -986,8 +985,7 @@ func TestViewSchemaRequestNoUseCreationContext(t *testing.T) {
 					empty := ""
 					f.compiler.defaultDatabase = &empty
 					f.compiler.rootSQL = "create view tpch.source_v as select " + projection
-					statement, err := mysql.ParseOne(t.Context(), f.compiler.rootSQL, 1)
-					require.NoError(t, err)
+					statement := mustParseStmt(t, t.Context(), f.compiler.rootSQL)
 					defer statement.Free()
 					created, err := buildCreateView(statement.(*tree.CreateView), f.compiler)
 					require.NoError(t, err, "qualified/no-table CREATE VIEW must work without USE")

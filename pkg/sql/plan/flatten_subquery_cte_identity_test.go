@@ -48,8 +48,7 @@ func TestCorrelatedAggregateForwardsInlineCTEIdentity(t *testing.T) {
    SELECT b.N_NATIONKEY,(SELECT MAX(x.N_REGIONKEY) FROM q x WHERE x.N_NATIONKEY<=b.N_NATIONKEY) FROM q b`, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			q := p.GetQuery()
 			assertReachablePlanHasNoCorrelatedExpr(t, q)
 			require.Len(t, q.Headings, tc.columns, "native identity must stay private")
@@ -74,8 +73,7 @@ func TestCorrelatedAggregateFilterReadsInlineCTEColumns(t *testing.T) {
 			` AND b.N_REGIONKEY < (SELECT COUNT(*) FROM REGION x WHERE x.R_REGIONKEY<=b.N_NATIONKEY)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			q := p.GetQuery()
 			assertReachablePlanHasNoCorrelatedExpr(t, q)
 			require.Nil(t, q.Correlation)
@@ -110,10 +108,8 @@ func TestCorrelatedAggregateWithoutCTEIdentityUsesCompleteRelation(t *testing.T)
 		{"pagination", `SELECT N_NATIONKEY,N_REGIONKEY FROM NATION LIMIT 2`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t,
-				`WITH q AS (`+tc.source+`) SELECT b.N_NATIONKEY,
+			p := mustPlanSQL(t, `WITH q AS (`+tc.source+`) SELECT b.N_NATIONKEY,
      (SELECT MAX(x.N_REGIONKEY) FROM NATION x WHERE x.N_NATIONKEY<=b.N_NATIONKEY) FROM q b`)
-			require.NoError(t, err)
 			require.NotNil(t, p.GetQuery().Correlation)
 			require.NoError(t, p.GetQuery().ValidateCorrelation())
 		})

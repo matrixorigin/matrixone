@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -38,8 +37,7 @@ func aggregateMembershipTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	v := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	text := plan.Type{Id: int32(types.T_varchar), Width: 55}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, b.GetContext(), name, args)
 		return expr
 	}
 	scans := make([]*plan.Node, 0, 3)
@@ -157,11 +155,9 @@ func TestOrdinaryScanPreservesIntegerRangeFilterOrder(t *testing.T) {
 		{"regexp-first", "regexp_like('a', p_name) and p_partkey > 18"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "select p_partkey from part where "+tc.filter, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), "select p_partkey from part where "+tc.filter)
 			t.Cleanup(stmt.Free)
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			var scan *plan.Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == plan.Node_TABLE_SCAN {
@@ -287,11 +283,9 @@ func TestAggregateMembershipSQLReachability(t *testing.T) {
 				}
 				ctx.statsCache.Set(table.TblId, s)
 			}
-			stmt, err := mysql.ParseOne(ctx.GetContext(), strings.Replace(sql, "p_name like 'forest%'", tc.predicate, 1), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), strings.Replace(sql, "p_name like 'forest%'", tc.predicate, 1))
 			t.Cleanup(stmt.Free)
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			query := p.GetQuery()
 			var aggregate *plan.Node
 			seen := make(map[int32]bool)
@@ -475,8 +469,7 @@ func TestAggregateMembershipPricesIndependentConjuncts(t *testing.T) {
 			tag := domain.BindingTags[0]
 			domain.TableDef.Cols[1].Typ.NotNullable = tc.notNullable
 			bind := func(name string, args ...*plan.Expr) *plan.Expr {
-				expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-				require.NoError(t, err)
+				expr := mustBindFunction(t, b.GetContext(), name, args)
 				return expr
 			}
 			name := GetColExpr(domain.TableDef.Cols[1].Typ, tag, 1)
@@ -693,8 +686,7 @@ func TestAggregateMembershipCostsOnlyPublishedIntegerBounds(t *testing.T) {
 			keyType := domain.TableDef.Cols[0].Typ
 			keyType.NotNullable = !tc.nullable
 			key := GetColExpr(keyType, domain.BindingTags[0], 0)
-			expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), ">=", []*plan.Expr{key, makePlan2Int32ConstExprWithType(1)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, b.GetContext(), ">=", []*plan.Expr{key, makePlan2Int32ConstExprWithType(1)})
 			b.compCtx.GetStatsCache().Set(domain.TableDef.TblId, &statsinfo.StatsInfo{
 				TableName: tc.tableName, TableCnt: 100000,
 				MinValMap:   map[string]float64{"part": 1},
@@ -731,8 +723,7 @@ func TestAggregateMembershipRefreshesCachedBooleanRanges(t *testing.T) {
 	domain := b.qry.Nodes[1]
 	key := func() *plan.Expr { return GetColExpr(domain.TableDef.Cols[0].Typ, domain.BindingTags[0], 0) }
 	bind := func(name string, selectivity float64, args ...*plan.Expr) *plan.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, b.GetContext(), name, args)
 		expr.Selectivity = selectivity
 		return expr
 	}

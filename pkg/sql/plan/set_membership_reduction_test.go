@@ -187,10 +187,9 @@ func newSetMembershipTestBuilder(t *testing.T) *QueryBuilder {
 		return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{tag},
 			TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "k", Typ: typ}}}}
 	}
-	eq, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+	eq := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 		GetColExpr(typ, 10, 0), GetColExpr(typ, 11, 0),
 	})
-	require.NoError(t, err)
 	return &QueryBuilder{qry: &planpb.Query{Steps: []int32{6}, Nodes: []*planpb.Node{
 		scan(10), scan(11),
 		{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER, Children: []int32{0, 1}, OnList: []*planpb.Expr{eq}},

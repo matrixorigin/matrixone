@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -64,8 +63,7 @@ func TestSumPushdownCostDecision(t *testing.T) {
 			require.Equal(t, tc.known, known)
 			if known && !worth {
 				arg := GetColExpr(left.TableDef.Cols[0].Typ, 1, 0)
-				sum, err := BindFuncExprImplByPlanExpr(context.Background(), "sum", []*pb.Expr{arg})
-				require.NoError(t, err)
+				sum := mustBindFunction(t, context.Background(), "sum", []*pb.Expr{arg})
 				agg := &pb.Node{AggList: []*pb.Expr{sum}, BindingTags: []int32{3, 4}}
 				mode, _ := chooseSumPushdown(agg, join, left, right, b)
 				require.Equal(t, sumPushdownNone, mode)
@@ -82,8 +80,7 @@ func TestSumPushdownCostDecision(t *testing.T) {
 		cache.Set(1, &statsinfo.StatsInfo{NdvMap: map[string]float64{"l_col": 1}})
 		b.compCtx = &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: cache}
 		arg := GetColExpr(left.TableDef.Cols[0].Typ, 1, 0)
-		sum, err := BindFuncExprImplByPlanExpr(context.Background(), "sum", []*pb.Expr{arg})
-		require.NoError(t, err)
+		sum := mustBindFunction(t, context.Background(), "sum", []*pb.Expr{arg})
 		agg := &pb.Node{AggList: []*pb.Expr{sum}, BindingTags: []int32{3, 4}}
 		mode, side := chooseSumPushdown(agg, join, left, right, b)
 		require.Equal(t, sumPushdownWideGrouped, mode)
@@ -108,8 +105,7 @@ func TestSumPushdownExactEligibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			arg := GetColExpr(makePlan2Type(&tc.typ), 1, 0)
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), "sum", []*pb.Expr{arg})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, context.Background(), "sum", []*pb.Expr{arg})
 			require.Equal(t, tc.want, sumPushdownExact(expr))
 			if tc.want {
 				expr.GetF().Func.Obj = int64(uint64(expr.GetF().Func.Obj) | function.Distinct)
@@ -129,8 +125,7 @@ func TestSumPushdownDecimalPublication(t *testing.T) {
 	left.Stats, right.Stats = DefaultStats(), DefaultStats()
 	argType := types.New(types.T_decimal128, 18, 0)
 	arg := GetColExpr(makePlan2Type(&argType), left.BindingTags[0], 1)
-	sum, err := BindFuncExprImplByPlanExpr(context.Background(), "sum", []*pb.Expr{arg})
-	require.NoError(t, err)
+	sum := mustBindFunction(t, context.Background(), "sum", []*pb.Expr{arg})
 	agg := &pb.Node{NodeType: pb.Node_AGG, NodeId: 3, Children: []int32{join.NodeId},
 		BindingTags: []int32{3, 4}, AggList: []*pb.Expr{sum}, Stats: DefaultStats()}
 	b.qry.Nodes = append(b.qry.Nodes, agg)
@@ -160,8 +155,7 @@ func TestSumPushdownDecimalPublication(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, vector.AppendFixed(input.Vecs[0], value, false, proc.Mp()))
 			input.SetRowCount(1)
-			exec, err := colexec.NewExpressionExecutor(proc, final)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, final)
 			defer exec.Free()
 			result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 			if !tc.valid {

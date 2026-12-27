@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,12 +48,10 @@ from nation`,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 			defer stmt.Free()
 
-			logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-			require.NoError(t, err)
+			logicPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 			var visible []*planpb.ColDef
 			for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -79,9 +75,7 @@ from nation`,
 }
 
 func TestCTASAvgUsesIntegerExpressionPrecision(t *testing.T) {
-	stmt, err := parsers.ParseOne(
-		context.Background(), dialect.MYSQL,
-		`create table t_avg_literal as select
+	stmt := mustParseStmt(t, context.Background(), `create table t_avg_literal as select
 avg(2) as avg_literal,
 avg(-2) as avg_negative_literal,
 avg((2)) as avg_parenthesized_literal,
@@ -90,14 +84,10 @@ avg(2 * 3) as avg_mul,
 avg(2 % 3) as avg_mod,
 avg(n_nationkey) as avg_column,
 avg(cast(2 as signed)) as avg_cast
-from nation`,
-		1,
-	)
-	require.NoError(t, err)
+from nation`)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -124,21 +114,15 @@ from nation`,
 }
 
 func TestCTASAvgBoundsWideIntegerExpressionPrecision(t *testing.T) {
-	stmt, err := parsers.ParseOne(
-		context.Background(), dialect.MYSQL,
-		`create table t_avg_wide_literal as select
+	stmt := mustParseStmt(t, context.Background(), `create table t_avg_wide_literal as select
 avg(0 * 100000000 * 100000000 * 100000000 * 100000) as avg_at_decimal128_limit,
 avg(0 * 100000000 * 100000000 * 100000000 * 1000000) as avg_above_decimal128_limit,
 avg(0 * 100000000 * 100000000 * 100000000 * 100000000) as avg_zero,
 avg(0 * 100000000 * 100000000 * 100000000 * 100000000 * 100000000 * 100000000 * 100000000) as avg_capped
-from nation`,
-		1,
-	)
-	require.NoError(t, err)
+from nation`)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {

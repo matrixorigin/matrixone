@@ -26,8 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -74,8 +72,7 @@ func TestStringIntegerArgumentSourceEvaluation(t *testing.T) {
 			{"null", 0},
 		} {
 			t.Run(consumer.name+"/"+source.sql, func(t *testing.T) {
-				stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+fmt.Sprintf(consumer.expression, source.sql), 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, ctx, "select "+fmt.Sprintf(consumer.expression, source.sql))
 				defer stmt.Free()
 				ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 				bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -116,8 +113,7 @@ func TestStringIntegerArgumentOverflow(t *testing.T) {
 	for _, consumer := range stringIntegerConsumers {
 		for _, source := range []string{"cast('9223372036854775808' as unsigned)", "'-9223372036854775809'", "cast('9223372036854775807.5' as decimal(38,1))"} {
 			t.Run(consumer.name+"/"+source, func(t *testing.T) {
-				stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+fmt.Sprintf(consumer.expression, source), 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, ctx, "select "+fmt.Sprintf(consumer.expression, source))
 				defer stmt.Free()
 				ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 				bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -138,8 +134,7 @@ func TestStringIntegerArgumentPreparedReuse(t *testing.T) {
 	for _, consumer := range stringIntegerConsumers {
 		t.Run(consumer.name, func(t *testing.T) {
 			sql := "select " + fmt.Sprintf(strings.ReplaceAll(consumer.expression, "'", "\""), "?")
-			prepared, err := runOneStmt(newTestOptimizer(t), t, "prepare string_integer from '"+sql+"'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare string_integer from '"+sql+"'")
 			original := prepared.GetDcl().GetPrepare().Plan
 			snapshot := proto.Clone(original)
 			require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(original))
@@ -224,8 +219,7 @@ func TestStringIntegerArgumentColumnBinding(t *testing.T) {
 	ctx := context.Background()
 	for _, consumer := range stringIntegerConsumers {
 		t.Run(consumer.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+fmt.Sprintf(consumer.expression, "2"), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select "+fmt.Sprintf(consumer.expression, "2"))
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -234,8 +228,7 @@ func TestStringIntegerArgumentColumnBinding(t *testing.T) {
 				column := &planpb.Expr{Typ: planpb.Type{Id: int32(source), Width: 20, Scale: 1}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
 				args := append([]*Expr(nil), bound.GetF().Args...)
 				args[consumer.position] = column
-				rebound, err := BindFuncExprImplByPlanExpr(ctx, bound.GetF().Func.ObjName, args)
-				require.NoError(t, err)
+				rebound := mustBindFunction(t, ctx, bound.GetF().Func.ObjName, args)
 				cast := rebound.GetF().Args[consumer.position]
 				require.Equal(t, int32(types.T_int64), cast.Typ.Id)
 				fid, overload := function.DecodeOverloadID(cast.GetF().Func.Obj)

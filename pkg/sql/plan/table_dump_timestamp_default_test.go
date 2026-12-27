@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -75,11 +74,9 @@ func TestTableDumpTimestampDefaults(t *testing.T) {
 					return "", nil
 				}
 			}
-			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().TableDef
 			before := proto.Clone(def)
 			if tc.changeTZ || tc.createTZ != 0 {
@@ -223,11 +220,9 @@ func TestTableDumpDefaultTimeZones(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt, err := mysql.ParseOne(t.Context(), "create table t(a "+tc.declaration+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(a "+tc.declaration+")")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().TableDef
 			before := proto.Clone(def)
 			backupZones := []*time.Location{time.FixedZone("backup", 8*3600), location}
@@ -238,8 +233,7 @@ func TestTableDumpDefaultTimeZones(t *testing.T) {
 				proc.GetSessionInfo().TimeZone = backupZone
 				warnings := &process.WarningProbe{}
 				proc.WarningSink = warnings
-				sensitive, err := AnalyzeTableDumpBindings(compiler, def, def)
-				require.NoError(t, err)
+				sensitive := mustAnalyzeDumpBindings(t, compiler, def, def)
 				require.Equal(t, tc.capture, sensitive, "same-zone capture must protect a subsequent cross-zone LOAD")
 				require.True(t, proto.Equal(before, def))
 				require.Same(t, backupZone, proc.GetSessionInfo().TimeZone)
@@ -423,11 +417,9 @@ func TestTableDumpDefaultLocales(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt, err := mysql.ParseOne(t.Context(), "create table t(a "+tc.declaration+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(a "+tc.declaration+")")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().TableDef
 			before := proto.Clone(def)
 			for _, readingLocale := range []string{tc.locale, "de_DE"} {
@@ -437,8 +429,7 @@ func TestTableDumpDefaultLocales(t *testing.T) {
 				proc.GetSessionInfo().TimeZone = time.UTC
 				warnings := &process.WarningProbe{}
 				proc.WarningSink = warnings
-				capture, err := AnalyzeTableDumpBindings(compiler, def, def)
-				require.NoError(t, err)
+				capture := mustAnalyzeDumpBindings(t, compiler, def, def)
 				require.Equal(t, tc.capture, capture)
 				require.Equal(t, "ja_JP", proc.GetSessionInfo().LCTimeNames)
 				resolved, err := proc.GetResolveVariableFunc()("lc_time_names", true, false)
@@ -520,11 +511,9 @@ func TestTableDumpHistoricalJapaneseMonthAbbrev(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt, err := mysql.ParseOne(t.Context(), "create table legacy_ja(a "+tc.declaration+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table legacy_ja(a "+tc.declaration+")")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			current := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, tc.currentValue, current.Cols[0].Default.Expr.GetLit().GetSval())
 
@@ -597,10 +586,9 @@ func TestTableDumpCurrentMonthAbbrevNonUTCCreation(t *testing.T) {
 		}
 		return "", nil
 	}
-	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(200) default (concat("+
+	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(200) default (concat("+
 		"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
-		"date_format(from_unixtime(1709251200),'%b %Y-%m-%d %H:%i:%s'))))", 1)
-	require.NoError(t, err)
+		"date_format(from_unixtime(1709251200),'%b %Y-%m-%d %H:%i:%s'))))")
 	defer stmt.Free()
 	built, err := BuildPlan(compiler, stmt, false, nil)
 	require.NoError(t, err)
@@ -610,8 +598,7 @@ func TestTableDumpCurrentMonthAbbrevNonUTCCreation(t *testing.T) {
 	for _, readingLocale := range []string{"en_US", "de_DE"} {
 		t.Run(readingLocale, func(t *testing.T) {
 			proc.GetSessionInfo().LCTimeNames = readingLocale
-			_, err = AnalyzeTableDumpBindings(compiler, def, def)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, def, def)
 		})
 	}
 }
@@ -634,17 +621,14 @@ func TestTableDumpCurrentMonthAbbrevLargeExpressionNearZoneBoundary(t *testing.T
 	}
 	defaultSQL := "concat('Donnerstag:', date_format(from_unixtime(1709251200), '%b %Y-%m-%d %H:%i')" +
 		strings.Repeat(", 'x'", 290) + ")"
-	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), "Mar 2024-03-01 13:47")
 	before := proto.Clone(def)
 	proc.GetSessionInfo().TimeZone = time.UTC
-	_, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 	require.True(t, proto.Equal(before, def))
 }
 
@@ -666,11 +650,9 @@ func TestTableDumpHistoricalJapaneseLargeExpressionNonHourZone(t *testing.T) {
 	}
 	defaultSQL := "concat(date_format(from_unixtime(1709251200), '%b %Y-%m-%d %H:%i')" +
 		strings.Repeat(", 'x'", 80) + ")"
-	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	legacy := proto.Clone(built.GetDdl().GetCreateTable().GetTableDef()).(*planpb.TableDef)
 	value := legacy.Cols[0].Default.Expr.GetLit().GetSval()
 	require.Contains(t, value, " 3月 2024-03-01 13:47")
@@ -678,8 +660,7 @@ func TestTableDumpHistoricalJapaneseLargeExpressionNonHourZone(t *testing.T) {
 	before := proto.Clone(legacy)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.GetSessionInfo().LCTimeNames = "en_US"
-	_, err = AnalyzeTableDumpBindings(compiler, legacy, legacy)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, legacy, legacy)
 	require.True(t, proto.Equal(before, legacy))
 }
 
@@ -703,17 +684,14 @@ func TestTableDumpGermanDefaultNearZoneBoundaryWithinBudget(t *testing.T) {
 			}
 			defaultSQL := "concat(date_format(from_unixtime(1709251200), '" + verb + " %Y-%m-%d %H:%i')" +
 				strings.Repeat(", 'x'", 180) + ")"
-			stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			before := proto.Clone(def)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			proc.GetSessionInfo().LCTimeNames = "en_US"
-			_, err = AnalyzeTableDumpBindings(compiler, def, def)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, def, def)
 			require.True(t, proto.Equal(before, def))
 		})
 	}
@@ -738,18 +716,15 @@ func TestTableDumpGermanMonthLengthRanksLocaleWithinBudget(t *testing.T) {
 	defaultSQL := "concat(length(date_format(from_unixtime(1706745600), '%M')), ':', " +
 		"date_format(from_unixtime(1706745600), '%Y-%m-%d %H:%i')" +
 		strings.Repeat(", 'x'", 120) + ")"
-	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), "7:2024-02-01 13:47")
 	before := proto.Clone(def)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.GetSessionInfo().LCTimeNames = "en_US"
-	_, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 	require.True(t, proto.Equal(before, def))
 }
 
@@ -782,18 +757,15 @@ func TestTableDumpConditionalLocaleDefaultFindsMinuteOffset(t *testing.T) {
 				"length(date_format(from_unixtime(1706745600), '%M')), 0), ':', " +
 				"date_format(from_unixtime(1706745600), '" + tc.format + "')" +
 				strings.Repeat(", 'x'", tc.literalCount) + ")"
-			stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), tc.want)
 			before := proto.Clone(def)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			proc.GetSessionInfo().LCTimeNames = "en_US"
-			_, err = AnalyzeTableDumpBindings(compiler, def, def)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, def, def)
 			require.True(t, proto.Equal(before, def))
 		})
 	}
@@ -831,11 +803,9 @@ func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
 					"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
 					"date_format(from_unixtime(%d),'%%b %%Y-%%m-%%d %%H:%%i:%%s')))", i, 1709251200+i*tc.step*3600)
 			}
-			stmt, err := mysql.ParseOne(t.Context(), "create table t("+strings.Join(columns, ",")+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t("+strings.Join(columns, ",")+")")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			for i := range columns {
 				want := fmt.Sprintf("0:Mar 2024-03-01 %02d:30:00", 5+i*tc.step)
@@ -854,7 +824,7 @@ func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
 			}
 			forged := proto.Clone(def).(*planpb.TableDef)
 			forged.Cols[tc.count-1].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: "0:Mar 2024-03-01 25:30:00"}
-			_, err = analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, def, forged, visitLimit)
+			_, err := analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, def, forged, visitLimit)
 			require.ErrorContains(t, err, "expression binding exceeds limit")
 			require.True(t, proto.Equal(before, def))
 		})
@@ -883,11 +853,9 @@ func TestTableDumpHistoricalJapaneseSharedTimezoneWitness(t *testing.T) {
 			"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
 			"date_format(from_unixtime(%d),'%%b %%Y-%%m-%%d %%H:%%i:%%s')))", i, 1709251200+i*3600)
 	}
-	stmt, err := mysql.ParseOne(t.Context(), "create table t("+strings.Join(columns, ",")+")", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t("+strings.Join(columns, ",")+")")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	legacy := proto.Clone(current).(*planpb.TableDef)
 	for i := range columns {
@@ -905,8 +873,7 @@ func TestTableDumpHistoricalJapaneseSharedTimezoneWitness(t *testing.T) {
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.GetSessionInfo().LCTimeNames = "en_US"
 	for _, target := range []*planpb.TableDef{&persisted, current} {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, target, &persisted)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, target, &persisted)
 		require.True(t, sensitive)
 	}
 	require.True(t, proto.Equal(before, &persisted))
@@ -932,19 +899,16 @@ func TestTableDumpCurrentMonthAbbrevNamedZoneRules(t *testing.T) {
 		}
 		return "", nil
 	}
-	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(200) default (concat("+
+	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(200) default (concat("+
 		"cast(cast(1 as decimal(10,0))/cast(3 as decimal(10,0)) as char), ':', "+
 		"date_format(from_unixtime(1704067200),'%Y-%m-%d %H:%i'), '|', "+
-		"date_format(from_unixtime(1722470400),'%Y-%m-%d %H:%i %b'))))", 1)
-	require.NoError(t, err)
+		"date_format(from_unixtime(1722470400),'%Y-%m-%d %H:%i %b'))))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, "0:2023-12-31 19:00|2024-07-31 20:00 Jul", def.Cols[0].Default.Expr.GetLit().GetSval())
 	proc.GetSessionInfo().TimeZone = time.UTC
-	_, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 }
 
 const tableDumpSessionSearchTestTimezoneBindings = 8
@@ -1007,11 +971,9 @@ func TestTableDumpCheapPrecisionCandidatesBeforeSessions(t *testing.T) {
 				}
 				sql += fmt.Sprintf("a%d varchar(200) default (%s)", i, expression)
 			}
-			stmt, err := mysql.ParseOne(t.Context(), sql+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql+")")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			before := proto.Clone(def)
 			for _, readingLocale := range []string{"en_US", "de_DE"} {
@@ -1023,8 +985,7 @@ func TestTableDumpCheapPrecisionCandidatesBeforeSessions(t *testing.T) {
 					return "", nil
 				})
 				for _, supplied := range []*planpb.TableDef{nil, def} {
-					capture, err := AnalyzeTableDumpBindings(compiler, def, supplied)
-					require.NoError(t, err)
+					capture := mustAnalyzeDumpBindings(t, compiler, def, supplied)
 					require.True(t, capture)
 				}
 				require.Equal(t, readingLocale, proc.GetSessionInfo().LCTimeNames)
@@ -1066,16 +1027,14 @@ func TestTableDumpZeroTemporalDefaultsAcrossSQLModes(t *testing.T) {
 					}
 					return "", nil
 				}
-				stmt, err := mysql.ParseOne(t.Context(), "create table t(a "+typ+" default "+origin+")", 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), "create table t(a "+typ+" default "+origin+")")
 				defer stmt.Free()
-				built, err := BuildPlan(compiler, stmt, false, nil)
-				require.NoError(t, err)
+				built := mustBuildPlan(t, compiler, stmt)
 				def := built.GetDdl().GetCreateTable().GetTableDef()
 				before := proto.Clone(def)
 				mode = "STRICT_TRANS_TABLES,NO_ZERO_DATE"
 				proc.GetSessionInfo().SqlMode = mode
-				_, err = BuildPlan(compiler, stmt, false, nil)
+				_, err := BuildPlan(compiler, stmt, false, nil)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidDefault))
 				warnings := &process.WarningProbe{}
 				proc.WarningSink = warnings
@@ -1140,18 +1099,15 @@ func TestTableDumpPreZeroTemporalDefault(t *testing.T) {
 				}
 				return "", nil
 			}
-			stmt, err := mysql.ParseOne(t.Context(), "create table t(a timestamp default "+origin+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(a timestamp default "+origin+")")
 			defer stmt.Free()
-			current, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			current := mustBuildPlan(t, ctx, stmt)
 			target := current.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, int64(types.ZeroTimestamp), target.Cols[0].Default.Expr.GetLit().GetTimestampval())
 			require.False(t, proto.Equal(target.Cols[0].Default.Expr, source.Cols[0].Default.Expr))
 			before := proto.Clone(target)
 			for _, supplied := range []*planpb.TableDef{nil, target, &source} {
-				sensitive, err := AnalyzeTableDumpBindings(ctx, target, supplied)
-				require.NoError(t, err)
+				sensitive := mustAnalyzeDumpBindings(t, ctx, target, supplied)
 				require.True(t, sensitive)
 			}
 			for _, kind := range []string{"value", "type"} {

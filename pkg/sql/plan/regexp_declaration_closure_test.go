@@ -43,8 +43,7 @@ func TestStringLengthWitnessSerializedGrowth(t *testing.T) {
 					if prepare {
 						sql = "prepare length_witness from '" + sql + "'"
 					}
-					p, err := runOneStmt(newTestOptimizer(t), t, sql)
-					require.NoError(t, err)
+					p := mustPlanSQL(t, sql)
 					sizes[i] = proto.Size(p)
 					copied := DeepCopyPlan(p)
 					require.True(t, proto.Equal(p, copied), "DeepCopy must retain every declaration fact")

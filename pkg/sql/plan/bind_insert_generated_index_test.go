@@ -281,10 +281,8 @@ func TestInsertOnDupUnrelatedColumnWithGeneratedUniqueKeySucceeds(t *testing.T) 
 	mock := newTestOptimizer(t)
 	configureMockGeneratedIndex(t, mock, true)
 
-	_, err := runOneStmt(mock, t,
-		"insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
-			"on duplicate key update updated_at = values(updated_at)")
-	require.NoError(t, err)
+	mustPlan(t, mock, "insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
+		"on duplicate key update updated_at = values(updated_at)")
 }
 
 func TestInsertOnDupGeneratedPrimaryKeyRejected(t *testing.T) {
@@ -340,10 +338,8 @@ func TestInsertOnDupGeneratedNonUniqueIndexMaintainsOldAndNewKeys(t *testing.T) 
 	mock := newTestOptimizer(t)
 	indexTableName := configureMockGeneratedIndex(t, mock, false)
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
-			"on duplicate key update val = values(val)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
+		"on duplicate key update val = values(val)")
 
 	indexUpdateCtx := findUpdateCtxByTableName(logicPlan.GetQuery(), indexTableName)
 	require.NotNil(t, indexUpdateCtx)
@@ -356,10 +352,8 @@ func TestInsertOnDupUnrelatedColumnSkipsGeneratedIndexDelete(t *testing.T) {
 	mock := newTestOptimizer(t)
 	indexTableName := configureMockGeneratedIndex(t, mock, false)
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
-			"on duplicate key update updated_at = values(updated_at)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
+		"on duplicate key update updated_at = values(updated_at)")
 
 	indexUpdateCtx := findUpdateCtxByTableName(logicPlan.GetQuery(), indexTableName)
 	require.NotNil(t, indexUpdateCtx)

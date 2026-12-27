@@ -32,8 +32,7 @@ func TestCollationMetadataShowCharsetUsesCatalog(t *testing.T) {
 		{Name: "maxlen", Typ: pb.Type{Id: int32(types.T_int32)}},
 	}}
 	for _, sql := range []string{"show charset", "show character set", "show charset like 'utf8%'", "show character set where Charset = 'utf8mb4'"} {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		p, err := BuildPlan(ctx, stmt, false, nil)
 		stmt.Free()
 		require.NoError(t, err)

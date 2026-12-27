@@ -72,9 +72,7 @@ func TestGroupByUnaryPlusUsesSelectOrdinal(t *testing.T) {
 }
 
 func TestGroupByUnaryPlusOrdinalPassesStrictGrouping(t *testing.T) {
-	_, err := runOneStmt(newTestOptimizer(t), t,
-		"select ename, count(*) from constraint_test.emp group by +1")
-	require.NoError(t, err)
+	mustPlanSQL(t, "select ename, count(*) from constraint_test.emp group by +1")
 }
 
 func TestGroupByUnaryPlusPreservesConstantAndErrorBoundaries(t *testing.T) {
@@ -106,18 +104,14 @@ func TestGroupByOrdinalRejectsGroupingSetHiddenOrderProjection(t *testing.T) {
 	}
 
 	t.Run("visible ordinal remains usable", func(t *testing.T) {
-		_, err := runOneStmt(newTestOptimizer(t), t,
-			"select n_regionkey, count(*) from nation group by +1 with rollup order by sum(n_nationkey)+1")
-		require.NoError(t, err)
+		mustPlanSQL(t, "select n_regionkey, count(*) from nation group by +1 with rollup order by sum(n_nationkey)+1")
 	})
 }
 
 func TestGroupByUnaryPlusOrdinalRollupWindowRemapping(t *testing.T) {
 	for _, ordinal := range []string{"2", "+2", "(+2)"} {
 		t.Run("visible projection "+ordinal, func(t *testing.T) {
-			_, err := runOneStmt(newTestOptimizer(t), t,
-				"select row_number() over () as rn, n_regionkey as x, count(*) from nation group by x, "+ordinal+" with rollup")
-			require.NoError(t, err)
+			mustPlanSQL(t, "select row_number() over () as rn, n_regionkey as x, count(*) from nation group by x, "+ordinal+" with rollup")
 		})
 	}
 
@@ -186,9 +180,7 @@ func TestGroupByAliasPrecedenceAndConstants(t *testing.T) {
 	})
 
 	t.Run("unique integer alias remains a constant", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-			"select 1 as k, count(*) from constraint_test.emp group by k")
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "select 1 as k, count(*) from constraint_test.emp group by k")
 		agg := firstReachableNode(logicPlan.GetQuery(), planpb.Node_AGG)
 		require.NotNil(t, agg)
 		require.Len(t, agg.GroupBy, 1)

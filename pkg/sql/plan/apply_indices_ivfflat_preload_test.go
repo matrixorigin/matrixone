@@ -97,11 +97,10 @@ func rewriteIvfflat(t *testing.T, includedColumns []string, filtered bool) (*Que
 		BindingTags: []int32{builder.genNewBindTag()},
 	}
 	if filtered {
-		titleEq, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
+		titleEq := mustBindFunction(t, builder.GetContext(), "=", []*plan.Expr{
 			{Typ: tableDef.Cols[2].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanNode.BindingTags[0], ColPos: 2, Name: "title"}}},
 			makePlan2StringConstExprWithType("x"),
 		})
-		require.NoError(t, err)
 		scanNode.FilterList = []*plan.Expr{titleEq}
 	}
 	scanNodeID := builder.appendNode(scanNode, ctx)

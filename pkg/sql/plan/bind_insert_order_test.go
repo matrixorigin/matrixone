@@ -75,8 +75,7 @@ func TestOnDupSourceOrderDoesNotChangeOtherInsertPaths(t *testing.T) {
 		"insert into constraint_test.t1(a,b) values (1,'x') on duplicate key update b=values(b)",
 	} {
 		t.Run(statement, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, statement)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, statement)
 			for _, n := range p.GetQuery().Nodes {
 				require.NotEqual(t, planpb.Node_WINDOW, n.NodeType)
 			}

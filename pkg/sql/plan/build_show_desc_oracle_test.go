@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -136,8 +135,7 @@ func descKeptByFilterPattern(t *testing.T, proc *process.Process, p *Plan, patte
 		require.NoError(t, vector.AppendBytes(in.Vecs[0], []byte(f), false, proc.Mp()))
 	}
 	in.SetRowCount(len(fields))
-	executor, err := colexec.NewExpressionExecutor(proc, bound)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, bound)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{in}, nil)
 	require.NoError(t, err)
@@ -164,22 +162,19 @@ func TestDescColNameReplanRefiltersAfterStoredSpellingChange(t *testing.T) {
 	require.Equal(t, "n_name", nationCol.Name)
 
 	nationCol.OriginName = "N_Name"
-	first, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	first := mustBuildPlan(t, ctx, stmt)
 	require.Equal(t, []string{"N_Name"},
 		descKeptByFilterPattern(t, proc, first, "N_Name", []string{"N_Name", "n_PAME"}),
 		"the first build filters the then-current stored spelling")
 	require.True(t, queryContainsStringLiteral(first.GetQuery(), "N_Name"))
 
 	nationCol.OriginName = "n_PAME"
-	reused, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	reused := mustBuildPlan(t, ctx, stmt)
 	require.Equal(t, []string{"n_PAME"},
 		descKeptByFilterPattern(t, proc, reused, "n_PAME", []string{"N_Name", "n_PAME"}),
 		"a reused prepared DESC must filter by the current stored spelling")
 
-	fresh, err := runOneStmt(mock, t, "desc nation n_name")
-	require.NoError(t, err)
+	fresh := mustPlan(t, mock, "desc nation n_name")
 	require.Equal(t, []string{"n_PAME"},
 		descKeptByFilterPattern(t, proc, fresh, "n_PAME", []string{"N_Name", "n_PAME"}),
 		"a fresh DESC filters by the current stored spelling")
@@ -188,22 +183,19 @@ func TestDescColNameReplanRefiltersAfterStoredSpellingChange(t *testing.T) {
 
 	// Authored LIKE and the wildcard/unknown shortcuts execute their real
 	// predicate over the current stored fields.
-	likeStmt, err := runOneStmt(mock, t, "show columns from nation like 'n_na%'")
-	require.NoError(t, err)
+	likeStmt := mustPlan(t, mock, "show columns from nation like 'n_na%'")
 	// The repository LIKE honors the effective (case-insensitive) collation
 	// (#31175), so the flipped-store spelling differs beyond letter case:
 	// n_PAME matches an exact-name filter, not the authored lowercase prefix.
 	require.Equal(t, []string{"n_nationkey"},
 		descKeptByFilterPattern(t, proc, likeStmt, "n_na%", []string{"n_nationkey", "n_PAME", "n_regionkey", "n_comment"}))
-	wild, err := runOneStmt(mock, t, "desc nation `n_na%`")
-	require.NoError(t, err)
+	wild := mustPlan(t, mock, "desc nation `n_na%`")
 	// The repository LIKE honors the effective (case-insensitive) collation
 	// (#31175), so the flipped-store spelling differs beyond letter case:
 	// n_PAME matches an exact-name filter, not the authored lowercase prefix.
 	require.Equal(t, []string{"n_nationkey"},
 		descKeptByFilterPattern(t, proc, wild, "n_na%", []string{"n_nationkey", "n_PAME", "n_regionkey", "n_comment"}))
-	miss, err := runOneStmt(mock, t, "desc nation nosuch")
-	require.NoError(t, err)
+	miss := mustPlan(t, mock, "desc nation nosuch")
 	require.Empty(t, descKeptByFilterPattern(t, proc, miss, "nosuch", []string{"n_PAME", "n_regionkey"}))
 
 	// Pristine saved AST AFTER the evaluated witnesses.
@@ -231,8 +223,7 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 			stmt := descParseOne(t, mock.CurrentContext(), "desc v_hit LIVENAME")
 			defer stmt.Free()
 			sc := descShowColumns(t, stmt)
-			got, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-			require.NoError(t, err)
+			got := mustBuildPlan(t, mock.CurrentContext(), stmt)
 			require.Equal(t, []string{"livename"},
 				descKeptByFilterPattern(t, proc, got, "livename", []string{"livename", "n_regionkey"}),
 				"the live description that produces the rows must own the evaluated filter")
@@ -244,8 +235,7 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 	t.Run("current physical control", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		proc := testutil.NewPlanProcess(t)
-		got, err := runOneStmt(mock, t, "desc nation n_name")
-		require.NoError(t, err)
+		got := mustPlan(t, mock, "desc nation n_name")
 		require.Equal(t, []string{"n_name"},
 			descKeptByFilterPattern(t, proc, got, "n_name", []string{"n_name", "n_nationkey"}))
 	})
@@ -253,8 +243,7 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 		mock := newTestOptimizer(t)
 		proc := testutil.NewPlanProcess(t)
 		descAddUserViewFixture(t, mock, "v_ctl", "livename", "LiveName")
-		got, err := runOneStmt(mock, t, "desc v_ctl livename")
-		require.NoError(t, err)
+		got := mustPlan(t, mock, "desc v_ctl livename")
 		require.Equal(t, []string{"livename"},
 			descKeptByFilterPattern(t, proc, got, "livename", []string{"livename", "n_regionkey"}))
 	})
@@ -262,8 +251,7 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 		mock := newTestOptimizer(t)
 		proc := testutil.NewPlanProcess(t)
 		descAddUserViewFixture(t, mock, "v_ctl", "livename", "LiveName")
-		got, err := runOneStmt(mock, t, "desc v_ctl `live%`")
-		require.NoError(t, err)
+		got := mustPlan(t, mock, "desc v_ctl `live%`")
 		require.Equal(t, []string{"livename"},
 			descKeptByFilterPattern(t, proc, got, "live%", []string{"livename", "n_regionkey"}))
 	})
@@ -271,8 +259,7 @@ func TestDescColNameUserViewFiltersByLiveDescriptionSpelling(t *testing.T) {
 		mock := newTestOptimizer(t)
 		proc := testutil.NewPlanProcess(t)
 		descAddUserViewFixture(t, mock, "v_ctl", "livename", "LiveName")
-		got, err := runOneStmt(mock, t, "desc v_ctl nosuchcol")
-		require.NoError(t, err)
+		got := mustPlan(t, mock, "desc v_ctl nosuchcol")
 		require.Empty(t, descKeptByFilterPattern(t, proc, got, "nosuchcol", []string{"livename", "n_regionkey"}))
 	})
 }
@@ -385,8 +372,7 @@ func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.
 		stmt := descParseOne(t, rec, "desc v_sub LIVENAME")
 		defer stmt.Free()
 		sc := descShowColumns(t, stmt)
-		got, err := BuildPlan(rec, stmt, false, nil)
-		require.NoError(t, err)
+		got := mustBuildPlan(t, rec, stmt)
 		require.Equal(t, []string{"livename"},
 			descKeptByFilterPattern(t, proc, got, "livename", []string{"livename", "n_regionkey"}),
 			"the published view's live description owns the evaluated filter")
@@ -504,38 +490,32 @@ func TestDescQuotedWildcardFiltersThroughRealLikeEvaluation(t *testing.T) {
 	require.NotNil(t, sc.Like)
 	require.Nil(t, sc.ColName)
 
-	descStmt, err := runOneStmt(mock, t, "desc nation 'n_na%'")
-	require.NoError(t, err)
+	descStmt := mustPlan(t, mock, "desc nation 'n_na%'")
 	require.Equal(t, []string{"n_nationkey", "n_name"},
 		descKeptByFilterPattern(t, proc, descStmt, "n_na%", fields),
 		"the quoted prefix filter keeps the genuinely matching columns")
 
-	showStmt, err := runOneStmt(mock, t, "show columns from nation like 'n_na%'")
-	require.NoError(t, err)
+	showStmt := mustPlan(t, mock, "show columns from nation like 'n_na%'")
 	require.Equal(t, []string{"n_nationkey", "n_name"},
 		descKeptByFilterPattern(t, proc, showStmt, "n_na%", fields),
 		"the authored SHOW COLUMNS LIKE form keeps the same rows")
 
-	allStmt, err := runOneStmt(mock, t, "desc nation '%'")
-	require.NoError(t, err)
+	allStmt := mustPlan(t, mock, "desc nation '%'")
 	require.Equal(t, fields,
 		descKeptByFilterPattern(t, proc, allStmt, "%", fields),
 		"the bare wildcard keeps every column")
 
-	missStmt, err := runOneStmt(mock, t, "desc nation 'nosuch%'")
-	require.NoError(t, err)
+	missStmt := mustPlan(t, mock, "desc nation 'nosuch%'")
 	require.Empty(t,
 		descKeptByFilterPattern(t, proc, missStmt, "nosuch%", fields),
 		"a non-matching pattern keeps zero rows")
 
-	escStmt, err := runOneStmt(mock, t, "desc nation 'n\\_name'")
-	require.NoError(t, err)
+	escStmt := mustPlan(t, mock, "desc nation 'n\\_name'")
 	require.Equal(t, []string{"n_name"},
 		descKeptByFilterPattern(t, proc, escStmt, `n\_name`, fields),
 		"the escaped underscore matches the literal column name only")
 
-	escShowStmt, err := runOneStmt(mock, t, "show columns from nation like 'n\\_name'")
-	require.NoError(t, err)
+	escShowStmt := mustPlan(t, mock, "show columns from nation like 'n\\_name'")
 	require.Equal(t, []string{"n_name"},
 		descKeptByFilterPattern(t, proc, escShowStmt, `n\_name`, fields),
 		"the authored escaped LIKE form keeps the same single row")

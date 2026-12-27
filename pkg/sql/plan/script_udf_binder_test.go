@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
@@ -42,8 +40,7 @@ func TestScriptUdfBuiltinsAreNotCallableFromSQL(t *testing.T) {
 		require.ErrorContains(t, err, "not supported", sql)
 	}
 	// The guard is by name; an ordinary built-in still binds.
-	_, err := runOneStmt(mock, t, `select jq('{"a":1}', '.a')`)
-	require.NoError(t, err)
+	mustPlan(t, mock, `select jq('{"a":1}', '.a')`)
 }
 
 // A script call binds as a routine call: the arguments are the call's, the
@@ -100,9 +97,7 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 	require.Positive(t, ctx.resolved["sv"])
 
 	// The bound ADD PARTITION adds is a new definition: no UDF in it.
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"alter table pt add partition (partition p1 values less than (sv(20)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "alter table pt add partition (partition p1 values less than (sv(20)))")
 	defer stmt.Free()
 	clause := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause)
 	_, err = constructAddedPartitionDefs(ctx, tableDef, clause)
@@ -113,10 +108,8 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 	replay := &multiValueMockCompilerContext{MockCompilerContext: newTestCompiler(t, true), t: t,
 		resolved: make(map[string]int)}
 	replay.SetContext(WithPersistedDDLReplay(replay.GetContext(), tableDef, tableDef))
-	create, err := parsers.ParseOne(context.Background(), dialect.MYSQL, hashed, 1)
-	require.NoError(t, err)
+	create := mustParseStmt(t, context.Background(), hashed)
 	defer create.Free()
-	_, err = BuildPlan(replay, create, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, replay, create)
 	require.Positive(t, replay.resolved["sv"])
 }

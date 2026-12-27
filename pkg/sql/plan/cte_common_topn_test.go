@@ -101,8 +101,7 @@ func TestCTECommonConsumerTopNHoisted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			query := logicPlan.GetQuery()
 			require.Equal(t, tc.refs, countReachableNodeType(query, planpb.Node_SINK_SCAN))
 
@@ -124,10 +123,9 @@ func TestCTECommonConsumerTopNHoisted(t *testing.T) {
 
 func TestCTECommonConsumerTopNHoistedOrderContract(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicPlan, err := runOneStmt(mock, t, cteCommonTopNProducer+`select sum(m) from (
+	logicPlan := mustPlan(t, mock, cteCommonTopNProducer+`select sum(m) from (
 		(select m from c order by m desc, l_suppkey limit 5) union all
 		(select m from c order by m desc, l_suppkey limit 5)) u`)
-	require.NoError(t, err)
 	sort := cteProducerTopN(t, logicPlan.GetQuery())
 	require.NotNil(t, sort)
 	limit, _ := getLiteralUint64(sort.Limit)
@@ -197,8 +195,7 @@ func TestCTECommonConsumerTopNNotHoisted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			query := logicPlan.GetQuery()
 			require.Equal(t, tc.refs, countReachableNodeType(query, planpb.Node_SINK_SCAN),
 				"the CTE must still be reused so that the hoist gate is exercised")
@@ -230,8 +227,7 @@ func TestCTECommonConsumerTopNReaderProjection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			query := logicPlan.GetQuery()
 			require.Equal(t, 2, countReachableNodeType(query, planpb.Node_SINK_SCAN),
 				"the CTE must still be reused so that the hoist gate is exercised")
@@ -264,10 +260,9 @@ func TestCTECommonConsumerTopNProjectionIsTotal(t *testing.T) {
 
 func TestCTECommonConsumerTopNSQLCalcFoundRows(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicPlan, err := runOneStmt(mock, t, cteCommonTopNProducer+`select sql_calc_found_rows sum(m) from (
+	logicPlan := mustPlan(t, mock, cteCommonTopNProducer+`select sql_calc_found_rows sum(m) from (
 		(select l_suppkey, m from c order by m+0, l_suppkey limit 8) union all
 		(select l_suppkey, m from c order by m+0, l_suppkey limit 8)) u`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.Equal(t, 2, countReachableNodeType(query, planpb.Node_SINK_SCAN))
 	require.Nil(t, cteProducerTopN(t, query))
@@ -456,8 +451,7 @@ func TestCTECommonConsumerTopNProducerPublishesColumns(t *testing.T) {
 	}
 	plan := func(sql string) *planpb.Query {
 		mock := newTestOptimizer(t)
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sql)
 		return logicPlan.GetQuery()
 	}
 

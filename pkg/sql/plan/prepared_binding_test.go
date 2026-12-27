@@ -149,9 +149,7 @@ func TestPreparedDecimalComparisonPruning(t *testing.T) {
 					defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 					require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
 					proc.SetPrepareParams(params)
-					stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-						"select c from decimal_filters where "+tc.predicate, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, context.Background(), "select c from decimal_filters where "+tc.predicate)
 					defer stmt.Free()
 					bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.binding.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true, EnableNumericPrefix: tc.binding == types.T_text}})
 					require.NoError(t, err)
@@ -297,9 +295,7 @@ func TestPreparedDecimalIntegerConsumerPruning(t *testing.T) {
 					require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
 				}
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-					"select c from decimal_consumer_filters where "+tc.predicate, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select c from decimal_consumer_filters where "+tc.predicate)
 				t.Cleanup(stmt.Free)
 				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 				require.NoError(t, err)
@@ -576,9 +572,7 @@ func TestPreparedNumericPredicateFiltering(t *testing.T) {
 				require.Equal(t, 2, refs[[2]int32{0, 0}], "lowered bounds both reference the key")
 				mock.ctxt.SetContext(originalCtx)
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select c from numeric_filters where "+tc.predicate, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select c from numeric_filters where "+tc.predicate)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 			require.NoError(t, err)
@@ -649,9 +643,7 @@ func TestPreparedDatetimeRangePruning(t *testing.T) {
 			ctx.tables[table.Name] = table
 			ctx.objects[table.Name] = &ObjectRef{ObjName: table.Name, Obj: int64(table.TblId)}
 			proc := ctx.GetProcess()
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select sum(c) from dt_ranges where "+tc.bounds+" and b = ?", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select sum(c) from dt_ranges where "+tc.bounds+" and b = ?")
 			defer stmt.Free()
 
 			sink := &loadAssignmentWarningSink{}
@@ -711,9 +703,8 @@ func TestPreparedTemporalDecimalSpecialization(t *testing.T) {
 			proc.WarningSink = sink
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, fmt.Sprintf(
-				"select 1 where date_sub(time '00:00:00', interval cast(? as decimal(%d,1)) hour) is null", width), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), fmt.Sprintf(
+				"select 1 where date_sub(time '00:00:00', interval cast(? as decimal(%d,1)) hour) is null", width))
 			defer stmt.Free()
 			overflow := "1" + strings.Repeat("0", width-1)
 			for _, value := range []string{"900", overflow, "0", "900"} {
@@ -800,8 +791,7 @@ func TestPreparedTemporalDecimalProbeControls(t *testing.T) {
 				require.NoError(t, err)
 				var decoded planpb.Expr
 				require.NoError(t, decoded.Unmarshal(encoded))
-				executor, err := colexec.NewExpressionExecutor(proc, &decoded)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, &decoded)
 				defer executor.Free()
 				input := batch.NewWithSize(0)
 				defer input.Clean(proc.Mp())
@@ -841,8 +831,7 @@ func TestPreparedDomainlessNullUsesConcreteRelationalColumns(t *testing.T) {
 					ParamValue{IsBinaryProtocol: binary},
 				}
 				mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), bindings, values))
-				p, err := runOneStmt(mock, t, query)
-				require.NoError(t, err)
+				p := mustPlan(t, mock, query)
 				for _, node := range p.GetQuery().Nodes {
 					for _, expr := range append(append([]*Expr(nil), node.ProjectList...), node.GroupBy...) {
 						require.NotEqual(t, int32(types.T_any), expr.Typ.Id, "materialized column or group key")
@@ -870,8 +859,7 @@ func TestPreparedSQLPresentationKeepsDerivedNumericConsumer(t *testing.T) {
 			ParamValue{Value: "10", IsBinaryProtocol: binary},
 		})
 		mock.ctxt.SetContext(ctx)
-		p, err := runOneStmt(mock, t, query)
-		require.NoError(t, err)
+		p := mustPlan(t, mock, query)
 		root := p.GetQuery().Nodes[p.GetQuery().Steps[0]]
 		require.Equal(t, int32(types.T_decimal128), root.ProjectList[0].Typ.Id)
 		require.Equal(t, int32(types.T_decimal128), root.ProjectList[1].Typ.Id)
@@ -910,8 +898,7 @@ func TestPreparedSQLPresentationKeepsDependentProgramTypes(t *testing.T) {
 					require.NoError(t, vector.AppendBytes(params, []byte(fmt.Sprint(tc.value)), tc.value == nil, proc.Mp()))
 				}
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, query, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), query)
 				defer stmt.Free()
 				value := ParamValue{Value: tc.value, IsBinaryProtocol: binary}
 				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.typ}, {Position: 1, Type: tc.typ}}, []any{value, value})
@@ -965,8 +952,7 @@ func TestPreparedBindingBeforeKeyLowering(t *testing.T) {
 				{Position: 1, Type: tc.source.ToType()},
 				{Position: 2, Type: types.T_int32.ToType()},
 			}))
-			p, err := runOneStmt(mock, t, "select c from binding_keys where a=? and "+tc.predicate)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select c from binding_keys where a=? and "+tc.predicate)
 			fullKey := false
 			positions := make(map[int32]bool)
 			require.NoError(t, planpb.VisitExpressionsInOwner(p, func(root *Expr) error {
@@ -1006,8 +992,7 @@ func TestPreparedSourceBindingKeepsCurrentValuesAndOrdinals(t *testing.T) {
 		{Position: 0, Type: types.T_int64.ToType()},
 		{Position: 1, Type: types.T_float64.ToType()},
 	}))
-	p, err := runOneStmt(mock, t, "select ?=cast('02' as char), ?>2147483647, abs(?)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select ?=cast('02' as char), ?>2147483647, abs(?)")
 	query := p.GetQuery()
 	project := query.Nodes[query.Steps[0]].ProjectList
 	require.Len(t, project, 3)
@@ -1062,8 +1047,7 @@ func TestPreparedTextSourceRemainsText(t *testing.T) {
 		{Position: 0, Type: types.T_text.ToType()},
 		{Position: 1, Type: types.T_text.ToType()},
 	}))
-	p, err := runOneStmt(mock, t, "select ?, ?=cast(2 as int)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select ?, ?=cast(2 as int)")
 	proc := testutil.NewProcess(t)
 	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -1164,8 +1148,7 @@ func TestPreparedSourceBindingPreservesComparisonContracts(t *testing.T) {
 			mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{
 				{Position: 0, Type: tc.source.ToType()},
 			}))
-			p, err := runOneStmt(mock, t, "select c from binding_contract where c=?")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select c from binding_contract where c=?")
 			comparison := findPlanFunctionExpr(p, "=")
 			require.NotNil(t, comparison)
 			args := comparison.GetF().Args
@@ -1202,8 +1185,7 @@ func TestPreparedSourceBindingPreservesUpdateDomains(t *testing.T) {
 		{Position: 1, Type: types.T_int32.ToType()},
 		{Position: 2, Type: types.T_int32.ToType()},
 	}))
-	p, err := runOneStmt(mock, t, "update partsupp set ps_supplycost=? where ps_partkey=? and ps_suppkey=?")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "update partsupp set ps_supplycost=? where ps_partkey=? and ps_suppkey=?")
 	writeCast := false
 	require.NoError(t, planpb.VisitExpressionsInOwner(p, func(root *Expr) error {
 		return planpb.VisitExprTree(root, func(e *Expr) error {
@@ -1263,8 +1245,7 @@ func TestPreparedDMLIntegerKeyDomains(t *testing.T) {
 				t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 				require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, statement+tc.predicate, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), statement+tc.predicate)
 				defer stmt.Free()
 				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
 				require.NoError(t, err)
@@ -1513,8 +1494,7 @@ func TestPreparedSourceBindingConfigurationConsumers(t *testing.T) {
 				{Position: 0, Type: tc.typ}, {Position: 1, Type: tc.typ}, {Position: 2, Type: stepType},
 			}, tc.values)
 			mock.ctxt.SetContext(ctx)
-			p, err := runOneStmt(mock, t, "select result from generate_series(?,?,?) g")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select result from generate_series(?,?,?) g")
 			found := false
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_FUNCTION_SCAN {
@@ -1548,8 +1528,7 @@ func TestPreparedSourceBindingDiagnosticProofIsLocal(t *testing.T) {
 		safe  bool
 	}{{"00:00:01", true}, {"900:00:00", false}, {"00:00:02", true}} {
 		require.NoError(t, vector.SetStringAt(params, 0, tc.value, proc.Mp()))
-		p, err := runOneStmt(mock, t, "select count(*) from select_test.bind_select a join select_test.bind_select b on a.a=b.a and a.a=hour(time(?)) where a.a=?")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "select count(*) from select_test.bind_select a join select_test.bind_select b on a.a=b.a and a.a=hour(time(?)) where a.a=?")
 		filters := 0
 		for _, node := range p.GetQuery().Nodes {
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -1630,8 +1609,7 @@ func TestPreparedSourceBindingJSONComparisonExecution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{{Position: 0, Type: tc.typ}}))
-			p, err := runOneStmt(mock, t, "select cast('"+tc.json+"' as json)=?")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select cast('"+tc.json+"' as json)=?")
 			proc := mock.ctxt.GetProcess()
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -1732,8 +1710,7 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 			if tc.null {
 				value.Value = nil
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select "+tc.sql)
 			defer stmt.Free()
 			previous := mock.ctxt.GetContext()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.source, NumericType: tc.numeric, BitCountType: tc.latch}}, []any{value})
@@ -1781,8 +1758,7 @@ func TestPreparedBinarySourceKeepsDeclaredWidth(t *testing.T) {
 		t.Run(sql, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			sourceType := types.NewWithCharset(types.T_varbinary, 512, 0, types.CharsetBinary)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: sourceType}}, []any{ParamValue{Value: "你好", SourceType: sourceType, HasSourceType: true}})
 			require.NoError(t, err)
@@ -1850,8 +1826,7 @@ func TestPreparedExecutionRegexpDomainModes(t *testing.T) {
 			if tc.null {
 				value.Value = nil
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: source}}, []any{value})
 			if tc.fails {
@@ -1897,9 +1872,7 @@ func TestPreparedExplicitIntegerCastFilters(t *testing.T) {
 			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			proc := mock.ctxt.GetProcess()
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select id from index_hint_t use index() where "+predicate, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select id from index_hint_t use index() where "+predicate)
 			t.Cleanup(stmt.Free)
 			count := strings.Count(predicate, "?")
 			bindings := make([]PreparedSourceBinding, count)
@@ -1992,12 +1965,10 @@ func TestPreparedIntegerComparisonProofDiagnostics(t *testing.T) {
 			state := preparedBindingState(ctx)
 			state.selectStatement = true
 			mock.ctxt.SetContext(ctx)
-			p, err := runOneStmt(mock, t, "select "+tc.expression)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select "+tc.expression)
 			peer := p.GetQuery().Nodes[p.GetQuery().Steps[0]].ProjectList[0]
 			column := &Expr{Typ: makeSimplePlan2Type(types.T_int64), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}}
-			original, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{column, peer})
-			require.NoError(t, err)
+			original := mustBindFunction(t, ctx, "=", []*Expr{column, peer})
 			state.valueDependent = false
 			builder := NewQueryBuilder(planpb.Query_SELECT, &mock.ctxt, false, false)
 			rewritten, err := builder.rewritePreparedIntegerComparison(nil, original)
@@ -2057,8 +2028,7 @@ func TestPreparedSingletonJoinIntegerComparison(t *testing.T) {
 			if query == "" {
 				query = "select k.c from numeric_join k join (select ? as v) x on k.c=" + tc.peer
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, query, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), query)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: types.T_varchar.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
 			require.NoError(t, err)
@@ -2211,9 +2181,7 @@ func TestPreparedLowPrecisionFloatMarkerNarrowing(t *testing.T) {
 				values[i] = value
 			}
 			proc.SetPrepareParams(params)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select id from vecblock_t where "+tc.predicate, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select id from vecblock_t where "+tc.predicate)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 			require.NoError(t, err)
@@ -2245,8 +2213,7 @@ func TestPreparedWideIntegerComparisonKeepsColumn(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d", predicate, value), func(t *testing.T) {
 				mock := newTestOptimizer(t)
 				proc := mock.ctxt.GetProcess()
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select id from single_idx_t where "+predicate, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select id from single_idx_t where "+predicate)
 				defer stmt.Free()
 				count := tree.ParameterCount(stmt)
 				params := vector.NewVec(types.T_text.ToType(), proc.Mp())

@@ -35,8 +35,7 @@ import (
 func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 	ctx := context.Background()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	col := func(pos int32) *planpb.Expr {
@@ -177,11 +176,9 @@ func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
 		{wide, "point BIGINT bounds", widePredicate(0), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(tc.ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, tc.ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate)
 			defer stmt.Free()
-			p, err := BuildPlan(tc.ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, tc.ctx, stmt)
 			var scan *planpb.Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -243,8 +240,7 @@ func TestOpenRangeBlockCoverageAtRoundedDomain(t *testing.T) {
 func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 	ctx := context.Background()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	column := func(pos int32) *planpb.Expr {
@@ -411,11 +407,9 @@ func TestPlanNonPrimaryInBlockFilters(t *testing.T) {
 				TableCnt: 60000, BlockNumber: 9,
 				ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{"n_name": {Overlap: 1}, "n_regionkey": {Overlap: 1}},
 			}}
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			scans, inFilters := 0, 0
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_TABLE_SCAN {

@@ -43,8 +43,7 @@ func TestGroupedCountHavingFilter(t *testing.T) {
 		t.Run(tc.having, func(t *testing.T) {
 			opt := newTestOptimizer(t)
 			const query = "select n_regionkey, count(*) from nation group by n_regionkey"
-			q, err := runOneStmt(opt, t, query+" having "+tc.having)
-			require.NoError(t, err)
+			q := mustPlan(t, opt, query+" having "+tc.having)
 			var grouped, havingFilter bool
 			visitGroupedCountPlan(q.GetQuery(), func(node *plan.Node) {
 				if node.NodeType == plan.Node_AGG && len(node.GroupBy) != 0 {
@@ -58,8 +57,7 @@ func TestGroupedCountHavingFilter(t *testing.T) {
 			require.True(t, grouped)
 			require.Equal(t, tc.keep, havingFilter)
 			if !tc.keep {
-				control, err := runOneStmt(opt, t, query)
-				require.NoError(t, err)
+				control := mustPlan(t, opt, query)
 				for i, column := range GetResultColumnsFromPlan(q) {
 					want := GetResultColumnsFromPlan(control)[i]
 					require.Equal(t, want.Name, column.Name)
@@ -94,8 +92,7 @@ func TestCollapseBoundedDerivedCount(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opt := newTestOptimizer(t)
-			q, err := runOneStmt(opt, t, "select "+tc.consumer+" as total from ("+tc.derived+") q")
-			require.NoError(t, err)
+			q := mustPlan(t, opt, "select "+tc.consumer+" as total from ("+tc.derived+") q")
 			var grouped, scalarCount bool
 			visitGroupedCountPlan(q.GetQuery(), func(node *plan.Node) {
 				if node.NodeType != plan.Node_AGG {
@@ -114,8 +111,7 @@ func TestCollapseBoundedDerivedCount(t *testing.T) {
 			require.Equal(t, tc.grouped, grouped)
 			if !tc.grouped {
 				require.True(t, scalarCount)
-				control, err := runOneStmt(opt, t, "select count(*) as total from orders where o_orderkey between 1 and 8192")
-				require.NoError(t, err)
+				control := mustPlan(t, opt, "select count(*) as total from orders where o_orderkey between 1 and 8192")
 				got, want := GetResultColumnsFromPlan(q)[0], GetResultColumnsFromPlan(control)[0]
 				require.Equal(t, want.Name, got.Name)
 				require.Equal(t, want.Typ, got.Typ)

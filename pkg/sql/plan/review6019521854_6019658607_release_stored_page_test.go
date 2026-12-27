@@ -53,8 +53,7 @@ func TestReleaseStoredPageGeneration(t *testing.T) {
 			}
 			compiler.objects["v_page"] = &ObjectRef{SchemaName: "db", ObjName: "v_page", Obj: int64(701)}
 			optimizer := &MockOptimizer{ctxt: *compiler}
-			logicPlan, err := runOneStmt(optimizer, t, fmt.Sprintf("select a from v_page order by a"))
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, optimizer, fmt.Sprintf("select a from v_page order by a"))
 			t.Logf("nodes: %s", logicPlan.GetQuery().String())
 			var stage *planpb.Node
 			for _, node := range logicPlan.GetQuery().Nodes {

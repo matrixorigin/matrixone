@@ -36,8 +36,7 @@ func TestTemporalIntegerCastWrapperPolicy(t *testing.T) {
 	condition := &Expr{Typ: makeSimplePlan2Type(types.T_bool), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 2}}}
 	for _, name := range []string{"if", "case"} {
 		t.Run(name, func(t *testing.T) {
-			source, err := BindFuncExprImplByPlanExpr(ctx, name, []*Expr{condition, column, cast})
-			require.NoError(t, err)
+			source := mustBindFunction(t, ctx, name, []*Expr{condition, column, cast})
 			converted, err := appendExplicitCastBeforeExpr(ctx, source, makePlan2Type(&target))
 			require.NoError(t, err)
 			require.Equal(t, source.GetF().Func.ObjName, converted.GetF().Func.ObjName)
@@ -50,8 +49,7 @@ func TestTemporalIntegerCastWrapperPolicy(t *testing.T) {
 		})
 	}
 	for _, name := range []string{"coalesce", "least", "greatest"} {
-		source, err := BindFuncExprImplByPlanExpr(ctx, name, []*Expr{column, cast})
-		require.NoError(t, err)
+		source := mustBindFunction(t, ctx, name, []*Expr{column, cast})
 		converted, err := appendExplicitCastBeforeExpr(ctx, source, makePlan2Type(&target))
 		require.NoError(t, err)
 		_, id := function.DecodeOverloadID(converted.GetF().Func.Obj)
@@ -64,12 +62,9 @@ func TestTemporalIntegerCastGuardedLiftProof(t *testing.T) {
 	temporal := types.T_datetime.ToTypeWithScale(6)
 	target := types.T_int64.ToType()
 	column := &Expr{Typ: makePlan2Type(&temporal), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1}}}
-	random, err := BindFuncExprImplByPlanExpr(ctx, "rand", nil)
-	require.NoError(t, err)
-	condition, err := BindFuncExprImplByPlanExpr(ctx, "<", []*Expr{random, makePlan2Float64ConstExprWithType(0.5)})
-	require.NoError(t, err)
-	unstable, err := BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{condition, column, column})
-	require.NoError(t, err)
+	random := mustBindFunction(t, ctx, "rand", nil)
+	condition := mustBindFunction(t, ctx, "<", []*Expr{random, makePlan2Float64ConstExprWithType(0.5)})
+	unstable := mustBindFunction(t, ctx, "if", []*Expr{condition, column, column})
 	for _, tc := range []struct {
 		name   string
 		source *Expr
@@ -123,8 +118,7 @@ func TestTemporalIntegerCastDecorrelationExits(t *testing.T) {
 			ctx := opt.CurrentContext().(*MockCompilerContext)
 			col := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 			col.Typ.Id, col.Typ.Scale = int32(types.T_datetime), 6
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, opt, tc.sql)
 			found := false
 			require.NoError(t, planpb.WalkQueryNodes(p.GetQuery(), func(_ int32, n *planpb.Node) error {
 				return planpb.VisitExpressionsInOwner(n, func(e *Expr) error {
@@ -154,8 +148,7 @@ func TestTemporalIntegerCastMaterializedCorrelation(t *testing.T) {
 	ctx := opt.CurrentContext().(*MockCompilerContext)
 	col := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 	col.Typ.Id, col.Typ.Scale = int32(types.T_datetime), 6
-	p, err := runOneStmt(opt, t, "select cast((select distinct cast(l_shipdate as datetime(6))) as signed) from lineitem")
-	require.NoError(t, err)
+	p := mustPlan(t, opt, "select cast((select distinct cast(l_shipdate as datetime(6))) as signed) from lineitem")
 	require.NotNil(t, p.GetQuery().Correlation, "the final integer projection must not be lost during lifting")
 	require.NoError(t, p.GetQuery().ValidateCorrelation())
 	for _, program := range p.GetQuery().Correlation.Programs {
@@ -186,8 +179,7 @@ func TestTemporalIntegerCastAliasPreservesScalarOutput(t *testing.T) {
 			col := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 			col.Typ.Id, col.Typ.Scale = int32(types.T_datetime), 6
 			ctx.SetSqlModeOverride("")
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, opt, tc.sql)
 			q := p.GetQuery()
 			result := q.Nodes[q.Steps[0]].ProjectList[0]
 			require.Equal(t, int32(types.T_datetime), result.Typ.Id, "sort/filter consumers must not rewrite a published scalar producer")
@@ -201,8 +193,7 @@ func TestTemporalIntegerCastAliasPreservesScalarOutput(t *testing.T) {
 
 func TestTemporalIntegerCastScalarProjectionPolicy(t *testing.T) {
 	opt := newTestOptimizer(t)
-	p, err := runOneStmt(opt, t, "select cast((select cast('2024-02-29 23:59:59.500000' as datetime(6))) as signed)")
-	require.NoError(t, err)
+	p := mustPlan(t, opt, "select cast((select cast('2024-02-29 23:59:59.500000' as datetime(6))) as signed)")
 	found := false
 	var visit func(*Expr)
 	visit = func(expr *Expr) {
@@ -308,8 +299,7 @@ func TestTypedDateExplicitCastRetainsProtocolAndNullabilityAfterSerialization(t 
 			source := ctx.tables["lineitem"].Cols[ctx.tables["lineitem"].Name2ColIndex["l_shipdate"]]
 			source.Typ.Id = int32(sourceType)
 			source.Typ.NotNullable = true
-			p, err := runOneStmt(opt, t, "select cast(l_shipdate as date) from lineitem")
-			require.NoError(t, err)
+			p := mustPlan(t, opt, "select cast(l_shipdate as date) from lineitem")
 			expr := findPlanFunctionExpr(p, "cast")
 			require.NotNil(t, expr)
 			_, overload := function.DecodeOverloadID(expr.GetF().Func.Obj)
@@ -357,8 +347,7 @@ func TestHexExplicitRealCastUsesTruncatingOverload(t *testing.T) {
 			explicit, err := appendExplicitCastBeforeExpr(
 				ctx, tc.source, makePlan2TypeValue(&tc.target))
 			require.NoError(t, err)
-			hexExpr, err := BindFuncExprImplByPlanExpr(ctx, "hex", []*Expr{explicit})
-			require.NoError(t, err)
+			hexExpr := mustBindFunction(t, ctx, "hex", []*Expr{explicit})
 			_, overloadID := function.DecodeOverloadID(hexExpr.GetF().GetFunc().GetObj())
 			require.Equal(t, int32(2), overloadID)
 			conversion := hexExpr.GetF().Args[0]
@@ -370,9 +359,7 @@ func TestHexExplicitRealCastUsesTruncatingOverload(t *testing.T) {
 		})
 	}
 
-	ordinary, err := BindFuncExprImplByPlanExpr(
-		ctx, "hex", []*Expr{MakePlan2Float64ConstExprWithType(15.5)})
-	require.NoError(t, err)
+	ordinary := mustBindFunction(t, ctx, "hex", []*Expr{MakePlan2Float64ConstExprWithType(15.5)})
 	_, overloadID := function.DecodeOverloadID(ordinary.GetF().GetFunc().GetObj())
 	require.Equal(t, int32(2), overloadID)
 	_, conversionID := function.DecodeOverloadID(ordinary.GetF().Args[0].GetF().Func.Obj)
@@ -398,8 +385,7 @@ func TestCharComparisonUsesDedicatedCastOverload(t *testing.T) {
 			leftType := types.New(types.T_char, 8, 0)
 			left.Typ = makePlan2Type(&leftType)
 			args := []*Expr{left, makePlan2StringConstExprWithType("MO")}
-			comparison, err := BindFuncExprImplByPlanExpr(ctx, test.name, args)
-			require.NoError(t, err)
+			comparison := mustBindFunction(t, ctx, test.name, args)
 			leftCast := comparison.GetF().GetArgs()[0].GetF()
 			require.NotNil(t, leftCast)
 			require.Equal(t, "cast", leftCast.GetFunc().GetObjName())
@@ -418,11 +404,9 @@ func TestPromotedCharComparisonUsesDedicatedCastOverload(t *testing.T) {
 	varcharValue := makePlan2StringConstExprWithType("MO")
 	varcharValue.Typ = makePlan2Type(&varcharType)
 
-	promoted, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*Expr{charValue, varcharValue})
-	require.NoError(t, err)
+	promoted := mustBindFunction(t, ctx, "coalesce", []*Expr{charValue, varcharValue})
 	require.True(t, hasPadSpaceStringProvenance(promoted), promoted.String())
-	comparison, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{promoted, makePlan2StringConstExprWithType("MO")})
-	require.NoError(t, err)
+	comparison := mustBindFunction(t, ctx, "=", []*Expr{promoted, makePlan2StringConstExprWithType("MO")})
 
 	leftCast := comparison.GetF().GetArgs()[0].GetF()
 	require.NotNil(t, leftCast)
@@ -448,13 +432,11 @@ func TestValueSelectingPromotedCharComparisonUsesDedicatedCastOverload(t *testin
 			charValue.Typ = makePlan2Type(&charType)
 			varcharValue := makePlan2StringConstExprWithType("MO")
 			varcharValue.Typ = makePlan2Type(&varcharType)
-			promoted, err := BindFuncExprImplByPlanExpr(ctx, tc.fn, []*Expr{
+			promoted := mustBindFunction(t, ctx, tc.fn, []*Expr{
 				makePlan2BoolConstExprWithType(true), charValue, varcharValue,
 			})
-			require.NoError(t, err)
 			require.True(t, hasPadSpaceStringProvenance(promoted), promoted.String())
-			comparison, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{promoted, makePlan2StringConstExprWithType("MO")})
-			require.NoError(t, err)
+			comparison := mustBindFunction(t, ctx, "=", []*Expr{promoted, makePlan2StringConstExprWithType("MO")})
 
 			leftCast := comparison.GetF().GetArgs()[0].GetF()
 			require.NotNil(t, leftCast)

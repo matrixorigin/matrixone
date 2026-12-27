@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,9 +38,8 @@ func TestExplicitTemporalCastPredicateReachesScan(t *testing.T) {
 			ctx := newTestCompiler(t, true)
 			sink := &floatCastWarningSink{}
 			ctx.GetProcess().WarningSink = sink
-			stmt, err := mysql.ParseOne(ctx.GetContext(), `select count(*) from tpch.lineitem l
-				join tpch.orders o on l.l_orderkey = o.o_orderkey where l.l_shipdate <= `+tc.constant, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), `select count(*) from tpch.lineitem l
+				join tpch.orders o on l.l_orderkey = o.o_orderkey where l.l_shipdate <= `+tc.constant)
 			defer stmt.Free()
 			p, err := BuildPlan(ctx, stmt, tc.prepare, nil)
 			require.NoError(t, err)

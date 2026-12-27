@@ -74,8 +74,7 @@ func TestRegularIndexDMLRejectsStalePrefixMetadata(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name+"/valid", func(t *testing.T) {
-			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			mustPlanSQL(t, test.sql)
 		})
 
 		t.Run(test.name+"/stale", func(t *testing.T) {

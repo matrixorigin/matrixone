@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
@@ -83,11 +81,9 @@ func buildUnsignedDecimalNullInsertPlan(t *testing.T, sql string) *plan.Plan {
 	ctx := NewMockCompilerContext(true, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 	newUnsignedDecimalMockTable(ctx)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 	return built
 }
 
@@ -153,8 +149,7 @@ func TestUnsignedDecimalValuesNullAssignment(t *testing.T) {
 			// allocation from the planned type must succeed.
 			proc := testutil.NewPlanProcess(t)
 			withUnsignedDecimalAuthoringFloor(t, proc)
-			executor, err := colexec.NewExpressionExecutor(proc, admission)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, admission)
 			executor.Free()
 		}
 		return admissions

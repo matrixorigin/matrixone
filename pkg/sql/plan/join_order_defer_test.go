@@ -94,8 +94,7 @@ func planLikesWithMessages(t *testing.T, sql string, messageRows float64) *plan.
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	logicPlan, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmts[0])
 	return logicPlan.GetQuery()
 }
 

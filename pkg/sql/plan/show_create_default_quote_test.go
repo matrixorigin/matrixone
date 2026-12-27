@@ -111,8 +111,7 @@ func TestAlterCopyDefaultUsesInternalParserMode(t *testing.T) {
 				require.NoError(t, err)
 				alter := built.GetDdl().GetAlterTable()
 				// Match the ordinary-mode parser used by the internal SQL executor.
-				replay, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
-				require.NoError(t, err, alter.CreateTmpTableSql)
+				replay := mustParseStmt(t, t.Context(), alter.CreateTmpTableSql)
 				rebuilt, err := BuildPlan(&mock.ctxt, replay, false, nil)
 				replay.Free()
 				require.NoError(t, err)

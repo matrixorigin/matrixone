@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,8 +118,7 @@ func TestIvfPreFulltextMembershipSearchesOnce(t *testing.T) {
 
 func buildIvfFulltextMembershipTestPlan(t *testing.T, ctx CompilerContext, sql string, prepare bool) *planpb.Query {
 	t.Helper()
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	p, err := BuildPlan(ctx, stmt, prepare, nil)
 	require.NoError(t, err)
@@ -161,12 +159,10 @@ func TestIvfMembershipMatchRemovalKeepsBindingsAndFallbackFilters(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			builder, ctx, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
 			tag := scan.BindingTags[0]
-			match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "fulltext_match", []*planpb.Expr{
+			match := mustBindFunction(t, builder.GetContext(), "fulltext_match", []*planpb.Expr{
 				makePlan2StringConstExprWithType("needle", false), makePlan2Int64ConstExprWithType(0), ftjColExpr(scan.TableDef, tag, 4),
 			})
-			require.NoError(t, err)
-			repeated, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*planpb.Expr{match, DeepCopyExpr(match)})
-			require.NoError(t, err)
+			repeated := mustBindFunction(t, builder.GetContext(), "and", []*planpb.Expr{match, DeepCopyExpr(match)})
 			scalar := makeIvfIncludeModeIsNotNullFilter(scan, 4)
 			scan.FilterList = []*planpb.Expr{repeated, scalar}
 			original := DeepCopyExprList(scan.FilterList)
@@ -177,7 +173,7 @@ func TestIvfMembershipMatchRemovalKeepsBindingsAndFallbackFilters(t *testing.T) 
 				vctx.hasMembership = true
 				vctx.membershipNodeID = scanID // not a supported SEMI: rewrite must decline
 			}
-			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, vctx, index, refs, make(map[[2]int32]*planpb.Expr))
+			_, err := builder.applyIndicesForSortUsingIvfflat(scanID, vctx, index, refs, make(map[[2]int32]*planpb.Expr))
 			require.NoError(t, err)
 			if decline {
 				require.Equal(t, original, scan.FilterList)
@@ -205,10 +201,9 @@ func TestIvfMembershipMatchRemovalKeepsBindingsAndFallbackFilters(t *testing.T) 
 
 func TestIvfMembershipMatchRemovalRetainsAncestorScoreConsumer(t *testing.T) {
 	builder, ctx, scan, scanID, _ := newIvfIncludeModeTestBuilder(t)
-	match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "fulltext_match", []*planpb.Expr{
+	match := mustBindFunction(t, builder.GetContext(), "fulltext_match", []*planpb.Expr{
 		makePlan2StringConstExprWithType("needle", false), makePlan2Int64ConstExprWithType(0), ftjColExpr(scan.TableDef, scan.BindingTags[0], 4),
 	})
-	require.NoError(t, err)
 	scan.FilterList = []*planpb.Expr{match}
 	retained, removed := builder.ivfMembershipRowFetchFilters(scan)
 	require.Empty(t, removed, "a detached scan cannot prove absence of external consumers")

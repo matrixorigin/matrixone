@@ -145,8 +145,7 @@ func TestForeignTvfRegistration(t *testing.T) {
 	varcharArg := []types.Type{types.T_varchar.ToType()}
 
 	for _, name := range []string{"esql_tvf_disconnect", "sql_tvf_disconnect"} {
-		get, err := GetFunctionByName(ctx, name, varcharArg)
-		require.NoError(t, err, name)
+		get := mustResolveFunction(t, ctx, name, varcharArg)
 		require.Equal(t, types.T_bool, get.GetReturnType().Oid, name)
 		in := testutil.NewVector(1, types.T_varchar.ToType(), proc.Mp(), false, []string{"sql:nosuch"})
 		out, err := RunFunctionDirectly(proc, get.GetEncodedOverloadID(), []*vector.Vector{in}, 1)

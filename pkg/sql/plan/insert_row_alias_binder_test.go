@@ -179,11 +179,9 @@ func TestInsertRowAliasNestedCandidateCorrelationIsRejected(t *testing.T) {
 }
 
 func TestLegacyOndupIgnoresLocalAliasMatchingTarget(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
-			"on duplicate key update loc = (select dept.ename from constraint_test.emp as dept "+
-			"where dept.deptno = (select 1))")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
+		"on duplicate key update loc = (select dept.ename from constraint_test.emp as dept "+
+		"where dept.deptno = (select 1))")
 	require.NotNil(t, logicPlan)
 }
 
@@ -245,11 +243,9 @@ func TestInsertRowAliasNestedBareCandidateCorrelationSingleRowIsRejected(t *test
 }
 
 func TestLegacyOndupNestedBareLocalColumnDoesNotCountAsCandidate(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY'), (1000, 'Marketing', 'LA') "+
-			"on duplicate key update loc = (select (select q.ename from constraint_test.emp as q) "+
-			"from constraint_test.emp as s where s.deptno = empno)")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY'), (1000, 'Marketing', 'LA') "+
+		"on duplicate key update loc = (select (select q.ename from constraint_test.emp as q) "+
+		"from constraint_test.emp as s where s.deptno = empno)")
 	require.NotNil(t, logicPlan)
 }
 
@@ -262,27 +258,21 @@ func TestInsertRowAliasNestedBareTargetCorrelationIsRejected(t *testing.T) {
 }
 
 func TestLegacyOndupNestedBareLocalColumnDoesNotCountAsTarget(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.single_idx_t(id, val) values (1, 10) "+
-			"on duplicate key update val = (select (select q.empno from constraint_test.emp as q) "+
-			"from constraint_test.self_ref as s where s.parent_id = id)")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.single_idx_t(id, val) values (1, 10) "+
+		"on duplicate key update val = (select (select q.empno from constraint_test.emp as q) "+
+		"from constraint_test.self_ref as s where s.parent_id = id)")
 	require.NotNil(t, logicPlan)
 }
 
 func TestInsertRowAliasGeneratedDefaultNoKeyFallbackBuilds(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.fake_pk_no_unique_gen(a, g) values (1, default) as n(x, y) "+
-			"on duplicate key update a = n.x")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen(a, g) values (1, default) as n(x, y) "+
+		"on duplicate key update a = n.x")
 	require.NotNil(t, logicPlan)
 }
 
 func TestInsertRowAliasImplicitGeneratedDefaultNoKeyFallbackBuilds(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n "+
-			"on duplicate key update a = n.a")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n "+
+		"on duplicate key update a = n.a")
 	require.NotNil(t, logicPlan)
 }
 
@@ -291,17 +281,14 @@ func TestInsertRowAliasImplicitGeneratedColumnsRemainInAlias(t *testing.T) {
 		"insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n(x, y) on duplicate key update a = n.x",
 		"insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n on duplicate key update a = n.g",
 	} {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err, sql)
+		logicPlan := mustPlanSQL(t, sql)
 		require.NotNil(t, logicPlan, sql)
 	}
 }
 
 func TestLegacyOndupUncorrelatedScalarSubqueryDoesNotAddTargetLookup(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
-			"on duplicate key update loc = (select max(e.deptno) from constraint_test.emp as e)")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
+		"on duplicate key update loc = (select max(e.deptno) from constraint_test.emp as e)")
 
 	targetScans := 0
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -525,8 +512,7 @@ func TestInsertRowAliasDirectRHSAndLegacyNoKeySubqueryRemainSupported(t *testing
 		"prepare direct_alias from insert into constraint_test.insert_fk_no_key_c(id, pid) values (?, ?) as n on duplicate key update pid = coalesce(n.pid + ?, 0)",
 		"insert into constraint_test.insert_fk_no_key_c(id, pid) values (1, 2) on duplicate key update pid = (select 1)",
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlanSQL(t, sql)
 		require.NotNil(t, p, sql)
 	}
 }
@@ -552,8 +538,7 @@ func TestInsertRowAliasAssignmentTypesBeforeNoKeyFallback(t *testing.T) {
 		}
 		for _, rhs := range []string{"n." + target.column, "null", "default", "?"} {
 			sql := "prepare valid_assignment from " + target.insert + " on duplicate key update " + target.column + "=" + rhs
-			_, err := runOneStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err, sql)
+			mustPlanSQL(t, sql)
 		}
 	}
 }
@@ -578,9 +563,7 @@ func TestInsertIgnoreRowAliasRejectsInvalidNoKeyUpdate(t *testing.T) {
 }
 
 func TestInsertIgnoreRowAliasPlansNoKeyInsert(t *testing.T) {
-	p, err := runOneStmt(newTestOptimizer(t), t,
-		"insert ignore into constraint_test.fake_pk_no_unique_gen(a) values(1) as n(X) on duplicate key update a=n.x+1")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "insert ignore into constraint_test.fake_pk_no_unique_gen(a) values(1) as n(X) on duplicate key update a=n.x+1")
 	query := p.GetQuery()
 	require.NotNil(t, query)
 	sawMultiUpdate := false
@@ -615,9 +598,7 @@ func TestInsertRowAliasExcludesHiddenTargetIdentities(t *testing.T) {
 }
 
 func TestInsertRowAliasAllDefaultExcludesGeneratedSourceSlots(t *testing.T) {
-	p, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.fake_pk_no_unique_gen values () as n(x,y) on duplicate key update a=n.y")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen values () as n(x,y) on duplicate key update a=n.y")
 	sawSource := false
 	for _, node := range p.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_VALUE_SCAN && node.RowsetData != nil {
@@ -676,9 +657,7 @@ func TestInsertRowAliasValuesExcludesHiddenIdentity(t *testing.T) {
 	tableDef.Name2ColIndex[catalog.FakePrimaryKeyColName] = 3
 	rowAlias, err := validateInsertRowAlias(context.Background(), &tree.AliasClause{Alias: "n"}, []string{"id", "a", "b"}, tableDef, "db", "t", 1)
 	require.NoError(t, err)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"insert into t values(1,2,3) as n on duplicate key update a=values(__mo_fake_pk_col)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "insert into t values(1,2,3) as n on duplicate key update a=values(__mo_fake_pk_col)")
 	expr := stmt.(*tree.Insert).OnDuplicateUpdate[0].Expr
 	aliasBinder := NewOndupUpdateBinder(context.Background(), nil, nil, 11, 7, tableDef, "db", "t", 1, rowAlias)
 	_, err = aliasBinder.BindExpr(expr, 0, true)
@@ -710,21 +689,15 @@ func TestLegacyOndupCorrelationSurvivesInvalidSibling(t *testing.T) {
 
 func TestLegacyOndupDatabaseQualifiedLocalScope(t *testing.T) {
 	for _, reference := range []string{"dept.loc", "constraint_test.dept.loc"} {
-		_, err := runOneStmt(newTestOptimizer(t), t,
-			"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat("+reference+",(select 'x')) from constraint_test.dept limit 1)")
-		require.NoError(t, err)
+		mustPlanSQL(t, "insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat("+reference+",(select 'x')) from constraint_test.dept limit 1)")
 	}
 	for _, from := range []string{"", " from constraint_test.emp as dept limit 1"} {
-		_, err := runOneStmt(newTestOptimizer(t), t,
-			"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat(constraint_test.dept.loc,(select 'x'))"+from+")")
-		require.NoError(t, err)
+		mustPlanSQL(t, "insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat(constraint_test.dept.loc,(select 'x'))"+from+")")
 	}
 }
 
 func TestLegacyOndupInvalidQualifiedTargetColumnStillDiscards(t *testing.T) {
-	_, err := runOneStmt(newTestOptimizer(t), t,
-		"insert into constraint_test.fake_pk_no_unique_gen(a) values(1) on duplicate key update a=(select fake_pk_no_unique_gen.missing_column)")
-	require.NoError(t, err)
+	mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen(a) values(1) on duplicate key update a=(select fake_pk_no_unique_gen.missing_column)")
 }
 
 func TestLegacyOndupCanonicalAdmissionScope(t *testing.T) {

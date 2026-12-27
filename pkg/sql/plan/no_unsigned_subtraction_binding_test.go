@@ -65,12 +65,10 @@ func TestUnsignedSubtractionModeBindsAtExpressionBoundary(t *testing.T) {
 				t.Run(mode.name, func(t *testing.T) {
 					ctx := newTestCompiler(t, false)
 					ctx.SetSqlModeOverride(mode.text)
-					stmt, err := mysql.ParseOne(ctx.GetContext(), test.sql, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, ctx.GetContext(), test.sql)
 					defer stmt.Free()
 
-					built, err := BuildPlan(ctx, stmt, false, nil)
-					require.NoError(t, err)
+					built := mustBuildPlan(t, ctx, stmt)
 					projectExpr := firstProjectExpr(built)
 					require.NotNil(t, projectExpr)
 					require.Equal(t, int32(mode.want), projectExpr.Typ.Id)
@@ -92,12 +90,10 @@ func TestUnsignedSubtractionModeBindsExecutionDomain(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
 			ctx.SetSqlModeOverride(test.mode)
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "select cast(0 as unsigned) - 1", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), "select cast(0 as unsigned) - 1")
 			defer stmt.Free()
 
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 			expr := firstProjectExpr(built)
 			require.NotNil(t, expr)
 

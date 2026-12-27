@@ -27,9 +27,7 @@ import (
 )
 
 func TestIssue28579PreparedIntegerDivKeepsPrecision(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare issue28579 from 'select cast(9223372036854775807 as signed) div ?'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare issue28579 from 'select cast(9223372036854775807 as signed) div ?'")
 
 	queryPlan := prepared.GetDcl().GetPrepare().Plan
 	fn := findPlanFunctionExpr(queryPlan, "div")
@@ -69,8 +67,7 @@ func TestIssue28578UnsignedDividendRejectsNegativeQuotient(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, test.sql)
 			queryPlan := prepared.GetDcl().GetPrepare().Plan
 			fn := findPlanFunctionExpr(queryPlan, "div")
 			require.NotNil(t, fn)

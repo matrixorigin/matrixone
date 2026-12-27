@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -283,8 +282,7 @@ func evalRewriteMetadataPredicate(t *testing.T, builder *QueryBuilder, expr *pla
 	}
 	replace(bound)
 	proc := builder.compCtx.GetProcess()
-	executor, err := colexec.NewExpressionExecutor(proc, bound)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, bound)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 	require.NoError(t, err)

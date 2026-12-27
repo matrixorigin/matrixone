@@ -160,12 +160,10 @@ func requireUserVariableCastArgument(t *testing.T, expr *planpb.Expr, op string,
 // date rewrite could see the source text. The operator spelling must bind
 // identically to DATE_ADD.
 func TestUserVariablePlusIntervalBindsLikeDateAdd(t *testing.T) {
-	logicPlan, err := runOneStmt(issue31708Optimizer(t), t, "select @dt + interval 1 day")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, issue31708Optimizer(t), "select @dt + interval 1 day")
 	operatorExpr := requireProjectionFunction(t, logicPlan, "date_add")
 
-	dateAddPlan, err := runOneStmt(issue31708Optimizer(t), t, "select date_add(@dt, interval 1 day)")
-	require.NoError(t, err)
+	dateAddPlan := mustPlan(t, issue31708Optimizer(t), "select date_add(@dt, interval 1 day)")
 	dateAddExpr := requireProjectionFunction(t, dateAddPlan, "date_add")
 	require.Equal(t, dateAddExpr, operatorExpr,
 		"@dt + INTERVAL must bind identically to DATE_ADD(@dt, INTERVAL)")
@@ -178,12 +176,10 @@ func TestUserVariablePlusIntervalBindsLikeDateAdd(t *testing.T) {
 
 // Subtraction and the DATE_SUB spelling must stay interchangeable.
 func TestUserVariableMinusIntervalBindsLikeDateSub(t *testing.T) {
-	logicPlan, err := runOneStmt(issue31708Optimizer(t), t, "select @dt - interval 1 day")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, issue31708Optimizer(t), "select @dt - interval 1 day")
 	operatorExpr := requireProjectionFunction(t, logicPlan, "date_sub")
 
-	dateSubPlan, err := runOneStmt(issue31708Optimizer(t), t, "select date_sub(@dt, interval 1 day)")
-	require.NoError(t, err)
+	dateSubPlan := mustPlan(t, issue31708Optimizer(t), "select date_sub(@dt, interval 1 day)")
 	dateSubExpr := requireProjectionFunction(t, dateSubPlan, "date_sub")
 	require.Equal(t, dateSubExpr, operatorExpr,
 		"@dt - INTERVAL must bind identically to DATE_SUB(@dt, INTERVAL)")
@@ -192,12 +188,10 @@ func TestUserVariableMinusIntervalBindsLikeDateSub(t *testing.T) {
 // `INTERVAL n unit + <date source>` is the legal reversed addition and must
 // keep bound operand order of DATE_ADD.
 func TestIntervalPlusUserVariableBindsLikeDateAdd(t *testing.T) {
-	logicPlan, err := runOneStmt(issue31708Optimizer(t), t, "select interval 1 day + @dt")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, issue31708Optimizer(t), "select interval 1 day + @dt")
 	operatorExpr := requireProjectionFunction(t, logicPlan, "date_add")
 
-	dateAddPlan, err := runOneStmt(issue31708Optimizer(t), t, "select date_add(@dt, interval 1 day)")
-	require.NoError(t, err)
+	dateAddPlan := mustPlan(t, issue31708Optimizer(t), "select date_add(@dt, interval 1 day)")
 	dateAddExpr := requireProjectionFunction(t, dateAddPlan, "date_add")
 	require.Equal(t, dateAddExpr, operatorExpr,
 		"INTERVAL + @dt must bind identically to DATE_ADD(@dt, INTERVAL)")
@@ -205,12 +199,10 @@ func TestIntervalPlusUserVariableBindsLikeDateAdd(t *testing.T) {
 
 // Parentheses around either operand must not change the recognition.
 func TestParenthesizedIntervalArithmeticBindsLikeBareForm(t *testing.T) {
-	barePlan, err := runOneStmt(issue31708Optimizer(t), t, "select @dt + interval 1 day")
-	require.NoError(t, err)
+	barePlan := mustPlan(t, issue31708Optimizer(t), "select @dt + interval 1 day")
 	bareExpr := requireProjectionFunction(t, barePlan, "date_add")
 
-	parenthesizedPlan, err := runOneStmt(issue31708Optimizer(t), t, "select (@dt) + (interval 1 day)")
-	require.NoError(t, err)
+	parenthesizedPlan := mustPlan(t, issue31708Optimizer(t), "select (@dt) + (interval 1 day)")
 	parenthesizedExpr := requireProjectionFunction(t, parenthesizedPlan, "date_add")
 	require.Equal(t, bareExpr, parenthesizedExpr,
 		"parenthesized operands must bind identically to the bare form")
@@ -219,12 +211,10 @@ func TestParenthesizedIntervalArithmeticBindsLikeBareForm(t *testing.T) {
 // The interval quantity itself may be a user variable and must keep its
 // text domain instead of being coerced numerically.
 func TestUserVariableIntervalQuantityBindsLikeDateAdd(t *testing.T) {
-	logicPlan, err := runOneStmt(issue31708Optimizer(t), t, "select @dt + interval @n day")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, issue31708Optimizer(t), "select @dt + interval @n day")
 	operatorExpr := requireProjectionFunction(t, logicPlan, "date_add")
 
-	dateAddPlan, err := runOneStmt(issue31708Optimizer(t), t, "select date_add(@dt, interval @n day)")
-	require.NoError(t, err)
+	dateAddPlan := mustPlan(t, issue31708Optimizer(t), "select date_add(@dt, interval @n day)")
 	dateAddExpr := requireProjectionFunction(t, dateAddPlan, "date_add")
 	require.Equal(t, dateAddExpr, operatorExpr,
 		"@dt + INTERVAL @n DAY must bind identically to DATE_ADD(@dt, INTERVAL @n DAY)")
@@ -238,8 +228,7 @@ func TestUserVariableIntervalQuantityBindsLikeDateAdd(t *testing.T) {
 // Outside INTERVAL arithmetic the existing numeric prefix-conversion
 // contract for user variables must be preserved untouched.
 func TestUserVariableArithmeticOutsideIntervalKeepsNumericContext(t *testing.T) {
-	logicPlan, err := runOneStmt(issue31708Optimizer(t), t, "select @dt + 0")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, issue31708Optimizer(t), "select @dt + 0")
 
 	varTypes := userVariableEffectiveTypes(logicPlan)
 	require.Contains(t, varTypes, "dt")
@@ -255,12 +244,10 @@ func TestUserVariableArithmeticOutsideIntervalKeepsNumericContext(t *testing.T) 
 // The literal and CAST spellings already bind temporally today and must not
 // drift when the user-variable form stops entering the numeric context.
 func TestLiteralAndCastIntervalSpellingsKeepCurrentBindings(t *testing.T) {
-	literalPlan, err := runOneStmt(issue31708Optimizer(t), t, "select '2026-01-15' + interval 1 day")
-	require.NoError(t, err)
+	literalPlan := mustPlan(t, issue31708Optimizer(t), "select '2026-01-15' + interval 1 day")
 	requireProjectionFunction(t, literalPlan, "date_add")
 
-	castPlan, err := runOneStmt(issue31708Optimizer(t), t, "select cast(@dt as date) + interval 1 day")
-	require.NoError(t, err)
+	castPlan := mustPlan(t, issue31708Optimizer(t), "select cast(@dt as date) + interval 1 day")
 	requireProjectionFunction(t, castPlan, "date_add")
 
 	varTypes := userVariableEffectiveTypes(castPlan)

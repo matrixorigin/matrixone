@@ -21,8 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -107,8 +105,7 @@ func TestPreparedFieldProducerProvenance(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			var snapshot *PreparedFieldTypes
 			for _, oid := range []types.T{tc.first, types.T_varchar, types.T_blob} {
@@ -161,9 +158,7 @@ func TestPreparedFieldWindowDefaultParameters(t *testing.T) {
 			}
 			t.Run(tc.expr+conditionName, func(t *testing.T) {
 				ctx := newTestCompiler(t, false)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-					"select field(case when ? then "+tc.expr+" else null end,'A','a')", 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select field(case when ? then "+tc.expr+" else null end,'A','a')")
 				defer stmt.Free()
 				var snapshot *PreparedFieldTypes
 				for _, oid := range []types.T{types.T_any, types.T_varchar, types.T_blob} {
@@ -269,8 +264,7 @@ func TestPreparedFieldRetainedProvenance(t *testing.T) {
 			}
 			t.Run(tc.expr+name, func(t *testing.T) {
 				ctx := newTestCompiler(t, false)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field("+tc.expr+",'A','a')", 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select field("+tc.expr+",'A','a')")
 				defer stmt.Free()
 				var snapshot *PreparedFieldTypes
 				for _, oid := range []types.T{types.T_any, types.T_varchar, types.T_blob} {
@@ -332,8 +326,7 @@ func TestPreparedFieldStringConsumerWithoutHistory(t *testing.T) {
 			t.Run(expr+"/"+oid.String(), func(t *testing.T) {
 				ctx := newTestCompiler(t, false)
 				ctx.SetContext(WithPreparedFieldTypes(context.Background(), nil))
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+expr, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select "+expr)
 				defer stmt.Free()
 				bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}, {Position: 1, Type: oid.ToType()}}
 				var value any = "a"
@@ -360,9 +353,7 @@ func TestPreparedConditionalDeclarationWithoutHistory(t *testing.T) {
 				proc.SetPrepareParams(params)
 				ctx := NewMockCompilerContext(false, proc)
 				ctx.SetContext(WithPreparedFieldTypes(context.Background(), nil))
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-					"select reverse(x) from (select case when ? then "+value+" else _binary '' end x from nation "+boundary+") d", 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select reverse(x) from (select case when ? then "+value+" else _binary '' end x from nation "+boundary+") d")
 				defer stmt.Free()
 				bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}}
 				values := []any{ParamValue{Value: int64(1), SourceType: bindings[0].Type, HasSourceType: true}}
@@ -392,8 +383,7 @@ func TestPreparedFieldSetResolvedDeclaration(t *testing.T) {
 				t.Run(peer+order+"/"+oid.String(), func(t *testing.T) {
 					sql := "select field(concat_ws('',elt(1,(select x from (select case when ? then lower(coalesce(?,null)) else null end x union all select " + peer + ") d where x<>''" + order + " limit 1))),'A','a')"
 					ctx := newTestCompiler(t, false)
-					stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, context.Background(), sql)
 					defer stmt.Free()
 					bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}, {Position: 1, Type: oid.ToType()}}
 					values := []any{ParamValue{Value: int64(1), SourceType: bindings[0].Type, HasSourceType: true}, ParamValue{Value: "a", SourceType: bindings[1].Type, HasSourceType: true}}
@@ -412,9 +402,7 @@ func TestPreparedFieldSetResolvedDeclaration(t *testing.T) {
 
 func TestPreparedFieldProvenanceReprepare(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select field(concat_ws('',case when ? then lower(coalesce(?,null)) else null end),'A','a')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select field(concat_ws('',case when ? then lower(coalesce(?,null)) else null end),'A','a')")
 	defer stmt.Free()
 	var snapshot *PreparedFieldTypes
 	for i := range 2 {
@@ -443,8 +431,7 @@ func TestPreparedFieldProvenanceReprepare(t *testing.T) {
 
 func TestPreparedFieldNullIfReprepare(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field(case when ? then nullif(?,'x') else null end,'A','a')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select field(case when ? then nullif(?,'x') else null end,'A','a')")
 	defer stmt.Free()
 	var snapshot *PreparedFieldTypes
 	for i, condition := range []types.T{types.T_varchar, types.T_int64} {

@@ -31,8 +31,7 @@ func TestCTEReuseThroughExistsAsValue(t *testing.T) {
 	  left join orders on c_custkey = o_custkey and o_orderdate >= date '1995-01-01'
 	  where n_name = 'INDIA' group by c_custkey having count(o_orderkey) < 5) `
 	count := func(sql string) (sinks, readers int) {
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sql)
 		query := logicPlan.GetQuery()
 		for nodeID := range cteReachablePlanNodes(query) {
 			switch query.Nodes[nodeID].NodeType {

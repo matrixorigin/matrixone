@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	util "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
@@ -119,10 +118,8 @@ func TestReportedClusterBySQLEmitsPrefixInRangePredicate(t *testing.T) {
 	const sql = `select count(*), sum(value) from metrics ` +
 		`where tenant_id = 0 and device_id = 0 and metric_id = 0 ` +
 		`and event_ts >= '2026-01-01 00:03:00'`
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
+	p := mustBuildPlan(t, ctx, stmt)
 	query := p.GetQuery()
 	require.NotNil(t, query)
 

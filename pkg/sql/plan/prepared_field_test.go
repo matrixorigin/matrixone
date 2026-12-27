@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -59,8 +58,7 @@ func TestPreparedFieldResolvedStringDomain(t *testing.T) {
 				t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 				require.NoError(t, vector.AppendBytes(params, []byte("a"), false, proc.Mp()))
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), tc.sql)
 				defer stmt.Free()
 				source := sourceOID.ToType()
 				bindings := []PreparedSourceBinding{{Position: 0, Type: source}}
@@ -116,11 +114,9 @@ func TestFieldResolvedSelectorStringDomain(t *testing.T) {
 		{"select field(trim(both ' ' from coalesce(_binary ' a ','')),'A','a')", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
-			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-			require.NoError(t, err)
+			bound := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			field := findPlanFunctionExpr(bound, "field")
 			require.NotNil(t, field)
 			got := types.StaticStringDomain(makeTypeByPlan2Expr(field.GetF().Args[0])) == types.StringDomainBinary
@@ -141,9 +137,7 @@ func TestPlainTextStringSourceProof(t *testing.T) {
 	require.True(t, binder.stringSourceIsPlainText(column))
 	nested := column
 	for range 32 {
-		var err error
-		nested, err = BindFuncExprImplByPlanExpr(context.Background(), "reverse", []*Expr{nested})
-		require.NoError(t, err)
+		nested = mustBindFunction(t, context.Background(), "reverse", []*Expr{nested})
 	}
 	require.True(t, binder.stringSourceIsPlainText(nested))
 	transport := DeepCopyExpr(nested)
@@ -213,10 +207,9 @@ func TestPlainTextStringSourceProof(t *testing.T) {
 
 func TestPreparedFieldStringSourceDeclaration(t *testing.T) {
 	ctx := context.Background()
-	source, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*Expr{
+	source := mustBindFunction(t, ctx, "coalesce", []*Expr{
 		makePlan2StringConstExprWithType("a", true), makePlan2StringConstExprWithType(""),
 	})
-	require.NoError(t, err)
 	binder := &baseBinder{sysCtx: ctx}
 	alreadyBinary, err := binder.bindStringSourceDeclaration("reverse", []*Expr{source})
 	require.NoError(t, err)
@@ -245,8 +238,7 @@ func TestPreparedFieldStringSourceDeclaration(t *testing.T) {
 	binaryColumn := &Expr{Typ: makePlan2Type(&binaryType), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 1}}}
 	convertedBinary, err := appendCastBeforeExpr(ctx, binaryColumn, makePlan2Type(&target))
 	require.NoError(t, err)
-	mixed, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*Expr{textColumn, convertedBinary})
-	require.NoError(t, err)
+	mixed := mustBindFunction(t, ctx, "coalesce", []*Expr{textColumn, convertedBinary})
 	preserved, err := binder.bindStringSourceDeclaration("left", []*Expr{mixed, makePlan2Int64ConstExprWithType(1)})
 	require.NoError(t, err)
 	require.Same(t, mixed, preserved[0], "a common binary declaration must not overwrite the selected text row")
@@ -305,11 +297,9 @@ func TestStringDeclarationBoundaries(t *testing.T) {
 		{"nested COALESCE", "select reverse(coalesce(coalesce(n_name,_binary ''),'')) from nation", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
-			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-			require.NoError(t, err)
+			bound := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			reverse := findPlanFunctionExpr(bound, "reverse")
 			require.NotNil(t, reverse)
 			require.Equal(t, tc.binary, types.StaticStringDomain(makeTypeByPlan2Expr(reverse.GetF().Args[0])) == types.StringDomainBinary)
@@ -331,12 +321,9 @@ func TestStringCommonValueDeclarationBoundary(t *testing.T) {
 		{"ifnull(n_name,cast('' as binary(1)))", true},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select reverse(coalesce("+tc.value+",'')) from nation", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select reverse(coalesce("+tc.value+",'')) from nation")
 			defer stmt.Free()
-			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-			require.NoError(t, err)
+			bound := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			coalesce := findPlanFunctionExpr(bound, "coalesce")
 			require.NotNil(t, coalesce)
 			arg := coalesce.GetF().Args[0]
@@ -388,11 +375,9 @@ func TestStringDeclarationConsumers(t *testing.T) {
 		{"LIKE merged source", "select x like '__' from (select coalesce(n_name,_binary '') x from nation) d", "like", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
-			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-			require.NoError(t, err)
+			bound := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			consumer := findPlanFunctionExpr(bound, tc.function)
 			require.NotNil(t, consumer)
 			arg := consumer.GetF().Args[tc.argument]
@@ -409,11 +394,9 @@ func TestSerializedJoinKeyRetainsPhysicalOwner(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			sql := "select p.n_nationkey from nation p join nation b on " + name +
 				"(p.n_nationkey,p.n_regionkey)=" + name + "(b.n_nationkey,b.n_regionkey)"
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
-			bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-			require.NoError(t, err)
+			bound := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			comparison := findPlanFunctionExpr(bound, "=")
 			require.NotNil(t, comparison)
 			for _, key := range comparison.GetF().Args {
@@ -575,8 +558,7 @@ func TestPreparedFieldTypeHistory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field(case when ? then ? else null end, 'Z', 'A', 'a')", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select field(case when ? then ? else null end, 'Z', 'A', 'a')")
 			defer stmt.Free()
 			var state *PreparedFieldTypes
 			for i, oid := range tc.sequence {
@@ -628,8 +610,7 @@ func TestPreparedFieldHistoryRelations(t *testing.T) {
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			var state *PreparedFieldTypes
 			for _, oid := range []types.T{types.T_any, types.T_varchar, types.T_blob, types.T_varchar} {
@@ -664,11 +645,9 @@ func TestPreparedFieldHistoryRelations(t *testing.T) {
 
 func TestPreparedFieldCaseIdentity(t *testing.T) {
 	sql := "with c as (select case when ? then ? else null end x) select case when true then (select case when ? then ? else null end) else x end from c where case when ? then true else false end"
-	first, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	first := mustParseStmt(t, context.Background(), sql)
 	defer first.Free()
-	second, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	second := mustParseStmt(t, context.Background(), sql)
 	defer second.Free()
 	a, b := tree.CaseExpressions(first), tree.CaseExpressions(second)
 	require.Len(t, a, 4)
@@ -704,8 +683,7 @@ func TestPreparedFieldUnrelatedStatementsKeepNoHistory(t *testing.T) {
 		t.Run(sql, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
 			ctx.SetContext(WithPreparedFieldTypes(context.Background(), nil))
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
 			bindings := make([]PreparedSourceBinding, tree.ParameterCount(stmt))
 			values := make([]any, len(bindings))
@@ -725,8 +703,7 @@ func TestPreparedFieldWrappedTypeHistory(t *testing.T) {
 		for _, first := range []types.T{types.T_any, types.T_varchar, types.T_blob, types.T_int64} {
 			t.Run(wrapper+"/"+first.String(), func(t *testing.T) {
 				ctx := newTestCompiler(t, false)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select field(case when ? then "+wrapper+" else null end,'A','a')", 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select field(case when ? then "+wrapper+" else null end,'A','a')")
 				defer stmt.Free()
 				var state *PreparedFieldTypes
 				want := types.T_text

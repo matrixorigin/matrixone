@@ -84,10 +84,8 @@ func TestBuildOrderedSetAggregates(t *testing.T) {
 		{name: "listagg null delimiter", function: NameGroupConcat, sql: "select listagg(a, NULL) within group (order by b desc) from select_test.bind_select", wantOrder: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 
 			fn := findAggregateByName(queryPlan.GetQuery(), tc.function)
 			require.NotNil(t, fn)
@@ -116,11 +114,9 @@ func TestBuildArrayAggCompatibility(t *testing.T) {
 		{name: "window", sql: "select array_agg(a) over (partition by b order by a) from select_test.bind_select", wantWindow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 
 			var fn *planpb.Function
 			if tc.wantWindow {
@@ -156,11 +152,9 @@ func TestBuildApproxPercentileWithinGroupPreservesOrdinaryForm(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 			fn := findAggregateByName(queryPlan.GetQuery(), NameApproxPercentile)
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, 1)
@@ -181,12 +175,10 @@ func TestBuildMedianWithinGroup(t *testing.T) {
 		"select median() within group (order by (select 1)) from select_test.bind_select",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			t.Cleanup(stmt.Free)
 
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 			fn := findAggregateByName(queryPlan.GetQuery(), "median")
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, 1)
@@ -205,11 +197,9 @@ func TestBuildPreparedMedianWithinGroup(t *testing.T) {
 
 func TestMedianWithinGroupDoesNotDuplicateScalarSubqueryPlan(t *testing.T) {
 	build := func(sql string) *planpb.Query {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
-		queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-		require.NoError(t, err)
+		queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 		return queryPlan.GetQuery()
 	}
 
@@ -432,11 +422,9 @@ func TestBuildOrderedSetWindowFunctions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 
 			fn := findWindowFunctionByName(queryPlan.GetQuery(), tc.function)
 			require.NotNil(t, fn)
@@ -486,9 +474,7 @@ func TestBuildOrderedSetWindowRejectsInvalidShape(t *testing.T) {
 }
 
 func TestBuildPreparedOrderedSetWindow(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select percentile_disc(?) within group (order by a desc) over (partition by b) from select_test.bind_select", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select percentile_disc(?) within group (order by a desc) over (partition by b) from select_test.bind_select")
 	t.Cleanup(stmt.Free)
 
 	queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
@@ -501,11 +487,9 @@ func TestBuildPreparedOrderedSetWindow(t *testing.T) {
 }
 
 func TestPreparedOrderedSetWindowPlanRoundTrip(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select percentile_disc(?) within group (order by a desc) "+
-			"over (partition by b order by a rows between unbounded preceding and current row) "+
-			"from select_test.bind_select", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select percentile_disc(?) within group (order by a desc) "+
+		"over (partition by b order by a rows between unbounded preceding and current row) "+
+		"from select_test.bind_select")
 	t.Cleanup(stmt.Free)
 
 	queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)

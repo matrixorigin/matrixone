@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -53,8 +52,7 @@ func TestRowNumberMax(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
-			logical, err := runOneStmt(optimizer, t, "select "+tc.outer+" from (select "+tc.inner+") q")
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, "select "+tc.outer+" from (select "+tc.inner+") q")
 			query := logical.GetQuery()
 			require.Equal(t, tc.keepWindow, reachableNodeType(query, planpb.Node_WINDOW))
 			if tc.keepWindow {
@@ -116,8 +114,7 @@ func TestRowNumberMaxConsumerGuards(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
-			logical, err := runOneStmt(optimizer, t, tc.sql)
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, tc.sql)
 			require.True(t, reachableNodeType(logical.GetQuery(), planpb.Node_WINDOW))
 		})
 	}
@@ -153,8 +150,7 @@ func TestRowNumberMaxResult(t *testing.T) {
 			defer input.Clean(proc.Mp())
 			require.NoError(t, vector.AppendFixed(input.Vecs[0], tc.count, false, proc.Mp()))
 			input.SetRowCount(1)
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			defer exec.Free()
 			result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)

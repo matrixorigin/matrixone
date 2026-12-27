@@ -23,7 +23,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -122,8 +121,7 @@ func TestMCAPLoadOptions(t *testing.T) {
 		{"duplicate_columns", prefix + " into table t from '/a' (c,C)", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			load := stmt.(*tree.Load)
 			p, err := prepareMCAPLoadOptions(context.Background(), load)
 			if !tc.ok {
@@ -160,8 +158,7 @@ func TestMCAPExternalPersistenceAndShow(t *testing.T) {
 			mock := newTestOptimizer(t)
 			ctx := mock.CurrentContext()
 			build := func(sql string) *TableDef {
-				stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-				require.NoError(t, err, sql)
+				stmt := mustParseStmt(t, ctx.GetContext(), sql)
 				t.Cleanup(stmt.Free)
 				p, err := BuildPlan(ctx, stmt, false, nil)
 				require.NoError(t, err, sql)
@@ -199,8 +196,7 @@ func TestMCAPExternalPersistenceAndShow(t *testing.T) {
 }
 
 func TestMCAPSnapshotTarget(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "load data infile {'filepath'='r.mcap','format'='mcap'} into table t from '/a', into table t2{snapshot='s'} from '/b'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "load data infile {'filepath'='r.mcap','format'='mcap'} into table t from '/a', into table t2{snapshot='s'} from '/b'")
 	require.ErrorContains(t, rejectSnapshotQualifiedWriteTarget(NewMockCompilerContext(false, nil), stmt), "snapshot-qualified")
 }
 
@@ -211,8 +207,7 @@ func TestMCAPExternalSyntheticColumns(t *testing.T) {
 	ctx.tables[table] = externalTableDef(table, durableExternalCreateSQL(t,
 		"create external table mcap_external (id bigint) infile {'filepath'='/not-present/*.mcap','format'='mcap','topic'='/a'}"))
 	build := func(sql string) (*Plan, error) {
-		stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
 		defer stmt.Free()
 		return BuildPlan(ctx, stmt, false, nil)
 	}
@@ -258,8 +253,7 @@ func TestMCAPExternalRowCountProjection(t *testing.T) {
 		{"select count(*) from csv_external", "id"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, tc.query)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.query)
 			var scan *Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == plan.Node_EXTERNAL_SCAN {

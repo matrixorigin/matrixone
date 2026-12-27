@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -134,11 +132,9 @@ func dependentAnyCoalesceUnderLit(nodes []*planpb.Node, companion int64) bool {
 func dependentBuildTable(t *testing.T, ddl string) *planpb.TableDef {
 	t.Helper()
 	ctx := newTestCompiler(t, true)
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), ddl)
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	table := p.GetDdl().GetCreateTable().TableDef
 	require.NotNil(t, table)
 	return table

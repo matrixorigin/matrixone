@@ -318,8 +318,7 @@ func TestIssue24822FullTextComposesWithNestedQueries(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newIssue24822Optimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newIssue24822Optimizer(t), test.sql)
 			query := logicPlan.GetQuery()
 			require.GreaterOrEqual(t, countReachableFullTextScans(query), 1)
 			require.Zero(t, countReachableFullTextMatches(query))
@@ -367,8 +366,7 @@ func TestFullTextGroupedAggregateWithOrderByUsesIndex(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newIssue24822Optimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newIssue24822Optimizer(t), test.sql)
 			query := logicPlan.GetQuery()
 			require.Equal(t, test.sortAboveAggregate, hasReachableSortAboveAggregate(query))
 			require.Equal(t, 1, countReachableFullTextScans(query))
@@ -378,12 +376,11 @@ func TestFullTextGroupedAggregateWithOrderByUsesIndex(t *testing.T) {
 }
 
 func TestFullTextWrappedPassengerUsesBareMatchStream(t *testing.T) {
-	logicPlan, err := runOneStmt(newIssue24822Optimizer(t), t, `
+	logicPlan := mustPlan(t, newIssue24822Optimizer(t), `
 		SELECT id
 		FROM ft
 		WHERE MATCH(title, body) AGAINST('hello')
 		  AND MATCH(title, body) AGAINST('hello') < 0.0125`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.Zero(t, countReachableFullTextMatches(query),
 		"the score passenger must be rewritten against the bare MATCH stream")
@@ -444,8 +441,7 @@ func TestFullText2WrappedPassengerUsesBareMatchStream(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newIssue24822FullText2Optimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newIssue24822FullText2Optimizer(t), test.sql)
 			query := logicPlan.GetQuery()
 			require.Zero(t, countReachableFullTextMatches(query),
 				"the score passenger must be rewritten against the bare MATCH2 stream")

@@ -62,8 +62,7 @@ func TestNormalizeDatabaseDefaults(t *testing.T) {
 		{sql: "create database d encryption='Y'", fail: "ENCRYPTION"},
 	} {
 		t.Run(tc.sql+tc.fallback, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			got, err := NormalizeDatabaseDefaults(t.Context(), stmt.(*tree.CreateDatabase).CreateOptions, tc.fallback)
 			if tc.fail != "" {
@@ -147,11 +146,9 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 		t.Run(tc.sql, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
 			ctx.ResolveVariableFunc = func(string, bool, bool) (any, error) { return "utf8mb4_bin", nil }
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			copy := DeepCopyPlan(p)
 			var defaults *planpb.DatabaseDefaults
 			if ddl := p.GetDdl().GetAlterDatabase(); ddl != nil {
@@ -231,8 +228,7 @@ func TestCreateTableInheritsDatabaseDefaults(t *testing.T) {
 				return defaultsResult(t, proc.Mp(), []uint32{tc.inherited}, []uint32{tc.revision}, []uint64{7}), nil
 			})
 			before := proc.Mp().CurrNB()
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			p, err := BuildPlan(ctx, stmt, false, nil)
 			if tc.readError {
@@ -281,8 +277,7 @@ func TestDatabaseDefaultsPreserveReplayedTableCollation(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			require.Contains(t, sql, "COLLATE=utf8mb4_general_ci")
-			rebound, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-			require.NoError(t, err)
+			rebound := mustBuildPlan(t, &mock.ctxt, stmt)
 			require.Equal(t, uint32(types.CharsetUTF8), rebound.GetDdl().GetCreateTable().TableDef.Cols[0].Typ.Charset)
 		})
 	}

@@ -798,8 +798,7 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newMySQLSpecialOrderMock(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 
 			require.Nil(t, findPlanFunctionExpr(logicPlan, tc.functionName),
 				"grouped %s should use retained storage, not reconstruct it from a label", tc.definition)
@@ -807,38 +806,28 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 	}
 
 	t.Run("tuple IN subquery recovers each side by position", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select (e, 1) in (select 1, e from enum_order_t group by e) from enum_order_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select (e, 1) in (select 1, e from enum_order_t group by e) from enum_order_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun),
 			"both grouped ENUM inputs retain their storage values")
 	})
 
 	t.Run("row-level conversion remains raw", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select e + 0 from enum_order_t")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select e + 0 from enum_order_t")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
 	t.Run("numeric group key remains numeric", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select e + 0 from enum_order_t group by e + 0")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select e + 0 from enum_order_t group by e + 0")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
 	t.Run("explicit lexical cast clears provenance", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select cast(e as char) + 0 from enum_order_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select cast(e as char) + 0 from enum_order_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
 	t.Run("mixed IN list keeps display comparison", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select e in ('low', 1) from enum_order_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select e in ('low', 1) from enum_order_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
@@ -847,9 +836,7 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 		mock.ctxt.tables["enum_duplicate_t"].Cols[0].Typ = plan.Type{
 			Id: int32(types.T_enum), Enumvalues: ",a",
 		}
-		logicPlan, err := runOneStmt(mock, t,
-			"select e + 0 from enum_duplicate_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "select e + 0 from enum_duplicate_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
@@ -906,8 +893,7 @@ func TestGroupedEnumRecoveryExecutesAfterPlanRoundTrip(t *testing.T) {
 			require.True(t, proto.Equal(expr, &restored))
 			requireRegisteredEnumRecoveryFunctions(t, &restored)
 
-			executor, err := colexec.NewExpressionExecutor(proc, &restored)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, &restored)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -1116,8 +1102,7 @@ func TestCoalesceLargeJSONCharacterFallbackIsLossless(t *testing.T) {
 
 	proc := testutil.NewProc(t)
 	defer proc.Free()
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	defer executor.Free()
 
 	result, err := executor.Eval(proc, nil, nil)
@@ -1231,8 +1216,7 @@ func TestMakeTimeBinaryLiteralBindAndExecute(t *testing.T) {
 			expr := query.Nodes[1].ProjectList[0]
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 
 			result, err := executor.Eval(proc, nil, nil)
@@ -1269,8 +1253,7 @@ func TestMakeTimeExtremeExactSecondBindAndExecute(t *testing.T) {
 			expr := pl.GetQuery().Nodes[1].ProjectList[0]
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, nil, nil)
 			require.NoError(t, err)
@@ -1312,8 +1295,7 @@ func TestTime(t *testing.T) {
 	e := makeTimeExpr(s, 0)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
@@ -1324,8 +1306,7 @@ func TestDatetime(t *testing.T) {
 	e := makeDatetimeExpr(s, 0)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
@@ -1335,8 +1316,7 @@ func TestTimestamp(t *testing.T) {
 	e := makeTimestampExpr(s, 0, time.Local)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
@@ -1346,17 +1326,14 @@ func TestDate(t *testing.T) {
 	e := makeDateExpr(s)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
 }
 
 func TestPreparedDynamicIntervalHasVersionedUnit(t *testing.T) {
-	p, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare interval_units from select date_add('2026-01-01', interval ? second)")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "prepare interval_units from select date_add('2026-01-01', interval ? second)")
 	preparedPlan := p.GetDcl().GetPrepare().GetPlan()
 	require.NotNil(t, findPlanFunctionExpr(preparedPlan, "to_calendar_interval"))
 	require.Nil(t, findPlanFunctionExpr(preparedPlan, "to_interval"))
@@ -1374,11 +1351,10 @@ func TestPreparedDynamicIntervalHasVersionedUnit(t *testing.T) {
 func TestSerialExtractEnumDomain(t *testing.T) {
 	for _, domain := range []string{"cold,hot,warm", ",2,1"} {
 		target := &plan.Expr{Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: domain}, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
-		extracted, err := BindFuncExprImplByPlanExpr(context.Background(), "serial_extract", []*plan.Expr{
+		extracted := mustBindFunction(t, context.Background(), "serial_extract", []*plan.Expr{
 			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
 			makePlan2Int64ConstExprWithType(0), target,
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_enum), extracted.Typ.Id)
 		require.Equal(t, domain, extracted.Typ.Enumvalues)
 		assigned, err := funcCastForEnumType(context.Background(), extracted, target.Typ)

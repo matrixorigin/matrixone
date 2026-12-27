@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -34,8 +32,7 @@ func TestIssue29849LoadDataSetNullIfUserVariable(t *testing.T) {
 	assertIssue29849LoadUserVariablePlan(t, modernPlan)
 
 	ctx := newTestCompiler(t, true)
-	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, issue29849LoadSQL, 1)
-	require.NoError(t, err)
+	statement := mustParseStmt(t, ctx.GetContext(), issue29849LoadSQL)
 	defer statement.Free()
 	load, ok := statement.(*tree.Load)
 	require.True(t, ok)
@@ -56,8 +53,7 @@ func TestIssue29849LoadDataSetNullIfUserVariable(t *testing.T) {
 
 func TestIssue29849LoadDataSetNullIfUserVariableSuppliesNotNullTarget(t *testing.T) {
 	ctx := newTestCompiler(t, true)
-	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, issue29849LoadSQL, 1)
-	require.NoError(t, err)
+	statement := mustParseStmt(t, ctx.GetContext(), issue29849LoadSQL)
 	defer statement.Free()
 	load, ok := statement.(*tree.Load)
 	require.True(t, ok)

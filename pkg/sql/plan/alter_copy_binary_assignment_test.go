@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,11 +110,9 @@ func TestAlterCopyUnchangedBinaryProjection(t *testing.T) {
 		compiler.objects[name] = &pbplan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(def.TblId)}
 	}
 	compiler.SetContext(context.WithValue(compiler.GetContext(), defines.AlterCopyOpt{}, &pbplan.AlterCopyOpt{TargetTableName: "dst"}))
-	stmt, err := mysql.ParseOne(t.Context(), "insert into dst select v from src", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "insert into dst select v from src")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	casts := 0
 	var visit func(*pbplan.Expr)
 	visit = func(e *pbplan.Expr) {

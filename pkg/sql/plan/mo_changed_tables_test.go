@@ -35,8 +35,7 @@ func TestMoChangedTablesPublicPlan(t *testing.T) {
 	} {
 		t.Run(sql, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
-			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
 			p, err := BuildPlan(ctx, stmt, true, nil)
 			require.NoError(t, err)

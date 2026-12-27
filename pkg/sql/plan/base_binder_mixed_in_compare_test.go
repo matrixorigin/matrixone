@@ -84,10 +84,9 @@ func mixedStringNumericInList(t *testing.T, ctx context.Context) *planpb.Expr {
 
 func TestMixedStringNumericInBindsNumericComparisonsAsFloat64(t *testing.T) {
 	ctx := context.Background()
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx, "in", []*planpb.Expr{
 		makePlan2StringConstExprWithType("9.50"), mixedStringNumericInList(t, ctx),
 	})
-	require.NoError(t, err)
 
 	var equalExpressions []*planpb.Expr
 	var visit func(*planpb.Expr)
@@ -118,10 +117,9 @@ func TestMixedStringNumericInBindsNumericComparisonsAsFloat64(t *testing.T) {
 
 func TestMixedStringNumericInConstantFoldsToTrue(t *testing.T) {
 	ctx := newTestCompiler(t, true)
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makePlan2StringConstExprWithType("9.50"), mixedStringNumericInList(t, ctx.GetContext()),
 	})
-	require.NoError(t, err)
 
 	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, ctx.GetProcess(), false, true)
 	require.NoError(t, err)
@@ -132,10 +130,9 @@ func TestMixedStringNumericInConstantFoldsToTrue(t *testing.T) {
 
 func TestMixedStringNumericNotInBindsAndFoldsToFalse(t *testing.T) {
 	ctx := newTestCompiler(t, true)
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "not_in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "not_in", []*planpb.Expr{
 		makePlan2StringConstExprWithType("9.50"), mixedStringNumericInList(t, ctx.GetContext()),
 	})
-	require.NoError(t, err)
 
 	var notEqualExpressions []*planpb.Expr
 	var visit func(*planpb.Expr)
@@ -189,8 +186,7 @@ func TestPromotedPadSpaceStringInUsesCanonicalKey(t *testing.T) {
 				}}},
 			}
 
-			expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), tc.fn, []*planpb.Expr{left, right})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx.GetContext(), tc.fn, []*planpb.Expr{left, right})
 			inFunction := expr.GetF()
 			require.NotNil(t, inFunction)
 			require.Equal(t, tc.fn, inFunction.Func.ObjName)
@@ -216,8 +212,7 @@ func TestPromotedPadSpaceComparisonBuiltinsUseCanonicalArguments(t *testing.T) {
 		{name: "greatest", sql: "select greatest(" + value + ", 'MO') from nation", fn: "greatest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			var found bool
 			var visit func(*planpb.Expr)
@@ -279,8 +274,7 @@ func TestNumericInStringLiteralKeepsExactNumericComparison(t *testing.T) {
 				}}},
 			}
 
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), "in", []*planpb.Expr{left, rightList})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, context.Background(), "in", []*planpb.Expr{left, rightList})
 			comparison := expr.GetF()
 			require.NotNil(t, comparison)
 			require.Equal(t, "=", comparison.Func.GetObjName())

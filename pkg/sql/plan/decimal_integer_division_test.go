@@ -37,8 +37,7 @@ func TestDecimalIntegerDivSchemaBinding(t *testing.T) {
 	} {
 		for _, kind := range []string{"table", "view"} {
 			t.Run(kind+"_"+tc.name, func(t *testing.T) {
-				p, err := runOneStmt(newTestOptimizer(t), t, "create "+kind+" decimal_div_test as "+tc.query)
-				require.NoError(t, err)
+				p := mustPlanSQL(t, "create "+kind+" decimal_div_test as "+tc.query)
 				var cols []*ColDef
 				if kind == "table" {
 					cols = p.GetDdl().GetCreateTable().TableDef.Cols
@@ -78,8 +77,7 @@ func TestDecimalIntegerDivViewConsumers(t *testing.T) {
 						stmts, err := mysql.Parse(t.Context(), "create "+kind+" div_consumer as select q from "+source, 1)
 						require.NoError(t, err)
 						defer stmts[0].Free()
-						p, err := BuildPlan(f.compiler, stmts[0], false, nil)
-						require.NoError(t, err)
+						p := mustBuildPlan(t, f.compiler, stmts[0])
 						var cols []*ColDef
 						if kind == "table" {
 							cols = p.GetDdl().GetCreateTable().TableDef.Cols
@@ -113,8 +111,7 @@ func TestDecimalIntegerDivViewBoundaryPlan(t *testing.T) {
 				require.NoError(t, err)
 				func() {
 					defer stmts[0].Free()
-					p, err := BuildPlan(f.compiler, stmts[0], false, nil)
-					require.NoError(t, err)
+					p := mustBuildPlan(t, f.compiler, stmts[0])
 					div := findPlanFunctionExpr(p, "div")
 					require.NotNil(t, div)
 					require.Equal(t, int32(tc.arithmetic), div.Typ.Id)
@@ -142,8 +139,7 @@ func TestDecimalIntegerDivViewBoundaryPlan(t *testing.T) {
 }
 
 func TestDecimalIntegerDivPersistedFloor(t *testing.T) {
-	p, err := runOneStmt(newTestOptimizer(t), t, "prepare decimal_div_floor from 'select cast(? as decimal(10,3)) div cast(2 as unsigned)'")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "prepare decimal_div_floor from 'select cast(? as decimal(10,3)) div cast(2 as unsigned)'")
 	expr := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, "div")
 	require.NotNil(t, expr)
 	floor, err := RequiredPersistedExpressionProtocolVersion(expr)

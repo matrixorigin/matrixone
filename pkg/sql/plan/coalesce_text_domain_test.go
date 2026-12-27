@@ -29,8 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
@@ -41,11 +39,9 @@ const mixedCoalesce = "coalesce(n_name, cast(n_comment as varbinary))"
 
 func buildTextDomainPlan(t *testing.T, sql string) *planpb.Plan {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	t.Cleanup(stmt.Free)
-	bound, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-	require.NoError(t, err)
+	bound := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	return bound
 }
 
@@ -131,8 +127,7 @@ func TestCoalesceTextDomainSharedProjectionMemo(t *testing.T) {
 		return GetColExpr(typ, tag, 0)
 	}
 	coalesce := func(left, right *Expr) *Expr {
-		expr, err := BindFuncExprImplByPlanExpr(t.Context(), "coalesce", []*Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, t.Context(), "coalesce", []*Expr{left, right})
 		require.Len(t, expr.GetF().Args, 2)
 		return expr
 	}
@@ -333,8 +328,7 @@ func TestSelectedTextLinearPlans(t *testing.T) {
 func TestPreparedTextRowsRegexp(t *testing.T) {
 	const sql = "prepare selected_rows from 'select hex(x),char_length(x),regexp_instr(cast(x as binary(8)),?) " +
 		"from (select repeat(" + mixedCoalesce + ",if(rand()<0.5,0,1)) x from nation)d'"
-	prepared, err := runOneStmt(newTestOptimizer(t), t, sql)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, sql)
 	cached := prepared.GetDcl().GetPrepare().Plan
 	snapshot := proto.Clone(cached)
 	for _, oid := range []types.T{types.T_varbinary, types.T_varchar, types.T_varbinary} {
@@ -505,8 +499,7 @@ func TestTextRowsSingletonTemporalGroup(t *testing.T) {
 	const value = "coalesce(n_name,n_comment)"
 	for _, predicate := range []string{"n_nationkey = " + ts, ts + " = n_nationkey"} {
 		sql := "select char_length((select " + value + " from nation where " + predicate + " group by " + value + "))"
-		bound, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		bound := mustPlan(t, mock, sql)
 		q := bound.GetQuery()
 		require.True(t, planSubtreeHasNodeType(q, q.Steps[0], planpb.Node_AGG), sql)
 	}

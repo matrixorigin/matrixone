@@ -84,9 +84,7 @@ func nestedResultColumnCTEPlan(t testing.TB, expression string, depth int) *pb.P
 	for level := 1; level <= depth; level++ {
 		ctes = append(ctes, fmt.Sprintf("c%d AS (SELECT n FROM c%d UNION ALL SELECT n FROM c%d)", level, level-1, level-1))
 	}
-	p, err := runOneStmt(newTestOptimizer(t), t,
-		"WITH "+strings.Join(ctes, ",")+fmt.Sprintf(" SELECT n FROM c%d", depth))
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "WITH "+strings.Join(ctes, ",")+fmt.Sprintf(" SELECT n FROM c%d", depth))
 	return p
 }
 

@@ -58,8 +58,7 @@ func TestSampleProjectedGroupsKeepProducerOrdinals(t *testing.T) {
 		{"both keys control", "role_id>0,sample(role_id,1 rows),with_grant_option", "with_grant_option,role_id>0", []int32{0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, "select "+tc.selectList+" from mo_catalog.mo_role_privs group by "+tc.groupList)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select "+tc.selectList+" from mo_catalog.mo_role_privs group by "+tc.groupList)
 			var sample *pb.Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == pb.Node_SAMPLE {
@@ -113,8 +112,7 @@ func TestSampleForwardedBooleanResultKinds(t *testing.T) {
 		{"sample(role_id+1,role_id+2,100 percent),b,p", []pb.ResultColumnKind{computed, computed, stored, computed}},
 	} {
 		t.Run(tc.projection, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, "select "+tc.projection+" from "+input)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select "+tc.projection+" from "+input)
 			var forwarded int
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != pb.Node_SAMPLE {

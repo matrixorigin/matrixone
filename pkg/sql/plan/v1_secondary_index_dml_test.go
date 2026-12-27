@@ -22,8 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -63,11 +61,9 @@ func registerMockV1RegularSecondaryIndexTable(t *testing.T, mock *MockOptimizer)
 
 func registerMockV1IndexDDL(t *testing.T, mock *MockOptimizer, tableID uint64, ddl string) *planpb.TableDef {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), ddl)
 	defer stmt.Free()
-	p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, &mock.ctxt, stmt)
 	createTable := p.GetDdl().GetCreateTable()
 	base := createTable.GetTableDef()
 
@@ -164,8 +160,7 @@ func TestV1RegularSecondaryIndexDMLUsesPhysicalKeys(t *testing.T) {
 			mock := newTestOptimizer(t)
 			kA, kAN := registerMockV1RegularSecondaryIndexTable(t, mock)
 
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 
@@ -248,8 +243,7 @@ func TestV1RegularSecondaryIndexBinaryPrefixDML(t *testing.T) {
 			}}
 			parent.RefChildTbls = []uint64{child.TblId}
 			require.Equal(t, collation.KeyFormatV1, child.KeyFormat)
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 
 			// All V1 secondary serializers containing the BINARY prefix must
 			// consume the two-byte VARBINARY slice of the declared BINARY(4).
@@ -323,8 +317,7 @@ func TestV1SecondaryIndexUniqueBinaryPrefixDML(t *testing.T) {
 			}
 			require.NotNil(t, idx)
 			require.Equal(t, collation.KeyFormatV1, idx.KeyFormat)
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			query := p.GetQuery()
 			require.NotNil(t, findUpdateCtxByTableName(query, idx.IndexTableName))
 			count := 0
@@ -371,8 +364,7 @@ func TestV1SecondaryIndexSingleUniqueBinaryPrefixODKU(t *testing.T) {
 			b binary(4), payload int default 0, unique key uq_b(b(2))
 		)`)
 	require.Equal(t, collation.KeyFormatV1, base.KeyFormat)
-	p, err := runOneStmt(mock, t, "insert into v1_unique_binary (id,u,b) values (2, 'Beta', 'ABEF') on duplicate key update payload=1")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "insert into v1_unique_binary (id,u,b) values (2, 'Beta', 'ABEF') on duplicate key update payload=1")
 
 	// Target arbitration constructs its own hidden-index join, independently
 	// of the writer's projection. Both need the declared BINARY(4) key.
@@ -665,8 +657,7 @@ func TestV1PrefixedPKSecondaryIndexDMLPreservesFullPKSuffix(t *testing.T) {
 				parent.RefChildTbls = []uint64{child.TblId}
 			}
 
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 
 			count := 0
 			var walk func(*planpb.Expr)

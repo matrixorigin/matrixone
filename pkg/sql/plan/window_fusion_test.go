@@ -57,8 +57,7 @@ window w as (partition by o_custkey order by o_orderdate rows unbounded precedin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opt := newTestOptimizer(t)
-			logic, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			logic := mustPlan(t, opt, tc.sql)
 			query := logic.GetQuery()
 			windows, functions := 0, 0
 			seen := make(map[int32]bool)

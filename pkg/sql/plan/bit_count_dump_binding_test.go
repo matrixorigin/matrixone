@@ -43,8 +43,7 @@ func TestTableDumpBitCountMergeBaseBinding(t *testing.T) {
 	require.NoError(t, source.Unmarshal(snapshot.Definition))
 	compiler := newTestCompiler(t, false)
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, snapshot.SQL))
-	sensitive, err := AnalyzeTableDumpBindings(compiler, target, &source)
-	require.NoError(t, err)
+	sensitive := mustAnalyzeDumpBindings(t, compiler, target, &source)
 	require.True(t, sensitive)
 
 	forged := DeepCopyTableDef(&source, true)
@@ -118,8 +117,7 @@ func TestTableDumpV428IntegerCatalogBindings(t *testing.T) {
 		{"historical LOAD", current, legacy, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sensitive, err := AnalyzeTableDumpBindings(compiler, tc.target, tc.supplied)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, tc.target, tc.supplied)
 			require.Equal(t, tc.sensitive, sensitive)
 		})
 	}
@@ -138,8 +136,7 @@ func TestTableDumpBitCountBindingAcrossOwners(t *testing.T) {
 			compiler := newTestCompiler(t, false)
 			table := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, tc.ddl))
 			for _, supplied := range []*pb.TableDef{nil, table} {
-				sensitive, err := AnalyzeTableDumpBindings(compiler, table, supplied)
-				require.NoError(t, err)
+				sensitive := mustAnalyzeDumpBindings(t, compiler, table, supplied)
 				require.Equal(t, tc.sensitive, sensitive)
 			}
 		})

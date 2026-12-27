@@ -31,8 +31,7 @@ import (
 
 func parseSingleSelectForParenTest(t *testing.T, sqlText string) *tree.Select {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sqlText, 1)
-	require.NoError(t, err, sqlText)
+	stmt := mustParseStmt(t, context.Background(), sqlText)
 	sel, ok := stmt.(*tree.Select)
 	require.True(t, ok, sqlText)
 	return sel
@@ -256,8 +255,7 @@ func TestParenthesizedPaginationPlannerPaths(t *testing.T) {
 			"CREATE VIEW ps_v_star AS (SELECT * FROM ps_t ORDER BY a LIMIT 2) ORDER BY a DESC",
 			"CREATE VIEW ps_v_sub_star AS (SELECT a FROM ps_t ORDER BY a LIMIT 2) ORDER BY (SELECT count(a) FROM (SELECT * FROM ps_t) sub)",
 		} {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, viewSQL, 1)
-			require.NoError(t, err, viewSQL)
+			stmt := mustParseStmt(t, t.Context(), viewSQL)
 			viewCtx := &rootSQLCompilerContext{
 				MockCompilerContext: compiler,
 				rootSQL:             viewSQL,

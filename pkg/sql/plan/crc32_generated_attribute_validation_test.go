@@ -77,8 +77,7 @@ func TestCRC32CopyGeneratedAttributeValidation(t *testing.T) {
 			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			sql := "create table t(j json, g bigint unsigned generated always as (crc32(j)) stored " + attribute + ")"
-			stmt, err := mysql.ParseOne(proc.Ctx, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, sql)
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[1].(*tree.ColumnTableDef)
 			typ, err := getTypeFromAst(proc.Ctx, col.Type)

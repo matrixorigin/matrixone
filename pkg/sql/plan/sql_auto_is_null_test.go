@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,11 +46,9 @@ func newSqlAutoIsNullTestContext(t *testing.T, value interface{}, resolveErr err
 
 func buildSqlAutoIsNullQuery(t *testing.T, cc *MockCompilerContext, sql string) *plan.Query {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
-	p, err := BuildPlan(cc, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, cc, stmt)
 	require.NotNil(t, p.GetQuery())
 	return p.GetQuery()
 }

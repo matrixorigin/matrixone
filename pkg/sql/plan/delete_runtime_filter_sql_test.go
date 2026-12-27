@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -32,14 +31,13 @@ import (
 func TestBoundedDeleteIndexRuntimeFilterSQL(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	mock := NewMockOptimizer(proc)
-	ddl, err := runOneStmt(mock, t, `create table bounded_delete (
+	ddl := mustPlan(t, mock, `create table bounded_delete (
 		id varchar(32) not null, expires_at datetime(6) not null,
 		token_hash varchar(32) not null, session_id varchar(32),
 		user_id varchar(32) not null, browser_hash varchar(32),
 		primary key(expires_at,id), unique key uq_id(id),
 		unique key uq_hash(token_hash), key idx_session(session_id),
 		unique key uq_browser(browser_hash), key idx_user(user_id))`)
-	require.NoError(t, err)
 	create := ddl.GetDdl().GetCreateTable()
 	tables := append([]*planpb.TableDef{create.TableDef}, create.IndexTables...)
 	var targetName string
@@ -105,8 +103,7 @@ func TestBoundedDeleteIndexRuntimeFilterSQL(t *testing.T) {
 
 	const limit = 1000
 	parse := func(limit int) *tree.Delete {
-		stmt, err := mysql.ParseOne(t.Context(), fmt.Sprintf("delete from bounded_delete limit %d", limit), 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), fmt.Sprintf("delete from bounded_delete limit %d", limit))
 		t.Cleanup(stmt.Free)
 		return stmt.(*tree.Delete)
 	}
@@ -137,8 +134,7 @@ func TestBoundedDeleteIndexRuntimeFilterSQL(t *testing.T) {
 		return builder, query, targetTag
 	}
 
-	publicPlan, err := BuildPlan(newContext(), parse(limit), false, nil)
-	require.NoError(t, err)
+	publicPlan := mustBuildPlan(t, newContext(), parse(limit))
 	publicScan, publicJoin, _ := boundedDeleteSQLTarget(t, publicPlan.GetQuery(), targetID)
 	t.Run("BuildPlan", func(t *testing.T) {
 		assertBoundedDeleteSQLPair(t, publicScan, publicJoin, limit)

@@ -22,8 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -121,16 +119,13 @@ func TestMockCompilerContextDoesNotLeakInternalSQLExecutor(t *testing.T) {
 			}
 		})
 
-		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-			"select row_number() over (order by n_name) from nation", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(), "select row_number() over (order by n_name) from nation")
 		defer stmt.Free()
 
 		// This is the same plan-building producer shape used by the frontend
 		// named-window regression, using syntax supported by this branch.
 		ctx := newTestCompiler(t, true)
-		queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		queryPlan := mustBuildPlan(t, ctx, stmt)
 		require.NotNil(t, queryPlan.GetQuery())
 
 		result, err := runSqlWithSnapshot(ctx, "select 1", nil)

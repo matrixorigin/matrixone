@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -79,8 +78,7 @@ func TestDateNumericSerializedExecution(t *testing.T) {
 				features, err := planpb.RequiredRemoteExpressionFeatures(decoded)
 				require.NoError(t, err)
 				require.Equal(t, resultType == types.T_int32, features.DateNumericResultContracts)
-				executor, err := colexec.NewExpressionExecutor(proc, decoded)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, decoded)
 				defer executor.Free()
 				for _, mask := range [][]bool{nil, {false, true, true}, nil} {
 					result, err := executor.Eval(proc, []*batch.Batch{input}, boolSelection(mask))

@@ -37,12 +37,11 @@ func buildTableDumpRandomBytesFixture(t *testing.T, ddl string) (*MockCompilerCo
 	defer stmt.Free()
 	_, err = BuildPlan(compiler, stmt, false, nil)
 	require.ErrorContains(t, err, "non-deterministic function")
-	built, err := BuildPlan(tableDumpBindContext{
+	built := mustBuildPlan(t, tableDumpBindContext{
 		CompilerContext: compiler,
 		ctx:             WithLegacyTableExpressionReplay(compiler.GetContext()),
 		increment:       4,
-	}, stmt, false, nil)
-	require.NoError(t, err)
+	}, stmt)
 	return compiler, built.GetDdl().GetCreateTable().GetTableDef()
 }
 
@@ -67,8 +66,7 @@ func TestTableDumpRebindsLegacyRandomBytes(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, releasedPower)
 			require.NotNil(t, recovered)
-			_, err = AnalyzeTableDumpBindings(compiler, def, recovered)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, def, recovered)
 
 			forged := proto.Clone(def).(*planpb.TableDef)
 			changed := false
@@ -116,8 +114,7 @@ func TestTableDumpVerifiesV428RandomBytesBindings(t *testing.T) {
 				stored.Cols[2].GeneratedCol = &generated
 			}
 			for _, schema := range []*planpb.TableDef{stored, target} {
-				bound, err := AnalyzeTableDumpBindings(compiler, schema, stored)
-				require.NoError(t, err)
+				bound := mustAnalyzeDumpBindings(t, compiler, schema, stored)
 				require.True(t, bound)
 			}
 			charset := types.CharsetUTF8

@@ -69,8 +69,7 @@ func TestUncorrelatedExistsWitnessPlanning(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opt := newTestOptimizer(t)
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, opt, tc.sql)
 			query := p.GetQuery()
 			if tc.pruned {
 				require.Zero(t, countReachableTableScans(query, "lineitem"))

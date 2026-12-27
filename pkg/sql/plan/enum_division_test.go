@@ -102,8 +102,7 @@ func TestPreparedEnumDivUsesBigintTypes(t *testing.T) {
 	fill := func(t *testing.T, column planpb.Type, expr string, param ParamValue) (*Plan, error) {
 		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].Cols[1].Typ = column
-		prepared, err := runOneStmt(mock, t, "prepare p from 'select "+expr+" from nation'")
-		require.NoError(t, err)
+		prepared := mustPlan(t, mock, "prepare p from 'select "+expr+" from nation'")
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 			context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{param})
 		return filled, err
@@ -238,9 +237,7 @@ func TestEnumDivInSubqueryUsesItsOwnColumn(t *testing.T) {
 		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].Cols[1].Typ = outer
 		mock.ctxt.tables["nation2"].Cols[1].Typ = inner
-		prepared, err := runOneStmt(mock, t,
-			"prepare p from 'select ? + (select n_name div 2 from nation2 limit 1) from nation'")
-		require.NoError(t, err)
+		prepared := mustPlan(t, mock, "prepare p from 'select ? + (select n_name div 2 from nation2 limit 1) from nation'")
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 			context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{sqlIntParam(3)})
 		require.NoError(t, err)

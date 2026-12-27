@@ -36,10 +36,9 @@ func TestExistentialKeysThroughUnionAll(t *testing.T) {
 		{"fallible in a nested right branch", "n_regionkey as k", "k from (select n_regionkey as k from tpch.nation union all select 1 / n_nationkey from tpch.nation) v union all select n_nationkey", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, `select case when exists (
+			p := mustPlanSQL(t, `select case when exists (
 				select 1 from tpch.region r where r.r_regionkey = u.k) then 1 else 0 end
 				from (select `+tc.left+` from tpch.nation union all select `+tc.right+` from tpch.nation) u`)
-			require.NoError(t, err)
 			found := false
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 				if node.NodeType == planpb.Node_JOIN && node.JoinType == planpb.Node_MARK {

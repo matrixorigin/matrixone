@@ -21,8 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -98,9 +96,7 @@ func TestReleasedViewDefRadixValueAtPlanConsumer(t *testing.T) {
 				Id: int32(types.T_decimal64), Width: 4, Scale: 4}}},
 		}}
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select vcol from glm36legacy.v", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select vcol from glm36legacy.v")
 	sel, ok := stmt.(*tree.Select)
 	require.True(t, ok, "the view reader query must parse to a select")
 	p, err := bindAndOptimizeSelectQueryWithValidator(

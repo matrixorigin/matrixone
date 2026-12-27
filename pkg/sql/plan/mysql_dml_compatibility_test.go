@@ -32,8 +32,7 @@ func buildMySQLDMLCompatibilityPlan(t *testing.T, sql string) (*Plan, error) {
 func buildMySQLDMLCompatibilityPlanWithPrepare(t *testing.T, sql string, isPrepareStmt bool) (*Plan, error) {
 	t.Helper()
 	ctx := newTestCompiler(t, true)
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	return BuildPlan(ctx, stmt, isPrepareStmt, nil)
 }
@@ -42,8 +41,7 @@ func buildMySQLDMLCompatibilityPlanWithSQLMode(t *testing.T, sql, sqlMode string
 	t.Helper()
 	ctx := newTestCompiler(t, true)
 	ctx.SetSqlModeOverride(sqlMode)
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	return BuildPlan(ctx, stmt, false, nil)
 }
@@ -282,8 +280,7 @@ func TestLegacyOnDuplicateUpdateMissingValueColumnUsesBadFieldDiagnostic(t *test
 func requireMySQLUpdateTargetSubqueryCompatible(t *testing.T, sql string) {
 	t.Helper()
 	ctx := newTestCompiler(t, true)
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	updateStmt, ok := stmt.(*tree.Update)
 	require.True(t, ok)

@@ -173,8 +173,7 @@ func TestBuildPlanAllowsConsumedIntervalExpressions(t *testing.T) {
 			ctx := newTestCompiler(t, true)
 			stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
-			_, err = BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, ctx, stmt)
 		})
 	}
 }

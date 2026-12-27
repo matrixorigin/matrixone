@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -47,8 +46,7 @@ func TestVectorAssignmentChecksActualDimension(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.NotNil(t, expr.GetF(), "相同元数据不能省略赋值检查")
-				exec, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, expr)
 				t.Cleanup(func() { exec.Free() })
 				bat := batch.NewWithSize(1)
 				t.Cleanup(func() { bat.Clean(proc.Mp()) })
@@ -74,8 +72,7 @@ func TestVectorAssignmentChecksActualDimension(t *testing.T) {
 
 func TestVectorGeneratedColumnAssignment(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t (a vecf32(2), g vecf32(2) as (greatest(a,a)) stored)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t (a vecf32(2), g vecf32(2) as (greatest(a,a)) stored)")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[1].(*tree.ColumnTableDef)
 	pt := planpb.Type{Id: int32(types.T_array_float32), Width: 2}
@@ -94,8 +91,7 @@ func TestVectorGeneratedColumnAssignment(t *testing.T) {
 		again, err := builder.applyGeneratedColumnAssignmentCast(checked, ignore)
 		require.NoError(t, err)
 		require.Same(t, checked, again, "已有的赋值检查不重复复制向量")
-		exec, err := colexec.NewExpressionExecutor(proc, checked)
-		require.NoError(t, err)
+		exec := mustNewExecutor(t, proc, checked)
 		t.Cleanup(func() { exec.Free() })
 		bat := batch.NewWithSize(1)
 		t.Cleanup(func() { bat.Clean(proc.Mp()) })

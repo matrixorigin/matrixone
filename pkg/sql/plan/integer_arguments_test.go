@@ -55,8 +55,7 @@ func TestIntegerArgumentMySQLSourceEvaluation(t *testing.T) {
 		{"case when false then cast('9223372036854775808' as unsigned) else 2 end", "a.b"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select substring_index('a.b.c.d','.',"+tc.input+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select substring_index('a.b.c.d','.',"+tc.input+")")
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -104,8 +103,7 @@ func TestIntegerArgumentSourceContextScope(t *testing.T) {
 				require.Error(t, err)
 			}
 			require.False(t, binder.integerArgumentSourceContext)
-			stmt2, err := parsers.ParseOne(ctx, dialect.MYSQL, "select 2.5", 1)
-			require.NoError(t, err)
+			stmt2 := mustParseStmt(t, ctx, "select 2.5")
 			defer stmt2.Free()
 			ast2 := stmt2.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			ordinary, err := binder.BindExpr(ast2, 0, false)
@@ -122,8 +120,7 @@ func TestIntegerArgumentBoundSources(t *testing.T) {
 			column := &planpb.Expr{Typ: planpb.Type{Id: int32(source), Scale: 1}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
 			args := []*Expr{makePlan2StringConstExprWithType("a.b.c"), makePlan2StringConstExprWithType("."), column}
 			original := DeepCopyExpr(column)
-			bound, err := BindFuncExprImplByPlanExpr(ctx, "substring_index", args)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, ctx, "substring_index", args)
 			cast := bound.GetF().Args[2]
 			require.Equal(t, int32(types.T_int64), cast.Typ.Id)
 			_, overload := function.DecodeOverloadID(cast.GetF().Func.Obj)
@@ -138,10 +135,9 @@ func TestSplitPartKeepsLegacyPhysicalContract(t *testing.T) {
 	ctx := context.Background()
 	for _, source := range []types.T{types.T_int64, types.T_decimal128} {
 		column := &planpb.Expr{Typ: planpb.Type{Id: int32(source), Scale: 1}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
-		bound, err := BindFuncExprImplByPlanExpr(ctx, "split_part", []*Expr{
+		bound := mustBindFunction(t, ctx, "split_part", []*Expr{
 			makePlan2StringConstExprWithType("a.b.c"), makePlan2StringConstExprWithType("."), column,
 		})
-		require.NoError(t, err)
 		_, overload := function.DecodeOverloadID(bound.GetF().Func.Obj)
 		require.Equal(t, int32(0), overload)
 
@@ -162,11 +158,9 @@ func TestIntegerArgumentBoundSelection(t *testing.T) {
 		t.Run(fmt.Sprint(selected), func(t *testing.T) {
 			decimal, err := makePlan2DecimalExprWithType(ctx, "2.5")
 			require.NoError(t, err)
-			common, err := BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{makePlan2BoolConstExprWithType(selected), decimal, makePlan2Float64ConstExprWithType(2.5)})
-			require.NoError(t, err)
+			common := mustBindFunction(t, ctx, "case", []*Expr{makePlan2BoolConstExprWithType(selected), decimal, makePlan2Float64ConstExprWithType(2.5)})
 			original := DeepCopyExpr(common)
-			bound, err := BindFuncExprImplByPlanExpr(ctx, "substring_index", []*Expr{makePlan2StringConstExprWithType("a.b.c.d"), makePlan2StringConstExprWithType("."), common})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, ctx, "substring_index", []*Expr{makePlan2StringConstExprWithType("a.b.c.d"), makePlan2StringConstExprWithType("."), common})
 			require.Equal(t, original, common)
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, bound, []*batch.Batch{batch.EmptyForConstFoldBatch})
 			require.NoError(t, err)
@@ -225,8 +219,7 @@ func TestIntegerArgumentPreparedRuntimeCandidates(t *testing.T) {
 		{`select substring_index(?,".",2)`, nil},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(planProc), t, "prepare integer_source from '"+tc.query+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, NewMockOptimizer(planProc), "prepare integer_source from '"+tc.query+"'")
 			require.Equal(t, tc.positions, PreparedPlanNumericFallbackParamPositions(prepared.GetDcl().GetPrepare().Plan))
 		})
 	}
@@ -277,8 +270,7 @@ func TestIntegerArgumentMixedPreparedSources(t *testing.T) {
 		{`select substring_index("a.b.c.d",".",?)`, nil, types.T_any, "", true},
 	} {
 		t.Run(tc.query+"/"+tc.typ.String(), func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(planProc), t, "prepare mixed_integer from '"+tc.query+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, NewMockOptimizer(planProc), "prepare mixed_integer from '"+tc.query+"'")
 			original := prepared.GetDcl().GetPrepare().Plan
 			require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(original))
 			bound, changed, err := FillValuesOfParamsInPlanWithPreparedNumericOverload(proc.Ctx, original, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true, RuntimeType: tc.typ.ToType(), HasRuntimeType: tc.typ != types.T_any}})
@@ -424,8 +416,7 @@ func TestIntegerArgumentPreparedSelectors(t *testing.T) {
 		},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(planProc), t, "prepare integer_selector from '"+tc.query+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, NewMockOptimizer(planProc), "prepare integer_selector from '"+tc.query+"'")
 			bound, changed, err := FillValuesOfParamsInPlanWithPreparedNumericOverload(proc.Ctx, prepared.GetDcl().GetPrepare().Plan, tc.params)
 			require.NoError(t, err)
 			require.True(t, changed)
@@ -441,9 +432,7 @@ func TestIntegerArgumentPreparedSelectors(t *testing.T) {
 
 func TestIntegerArgumentPreparedScalarSubquery(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		`prepare integer_scalar from 'select substring_index("a.b.c.d",".",(select ? where true))'`)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, `prepare integer_scalar from 'select substring_index("a.b.c.d",".",(select ? where true))'`)
 	original := prepared.GetDcl().GetPrepare().Plan
 	require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(original))
 
@@ -490,8 +479,7 @@ func TestIntegerArgumentPreparedGroupedAndSetScalarSubqueries(t *testing.T) {
 		`select substring_index("a.b.c.d",".",(select ? union all select cast(0 as double) limit 1))`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(planProc), t, "prepare integer_scalar_shape from '"+sql+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, NewMockOptimizer(planProc), "prepare integer_scalar_shape from '"+sql+"'")
 			original := prepared.GetDcl().GetPrepare().Plan
 			require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(original))
 
@@ -532,8 +520,7 @@ func TestIntegerArgumentPreparedSourceEvaluation(t *testing.T) {
 			source, err = appendExplicitCastBeforeExpr(ctx, source, makePlan2Type(&typ))
 			require.NoError(t, err)
 		}
-		prepared, err := BindFuncExprImplByPlanExpr(ctx, "substring_index", []*Expr{makePlan2StringConstExprWithType("a.b.c.d"), makePlan2StringConstExprWithType("."), source})
-		require.NoError(t, err)
+		prepared := mustBindFunction(t, ctx, "substring_index", []*Expr{makePlan2StringConstExprWithType("a.b.c.d"), makePlan2StringConstExprWithType("."), source})
 		original := DeepCopyExpr(prepared)
 		for _, tc := range []struct {
 			name           string
@@ -590,8 +577,7 @@ func TestIntegerArgumentOverflowIsNotSaturation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, input := range []string{"9223372036854775808", "-9223372036854775809", "cast('18446744073709551615' as unsigned)", "'9223372036854775808'", "1e30"} {
 		t.Run(input, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, fmt.Sprintf("select substring_index('a.b','.',%s)", input), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, fmt.Sprintf("select substring_index('a.b','.',%s)", input))
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)

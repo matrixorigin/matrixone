@@ -41,8 +41,7 @@ func TestLoadPrimaryKeyValidationPlan(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			setLoadPrimaryKeyCheck(&mock.ctxt, 1)
-			pn, err := runOneStmt(mock, t, fmt.Sprintf("load data inline format='csv', data='%s' %s into table %s fields terminated by ','", tc.data, tc.mode, tc.table))
-			require.NoError(t, err)
+			pn := mustPlan(t, mock, fmt.Sprintf("load data inline format='csv', data='%s' %s into table %s fields terminated by ','", tc.data, tc.mode, tc.table))
 			require.True(t, pn.GetQuery().LoadTag)
 			dedups := 0
 			for _, n := range pn.GetQuery().Nodes {
@@ -83,8 +82,7 @@ func TestLoadPrimaryKeyValidationJoinOrientation(t *testing.T) {
 			proc.Base.Lim.Size = 2 << 30 // Budget the estimated keys, without allocating rows.
 			mock := NewMockOptimizer(proc)
 			setLoadPrimaryKeyCheck(&mock.ctxt, 1)
-			pn, err := runOneStmt(mock, t, "load data inline format='csv', data='1,d,l' into table dept fields terminated by ','")
-			require.NoError(t, err)
+			pn := mustPlan(t, mock, "load data inline format='csv', data='1,d,l' into table dept fields terminated by ','")
 			qry := pn.GetQuery()
 			var check *planpb.Node
 			for _, n := range qry.Nodes {
@@ -134,8 +132,7 @@ func TestLoadPrimaryKeyValidationFallback(t *testing.T) {
 			config.CNPrimaryCheck.Store(check)
 			mock := newTestOptimizer(t)
 			setLoadPrimaryKeyCheck(&mock.ctxt, 1)
-			stmt, err := mysql.ParseOne(t.Context(), "load data inline format='csv', data='1,n,1,c' into table nation fields terminated by ','", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "load data inline format='csv', data='1,n,1,c' into table nation fields terminated by ','")
 			defer stmt.Free()
 			pn, err := buildLoad(stmt.(*tree.Load), &mock.ctxt, false)
 			require.NoError(t, err)
@@ -181,22 +178,18 @@ func TestLoadPrimaryKeyValidationExemptions(t *testing.T) {
 func TestLoadCompositePrimaryKeyValidationPlan(t *testing.T) {
 	ctx := newTestCompiler(t, true)
 	setLoadPrimaryKeyCheck(ctx, 1)
-	create, err := mysql.ParseOne(t.Context(), "create table load_tuple(a int,b int,primary key(a,b))", 1)
-	require.NoError(t, err)
+	create := mustParseStmt(t, t.Context(), "create table load_tuple(a int,b int,primary key(a,b))")
 	defer create.Free()
-	ddl, err := BuildPlan(ctx, create, false, nil)
-	require.NoError(t, err)
+	ddl := mustBuildPlan(t, ctx, create)
 	table := ddl.GetDdl().GetCreateTable().TableDef
 	table.TblId = 990030411
 	table.TableType = catalog.SystemOrdinaryRel
 	table.Cols = append(table.Cols, MakeRowIdColDef())
 	ctx.tables["load_tuple"] = table
 	ctx.objects["load_tuple"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "load_tuple"}
-	stmt, err := mysql.ParseOne(t.Context(), "load data inline format='csv', data='1,1' into table load_tuple fields terminated by ','", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "load data inline format='csv', data='1,1' into table load_tuple fields terminated by ','")
 	defer stmt.Free()
-	pn, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	pn := mustBuildPlan(t, ctx, stmt)
 	found := false
 	for _, n := range pn.GetQuery().Nodes {
 		if n.NodeType == planpb.Node_JOIN && n.JoinType == planpb.Node_DEDUP {
@@ -293,8 +286,7 @@ func TestLoadPrimaryKeyCheckSessionPolicy(t *testing.T) {
 				}
 				require.Equal(t, int(enabled), checks, "legacy=%t", legacy)
 			}
-			pn, err := runOneStmt(mock, t, "insert into nation values(1,'n',1,'c')")
-			require.NoError(t, err)
+			pn := mustPlan(t, mock, "insert into nation values(1,'n',1,'c')")
 			checks := 0
 			for id := range reachableODKUPlanNodes(pn.GetQuery()) {
 				n := pn.GetQuery().Nodes[id]

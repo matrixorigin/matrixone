@@ -66,8 +66,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 					}
 					input.SetRowCount(2)
 					col := &planpb.Expr{Typ: input.Vecs[0].GetType().PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
-					expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, "timestamp", []*planpb.Expr{col})
-					require.NoError(t, err)
+					expr := mustBindFunction(t, proc.Ctx, "timestamp", []*planpb.Expr{col})
 					require.Equal(t, function.EncodeOverloadID(function.TIMESTAMP, int32(oid+6)), expr.GetF().Func.Obj)
 					if legacy {
 						expr.GetF().Func.Obj = function.EncodeOverloadID(function.TIMESTAMP, int32(oid))
@@ -81,8 +80,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 					require.NoError(t, err)
 					require.False(t, features.InvalidTemporalResultContract)
 					require.Equal(t, !legacy, features.TimestampDatetimeResultContracts)
-					exec, err := colexec.NewExpressionExecutor(proc, decoded)
-					require.NoError(t, err)
+					exec := mustNewExecutor(t, proc, decoded)
 					defer exec.Free()
 					for _, mask := range [][]bool{nil, {false, true}, nil} {
 						result, err := exec.Eval(proc, []*batch.Batch{input}, boolSelection(mask))
@@ -138,8 +136,7 @@ func TestTimestampPersistedAdmissionAndFoldedView(t *testing.T) {
 			}
 		})
 	}
-	expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, "timestamp", []*planpb.Expr{{Typ: types.T_datetime.ToTypeWithScale(3).PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, proc.Ctx, "timestamp", []*planpb.Expr{{Typ: types.T_datetime.ToTypeWithScale(3).PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}})
 	owners := map[string]any{
 		"default":                              &planpb.TableDef{Cols: []*planpb.ColDef{{Default: &planpb.Default{Expr: expr}}}},
 		"on update":                            &planpb.TableDef{Cols: []*planpb.ColDef{{OnUpdate: &planpb.OnUpdate{Expr: expr}}}},
@@ -214,8 +211,7 @@ func TestCTASPopulationProtocolSurvivesQueryReleaseAndFolding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, prepared := range []bool{false, true} {
 				ctx := newTestCompiler(t, false)
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), tc.sql)
 				defer stmt.Free()
 				p, err := BuildPlan(ctx, stmt, prepared, nil)
 				require.NoError(t, err)
@@ -260,11 +256,9 @@ func TestCTASPopulationProtocolSurvivesStoredViewExpansion(t *testing.T) {
 		rt.SetGlobalVariables(key, defines.MORPCVersion122)
 	}
 	build := func(sql string) *Plan {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
-		p, err := BuildPlan(&rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}, stmt)
 		return p
 	}
 	created := build("create view select_test.v_ctas_protocol as select cast(timestamp('2024-02-29 12:34:56.123') as datetime(3)) x, cast(5.678 as decimal(10,3)) div cast(2 as unsigned) q")

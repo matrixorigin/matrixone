@@ -25,7 +25,6 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statsinfo "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -50,11 +49,9 @@ func buildSharedGroupingSetPlanWithContext(t *testing.T, sql string, ctx Compile
 	setGroupingSetTestProtocol(t, ctx, defines.MORPCVersion49)
 	setPlanTestGlobalVariable(t, ctx.GetProcess().GetService(), "optimizer_hints", "")
 
-	stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	t.Cleanup(stmt.Free)
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 	return built.GetQuery()
 }
 
@@ -83,11 +80,9 @@ func TestGroupingSetInputSharingProtocolGate(t *testing.T) {
 	build := func(version int64) *planpb.Query {
 		t.Helper()
 		setPlanTestGlobalVariable(t, ctx.GetProcess().GetService(), moruntime.MOProtocolVersion, version)
-		stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(), sql)
 		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmt)
 		return built.GetQuery()
 	}
 
@@ -152,8 +147,7 @@ func bindEmptyRollupBranches(t *testing.T, sql string) (*QueryBuilder, int32, []
 	t.Helper()
 	ctx := newTestCompiler(t, true)
 	setGroupingSetTestProtocol(t, ctx, defines.MORPCVersion49)
-	stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	t.Cleanup(stmt.Free)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 	root, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
@@ -613,14 +607,12 @@ type groupingSetShape struct {
 func TestGroupingSetExpandKeepsOutputFilterAboveInput(t *testing.T) {
 	ctx := newTestCompiler(t, false)
 	typ := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
-	filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnull", []*planpb.Expr{
+	filter := mustBindFunction(t, ctx.GetContext(), "isnull", []*planpb.Expr{
 		GetColExpr(typ, 20, 0),
 	})
-	require.NoError(t, err)
-	equal, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	equal := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(typ, 20, 0), MakePlan2Int64ConstExprWithType(10),
 	})
-	require.NoError(t, err)
 	for _, expands := range []bool{false, true} {
 		for _, filter := range []*planpb.Expr{filter, equal} {
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
@@ -706,9 +698,7 @@ func TestFoldGroupingFunctionsPerBranch(t *testing.T) {
 		if legacy {
 			useLegacyGroupingSetPlan(t, mock)
 		}
-		p, err := runOneStmt(mock, t,
-			"select a, b, grouping(a, b), grouping(b) from select_test.bind_select group by a, b with rollup order by grouping(a, b)")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "select a, b, grouping(a, b), grouping(b) from select_test.bind_select group by a, b with rollup order by grouping(a, b)")
 		var values []int64
 		for _, node := range p.GetQuery().GetNodes() {
 			require.NoError(t, planpb.VisitExpressionsInOwner(node, func(expr *planpb.Expr) error {

@@ -83,16 +83,13 @@ func TestBuildCloneTableSubscriptionReplanKeepsAlias(t *testing.T) {
 		hiddenDB: "publisherdb",
 	}
 
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), rootSQL)
 	defer stmt.Free()
 
-	first, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	first := mustBuildPlan(t, ctx, stmt)
 
 	// Planning the same AST again must still resolve via the subscription.
-	second, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	second := mustBuildPlan(t, ctx, stmt)
 	clone := stmt.(*tree.CloneTable)
 	require.Equal(t, "subdb", string(clone.SrcTable.SchemaName))
 	require.Equal(t, "source", string(clone.SrcTable.ObjectName))

@@ -30,8 +30,7 @@ func TestAlterCopyAddColumnCertificate(t *testing.T) {
 		"alter table t1 add column d int, algorithm=copy, lock=exclusive",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := buildSingleStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, newTestOptimizer(t), sql)
 			q := p.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_COPY, q.AlgorithmType)
 			check := func(q *plan.AlterTable) {
@@ -82,9 +81,7 @@ func TestAlterCopyMixedOptionsHaveNoAddCertificate(t *testing.T) {
 		"add constraint ck_d check(d>0)", "engine=innodb",
 	} {
 		t.Run(suffix, func(t *testing.T) {
-			p, err := buildSingleStmt(newTestOptimizer(t), t,
-				"alter table t1 add column d int, "+suffix)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, newTestOptimizer(t), "alter table t1 add column d int, "+suffix)
 			for _, action := range p.GetDdl().GetAlterTable().Actions {
 				require.Nil(t, action.GetAddColumn(), "mixed operations cannot get a partial certificate")
 			}

@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -104,8 +103,7 @@ func TestLoadNullIfCollatedPayloadPreservesRawDomain(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(input.Vecs[3], []byte(value), i == 3, proc.Mp()))
 			}
 			input.SetRowCount(len(values))
-			executor, err := colexec.NewExpressionExecutor(proc, expression)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expression)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)

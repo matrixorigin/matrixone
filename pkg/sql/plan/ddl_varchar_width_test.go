@@ -121,8 +121,7 @@ func TestDDLVarcharWidthPreservesExistingSchema(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			charset := tc.charset
 			mock := newTestOptimizer(t)
-			built, err := buildSingleStmt(mock, t, "create table source_t(v varchar(10))")
-			require.NoError(t, err)
+			built := mustBuildAndCopy(t, mock, "create table source_t(v varchar(10))")
 			source := built.GetDdl().GetCreateTable().TableDef
 			source.DefaultCharset = charset
 			col := FindColumn(source.Cols, "v")
@@ -130,8 +129,7 @@ func TestDDLVarcharWidthPreservesExistingSchema(t *testing.T) {
 			col.Typ.Charset = charset
 			mock.ctxt.tables["source_t"] = source
 
-			clone, err := buildSingleStmt(mock, t, "create table clone_t like source_t")
-			require.NoError(t, err)
+			clone := mustBuildAndCopy(t, mock, "create table clone_t like source_t")
 			require.Equal(t, int32(types.MaxVarcharLen), FindColumn(clone.GetDdl().GetCreateTable().TableDef.Cols, "v").Typ.Width)
 		})
 	}
@@ -140,8 +138,7 @@ func TestDDLVarcharWidthPreservesExistingSchema(t *testing.T) {
 func TestDDLVarcharWidthPreservesInternalDDL(t *testing.T) {
 	for _, definition := range []string{"varchar(65535)", "varchar"} {
 		t.Run(definition, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), "create table t(v "+definition+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(v "+definition+")")
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 			ctx := context.WithValue(t.Context(), defines.InternalExecutorKey{}, true)
@@ -207,8 +204,7 @@ func TestDDLVarcharWidthAdmissionDoesNotMutateAST(t *testing.T) {
 
 func TestDDLVarcharWidthDoesNotRestrictExpressions(t *testing.T) {
 	mock := newTestOptimizer(t)
-	built, err := buildSingleStmt(mock, t, "create table t as select cast('a' as varchar(65535)) as v")
-	require.NoError(t, err)
+	built := mustBuildAndCopy(t, mock, "create table t as select cast('a' as varchar(65535)) as v")
 	col := FindColumn(built.GetDdl().GetCreateTable().TableDef.Cols, "v")
 	require.Equal(t, int32(types.T_varchar), col.Typ.Id)
 	require.Equal(t, int32(types.MaxVarcharLen), col.Typ.Width)

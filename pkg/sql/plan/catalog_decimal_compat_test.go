@@ -25,9 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -66,8 +63,7 @@ func executeLegacyDecimalExpression(t *testing.T, def *pb.TableDef, expression *
 	}
 	require.NoError(t, vector.AppendFixed(input.Vecs[1], types.Time(0), false, proc.Mp()))
 	input.SetRowCount(1)
-	exec, err := colexec.NewExpressionExecutor(proc, expression)
-	require.NoError(t, err)
+	exec := mustNewExecutor(t, proc, expression)
 	t.Cleanup(exec.Free)
 	result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 	if err != nil {
@@ -150,11 +146,9 @@ func TestPersistedDecimalNormalizationMatchesFreshBinding(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	owned := CloneTableDefForPlan(stored, true)
 	require.NoError(t, MigrateLegacyCatalogTableDef(proc.GetTopContext(), proc, owned))
-	stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "create table legacy_cmp(i bigint, tm time(0), constraint ck check(i > tm))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table legacy_cmp(i bigint, tm time(0), constraint ck check(i > tm))")
 	t.Cleanup(stmt.Free)
-	fresh, err := BuildPlan(NewMockCompilerContext(false, proc), stmt, false, nil)
-	require.NoError(t, err)
+	fresh := mustBuildPlan(t, NewMockCompilerContext(false, proc), stmt)
 	def := fresh.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, legacyDecimalPredicate(def), legacyDecimalPredicate(owned))
 	before := def.Checks[0]
@@ -203,12 +197,9 @@ func TestPersistedDecimalBetweenSurvivesCatalogUpgrade(t *testing.T) {
 				require.Equal(t, upper, got)
 				return
 			}
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL,
-				"create table legacy_cmp(i bigint, tm time(0), g bool generated always as (i between cast('00:00:00' as time(0)) and cast('00:00:01' as time(0))) stored)", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "create table legacy_cmp(i bigint, tm time(0), g bool generated always as (i between cast('00:00:00' as time(0)) and cast('00:00:01' as time(0))) stored)")
 			defer stmt.Free()
-			fresh, err := BuildPlan(NewMockCompilerContext(false, proc), stmt, false, nil)
-			require.NoError(t, err)
+			fresh := mustBuildPlan(t, NewMockCompilerContext(false, proc), stmt)
 			freshDef := fresh.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, legacyDecimalPredicate(freshDef), legacyDecimalPredicate(owned))
 			for _, value := range []int64{math.MinInt64, -1000000000000000000, -1, 0, 1, 2, 999999999999999999, 1000000000000000000, math.MaxInt64} {
@@ -264,12 +255,9 @@ func TestPersistedDecimalInRangeSurvivesCatalogUpgrade(t *testing.T) {
 				require.False(t, upper, "explicit CAST keeps its original clamping semantics")
 			}
 			proc := testutil.NewPlanProcess(t)
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL,
-				fmt.Sprintf("create table legacy_cmp(i bigint, tm time(0), g bool generated always as (in_range(%s,cast('00:00:00' as time(0)),cast('00:00:01' as time(0)),%d)) stored)", input, flag), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, fmt.Sprintf("create table legacy_cmp(i bigint, tm time(0), g bool generated always as (in_range(%s,cast('00:00:00' as time(0)),cast('00:00:01' as time(0)),%d)) stored)", input, flag))
 			defer stmt.Free()
-			fresh, err := BuildPlan(NewMockCompilerContext(false, proc), stmt, false, nil)
-			require.NoError(t, err)
+			fresh := mustBuildPlan(t, NewMockCompilerContext(false, proc), stmt)
 			freshDef := fresh.GetDdl().GetCreateTable().GetTableDef()
 			freshUpper, err := executeLegacyDecimalPredicate(t, freshDef, 1000000000000000000)
 			require.NoError(t, err, "fresh binding is the working control")
@@ -304,8 +292,7 @@ func TestPersistedDecimalInRangeSurvivesCatalogUpgrade(t *testing.T) {
 				input.Vecs[0] = vector.NewConstNull(types.T_int64.ToType(), 1, proc.Mp())
 				input.Vecs[1] = vector.NewConstNull(types.T_time.ToType(), 1, proc.Mp())
 				input.SetRowCount(1)
-				exec, err := colexec.NewExpressionExecutor(proc, migrated)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, migrated)
 				t.Cleanup(exec.Free)
 				result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 				require.NoError(t, err)

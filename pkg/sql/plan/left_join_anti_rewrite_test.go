@@ -23,12 +23,11 @@ import (
 
 func TestLeftJoinNullFilterRewritesToAnti(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicalPlan, err := runOneStmt(mock, t, `
+	logicalPlan := mustPlan(t, mock, `
 		select n.n_nationkey
 		from nation n
 		left join region r on n.n_regionkey = r.r_regionkey
 		where r.r_regionkey is null`)
-	require.NoError(t, err)
 
 	query := logicalPlan.GetQuery()
 	require.True(t, reachableLeftAntiPlanHasJoinType(query, planpb.Node_ANTI))
@@ -39,12 +38,11 @@ func TestLeftJoinNullFilterRollbackHintKeepsLeftJoin(t *testing.T) {
 
 	setPlanTestGlobalVariable(t, "", "optimizer_hints", "outerAntiPlanning=1")
 
-	logicalPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicalPlan := mustPlanSQL(t, `
 		select n.n_nationkey
 		from nation n
 		left join region r on n.n_regionkey = r.r_regionkey
 		where r.r_regionkey is null`)
-	require.NoError(t, err)
 
 	query := logicalPlan.GetQuery()
 	require.True(t, reachableLeftAntiPlanHasJoinType(query, planpb.Node_LEFT), query.String())
@@ -62,12 +60,11 @@ func TestLeftJoinNullFilterRetainedPredicateVolatility(t *testing.T) {
 		{name: "nested volatile predicate", predicate: "rand() + 1 < 1.5"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicalPlan, err := runOneStmt(newTestOptimizer(t), t, `
+			logicalPlan := mustPlanSQL(t, `
 				select n.n_nationkey
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
 				where `+test.predicate+` and r.r_regionkey is null`)
-			require.NoError(t, err)
 
 			query := logicalPlan.GetQuery()
 			require.Equal(t, test.wantAnti, reachableLeftAntiPlanHasJoinType(query, planpb.Node_ANTI), query.String())
@@ -131,8 +128,7 @@ func TestLeftJoinNullFilterAntiRewriteFailsClosed(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			logicalPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicalPlan := mustPlan(t, mock, test.sql)
 
 			query := logicalPlan.GetQuery()
 			require.True(t, reachableLeftAntiPlanHasJoinType(query, planpb.Node_LEFT), query.String())

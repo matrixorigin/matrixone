@@ -52,9 +52,7 @@ func TestPreparedIntervalMarkerRebindsInternalDateFunction(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, name := range []string{"date_add", "date_sub"} {
 				t.Run(name, func(t *testing.T) {
-					prepared, err := runOneStmt(newTestOptimizer(t), t,
-						"prepare stmt_interval from select "+name+"('2026-01-01', interval ? "+tc.unit+")")
-					require.NoError(t, err)
+					prepared := mustPlanSQL(t, "prepare stmt_interval from select "+name+"('2026-01-01', interval ? "+tc.unit+")")
 
 					preparedPlan := prepared.GetDcl().GetPrepare().GetPlan()
 					dateFunction := findPlanFunctionExpr(preparedPlan, name)
@@ -92,9 +90,7 @@ func TestPreparedIntervalMarkerRebindsInternalDateFunction(t *testing.T) {
 
 func TestPreparedIntervalMarkerRepeatedExecutionsDoNotMutatePlan(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_interval_reuse from select date_add('2026-01-01', interval ? second)")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_interval_reuse from select date_add('2026-01-01', interval ? second)")
 	preparedPlan := prepared.GetDcl().GetPrepare().GetPlan()
 	require.True(t, preparedExprContainsParam(findPlanFunctionExpr(preparedPlan, "date_add")))
 
@@ -124,9 +120,7 @@ func TestPreparedTimeIntervalMarkerKeepsNumericSource(t *testing.T) {
 		for _, unit := range []string{"microsecond", "second_microsecond", "hour_minute"} {
 			for _, name := range []string{"date_add", "date_sub"} {
 				t.Run(tc.name+"/"+name+"/"+unit, func(t *testing.T) {
-					prepared, err := runOneStmt(newTestOptimizer(t), t,
-						"prepare stmt_time_interval from select "+name+"(time '12:00:00', interval ? "+unit+")")
-					require.NoError(t, err)
+					prepared := mustPlanSQL(t, "prepare stmt_time_interval from select "+name+"(time '12:00:00', interval ? "+unit+")")
 					filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 						prepared.GetDcl().GetPrepare().GetPlan(), []any{
 							ParamValue{Value: "1.5", SourceType: tc.typ, HasSourceType: true},
@@ -154,8 +148,7 @@ func TestPreparedUnixTimestampTracksNestedFSP(t *testing.T) {
 		{"explicit", "prepare p from select unix_timestamp(cast(from_unixtime(?) as timestamp(0)))", "cast", types.T_timestamp, types.T_int64, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, tc.sql)
 			original := prepared.GetDcl().GetPrepare().GetPlan()
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), original,
 				[]any{ParamValue{Value: "1000000.5", SourceType: types.T_float64.ToType(), HasSourceType: true}})
@@ -301,9 +294,7 @@ func TestDateArithmeticNumericSourcesPreserveTheirUnitAndPrecision(t *testing.T)
 }
 
 func TestPrepareKeepsMalformedDatetimeInInactiveBranch(t *testing.T) {
-	_, err := runOneStmt(newTestOptimizer(t), t,
-		"PREPARE p FROM 'SELECT CASE WHEN ? THEN CAST(''123 -12:34:56.000000'' AS DATETIME) ELSE CAST(''2024-01-01'' AS DATETIME) END'")
-	require.NoError(t, err)
+	mustPlanSQL(t, "PREPARE p FROM 'SELECT CASE WHEN ? THEN CAST(''123 -12:34:56.000000'' AS DATETIME) ELSE CAST(''2024-01-01'' AS DATETIME) END'")
 }
 
 func TestScalarNumericColumnPreservesFractionalUnit(t *testing.T) {
@@ -388,9 +379,7 @@ func TestTimeCalendarIntervalRejectedAcrossSyntaxes(t *testing.T) {
 		fn := findPlanFunctionExpr(prepared.GetDcl().GetPrepare().GetPlan(), name)
 		require.NotNil(t, fn)
 		require.Equal(t, int32(types.T_time), fn.Typ.Id)
-		prepared, err = runOneStmt(newTestOptimizer(t), t,
-			"prepare stmt_time_compound from select "+name+"(cast('12:00:00' as time), interval ? hour_second)")
-		require.NoError(t, err)
+		prepared = mustPlanSQL(t, "prepare stmt_time_compound from select "+name+"(cast('12:00:00' as time), interval ? hour_second)")
 		fn = findPlanFunctionExpr(prepared.GetDcl().GetPrepare().GetPlan(), name)
 		require.NotNil(t, fn)
 		require.Equal(t, int32(types.T_time), fn.Typ.Id)
@@ -412,9 +401,7 @@ func TestPreparedIntervalMarkerRelatedSyntaxes(t *testing.T) {
 		{name: "minus operator", sql: "'2026-01-01' - interval ? second", functionName: "date_sub"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := runOneStmt(newTestOptimizer(t), t,
-				"prepare stmt_interval_syntax from select "+tc.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare stmt_interval_syntax from select "+tc.sql)
 
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 				ctx,

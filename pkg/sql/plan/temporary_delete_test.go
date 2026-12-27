@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -44,8 +43,7 @@ func TestTemporaryDeleteDoesNotRewriteToTruncate(t *testing.T) {
 
 			// Exercise the legacy planner too: it has a separate truncate
 			// eligibility check and must not reintroduce a physical replacement.
-			stmt, err := mysql.ParseOne(t.Context(), "delete from tpch.nation", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "delete from tpch.nation")
 			defer stmt.Free()
 			p, err := buildDelete(stmt.(*tree.Delete), &mock.ctxt, false)
 			require.NoError(t, err)

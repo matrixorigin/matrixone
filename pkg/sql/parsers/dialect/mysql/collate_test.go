@@ -29,15 +29,13 @@ func TestExpressionCollationRoundTrip(t *testing.T) {
 		"select ('a' collate utf8mb4_general_ci) collate utf8mb4_bin",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), sql)
 			defer stmt.Free()
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Contains(t, formatted, "collate utf8mb4_bin")
 			require.Equal(t, strings.Count(sql, "collate "), strings.Count(formatted, "collate "))
 			require.Equal(t, strings.Count(sql, "?"), tree.ParameterCount(stmt))
-			reparsed, err := ParseOne(t.Context(), formatted, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, t.Context(), formatted)
 			defer reparsed.Free()
 			require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
 		})

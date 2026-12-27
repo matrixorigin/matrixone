@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,11 +61,9 @@ func TestRangeScalarKeyDedupPlan(t *testing.T) {
 				stats.MaxValMap["k"] = 256
 				ctx.statsCache.Set(mock.tables[name].TblId, stats)
 			}
-			stmt, err := mysql.ParseOne(context.Background(), tc.query, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.query)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			q := p.GetQuery()
 			scans := 0
 			seen := make(map[int32]bool)

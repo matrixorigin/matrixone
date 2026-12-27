@@ -21,8 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -37,10 +35,8 @@ import (
 
 func buildPlanForNullability(t *testing.T, ctx *MockCompilerContext, sql string) *plan.Plan {
 	t.Helper()
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
+	p := mustBuildPlan(t, ctx, stmt)
 	return p
 }
 

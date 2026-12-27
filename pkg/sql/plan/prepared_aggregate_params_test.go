@@ -24,8 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -33,8 +31,7 @@ import (
 func buildPreparedAggregatePlan(t *testing.T, sql string) *planpb.Prepare {
 	t.Helper()
 	mock := newTestOptimizer(t)
-	logicPlan, err := runOneStmt(mock, t, fmt.Sprintf("prepare stmt1 from '%s'", sql))
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, fmt.Sprintf("prepare stmt1 from '%s'", sql))
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	require.NotNil(t, prepare.GetPlan().GetQuery())
@@ -770,9 +767,7 @@ func TestPreparedBitwiseAggregateProjectionRefreshPreservesPrivateCast(t *testin
 }
 
 func TestPreparedRuntimeSpecializationCoversBinaryStringSemantics(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare binary_domains from 'select charset(left(?, 1)), char_length(?), ord(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare binary_domains from 'select charset(left(?, 1)), char_length(?), ord(?)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 
 	binaryParam := ParamValue{
@@ -879,8 +874,7 @@ func TestPreparedNtileParameter(t *testing.T) {
 	template := prepare.Plan.String()
 	for _, source := range []types.T{types.T_text, types.T_varchar} {
 		t.Run("runtime_source/"+source.String(), func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			t.Cleanup(stmt.Free)
 			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()

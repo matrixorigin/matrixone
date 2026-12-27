@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -73,8 +72,7 @@ func TestCRC32ReplayDoesNotAffectUnrelatedCreate(t *testing.T) {
 	parent := mock.ctxt.GetContext()
 	mock.ctxt.SetContext(WithPersistedDDLReplay(parent, source, source))
 	defer mock.ctxt.SetContext(parent)
-	built, err := runOneStmt(mock, t, "create table unrelated(j json,c bigint unsigned generated always as (crc32(j)) stored)")
-	require.NoError(t, err)
+	built := mustPlan(t, mock, "create table unrelated(j json,c bigint unsigned generated always as (crc32(j)) stored)")
 	col := FindColumn(built.GetDdl().GetCreateTable().TableDef.Cols, "c")
 	require.NotNil(t, col)
 	require.NotNil(t, col.GeneratedCol)
@@ -149,8 +147,7 @@ func TestCRC32LegacyCheckCopyClauseOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			created, err := runOneStmt(mock, t, "create table tpch.crc32_check_order(id int primary key, j json, x int)")
-			require.NoError(t, err)
+			created := mustPlan(t, mock, "create table tpch.crc32_check_order(id int primary key, j json, x int)")
 			base := created.GetDdl().GetCreateTable().TableDef
 			for i, col := range base.Cols {
 				col.ColId = uint64(i + 1)
@@ -160,8 +157,7 @@ func TestCRC32LegacyCheckCopyClauseOrder(t *testing.T) {
 			legacy := legacyCRC32Expr()
 			legacy.GetF().Args[0].Typ = base.Cols[1].Typ
 			legacy.GetF().Args[0].GetCol().ColPos = 1
-			check, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), ">", []*Expr{legacy, MakePlan2Uint64ConstExprWithType(0)})
-			require.NoError(t, err)
+			check := mustBindFunction(t, mock.ctxt.GetContext(), ">", []*Expr{legacy, MakePlan2Uint64ConstExprWithType(0)})
 			base.Checks = []*planpb.CheckDef{{Name: "ck", Check: check, OriginSql: "crc32(j) > 0"}}
 			require.Empty(t, base.Indexes, "no index may mask CHECK admission")
 			for _, col := range base.Cols {
@@ -185,8 +181,7 @@ func TestCRC32LegacyCheckCopyClauseOrder(t *testing.T) {
 				control := proto.Clone(original).(*planpb.TableDef)
 				control.Checks = nil
 				mock.ctxt.tables[base.Name] = control
-				allowed, controlErr := runOneStmt(mock, t, "alter table tpch.crc32_check_order "+tc.clauses)
-				require.NoError(t, controlErr)
+				allowed := mustPlan(t, mock, "alter table tpch.crc32_check_order "+tc.clauses)
 				require.Equal(t, planpb.AlterTable_COPY, allowed.GetDdl().GetAlterTable().AlgorithmType)
 				require.True(t, proto.Equal(original, base), "control must not mutate CHECK source")
 				return
@@ -204,8 +199,7 @@ func TestCRC32LegacyCheckCopyClauseOrder(t *testing.T) {
 
 			ctx := WithPersistedDDLReplay(mock.ctxt.GetContext(), alter.TableDef, target)
 			mock.ctxt.SetContext(ctx)
-			rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
-			require.NoError(t, err)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql)
 			checks := rebuilt.GetDdl().GetCreateTable().TableDef.Checks
 			require.Len(t, checks, 1)
 			want := DeepCopyExpr(original.Checks[0].Check)
@@ -260,8 +254,7 @@ func TestCRC32CopyRetainsBoundGeneratedIdentity(t *testing.T) {
 	typ := planpb.Type{Id: int32(types.T_uint64)}
 	source := &planpb.ColDef{Name: "c", Typ: typ, GeneratedCol: &planpb.GeneratedCol{Expr: legacyCRC32Expr(), OriginString: "crc32(j)", IsStored: true}}
 	owner := &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "j", Typ: planpb.Type{Id: int32(types.T_json)}}, source}}
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t(j json,c bigint unsigned generated always as (crc32(j)) stored)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t(j json,c bigint unsigned generated always as (crc32(j)) stored)")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[1].(*tree.ColumnTableDef)
 	got, err := buildGeneratedExpr(proc.Ctx, col, typ, owner.Cols, proc, source)
@@ -301,8 +294,7 @@ func TestCRC32CopyRetainsBoundGeneratedIdentity(t *testing.T) {
 }
 
 func TestCRC32PreparedAndLegacyBinding(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t, "prepare crc32_stmt from 'select crc32(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare crc32_stmt from 'select crc32(?)'")
 	original := prepared.GetDcl().GetPrepare().Plan
 	for _, tc := range []struct {
 		value string
@@ -319,8 +311,7 @@ func TestCRC32PreparedAndLegacyBinding(t *testing.T) {
 		func() {
 			proc := testutil.NewProcess(t)
 			defer proc.Free()
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			defer exec.Free()
 			result, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -366,8 +357,7 @@ func TestCRC32LegacyGeneratedDMLPlans(t *testing.T) {
 			expr.GetF().Args[0].GetCol().Name = "val"
 			base.Cols[generatedPos].GeneratedCol = &planpb.GeneratedCol{Expr: expr, OriginString: "crc32(val)", IsStored: true}
 			base.Cols[mockTableColPos(t, base, "updated_at")].OnUpdate = nil
-			built, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			built := mustPlan(t, mock, sql)
 			containsText, err := containsCRC32JSONTextCall(built)
 			require.NoError(t, err)
 			require.False(t, containsText, "DML must not rebind legacy catalog expressions")
@@ -401,8 +391,7 @@ func TestCRC32PersistedDDLUsesExistingAdmission(t *testing.T) {
 		`create table crc32_gate_const(j json,c bigint unsigned generated always as (crc32(cast('{"a":1}' as json))) stored)`,
 		`create view crc32_gate_view as select crc32(cast('{"a":1}' as json)) as c`,
 	} {
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustPlan(t, mock, sql)
 	}
 }
 
@@ -532,8 +521,7 @@ func TestCRC32CopyPreservesFoldedDefaultWithoutSource(t *testing.T) {
 	defer proc.Free()
 	typ := planpb.Type{Id: int32(types.T_uint64)}
 	source := &planpb.ColDef{Name: "c", Typ: typ, Default: &planpb.Default{NullAbility: true, OriginString: `(crc32(cast('{"t1":"a"}' as json)))`, Expr: &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3719146973}}}}}}
-	stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint unsigned default (crc32(cast('{"t1":"a"}' as json))))`, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, `create table t(c bigint unsigned default (crc32(cast('{"t1":"a"}' as json))))`)
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	got, err := buildDefaultExprWithColumns(proc.Ctx, col, typ, proc, nil, source)
@@ -546,8 +534,7 @@ func TestCRC32UnchangedDefaultClauseRetainsIdentity(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	typ := planpb.Type{Id: int32(types.T_uint64)}
-	stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint unsigned not null default (crc32(cast('{"t1":"a"}' as json))))`, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, `create table t(c bigint unsigned not null default (crc32(cast('{"t1":"a"}' as json))))`)
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	source := &planpb.ColDef{Typ: typ, Default: &planpb.Default{NullAbility: true, OriginString: `(crc32(cast('{"t1":"a"}' as json)))`, Expr: legacyCRC32Expr()}}
@@ -584,8 +571,7 @@ func TestCRC32FoldedDefaultModifyComparison(t *testing.T) {
 				OriginString: `(crc32(cast('{"t1":"a"}' as json)))`,
 				Expr:         planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3719146973}}),
 			}}
-			stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint unsigned default `+tc.expression+`)`, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, `create table t(c bigint unsigned default `+tc.expression+`)`)
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 			preserved, err := unchangedCRC32ColumnClauses(proc.Ctx, source, col, typ, proc)
@@ -621,8 +607,7 @@ func TestCRC32FoldedDefaultOutputTypeChange(t *testing.T) {
 				OriginString: `(crc32(cast('{"t1":"a"}' as json)))`,
 				Expr:         planpb.NewLiteralExpr(oldType, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3719146973}}),
 			}}
-			stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint default `+tc.expression+`)`, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, `create table t(c bigint default `+tc.expression+`)`)
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 			preserved, err := unchangedCRC32ColumnClauses(proc.Ctx, source, col, newType, proc)
@@ -661,8 +646,7 @@ func TestCRC32FoldedDefaultOutputTypeConversion(t *testing.T) {
 				OriginString: tc.origin,
 				Expr:         planpb.NewLiteralExpr(oldType, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: tc.value}}),
 			}}
-			stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint default `+tc.origin+`)`, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, `create table t(c bigint default `+tc.origin+`)`)
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 			preserved, err := unchangedCRC32ColumnClauses(proc.Ctx, source, col, newType, proc)
@@ -710,8 +694,7 @@ func TestCRC32TextInOrdinaryDefaultDoesNotRejectAlter(t *testing.T) {
 		OriginString: `"crc32"`,
 		Expr:         planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "crc32"}}),
 	}}
-	stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c varchar(20) default 'crc32')`, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, `create table t(c varchar(20) default 'crc32')`)
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	preserved, err := unchangedCRC32ColumnClauses(proc.Ctx, source, col, typ, proc)
@@ -780,8 +763,7 @@ func TestCRC32FoldedDefaultIndexedModifyCopy(t *testing.T) {
 				}
 			}
 			before := proto.Clone(base).(*planpb.TableDef)
-			built, err := runOneStmt(mock, t, "alter table constraint_test.t_on_update_gen modify column g "+tc.columnType+" default "+tc.expression+" first, algorithm=copy")
-			require.NoError(t, err)
+			built := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen modify column g "+tc.columnType+" default "+tc.expression+" first, algorithm=copy")
 			alter := built.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
@@ -797,8 +779,7 @@ func TestCRC32FoldedDefaultIndexedModifyCopy(t *testing.T) {
 				require.NotNil(t, col)
 				require.NotNil(t, col.Default)
 				proc := mock.ctxt.GetProcess()
-				exec, err := colexec.NewExpressionExecutor(proc, col.Default.Expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, col.Default.Expr)
 				defer exec.Free()
 				result, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, err)
@@ -818,8 +799,7 @@ func TestCRC32FoldedDefaultIndexedModifyCopy(t *testing.T) {
 			mock.ctxt.internalSQLExecutor = executor.NewMemExecutor(func(string) (executor.Result, error) {
 				return executor.Result{}, nil
 			})
-			rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
-			require.NoError(t, err)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql)
 			assertDefault(FindColumn(rebuilt.GetDdl().GetCreateTable().TableDef.Cols, "g"))
 			require.True(t, proto.Equal(before, base), "COPY replay must not mutate the old table")
 		})
@@ -829,8 +809,7 @@ func TestCRC32FoldedDefaultIndexedModifyCopy(t *testing.T) {
 func TestCRC32DefaultRetainsJSONTextContract(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint unsigned default (crc32(cast('{"t1":"a"}' as json))))`, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, `create table t(c bigint unsigned default (crc32(cast('{"t1":"a"}' as json))))`)
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	got, err := buildDefaultExprWithColumns(proc.Ctx, col, planpb.Type{Id: int32(types.T_uint64)}, proc, nil)
@@ -850,8 +829,7 @@ func TestCRC32DefaultRetainsJSONTextContract(t *testing.T) {
 			features, err := planpb.RequiredRemoteExpressionFeatures(saved)
 			require.NoError(t, err)
 			require.True(t, features.JSONOpaqueTextContracts)
-			exec, err := colexec.NewExpressionExecutor(proc, saved.Expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, saved.Expr)
 			defer exec.Free()
 			result, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)

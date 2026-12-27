@@ -47,8 +47,7 @@ func TestMixedExistenceKeyPlanning(t *testing.T) {
 					}
 				}
 			}
-			p, err := runOneStmt(opt, t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, opt, sql)
 			require.False(t, reachablePlanHasJoinType(p.GetQuery(), planpb.Node_MARK))
 			require.True(t, reachablePlanHasJoinType(p.GetQuery(), planpb.Node_SEMI))
 			require.True(t, reachablePlanHasNodeType(p.GetQuery(), planpb.Node_UNION_ALL))
@@ -95,8 +94,7 @@ func TestExistentialArithmeticKeyPlanning(t *testing.T) {
 				if consumer.join == planpb.Node_MARK {
 					sql += " from tpch.nation n"
 				}
-				p, err := runOneStmt(newTestOptimizer(t), t, sql)
-				require.NoError(t, err)
+				p := mustPlanSQL(t, sql)
 				query := p.GetQuery()
 				require.True(t, reachablePlanHasJoinType(query, consumer.join), "expected %s", consumer.join)
 				if consumer.join != planpb.Node_MARK {
@@ -145,8 +143,7 @@ func TestExistentialArithmeticKeepsUnsafeBarriers(t *testing.T) {
 				if prefix == "select exists" {
 					sql += " from tpch.nation n"
 				}
-				p, err := runOneStmt(opt, t, sql)
-				require.NoError(t, err)
+				p := mustPlan(t, opt, sql)
 				require.True(t, reachablePlanHasJoinType(p.GetQuery(), planpb.Node_MARK))
 				for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 					if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_MARK {
@@ -173,9 +170,7 @@ func TestExistentialArithmeticNonEqualityKeepsCondition(t *testing.T) {
 		{"mixed disjunction", "r.r_regionkey = n.n_regionkey - 1 or r.r_regionkey > n.n_regionkey + 1", function.OR},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t,
-				"select exists (select 1 from tpch.region r where "+tc.predicate+") from tpch.nation n")
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select exists (select 1 from tpch.region r where "+tc.predicate+") from tpch.nation n")
 			require.True(t, reachablePlanHasNode(p.GetQuery(), func(node *planpb.Node) bool {
 				if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_MARK {
 					return false
@@ -226,8 +221,7 @@ func TestExistentialKeyTotalityKeepsUnsafeBarriers(t *testing.T) {
 		{"computed unbounded string", `select exists (select 1 from tpch.region r where r.r_name = cast(repeat(n.n_name, 100000) as char)) from tpch.nation n`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			var marks int
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_MARK {
@@ -246,12 +240,11 @@ func TestExistentialKeyTotalityKeepsUnsafeBarriers(t *testing.T) {
 }
 
 func TestMixedExistenceThreeBranches(t *testing.T) {
-	p, err := runOneStmt(newTestOptimizer(t), t, `
+	p := mustPlanSQL(t, `
 	 select n.n_name from tpch.nation n where
 	 exists(select 1 from tpch.region r where r.r_regionkey=n.n_regionkey and r.r_name=n.n_name) or
 	 exists(select 1 from tpch.nation x where x.n_regionkey=n.n_regionkey and x.n_nationkey=n.n_nationkey) or
 	 exists(select 1 from tpch.region y where y.r_regionkey=n.n_regionkey)`)
-	require.NoError(t, err)
 	require.False(t, reachablePlanHasJoinType(p.GetQuery(), planpb.Node_MARK))
 	require.True(t, reachablePlanHasJoinType(p.GetQuery(), planpb.Node_SEMI))
 	require.True(t, reachablePlanHasNodeType(p.GetQuery(), planpb.Node_UNION_ALL))

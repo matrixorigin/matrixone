@@ -67,8 +67,7 @@ func TestTableDumpDatetimeFractionalPrepatchDefinitionVsRebind(t *testing.T) {
 	}
 	require.True(t, proto.Equal(currentBefore, current), "fresh definition verification must not mutate its payload")
 	restored := DeepCopyTableDef(before, true)
-	_, err = AnalyzeTableDumpBindings(compiler, current, restored)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, current, restored)
 	require.True(t, proto.Equal(before.Checks[0].Check, restored.Checks[0].Check),
 		"restore must retain the historical CHECK write semantics")
 }
@@ -188,8 +187,7 @@ func TestTableDumpDatetimeFractionalBinaryHexRoundTrip(t *testing.T) {
 	require.True(t, proto.Equal(currentBefore, current),
 		"fresh definition verification must not mutate its payload")
 	restored := DeepCopyTableDef(historical, true)
-	_, err = AnalyzeTableDumpBindings(compiler, current, restored)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, current, restored)
 	require.True(t, proto.Equal(historical.Checks[0].Check, restored.Checks[0].Check),
 		"restore must retain the historical binary CHECK write semantics")
 

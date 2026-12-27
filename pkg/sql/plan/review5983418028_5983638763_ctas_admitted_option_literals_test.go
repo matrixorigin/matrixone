@@ -17,8 +17,6 @@ package plan
 import (
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -30,16 +28,14 @@ import (
 func roundtripAdmittedOptionCTAS(t *testing.T, optionSuffix, serializedMust string) *tree.CreateTable {
 	t.Helper()
 	sql := "CREATE TABLE tq " + optionSuffix
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
 	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.NotEmpty(t, createSQL, sql)
 	require.Contains(t, createSQL, serializedMust, createSQL)
-	reStmt, reErr := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-	require.NoError(t, reErr, createSQL)
+	reStmt := mustParseStmt(t, t.Context(), createSQL)
 	reCreate, ok := reStmt.(*tree.CreateTable)
 	require.True(t, ok, createSQL)
 	return reCreate
@@ -313,8 +309,7 @@ func TestCTASAllAdmittedOptionsCombinedRoundtrip(t *testing.T) {
 	sql := "CREATE TABLE tq COMPRESSION 'zlib' ENCRYPTION 'Y' DELAY_KEY_WRITE 1 STORAGE DISK " +
 		"CONNECTION 'c one' DATA DIRECTORY '/data/x' INDEX DIRECTORY '/idx/x' PASSWORD 'se''cret' " +
 		"TABLESPACE ts1 AS SELECT 1 AS a"
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
 	ctx := newTestCompiler(t, false)
@@ -326,8 +321,7 @@ func TestCTASAllAdmittedOptionsCombinedRoundtrip(t *testing.T) {
 	} {
 		require.Contains(t, createSQL, must, createSQL)
 	}
-	reStmt, reErr := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-	require.NoError(t, reErr, createSQL)
+	reStmt := mustParseStmt(t, t.Context(), createSQL)
 	reCreate, ok := reStmt.(*tree.CreateTable)
 	require.True(t, ok, createSQL)
 	counts := map[string]int{}
@@ -374,15 +368,13 @@ func TestCTASAllAdmittedOptionsCombinedRoundtrip(t *testing.T) {
 
 func TestPlainCreateAdmittedOptionLiteralRoundtrip(t *testing.T) {
 	sql := "CREATE TABLE pl (a INT) COMPRESSION 'zlib'"
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
 	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.Contains(t, createSQL, "compression = 'zlib'", createSQL)
-	reStmt, reErr := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-	require.NoError(t, reErr, createSQL)
+	reStmt := mustParseStmt(t, t.Context(), createSQL)
 	reCreate, ok := reStmt.(*tree.CreateTable)
 	require.True(t, ok, createSQL)
 	requireCompression(t, reCreate, createSQL, "zlib")

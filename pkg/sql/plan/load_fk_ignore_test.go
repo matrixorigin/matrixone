@@ -67,8 +67,7 @@ func TestLoadForeignKeyRoutingAndPolicy(t *testing.T) {
 				}
 				addPositiveCheck(t, mock, tc.table, "id")
 			}
-			p, err := runOneStmt(mock, t, "load data inline format='csv', data='1,1,x' "+tc.policy+" into table "+tc.table+" fields terminated by ',' ("+tc.columns+")")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "load data inline format='csv', data='1,1,x' "+tc.policy+" into table "+tc.table+" fields terminated by ',' ("+tc.columns+")")
 			q := p.GetQuery()
 			modern, legacy, warnings, assertions, checks := 0, 0, 0, 0, 0
 			for id := range reachableODKUPlanNodes(q) {
@@ -148,8 +147,7 @@ func TestLoadForeignKeyIgnoreProtocolGate(t *testing.T) {
 		}
 		// Ordinary FK LOAD has no new diagnostic identity, even on main's
 		// immediate predecessor epoch. Its assertion semantics are unchanged.
-		ordinary, err := runOneStmt(mock, t, "load data inline format='csv', data='1,1' into table replace_fk_c fields terminated by ',' (id,pid)")
-		require.NoError(t, err)
+		ordinary := mustPlan(t, mock, "load data inline format='csv', data='1,1' into table replace_fk_c fields terminated by ',' (id,pid)")
 		features, err := pb.RequiredRemoteExpressionFeatures(ordinary)
 		require.NoError(t, err)
 		require.False(t, features.LoadFKIgnoreCheck)
@@ -170,16 +168,14 @@ func TestInsertIgnoreForeignKeyBelowLoadProtocol(t *testing.T) {
 			mock := NewMockOptimizer(proc)
 			mock.ctxt.tables["replace_fk_c"].Cols[0].Typ.AutoIncr = tc.generatedID
 			setPlanTestGlobalVariable(t, proc.GetService(), runtime.MOProtocolVersion, int64(defines.MORPCVersion124))
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			features, err := pb.RequiredRemoteExpressionFeatures(p)
 			require.NoError(t, err)
 			require.False(t, features.LoadFKIgnoreCheck)
 
 			check := findPlanFunctionExpr(p, "_fk_ignore_check")
 			require.NotNil(t, check)
-			executor, err := colexec.NewExpressionExecutor(proc, check)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, check)
 			executor.Free()
 		})
 	}
@@ -211,8 +207,7 @@ func TestLoadForeignKeyBarrierBeforeIndexFanout(t *testing.T) {
 			table.Indexes = append(table.Indexes, &unique)
 			idx := mock.ctxt.tables[unique.IndexTableName]
 			idx.Cols[idx.Name2ColIndex[catalog.IndexTablePrimaryColName]].Typ = table.Cols[0].Typ
-			p, err := runOneStmt(mock, t, "load data inline format='csv', data='1,alpha,1' "+tc.policy+" into table docs_ft fields terminated by ',' (id,body,payload)")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "load data inline format='csv', data='1,alpha,1' "+tc.policy+" into table docs_ft fields terminated by ',' (id,body,payload)")
 			q := p.GetQuery()
 			assertEverySinkStepHasConsumer(t, q)
 			predicate := "_load_fk_ignore_check"

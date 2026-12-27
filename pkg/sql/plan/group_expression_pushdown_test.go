@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -34,19 +33,16 @@ import (
 func newGroupingExpressionTestBuilder(t *testing.T, proc *process.Process) *QueryBuilder {
 	t.Helper()
 	integer, text := types.T_int64.ToType().PlanType(), types.New(types.T_varchar, 64, 0).PlanType()
-	substring, err := BindFuncExprImplByPlanExpr(proc.Ctx, "substr", []*planpb.Expr{
+	substring := mustBindFunction(t, proc.Ctx, "substr", []*planpb.Expr{
 		GetColExpr(text, 0, 2), makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2),
 	})
-	require.NoError(t, err)
 	substring.Typ.Width = 2
 	annotateStringLengthSource(substring, proc)
 	require.NotNil(t, substring.PreparedNumeric.GetStringDomainSource())
-	on, err := BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*planpb.Expr{
+	on := mustBindFunction(t, proc.Ctx, "=", []*planpb.Expr{
 		GetColExpr(integer, 0, 0), GetColExpr(integer, 1, 0),
 	})
-	require.NoError(t, err)
-	count, err := BindFuncExprImplByPlanExpr(proc.Ctx, "count", []*planpb.Expr{GetColExpr(integer, 0, 1)})
-	require.NoError(t, err)
+	count := mustBindFunction(t, proc.Ctx, "count", []*planpb.Expr{GetColExpr(integer, 0, 1)})
 	query := &planpb.Query{StmtType: planpb.Query_SELECT, Steps: []int32{3}, Nodes: []*planpb.Node{
 		{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN,
 			Stats: &planpb.Stats{Outcnt: 1000000, Cost: 1000000, BlockNum: 1000}},
@@ -202,8 +198,7 @@ func TestPushdownGroupingExpressionGuards(t *testing.T) {
 			*e = *cast
 		}},
 		{"volatile", func(_ *QueryBuilder, _, _ *planpb.Node, e *planpb.Expr) {
-			random, err := BindFuncExprImplByPlanExpr(proc.Ctx, "rand", nil)
-			require.NoError(t, err)
+			random := mustBindFunction(t, proc.Ctx, "rand", nil)
 			*e = *random
 		}},
 		{"sourced_length", func(_ *QueryBuilder, _, _ *planpb.Node, e *planpb.Expr) {
@@ -262,10 +257,9 @@ func TestOptimizePushesGroupingExpressionBeforeJoin(t *testing.T) {
 		cache.Set(table.TblId, stats)
 	}
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{MockCompilerContext: mock, statsCache: cache}}
-	stmt, err := mysql.ParseOne(proc.Ctx, `select substr(s.s_comment,1,2), l.l_shipdate, count(*)
+	stmt := mustParseStmt(t, proc.Ctx, `select substr(s.s_comment,1,2), l.l_shipdate, count(*)
 		from lineitem l join supplier s on l.l_suppkey=s.s_suppkey
-		group by substr(s.s_comment,1,2), l.l_shipdate having count(*) > 1`, 1)
-	require.NoError(t, err)
+		group by substr(s.s_comment,1,2), l.l_shipdate having count(*) > 1`)
 	defer stmt.Free()
 	// This includes ConstantFold and node compaction after createQuery, not
 	// merely BuildPlan or direct invocation of the new rewrite.

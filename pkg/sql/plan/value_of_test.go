@@ -25,8 +25,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -141,8 +139,7 @@ func buildMultiValuePlanWithSQLBody(t *testing.T, sql, sqlBody string) (*Plan, e
 func buildMultiValuePlanCounted(t *testing.T, sql, sqlBody string) (*Plan, map[string]int, error) {
 	ctx := &multiValueMockCompilerContext{MockCompilerContext: newTestCompiler(t, true), t: t, sqlBody: sqlBody,
 		resolved: make(map[string]int)}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 	built, err := BuildPlan(ctx, stmt, false, nil)
 	return built, ctx.resolved, err

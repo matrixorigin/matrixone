@@ -25,9 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -90,8 +87,7 @@ func TestDecimalRoundingReturnMetadata(t *testing.T) {
 			if test.digits != nil {
 				args = append(args, digitsArg(*test.digits))
 			}
-			got, err := BindFuncExprImplByPlanExpr(context.Background(), test.function, args)
-			require.NoError(t, err)
+			got := mustBindFunction(t, context.Background(), test.function, args)
 			require.Equal(t, makePlan2Type(&test.want), got.Typ)
 		})
 	}
@@ -100,16 +96,10 @@ func TestDecimalRoundingReturnMetadata(t *testing.T) {
 func TestCTASDecimalRoundingMetadataAtMaxPrecision(t *testing.T) {
 	for _, function := range []string{"ceil", "ceiling", "floor", "round", "truncate"} {
 		t.Run(function, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(
-				t.Context(), dialect.MYSQL,
-				"create table rounded as select "+function+"(cast(1 as decimal(65,0)), -1) as x",
-				1,
-			)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table rounded as select "+function+"(cast(1 as decimal(65,0)), -1) as x")
 			defer stmt.Free()
 
-			logicPlan, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-			require.NoError(t, err)
+			logicPlan := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 			cols := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.NotEmpty(t, cols)
 			resultType := cols[0].Typ
@@ -121,11 +111,9 @@ func TestCTASDecimalRoundingMetadataAtMaxPrecision(t *testing.T) {
 			// dump/restore and SHOW CREATE TABLE can round-trip it.
 			roundTripSQL := "create table rounded_copy (x " +
 				makeTypeByPlan2Type(resultType).DescString() + ")"
-			roundTripStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, roundTripSQL, 1)
-			require.NoError(t, err)
+			roundTripStmt := mustParseStmt(t, t.Context(), roundTripSQL)
 			defer roundTripStmt.Free()
-			_, err = BuildPlan(newTestCompiler(t, false), roundTripStmt, false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, newTestCompiler(t, false), roundTripStmt)
 		})
 	}
 }
@@ -134,10 +122,9 @@ func TestDecimalRoundingVariableDigitsReserveCarry(t *testing.T) {
 	for _, name := range []string{"round", "ceil", "floor", "truncate"} {
 		t.Run(name, func(t *testing.T) {
 			input := types.New(types.T_decimal128, 30, 2)
-			got, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*planpb.Expr{
+			got := mustBindFunction(t, t.Context(), name, []*planpb.Expr{
 				decimalArithmeticTestColumn(input, 0), decimalArithmeticTestColumn(types.T_int64.ToType(), 1),
 			})
-			require.NoError(t, err)
 			want := int32(31)
 			if name == "truncate" {
 				want = 30
@@ -156,18 +143,14 @@ func TestDecimalRoundCarryFeedsArithmetic(t *testing.T) {
 			proc := testutil.NewPlanProcess(t)
 			inputType := types.New(types.T_decimal64, 15, 0)
 			column := decimalArithmeticTestColumn(inputType, 0)
-			square, err := BindFuncExprImplByPlanExpr(t.Context(), "*", []*planpb.Expr{column, column})
-			require.NoError(t, err)
+			square := mustBindFunction(t, t.Context(), "*", []*planpb.Expr{column, column})
 			digits := makePlan2Int64ConstExprWithType(-30)
 			if variableDigits {
 				digits = decimalArithmeticTestColumn(types.T_int64.ToType(), 1)
 			}
-			rounded, err := BindFuncExprImplByPlanExpr(t.Context(), "round", []*planpb.Expr{square, digits})
-			require.NoError(t, err)
-			product, err := BindFuncExprImplByPlanExpr(t.Context(), "*", []*planpb.Expr{rounded, rounded})
-			require.NoError(t, err)
-			executor, err := colexec.NewExpressionExecutor(proc, product)
-			require.NoError(t, err)
+			rounded := mustBindFunction(t, t.Context(), "round", []*planpb.Expr{square, digits})
+			product := mustBindFunction(t, t.Context(), "*", []*planpb.Expr{rounded, rounded})
+			executor := mustNewExecutor(t, proc, product)
 			defer executor.Free()
 			input := batch.NewWithSize(2)
 			defer input.Clean(proc.Mp())
@@ -223,12 +206,9 @@ func TestDecimalDirectedRoundingPositionFeedsArithmetic(t *testing.T) {
 					if variable {
 						digits = decimalArithmeticTestColumn(types.T_int64.ToType(), 2)
 					}
-					rounded, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*planpb.Expr{decimalArithmeticTestColumn(valueType, 0), digits})
-					require.NoError(t, err)
-					product, err := BindFuncExprImplByPlanExpr(t.Context(), "*", []*planpb.Expr{rounded, decimalArithmeticTestColumn(factorType, 1)})
-					require.NoError(t, err)
-					executor, err := colexec.NewExpressionExecutor(proc, product)
-					require.NoError(t, err)
+					rounded := mustBindFunction(t, t.Context(), name, []*planpb.Expr{decimalArithmeticTestColumn(valueType, 0), digits})
+					product := mustBindFunction(t, t.Context(), "*", []*planpb.Expr{rounded, decimalArithmeticTestColumn(factorType, 1)})
+					executor := mustNewExecutor(t, proc, product)
 					t.Cleanup(executor.Free)
 					result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 					if tc.rejected {

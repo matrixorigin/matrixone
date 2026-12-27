@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -65,8 +64,7 @@ func TestInlineLoadSerializesSourceParam(t *testing.T) {
 			name: "binder",
 			build: func(t *testing.T, sql string) *Plan {
 				mock := newTestOptimizer(t)
-				pn, err := runOneStmt(mock, t, sql)
-				require.NoError(t, err)
+				pn := mustPlan(t, mock, sql)
 				return pn
 			},
 		},
@@ -74,8 +72,7 @@ func TestInlineLoadSerializesSourceParam(t *testing.T) {
 			name: "legacy",
 			build: func(t *testing.T, sql string) *Plan {
 				ctx := newTestCompiler(t, true)
-				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), sql)
 				defer stmt.Free()
 				pn, err := buildLoad(stmt.(*tree.Load), ctx, false)
 				require.NoError(t, err)

@@ -81,8 +81,7 @@ func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
 	}
 
 	t.Run("a later valid plan still builds on the same process", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `select a from bvt_test2.t2`)
-		require.NoError(t, err)
+		mustPlan(t, mock, `select a from bvt_test2.t2`)
 	})
 }
 
@@ -123,8 +122,7 @@ func TestJoinOnForwardReferenceControls(t *testing.T) {
 	}
 	for _, tc := range noErrorCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err, tc.sql)
+			mustPlan(t, mock, tc.sql)
 		})
 	}
 
@@ -200,12 +198,11 @@ func TestJoinOnNestedScopeResolution(t *testing.T) {
 		// s1.c resolves only against the inner scope's s1 (bvt_test1.t1 has
 		// c); the outer s1 (bvt_test2.t3) has no c, so success proves the
 		// innermost binding owns the reference.
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			select o.a
 			from bvt_test1.t1 as o
 			left join bvt_test2.t3 as s1 on o.a = s1.a
 			where exists (select s1.c from bvt_test1.t1 as s1 where s1.b > 0)`)
-		require.NoError(t, err)
 	})
 }
 
@@ -329,12 +326,11 @@ func TestJoinOnSubqueryClauseDiagnosticsOwnership(t *testing.T) {
 	})
 
 	t.Run("valid correlation through the same ON-delegated path still binds", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			SELECT o.a
 			FROM bvt_test1.t1 AS o
 			JOIN bvt_test2.t2 AS j ON EXISTS (
 				SELECT s.a FROM bvt_test2.t2 AS s WHERE o.a = s.a
 			)`)
-		require.NoError(t, err)
 	})
 }

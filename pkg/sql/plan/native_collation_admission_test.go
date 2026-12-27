@@ -130,11 +130,9 @@ func TestCollationCatalogAdmissionPreservesAllowedDomainsAndReuse(t *testing.T) 
 				// The admission visitor is per call; an error must not poison
 				// the same compiler context's subsequent legacy query.
 				col.Typ.Charset, col.Typ.CollationVersion, table.KeyFormat = 3, 0, 0
-				stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL, "select 1 from nation", 1)
-				require.NoError(t, err)
+				stmt = mustParseStmt(t, t.Context(), "select 1 from nation")
 				defer stmt.Free()
-				_, err = BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, err)
+				mustBuildPlan(t, ctx, stmt)
 			})
 		}
 	}

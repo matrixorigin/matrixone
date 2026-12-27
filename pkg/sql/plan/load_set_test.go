@@ -95,9 +95,7 @@ func TestLoadSetCollatedNullIfValidation(t *testing.T) {
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
 			ctx := newTestCompiler(t, true)
-			statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
-				"LOAD DATA INLINE FORMAT='csv', DATA='x,y' INTO TABLE nation SET n_name=nullif(n_name,'NULL'),n_name="+tc.expression, 1)
-			require.NoError(t, err)
+			statement := mustParseStmt(t, ctx.GetContext(), "LOAD DATA INLINE FORMAT='csv', DATA='x,y' INTO TABLE nation SET n_name=nullif(n_name,'NULL'),n_name="+tc.expression)
 			defer statement.Free()
 			load := statement.(*tree.Load)
 			original := tree.String(load, dialect.MYSQL)
@@ -117,9 +115,7 @@ func TestLoadSetCollatedNullIfValidation(t *testing.T) {
 
 func TestLoadSetSupportedNullIfRebind(t *testing.T) {
 	ctx := newTestCompiler(t, true)
-	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
-		"LOAD DATA INLINE FORMAT='csv', DATA='x,y' INTO TABLE nation SET n_name=NuLlIf(n_name,'NULL'),n_name=nullif(n_name,'')", 1)
-	require.NoError(t, err)
+	statement := mustParseStmt(t, ctx.GetContext(), "LOAD DATA INLINE FORMAT='csv', DATA='x,y' INTO TABLE nation SET n_name=NuLlIf(n_name,'NULL'),n_name=nullif(n_name,'')")
 	defer statement.Free()
 	param := statement.(*tree.Load).Param
 	for range 2 {

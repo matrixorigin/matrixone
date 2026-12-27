@@ -380,8 +380,7 @@ func TestLateGroupFetchAliasRollback(t *testing.T) {
 
 	planWithHints := func(hints string) (*planpb.Query, *QueryBuilder) {
 		ctx := lateGroupFetchTPCHContext(t, 10, hints, nil)
-		stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
 		defer stmt.Free()
 		var builder *QueryBuilder
 		p, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(planpb.Query_SELECT, ctx, stmt.(*tree.Select), false, false,

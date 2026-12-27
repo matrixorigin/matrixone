@@ -64,8 +64,7 @@ func TestCalendarIntervalTypedBinding(t *testing.T) {
 }
 
 func TestCalendarIntervalPreparedTimeKeepsLegacyNormalizer(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t, "prepare calendar_time from select date_add(cast('12:00:00' as time(6)), interval ? second)")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare calendar_time from select date_add(cast('12:00:00' as time(6)), interval ? second)")
 	p := prepared.GetDcl().GetPrepare().GetPlan()
 	require.Nil(t, findPlanFunctionExpr(p, "to_calendar_interval"))
 	for _, typ := range []types.Type{types.New(types.T_decimal64, 18, 7), types.T_float64.ToType()} {
@@ -77,8 +76,7 @@ func TestCalendarIntervalPreparedTimeKeepsLegacyNormalizer(t *testing.T) {
 
 func TestCalendarIntervalPersistedAdmission(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, "to_calendar_interval", []*planpb.Expr{makeVarcharColumnExpr(0, 0), makeInt64Const(int64(types.Day))})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, proc.Ctx, "to_calendar_interval", []*planpb.Expr{makeVarcharColumnExpr(0, 0), makeInt64Const(int64(types.Day))})
 	for _, col := range []*planpb.ColDef{
 		{Default: &planpb.Default{Expr: expr}},
 		{GeneratedCol: &planpb.GeneratedCol{Expr: expr, IsStored: true}},

@@ -151,8 +151,7 @@ func TestViewMetadataShowValuesUsesCurrentTypes(t *testing.T) {
 	stmts, err := mysql.Parse(ctx.GetContext(), "show table_values from tpch.v1", 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
-	p, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmts[0])
 	cols := GetResultColumnsFromPlan(p)
 	require.Len(t, cols, 2)
 	for _, col := range cols {
@@ -182,8 +181,7 @@ func TestViewMetadataShowConsumersTrackSourceAndTarget(t *testing.T) {
 			stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			p, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmts[0])
 			var names []string
 			for _, ref := range p.GetQuery().GetCatalogDependencies() {
 				names = append(names, ref.ObjName)

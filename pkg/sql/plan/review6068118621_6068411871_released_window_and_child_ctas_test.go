@@ -98,8 +98,7 @@ func TestCTASPageInferencePreservesSource(t *testing.T) {
 		"(select 7 as a limit 5 offset 1) limit 3 offset 1",
 		"with w as (select 99 as a) (select a from w) limit 1",
 	} {
-		stmt, err := mysql.ParseOne(ctx.GetContext(), "create table pg189.dst as "+query, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), "create table pg189.dst as "+query)
 		source := stmt.(*tree.CreateTable).AsSource
 		before := tree.String(source, dialect.MYSQL)
 		for _, prepared := range []bool{false, true} {

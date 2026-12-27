@@ -209,8 +209,7 @@ func TestBuildPlanElidesStableLiteralGroupKeys(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 
 			var aggregate, projection *pbplan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -240,8 +239,7 @@ func TestBuildPlanPreservesLiteralGroupKeysForGroupingExtensions(t *testing.T) {
 	}
 	for _, sql := range queries {
 		t.Run(sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 
 			foundLiteralGroup := false
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -334,8 +332,7 @@ func TestBuildPlanPreservesLogicalConstantGroupKeysForSample(t *testing.T) {
 	}
 	for _, test := range accepted {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 
 			var sample *pbplan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {

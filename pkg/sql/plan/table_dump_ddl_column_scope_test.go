@@ -27,11 +27,9 @@ import (
 
 func tableDumpDDLCreate(t *testing.T, ctx CompilerContext, sql string) *planpb.TableDef {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
-	value, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	value := mustBuildPlan(t, ctx, stmt)
 	return value.GetDdl().GetCreateTable().GetTableDef()
 }
 
@@ -184,8 +182,7 @@ func TestTableDumpDDLColumnScopeBindings(t *testing.T) {
 					if supplied != nil {
 						suppliedBefore = proto.Clone(supplied)
 					}
-					sensitive, err := AnalyzeTableDumpBindings(ctx, target, supplied)
-					require.NoError(t, err)
+					sensitive := mustAnalyzeDumpBindings(t, ctx, target, supplied)
 					require.Equal(t, varies, sensitive, "both whole owners and v1 classification must retain sensitivity")
 					require.True(t, proto.Equal(targetBefore, target), "target declaration mutated")
 					if supplied != nil {
@@ -249,8 +246,7 @@ func TestTableDumpDDLColumnVisitor(t *testing.T) {
 		column     bool
 	}{{"1", false}, {"abs(-1)", false}, {"a", true}, {"ddl_scope.a", true}} {
 		t.Run(tc.expression, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+tc.expression, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select "+tc.expression)
 			defer stmt.Free()
 			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			visitor := &tableDumpExpressionVisitor{}

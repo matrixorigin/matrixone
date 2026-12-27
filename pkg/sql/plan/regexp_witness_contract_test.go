@@ -140,8 +140,7 @@ func TestRegexpRepeatUnknownCountPrepare(t *testing.T) {
 func TestRegexpRepeatUnknownCountDeclaredType(t *testing.T) {
 	for _, source := range []string{"repeat('',null)", "repeat('',cast(null as signed))", "repeat('',@n)"} {
 		t.Run(source, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, "select "+source)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select "+source)
 			q := p.GetQuery()
 			expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
 			declared := regexpDeclaredStringType(expr)
@@ -182,8 +181,7 @@ func TestStringDeclarationWitnessBounds(t *testing.T) {
 		{"substring(cast('abc' as char(3)),2147483648)", 3},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.source)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select "+tc.source)
 			q := p.GetQuery()
 			require.NotNil(t, q)
 			expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
@@ -244,8 +242,7 @@ func TestStringWitnessFamiliesLinearSpace(t *testing.T) {
 				previous := 0
 				for _, depth := range []int{16, 32, 64, 128, 256} {
 					sql := witnessFamilySQL(kind, depth, prepare)
-					p, err := runOneStmt(newTestOptimizer(t), t, sql)
-					require.NoError(t, err)
+					p := mustPlanSQL(t, sql)
 					size := proto.Size(p)
 					require.LessOrEqual(t, size, 1024*depth+4096, "per-node metadata must be bounded, not an entire source chain")
 					if previous != 0 {

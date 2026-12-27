@@ -35,11 +35,10 @@ func TestPreparedInsertSelectKeepsWriteExpressionPhysicalType(t *testing.T) {
 	g := proto.Clone(v).(*planpb.ColDef)
 	g.Name = "g"
 	g.Default = &planpb.Default{NullAbility: true}
-	generated, err := BindFuncExprImplByPlanExpr(context.Background(), "+", []*planpb.Expr{
+	generated := mustBindFunction(t, context.Background(), "+", []*planpb.Expr{
 		{Typ: v.Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "v"}}},
 		makePlan2Int32ConstExprWithType(1),
 	})
-	require.NoError(t, err)
 	generated.Typ = g.Typ
 	g.GeneratedCol = &planpb.GeneratedCol{Expr: generated, IsStored: true}
 	rowID := proto.Clone(source.Cols[len(source.Cols)-1]).(*planpb.ColDef)
@@ -54,10 +53,8 @@ func TestPreparedInsertSelectKeepsWriteExpressionPhysicalType(t *testing.T) {
 	mock.ctxt.objects[table.Name] = &planpb.ObjectRef{Obj: int64(table.TblId), ObjName: table.Name}
 	mock.ctxt.id2name[table.TblId] = table.Name
 
-	prepared, err := runOneStmt(mock, t,
-		"prepare p from 'insert into issue_29146_gen(id,v) "+
-			"select n_nationkey,n_regionkey+? from nation where n_nationkey<=?'")
-	require.NoError(t, err)
+	prepared := mustPlan(t, mock, "prepare p from 'insert into issue_29146_gen(id,v) "+
+		"select n_nationkey,n_regionkey+? from nation where n_nationkey<=?'")
 	original := prepared.GetDcl().GetPrepare().Plan
 	foundAssignmentCast := false
 	require.NoError(t, planpb.VisitExpressionsInOwner(original, func(root *planpb.Expr) error {

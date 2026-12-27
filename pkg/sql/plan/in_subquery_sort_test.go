@@ -105,8 +105,7 @@ func TestInSubqueryRetainsSortForNestedLocks(t *testing.T) {
 
 func inSubquerySortCounts(t *testing.T, sql string) (inner, outer int) {
 	t.Helper()
-	logical, err := runOneStmt(newTestOptimizer(t), t, sql)
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, sql)
 	query := logical.GetQuery()
 	require.NotNil(t, query)
 	var foundInner bool
@@ -179,10 +178,9 @@ func TestInSubquerySortOwnershipAndLineage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			typ := makePlan2Int64ConstExprWithType(0).Typ
 			outer := GetColExpr(typ, leftTag, 0)
-			equality, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+			equality := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 				outer, GetColExpr(typ, resultTag, 0),
 			})
-			require.NoError(t, err)
 			nodes := []*planpb.Node{
 				{NodeId: leftID, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{leftTag}},
 				{NodeId: scanID, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{scanTag},

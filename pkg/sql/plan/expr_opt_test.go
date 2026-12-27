@@ -24,8 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -59,8 +57,7 @@ func TestDoMergeFiltersOnCompositeKeyTemporalDomains(t *testing.T) {
 					arms[i], err = BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{DeepCopyExpr(col), rhs})
 					require.NoError(t, err)
 				}
-				filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", arms)
-				require.NoError(t, err)
+				filter := mustBindFunction(t, ctx.GetContext(), "or", arms)
 				for _, lowerCompoundKey := range []bool{false, true} {
 					merged := builder.doMergeFiltersOnCompositeKey(lowerCompoundKey, table, tag, DeepCopyExpr(filter))
 					require.Len(t, merged, 1)
@@ -90,8 +87,7 @@ func TestDoMergeFiltersOnCompositeKeyTemporalDomains(t *testing.T) {
 						require.NoError(t, vector.AppendFixed(input.Vecs[0], stamp, false, proc.Mp()))
 					}
 					input.SetRowCount(3)
-					executor, err := colexec.NewExpressionExecutor(proc, folded)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, folded)
 					defer executor.Free()
 					result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 					require.NoError(t, err)
@@ -168,8 +164,7 @@ func TestDoMergeFiltersOnCompositeKeyKeepsJSONNumericPredicates(t *testing.T) {
 							op = ">="
 						}
 					}
-					e, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), op, []*planpb.Expr{left, right})
-					require.NoError(t, err)
+					e := mustBindFunction(t, ctx.GetContext(), op, []*planpb.Expr{left, right})
 					return e
 				}
 				var residuals []*planpb.Expr
@@ -214,8 +209,7 @@ func TestDoMergeFiltersOnCompositeKeyMergesOnlyCompatibleOrArms(t *testing.T) {
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		e, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, ctx.GetContext(), name, args)
 		return e
 	}
 	jsonValue := func(text string) *planpb.Expr {
@@ -420,10 +414,9 @@ func TestLeadingCompositeRangeWithReversedOperands(t *testing.T) {
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	table := makeExprOptCompositeClusterKeyTableDef()
-	filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<", []*planpb.Expr{
+	filter := mustBindFunction(t, ctx.GetContext(), "<", []*planpb.Expr{
 		MakePlan2Int64ConstExprWithType(2), makeExprOptInt64Col(tag, 0, "a"),
 	})
-	require.NoError(t, err)
 	builder.qry.Nodes = []*planpb.Node{{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{tag}, TableDef: table, FilterList: []*planpb.Expr{filter}}}
 	builder.appendCompoundKeyBlockFilters(0)
 	require.Len(t, builder.qry.Nodes[0].BlockFilterList, 1)
@@ -460,10 +453,8 @@ func TestLeadingCompositeRangeReachableFromSQL(t *testing.T) {
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			table := tc.table
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
+			built := mustBuildPlan(t, ctx, stmt)
 			found := false
 			for _, node := range built.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_TABLE_SCAN || node.TableDef.Name != table.Name {
@@ -514,10 +505,8 @@ func TestCompositePartBlockFilterDoesNotReadRewrittenPart(t *testing.T) {
 	table.TblId = 29508
 	ctx.tables[table.Name] = table
 	ctx.objects[table.Name] = &planpb.ObjectRef{Obj: int64(table.TblId), ObjName: table.Name, SchemaName: "tpch"}
-	stmt, err := mysql.ParseOne(ctx.GetContext(), "select a from part_probe where a = 10 and b = 20", 1)
-	require.NoError(t, err)
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), "select a from part_probe where a = 10 and b = 20")
+	built := mustBuildPlan(t, ctx, stmt)
 	for _, node := range built.GetQuery().Nodes {
 		if node.NodeType != planpb.Node_TABLE_SCAN || node.TableDef.Name != table.Name {
 			continue
@@ -624,11 +613,10 @@ func TestDoMergeFiltersOnCompositeKeyPreservesNullableFoldedInVector(t *testing.
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, true, false)
 	tag := builder.genNewBindTag()
 	aEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 0, "a"), 1)
-	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	bIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makeExprOptInt64Col(tag, 1, "b"),
 		makeExprOptNullableInt64Vec(t, ctx.GetProcess().Mp(), 2),
 	})
-	require.NoError(t, err)
 
 	ret := builder.doMergeFiltersOnCompositeKey(true, makeExprOptCompositeSortKeyTableDef(), tag, aEq, bIn)
 	require.Len(t, ret, 1)
@@ -644,11 +632,10 @@ func TestDoMergeFiltersOnCompositeKeySupportsFoldedStringInVector(t *testing.T) 
 	tableDef.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 	aEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 0, "a"), 1)
 	bCol := planpb.NewColExpr(tableDef.Cols[1].Typ, tag, 1, "b")
-	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	bIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		bCol,
 		makeExprOptStringVec(t, ctx.GetProcess().Mp(), "one", "two"),
 	})
-	require.NoError(t, err)
 
 	ret := builder.doMergeFiltersOnCompositeKey(true, tableDef, tag, aEq, bIn)
 	require.Len(t, ret, 1)
@@ -666,11 +653,10 @@ func TestDoMergeFiltersOnCompositeKeyHandlesConstAndEmptyFoldedInVectors(t *test
 	constData, err := constVec.MarshalBinary()
 	require.NoError(t, err)
 	constVec.Free(ctx.GetProcess().Mp())
-	constIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	constIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makeExprOptInt64Col(tag, 1, "b"),
 		{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: 4, Data: constData}}},
 	})
-	require.NoError(t, err)
 	constRet := builder.doMergeFiltersOnCompositeKey(true,
 		tableDef,
 		tag,
@@ -680,11 +666,10 @@ func TestDoMergeFiltersOnCompositeKeyHandlesConstAndEmptyFoldedInVectors(t *test
 	require.Len(t, constRet, 1)
 	requireCompositeKeyInFilter(t, constRet[0], "in", 3, 1, false)
 
-	emptyIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	emptyIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makeExprOptInt64Col(tag, 1, "b"),
 		MakePlan2Int64VecExprWithType(ctx.GetProcess().Mp()),
 	})
-	require.NoError(t, err)
 	aEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 0, "a"), 1)
 	emptyRet := builder.doMergeFiltersOnCompositeKey(true, tableDef, tag, aEq, emptyIn)
 	require.Equal(t, []*planpb.Expr{aEq, emptyIn}, emptyRet)
@@ -696,11 +681,10 @@ func TestCompositeKeyFoldedInVectorRetainsPartBlockFilters(t *testing.T) {
 	tag := builder.genNewBindTag()
 	tableDef := makeExprOptCompositeSortKeyTableDef()
 	aEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 0, "a"), 1)
-	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	bIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makeExprOptInt64Col(tag, 1, "b"),
 		MakePlan2Int64VecExprWithType(ctx.GetProcess().Mp(), 2, 3),
 	})
-	require.NoError(t, err)
 	builder.qry.Nodes = []*planpb.Node{{
 		NodeType:    planpb.Node_TABLE_SCAN,
 		BindingTags: []int32{tag},
@@ -728,14 +712,12 @@ func TestDoMergeFiltersOnCompositeKeyMergesFoldedInVectorInsideOr(t *testing.T) 
 	tag := builder.genNewBindTag()
 	foldedValues := MakePlan2Int64VecExprWithType(ctx.GetProcess().Mp(), 1, 2)
 	foldedValues.GetVec().StringSource = uint32(types.StringSourceCOMStmt)
-	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	bIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makeExprOptInt64Col(tag, 1, "b"),
 		foldedValues,
 	})
-	require.NoError(t, err)
 	bEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 1, "b"), 3)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{bIn, bEq})
-	require.NoError(t, err)
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{bIn, bEq})
 
 	ret := builder.doMergeFiltersOnCompositeKey(true, makeExprOptCompositeSortKeyTableDef(), tag, orExpr)
 	require.Len(t, ret, 1)
@@ -751,11 +733,10 @@ func TestDoMergeFiltersOnCompositeKeyRejectsMalformedFoldedInVector(t *testing.T
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, true, false)
 	tag := builder.genNewBindTag()
 	aEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 0, "a"), 1)
-	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	bIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makeExprOptInt64Col(tag, 1, "b"),
 		{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: 1}}},
 	})
-	require.NoError(t, err)
 
 	require.NotPanics(t, func() {
 		ret := builder.doMergeFiltersOnCompositeKey(true, makeExprOptCompositeSortKeyTableDef(), tag, aEq, bIn)
@@ -763,8 +744,7 @@ func TestDoMergeFiltersOnCompositeKeyRejectsMalformedFoldedInVector(t *testing.T
 	})
 
 	bEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 1, "b"), 3)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{bIn, bEq})
-	require.NoError(t, err)
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{bIn, bEq})
 	require.NotPanics(t, func() {
 		ret := builder.doMergeFiltersOnCompositeKey(true, makeExprOptCompositeSortKeyTableDef(), tag, orExpr)
 		require.Len(t, ret, 1)
@@ -793,8 +773,7 @@ func TestDoMergeFiltersOnCompositeKeyRejectsFoldedInVectorTypeMismatch(t *testin
 	})
 
 	bEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 1, "b"), 4)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{bIn, bEq})
-	require.NoError(t, err)
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{bIn, bEq})
 	require.NotPanics(t, func() {
 		ret := builder.doMergeFiltersOnCompositeKey(true, makeExprOptCompositeSortKeyTableDef(), tag, orExpr)
 		require.Len(t, ret, 1)
@@ -821,11 +800,10 @@ func TestDoMergeFiltersOnCompositeKeySupportsScaleSensitiveFoldedInVector(t *tes
 	vec.Free(ctx.GetProcess().Mp())
 
 	bCol := planpb.NewColExpr(tableDef.Cols[1].Typ, tag, 1, "b")
-	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	bIn := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		bCol,
 		{Typ: makePlan2Type(&decimalType), Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: 2, Data: data}}},
 	})
-	require.NoError(t, err)
 
 	ret := builder.doMergeFiltersOnCompositeKey(true,
 		tableDef,
@@ -1136,10 +1114,8 @@ func TestDeduplicateBlockFiltersAcrossPlannerRepresentations(t *testing.T) {
 	a := makeExprOptBinaryInt64Expr(t, ctx, ">", makeExprOptInt64Col(tag, 0, "a"), 1)
 	b := makeExprOptBinaryInt64Expr(t, ctx, ">", makeExprOptInt64Col(tag, 0, "a"), 2)
 	c := makeExprOptBinaryInt64Expr(t, ctx, ">", makeExprOptInt64Col(tag, 0, "a"), 3)
-	leftOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{a, b})
-	require.NoError(t, err)
-	nestedOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{leftOr, c})
-	require.NoError(t, err)
+	leftOr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{a, b})
+	nestedOr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{leftOr, c})
 	flatOr := planpb.NewFunctionExpr(nestedOr.Typ, nestedOr.GetF().Func, []*planpb.Expr{DeepCopyExpr(a), DeepCopyExpr(b), DeepCopyExpr(c)})
 
 	listIn := makeExprOptInExpr(t, ctx, tag, 1, 11, 15, 110, 210)
@@ -1406,11 +1382,10 @@ func makeExprOptInt64Col(tag, pos int32, name string) *planpb.Expr {
 func makeExprOptBinaryInt64Expr(t *testing.T, ctx *MockCompilerContext, op string, col *planpb.Expr, val int64) *planpb.Expr {
 	t.Helper()
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), op, []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), op, []*planpb.Expr{
 		col,
 		MakePlan2Int64ConstExprWithType(val),
 	})
-	require.NoError(t, err)
 	return expr
 }
 
@@ -1420,14 +1395,13 @@ func makeExprOptInExpr(t *testing.T, ctx *MockCompilerContext, tag, pos int32, v
 	for i, value := range values {
 		items[i] = MakePlan2Int64ConstExprWithType(value)
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx.GetContext(), "in", []*planpb.Expr{
 		makeExprOptInt64Col(tag, pos, "b"),
 		{
 			Typ:  planpb.Type{Id: int32(types.T_int64)},
 			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: items}},
 		},
 	})
-	require.NoError(t, err)
 	return expr
 }
 

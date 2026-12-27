@@ -74,8 +74,7 @@ func TestLowPrecFloatAggregatesWidenToFloat32(t *testing.T) {
 
 	for _, name := range []string{"min", "max", "sum", "avg"} {
 		// The float32 aggregate is the reference for the widened return type.
-		ref, err := GetFunctionByName(ctx, name, []types.Type{f32})
-		require.NoError(t, err, name)
+		ref := mustResolveFunction(t, ctx, name, []types.Type{f32})
 
 		for _, oid := range lowPrecFloatOids {
 			got, err := GetFunctionByName(ctx, name, []types.Type{oid.ToType()})

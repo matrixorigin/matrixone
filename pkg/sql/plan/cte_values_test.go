@@ -63,13 +63,11 @@ func TestValuesStatementCtePublicPlan(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, err := runOneStmt(newTestOptimizer(t), t, tc.target)
-			require.NoError(t, err)
+			target := mustPlanSQL(t, tc.target)
 			if tc.control == "" {
 				return
 			}
-			control, err := runOneStmt(newTestOptimizer(t), t, tc.control)
-			require.NoError(t, err)
+			control := mustPlanSQL(t, tc.control)
 
 			got, want := GetResultColumnsFromPlan(target), GetResultColumnsFromPlan(control)
 			require.Len(t, got, len(want))
@@ -95,7 +93,6 @@ func TestValuesStatementCtePreservesParserAST(t *testing.T) {
 	defer stmt.Free()
 	before := tree.String(stmt, dialect.MYSQL)
 
-	_, err = BuildPlan(mock.CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, mock.CurrentContext(), stmt)
 	require.Equal(t, before, tree.String(stmt, dialect.MYSQL))
 }

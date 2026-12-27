@@ -53,8 +53,7 @@ func TestGetResultColumnsFromPlanPreservesMarkJoinBooleanProvenance(t *testing.T
 		{"literal in control", "select role_id in (7,9)" + source, []planpb.ResultColumnKind{computed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			columns := GetResultColumnsFromPlan(p)
 			require.Len(t, columns, len(tc.want))
 			for i, want := range tc.want {

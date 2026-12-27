@@ -654,8 +654,7 @@ func TestConstructCreateTableSQLPreservesCheckAcrossSQLModes(t *testing.T) {
 		)
 		require.NoError(t, err)
 		defer stmt.Free()
-		built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, &mock.ctxt, stmt)
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}
 
@@ -853,8 +852,7 @@ func TestConstructCreateTableSQLPreservesPropertiesAcrossSQLModes(t *testing.T) 
 			sourceStmt, err := mysql.ParseOneWithSQLMode(t.Context(), tc.sourceSQL, 1, tc.mode)
 			require.NoError(t, err)
 			t.Cleanup(sourceStmt.Free)
-			sourcePlan, err := BuildPlan(&mock.ctxt, sourceStmt, false, nil)
-			require.NoError(t, err)
+			sourcePlan := mustBuildPlan(t, &mock.ctxt, sourceStmt)
 			sourceDef := sourcePlan.GetDdl().GetCreateTable().GetTableDef()
 
 			showSQL, rewritten, err := ConstructCreateTableSQL(&mock.ctxt, sourceDef, nil, false, nil)
@@ -864,13 +862,11 @@ func TestConstructCreateTableSQLPreservesPropertiesAcrossSQLModes(t *testing.T) 
 			replayedStmt, err := mysql.ParseOneWithSQLMode(t.Context(), showSQL, 1, tc.mode)
 			require.NoError(t, err, showSQL)
 			t.Cleanup(replayedStmt.Free)
-			replayedPlan, err := BuildPlan(&mock.ctxt, replayedStmt, false, nil)
-			require.NoError(t, err)
+			replayedPlan := mustBuildPlan(t, &mock.ctxt, replayedStmt)
 			replayedDef := replayedPlan.GetDdl().GetCreateTable().GetTableDef()
 
 			require.Equal(t, tablePropertiesForTest(sourceDef), tablePropertiesForTest(replayedDef))
-			internalPlan, err := BuildPlan(&mock.ctxt, rewritten, false, nil)
-			require.NoError(t, err)
+			internalPlan := mustBuildPlan(t, &mock.ctxt, rewritten)
 			require.Equal(t, tablePropertiesForTest(sourceDef), tablePropertiesForTest(internalPlan.GetDdl().GetCreateTable().GetTableDef()))
 		})
 	}
@@ -1828,8 +1824,7 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 				empty_enum enum(''), enum_flag enum(%s), set_flag set(%s))`, tc.members, tc.members), 1, tc.mode)
 			require.NoError(t, err)
 			t.Cleanup(stmt.Free)
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			original := p.GetDdl().GetCreateTable().GetTableDef()
 			enumType := FindColumn(original.Cols, "enum_flag").Typ
 			members, err := types.DecodeEnumMembers(enumType.Enumvalues, enumType.GetEnumEncoding())
@@ -1853,8 +1848,7 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 				require.NoError(t, err)
 				func() {
 					defer parsed.Free()
-					replayed, err := BuildPlan(ctx, parsed, false, nil)
-					require.NoError(t, err)
+					replayed := mustBuildPlan(t, ctx, parsed)
 					cols := replayed.GetDdl().GetCreateTable().GetTableDef().Cols
 					for _, name := range []string{"flag", "enabled", "disabled", "n", "amount", "integer_flag", "empty_enum", "enum_flag", "set_flag"} {
 						before, after := FindColumn(original.Cols, name), FindColumn(cols, name)

@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -62,11 +60,9 @@ func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
 	compiler := NewMockCompilerContext(true, proc)
 	compiler.tables[table.Name] = &table
 	compiler.objects[table.Name] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: table.Name, Obj: int64(table.TblId)}
-	stmt, err := mysql.ParseOne(t.Context(), "insert into tpch.released_default values ()", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "insert into tpch.released_default values ()")
 	defer stmt.Free()
-	insert, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	insert := mustBuildPlan(t, compiler, stmt)
 	require.Equal(t, planpb.Query_INSERT, insert.GetQuery().StmtType)
 	var insertDefaults []*planpb.Expr
 	for _, node := range insert.GetQuery().Nodes {
@@ -94,8 +90,7 @@ func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
 			col := table.Cols[i]
 			require.Equal(t, tc.name, col.Name)
 			requireUnixTimestampOverload(t, col.Default.Expr, 2)
-			executor, err := colexec.NewExpressionExecutor(proc, insertDefaults[i])
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, insertDefaults[i])
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -111,15 +106,13 @@ func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt, err := mysql.ParseOne(t.Context(), "create table t("+
+	stmt := mustParseStmt(t, t.Context(), "create table t("+
 		"future bigint default (unix_timestamp('3001-01-20 00:00:00')),"+
-		"in_range bigint default (unix_timestamp('3001-01-18 23:59:58')))", 1)
-	require.NoError(t, err)
+		"in_range bigint default (unix_timestamp('3001-01-18 23:59:58')))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	current := built.GetDdl().GetCreateTable().GetTableDef()
-	_, _, err = RecoverTableDumpV1Bindings(compiler, current)
+	_, _, err := RecoverTableDumpV1Bindings(compiler, current)
 	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 
 	legacy, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, current)
@@ -133,10 +126,8 @@ func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 	require.NoError(t, err)
 	var restored planpb.TableDef
 	require.NoError(t, proto.Unmarshal(encoded, &restored))
-	_, err = AnalyzeTableDumpBindings(compiler, &restored, &restored)
-	require.NoError(t, err)
-	_, err = AnalyzeTableDumpBindings(compiler, current, &restored)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, &restored, &restored)
+	mustAnalyzeDumpBindings(t, compiler, current, &restored)
 
 	// A later v1 load into the same catalog can use its saved binding.
 	before := proto.Clone(&restored)
@@ -155,8 +146,7 @@ func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 		t.Helper()
 		expr, err := getDefaultExprForAssignment(t.Context(), col, "", proc, false)
 		require.NoError(t, err)
-		executor, err := colexec.NewExpressionExecutor(proc, expr)
-		require.NoError(t, err)
+		executor := mustNewExecutor(t, proc, expr)
 		defer executor.Free()
 		result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 		require.NoError(t, err)
@@ -172,12 +162,10 @@ func TestTableDumpV1UnixTimestampDefaultWithStableLiteral(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt, err := mysql.ParseOne(t.Context(),
-		"create table t(a bigint default (unix_timestamp('1971-01-01 00:00:00')))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(),
+		"create table t(a bigint default (unix_timestamp('1971-01-01 00:00:00')))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	legacy, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, current)
 	require.NoError(t, err)
@@ -190,10 +178,8 @@ func TestTableDumpV1UnixTimestampDefaultWithStableLiteral(t *testing.T) {
 	}{{"current", current}, {"legacy", legacy}} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := proto.Clone(tc.def)
-			_, err := AnalyzeTableDumpBindings(compiler, tc.def, tc.def)
-			require.NoError(t, err)
-			sensitive, err := AnalyzeTableDumpBindings(compiler, tc.def, nil)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, tc.def, tc.def)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, tc.def, nil)
 			require.False(t, sensitive, "v1 restore has no bound payload, but these overloads agree for the literal")
 			require.True(t, proto.Equal(before, tc.def))
 		})
@@ -206,15 +192,12 @@ func TestTableDumpV1UnixTimestampBoundaryRemainsSensitive(t *testing.T) {
 			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			compiler := NewMockCompilerContext(false, proc)
-			stmt, err := mysql.ParseOne(t.Context(),
-				"create table t(a bigint default (unix_timestamp('"+value+"')))", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(),
+				"create table t(a bigint default (unix_timestamp('"+value+"')))")
 			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmt)
 			def := built.GetDdl().GetCreateTable().GetTableDef()
-			sensitive, err := AnalyzeTableDumpBindings(compiler, def, nil)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, def, nil)
 			require.True(t, sensitive, "v1 has no payload to distinguish the changed range semantics")
 		})
 	}
@@ -224,15 +207,12 @@ func TestTableDumpV1UnixTimestampDatetimeRemainsSensitive(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt, err := mysql.ParseOne(t.Context(),
-		"create table t(a bigint default (unix_timestamp(cast('1971-01-01 00:00:00' as datetime))))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(),
+		"create table t(a bigint default (unix_timestamp(cast('1971-01-01 00:00:00' as datetime))))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
-	sensitive, err := AnalyzeTableDumpBindings(compiler, def, nil)
-	require.NoError(t, err)
+	sensitive := mustAnalyzeDumpBindings(t, compiler, def, nil)
 	require.True(t, sensitive, "v1 cannot distinguish the earlier DATETIME-to-string binding")
 }
 
@@ -240,12 +220,10 @@ func TestTableDumpReleasedUnixTimestampDatetimeOverload(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	compiler := NewMockCompilerContext(false, proc)
-	stmt, err := mysql.ParseOne(t.Context(),
-		"create table t(a bigint default (unix_timestamp(cast('3001-01-20 00:00:00' as datetime))))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(),
+		"create table t(a bigint default (unix_timestamp(cast('3001-01-20 00:00:00' as datetime))))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	legacy := proto.Clone(current).(*planpb.TableDef)
 	found := false
@@ -259,10 +237,8 @@ func TestTableDumpReleasedUnixTimestampDatetimeOverload(t *testing.T) {
 		return nil
 	}))
 	require.True(t, found)
-	_, err = AnalyzeTableDumpBindings(compiler, legacy, legacy)
-	require.NoError(t, err)
-	_, err = AnalyzeTableDumpBindings(compiler, current, legacy)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, legacy, legacy)
+	mustAnalyzeDumpBindings(t, compiler, current, legacy)
 }
 
 func TestTableDumpHistoricalUnixTimestampDatetimeDefault(t *testing.T) {
@@ -277,8 +253,7 @@ func TestTableDumpHistoricalUnixTimestampDatetimeDefault(t *testing.T) {
 			sql := "create table historical_datetime (a " + tc.column +
 				" default (unix_timestamp(cast('" + tc.value + "' as datetime))), " +
 				"b varchar(64) default (monthname('2024-01-01')))"
-			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
 			build := func(legacy bool) *planpb.TableDef {
 				var ctx CompilerContext = compiler
@@ -286,8 +261,7 @@ func TestTableDumpHistoricalUnixTimestampDatetimeDefault(t *testing.T) {
 					ctx = tableDumpBindContext{CompilerContext: compiler,
 						ctx: function.WithUnixTimestampBinding(compiler.GetContext(), function.UnixTimestampBeforeDatetime)}
 				}
-				built, buildErr := BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, buildErr)
+				built := mustBuildPlan(t, ctx, stmt)
 				return built.GetDdl().GetCreateTable().GetTableDef()
 			}
 			source, target := build(true), build(false)
@@ -298,10 +272,8 @@ func TestTableDumpHistoricalUnixTimestampDatetimeDefault(t *testing.T) {
 			var restored planpb.TableDef
 			require.NoError(t, proto.Unmarshal(data, &restored))
 			snapshot := proto.Clone(&restored)
-			_, err = AnalyzeTableDumpBindings(compiler, &restored, &restored)
-			require.NoError(t, err)
-			_, err = AnalyzeTableDumpBindings(compiler, target, &restored)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, &restored, &restored)
+			mustAnalyzeDumpBindings(t, compiler, target, &restored)
 			require.True(t, proto.Equal(snapshot, &restored))
 
 			forged := proto.Clone(&restored).(*planpb.TableDef)

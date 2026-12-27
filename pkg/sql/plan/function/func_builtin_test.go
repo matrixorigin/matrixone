@@ -476,12 +476,11 @@ func mustDecimal128(t *testing.T, v string, width, scale int32) types.Decimal128
 
 func Test_BuiltIn_IntervalRegistered(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	fn, err := GetFunctionByName(proc.Ctx, "interval", []types.Type{
+	fn := mustResolveFunction(t, proc.Ctx, "interval", []types.Type{
 		types.T_float64.ToType(),
 		types.T_int64.ToType(),
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(INTERVAL), fn.fid)
 	require.Equal(t, types.T_int64, fn.retType.Oid)
 }
@@ -490,11 +489,10 @@ func TestToIntervalStringTypesRegistered(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, stringType := range []types.T{types.T_char, types.T_varchar, types.T_text} {
 		t.Run(stringType.String(), func(t *testing.T) {
-			fn, err := GetFunctionByName(proc.Ctx, "to_interval", []types.Type{
+			fn := mustResolveFunction(t, proc.Ctx, "to_interval", []types.Type{
 				stringType.ToType(),
 				types.T_int64.ToType(),
 			})
-			require.NoError(t, err)
 			require.Equal(t, int32(TO_INTERVAL), fn.fid)
 			require.Equal(t, types.T_int64, fn.retType.Oid)
 		})
@@ -976,10 +974,9 @@ func TestBuiltInConvertUsingBatchPublication(t *testing.T) {
 			// Values are staged, not a successful result: publication must fail.
 			require.Equal(t, 128, fc.result.GetResultVector().Length())
 			require.Equal(t, 2, ctx.checks)
-			fn, err := GetFunctionByName(ctx.Context, "convert", []types.Type{
+			fn := mustResolveFunction(t, ctx.Context, "convert", []types.Type{
 				types.T_varchar.ToType(), types.T_varchar.ToType(),
 			})
-			require.NoError(t, err)
 			proc.Ctx = &convertCancelAtPublication{Context: ctx.Context}
 			before := proc.Mp().CurrNB()
 			out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), fc.parameters, fc.fnLength)
@@ -2025,8 +2022,7 @@ func TestSerialExtractBinaryReturnType(t *testing.T) {
 		versioned,
 	} {
 		inputs := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType(), target}
-		fn, err := GetFunctionByName(t.Context(), "serial_extract", inputs)
-		require.NoError(t, err)
+		fn := mustResolveFunction(t, t.Context(), "serial_extract", inputs)
 		want := target
 		if want.Oid == types.T_binary && want.Scale == -1 {
 			want.Scale = 0
@@ -2816,8 +2812,7 @@ func TestBuiltInCurrentTimePrecisionValidation(t *testing.T) {
 				input, err := vector.NewConstFixed(types.T_int64.ToType(), scale, 1, proc.Mp())
 				require.NoError(t, err)
 				defer input.Free(proc.Mp())
-				fn, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType()})
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, proc.Ctx, name, []types.Type{types.T_int64.ToType()})
 				out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
 				if out != nil {
 					defer out.Free(proc.Mp())
@@ -2873,8 +2868,7 @@ func TestTimestampFunctionsIgnoreNullPrecisionValue(t *testing.T) {
 // time rather than folded when the plan is built.
 func TestBuiltInCurrentTimestampReadsStatementTimePerExecution(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	fn, err := GetFunctionByName(proc.Ctx, "now", nil)
-	require.NoError(t, err)
+	fn := mustResolveFunction(t, proc.Ctx, "now", nil)
 	overloadID := fn.GetEncodedOverloadID()
 
 	for _, unixNano := range []int64{

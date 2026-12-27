@@ -21,8 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -64,8 +62,7 @@ func TestSumAvgSQLBindingCoercesNumericOperands(t *testing.T) {
 					table := DeepCopyTableDef(mock.ctxt.tables["nation"], true)
 					table.Cols[1].Typ = makePlan2Type(&source)
 					mock.ctxt.tables["nation"] = table
-					p, err := runOneStmt(mock, t, shape.sql)
-					require.NoError(t, err)
+					p := mustPlan(t, mock, shape.sql)
 					agg := sumAvgTestExpression(t, p, name)
 					require.Len(t, agg.GetF().Args, 1)
 					cast := agg.GetF().Args[0]
@@ -106,8 +103,7 @@ func TestSumAvgDistinctRewriteKeepsNumericCast(t *testing.T) {
 			t.Run(name+"/"+source.Oid.String(), func(t *testing.T) {
 				column := distinctAggTestCol(source.Oid, 1, 1, 100)
 				column.Typ = makePlan2Type(&source)
-				bound, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*planpb.Expr{column})
-				require.NoError(t, err)
+				bound := mustBindFunction(t, t.Context(), name, []*planpb.Expr{column})
 				bound.GetF().Func.Obj = int64(uint64(bound.GetF().Func.Obj) | function.Distinct)
 				builder, outer := newDistinctAggTestBuilder(1_000, 10, 100, []*planpb.Expr{bound})
 				require.NoError(t, builder.optimizeDistinctAgg(1))
@@ -133,9 +129,7 @@ func TestSumAvgPreparedExecutionBinaryNumericLiteral(t *testing.T) {
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 			require.NoError(t, vector.AppendBytes(params, []byte("1"), false, proc.Mp()))
 			proc.SetPrepareParams(params)
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"select cast("+name+"(x'20000000000001') as decimal(38,0)) from nation where n_nationkey <= ?", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select cast("+name+"(x'20000000000001') as decimal(38,0)) from nation where n_nationkey <= ?")
 			t.Cleanup(stmt.Free)
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}}, []any{ParamValue{Value: "1", SourceType: types.T_int64.ToType(), HasSourceType: true}})
 			require.NoError(t, err)
@@ -165,8 +159,7 @@ func TestSumAvgBinaryNumericLiteralBinding(t *testing.T) {
 			for _, window := range []string{"", " over ()"} {
 				t.Run(name+"/"+operand.sql+window, func(t *testing.T) {
 					mock := newTestOptimizer(t)
-					p, err := runOneStmt(mock, t, "select "+name+"("+operand.sql+")"+window+" from nation")
-					require.NoError(t, err)
+					p := mustPlan(t, mock, "select "+name+"("+operand.sql+")"+window+" from nation")
 					agg := sumAvgTestExpression(t, p, name)
 					require.Equal(t, int32(operand.domain), agg.GetF().Args[0].Typ.Id)
 					if operand.domain == types.T_uint64 {

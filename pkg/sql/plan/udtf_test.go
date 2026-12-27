@@ -22,8 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
@@ -35,8 +33,7 @@ import (
 func parseUdtf(t *testing.T, sql string) (*UdtfBody, []types.Type, []types.Type) {
 	t.Helper()
 	ctx := context.Background()
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx, sql)
 	cf := stmt.(*tree.CreateFunction)
 	require.NoError(t, cf.Valid())
 	descriptor, err := EncodeTableUdfReturnDescriptor(ctx, cf.Args, cf.ReturnType.Columns)

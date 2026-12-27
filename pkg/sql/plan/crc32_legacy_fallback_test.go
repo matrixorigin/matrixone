@@ -70,8 +70,7 @@ func TestCRC32LegacyGeneratedFallbackRoutes(t *testing.T) {
 			if tc.name == "modern_load" {
 				table.Fkeys = nil
 			}
-			control, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			control := mustPlan(t, mock, tc.sql)
 			var modern, legacy bool
 			for _, node := range control.GetQuery().Nodes {
 				modern = modern || node.NodeType == planpb.Node_MULTI_UPDATE
@@ -119,8 +118,7 @@ func TestCRC32LegacyGeneratedFallbackForeignKeySetNull(t *testing.T) {
 	table := mock.ctxt.tables["self_ref_cascade"]
 	table.Fkeys[0].OnDelete = planpb.ForeignKeyDef_SET_NULL
 	const sql = "delete from self_ref_cascade where id = 1"
-	control, err := runOneStmt(mock, t, sql)
-	require.NoError(t, err)
+	control := mustPlan(t, mock, sql)
 	var recursiveInsert bool
 	for _, node := range control.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_INSERT && node.InsertCtx != nil && node.InsertCtx.TableDef != nil && node.InsertCtx.TableDef.Name == "self_ref_cascade" {
@@ -213,8 +211,7 @@ func TestCRC32LegacyGeneratedFallbackIncludesVirtual(t *testing.T) {
 	scalar.GetF().Args[0].Typ.Id = int32(types.T_varchar)
 	table := &planpb.TableDef{Cols: []*planpb.ColDef{{GeneratedCol: &planpb.GeneratedCol{Expr: scalar}}}}
 	require.NoError(t, rejectLegacyCRC32GeneratedFallback(context.Background(), table))
-	textJSON, err := BindFuncExprImplByPlanExpr(context.Background(), "crc32", []*Expr{legacyCRC32Expr().GetF().Args[0]})
-	require.NoError(t, err)
+	textJSON := mustBindFunction(t, context.Background(), "crc32", []*Expr{legacyCRC32Expr().GetF().Args[0]})
 	table.Cols[0].GeneratedCol.Expr = textJSON
 	require.NoError(t, rejectLegacyCRC32GeneratedFallback(context.Background(), table))
 }

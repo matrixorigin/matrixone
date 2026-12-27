@@ -122,19 +122,16 @@ func TestCTASGroupingExtensionsSurviveInternalReparse(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			ctx := mock.CurrentContext()
-			stmt, err := mysql.ParseOne(ctx.GetContext(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), test.sql)
 			t.Cleanup(stmt.Free)
 
-			logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			logicPlan := mustBuildPlan(t, ctx, stmt)
 			createTable := logicPlan.GetDdl().GetCreateTable()
 			require.NotNil(t, createTable)
 			generated := createTable.GetCreateAsSelectSql()
 			require.Contains(t, generated, test.wantClause)
 
-			insertStmt, err := mysql.ParseOne(context.Background(), generated, 1)
-			require.NoError(t, err, generated)
+			insertStmt := mustParseStmt(t, context.Background(), generated)
 			t.Cleanup(insertStmt.Free)
 			insert, ok := insertStmt.(*tree.Insert)
 			require.True(t, ok, "generated CTAS SQL must be an INSERT, got %T", insertStmt)
@@ -174,8 +171,7 @@ func TestCTASFullTextPatternSurvivesInternalReparse(t *testing.T) {
 		ct, ok := stmts[0].(*tree.CreateTable)
 		require.True(t, ok)
 		want = findFullTextMatch(t, ct.AsSource.Select).Pattern.(*tree.NumVal).String()
-		logicPlan, err := BuildPlan(ctx, stmts[0], false, nil)
-		require.NoError(t, err)
+		logicPlan := mustBuildPlan(t, ctx, stmts[0])
 		createTable := logicPlan.GetDdl().GetCreateTable()
 		require.NotNil(t, createTable)
 		return createTable.GetCreateAsSelectSql(), want
@@ -221,11 +217,9 @@ func TestCTASConflictModifiersGenerateDML(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			ctx := mock.CurrentContext()
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "CREATE TABLE t "+tc.modifier+" AS SELECT 1", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), "CREATE TABLE t "+tc.modifier+" AS SELECT 1")
 			t.Cleanup(stmt.Free)
-			logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			logicPlan := mustBuildPlan(t, ctx, stmt)
 			require.True(t, strings.HasPrefix(logicPlan.GetDdl().GetCreateTable().GetCreateAsSelectSql(), tc.prefix))
 		})
 	}

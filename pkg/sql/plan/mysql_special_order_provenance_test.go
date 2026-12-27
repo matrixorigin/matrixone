@@ -262,8 +262,7 @@ func requireSingleGroupConcatOrderKeyType(t *testing.T, logicPlan *planpb.Plan, 
 }
 
 func TestMySQLSpecialMultiKeyEnumOrderUsesRawEnumKey(t *testing.T) {
-	logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select id, e from enum_order_t order by e is null, e desc")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select id, e from enum_order_t order by e is null, e desc")
 	var found []*planpb.OrderBySpec
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_SORT {
@@ -326,8 +325,7 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 	}
 	for _, tc := range orderCases {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), tc.sql)
 			requireSingleSortKeyType(t, logicPlan, tc.typ)
 		})
 	}
@@ -353,8 +351,7 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 	}
 	for _, tc := range windowCases {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), tc.sql)
 			requireSingleWindowOrderKeyType(t, logicPlan, tc.typ)
 		})
 	}
@@ -363,9 +360,7 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 func TestMySQLSpecialOrderProvenanceWithDuplicateEnumLabels(t *testing.T) {
 	for _, table := range []string{"enum_duplicate_t", "enum_equal_fold_t"} {
 		t.Run(table+" direct keeps raw ordinal", func(t *testing.T) {
-			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-				"select e from "+table+" order by e")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select e from "+table+" order by e")
 			requireSingleSortKeyType(t, logicPlan, types.T_enum)
 		})
 
@@ -375,8 +370,7 @@ func TestMySQLSpecialOrderProvenanceWithDuplicateEnumLabels(t *testing.T) {
 			"with c as (select e from " + table + ") select row_number() over (order by e) from c",
 		} {
 			t.Run(sql, func(t *testing.T) {
-				_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-				require.NoError(t, err)
+				mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 			})
 		}
 	}
@@ -388,9 +382,7 @@ func TestMySQLSpecialOrderProvenanceWithDuplicateEnumLabels(t *testing.T) {
 }
 
 func TestMySQLSpecialOrderProvenanceSetWithEmptyMember(t *testing.T) {
-	logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-		"select id, s from set_empty_member_t order by s")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select id, s from set_empty_member_t order by s")
 	requireSingleSortKeyType(t, logicPlan, types.T_uint64)
 
 	for _, sql := range []string{
@@ -398,8 +390,7 @@ func TestMySQLSpecialOrderProvenanceSetWithEmptyMember(t *testing.T) {
 		"with c as (select id, s from set_empty_member_t) select id, s from c order by s",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 			requireSingleSortKeyType(t, p, types.T_uint64)
 			require.Nil(t, findPlanFunctionExpr(p, moSetCastValueToIndexFun), "transparent projection must retain raw bitmap")
 		})
@@ -412,8 +403,7 @@ func TestMySQLSpecialOrderProvenanceSetWithEmptyMember(t *testing.T) {
 		"select s from (select s from set_empty_member_t group by s) d order by s",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 			requireSingleSortKeyType(t, p, types.T_uint64)
 			conversion := findPlanFunctionExpr(p, moSetCastValueToIndexFun)
 			require.NotNil(t, conversion)
@@ -448,8 +438,7 @@ func TestMySQLSpecialNumericAggregateIdentity(t *testing.T) {
 			for _, source := range []string{"enum_order_t", "(select e, s from enum_order_t) d"} {
 				sql := "select " + name + "(" + operand + ") from " + source
 				t.Run(sql, func(t *testing.T) {
-					p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-					require.NoError(t, err)
+					p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 					fn := findPlanFunctionExpr(p, name)
 					require.NotNil(t, fn)
 					require.Len(t, fn.GetF().Args, 1)
@@ -470,15 +459,12 @@ func TestMySQLSpecialNumericAggregateIdentity(t *testing.T) {
 		"select sum(s) from (select distinct s from set_empty_member_t) d",
 		"select s, sum(s), avg(s) from set_empty_member_t group by s",
 	} {
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 		require.Equal(t, int32(types.T_float64), sumAvgTestExpression(t, p, "sum").Typ.Id)
 	}
-	_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select s + 0 from set_empty_member_t group by s")
-	require.NoError(t, err)
+	mustPlan(t, newMySQLSpecialOrderMock(t), "select s + 0 from set_empty_member_t group by s")
 	for _, name := range []string{"sum", "avg"} {
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select "+name+"(v) from enum_order_t")
-		require.NoError(t, err)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), "select "+name+"(v) from enum_order_t")
 		fn := findPlanFunctionExpr(p, name)
 		require.NotNil(t, fn)
 		arg := fn.GetF().Args[0]
@@ -500,8 +486,7 @@ func TestPreparedMySQLSpecialNumericAggregateIdentity(t *testing.T) {
 		"select sum(e), avg(s) from (select e, s from enum_order_t) d",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "prepare stmt1 from '"+sql+"'")
-			require.NoError(t, err)
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), "prepare stmt1 from '"+sql+"'")
 			require.NotNil(t, p.GetDcl().GetPrepare())
 			for _, name := range []string{"sum", "avg"} {
 				fn := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, name)
@@ -541,8 +526,7 @@ func TestMySQLSpecialBitwiseAggregateIdentity(t *testing.T) {
 		} {
 			for _, operand := range []string{"e", "s"} {
 				t.Run(name+"/"+tc.name+"/"+operand, func(t *testing.T) {
-					p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.prefix+name+"("+operand+")"+tc.suffix)
-					require.NoError(t, err)
+					p := mustPlan(t, newMySQLSpecialOrderMock(t), tc.prefix+name+"("+operand+")"+tc.suffix)
 					if p.GetDcl().GetPrepare() != nil {
 						p = p.GetDcl().GetPrepare().Plan
 					}
@@ -566,8 +550,7 @@ func TestMySQLSpecialBitwiseAggregateIdentity(t *testing.T) {
 		}
 		for _, operand := range []string{"v", "cast(e as char)", "concat(e, '')"} {
 			t.Run(name+"/string/"+operand, func(t *testing.T) {
-				p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select "+name+"("+operand+") from enum_order_t")
-				require.NoError(t, err)
+				p := mustPlan(t, newMySQLSpecialOrderMock(t), "select "+name+"("+operand+") from enum_order_t")
 				fn := findPlanFunctionExpr(p, name)
 				require.NotNil(t, fn)
 				arg := fn.GetF().Args[0]
@@ -593,8 +576,7 @@ func TestBitCountMySQLSpecialIdentity(t *testing.T) {
 	} {
 		for _, operand := range []string{"e", "s"} {
 			t.Run(tc.name+"/"+operand, func(t *testing.T) {
-				p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.prefix+"bit_count("+operand+")"+tc.suffix)
-				require.NoError(t, err)
+				p := mustPlan(t, newMySQLSpecialOrderMock(t), tc.prefix+"bit_count("+operand+")"+tc.suffix)
 				if p.GetDcl().GetPrepare() != nil {
 					p = p.GetDcl().GetPrepare().Plan
 				}
@@ -613,15 +595,13 @@ func TestBitCountMySQLSpecialIdentity(t *testing.T) {
 	}
 	for _, operand := range []string{"v", "cast(e as char)", "cast(s as char)", "concat(e, '')", "concat(s, '')"} {
 		t.Run("string/"+operand, func(t *testing.T) {
-			p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select bit_count("+operand+") from enum_order_t")
-			require.NoError(t, err)
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), "select bit_count("+operand+") from enum_order_t")
 			fn := findPlanFunctionExpr(p, "bit_count")
 			require.NotNil(t, fn)
 			require.Equal(t, int32(types.T_varchar), fn.GetF().Args[0].Typ.Id)
 		})
 	}
-	_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select bit_count(s) from set_empty_member_t group by s")
-	require.NoError(t, err)
+	mustPlan(t, newMySQLSpecialOrderMock(t), "select bit_count(s) from set_empty_member_t group by s")
 }
 
 func TestStatisticalAggregateNumericDomains(t *testing.T) {
@@ -645,8 +625,7 @@ func TestStatisticalAggregateNumericDomains(t *testing.T) {
 				t.Run(sql, func(t *testing.T) {
 					mock := newMySQLSpecialOrderMock(t)
 					mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
-					p, err := runOneStmt(mock, t, sql)
-					require.NoError(t, err)
+					p := mustPlan(t, mock, sql)
 					if prepared {
 						p = p.GetDcl().GetPrepare().Plan
 					}
@@ -665,9 +644,7 @@ func TestStatisticalAggregateNumericDomains(t *testing.T) {
 			want types.T
 		}{{"e", types.T_uint16}, {"id > 1", types.T_int8}} {
 			t.Run(name+" window "+operand.sql, func(t *testing.T) {
-				p, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-					"select "+name+"("+operand.sql+") over (order by id rows between unbounded preceding and current row) from enum_order_t")
-				require.NoError(t, err)
+				p := mustPlan(t, newMySQLSpecialOrderMock(t), "select "+name+"("+operand.sql+") over (order by id rows between unbounded preceding and current row) from enum_order_t")
 				var aggregate *planpb.Expr
 				for _, node := range p.GetQuery().Nodes {
 					for _, item := range node.WinSpecList {
@@ -694,8 +671,7 @@ func TestMySQLSpecialAggregateDoubleDomainBoundaries(t *testing.T) {
 				"with c as (select e,s from enum_order_t) select " + name + "(" + operand + ") from c",
 			} {
 				t.Run(sql, func(t *testing.T) {
-					p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-					require.NoError(t, err)
+					p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 					fn := sumAvgTestExpression(t, p, name)
 					require.Equal(t, int32(types.T_float64), fn.Typ.Id)
 					require.Equal(t, int32(types.T_float64), fn.GetF().Args[0].Typ.Id)
@@ -704,8 +680,7 @@ func TestMySQLSpecialAggregateDoubleDomainBoundaries(t *testing.T) {
 			for _, expression := range []string{operand + "+0", "cast(" + operand + " as unsigned)", "cast(" + operand + " as decimal(20,0))"} {
 				sql := "select " + name + "(" + expression + ") from enum_order_t"
 				t.Run(sql, func(t *testing.T) {
-					p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-					require.NoError(t, err)
+					p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 					fn := sumAvgTestExpression(t, p, name)
 					require.NotEqual(t, int32(types.T_float64), fn.Typ.Id,
 						"explicit numeric expressions establish their own aggregate domain")
@@ -724,8 +699,7 @@ func TestCanonicalSetCastThroughResultProjection(t *testing.T) {
 			"select s from set_empty_member_t group by s order by s limit 2",
 		} {
 			t.Run(source, func(t *testing.T) {
-				p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select cast(s as "+target+") from ("+source+") d")
-				require.NoError(t, err)
+				p := mustPlan(t, newMySQLSpecialOrderMock(t), "select cast(s as "+target+") from ("+source+") d")
 				conversion := findPlanFunctionExpr(p, moSetCastValueToIndexFun)
 				require.NotNil(t, conversion, "cast must use surviving canonical display, not raw bitmap")
 				require.Empty(t, conversion.Typ.Enumvalues)
@@ -748,8 +722,7 @@ func TestCanonicalSetCastThroughResultProjection(t *testing.T) {
 				}
 			})
 		}
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select cast(s as "+target+") from (select s from set_empty_member_t) d")
-		require.NoError(t, err)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), "select cast(s as "+target+") from (select s from set_empty_member_t) d")
 		require.False(t, planHasVarcharToIntegerCast(p))
 		require.True(t, planHasPlainUint64ColRef(p), "transparent casts must carry raw numeric identity")
 		require.Nil(t, findPlanFunctionExpr(p, moSetCastValueToIndexFun))
@@ -771,13 +744,10 @@ func TestMySQLSpecialOrderProvenanceInGroupConcat(t *testing.T) {
 		{name: "derived expression stays lexical", sql: "select group_concat(e order by concat(e, '')) from (select e from enum_order_t) d", typ: types.T_varchar},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), tc.sql)
 			requireSingleGroupConcatOrderKeyType(t, logicPlan, tc.typ)
 		})
 	}
 
-	_, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-		"select group_concat(e order by e) from (select e from enum_duplicate_t) d")
-	require.NoError(t, err)
+	mustPlan(t, newMySQLSpecialOrderMock(t), "select group_concat(e order by e) from (select e from enum_duplicate_t) d")
 }

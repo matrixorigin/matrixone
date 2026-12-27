@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -39,8 +38,7 @@ func TestWritableRewriteSelectChecksEveryWrapper(t *testing.T) {
 		{"(select id from db.items) limit 1", false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			require.NotNil(t, rewriteSelectClause(stmt, false))
 			require.Equal(t, tc.writable, rewriteSelectClause(stmt, true) != nil)
@@ -153,8 +151,7 @@ func buildRoleRuleDMLTestPlan(t testing.TB, ctx CompilerContext, sql string, pre
 
 func parseRoleRuleDMLTestStatement(t testing.TB, ctx CompilerContext, sql string) tree.Statement {
 	t.Helper()
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	require.NoError(t, parsers.AddRewriteHints(ctx.GetContext(), []tree.Statement{stmt}, sql))
 	return stmt
 }

@@ -50,11 +50,9 @@ func TestPersistedFormatCatalogCompatibility(t *testing.T) {
 				t.Run(fmt.Sprintf("v%d/%s/%s", version, numericType, call), func(t *testing.T) {
 					rt.SetGlobalVariables(moruntime.MOProtocolVersion, version)
 					sql := fmt.Sprintf("create table t(a %s, g varchar(100) generated always as (%s) stored, check (%s = '1'))", numericType, call, call)
-					stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, t.Context(), sql)
 					defer stmt.Free()
-					built, err := BuildPlan(ctx, stmt, false, nil)
-					require.NoError(t, err)
+					built := mustBuildPlan(t, ctx, stmt)
 					data, err := proto.Marshal(built.GetDdl().GetCreateTable().GetTableDef())
 					require.NoError(t, err)
 					// The catalog expression is reused unchanged, even after a downgrade.
@@ -85,12 +83,9 @@ func TestPersistedFormatCatalogCompatibility(t *testing.T) {
 
 func TestPersistedMediumIntCatalogType(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"CREATE TABLE mediumint_catalog (m MEDIUMINT, mu MEDIUMINT UNSIGNED, display_int INT(24))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "CREATE TABLE mediumint_catalog (m MEDIUMINT, mu MEDIUMINT UNSIGNED, display_int INT(24))")
 	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 
 	data, err := proto.Marshal(built.GetDdl().GetCreateTable().GetTableDef())
 	require.NoError(t, err)
@@ -108,8 +103,7 @@ func TestPersistedMediumIntCatalogType(t *testing.T) {
 
 func TestPersistedFormatRoundingAndProjection(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select format(a, 0)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select format(a, 0)")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	binder := NewGeneratedColBinder(proc.Ctx, []string{"a"}, []planpb.Type{{Id: int32(types.T_decimal64), Width: 10, Scale: 1}})
@@ -139,8 +133,7 @@ func TestPersistedFormatRoundingAndProjection(t *testing.T) {
 			needs, err := planpb.RequiresMORPCVersion59NumericFormatArguments(tc.expr)
 			require.NoError(t, err)
 			require.Equal(t, tc.needsV59, needs)
-			executor, err := colexec.NewExpressionExecutor(proc, tc.expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, tc.expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)
@@ -159,12 +152,9 @@ func TestPersistedFormatLegacyPrecisionDomains(t *testing.T) {
 	} {
 		t.Run(precision, func(t *testing.T) {
 			call := "format(1.125," + precision + ")"
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL,
-				"create table t(a varchar(64) default ("+call+"), g varchar(64) generated always as ("+call+") stored, check ("+call+" is not null))", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "create table t(a varchar(64) default ("+call+"), g varchar(64) generated always as ("+call+") stored, check ("+call+" is not null))")
 			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 			data, err := proto.Marshal(built.GetDdl().GetCreateTable().GetTableDef())
 			require.NoError(t, err)
 			var loaded planpb.TableDef
@@ -211,8 +201,7 @@ func TestPersistedFormatBindingScope(t *testing.T) {
 			require.False(t, binder.persistedFormatCompatibility)
 		})
 	}
-	stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select format(1.125,1.5,'en_US')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "select format(1.125,1.5,'en_US')")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	catalog, err := binder.bindPersistedExpr(ast, 0, false)
@@ -234,9 +223,7 @@ func TestPersistedFormatBindingScope(t *testing.T) {
 
 func TestPersistedFormatDefaultCompatibility(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(a varchar(100) default (format(2.5, 0)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(a varchar(100) default (format(2.5, 0)))")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	// Public ON UPDATE grammar currently allows only datetime functions.
@@ -263,8 +250,7 @@ func TestPersistedFormatDefaultCompatibility(t *testing.T) {
 			needs, err := planpb.RequiresMORPCVersion59NumericFormatArguments(&loaded)
 			require.NoError(t, err)
 			require.False(t, needs)
-			executor, err := colexec.NewExpressionExecutor(proc, &loaded)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, &loaded)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)

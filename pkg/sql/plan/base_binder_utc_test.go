@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,8 +42,7 @@ func TestBindUTCFunctionReturnTypeScale(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, test.function, []*Expr{makePlan2Int64ConstExprWithType(test.fsp)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, test.function, []*Expr{makePlan2Int64ConstExprWithType(test.fsp)})
 			require.Equal(t, int32(test.oid), expr.Typ.Id)
 			require.Equal(t, int32(test.fsp), expr.Typ.Width)
 			require.Equal(t, int32(test.fsp), expr.Typ.Scale)
@@ -61,8 +58,7 @@ func TestBindUTCFunctionReturnTypeScale(t *testing.T) {
 		{name: "utc timestamp default scale", function: "utc_timestamp", oid: types.T_datetime},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, test.function, nil)
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, test.function, nil)
 			require.Equal(t, int32(test.oid), expr.Typ.Id)
 			require.Zero(t, expr.Typ.Width)
 			require.Zero(t, expr.Typ.Scale)
@@ -73,11 +69,10 @@ func TestBindUTCFunctionReturnTypeScale(t *testing.T) {
 func TestBindUTCFunctionRejectsInvalidFractionalSecondPrecision(t *testing.T) {
 	ctx := context.Background()
 	column := GetColExpr(Type{Id: int32(types.T_int64)}, 0, 0)
-	expression, err := BindFuncExprImplByPlanExpr(ctx, "+", []*Expr{
+	expression := mustBindFunction(t, ctx, "+", []*Expr{
 		makePlan2Int64ConstExprWithType(1),
 		makePlan2Int64ConstExprWithType(2),
 	})
-	require.NoError(t, err)
 
 	invalidArgs := []struct {
 		name     string
@@ -114,12 +109,9 @@ func TestBuildUTCFunctionReturnTypePrecision(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.function, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select "+test.function+"(0), "+test.function+"(3), "+test.function+"(6)", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select "+test.function+"(0), "+test.function+"(3), "+test.function+"(6)")
 
-			pl, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 			var results []*planpb.Expr
 			for _, node := range pl.GetQuery().Nodes {

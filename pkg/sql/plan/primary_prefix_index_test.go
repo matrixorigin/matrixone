@@ -72,8 +72,7 @@ func TestPrimaryKeyPrefixSecondaryPointAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			addPrimaryPrefixIndexTableForTest(mock)
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			require.Equal(t, tc.index, findFirstIndexScanName(p))
 			if tc.index != "" && tc.name != "covering control" {
 				require.True(t, planHasIndexJoin(p))
@@ -229,8 +228,7 @@ func TestSecondaryDisjunctionBeforeCompositeLowering(t *testing.T) {
 				idx := table.Indexes[0]
 				idx.Parts = []string{"b", catalog.CreateAlias(catalog.CPrimaryKeyColName)}
 				table.Indexes = []*pb.IndexDef{idx}
-				p, err := runOneStmt(mock, t, "select payload from index_hint_t "+hint+" where "+predicate)
-				require.NoError(t, err)
+				p := mustPlan(t, mock, "select payload from index_hint_t "+hint+" where "+predicate)
 				require.Equal(t, "idx_a", findFirstIndexScanName(p))
 			})
 		}
@@ -245,8 +243,7 @@ func TestFullPrimaryPointBeforeSecondaryCosting(t *testing.T) {
 			idx := table.Indexes[1]
 			idx.Parts = []string{"a", "b", "id", catalog.CreateAlias(catalog.CPrimaryKeyColName)}
 			table.Indexes = []*pb.IndexDef{idx}
-			p, err := runOneStmt(mock, t, "select id from index_hint_t "+hint+" where a=1 and id=9")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select id from index_hint_t "+hint+" where a=1 and id=9")
 			want := ""
 			if hint != "" {
 				want = "idx_ab"
@@ -259,8 +256,7 @@ func TestFullPrimaryPointBeforeSecondaryCosting(t *testing.T) {
 func TestPrimaryEqualityAdmission(t *testing.T) {
 	ctx := newTestCompiler(t, true)
 	bind := func(name string, args ...*pb.Expr) *pb.Expr {
-		e, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, ctx.GetContext(), name, args)
 		return e
 	}
 	col := func(pos int32) *pb.Expr { return makeExprOptInt64Col(10, pos, "key") }
@@ -310,8 +306,7 @@ func TestDeferredLogicalNormalization(t *testing.T) {
 	table := makeExprOptCompositeSortKeyTableDef()
 	table.Indexes = []*pb.IndexDef{{IndexName: "idx_c", Parts: []string{"c"}, TableExist: true}}
 	bind := func(name string, args ...*pb.Expr) *pb.Expr {
-		e, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, ctx.GetContext(), name, args)
 		return e
 	}
 	a1 := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 0, "a"), 1)
@@ -399,8 +394,7 @@ func TestPrimaryPointAdmissionRespectsPhysicalLayout(t *testing.T) {
 			idx.Parts = []string{"id", "b", catalog.CreateAlias("id")}
 			table.Indexes = []*pb.IndexDef{idx}
 			mock.ctxt.tables[idx.IndexTableName].Cols[1].Typ = table.Cols[0].Typ
-			p, err := runOneStmt(mock, t, "select "+tc.projection+" from index_hint_t "+tc.hint+" where id=1")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select "+tc.projection+" from index_hint_t "+tc.hint+" where id=1")
 			require.Equal(t, tc.want, findFirstIndexScanName(p))
 		})
 	}

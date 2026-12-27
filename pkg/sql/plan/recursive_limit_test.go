@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -46,8 +45,7 @@ func TestRecursiveCTEPrefixLimit(t *testing.T) {
 			expr, err := recursiveCTEPrefixLimit(context.Background(), MakePlan2Uint64ConstExprWithType(tc.limit), MakePlan2Uint64ConstExprWithType(tc.offset))
 			require.NoError(t, err)
 			require.Equal(t, int32(types.T_uint64), expr.Typ.Id)
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			t.Cleanup(func() { executor.Free() })
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -88,11 +86,10 @@ func TestRecursiveCTEOffsetOutsideFeedback(t *testing.T) {
 		t.Run(union, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
 			t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
-			logicPlan, err := runOneStmt(optimizer, t, fmt.Sprintf(`
+			logicPlan := mustPlan(t, optimizer, fmt.Sprintf(`
 				with recursive c(n) as (
 					select 1 %s select n + 1 from c where n < 10 limit 3 offset 1
 				) select n from c`, union))
-			require.NoError(t, err)
 			var recursive, consumer *planpb.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_RECURSIVE_CTE {
@@ -115,12 +112,11 @@ func TestRecursiveCTEOffsetOutsideFeedback(t *testing.T) {
 func TestRecursiveCTEVolatileOffsetMemoIdentity(t *testing.T) {
 	optimizer := newTestOptimizer(t)
 	t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
-	logicPlan, err := runOneStmt(optimizer, t, `
+	logicPlan := mustPlan(t, optimizer, `
 		with recursive c(n) as (
 			select 1 union all select n + 1 from c where n < 5
 			limit 2 offset cast(nextval('s') as signed)
 		) select n from c order by n`)
-	require.NoError(t, err)
 	var recursive, consumer *planpb.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_RECURSIVE_CTE {
@@ -158,12 +154,11 @@ func TestRecursiveCTEVolatileLimitMemoIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
 			t.Cleanup(optimizer.CurrentContext().GetProcess().Free)
-			logicPlan, err := runOneStmt(optimizer, t, fmt.Sprintf(`
+			logicPlan := mustPlan(t, optimizer, fmt.Sprintf(`
 				with recursive c(n) as (
 					select 1 union all select n + 1 from c where n < 5
 					limit cast(nextval('lim_s') as signed) offset %s
 				) select n from c order by n`, tc.offset))
-			require.NoError(t, err)
 			var recursive, consumer *planpb.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_RECURSIVE_CTE {

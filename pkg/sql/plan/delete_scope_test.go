@@ -47,8 +47,7 @@ func TestIsUnrestrictedDelete(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
 			defer stmt.Free()
 			deleteStmt, ok := stmt.(*tree.Delete)
 			require.True(t, ok)
@@ -369,12 +368,7 @@ func TestNormalizeDeleteOldValueProjectionAcceptsRawScan(t *testing.T) {
 }
 
 func TestIrregularIndexDeleteJoinIsRowScoped(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		newTestOptimizer(t),
-		t,
-		"delete d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "delete d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -433,12 +427,10 @@ func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
 		ctx.statsByID[table.TblId] = stats
 		ctx.statsCache.Set(table.TblId, stats)
 	}
-	stmt, err := mysql.ParseOne(t.Context(),
-		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(),
+		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 	t.Cleanup(stmt.Free)
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 
@@ -474,12 +466,7 @@ func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
 		}
 	}
 
-	logicPlan, err := runOneStmt(
-		mock,
-		t,
-		"delete s,d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "delete s,d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 
 	query := logicPlan.GetQuery()
 	var enumExpr, setExpr *planpb.Expr

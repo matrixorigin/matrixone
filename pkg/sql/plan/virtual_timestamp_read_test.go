@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -152,16 +150,14 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 		return &pb.Expr{Typ: typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{ColPos: pos}}}
 	}
 	table := &pb.TableDef{Name: "legacydag", Cols: []*pb.ColDef{{Name: "ts", ColId: 1, Typ: types.T_timestamp.ToType().PlanType()}}, Name2ColIndex: map[string]int32{"ts": 0}}
-	year, err := BindFuncExprImplByPlanExpr(t.Context(), "year", []*pb.Expr{ref(0, table.Cols[0].Typ)})
-	require.NoError(t, err)
+	year := mustBindFunction(t, t.Context(), "year", []*pb.Expr{ref(0, table.Cols[0].Typ)})
 	table.Cols = append(table.Cols, &pb.ColDef{Name: "g0", ColId: 2, Typ: year.Typ, GeneratedCol: &pb.GeneratedCol{Expr: year}})
 	table.Name2ColIndex["g0"] = 1
 	// g14 is the first column whose read expression exceeds the budget.
 	const lastLevel = 14
 	for level := 1; level <= lastLevel; level++ {
 		previous := ref(int32(level), table.Cols[level].Typ)
-		expr, err := BindFuncExprImplByPlanExpr(t.Context(), "+", []*pb.Expr{previous, DeepCopyExpr(previous)})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, t.Context(), "+", []*pb.Expr{previous, DeepCopyExpr(previous)})
 		name := fmt.Sprintf("g%d", level)
 		table.Cols = append(table.Cols, &pb.ColDef{Name: name, ColId: uint64(level + 2), Typ: expr.Typ, GeneratedCol: &pb.GeneratedCol{Expr: expr}})
 		table.Name2ColIndex[name] = int32(level + 1)
@@ -182,11 +178,9 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	compiler := newTestCompiler(t, false)
 	compiler.tables["legacydag"] = table
 	compiler.objects["legacydag"] = &pb.ObjectRef{SchemaName: "tpch", ObjName: "legacydag", Obj: 12345}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select g14 from legacydag where g14 > 0", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select g14 from legacydag where g14 > 0")
 	defer stmt.Free()
-	pl, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	pl := mustBuildPlan(t, compiler, stmt)
 	projectCount := 0
 	exprNodes := 0
 	visited := make(map[int32]bool)
@@ -220,11 +214,9 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 
 	t.Run("ordered primary key update retains duplicate check", func(t *testing.T) {
 		compiler.isDml = true
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "update legacydag set id=id+10, val=val+1 order by id", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "update legacydag set id=id+10, val=val+1 order by id")
 		defer stmt.Free()
-		update, err := BuildPlan(compiler, stmt, false, nil)
-		require.NoError(t, err)
+		update := mustBuildPlan(t, compiler, stmt)
 		for _, node := range update.GetQuery().Nodes {
 			if node == nil || !node.FilterIsBarrier {
 				continue
@@ -270,11 +262,9 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 		"update legacydag set ts=now(), val=g14",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
-			update, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			update := mustBuildPlan(t, compiler, stmt)
 			stages := 0
 			for _, node := range update.GetQuery().Nodes {
 				if node != nil && node.NodeType == pb.Node_PROJECT && node.ExtraOptions == virtualTimestampStageOption {
@@ -285,7 +275,7 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 			// Inspect the binder plan before optimizer join rewrites change
 			// child ordering and collapse the OLD-key projection chain.
 			builder := NewQueryBuilder(pb.Query_UPDATE, compiler, false, true)
-			_, err = builder.bindUpdate(stmt.(*tree.Update), NewBindContext(builder, nil), NewDMLContext())
+			_, err := builder.bindUpdate(stmt.(*tree.Update), NewBindContext(builder, nil), NewDMLContext())
 			require.NoError(t, err)
 			var join *pb.Node
 			for _, node := range builder.qry.Nodes {

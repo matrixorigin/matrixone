@@ -85,10 +85,9 @@ func makeVolatileJoinFilter(t *testing.T, ctx *MockCompilerContext, tag *int32) 
 		})
 		require.NoError(t, err)
 	}
-	filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<", []*plan.Expr{
+	filter := mustBindFunction(t, ctx.GetContext(), "<", []*plan.Expr{
 		value, makePlan2Float64ConstExprWithType(0.5),
 	})
-	require.NoError(t, err)
 	return filter
 }
 
@@ -203,16 +202,13 @@ func TestJoinKeepsDiagnosticEquijoinKeys(t *testing.T) {
 						return GetColExpr(Type{Id: int32(types.T_time)}, tag, 0)
 					}
 					param := &plan.Expr{Typ: Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
-					clock, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "time", []*plan.Expr{param})
-					require.NoError(t, err)
-					right, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "addtime", []*plan.Expr{column(rightTag), clock})
-					require.NoError(t, err)
+					clock := mustBindFunction(t, ctx.GetContext(), "time", []*plan.Expr{param})
+					right := mustBindFunction(t, ctx.GetContext(), "addtime", []*plan.Expr{column(rightTag), clock})
 					args := []*plan.Expr{column(leftTag), right}
 					if reversed {
 						args[0], args[1] = args[1], args[0]
 					}
-					condition, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", args)
-					require.NoError(t, err)
+					condition := mustBindFunction(t, ctx.GetContext(), "=", args)
 					require.True(t, ContainsStatementInvariantFilterDiagnostic(ctx.GetProcess(), condition))
 					filters := []*plan.Expr{condition}
 					if fromOn {
@@ -249,11 +245,9 @@ func TestPreparedJoinDiagnosticProofOnlyRelaxesCurrentExecution(t *testing.T) {
 	ctx := newTestCompiler(t, true)
 	builder, leftTag, _ := newVolatileJoinPushdownBuilder(ctx, plan.Node_INNER)
 	param := &plan.Expr{Typ: Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
-	clock, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "time", []*plan.Expr{param})
-	require.NoError(t, err)
+	clock := mustBindFunction(t, ctx.GetContext(), "time", []*plan.Expr{param})
 	column := GetColExpr(Type{Id: int32(types.T_time)}, leftTag, 0)
-	condition, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{column, clock})
-	require.NoError(t, err)
+	condition := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{column, clock})
 	builder.qry.Nodes[2].OnList = []*plan.Expr{condition}
 	builder.qry.Steps = []int32{2}
 	template := &plan.Plan{Plan: &plan.Plan_Query{Query: builder.qry}}
@@ -269,18 +263,14 @@ func TestPreparedJoinDiagnosticProofOnlyRelaxesCurrentExecution(t *testing.T) {
 	safe, err := ProbePreparedJoinParameterDiagnostics(proc, template)
 	require.NoError(t, err)
 	require.True(t, safe)
-	rowCondition, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{column, column})
-	require.NoError(t, err)
-	guarded, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "case", []*plan.Expr{rowCondition, clock, column})
-	require.NoError(t, err)
+	rowCondition := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{column, column})
+	guarded := mustBindFunction(t, ctx.GetContext(), "case", []*plan.Expr{rowCondition, clock, column})
 	require.True(t, ContainsGuardedJoinDiagnostic(proc, guarded))
 	require.False(t, ContainsGuardedJoinDiagnosticWithProof(proc, guarded, safe))
-	invalidLiteral, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "time", []*plan.Expr{
+	invalidLiteral := mustBindFunction(t, ctx.GetContext(), "time", []*plan.Expr{
 		makePlan2StringConstExprWithType("900:00:00"),
 	})
-	require.NoError(t, err)
-	guardedLiteral, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "case", []*plan.Expr{rowCondition, invalidLiteral, column})
-	require.NoError(t, err)
+	guardedLiteral := mustBindFunction(t, ctx.GetContext(), "case", []*plan.Expr{rowCondition, invalidLiteral, column})
 	require.True(t, ContainsGuardedJoinDiagnosticWithProof(proc, guardedLiteral, safe),
 		"parameter proof cannot suppress an unrelated literal diagnostic")
 	builder.preparedBindingProof = &safe
@@ -298,8 +288,7 @@ func TestPreparedJoinDiagnosticProofOnlyRelaxesCurrentExecution(t *testing.T) {
 	// The proof covers other parameter diagnostics in the same statement too:
 	// the execution-scoped optimizer flag must not move an unprobed WHERE error.
 	whereParam := &plan.Expr{Typ: Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 1}}}
-	whereClock, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "time", []*plan.Expr{whereParam})
-	require.NoError(t, err)
+	whereClock := mustBindFunction(t, ctx.GetContext(), "time", []*plan.Expr{whereParam})
 	builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{
 		NodeType: plan.Node_FILTER, Children: []int32{2}, FilterList: []*plan.Expr{whereClock},
 	})
@@ -355,26 +344,22 @@ func TestPreparedJoinDiagnosticProofOnlyRelaxesCurrentExecution(t *testing.T) {
 		{value: "00:00:01", free: true},
 		{value: "900:00:00", free: false},
 	} {
-		boundClock, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), "time", []*plan.Expr{
+		boundClock := mustBindFunction(t, ctx.GetContext(), "time", []*plan.Expr{
 			makePlan2StringConstExprWithType(tc.value),
 		})
-		require.NoError(t, bindErr)
-		boundCondition, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{column, boundClock})
-		require.NoError(t, bindErr)
+		boundCondition := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{column, boundClock})
 		builder.qry.Nodes[2].OnList = []*plan.Expr{boundCondition}
 		require.False(t, PreparedPlanHasJoinParameterDiagnostic(template))
 		free, probeErr := ProbePreparedJoinParameterDiagnostics(proc, template)
 		require.NoError(t, probeErr)
 		require.Equal(t, tc.free, free, tc.value)
 	}
-	goodClock, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "time", []*plan.Expr{
+	goodClock := mustBindFunction(t, ctx.GetContext(), "time", []*plan.Expr{
 		makePlan2StringConstExprWithType("00:00:01"),
 	})
-	require.NoError(t, err)
-	badClock, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "time", []*plan.Expr{
+	badClock := mustBindFunction(t, ctx.GetContext(), "time", []*plan.Expr{
 		makePlan2StringConstExprWithType("900:00:00"),
 	})
-	require.NoError(t, err)
 	for _, tc := range []struct {
 		active bool
 		free   bool
@@ -384,10 +369,9 @@ func TestPreparedJoinDiagnosticProofOnlyRelaxesCurrentExecution(t *testing.T) {
 	} {
 		// The maximal constant CASE must decide which TIME arm runs. Probing
 		// TIME descendants independently would reject the inactive bad arm.
-		selected, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), "case", []*plan.Expr{
+		selected := mustBindFunction(t, ctx.GetContext(), "case", []*plan.Expr{
 			makePlan2BoolConstExprWithType(tc.active), badClock, goodClock,
 		})
-		require.NoError(t, bindErr)
 		builder.qry.Nodes[2].OnList = []*plan.Expr{selected}
 		free, probeErr := ProbePreparedJoinParameterDiagnostics(proc, template)
 		require.NoError(t, probeErr)
@@ -402,8 +386,7 @@ func TestPreparedJoinDiagnosticProofOnlyRelaxesCurrentExecution(t *testing.T) {
 	} {
 		// Aggregate and window functions have no scalar executor. Inspect
 		// their diagnostic operand without attempting to execute the wrapper.
-		aggregate, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), "max", []*plan.Expr{tc.clock})
-		require.NoError(t, bindErr)
+		aggregate := mustBindFunction(t, ctx.GetContext(), "max", []*plan.Expr{tc.clock})
 		builder.qry.Nodes[2].OnList = []*plan.Expr{aggregate}
 		free, probeErr := ProbePreparedJoinParameterDiagnostics(proc, template)
 		require.NoError(t, probeErr)
@@ -417,12 +400,10 @@ func TestPreparedScanFilterDiagnosticTriggersExecutionProof(t *testing.T) {
 		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
 	target := &plan.Expr{Typ: Type{Id: int32(types.T_int32)},
 		Expr: &plan.Expr_T{T: &plan.TargetType{}}}
-	cast, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "cast", []*plan.Expr{param, target})
-	require.NoError(t, err)
+	cast := mustBindFunction(t, ctx.GetContext(), "cast", []*plan.Expr{param, target})
 	column := &plan.Expr{Typ: Type{Id: int32(types.T_int32)},
 		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}}}
-	filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{column, cast})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{column, cast})
 	template := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Nodes: []*plan.Node{
 		{NodeType: plan.Node_FILTER, FilterList: []*plan.Expr{filter}},
 	}}}}
@@ -624,8 +605,7 @@ func TestPushdownLimitToTableScanPreservesVolatileProjection(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			query := logical.GetQuery()
 			scan := firstReachableNode(query, plan.Node_TABLE_SCAN)
 			project := firstReachableNode(query, plan.Node_PROJECT)
@@ -675,8 +655,7 @@ func TestNestedLimitPushdownPreservesInnerWindow(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			scan := firstReachableNode(logical.GetQuery(), plan.Node_TABLE_SCAN)
 			require.NotNil(t, scan)
 			require.Equal(t, test.wantLimit, scan.Limit.GetLit().GetU64Val())
@@ -740,8 +719,7 @@ func TestDerivedSortPagination(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			query := logical.GetQuery()
 			sort := firstReachableNode(query, plan.Node_SORT)
 			require.NotNil(t, sort)
@@ -871,8 +849,7 @@ func TestDerivedSortPaginationKeepsBoundaries(t *testing.T) {
 		{"materialized ordering expression", "select id, r from (select empno id, abs(empno) k, rand() r from constraint_test.emp order by k desc limit 10) d limit 3"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			query := logical.GetQuery()
 			var innerSort *plan.Node
 			var visit func(int32)
@@ -897,9 +874,7 @@ func TestDerivedSortPaginationKeepsBoundaries(t *testing.T) {
 }
 
 func TestDerivedSortPreparedPagination(t *testing.T) {
-	logical, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare derived_page from 'select * from (select empno from constraint_test.emp order by empno desc) d limit ? offset ?'")
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, "prepare derived_page from 'select * from (select empno from constraint_test.emp order by empno desc) d limit ? offset ?'")
 	query := logical.GetDcl().GetPrepare().GetPlan().GetQuery()
 	sort := firstReachableNode(query, plan.Node_SORT)
 	require.NotNil(t, sort)
@@ -928,10 +903,8 @@ func TestSetPhysicalEqualityFilterBoundary(t *testing.T) {
 				typ := Type{Id: int32(types.T_varchar), Width: 8}
 				left, right, output := GetColExpr(typ, 1, 0), GetColExpr(typ, 2, 0), GetColExpr(typ, 3, 0)
 				predicate := func(col *plan.Expr) *plan.Expr {
-					hex, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "hex", []*plan.Expr{DeepCopyExpr(col)})
-					require.NoError(t, err)
-					expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{hex, makePlan2StringConstExprWithType("6120")})
-					require.NoError(t, err)
+					hex := mustBindFunction(t, ctx.GetContext(), "hex", []*plan.Expr{DeepCopyExpr(col)})
+					expr := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{hex, makePlan2StringConstExprWithType("6120")})
 					return expr
 				}
 				local := predicate(left)
@@ -970,8 +943,7 @@ func TestTablesDatabaseFilterBoundary(t *testing.T) {
 	ctx := newTestCompiler(t, true)
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
 		t.Helper()
-		f, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		f := mustBindFunction(t, ctx.GetContext(), name, args)
 		return f
 	}
 	db := bind("database")
@@ -1179,10 +1151,9 @@ func TestDedupUpdateIsFilterPushdownBoundary(t *testing.T) {
 	boolType := Type{Id: int32(types.T_bool)}
 	leftFilter := GetColExpr(boolType, leftTag, 0)
 	rightFilter := GetColExpr(boolType, rightTag, 0)
-	bothFilter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*plan.Expr{
+	bothFilter := mustBindFunction(t, ctx.GetContext(), "and", []*plan.Expr{
 		DeepCopyExpr(leftFilter), DeepCopyExpr(rightFilter),
 	})
-	require.NoError(t, err)
 	constantFilter := MakePlan2BoolConstExprWithType(false)
 	externalFilters := []*plan.Expr{leftFilter, rightFilter, bothFilter, constantFilter}
 	builder.qry.Nodes = []*plan.Node{
@@ -1252,10 +1223,9 @@ func setupLeftJoinBase(t *testing.T) (*MockCompilerContext, *QueryBuilder, *plan
 	rightIDCol := GetColExpr(intType, rightTag, 0)
 	leftSpaceCol := GetColExpr(intType, leftTag, 1)
 
-	onExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	onExpr := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftIDCol), DeepCopyExpr(rightIDCol),
 	})
-	require.NoError(t, err)
 
 	builder.qry.Nodes = []*plan.Node{
 		{
@@ -1292,23 +1262,20 @@ func setupLeftJoinBase(t *testing.T) (*MockCompilerContext, *QueryBuilder, *plan
 func TestLeftJoinOrFilterKeepsLeftJoin(t *testing.T) {
 	ctx, builder, leftIDCol, rightIDCol, leftSpaceCol := setupLeftJoinBase(t)
 
-	isNotNullExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*plan.Expr{
+	isNotNullExpr := mustBindFunction(t, ctx.GetContext(), "isnotnull", []*plan.Expr{
 		DeepCopyExpr(rightIDCol),
 	})
-	require.NoError(t, err)
 
 	constExpr := plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 11}})
-	eqExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	eqExpr := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
 		constExpr,
 	})
-	require.NoError(t, err)
 
-	filterExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*plan.Expr{
+	filterExpr := mustBindFunction(t, ctx.GetContext(), "or", []*plan.Expr{
 		isNotNullExpr,
 		eqExpr,
 	})
-	require.NoError(t, err)
 
 	nodeID, cantPushdown := builder.pushdownFilters(2, []*plan.Expr{filterExpr}, false)
 	require.Equal(t, plan.Node_LEFT, builder.qry.Nodes[nodeID].JoinType, "left join should not be rewritten to inner join")
@@ -1321,24 +1288,21 @@ func TestLeftJoinOrFilterWithConstKeepsLeftJoin(t *testing.T) {
 	ctx, builder, leftIDCol, rightIDCol, leftSpaceCol := setupLeftJoinBase(t)
 
 	rightConst := plan.NewLiteralExpr(rightIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}})
-	rightEqConst, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	rightEqConst := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(rightIDCol),
 		rightConst,
 	})
-	require.NoError(t, err)
 
 	leftConst := plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 11}})
-	leftEqConst, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	leftEqConst := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
 		leftConst,
 	})
-	require.NoError(t, err)
 
-	filterExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*plan.Expr{
+	filterExpr := mustBindFunction(t, ctx.GetContext(), "or", []*plan.Expr{
 		rightEqConst,
 		leftEqConst,
 	})
-	require.NoError(t, err)
 
 	nodeID, cantPushdown := builder.pushdownFilters(2, []*plan.Expr{filterExpr}, false)
 	require.Equal(t, plan.Node_LEFT, builder.qry.Nodes[nodeID].JoinType)
@@ -1348,34 +1312,29 @@ func TestLeftJoinOrFilterWithConstKeepsLeftJoin(t *testing.T) {
 func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 	ctx, builder, leftIDCol, rightIDCol, leftSpaceCol := setupLeftJoinBase(t)
 
-	isNotNullExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*plan.Expr{
+	isNotNullExpr := mustBindFunction(t, ctx.GetContext(), "isnotnull", []*plan.Expr{
 		DeepCopyExpr(rightIDCol),
 	})
-	require.NoError(t, err)
 
-	leftEquals11, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	leftEquals11 := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
 		plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 11}}),
 	})
-	require.NoError(t, err)
 
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*plan.Expr{
+	orExpr := mustBindFunction(t, ctx.GetContext(), "or", []*plan.Expr{
 		isNotNullExpr,
 		leftEquals11,
 	})
-	require.NoError(t, err)
 
-	leftEquals12, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	leftEquals12 := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
 		plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 12}}),
 	})
-	require.NoError(t, err)
 
-	filterExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*plan.Expr{
+	filterExpr := mustBindFunction(t, ctx.GetContext(), "and", []*plan.Expr{
 		orExpr,
 		leftEquals12,
 	})
-	require.NoError(t, err)
 
 	nodeID, cantPushdown := builder.pushdownFilters(2, []*plan.Expr{filterExpr}, false)
 	require.Equal(t, plan.Node_LEFT, builder.qry.Nodes[nodeID].JoinType)
@@ -1394,11 +1353,10 @@ func TestJoinOrderPushdownKeepsOuterScopeFilterAtJoin(t *testing.T) {
 	leftCol := GetColExpr(intType, leftTag, 0)
 	rightCol := GetColExpr(intType, rightTag, 0)
 	outerCol := GetColExpr(intType, outerTag, 0)
-	filterExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	filterExpr := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftCol),
 		DeepCopyExpr(outerCol),
 	})
-	require.NoError(t, err)
 
 	builder.qry.Nodes = []*plan.Node{
 		{
@@ -1443,16 +1401,14 @@ func TestJoinOrderPushdownKeepsOuterScopeFilterAtJoinWithExistingOnList(t *testi
 	leftCol := GetColExpr(intType, leftTag, 0)
 	rightCol := GetColExpr(intType, rightTag, 0)
 	outerCol := GetColExpr(intType, outerTag, 0)
-	onExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	onExpr := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftCol),
 		DeepCopyExpr(rightCol),
 	})
-	require.NoError(t, err)
-	filterExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	filterExpr := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftCol),
 		DeepCopyExpr(outerCol),
 	})
-	require.NoError(t, err)
 
 	builder.qry.Nodes = []*plan.Node{
 		{
@@ -1527,17 +1483,15 @@ func TestWindowFilterPushesDownToOwningWindowNode(t *testing.T) {
 	prevWindowCol := GetColExpr(intType, windowTag, 0)
 	currentWindowCol := GetColExpr(intType, windowTag, 1)
 
-	filterOnPrevWindow, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	filterOnPrevWindow := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(prevWindowCol),
 		plan.NewLiteralExpr(intType, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 	})
-	require.NoError(t, err)
 
-	filterOnCurrentWindow, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	filterOnCurrentWindow := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(currentWindowCol),
 		plan.NewLiteralExpr(intType, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 	})
-	require.NoError(t, err)
 
 	builder.qry.Nodes = []*plan.Node{
 		{
@@ -1609,18 +1563,16 @@ func TestWindowNonPartitionFilterNotPushedDown(t *testing.T) {
 	}
 
 	// Filter on non-partition-by column — must NOT be pushed down.
-	filterOnB, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	filterOnB := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(colB),
 		{Typ: intType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
 	})
-	require.NoError(t, err)
 
 	// Filter on partition-by column — safe to push down.
-	filterOnA, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
+	filterOnA := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(colA),
 		{Typ: intType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 42}}}},
 	})
-	require.NoError(t, err)
 
 	nodeID, cantPushdown := builder.pushdownFilters(1, []*plan.Expr{filterOnB, filterOnA}, false)
 	require.Equal(t, int32(1), nodeID)
@@ -1639,8 +1591,7 @@ func TestFunctionScanDoesNotDropMixedTagFilter(t *testing.T) {
 	intType := Type{Id: int32(types.T_int64)}
 	childCol := GetColExpr(intType, childTag, 0)
 	functionCol := GetColExpr(intType, functionTag, 0)
-	filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{childCol, functionCol})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, ctx.GetContext(), "=", []*plan.Expr{childCol, functionCol})
 
 	builder.qry.Nodes = []*plan.Node{
 		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{childTag}},

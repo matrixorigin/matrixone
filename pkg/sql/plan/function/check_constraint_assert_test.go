@@ -31,12 +31,9 @@ func TestCheckConstraintAssert(t *testing.T) {
 	mp := proc.Mp()
 
 	resolve := func() FuncGetResult {
-		fn, err := GetFunctionByName(
-			proc.Ctx,
+		fn := mustResolveFunction(t, proc.Ctx,
 			"_check_constraint_assert",
-			[]types.Type{types.T_bool.ToType(), types.T_varchar.ToType()},
-		)
-		require.NoError(t, err)
+			[]types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
 		return fn
 	}
 
@@ -112,10 +109,9 @@ func TestAssertODKUPKMutationErrorTag(t *testing.T) {
 			errorType := newVectorByType(mp, types.T_varchar.ToType(), []string{"odku_pk_mutation"}, mustNullsOK(nulls.NewWithSize(1, bitmapTestMP)))
 			defer errorType.Free(mp)
 
-			fn, err := GetFunctionByName(proc.Ctx, "assert", []types.Type{
+			fn := mustResolveFunction(t, proc.Ctx, "assert", []types.Type{
 				types.T_bool.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(),
 			})
-			require.NoError(t, err)
 			result, err := RunFunctionDirectly(
 				proc, fn.GetEncodedOverloadID(), []*vector.Vector{condition, message, errorType}, 1,
 			)
@@ -143,10 +139,9 @@ func TestAssertFKNoReferencedRowErrorTag(t *testing.T) {
 		[]string{"fk_no_referenced_row"}, mustNullsOK(nulls.NewWithSize(1, bitmapTestMP)))
 	defer errorType.Free(mp)
 
-	fn, err := GetFunctionByName(proc.Ctx, "assert", []types.Type{
+	fn := mustResolveFunction(t, proc.Ctx, "assert", []types.Type{
 		types.T_bool.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 	result, err := RunFunctionDirectly(
 		proc, fn.GetEncodedOverloadID(), []*vector.Vector{condition, message, errorType}, 1,
 	)
@@ -178,12 +173,9 @@ func TestCheckConstraintAssertIgnoreAddsBoundedWarningsAndFiltersRows(t *testing
 	)
 	defer message.Free(mp)
 
-	fn, err := GetFunctionByName(
-		proc.Ctx,
+	fn := mustResolveFunction(t, proc.Ctx,
 		"_check_constraint_assert",
-		[]types.Type{types.T_bool.ToType(), types.T_varchar.ToType()},
-	)
-	require.NoError(t, err)
+		[]types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
 	result, err := RunFunctionDirectly(
 		proc,
 		fn.GetEncodedOverloadID(),
@@ -221,12 +213,9 @@ func TestCheckConstraintAssertIgnoreKeepsConstantRowsAndOwnsMessage(t *testing.T
 	defer flag.Free(mp)
 	defer message.Free(mp)
 
-	fn, err := GetFunctionByName(
-		proc.Ctx,
+	fn := mustResolveFunction(t, proc.Ctx,
 		"_check_constraint_assert",
-		[]types.Type{types.T_bool.ToType(), types.T_varchar.ToType()},
-	)
-	require.NoError(t, err)
+		[]types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
 	// A constant result is still evaluated once per input row because the
 	// assertion owns a row-level warning side effect.
 	overload, ok := GetFunctionByIdWithoutError(fn.GetEncodedOverloadID())
@@ -268,9 +257,8 @@ func TestNotNullAssertIgnoreWarnsAndFiltersOnlyNullRows(t *testing.T) {
 	require.NoError(t, err)
 	defer column.Free(mp)
 
-	fn, err := GetFunctionByName(proc.Ctx, "_not_null_assert",
+	fn := mustResolveFunction(t, proc.Ctx, "_not_null_assert",
 		[]types.Type{types.T_int64.ToType(), types.T_varchar.ToType()})
-	require.NoError(t, err)
 	result, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{values, column}, 4)
 	require.NoError(t, err)
 	defer result.Free(mp)

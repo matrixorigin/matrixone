@@ -17,8 +17,6 @@ package plan
 import (
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -34,8 +32,7 @@ import (
 // CTAS and the plain CREATE owners of the shared option formatter.
 func relCreateSQLRoundtrip(t *testing.T, sql string) (*tree.CreateTable, string) {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
 
@@ -46,8 +43,7 @@ func relCreateSQLRoundtrip(t *testing.T, sql string) (*tree.CreateTable, string)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.NotEmpty(t, createSQL, sql)
 
-	reStmt, reErr := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-	require.NoError(t, reErr, createSQL)
+	reStmt := mustParseStmt(t, t.Context(), createSQL)
 	reCreate, ok := reStmt.(*tree.CreateTable)
 	require.True(t, ok, createSQL)
 	return reCreate, createSQL
@@ -171,8 +167,7 @@ func TestPlainCreateEngineAttributeAndCommentRelCreateSQLReparses(t *testing.T) 
 
 func mustCreateTable(t *testing.T, sql string) *tree.CreateTable {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
 	return create

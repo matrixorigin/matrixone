@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -74,9 +73,8 @@ func TestDropColumnPreservesIndexKeyPartOrder(t *testing.T) {
 	} {
 		t.Run(tc.keyParts, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			p, err := runOneStmt(mock, t, "CREATE TABLE drop_order (id INT PRIMARY KEY, a INT, b INT, "+
+			p := mustPlan(t, mock, "CREATE TABLE drop_order (id INT PRIMARY KEY, a INT, b INT, "+
 				"KEY gone1(a DESC), UNIQUE KEY gone2(a DESC), KEY k("+tc.keyParts+"), UNIQUE KEY ku("+tc.keyParts+"))")
-			require.NoError(t, err)
 			def := p.GetDdl().GetCreateTable().GetTableDef()
 			original := make(map[string]*IndexDef, len(def.Indexes))
 			for _, index := range def.Indexes {
@@ -113,11 +111,9 @@ func TestDropColumnThenChangePreservesSurvivingIndexPrefix(t *testing.T) {
 			mock.ctxt.tables[source.Name] = source
 			mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
 			registerAlterIndexVisibilityRows(t, mock, source)
-			stmt, err := mysql.ParseOne(t.Context(), "ALTER TABLE drop_prefix DROP COLUMN a, CHANGE COLUMN b a VARCHAR(12)", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "ALTER TABLE drop_prefix DROP COLUMN a, CHANGE COLUMN b a VARCHAR(12)")
 			defer stmt.Free()
-			built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, &mock.ctxt, stmt)
 
 			alter := built.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
@@ -325,8 +321,7 @@ func TestLowPrecisionFloatKeyParts(t *testing.T) {
 			require.ErrorContains(t, err, "cannot be a cluster by key", sql)
 		}
 	}
-	_, err := runOneStmt(mock, t, "create table lp (id int, v vecf32(4)) cluster by (v)")
-	require.NoError(t, err)
+	mustPlan(t, mock, "create table lp (id int, v vecf32(4)) cluster by (v)")
 }
 
 // TestBuildColumnDomainExprLowPrecisionFloat checks that a column-domain rewrite over a

@@ -70,8 +70,7 @@ func TestIssue33109ReplaceCascadeSetNullGrandchild(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addReplaceSetNullGrandchild(t, mock)
 
-	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_cp VALUES (1, 'p1_new')")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "REPLACE INTO replace_fk_cp VALUES (1, 'p1_new')")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	requireQueryStepDependenciesAcyclic(t, query)
@@ -124,8 +123,7 @@ func TestIssue33109DeleteCascadeSetNullGrandchildStillPlans(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addReplaceSetNullGrandchild(t, mock)
 
-	logicPlan, err := runOneStmt(mock, t, "DELETE FROM replace_fk_cp WHERE id = 1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "DELETE FROM replace_fk_cp WHERE id = 1")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	require.True(t, queryDeletesTable(query, "replace_fk_cc"))

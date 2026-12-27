@@ -35,10 +35,9 @@ func TestDependentSetInputPreservesCaptureType(t *testing.T) {
 		{Name: "k", Typ: medium}, {Name: "i", Typ: integer},
 	}, Name2ColIndex: map[string]int32{"k": 0, "i": 1}}
 	mock.ctxt.objects["m"] = &ObjectRef{SchemaName: "test", ObjName: "m", Obj: 901}
-	p, err := runOneStmt(mock, t, `SELECT o.k, 1 IN (
+	p := mustPlan(t, mock, `SELECT o.k, 1 IN (
 		SELECT o.k FROM m a WHERE a.k = o.k UNION SELECT b.i FROM m b
 	) AS v FROM m o ORDER BY o.k`)
-	require.NoError(t, err)
 	q := p.GetQuery()
 	require.NoError(t, q.ValidateCorrelation())
 	require.Len(t, q.GetCorrelation().GetPrograms(), 1)
@@ -87,8 +86,7 @@ func TestDependentPublicPlan(t *testing.T) {
 		`SELECT n1.N_NATIONKEY, (SELECT MAX(n2.N_REGIONKEY) FROM NATION n2 WHERE n2.N_REGIONKEY = (SELECT COUNT(*) FROM NATION n3 WHERE n3.N_NATIONKEY = n1.N_NATIONKEY)) FROM NATION n1`,
 		`SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1`,
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlanSQL(t, sql)
 		require.NotNil(t, p.GetQuery().Correlation)
 		require.NoError(t, p.GetQuery().ValidateCorrelation())
 		op := NewBaseOptimizer(newTestOptimizer(t).CurrentContext())
@@ -108,9 +106,7 @@ func TestDependentODKUAssignmentBinding(t *testing.T) {
 	} {
 		t.Run(update, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			p, err := runOneStmt(mock, t,
-				`INSERT INTO constraint_test.t1(a,b) VALUES(1,'incoming') ON DUPLICATE KEY UPDATE `+update)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, `INSERT INTO constraint_test.t1(a,b) VALUES(1,'incoming') ON DUPLICATE KEY UPDATE `+update)
 			q := p.GetQuery()
 			require.NotNil(t, q.Correlation)
 			require.NoError(t, q.ValidateCorrelation())
@@ -150,8 +146,7 @@ func TestDependentConditionalInsertBinding(t *testing.T) {
 		 else into t2(a,b) values(deptno,(select(select deptno+1)))
 		 select deptno from dept`,
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err)
+		p := mustPlanSQL(t, sql)
 		require.NotNil(t, p.GetQuery().Correlation)
 		require.NoError(t, p.GetQuery().ValidateCorrelation())
 		writes := 0

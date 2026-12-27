@@ -44,8 +44,7 @@ func registerGraph(t testing.TB, compiler *MockCompilerContext, ddl string) {
 
 func parseGraphStatement(t *testing.T, compiler CompilerContext, sql string) tree.Statement {
 	t.Helper()
-	stmt, err := mysql.ParseOne(compiler.GetContext(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, compiler.GetContext(), sql)
 	t.Cleanup(stmt.Free)
 	return stmt
 }
@@ -780,8 +779,7 @@ func TestGraphTablePlanningBudgets(t *testing.T) {
 	require.ErrorContains(t, plan(graphPlanBudget{extensions: 1, branches: 2, nodes: 100}), "candidate inspection budget exceeded")
 	require.ErrorContains(t, plan(graphPlanBudget{extensions: 100, branches: 2, nodes: 8}), "plan node budget exceeded")
 	// The default budgets plan the same statement.
-	_, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, compiler, stmt)
 
 	// Both paths have two assignments, which agree on the company they end at.
 	g = firstGraphTable(t, parseGraphStatement(t, compiler,

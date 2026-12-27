@@ -41,8 +41,7 @@ func TestBitCountProjectionConversionIgnoresSibling(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
-			p, err := runOneStmt(optimizer, t, "select bit_count(x) from (select cast(e.sal as double) x"+tc.sibling+" from constraint_test.emp e"+tc.limit+") s")
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, "select bit_count(x) from (select cast(e.sal as double) x"+tc.sibling+" from constraint_test.emp e"+tc.limit+") s")
 			fn := findPlanFunctionExpr(p, "bit_count")
 			require.NotNil(t, fn)
 			_, overload := function.DecodeOverloadID(fn.GetF().GetFunc().GetObj())
@@ -61,8 +60,7 @@ func TestBitCountProjectedSelectorUsesFieldConversion(t *testing.T) {
 	} {
 		t.Run(query, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
-			p, err := runOneStmt(optimizer, t, query)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, query)
 			fn := findPlanFunctionExpr(p, "bit_count")
 			require.NotNil(t, fn)
 			_, overload := function.DecodeOverloadID(fn.GetF().GetFunc().GetObj())
@@ -73,10 +71,9 @@ func TestBitCountProjectedSelectorUsesFieldConversion(t *testing.T) {
 
 func TestBitCountConditionalBinding(t *testing.T) {
 	optimizer := newTestOptimizer(t)
-	queryPlan, err := runOneStmt(optimizer, t, `select
+	queryPlan := mustPlan(t, optimizer, `select
 		bit_count(case when e.empno=1 then cast(e.sal as double)+0 else cast(e.sal as double) end)
 		from constraint_test.emp e`)
-	require.NoError(t, err)
 	selector := findPlanFunctionExpr(queryPlan, "case")
 	require.NotNil(t, selector)
 	require.Equal(t, int32(types.T_uint64), selector.Typ.Id)
@@ -101,11 +98,10 @@ func TestBitCountMergedSelectorFilterReachesJoinInput(t *testing.T) {
 		}
 	}
 	ctx.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")] = table
-	p, err := runOneStmt(optimizer, t, `select s.empno
+	p := mustPlan(t, optimizer, `select s.empno
 		from (select e.empno, if(e.empno=1, e.sal, cast(e.sal as float)) as x
 		      from constraint_test.emp e cross join constraint_test.emp d) s
 		where bit_count(s.x)=2`)
-	require.NoError(t, err)
 	query := p.GetQuery()
 	join := findNodeUnder(query, query.Steps[len(query.Steps)-1], pb.Node_JOIN)
 	require.NotNil(t, join)
@@ -175,8 +171,7 @@ func TestBitCountCorrelatedScalarProjectionBinding(t *testing.T) {
 			salPos, ok := tableColumnPosition(table, "sal")
 			require.True(t, ok)
 			table.Cols[salPos].Typ.Id = int32(types.T_float64)
-			queryPlan, err := runOneStmt(optimizer, t, tc.sql)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, optimizer, tc.sql)
 			fn := findPlanFunctionExpr(queryPlan, "bit_count")
 			require.NotNil(t, fn)
 			_, overload := function.DecodeOverloadID(fn.GetF().GetFunc().GetObj())
@@ -212,8 +207,7 @@ func TestBitCountFoldedSourceDoesNotChangeCatalogDefinitions(t *testing.T) {
 			return nil
 		}))
 	}
-	_, err := AnalyzeTableDumpBindings(compiler, table, table)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, table, table)
 }
 
 // The nested-scalar shortcut belongs only to BIT_COUNT's direct operand.
@@ -230,8 +224,7 @@ func TestBitCountScalarShortcutStaysWithItsOperand(t *testing.T) {
 			pos, ok := tableColumnPosition(table, "sal")
 			require.True(t, ok)
 			table.Cols[pos].Typ.Id = int32(types.T_float64)
-			p, err := runOneStmt(optimizer, t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, sql)
 			require.NotNil(t, p.GetQuery().Correlation)
 			require.NoError(t, p.GetQuery().ValidateCorrelation())
 		})
@@ -265,8 +258,7 @@ func TestTableDumpReleasedBitCountBindings(t *testing.T) {
 	sensitive, err := AnalyzeTableDumpBindings(compiler, released, released)
 	require.NoError(t, err)
 	require.True(t, sensitive, "DUMP must carry the released bound expression")
-	sensitive, err = AnalyzeTableDumpBindings(compiler, current, released)
-	require.NoError(t, err)
+	sensitive = mustAnalyzeDumpBindings(t, compiler, current, released)
 	require.True(t, sensitive)
 	calls[0].Func.Obj = calls[0].Func.Obj&^0xffffffff | 16
 	calls[0].Args[0].GetF().Func.Obj |= 1
@@ -302,8 +294,7 @@ func TestTableDumpBitCountBindingSensitivity(t *testing.T) {
 			ddl := "create table t (i int, n int not null, d double, c decimal(8,2), s varchar(8), e enum('red','blue'), g double generated always as (" + tc.expression + ") stored)"
 			table := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
 			for _, supplied := range []*pb.TableDef{nil, table} {
-				sensitive, err := AnalyzeTableDumpBindings(compiler, table, supplied)
-				require.NoError(t, err)
+				sensitive := mustAnalyzeDumpBindings(t, compiler, table, supplied)
 				require.Equal(t, tc.sensitive, sensitive)
 			}
 		})
@@ -323,8 +314,7 @@ func TestTableDumpFoldedBitCountBindingSensitivity(t *testing.T) {
 			ddl := "create table t (g double default (" + tc.expression + "))"
 			table := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
 			require.NotNil(t, table.Cols[0].Default.Expr.GetLit(), "the default must exercise a folded binding")
-			sensitive, err := AnalyzeTableDumpBindings(compiler, table, nil)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, table, nil)
 			require.Equal(t, tc.sensitive, sensitive)
 		})
 	}
@@ -351,8 +341,7 @@ func TestBitCountLowersReducedScalarSelector(t *testing.T) {
 				require.True(t, ok)
 				table.Cols[salPos].Typ.Id = int32(types.T_float64)
 				operand := shape.prefix + tc.operand + shape.suffix
-				p, err := runOneStmt(optimizer, t, "select bit_count("+operand+") from constraint_test.emp e")
-				require.NoError(t, err)
+				p := mustPlan(t, optimizer, "select bit_count("+operand+") from constraint_test.emp e")
 				q := p.GetQuery()
 				root := q.Nodes[q.Steps[len(q.Steps)-1]]
 				require.Len(t, root.ProjectList, 1)
@@ -375,9 +364,7 @@ func TestBitCountLowersReducedScalarSelector(t *testing.T) {
 
 func TestBitCountFilteredSingletonRetainsVolatileRowComparison(t *testing.T) {
 	optimizer := newTestOptimizer(t)
-	p, err := runOneStmt(optimizer, t,
-		"select (1,0) < (select get_lock('bit_count_group_test',0),1 where true)")
-	require.NoError(t, err)
+	p := mustPlan(t, optimizer, "select (1,0) < (select get_lock('bit_count_group_test',0),1 where true)")
 	require.NotNil(t, findPlanFunctionExpr(p, "get_lock"))
 }
 
@@ -393,8 +380,7 @@ func TestTablelessSubqueryInlinesLiteralTrueOnly(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			optimizer := newTestOptimizer(t)
-			p, err := runOneStmt(optimizer, t, "select e.empno in ("+tc.subquery+") from constraint_test.emp e")
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, "select e.empno in ("+tc.subquery+") from constraint_test.emp e")
 			q := p.GetQuery()
 			found := false
 			var visit func(int32)
@@ -443,8 +429,7 @@ func TestBitCountGroupedSelectorKeepsGroupingContract(t *testing.T) {
 			if tc.keys == "k" {
 				selectList = tc.operand + " as k, " + selectList
 			}
-			p, err := runOneStmt(optimizer, t, "select "+selectList+" from constraint_test.emp e group by "+tc.keys)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, "select "+selectList+" from constraint_test.emp e group by "+tc.keys)
 			require.Equal(t, tc.wantTuple, findPlanFunctionExpr(p, "serial_full") != nil)
 			if !tc.wantArms {
 				return
@@ -496,8 +481,7 @@ func TestBitCountGroupedTextConditionStoresBoolean(t *testing.T) {
 			require.True(t, ok)
 			table.Cols[pos].Typ = pb.Type{Id: int32(types.T_float64)}
 			ctx.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")] = table
-			p, err := runOneStmt(optimizer, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, tc.sql)
 			tuple := findPlanFunctionExpr(p, "serial_full")
 			if !tc.wantTuple {
 				require.Nil(t, tuple)
@@ -539,8 +523,7 @@ func TestBitCountSharedImplicitGroupRepresentative(t *testing.T) {
 			require.True(t, ok)
 			table.Cols[pos].Typ = pb.Type{Id: int32(types.T_float64)}
 			ctx.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")] = table
-			p, err := runOneStmt(optimizer, t, "select "+tc.project+" from constraint_test.emp e group by "+selector+tc.suffix)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, "select "+tc.project+" from constraint_test.emp e group by "+selector+tc.suffix)
 			var tuples []*Expr
 			for _, node := range p.GetQuery().Nodes {
 				for _, agg := range node.AggList {
@@ -587,8 +570,7 @@ func TestBitCountGroupedHavingBoundReads(t *testing.T) {
 				table.Cols[pos].Typ = typ
 			}
 			ctx.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")] = table
-			p, err := runOneStmt(optimizer, t, "select "+tc.project+" from constraint_test.emp e group by "+selector+predicate)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, "select "+tc.project+" from constraint_test.emp e group by "+selector+predicate)
 			tuple := findPlanFunctionExpr(p, "serial_full")
 			if !tc.shared {
 				require.Nil(t, tuple)
@@ -642,9 +624,8 @@ func TestBitCountGroupedOuterJoinRowPresence(t *testing.T) {
 	left.Cols[pos].Typ = pb.Type{Id: int32(types.T_float64)}
 	ctx.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")] = left
 
-	ddl, err := runOneStmt(optimizer, t, `create table constraint_test.group_virtual (
+	ddl := mustPlan(t, optimizer, `create table constraint_test.group_virtual (
 		id int primary key, ts timestamp null, g int generated always as (year(ts)) virtual)`)
-	require.NoError(t, err)
 	right := ddl.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, right)
 	right.TblId = 9001
@@ -661,13 +642,12 @@ func TestBitCountGroupedOuterJoinRowPresence(t *testing.T) {
 	ctx.tablesByQualifiedName[rightName] = right
 	ctx.objectsByQualifiedName[rightName] = &pb.ObjectRef{SchemaName: "constraint_test", ObjName: "group_virtual", Obj: int64(right.TblId)}
 
-	p, err := runOneStmt(optimizer, t, `select r.g, r.g+1, s.g,
+	p := mustPlan(t, optimizer, `select r.g, r.g+1, s.g,
 		bit_count(if(l.empno=1,l.sal,cast(l.sal as double)))
 		from constraint_test.emp l left join constraint_test.group_virtual r on l.empno=r.id
 		left join constraint_test.group_virtual s on l.mgr=s.id
 		group by if(l.empno=1,l.sal,cast(l.sal as double))
 		having r.g is null order by ifnull(s.g,r.g)`)
-	require.NoError(t, err)
 	tuple := findPlanFunctionExpr(p, "serial_full")
 	require.NotNil(t, tuple)
 	guards := make(map[[2]int32]struct{})

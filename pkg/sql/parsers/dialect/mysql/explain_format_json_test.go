@@ -31,8 +31,7 @@ func TestExplainFormatJSONGrammarAndRoundTrip(t *testing.T) {
 		"EXPLAIN FORMAT = \"JSON\" SELECT 1",
 		"EXPLAIN (FORMAT JSON) SELECT 1",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 
 		explainStmt, ok := stmt.(*tree.ExplainStmt)
 		require.True(t, ok, sql)
@@ -41,8 +40,7 @@ func TestExplainFormatJSONGrammarAndRoundTrip(t *testing.T) {
 		require.Equal(t, "json", strings.ToLower(strings.Trim(explainStmt.Options[0].Value, "'")))
 
 		formatted := tree.String(stmt, dialect.MYSQL)
-		roundTrip, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTrip := mustParseStatement(t, context.Background(), formatted)
 		roundTripExplain, ok := roundTrip.(*tree.ExplainStmt)
 		require.True(t, ok, formatted)
 		require.Equal(t, strings.ToLower(explainStmt.Options[0].Value),
@@ -58,9 +56,8 @@ func TestExplainAnalyzeJSONAndAnalyzeFalseAST(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, analyze.Options, 2)
 
-	stmt, err = ParseOne(context.Background(),
-		"EXPLAIN (ANALYZE FALSE, FORMAT JSON) SELECT 1", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(),
+		"EXPLAIN (ANALYZE FALSE, FORMAT JSON) SELECT 1")
 	regular, ok := stmt.(*tree.ExplainStmt)
 	require.True(t, ok)
 	require.Len(t, regular.Options, 2)

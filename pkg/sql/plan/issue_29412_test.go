@@ -34,8 +34,7 @@ func TestCorrelatedLocalCTEImplicitAggregateSpine(t *testing.T) {
 		{"triple nesting", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY), x AS (SELECT COUNT(m) AS c FROM a), y AS (SELECT SUM(c) AS s FROM x) SELECT s FROM y) FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 			assertReachablePlanHasNoCorrelatedExpr(t, query)
 			aggCount := 0
@@ -61,8 +60,7 @@ func TestCorrelatedLocalCTEImplicitAggregateSpineRowRemoval(t *testing.T) {
 		{"grouped nullif count", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY GROUP BY i.N_NATIONKEY) SELECT NULLIF(COUNT(*), 0) FROM a) FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 		})
 	}
@@ -105,8 +103,7 @@ func TestCorrelatedLocalCTENonEqualityMaxUsesRawRows(t *testing.T) {
 		 WHERE i.N_NATIONKEY = o.N_NATIONKEY OR i.N_NATIONKEY = o.N_NATIONKEY + 1)
 		 SELECT m FROM x) FROM NATION o`,
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err)
+		p := mustPlanSQL(t, sql)
 		assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 	}
 }
@@ -130,8 +127,7 @@ func TestCorrelatedLocalCTEPreservesExistingScalarBoundaries(t *testing.T) {
 		{"independent count with correlated filter", `SELECT o.N_NATIONKEY, (WITH x AS (SELECT COUNT(*) AS c FROM NATION i) SELECT c FROM x WHERE c = o.N_NATIONKEY) FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 		})
 	}
@@ -142,8 +138,7 @@ func TestCorrelatedLocalCTEPreparedNullableFilter(t *testing.T) {
 		`PREPARE ps_max_filter FROM 'SELECT o.N_NATIONKEY, (WITH x AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY) SELECT m FROM x WHERE m > ?) FROM NATION o'`,
 		`PREPARE ps_max_having FROM 'SELECT o.N_NATIONKEY, (WITH x AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY HAVING MAX(i.N_NATIONKEY) IS NULL OR ? = 1) SELECT m FROM x) FROM NATION o'`,
 	} {
-		_, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err)
+		mustPlanSQL(t, sql)
 	}
 }
 

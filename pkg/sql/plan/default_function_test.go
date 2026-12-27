@@ -45,8 +45,7 @@ func mustParseDefaultColRef(t *testing.T, name string) *tree.UnresolvedName {
 
 func registerDefaultFuncTestTable(t *testing.T, mock *MockOptimizer, createSQL string) {
 	t.Helper()
-	p, err := buildSingleStmt(mock, t, createSQL)
-	require.NoError(t, err)
+	p := mustBuildAndCopy(t, mock, createSQL)
 	td := p.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, td)
 	if td.DbName == "" {
@@ -95,8 +94,7 @@ func TestDefaultFunctionSignedLiterals(t *testing.T) {
 		t.Run(tc.column, func(t *testing.T) {
 			col := FindColumn(mock.ctxt.tables["signed_t"].Cols, tc.column)
 			require.Equal(t, tc.origin, col.Default.OriginString)
-			p, err := buildSingleStmt(mock, t, "SELECT DEFAULT("+tc.column+") FROM signed_t")
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "SELECT DEFAULT("+tc.column+") FROM signed_t")
 			q := resolveQueryPlan(p).GetQuery()
 			got := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
 			require.Equal(t, col.Default.Expr.Typ.Id, got.Typ.Id)
@@ -247,14 +245,12 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 	})
 
 	t.Run("with rollup and window function preserves DEFAULT(col)", func(t *testing.T) {
-		p, err := runOneStmt(mock, t, "SELECT a, DEFAULT(b), ROW_NUMBER() OVER () FROM def_t GROUP BY a WITH ROLLUP")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "SELECT a, DEFAULT(b), ROW_NUMBER() OVER () FROM def_t GROUP BY a WITH ROLLUP")
 		require.NotNil(t, p)
 	})
 
 	t.Run("only_full_group_by allows DEFAULT(col) with aggregate", func(t *testing.T) {
-		p, err := runOneStmt(mock, t, "SELECT DEFAULT(a), COUNT(*) FROM def_t")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "SELECT DEFAULT(a), COUNT(*) FROM def_t")
 		require.NotNil(t, p)
 	})
 
@@ -277,8 +273,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t HAVING 1 = 1) dt",
 			"SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM def_t) dt",
 		} {
-			p, err := buildSingleStmt(mock, t, sql)
-			require.NoError(t, err, sql)
+			p := mustBuildAndCopy(t, mock, sql)
 			q := resolveQueryPlan(p).GetQuery()
 			expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
 			require.Equal(t, int32(types.T_int32), expr.Typ.Id, sql)
@@ -305,8 +300,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			{"WITH RECURSIVE cte AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM cte WHERE x < 2) SELECT DEFAULT(x) FROM cte", true},
 		} {
 			t.Run(tc.sql, func(t *testing.T) {
-				p, err := buildSingleStmt(mock, t, tc.sql)
-				require.NoError(t, err)
+				p := mustBuildAndCopy(t, mock, tc.sql)
 				q := resolveQueryPlan(p).GetQuery()
 				expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
 				require.NotNil(t, expr.GetLit(), expr.String())
@@ -342,9 +336,8 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 				}
 				return nil, nil
 			})
-			p, err := buildSingleStmt(opt, t, "SELECT DEFAULT(x), DEFAULT(y), DEFAULT(z), DEFAULT(k) "+
+			p := mustBuildAndCopy(t, opt, "SELECT DEFAULT(x), DEFAULT(y), DEFAULT(z), DEFAULT(k) "+
 				"FROM (SELECT CONCAT('a','b') x, CAST('a' AS CHAR) y, 'a' z, IFNULL(NULL,'b') k) dt")
-			require.NoError(t, err)
 			q := resolveQueryPlan(p).GetQuery()
 			fields := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList
 			require.Len(t, fields, 4)
@@ -368,8 +361,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		for _, sql := range []string{
 			"SELECT DEFAULT(ts_def), DEFAULT(ts_nn_def), DEFAULT(ts_now_nn) FROM def_t",
 		} {
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err, sql)
+			p := mustPlan(t, mock, sql)
 			require.NotNil(t, p)
 		}
 
@@ -409,8 +401,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 	})
 
 	t.Run("view passthrough, nested view, and view-internal error boundaries", func(t *testing.T) {
-		p, err := runOneStmt(mock, t, "SELECT DEFAULT(a) FROM v_def_t")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "SELECT DEFAULT(a) FROM v_def_t")
 		require.NotNil(t, p)
 
 		for _, sql := range []string{
@@ -444,8 +435,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			delete(mock.ctxt.tables, "v2_def_t")
 			delete(mock.ctxt.objects, "v2_def_t")
 		})
-		_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM v2_def_t")
-		require.NoError(t, err)
+		mustPlan(t, mock, "SELECT DEFAULT(a) FROM v2_def_t")
 		_, err = runOneStmt(mock, t, "SELECT DEFAULT(nn) FROM v2_def_t")
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
@@ -525,8 +515,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM "+name)
 			require.NoError(t, err, name)
 		}
-		_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt")
-		require.NoError(t, err)
+		mustPlan(t, mock, "SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt")
 	})
 
 	t.Run("hidden column and UpdateBinder qualifier rejection", func(t *testing.T) {
@@ -548,8 +537,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			"UPDATE def_t SET a = DEFAULT(a) + 5, e = DEFAULT(e), s = DEFAULT(s)",
 			"REPLACE INTO def_t SET id = 1, a = DEFAULT(a), nn = 0",
 		} {
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err, sql)
+			p := mustPlan(t, mock, sql)
 			require.NotNil(t, p)
 		}
 	})
@@ -567,15 +555,13 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		}
 
 		// Forward reference to DEFAULT(col) defined later in CREATE TABLE.
-		fwdPlan, err := buildSingleStmt(mock, t, "CREATE TABLE fwd_gen_t (g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, a INT NOT NULL DEFAULT 5)")
-		require.NoError(t, err)
+		fwdPlan := mustBuildAndCopy(t, mock, "CREATE TABLE fwd_gen_t (g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, a INT NOT NULL DEFAULT 5)")
 		fwdTd := fwdPlan.GetDdl().GetCreateTable().GetTableDef()
 		require.NotNil(t, fwdTd)
 		require.Contains(t, fwdTd.Cols[0].GeneratedCol.Expr.String(), "i32val:5")
 
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_def_t (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED)")
-		alterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_t ALTER a SET DEFAULT 6")
-		require.NoError(t, err)
+		alterPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_def_t ALTER a SET DEFAULT 6")
 		require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		copyTd := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.NotNil(t, copyTd)
@@ -587,8 +573,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.NotContains(t, gExprJSON, "i64val:5")
 
 		// MODIFY COLUMN also uses COPY and rebinds generated columns using DEFAULT(col).
-		modPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_t MODIFY COLUMN a INT DEFAULT 7")
-		require.NoError(t, err)
+		modPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_def_t MODIFY COLUMN a INT DEFAULT 7")
 		require.Equal(t, planpb.AlterTable_COPY, modPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		modCopyTd := modPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.NotNil(t, modCopyTd)
@@ -596,8 +581,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 
 		// COLLATE over DEFAULT(col) must be tracked for rebind and RENAME COLUMN guard.
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_collate_t (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED)")
-		collateAlterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_collate_t ALTER a SET DEFAULT 'y'")
-		require.NoError(t, err)
+		collateAlterPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_collate_t ALTER a SET DEFAULT 'y'")
 		require.Equal(t, planpb.AlterTable_COPY, collateAlterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		collateCopyTd := collateAlterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.NotNil(t, collateCopyTd)
@@ -615,13 +599,11 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t "+clause)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrDependentByGeneratedColumn), "%s: %v", clause, err)
 		}
-		change, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t CHANGE COLUMN a a INT DEFAULT 9")
-		require.NoError(t, err)
+		change := mustBuildAndCopy(t, mock, "ALTER TABLE gen_def_only_t CHANGE COLUMN a a INT DEFAULT 9")
 		require.Equal(t, planpb.AlterTable_COPY, change.GetDdl().GetAlterTable().GetAlgorithmType())
 		changed := change.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.Contains(t, changed.Cols[1].GeneratedCol.Expr.String(), "i32val:9")
-		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t CHANGE COLUMN c d INT")
-		require.NoError(t, err)
+		mustBuildAndCopy(t, mock, "ALTER TABLE gen_def_only_t CHANGE COLUMN c d INT")
 		require.False(t, generatedColReferencesDefaultOf(mock.ctxt.GetContext(), "a + 1", "a"))
 		require.False(t, generatedColReferencesDefaultOf(mock.ctxt.GetContext(), "", "a"))
 
@@ -661,8 +643,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 
 		// BIT_CAST(DEFAULT(a) AS INT) must be tracked for rebind and RENAME COLUMN guard.
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_bitcast_t (a BINARY(4) DEFAULT 0x05000000, g INT GENERATED ALWAYS AS (BIT_CAST(DEFAULT(a) AS INT)) STORED)")
-		bitcastAlterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_bitcast_t ALTER a SET DEFAULT 0x08000000")
-		require.NoError(t, err)
+		bitcastAlterPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_bitcast_t ALTER a SET DEFAULT 0x08000000")
 		require.Equal(t, planpb.AlterTable_COPY, bitcastAlterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		bitcastCopyTd := bitcastAlterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.NotNil(t, bitcastCopyTd)
@@ -674,12 +655,10 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		// Unrelated metadata-only MODIFY/CHANGE COLUMN must remain eligible for INPLACE
 		// even when the table has a generated column referencing DEFAULT(other_col).
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_inplace_t (a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED)")
-		modUnrelatedPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		modUnrelatedPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_inplace_t MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, modUnrelatedPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 
-		chgUnrelatedPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN b b INT COMMENT 'updated2', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		chgUnrelatedPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_inplace_t CHANGE COLUMN b b INT COMMENT 'updated2', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, chgUnrelatedPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 
 		// Modifying the referenced column or the DEFAULT()-bearing generated column must require COPY.
@@ -693,12 +672,10 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 
 		// Metadata-only ALTER on a column referenced by DEFAULT(col) must allow INPLACE
 		// when type/width/nullability/DEFAULT semantics are strictly preserved, and require COPY otherwise.
-		modRefMetadataPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		modRefMetadataPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, modRefMetadataPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 
-		chgRefMetadataPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN a a INT DEFAULT 5 COMMENT 'note2', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		chgRefMetadataPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_inplace_t CHANGE COLUMN a a INT DEFAULT 5 COMMENT 'note2', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, chgRefMetadataPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 
 		// Omitting explicit DEFAULT or changing nullability must require COPY.
@@ -709,16 +686,14 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 
 		// Widening VARCHAR on a DEFAULT(col)-referenced column must require COPY, while pure COMMENT allows INPLACE.
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_varchar_t (a VARCHAR(10) DEFAULT 'hi', g VARCHAR(20) GENERATED ALWAYS AS (CONCAT(DEFAULT(a), '!')) STORED)")
-		modVarcharMetaPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t MODIFY COLUMN a VARCHAR(10) DEFAULT 'hi' COMMENT 'c', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		modVarcharMetaPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_varchar_t MODIFY COLUMN a VARCHAR(10) DEFAULT 'hi' COMMENT 'c', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, modVarcharMetaPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'hi', ALGORITHM=INPLACE")
 		require.Error(t, err)
 
 		// Column without explicit DEFAULT: pure COMMENT allows INPLACE, adding DEFAULT requires COPY.
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_nodef_t (a INT, g INT GENERATED ALWAYS AS (COALESCE(DEFAULT(a), 0)) STORED)")
-		modNoDefMetaPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_nodef_t MODIFY COLUMN a INT COMMENT 'c', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		modNoDefMetaPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_nodef_t MODIFY COLUMN a INT COMMENT 'c', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, modNoDefMetaPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_nodef_t MODIFY COLUMN a INT DEFAULT 1, ALGORITHM=INPLACE")
 		require.Error(t, err)
@@ -726,8 +701,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		// Normalized equivalent DEFAULT expression (e.g. CURRENT_TIMESTAMP vs CURRENT_TIMESTAMP())
 		// allows INPLACE, while changing ON UPDATE requires COPY.
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_exprdef_t (ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, g TIMESTAMP GENERATED ALWAYS AS (DEFAULT(ts)) STORED)")
-		modNormDefPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP COMMENT 'ok', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		modNormDefPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP COMMENT 'ok', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, modNormDefPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT 'drop on update', ALGORITHM=INPLACE")
 		require.Error(t, err)
@@ -745,8 +719,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		// Empty-member SET('', 'a') DEFAULT 1 must preserve its stored bitmap (1, not empty display string 0)
 		// across UPDATE ... SET s = DEFAULT(s) and INSERT ... ON DUPLICATE KEY UPDATE s = DEFAULT(s).
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE set_empty_member_t (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1)")
-		updSetDefaultFunc, err := buildSingleStmt(mock, t, "UPDATE set_empty_member_t SET s = DEFAULT(s)")
-		require.NoError(t, err)
+		updSetDefaultFunc := mustBuildAndCopy(t, mock, "UPDATE set_empty_member_t SET s = DEFAULT(s)")
 		updNodes := resolveQueryPlan(updSetDefaultFunc).GetQuery().GetNodes()
 		var hasSetBitmapOne func(*planpb.Expr) bool
 		hasSetBitmapOne = func(e *planpb.Expr) bool {
@@ -782,8 +755,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		}
 		require.True(t, foundBitmap, "UPDATE SET s = DEFAULT(s) must preserve SET bitmap 1")
 
-		odkuSetDefaultFunc, err := buildSingleStmt(mock, t, "INSERT INTO set_empty_member_t VALUES (1, 'a') ON DUPLICATE KEY UPDATE s = DEFAULT(s)")
-		require.NoError(t, err)
+		odkuSetDefaultFunc := mustBuildAndCopy(t, mock, "INSERT INTO set_empty_member_t VALUES (1, 'a') ON DUPLICATE KEY UPDATE s = DEFAULT(s)")
 		require.NotNil(t, odkuSetDefaultFunc)
 
 		// DEFAULT(ENUM/SET) assigned to integer or evaluated in arithmetic/comparison
@@ -827,8 +799,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			return false
 		}
 
-		insEnumInt, err := buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n, n2, str) VALUES (1, DEFAULT(e), DEFAULT(s), DEFAULT(e))")
-		require.NoError(t, err)
+		insEnumInt := mustBuildAndCopy(t, mock, "INSERT INTO enum_int_t (id, n, n2, str) VALUES (1, DEFAULT(e), DEFAULT(s), DEFAULT(e))")
 		insNodes := resolveQueryPlan(insEnumInt).GetQuery().GetNodes()
 		var insValueScan *planpb.Node
 		for _, n := range insNodes {
@@ -847,8 +818,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.False(t, containsDisplayCall(colN2Expr, moSetCastIndexToValueFun), "INSERT INTO n2 DEFAULT(s) must not wrap display string")
 		require.True(t, containsDisplayCall(colStrExpr, moEnumCastIndexToValueFun), "INSERT INTO str DEFAULT(e) must keep display string")
 
-		insEnumArith, err := buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n) VALUES (2, DEFAULT(e) + 0)")
-		require.NoError(t, err)
+		insEnumArith := mustBuildAndCopy(t, mock, "INSERT INTO enum_int_t (id, n) VALUES (2, DEFAULT(e) + 0)")
 		require.NotNil(t, insEnumArith)
 		for _, n := range resolveQueryPlan(insEnumArith).GetQuery().GetNodes() {
 			if n.GetNodeType() == planpb.Node_VALUE_SCAN {
@@ -888,8 +858,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			}
 		}
 
-		updEnumInt, err := buildSingleStmt(mock, t, "UPDATE enum_int_t SET n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e)")
-		require.NoError(t, err)
+		updEnumInt := mustBuildAndCopy(t, mock, "UPDATE enum_int_t SET n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e)")
 		var foundStrDisplay, foundRawTwo bool
 		for _, n := range resolveQueryPlan(updEnumInt).GetQuery().GetNodes() {
 			if n.GetNodeType() == planpb.Node_PROJECT {
@@ -906,8 +875,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.True(t, foundStrDisplay, "UPDATE SET str = DEFAULT(e) must keep display string")
 		require.True(t, foundRawTwo, "UPDATE SET n = DEFAULT(e) must preserve raw ordinal 2")
 
-		odkuEnumInt, err := buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n, n2) VALUES (1, 9, 9) ON DUPLICATE KEY UPDATE n = DEFAULT(e), n2 = DEFAULT(s)")
-		require.NoError(t, err)
+		odkuEnumInt := mustBuildAndCopy(t, mock, "INSERT INTO enum_int_t (id, n, n2) VALUES (1, 9, 9) ON DUPLICATE KEY UPDATE n = DEFAULT(e), n2 = DEFAULT(s)")
 		require.NotNil(t, odkuEnumInt)
 		var odkuFoundRawTwo bool
 		for _, n := range resolveQueryPlan(odkuEnumInt).GetQuery().GetNodes() {
@@ -919,8 +887,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		}
 		require.True(t, odkuFoundRawTwo, "ODKU n = DEFAULT(e) must preserve raw ordinal 2")
 
-		selEnumArith, err := buildSingleStmt(mock, t, "SELECT DEFAULT(e) + 0, DEFAULT(e) = 2, -DEFAULT(e), DEFAULT(e) BETWEEN 1 AND 3, DEFAULT(e) FROM enum_int_t")
-		require.NoError(t, err)
+		selEnumArith := mustBuildAndCopy(t, mock, "SELECT DEFAULT(e) + 0, DEFAULT(e) = 2, -DEFAULT(e), DEFAULT(e) BETWEEN 1 AND 3, DEFAULT(e) FROM enum_int_t")
 		selNodes := resolveQueryPlan(selEnumArith).GetQuery().GetNodes()
 		var selProj *planpb.Node
 		for _, n := range selNodes {
@@ -941,8 +908,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			"REPLACE INTO enum_int_t (id, n, n2, str) VALUES (3, DEFAULT(e), DEFAULT(s), DEFAULT(e))",
 			"REPLACE INTO enum_int_t SET id = 4, n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e)",
 		} {
-			repPlan, err := buildSingleStmt(mock, t, sql)
-			require.NoError(t, err, sql)
+			repPlan := mustBuildAndCopy(t, mock, sql)
 			var repValScan *planpb.Node
 			for _, n := range resolveQueryPlan(repPlan).GetQuery().GetNodes() {
 				if n.GetNodeType() == planpb.Node_VALUE_SCAN && n.GetRowsetData() != nil {
@@ -963,8 +929,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 
 		// Raw DEFAULT(SET) assigned to BIGINT UNSIGNED (T_uint64) must clear Typ.Enumvalues.
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_u64_t (id INT PRIMARY KEY, s SET('a','17') DEFAULT '17', u BIGINT UNSIGNED)")
-		insU64, err := buildSingleStmt(mock, t, "INSERT INTO enum_u64_t (id, u) VALUES (1, DEFAULT(s))")
-		require.NoError(t, err)
+		insU64 := mustBuildAndCopy(t, mock, "INSERT INTO enum_u64_t (id, u) VALUES (1, DEFAULT(s))")
 		var u64Expr *planpb.Expr
 		for _, n := range resolveQueryPlan(insU64).GetQuery().GetNodes() {
 			if n.GetNodeType() == planpb.Node_VALUE_SCAN && n.GetRowsetData() != nil {
@@ -977,8 +942,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.False(t, containsDisplayCall(u64Expr, moSetCastIndexToValueFun))
 
 		// INSERT INTO SET('', 'a') DEFAULT 1 with DEFAULT(s) must preserve bitmap 1 (no display wrapper).
-		insSetEmpty, err := buildSingleStmt(mock, t, "INSERT INTO set_empty_member_t (id, s) VALUES (4, DEFAULT(s))")
-		require.NoError(t, err)
+		insSetEmpty := mustBuildAndCopy(t, mock, "INSERT INTO set_empty_member_t (id, s) VALUES (4, DEFAULT(s))")
 		var insSetExpr *planpb.Expr
 		for _, n := range resolveQueryPlan(insSetEmpty).GetQuery().GetNodes() {
 			if n.GetNodeType() == planpb.Node_VALUE_SCAN && n.GetRowsetData() != nil {
@@ -1002,8 +966,7 @@ func TestDefaultFunctionExternalTable(t *testing.T) {
 	) INFILE {'filepath'='ignored.csv'}`)
 
 	t.Run("declared and implicit defaults", func(t *testing.T) {
-		p, err := buildSingleStmt(mock, t, "SELECT DEFAULT(label), DEFAULT(e.n) FROM ext_defaults e LIMIT 1")
-		require.NoError(t, err)
+		p := mustBuildAndCopy(t, mock, "SELECT DEFAULT(label), DEFAULT(e.n) FROM ext_defaults e LIMIT 1")
 		q := resolveQueryPlan(p).GetQuery()
 		require.True(t, slices.ContainsFunc(q.Nodes, func(n *planpb.Node) bool {
 			return n.NodeType == planpb.Node_EXTERNAL_SCAN
@@ -1030,9 +993,8 @@ func TestDefaultFunctionExternalTable(t *testing.T) {
 	})
 
 	t.Run("declared fields and new expressions keep their own defaults", func(t *testing.T) {
-		p, err := buildSingleStmt(mock, t, `SELECT DEFAULT(p), DEFAULT(n), DEFAULT(x)
+		p := mustBuildAndCopy(t, mock, `SELECT DEFAULT(p), DEFAULT(n), DEFAULT(x)
 			FROM (SELECT label AS p, n, CONCAT(__mo_filepath, 'x') AS x FROM ext_defaults LIMIT 1) d`)
-		require.NoError(t, err)
 		q := resolveQueryPlan(p).GetQuery()
 		fields := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList
 		require.Len(t, fields, 3)
@@ -1128,8 +1090,7 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 			ignoreSpaceStmt.Free()
 
 			alterSQL := "ALTER TABLE " + tc.tableName + " ALTER COLUMN " + tc.alterCol + " SET DEFAULT 6"
-			alterPlan, err := buildSingleStmt(mock, t, alterSQL)
-			require.NoError(t, err, alterSQL)
+			alterPlan := mustBuildAndCopy(t, mock, alterSQL)
 			require.NotNil(t, alterPlan)
 			require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 			copyTD := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
@@ -1188,8 +1149,7 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 			require.NotNil(t, expr)
 			stmt.Free()
 
-			alterPlan, err := buildSingleStmt(mock, t, tc.alterSQL)
-			require.NoError(t, err, tc.alterSQL)
+			alterPlan := mustBuildAndCopy(t, mock, tc.alterSQL)
 			require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 			copyTD := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 			require.NotNil(t, copyTD)
@@ -1258,13 +1218,12 @@ func TestGeneratedDefaultPrimaryKeyNullability(t *testing.T) {
 	})
 
 	t.Run("literal, auto increment and nullable non-key", func(t *testing.T) {
-		p, err := buildSingleStmt(mock, t, `CREATE TABLE t (
+		p := mustBuildAndCopy(t, mock, `CREATE TABLE t (
 			a INT AUTO_INCREMENT, b INT DEFAULT 7, c INT,
 			ga INT AS (DEFAULT(a)) STORED,
 			gb INT AS (DEFAULT(b)) STORED,
 			gc INT AS (DEFAULT(c)) STORED,
 			PRIMARY KEY(a,b))`)
-		require.NoError(t, err)
 		cols := p.GetDdl().GetCreateTable().GetTableDef().Cols
 		for _, name := range []string{"a", "b"} {
 			col := FindColumn(cols, name)
@@ -1441,8 +1400,7 @@ func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
 	require.Equal(t, uint32(2), ord)
 
 	// ALTER COPY updating the ENUM default rebinds both VARCHAR and INT generated columns.
-	alterNumPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_enum_num_def_t ALTER COLUMN e SET DEFAULT 'a'")
-	require.NoError(t, err)
+	alterNumPlan := mustBuildAndCopy(t, mock, "ALTER TABLE gen_enum_num_def_t ALTER COLUMN e SET DEFAULT 'a'")
 	require.Equal(t, planpb.AlterTable_COPY, alterNumPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 	copyNumTD := alterNumPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 	require.NotNil(t, copyNumTD)
@@ -1477,13 +1435,11 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		// Changing 'null' -> NULL must reject INPLACE and force COPY.
 		_, err := buildSingleStmt(mock, t, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL, ALGORITHM=INPLACE")
 		require.Error(t, err)
-		copyPlan1, err := buildSingleStmt(mock, t, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL")
-		require.NoError(t, err)
+		copyPlan1 := mustBuildAndCopy(t, mock, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL")
 		require.Equal(t, planpb.AlterTable_COPY, copyPlan1.GetDdl().GetAlterTable().GetAlgorithmType())
 
 		// Unchanged default with COMMENT-only MODIFY stays INPLACE.
-		inplacePlan1, err := buildSingleStmt(mock, t, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null' COMMENT 'keep', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		inplacePlan1 := mustBuildAndCopy(t, mock, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null' COMMENT 'keep', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, inplacePlan1.GetDdl().GetAlterTable().GetAlgorithmType())
 
 		// Reverse direction: SQL NULL -> 'null' must reject INPLACE and force COPY.
@@ -1496,13 +1452,11 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		`)
 		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null', ALGORITHM=INPLACE")
 		require.Error(t, err)
-		copyPlan2, err := buildSingleStmt(mock, t, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null'")
-		require.NoError(t, err)
+		copyPlan2 := mustBuildAndCopy(t, mock, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null'")
 		require.Equal(t, planpb.AlterTable_COPY, copyPlan2.GetDdl().GetAlterTable().GetAlgorithmType())
 
 		// Unchanged NULL default with COMMENT-only MODIFY stays INPLACE.
-		inplacePlan2, err := buildSingleStmt(mock, t, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL COMMENT 'keep', ALGORITHM=INPLACE")
-		require.NoError(t, err)
+		inplacePlan2 := mustBuildAndCopy(t, mock, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL COMMENT 'keep', ALGORITHM=INPLACE")
 		require.Equal(t, planpb.AlterTable_INPLACE, inplacePlan2.GetDdl().GetAlterTable().GetAlgorithmType())
 	})
 
@@ -1551,8 +1505,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 			{"ALTER COLUMN a SET DEFAULT 1.00, ALGORITHM=COPY", planpb.AlterTable_COPY},
 		} {
 			t.Run(tc.clause, func(t *testing.T) {
-				p, err := buildSingleStmt(mock, t, "ALTER TABLE gen_div_inplace_t "+tc.clause)
-				require.NoError(t, err)
+				p := mustBuildAndCopy(t, mock, "ALTER TABLE gen_div_inplace_t "+tc.clause)
 				alter := p.GetDdl().GetAlterTable()
 				require.Equal(t, tc.algorithm, alter.GetAlgorithmType())
 				g := FindColumn(alter.GetCopyTableDef().GetCols(), "g")
@@ -1575,10 +1528,9 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 			{"strict default", "INSERT", "DEFAULT(s)", "CAST(1 AS UNSIGNED)"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				p, err := buildSingleStmt(mock, t, tc.insert+" INTO set_union_t (id, s, e) "+
+				p := mustBuildAndCopy(t, mock, tc.insert+" INTO set_union_t (id, s, e) "+
 					"SELECT 2, "+tc.left+", NULL FROM set_union_t WHERE id = 1 UNION ALL "+
 					"SELECT 3, "+tc.right+", DEFAULT(e) FROM set_union_t WHERE id = 1")
-				require.NoError(t, err)
 				q := resolveQueryPlan(p).GetQuery()
 				u := findFirstUnionAll(q)
 				require.NotNil(t, u)
@@ -1595,8 +1547,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE set_ign_sel_t (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1)")
 		mock.ctxt.tables["set_ign_sel_t"].TableType = catalog.SystemOrdinaryRel
 
-		p, err := buildSingleStmt(mock, t, "INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 2, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
-		require.NoError(t, err)
+		p := mustBuildAndCopy(t, mock, "INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 2, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
 		var containsDisplaySet, containsBitmapOne bool
 		var walk func(*planpb.Expr)
 		walk = func(e *planpb.Expr) {
@@ -1624,9 +1575,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		require.False(t, containsDisplaySet, "INSERT IGNORE SELECT DEFAULT(s) must not convert to display string")
 
 		// UNION ALL keeps same-domain SET bitmap 1 under INSERT IGNORE; distinct UNION converts to display text.
-		pUnionAll, err := buildSingleStmt(mock, t,
-			"INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 3, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1 UNION ALL SELECT 4, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
-		require.NoError(t, err)
+		pUnionAll := mustBuildAndCopy(t, mock, "INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 3, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1 UNION ALL SELECT 4, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
 		containsDisplaySet, containsBitmapOne = false, false
 		for _, n := range resolveQueryPlan(pUnionAll).GetQuery().GetNodes() {
 			for _, expr := range n.GetProjectList() {
@@ -1636,9 +1585,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		require.True(t, containsBitmapOne, "INSERT IGNORE SELECT ... UNION ALL must preserve SET bitmap 1")
 		require.False(t, containsDisplaySet, "INSERT IGNORE SELECT ... UNION ALL must not convert SET to display string")
 
-		pUnionDistinct, err := buildSingleStmt(mock, t,
-			"INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 5, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1 UNION SELECT 5, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
-		require.NoError(t, err)
+		pUnionDistinct := mustBuildAndCopy(t, mock, "INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 5, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1 UNION SELECT 5, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
 		containsDisplaySet = false
 		for _, n := range resolveQueryPlan(pUnionDistinct).GetQuery().GetNodes() {
 			for _, expr := range n.GetProjectList() {
@@ -1655,9 +1602,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		mock.ctxt.tables["enum_union_src"].TableType = catalog.SystemOrdinaryRel
 		mock.ctxt.tables["enum_union_dst"].TableType = catalog.SystemOrdinaryRel
 
-		p, err := buildSingleStmt(mock, t,
-			"INSERT INTO enum_union_dst (id, e) SELECT 13, e FROM enum_union_src WHERE id = 1 UNION SELECT 13, e FROM enum_union_src WHERE id = 4")
-		require.NoError(t, err)
+		p := mustBuildAndCopy(t, mock, "INSERT INTO enum_union_dst (id, e) SELECT 13, e FROM enum_union_src WHERE id = 1 UNION SELECT 13, e FROM enum_union_src WHERE id = 4")
 		var displayCount int
 		var walk func(*planpb.Expr)
 		walk = func(e *planpb.Expr) {
@@ -1703,8 +1648,7 @@ func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
 	} {
 		for _, insert := range []string{"INSERT", "INSERT IGNORE"} {
 			t.Run(insert+"/"+tc.name, func(t *testing.T) {
-				p, err := buildSingleStmt(mock, t, insert+" INTO int_dest "+tc.query)
-				require.NoError(t, err)
+				p := mustBuildAndCopy(t, mock, insert+" INTO int_dest "+tc.query)
 				u := findFirstUnionAll(resolveQueryPlan(p).GetQuery())
 				require.NotNil(t, u)
 				require.GreaterOrEqual(t, len(u.ProjectList), 2)
@@ -1721,8 +1665,7 @@ func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
 		{"set default", "DEFAULT(s)", moSetCastIndexToValueFun},
 	} {
 		t.Run("scalar/"+tc.name, func(t *testing.T) {
-			p, err := buildSingleStmt(mock, t, "INSERT INTO int_dest SELECT (SELECT "+tc.expr+" FROM special_src LIMIT 1),1")
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "INSERT INTO int_dest SELECT (SELECT "+tc.expr+" FROM special_src LIMIT 1),1")
 			found := false
 			for _, n := range resolveQueryPlan(p).GetQuery().Nodes {
 				for _, expr := range n.ProjectList {
@@ -1730,8 +1673,7 @@ func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
 				}
 			}
 			require.True(t, found, "a scalar subquery exposes the display value")
-			update, err := buildSingleStmt(mock, t, "UPDATE int_dest SET b=(SELECT "+tc.expr+" FROM special_src LIMIT 1)")
-			require.NoError(t, err)
+			update := mustBuildAndCopy(t, mock, "UPDATE int_dest SET b=(SELECT "+tc.expr+" FROM special_src LIMIT 1)")
 			require.True(t, planHasVarcharToIntegerCast(update), "flattening UPDATE must keep the scalar label")
 		})
 	}
@@ -1745,8 +1687,7 @@ func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
 		{"two fields", "SELECT e,s FROM special_src UNION ALL SELECT e,s FROM special_src", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := buildSingleStmt(mock, t, "INSERT INTO int_dest "+tc.query)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "INSERT INTO int_dest "+tc.query)
 			require.Equal(t, tc.fromText, planHasVarcharToIntegerCast(p))
 		})
 	}
@@ -1760,8 +1701,7 @@ func TestDefaultFuncEnumSetStringArithmetic(t *testing.T) {
 		"DEFAULT(e) + v", "v - DEFAULT(e)", "IF(id = 1, DEFAULT(e), e) * v",
 	} {
 		t.Run(expr, func(t *testing.T) {
-			p, err := buildSingleStmt(mock, t, "SELECT "+expr+" FROM arithmetic_src")
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "SELECT "+expr+" FROM arithmetic_src")
 			q := resolveQueryPlan(p).GetQuery()
 			result := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
 			require.Equal(t, types.T_float64, types.T(result.Typ.Id))
@@ -1788,8 +1728,7 @@ func TestDefaultFuncEnumSetFieldIdentity(t *testing.T) {
 		{"scalar", "SELECT (SELECT e FROM special_src), (SELECT s FROM special_src), (SELECT DEFAULT(e) FROM special_src), (SELECT DEFAULT(s) FROM special_src)", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := buildSingleStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, tc.sql)
 			cols := GetResultColumnsFromPlan(resolveQueryPlan(p))
 			require.Len(t, cols, 4)
 			for i, col := range cols {
@@ -1817,8 +1756,7 @@ func TestDefaultFuncProjectedSetStorage(t *testing.T) {
 		{"deduplicated", "SELECT 10,s FROM bitmap_src UNION ALL (SELECT 11,s FROM bitmap_src UNION SELECT 12,DEFAULT(s) FROM bitmap_src LIMIT 2)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := buildSingleStmt(mock, t, "INSERT INTO bitmap_src "+tc.query)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "INSERT INTO bitmap_src "+tc.query)
 			u := findFirstUnionAll(resolveQueryPlan(p).GetQuery())
 			require.NotNil(t, u)
 			require.Len(t, u.ProjectList, 2)
@@ -1856,8 +1794,7 @@ func TestEnumAssignmentStorage(t *testing.T) {
 		{"explicit string", "SELECT id,CAST(e AS CHAR) FROM enum_src", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := buildSingleStmt(mock, t, "INSERT INTO enum_dst "+tc.query)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "INSERT INTO enum_dst "+tc.query)
 			// The typed conversion preserves ordinal zero and maps nonzero
 			// members by their source labels, even if the order differs.
 			require.Equal(t, tc.typed, planHasExpr(p, func(expr *Expr) bool {
@@ -1869,8 +1806,7 @@ func TestEnumAssignmentStorage(t *testing.T) {
 		})
 	}
 	for _, tail := range []string{"", " ORDER BY id LIMIT 2 OFFSET 1"} {
-		p, err := buildSingleStmt(mock, t, "INSERT INTO enum_src "+derived+first+second+tail+") d")
-		require.NoError(t, err)
+		p := mustBuildAndCopy(t, mock, "INSERT INTO enum_src "+derived+first+second+tail+") d")
 		u := findFirstUnionAll(resolveQueryPlan(p).GetQuery())
 		require.NotNil(t, u)
 		// The display column and hidden ordinal can coexist until pruning.

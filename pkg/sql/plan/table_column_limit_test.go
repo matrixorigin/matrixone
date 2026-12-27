@@ -105,8 +105,7 @@ func TestTableColumnLimitCTAS(t *testing.T) {
 func columnLimitFixture(t *testing.T, n int) *MockOptimizer {
 	t.Helper()
 	mock := newTestOptimizer(t)
-	p, err := buildSingleStmt(mock, t, columnLimitCreateSQL(min(n, 4096), ",PRIMARY KEY(c0)"))
-	require.NoError(t, err)
+	p := mustBuildAndCopy(t, mock, columnLimitCreateSQL(min(n, 4096), ",PRIMARY KEY(c0)"))
 	def := p.GetDdl().GetCreateTable().TableDef
 	for i := len(def.Cols); i < n; i++ {
 		def.Cols = append(def.Cols, &ColDef{Name: fmt.Sprintf("c%d", i), OriginName: fmt.Sprintf("c%d", i), Typ: pb.Type{Id: int32(types.T_int32)}, Default: &pb.Default{NullAbility: true}})
@@ -178,8 +177,7 @@ func TestTableColumnLimitLikeAndReplay(t *testing.T) {
 	require.NoError(t, err)
 	mock.ctxt.SetContext(ctx)
 	sql := strings.Replace(columnLimitCreateSQL(4097, ",PRIMARY KEY(c0)"), "wide", "copy", 1)
-	_, err = buildSingleStmt(mock, t, sql)
-	require.NoError(t, err)
+	mustBuildAndCopy(t, mock, sql)
 	// A different CREATE cannot consume the COPY allowance.
 	_, err = buildSingleStmt(mock, t, columnLimitCreateSQL(4097, ""))
 	requireColumnLimitError(t, err)

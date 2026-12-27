@@ -26,8 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -75,8 +73,7 @@ func TestTemporalBindingUsesPrivatePreparedProvenance(t *testing.T) {
 
 	for _, name := range []string{"str_to_date", "to_date"} {
 		t.Run(name+" dynamic", func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{DeepCopyExpr(value), DeepCopyExpr(formatParam)})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, ctx, name, []*planpb.Expr{DeepCopyExpr(value), DeepCopyExpr(formatParam)})
 			require.Equal(t, int32(types.T_datetime), bound.Typ.Id)
 			require.Equal(t, int32(6), bound.Typ.Scale)
 			require.Len(t, bound.GetF().Args, 3)
@@ -122,8 +119,7 @@ func TestTemporalBindingUsesPrivatePreparedProvenance(t *testing.T) {
 			{format: "%Y-%m-%d %H:%i:%s.%f", wantType: types.T_datetime, wantScale: 6, wantOverload: 0},
 		} {
 			t.Run(name+" literal "+literal.format, func(t *testing.T) {
-				bound, err := BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{DeepCopyExpr(value), makePlan2StringConstExprWithType(literal.format)})
-				require.NoError(t, err)
+				bound := mustBindFunction(t, ctx, name, []*planpb.Expr{DeepCopyExpr(value), makePlan2StringConstExprWithType(literal.format)})
 				require.Equal(t, int32(literal.wantType), bound.Typ.Id)
 				require.Equal(t, literal.wantScale, bound.Typ.Scale)
 				require.Len(t, bound.GetF().Args, 3)
@@ -154,16 +150,13 @@ func TestTemporalBindingUsesPrivatePreparedProvenance(t *testing.T) {
 
 	for _, alias := range []string{"adddate", "subdate"} {
 		t.Run(alias+" normalizes once", func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(ctx, alias, []*planpb.Expr{DeepCopyExpr(date), makePlan2Int64ConstExprWithType(1)})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, ctx, alias, []*planpb.Expr{DeepCopyExpr(date), makePlan2Int64ConstExprWithType(1)})
 			require.Len(t, bound.GetF().Args, 3)
 			require.Equal(t, int32(3), bound.Typ.Scale)
 		})
 	}
 
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_temporal from 'select str_to_date(?, ?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_temporal from 'select str_to_date(?, ?)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 	preparedExpr := findPlanFunctionExpr(preparedPlan, "str_to_date")
 	require.NotNil(t, preparedExpr)
@@ -212,8 +205,7 @@ func TestPreparedTimeArithmeticMarkerKeepsTimeMetadata(t *testing.T) {
 	first := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_text)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
 	second := makePlan2StringConstExprWithType("01:02:03")
 	for _, name := range []string{"addtime", "subtime"} {
-		bound, err := BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{DeepCopyExpr(first), DeepCopyExpr(second)})
-		require.NoError(t, err)
+		bound := mustBindFunction(t, ctx, name, []*planpb.Expr{DeepCopyExpr(first), DeepCopyExpr(second)})
 		require.Equal(t, int32(types.T_time), bound.Typ.Id)
 		require.Equal(t, int32(6), bound.Typ.Scale)
 		rebound, err := bindPreparedFuncExprImplByPlanExpr(ctx, bound, name,
@@ -227,8 +219,7 @@ func TestPreparedTimeArithmeticMarkerKeepsTimeMetadata(t *testing.T) {
 func TestExtractStringAndMarkerUseTolerantParser(t *testing.T) {
 	for _, kind := range []types.T{types.T_any, types.T_char, types.T_varchar, types.T_text} {
 		source := &planpb.Expr{Typ: planpb.Type{Id: int32(kind)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), "extract", []*planpb.Expr{makePlan2StringConstExprWithType("hour"), source})
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), "extract", []*planpb.Expr{makePlan2StringConstExprWithType("hour"), source})
 		_, overload := function.DecodeOverloadID(bound.GetF().Func.Obj)
 		require.Equal(t, int32(8), overload)
 		require.Equal(t, int32(types.T_int64), bound.Typ.Id)
@@ -247,8 +238,7 @@ func TestTypedTimeArithmeticDurationPrecision(t *testing.T) {
 			require.Equal(t, int32(kind), bound.Typ.Id)
 			require.Equal(t, int32(1), bound.Typ.Scale)
 			marker := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_text)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-			bound, err = BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{DeepCopyExpr(first), marker})
-			require.NoError(t, err)
+			bound = mustBindFunction(t, ctx, name, []*planpb.Expr{DeepCopyExpr(first), marker})
 			require.Equal(t, int32(6), bound.Typ.Scale)
 			rebound, err := bindPreparedFuncExprImplByPlanExpr(ctx, bound, name, []*planpb.Expr{DeepCopyExpr(first), DeepCopyExpr(literal)}, nil)
 			require.NoError(t, err)
@@ -267,18 +257,16 @@ func TestTimeDiffStringLiteralPrecision(t *testing.T) {
 		{"12:00:00.123456", "11:00:00", 6},
 		{"bad", "11:00:00", 6},
 	} {
-		bound, err := BindFuncExprImplByPlanExpr(ctx, "timediff", []*planpb.Expr{
+		bound := mustBindFunction(t, ctx, "timediff", []*planpb.Expr{
 			makePlan2StringConstExprWithType(tc.left), makePlan2StringConstExprWithType(tc.right),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_time), bound.Typ.Id)
 		require.Equal(t, tc.want, bound.Typ.Scale)
 	}
 	marker := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_text)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-	bound, err := BindFuncExprImplByPlanExpr(ctx, "timediff", []*planpb.Expr{
+	bound := mustBindFunction(t, ctx, "timediff", []*planpb.Expr{
 		DeepCopyExpr(marker), makePlan2StringConstExprWithType("11:00:00"),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(6), bound.Typ.Scale)
 	rebound, err := bindPreparedFuncExprImplByPlanExpr(ctx, bound, "timediff", []*planpb.Expr{
 		makePlan2StringConstExprWithType("12:00:00.1"), makePlan2StringConstExprWithType("11:00:00"),
@@ -288,9 +276,7 @@ func TestTimeDiffStringLiteralPrecision(t *testing.T) {
 }
 
 func TestPreparedNestedBitCountMarkers(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare nested_bits from 'select abs(?), n_nationkey + bit_count(?), bit_count(cast(? as char)), concat(n_name, bit_count(?)) from nation'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare nested_bits from 'select abs(?), n_nationkey + bit_count(?), bit_count(cast(? as char)), concat(n_name, bit_count(?)) from nation'")
 	numeric, bits := PreparedPlanNumericMarkers(prepared.GetDcl().GetPrepare().Plan)
 	require.Equal(t, []int32{0}, numeric)
 	require.Equal(t, []int32{1, 3}, bits)
@@ -298,9 +284,7 @@ func TestPreparedNestedBitCountMarkers(t *testing.T) {
 
 func TestPreparedBitCountDefaultsToBinaryAndSpecializesNumericValues(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_bit_count from 'select bit_count(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_bit_count from 'select bit_count(?)'")
 	preparePlan := prepared.GetDcl().GetPrepare().Plan
 	require.Equal(t, []int32{0}, PreparedPlanBitCountFallbackParamPositions(preparePlan))
 	fn := findPlanFunctionExpr(preparePlan, "bit_count")
@@ -330,9 +314,7 @@ func TestPreparedBitCountDefaultsToBinaryAndSpecializesNumericValues(t *testing.
 	require.Equal(t, int32(14), overload)
 	require.False(t, specialized)
 
-	explicitCast, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_bit_count_cast from 'select bit_count(cast(? as char))'")
-	require.NoError(t, err)
+	explicitCast := mustPlanSQL(t, "prepare stmt_bit_count_cast from 'select bit_count(cast(? as char))'")
 	explicitCastPlan := explicitCast.GetDcl().GetPrepare().Plan
 	require.Empty(t, PreparedPlanBitCountFallbackParamPositions(explicitCastPlan),
 		"an explicit user cast owns the marker domain and must not be rebound")
@@ -505,8 +487,7 @@ func TestRegexpTextControlFlowNesting(t *testing.T) {
 				query = "prepare nested_text from '" + strings.ReplaceAll(query, "'", "''") + "'"
 			}
 			t.Run(kind+fmt.Sprint(prepare), func(t *testing.T) {
-				_, err := runOneStmt(newTestOptimizer(t), t, query)
-				require.NoError(t, err)
+				mustPlanSQL(t, query)
 			})
 		}
 	}
@@ -566,8 +547,7 @@ func TestStringLengthConstantMetadata(t *testing.T) {
 		{"ceil(2.1)", 3}, {"floor(2.9)", 2}, {"greatest(2,3)", 3},
 		{"cast(3 as double)", 3}, {"ceil(2.0000000000000000001)", 3},
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, "select left(@str_var,"+tc.source+")")
-		require.NoError(t, err)
+		p := mustPlanSQL(t, "select left(@str_var,"+tc.source+")")
 		expr := findPlanFunctionExpr(p, "left")
 		require.NotNil(t, expr)
 		require.Equal(t, tc.width, regexpDeclaredStringType(expr).Width)
@@ -774,10 +754,8 @@ func TestPreparedRegexpResultDomainTransferUsesOnlyMatchOperands(t *testing.T) {
 
 func TestPreparedRegexpScalarSubqueryPropagatesRuntimeDomain(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_regexp_scalar_domain from 'select regexp_instr("+
-			"(select ? from nation limit 1), (select ? from nation limit 1), 2)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_regexp_scalar_domain from 'select regexp_instr("+
+		"(select ? from nation limit 1), (select ? from nation limit 1), 2)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 	cached := proto.Clone(preparedPlan).(*planpb.Plan)
 	preparedRegexp := findPlanFunctionExpr(preparedPlan, "regexp_instr")
@@ -814,10 +792,8 @@ func TestPreparedRegexpScalarSubqueryPropagatesRuntimeDomain(t *testing.T) {
 
 	// An explicit cast is a semantic domain boundary. Runtime binary provenance
 	// below it must not escape through scalar-subquery flattening.
-	explicit, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_regexp_scalar_cast from 'select regexp_instr("+
-			"(select cast(? as varchar) from nation limit 1), ''中'', 2)'")
-	require.NoError(t, err)
+	explicit := mustPlanSQL(t, "prepare stmt_regexp_scalar_cast from 'select regexp_instr("+
+		"(select cast(? as varchar) from nation limit 1), ''中'', 2)'")
 	explicitPlan, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		ctx, explicit.GetDcl().GetPrepare().Plan, []any{
 			ParamValue{Value: "中中", IsBin: true, IsBinaryProtocol: true,
@@ -831,11 +807,9 @@ func TestPreparedRegexpScalarSubqueryPropagatesRuntimeDomain(t *testing.T) {
 
 func TestPreparedRegexpScalarSubqueryPropagatesDerivedColumnRuntimeDomain(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_regexp_derived_scalar_domain from 'select regexp_instr("+
-			"(select d.subject from (select ? as subject) d), "+
-			"(select d.pattern from (select ? as pattern) d), 2)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_regexp_derived_scalar_domain from 'select regexp_instr("+
+		"(select d.subject from (select ? as subject) d), "+
+		"(select d.pattern from (select ? as pattern) d), 2)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 	cached := proto.Clone(preparedPlan).(*planpb.Plan)
 
@@ -887,11 +861,9 @@ func TestPreparedRegexpScalarSubqueryPropagatesDerivedColumnRuntimeDomain(t *tes
 	require.True(t, proto.Equal(cached, preparedPlan),
 		"execute-time derived-column lineage must not mutate the cached plan")
 
-	explicit, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_regexp_derived_scalar_cast from 'select regexp_instr("+
-			"(select d.subject from (select cast(? as varchar) as subject) d), "+
-			"''中'', 2)'")
-	require.NoError(t, err)
+	explicit := mustPlanSQL(t, "prepare stmt_regexp_derived_scalar_cast from 'select regexp_instr("+
+		"(select d.subject from (select cast(? as varchar) as subject) d), "+
+		"''中'', 2)'")
 	explicitPlan, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		ctx, explicit.GetDcl().GetPrepare().Plan, []any{
 			ParamValue{Value: "中中", IsBin: true, IsBinaryProtocol: true,
@@ -903,11 +875,9 @@ func TestPreparedRegexpScalarSubqueryPropagatesDerivedColumnRuntimeDomain(t *tes
 	require.Equal(t, int32(types.T_varchar), regexpInstr.GetF().Args[0].Typ.Id,
 		"an explicit cast below a derived projection must remain authoritative")
 
-	cte, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_regexp_cte_scalar_domain from 'with d as "+
-			"(select ? as subject, ? as pattern) "+
-			"select regexp_instr((select subject from d), (select pattern from d), 2)'")
-	require.NoError(t, err)
+	cte := mustPlanSQL(t, "prepare stmt_regexp_cte_scalar_domain from 'with d as "+
+		"(select ? as subject, ? as pattern) "+
+		"select regexp_instr((select subject from d), (select pattern from d), 2)'")
 	ctePlan := cte.GetDcl().GetPrepare().Plan
 	binaryPlan, _, err = FillValuesOfParamsInPlanWithSpecialization(ctx, ctePlan, []any{
 		ParamValue{Value: "中中", IsBin: true, IsBinaryProtocol: true,
@@ -923,11 +893,9 @@ func TestPreparedRegexpScalarSubqueryPropagatesDerivedColumnRuntimeDomain(t *tes
 }
 
 func TestPreparedRegexpDerivedScalarPreservesResultBranchParams(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_regexp_multi_derived_domain from 'select regexp_instr("+
-			"(select d.subject from (select if(?, ?, ?) as subject) d), "+
-			"?, 2)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_regexp_multi_derived_domain from 'select regexp_instr("+
+		"(select d.subject from (select if(?, ?, ?) as subject) d), "+
+		"?, 2)'")
 	preparedRegexp := findPlanFunctionExpr(
 		prepared.GetDcl().GetPrepare().Plan, "regexp_instr")
 	require.NotNil(t, preparedRegexp)
@@ -1012,10 +980,8 @@ func TestStringDomainWitnessKeepsImplicitTextConversion(t *testing.T) {
 	require.False(t, domainless)
 	require.Equal(t, types.StringDomainBinary, types.StaticStringDomain(got))
 
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_regexp_substring_domain from 'select regexp_instr("+
-			"substring(?, 1), ?, 2)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_regexp_substring_domain from 'select regexp_instr("+
+		"substring(?, 1), ?, 2)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 	cached := proto.Clone(preparedPlan).(*planpb.Plan)
 
@@ -1082,9 +1048,7 @@ func BenchmarkDeepCopyExprPreparedNumericMetadata(b *testing.B) {
 func TestPreparedScalarNumericOverloadsUseDoubleDomain(t *testing.T) {
 	for _, name := range []string{"abs", "sleep"} {
 		t.Run(name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t,
-				fmt.Sprintf("prepare stmt_%s from 'select %s(?)'", name, name))
-			require.NoError(t, err)
+			p := mustPlanSQL(t, fmt.Sprintf("prepare stmt_%s from 'select %s(?)'", name, name))
 
 			fn := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, name)
 			require.NotNil(t, fn)
@@ -1101,9 +1065,7 @@ func TestPreparedScalarNumericOverloadsUseDoubleDomain(t *testing.T) {
 	}
 
 	t.Run("ordinary column keeps native overload", func(t *testing.T) {
-		p, err := runOneStmt(newTestOptimizer(t), t,
-			"prepare stmt_abs_column from 'select abs(n_regionkey) from nation'")
-		require.NoError(t, err)
+		p := mustPlanSQL(t, "prepare stmt_abs_column from 'select abs(n_regionkey) from nation'")
 
 		fn := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, "abs")
 		require.NotNil(t, fn)
@@ -1111,9 +1073,7 @@ func TestPreparedScalarNumericOverloadsUseDoubleDomain(t *testing.T) {
 	})
 
 	t.Run("parameter nested in arithmetic", func(t *testing.T) {
-		p, err := runOneStmt(newTestOptimizer(t), t,
-			"prepare stmt_abs_expr from 'select abs(? + 0)'")
-		require.NoError(t, err)
+		p := mustPlanSQL(t, "prepare stmt_abs_expr from 'select abs(? + 0)'")
 
 		fn := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, "abs")
 		require.NotNil(t, fn)
@@ -1121,9 +1081,7 @@ func TestPreparedScalarNumericOverloadsUseDoubleDomain(t *testing.T) {
 	})
 
 	t.Run("scalar literal keeps native overload", func(t *testing.T) {
-		p, err := runOneStmt(newTestOptimizer(t), t,
-			"prepare stmt_abs_scalar_literal from 'select abs((select n_regionkey from nation where n_regionkey = 0))'")
-		require.NoError(t, err)
+		p := mustPlanSQL(t, "prepare stmt_abs_scalar_literal from 'select abs((select n_regionkey from nation where n_regionkey = 0))'")
 
 		fn := findPlanFunctionExpr(p.GetDcl().GetPrepare().Plan, "abs")
 		require.NotNil(t, fn)
@@ -1513,9 +1471,7 @@ func floatTypeExprForTest() *planpb.Expr {
 func TestPreparedScalarNumericOverloadsCoverSubqueryAndExactInteger(t *testing.T) {
 	ctx := context.Background()
 
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_exact from 'select abs(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_abs_exact from 'select abs(?)'")
 	queryPlan := prepared.GetDcl().GetPrepare().Plan
 	filled, err := FillValuesOfParamsInPlan(ctx, queryPlan, []any{
 		sqlIntParam(-9007199254740993),
@@ -1527,9 +1483,7 @@ func TestPreparedScalarNumericOverloadsCoverSubqueryAndExactInteger(t *testing.T
 	require.Equal(t, int32(types.T_int64), fn.GetF().Args[0].Typ.Id)
 	require.Equal(t, int64(-9007199254740993), fn.GetF().Args[0].GetLit().GetI64Val())
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_multi_exact from 'select abs(? + ?)'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_multi_exact from 'select abs(? + ?)'")
 	queryPlan = prepared.GetDcl().GetPrepare().Plan
 	require.Equal(t, []int32{0, 1}, PreparedPlanNumericFallbackParamPositions(queryPlan))
 	filled, err = FillValuesOfParamsInPlan(ctx, queryPlan, []any{
@@ -1542,9 +1496,7 @@ func TestPreparedScalarNumericOverloadsCoverSubqueryAndExactInteger(t *testing.T
 	require.Equal(t, int32(types.T_int64), fn.Typ.Id)
 	require.Equal(t, int32(types.T_int64), fn.GetF().Args[0].Typ.Id)
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_multi_decimal from 'select abs(? + ?)'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_multi_decimal from 'select abs(? + ?)'")
 	filled, err = FillValuesOfParamsInPlan(ctx, prepared.GetDcl().GetPrepare().Plan, []any{
 		sqlIntParam(-9007199254740993),
 		ParamValue{Value: "0.5", SourceType: decimalParamType("0.5"), HasSourceType: true},
@@ -1561,8 +1513,7 @@ func TestPreparedScalarNumericOverloadsCoverSubqueryAndExactInteger(t *testing.T
 		"prepare stmt_abs_nested_case from 'select abs(case when 1 then ? else 0 end)'",
 		"prepare stmt_abs_nested_scalar from 'select abs((select ?))'",
 	} {
-		prepared, err = runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err)
+		prepared = mustPlanSQL(t, sql)
 		filled, err = FillValuesOfParamsInPlan(ctx, prepared.GetDcl().GetPrepare().Plan, []any{
 			sqlIntParam(-9007199254740993),
 		})
@@ -1573,33 +1524,25 @@ func TestPreparedScalarNumericOverloadsCoverSubqueryAndExactInteger(t *testing.T
 		require.Equal(t, int32(types.T_int64), fn.GetF().Args[0].Typ.Id, sql)
 	}
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_subquery from 'select abs((select ?))'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_subquery from 'select abs((select ?))'")
 	fn = findPlanFunctionExpr(prepared.GetDcl().GetPrepare().Plan, "abs")
 	require.NotNil(t, fn)
 	require.Equal(t, int32(types.T_float64), fn.GetF().Args[0].Typ.Id)
 	require.True(t, PreparedPlanHasDeferredNumericFunction(prepared.GetDcl().GetPrepare().Plan))
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_case_condition from 'select abs(case when ? then n_regionkey else n_regionkey end) from nation'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_case_condition from 'select abs(case when ? then n_regionkey else n_regionkey end) from nation'")
 	fn = findPlanFunctionExpr(prepared.GetDcl().GetPrepare().Plan, "abs")
 	require.NotNil(t, fn)
 	// The marker only controls CASE flow. It must not force the BIGINT result
 	// branches through the deferred DOUBLE overload.
 	require.NotEqual(t, int32(types.T_float64), fn.GetF().Args[0].Typ.Id)
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_if_condition from 'select abs(if(?, n_regionkey, n_regionkey)) from nation'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_if_condition from 'select abs(if(?, n_regionkey, n_regionkey)) from nation'")
 	fn = findPlanFunctionExpr(prepared.GetDcl().GetPrepare().Plan, "abs")
 	require.NotNil(t, fn)
 	require.NotEqual(t, int32(types.T_float64), fn.GetF().Args[0].Typ.Id)
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_explicit_double from 'select abs(cast(? as double))'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_explicit_double from 'select abs(cast(? as double))'")
 	queryPlan = prepared.GetDcl().GetPrepare().Plan
 	require.Empty(t, PreparedPlanNumericFallbackParamPositions(queryPlan),
 		"an explicit DOUBLE cast fixes the overload at PREPARE time")
@@ -1622,9 +1565,7 @@ func TestPreparedScalarNumericOverloadsCoverSubqueryAndExactInteger(t *testing.T
 	// not be specialized back to an integer overload.
 	require.Equal(t, int32(types.T_float64), fn.Typ.Id)
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_decimal from 'select abs(?)'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_decimal from 'select abs(?)'")
 	filled, err = FillValuesOfParamsInPlan(ctx, prepared.GetDcl().GetPrepare().Plan, []any{
 		ParamValue{
 			Value:      "12345678901234567890123456789012345.6789",
@@ -1642,9 +1583,7 @@ func TestPreparedScalarNumericOverloadsCoverSubqueryAndExactInteger(t *testing.T
 	require.Equal(t, "cast", decimalArg.GetF().Func.GetObjName())
 	require.Equal(t, "12345678901234567890123456789012345.6789", decimalArg.GetF().Args[0].GetLit().GetSval())
 
-	prepared, err = runOneStmt(newTestOptimizer(t), t,
-		"prepare stmt_abs_nested_scalar_round from 'select abs((select round(? + 0) from nation limit 1))'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare stmt_abs_nested_scalar_round from 'select abs((select round(? + 0) from nation limit 1))'")
 	queryPlan = prepared.GetDcl().GetPrepare().Plan
 	require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(queryPlan))
 	filled, err = FillValuesOfParamsInPlan(ctx, queryPlan, []any{
@@ -1668,8 +1607,7 @@ func TestBindFuncExprImplByPlanExpr_CaseDifferentDecimalScale(t *testing.T) {
 	thenExpr := makeDecimal128ConstExpr("-58140.00", 23, 2)
 	elseExpr := makeDecimal128ConstExpr("-408180.5580000", 38, 7)
 
-	result, err := BindFuncExprImplByPlanExpr(ctx, "case", []*planpb.Expr{condExpr, thenExpr, elseExpr})
-	require.NoError(t, err)
+	result := mustBindFunction(t, ctx, "case", []*planpb.Expr{condExpr, thenExpr, elseExpr})
 	require.NotNil(t, result)
 	require.Equal(t, int32(types.T_decimal128), result.Typ.Id)
 	require.Equal(t, int32(38), result.Typ.Width)
@@ -1689,9 +1627,7 @@ func TestBindFuncExprImplByPlanExpr_CaseDifferentDecimalScale(t *testing.T) {
 
 func TestBuildPreparedCaseConditionParameter(t *testing.T) {
 	ctx := context.Background()
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
-		"select case when ? then v else -v end from (select 1 as v) t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx, "select case when ? then v else -v end from (select 1 as v) t")
 
 	queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
@@ -1750,11 +1686,9 @@ func TestBuildSearchedCaseAcceptsImplicitBooleanConditions(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			require.NotNil(t, findPlanFunctionExpr(queryPlan, "case"))
 		})
 	}

@@ -46,8 +46,7 @@ func TestPreparedNoKeyODKUParameters(t *testing.T) {
 					modifier,
 					tc.rhs,
 				)
-				p, err := runOneStmt(mock, t, sql)
-				require.NoError(t, err)
+				p := mustPlan(t, mock, sql)
 
 				require.Equal(t, tc.expected, len(p.GetDcl().GetPrepare().GetParamTypes()))
 			})
@@ -60,8 +59,7 @@ func TestNoKeyODKUUsesLegacyStatementID(t *testing.T) {
 	table := mock.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "insert_fk_no_key_c")]
 	require.NotNil(t, table)
 	table.Cols[0].Typ.AutoIncr = true
-	p, err := runOneStmt(mock, t, "insert into constraint_test.insert_fk_no_key_c(id, pid) values (NULL, 1) on duplicate key update pid = values(pid)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "insert into constraint_test.insert_fk_no_key_c(id, pid) values (NULL, 1) on duplicate key update pid = values(pid)")
 	require.False(t, p.GetQuery().HasODKUResultTracking())
 	var hasAllocator bool
 	for _, node := range p.GetQuery().Nodes {

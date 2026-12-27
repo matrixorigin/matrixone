@@ -191,9 +191,7 @@ func TestPersistedDecimalLiteralProtocolAdmission(t *testing.T) {
 		}
 	})
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select 12345678901234567890123456789012345678.1", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select 12345678901234567890123456789012345678.1")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	binder := NewGeneratedColBinder(proc.Ctx, nil, nil)
@@ -299,9 +297,7 @@ func TestPersistedDecimalLiteralTargetTypedDefaultAdmission(t *testing.T) {
 	// v89. Its string-to-TIME cast independently requires the final temporal
 	// contract; do not confuse that requirement with DECIMAL provenance.
 	timeSource := "0.001"
-	timeStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create table t_time(a time(3) default ("+timeSource+"))", 1)
-	require.NoError(t, err)
+	timeStmt := mustParseStmt(t, context.Background(), "create table t_time(a time(3) default ("+timeSource+"))")
 	defer timeStmt.Free()
 	timeCol := timeStmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	timeTyp := planpb.Type{Id: int32(types.T_time), Scale: 3}
@@ -394,10 +390,9 @@ func TestPersistedDecimalLiteralMarkerSurvivesConstantFold(t *testing.T) {
 	wide, err := makePlan2DecimalExprWithType(proc.Ctx,
 		"12345678901234567890123456789012345678.1")
 	require.NoError(t, err)
-	expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, "+", []*planpb.Expr{
+	expr := mustBindFunction(t, proc.Ctx, "+", []*planpb.Expr{
 		wide, makePlan2Int64ConstExprWithType(1),
 	})
-	require.NoError(t, err)
 	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
 	require.NoError(t, err)
 	features, err := planpb.RequiredRemoteExpressionFeatures(folded)
@@ -459,8 +454,7 @@ func TestPersistedIPFunctionProtocolAdmissionAcrossOwners(t *testing.T) {
 		}
 	})
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select inet_ntoa(a)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select inet_ntoa(a)")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	binder := NewGeneratedColBinder(proc.Ctx, []string{"a"}, []planpb.Type{{Id: int32(types.T_int64), Width: 64}})
@@ -634,16 +628,14 @@ func TestPersistedIPFunctionProtocolAdmissionForCatalogBuilders(t *testing.T) {
 	})
 
 	parseColumn := func(t *testing.T, sql string, index int) *tree.ColumnTableDef {
-		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(), sql)
 		t.Cleanup(stmt.Free)
 		return stmt.(*tree.CreateTable).Defs[index].(*tree.ColumnTableDef)
 	}
 	defaultCol := parseColumn(t, "create table t(a bigint, b varchar(32) default (inet_ntoa(a)))", 1)
 	numericDefaultCol := parseColumn(t, "create table t(a bigint, b varchar(32) default (inet_ntoa(1.6)))", 1)
 	onUpdateCol := parseColumn(t, "create table t(a bigint, b varchar(32))", 1)
-	selectStmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select inet_ntoa(1)", 1)
-	require.NoError(t, err)
+	selectStmt := mustParseStmt(t, context.Background(), "select inet_ntoa(1)")
 	t.Cleanup(selectStmt.Free)
 	updateExpr := selectStmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	onUpdateCol.Attributes = append(onUpdateCol.Attributes, tree.NewAttributeOnUpdate(updateExpr))
@@ -700,9 +692,7 @@ func TestPersistedStringNumericResultProtocolAdmission(t *testing.T) {
 		}
 	})
 
-	stmt, err := parsers.ParseOne(
-		context.Background(), dialect.MYSQL, "select strcmp('a', 'b')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select strcmp('a', 'b')")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	binder := NewGeneratedColBinder(proc.Ctx, nil, nil)
@@ -878,11 +868,10 @@ func TestPersistedBoundedConditionalStringProtocolAdmission(t *testing.T) {
 
 	binaryType := types.New(types.T_binary, 4, 0)
 	varbinaryType := types.New(types.T_varbinary, 12, 0)
-	expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, "coalesce", []*planpb.Expr{
+	expr := mustBindFunction(t, proc.Ctx, "coalesce", []*planpb.Expr{
 		{Typ: makePlan2Type(&binaryType), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}},
 		{Typ: makePlan2Type(&varbinaryType), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 1}}},
 	})
-	require.NoError(t, err)
 	functionID, overloadID := function.DecodeOverloadID(expr.GetF().Func.Obj)
 	require.Equal(t, int32(function.COALESCE), functionID)
 	require.Equal(t, int32(31), overloadID)
@@ -960,8 +949,7 @@ func TestSpatialDistanceRequirementSurvivesConstantFold(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	bind := func(t *testing.T, sql string) *planpb.Expr {
 		t.Helper()
-		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(), sql)
 		defer stmt.Free()
 		ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 		expr, err := NewGeneratedColBinder(proc.Ctx, nil, nil).BindExpr(ast, 0, false)
@@ -1052,8 +1040,7 @@ func TestPersistedFollowupExpressionProtocolAdmission(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, test.function, []*planpb.Expr{column(test.input)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, proc.Ctx, test.function, []*planpb.Expr{column(test.input)})
 			got, err := RequiredPersistedExpressionProtocolVersion(expr)
 			require.NoError(t, err)
 			require.Equal(t, test.required, got)
@@ -1150,8 +1137,7 @@ func TestInetNtoaLiteralDomains(t *testing.T) {
 		{name: "binary hex keeps text prefix", sql: "select inet_ntoa(_binary X'31')", argType: types.T_varbinary, overloadID: 20},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			proc := testutil.NewProcess(t)
@@ -1176,8 +1162,7 @@ func TestInetNtoaNestedLiteralDomains(t *testing.T) {
 		{name: "cast keeps nested hex as string prefix", sql: "select inet_ntoa(cast(X'31' as char))"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			proc := testutil.NewProcess(t)
@@ -1194,8 +1179,7 @@ func TestInetNtoaNestedLiteralDomains(t *testing.T) {
 
 func mustBindPersistedFollowupExpr(t *testing.T, ctx context.Context, name string, args []*planpb.Expr) *planpb.Expr {
 	t.Helper()
-	expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, name, args)
 	return expr
 }
 
@@ -1302,8 +1286,7 @@ func TestPersistedDependentProgramRequiresV119(t *testing.T) {
 	textType := types.NewWithCharset(types.T_varchar, 20, 0, types.CharsetUTF8MB4UnicodeCI)
 	textType.CollationVersion = 1
 	col := &planpb.Expr{Typ: textType.PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}
-	least, err := BindFuncExprImplByPlanExpr(context.Background(), "least", []*planpb.Expr{col, DeepCopyExpr(col)})
-	require.NoError(t, err)
+	least := mustBindFunction(t, context.Background(), "least", []*planpb.Expr{col, DeepCopyExpr(col)})
 	leastVersion, err := RequiredPersistedExpressionProtocolVersion(least)
 	require.NoError(t, err)
 	require.Equal(t, defines.MORPCVersion117, leastVersion)
@@ -1333,8 +1316,7 @@ func TestPersistedDependentProgramRequiresV119(t *testing.T) {
 	version, err = RequiredPersistedExpressionProtocolVersion(owner)
 	require.NoError(t, err)
 	require.Equal(t, defines.MORPCVersion121, version, "main decimal capability remains independent")
-	timestamp, err := BindFuncExprImplByPlanExpr(context.Background(), "timestamp", []*planpb.Expr{{Typ: types.T_datetime.ToType().PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}})
-	require.NoError(t, err)
+	timestamp := mustBindFunction(t, context.Background(), "timestamp", []*planpb.Expr{{Typ: types.T_datetime.ToType().PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}})
 	owner.Cols = append(owner.Cols, &planpb.ColDef{GeneratedCol: &planpb.GeneratedCol{Expr: timestamp}})
 	version, err = RequiredPersistedExpressionProtocolVersion(owner)
 	require.NoError(t, err)

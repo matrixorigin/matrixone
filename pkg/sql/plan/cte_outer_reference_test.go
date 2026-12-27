@@ -21,8 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -373,8 +371,7 @@ func TestLocalCTEOuterReferencesExecutablePlan(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 			assertReachablePlanHasNoCorrelatedExpr(t, query)
@@ -405,9 +402,7 @@ func TestLocalCTEDemandBarrierRequiresParameterization(t *testing.T) {
 			union all select n+1 from q where n<2) select count(*) from q`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-				`select p.n_nationkey from tpch.nation p where p.n_nationkey=2 and (`+tc.subquery+`)>0`)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, `select p.n_nationkey from tpch.nation p where p.n_nationkey=2 and (`+tc.subquery+`)>0`)
 			query := logicPlan.GetQuery()
 			assertReachablePlanHasNoCorrelatedExpr(t, query)
 			barrier := false
@@ -483,8 +478,7 @@ func TestPreparedLocalCTEOuterReferences(t *testing.T) {
 			from tpch.nation p`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 			require.NoError(t, err)
@@ -507,10 +501,8 @@ func TestPreparedLocalCTEOuterReferences(t *testing.T) {
 }
 
 func TestLocalCTERuntimeDemandFollowsConsumerFilter(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		`select p.n_nationkey, (with q(n) as (select p.n_nationkey)
+	logicPlan := mustPlanSQL(t, `select p.n_nationkey, (with q(n) as (select p.n_nationkey)
 		select count(*) from q where n<0 and p.n_nationkey=@demand) from tpch.nation p`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	found := false
 	var visit func(int32)
@@ -546,11 +538,9 @@ func TestLocalCTERuntimeDemandRetainsDerivedInputBoundary(t *testing.T) {
 	for _, result := range []string{"n", "count(*)"} {
 		for _, demand := range []string{"@demand", "cast(@demand as signed)"} {
 			t.Run(result+"/"+demand, func(t *testing.T) {
-				logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-					`select p.n_nationkey, (with q(n) as (select p.n_nationkey)
+				logicPlan := mustPlanSQL(t, `select p.n_nationkey, (with q(n) as (select p.n_nationkey)
 					select `+result+` from (select n from q where n<0) d
 					where p.n_nationkey=`+demand+`) from tpch.nation p`)
-				require.NoError(t, err)
 				query := logicPlan.GetQuery()
 				assertReachablePlanHasNoCorrelatedExpr(t, query)
 				found := false
@@ -593,8 +583,7 @@ func TestLocalCTEVariableDemandPreservesReferences(t *testing.T) {
 			sql := `select p.n_nationkey, (with recursive q(n) as (
 				select p.n_nationkey union all select n from q where n=1)
 				select count(*) from q where p.n_nationkey=` + tc.sqlVar + `) from tpch.nation p`
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 			query := logicPlan.GetQuery()
 			assertReachablePlanHasNoCorrelatedExpr(t, query)
 			found := false
@@ -620,10 +609,9 @@ func TestLocalCTEVariableDemandPreservesReferences(t *testing.T) {
 
 func TestLocalCTEWidenedAbsProof(t *testing.T) {
 	for _, typ := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64} {
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), "abs", []*planpb.Expr{
+		expr := mustBindFunction(t, context.Background(), "abs", []*planpb.Expr{
 			GetColExpr(planpb.Type{Id: int32(typ)}, 1, 0),
 		})
-		require.NoError(t, err)
 		require.Equal(t, typ != types.T_int64, localCTEWidenedAbsIsTotal(expr), typ.String())
 	}
 }
@@ -890,8 +878,7 @@ func TestLocalCTEOuterReferencesUseDependentDomains(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			require.NotNil(t, p.GetQuery().Correlation)
 			require.NoError(t, p.GetQuery().ValidateCorrelation())
 		})

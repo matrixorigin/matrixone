@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -56,8 +55,7 @@ type tableUdfPlainContext struct {
 // tableUdf builds the catalog view of a SQL table function from its CREATE
 // statement, the way CREATE FUNCTION stores it.
 func tableUdf(t *testing.T, create string) (string, *function.Udf) {
-	stmt, err := mysql.ParseOne(context.Background(), create, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), create)
 	defer stmt.Free()
 	cf := stmt.(*tree.CreateFunction)
 	require.NoError(t, cf.Valid())
@@ -92,8 +90,7 @@ func newTableUdfContext(t *testing.T, creates ...string) *tableUdfMockCompilerCo
 }
 
 func buildTableUdfQuery(t *testing.T, ctx CompilerContext, sql string) (*plan.Query, error) {
-	stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 	built, err := BuildPlan(ctx, stmt, false, nil)
 	if err != nil {
@@ -134,11 +131,9 @@ func TestSQLTableUdfIsInlined(t *testing.T) {
 func TestSQLTableUdfColumnsAndCasts(t *testing.T) {
 	ctx := newTableUdfContext(t,
 		`create function tf_wide(x bigint) returns table(name varchar(10), k bigint) language sql as 'select n_name, n_nationkey + x from nation'`)
-	stmt, err := mysql.ParseOne(context.Background(), "select * from tf_wide(1)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select * from tf_wide(1)")
 	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 	query := built.GetQuery()
 
 	// The output carries the declared names and types.
@@ -192,8 +187,7 @@ func TestSQLTableUdfArguments(t *testing.T) {
 	require.Len(t, tableUdfNodes(query, plan.Node_TABLE_SCAN)[0].FilterList, 2)
 
 	// A prepared-statement parameter matches any declared type.
-	stmt, err := mysql.ParseOne(context.Background(), "select * from tf_nations(?, ?) t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select * from tf_nations(?, ?) t")
 	_, err = BuildPlan(ctx, stmt, true, nil)
 	stmt.Free()
 	require.NoError(t, err)

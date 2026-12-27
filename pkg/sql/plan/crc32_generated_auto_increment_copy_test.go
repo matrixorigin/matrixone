@@ -86,8 +86,7 @@ func TestLegacyCRC32CopyRejectsAutoIncrementInput(t *testing.T) {
 func TestLegacyCRC32CopyKeepsOrdinaryIntegerInput(t *testing.T) {
 	mock := legacyCRC32AutoIncrementCopyFixture(t)
 	original := proto.Clone(mock.ctxt.tables["t_on_update_gen"]).(*planpb.TableDef)
-	built, err := runOneStmt(mock, t, "alter table constraint_test.t_on_update_gen modify column id bigint unsigned not null, algorithm=copy")
-	require.NoError(t, err)
+	built := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen modify column id bigint unsigned not null, algorithm=copy")
 	alter := built.GetDdl().GetAlterTable()
 	require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
 	require.False(t, FindColumn(alter.CopyTableDef.Cols, "id").Typ.AutoIncr)

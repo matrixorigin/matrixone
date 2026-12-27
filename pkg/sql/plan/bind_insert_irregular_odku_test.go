@@ -32,7 +32,6 @@ import (
 	idxcronplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/idxcron"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -137,8 +136,7 @@ type fulltextODKUShape struct {
 
 func inspectFulltextODKUPlan(t *testing.T, mock *MockOptimizer, sql string) fulltextODKUShape {
 	t.Helper()
-	logicPlan, err := runOneStmt(mock, t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, sql)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	assertEverySinkStepHasConsumer(t, query)
@@ -411,8 +409,7 @@ func evalStoredValueEquality(t *testing.T, oldExpr, newExpr *planpb.Expr) bool {
 
 	proc := testutil.NewProc(t)
 	defer proc.Free()
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	defer executor.Free()
 
 	result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
@@ -471,11 +468,10 @@ func TestBindStoredValueEqualityEvaluatesStoredIdentity(t *testing.T) {
 
 	t.Run("different expressions with the same final value", func(t *testing.T) {
 		ctx := context.Background()
-		concat, err := BindFuncExprImplByPlanExpr(ctx, "concat", []*planpb.Expr{
+		concat := mustBindFunction(t, ctx, "concat", []*planpb.Expr{
 			makeStoredTextLiteral("val", false, types.T_varchar),
 			makeStoredTextLiteral("ue", false, types.T_varchar),
 		})
-		require.NoError(t, err)
 		require.Equal(t, "concat", concat.GetF().Func.ObjName)
 		require.True(t, evalStoredValueEquality(t,
 			makeStoredTextLiteral("value", false, types.T_text), concat))
@@ -536,9 +532,7 @@ func TestOnDuplicateIrregularMaintenanceUsesOnlyEligibleRows(t *testing.T) {
 	})
 
 	t.Run("raw vector without ANN index has no irregular maintenance", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-			"insert into constraint_test.docs_vec_raw(id, embedding, payload) values (1, '[1,2,3]', 1) on duplicate key update payload = values(payload)")
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "insert into constraint_test.docs_vec_raw(id, embedding, payload) values (1, '[1,2,3]', 1) on duplicate key update payload = values(payload)")
 		for _, node := range logicPlan.GetQuery().Nodes {
 			require.NotEqual(t, planpb.Node_FUNCTION_SCAN, node.NodeType)
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -559,9 +553,7 @@ func TestOnDuplicateIrregularMaintenanceUsesOnlyEligibleRows(t *testing.T) {
 
 func TestReplaceAsyncFulltextPreservesOldRowIdentity(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicPlan, err := runOneStmt(mock, t,
-		"replace into constraint_test.docs_ft_async(id, body, payload) values (1, 'replaced', 11), (4, 'new', 44)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "replace into constraint_test.docs_ft_async(id, body, payload) values (1, 'replaced', 11), (4, 'new', 44)")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	require.Len(t, query.Steps, 1, "the index is maintained asynchronously")

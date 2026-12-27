@@ -47,7 +47,6 @@ func TestBetweenConstantFoldErrorIsReturned(t *testing.T) {
 		"select 5 between 1 and 20",
 		"select 1 where 30 between 1 and 20",
 	} {
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustPlan(t, mock, sql)
 	}
 }

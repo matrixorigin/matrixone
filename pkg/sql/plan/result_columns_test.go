@@ -152,9 +152,7 @@ func TestGetResultColumnsFromPlanPreservesReorderedConstraintMetadata(t *testing
 
 func TestGetResultColumnsFromPlanCarriesJoinedColumnMetadata(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicalPlan, err := runOneStmt(mock, t,
-		"select n.n_nationkey from nation n join region r on n.n_regionkey = r.r_regionkey")
-	require.NoError(t, err)
+	logicalPlan := mustPlan(t, mock, "select n.n_nationkey from nation n join region r on n.n_regionkey = r.r_regionkey")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -165,9 +163,7 @@ func TestGetResultColumnsFromPlanCarriesJoinedColumnMetadata(t *testing.T) {
 
 func TestGetResultColumnsFromPlanClearsNotNullForOuterJoinedColumn(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicalPlan, err := runOneStmt(mock, t,
-		"select r.r_regionkey from nation n left join region r on n.n_regionkey = r.r_regionkey")
-	require.NoError(t, err)
+	logicalPlan := mustPlan(t, mock, "select r.r_regionkey from nation n left join region r on n.n_regionkey = r.r_regionkey")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -178,9 +174,7 @@ func TestGetResultColumnsFromPlanClearsNotNullForOuterJoinedColumn(t *testing.T)
 
 func TestGetResultColumnsFromPlanCarriesOriginMetadata(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicalPlan, err := runOneStmt(mock, t,
-		"select n.n_nationkey as key_alias from nation as n")
-	require.NoError(t, err)
+	logicalPlan := mustPlan(t, mock, "select n.n_nationkey as key_alias from nation as n")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -199,9 +193,7 @@ func TestGetResultColumnsFromPlanCarriesOriginMetadata(t *testing.T) {
 
 func TestGetResultColumnsFromPlanLeavesComputedOriginEmpty(t *testing.T) {
 	mock := newTestOptimizer(t)
-	logicalPlan, err := runOneStmt(mock, t,
-		"select n.n_nationkey + 1 as derived_key from nation as n")
-	require.NoError(t, err)
+	logicalPlan := mustPlan(t, mock, "select n.n_nationkey + 1 as derived_key from nation as n")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -235,8 +227,7 @@ func TestGetResultColumnsFromPlanPreservesBooleanExpressionKind(t *testing.T) {
 		{name: "derived computed", sql: "select x from (select with_grant_option = 1 x from mo_catalog.mo_role_privs) u", kind: planpb.ResultColumnKind_RESULT_COLUMN_KIND_COMPUTED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			cols := GetResultColumnsFromPlan(p)
 			require.Len(t, cols, 1)
 			require.Equal(t, tc.kind, cols[0].ResultColumnKind)
@@ -271,8 +262,7 @@ func TestGetResultColumnsFromPlanPreservesJoinedBooleanProvenance(t *testing.T) 
 							if join != "cross join" {
 								sql += " on a.v = b.v"
 							}
-							p, err := runOneStmt(mock, t, sql)
-							require.NoError(t, err)
+							p := mustPlan(t, mock, sql)
 							columns := GetResultColumnsFromPlan(p)
 							require.Len(t, columns, 2)
 							firstSide := "a"
@@ -353,9 +343,7 @@ func TestResultColumnJoinRouteUsesOwningChildOutput(t *testing.T) {
 
 func TestGetResultColumnsFromPlanPreservesStoredBooleanBesideWindowResult(t *testing.T) {
 	mock := newTestOptimizer(t)
-	p, err := runOneStmt(mock, t,
-		"select with_grant_option, max(with_grant_option is null) over () as p from mo_catalog.mo_role_privs")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select with_grant_option, max(with_grant_option is null) over () as p from mo_catalog.mo_role_privs")
 
 	columns := GetResultColumnsFromPlan(p)
 	require.Len(t, columns, 2)
@@ -365,12 +353,10 @@ func TestGetResultColumnsFromPlanPreservesStoredBooleanBesideWindowResult(t *tes
 
 func TestGetResultColumnsFromPlanPreservesComputedStackedWindowResult(t *testing.T) {
 	mock := newTestOptimizer(t)
-	p, err := runOneStmt(mock, t,
-		"select first_value(with_grant_option) over (order by role_id), "+
-			"max(with_grant_option is null) over (), "+
-			"first_value(with_grant_option is null) over (order by role_id desc) "+
-			"from mo_catalog.mo_role_privs")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select first_value(with_grant_option) over (order by role_id), "+
+		"max(with_grant_option is null) over (), "+
+		"first_value(with_grant_option is null) over (order by role_id desc) "+
+		"from mo_catalog.mo_role_privs")
 
 	columns := GetResultColumnsFromPlan(p)
 	require.Len(t, columns, 3)
@@ -408,8 +394,7 @@ func TestGetResultColumnsFromPlanPreservesTwoWindowOutputOrder(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			columns := GetResultColumnsFromPlan(p)
 			require.Len(t, columns, len(tc.want))
 			for i, want := range tc.want {

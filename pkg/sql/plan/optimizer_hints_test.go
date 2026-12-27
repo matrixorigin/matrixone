@@ -22,8 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -153,9 +151,7 @@ func TestPreparedBlockFilterDisabledHintPersistsInPlan(t *testing.T) {
 			svc := mock.GetProcess().GetService()
 			setPlanTestGlobalVariable(t, svc, "optimizer_hints", tc.global)
 
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
-				"select a from select_test.bind_select where a=?", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select a from select_test.bind_select where a=?")
 			defer stmt.Free()
 			built, err := BuildPlan(mock, stmt, true, nil)
 			require.NoError(t, err)

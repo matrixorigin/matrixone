@@ -18,15 +18,12 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
 func buildCreateTableForCTASOptionsTest(t *testing.T, sql string) *planpb.CreateTable {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err, sql)
 	ddl := p.GetDdl()
@@ -80,8 +77,7 @@ func TestCTASTableOptionsReachDDLPlanConsumers(t *testing.T) {
 func TestWithParenBodyBindsCteLikePlainTwin(t *testing.T) {
 	buildQuery := func(t *testing.T, sql string) *planpb.Query {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		p, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 		require.NoError(t, err, sql)
 		require.NotNil(t, p.GetQuery(), sql)

@@ -73,10 +73,9 @@ func TestValidationCarriersDoNotAffectScheduling(t *testing.T) {
 func TestReCalcInnerJoinCardinality(t *testing.T) {
 	ctx := NewMockCompilerContext(false, nil)
 	typ := planpb.Type{Id: int32(types.T_int64)}
-	equality, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	equality := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(typ, 1, 0), GetColExpr(typ, 2, 0),
 	})
-	require.NoError(t, err)
 	equality.Ndv = 2
 	for _, tc := range []struct {
 		name                                 string
@@ -418,9 +417,8 @@ func TestUniqueKeyRowBound(t *testing.T) {
 	}
 	ctx := &MockCompilerContext{ctx: context.Background()}
 	equal := func(rel, pos int32) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=",
+		expr := mustBindFunction(t, ctx.GetContext(), "=",
 			[]*planpb.Expr{GetColExpr(typ, 1, pos), GetColExpr(typ, rel, pos)})
-		require.NoError(t, err)
 		return expr
 	}
 	for _, test := range []struct {
@@ -468,9 +466,8 @@ func TestUniqueKeyRowBound(t *testing.T) {
 			}
 			require.Equal(t, test.want, builder.uniqueKeyRowBound(2))
 
-			notEqual, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<>",
+			notEqual := mustBindFunction(t, ctx.GetContext(), "<>",
 				[]*planpb.Expr{GetColExpr(typ, 1, 2), GetColExpr(typ, 2, 2)})
-			require.NoError(t, err)
 			rows, _ := builder.residualFilterRows(&planpb.Node{NodeType: planpb.Node_FILTER,
 				Children: []int32{2}, FilterList: []*planpb.Expr{notEqual}})
 			require.InDelta(t, test.want*0.9, rows, 1e-6)
@@ -706,11 +703,10 @@ func TestAntiJoinCardinalityUsesPrimaryKeyLowerBound(t *testing.T) {
 	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	makeEquality := func(leftPos, rightPos int32) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 			GetColExpr(intType, 10, leftPos),
 			GetColExpr(intType, 20, rightPos),
 		})
-		require.NoError(t, err)
 		return expr
 	}
 	makeBuilder := func(onList []*planpb.Expr) (*QueryBuilder, *planpb.Node) {
@@ -811,8 +807,7 @@ func TestAntiJoinCardinalityUsesPrimaryKeyLowerBound(t *testing.T) {
 func TestSemiJoinCoverageDoesNotReuseMatchingFilterRatio(t *testing.T) {
 	ctx := newTestCompiler(t, false)
 	key := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
-	eq, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(key, 10, 0), GetColExpr(key, 20, 0)})
-	require.NoError(t, err)
+	eq := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(key, 10, 0), GetColExpr(key, 20, 0)})
 	for _, tc := range []struct {
 		name                 string
 		right, want          float64
@@ -913,8 +908,7 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 			planpb.Type{Id: int32(types.T_decimal64), Scale: 2},
 			&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: value}}},
 		)
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{columnExpr, literalExpr})
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, []*planpb.Expr{columnExpr, literalExpr})
 		return bound
 	}
 	and := func(left, right *planpb.Expr) *planpb.Expr {
@@ -1114,8 +1108,7 @@ func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, stmts, 1)
 			defer stmts[0].Free()
-			built, err := BuildPlan(compiler, stmts[0], false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmts[0])
 			var scan *planpb.Node
 			for _, node := range built.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef.Name == "part" {
@@ -1209,8 +1202,7 @@ func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	built, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmts[0])
 
 	var scan *planpb.Node
 	for _, node := range built.GetQuery().Nodes {
@@ -1286,8 +1278,7 @@ func TestContradictoryPredicateScanEstimate(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
 		defer stmts[0].Free()
-		built, err := BuildPlan(ctx, stmts[0], false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmts[0])
 		var scan *planpb.Node
 		for _, node := range built.GetQuery().Nodes {
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -1443,8 +1434,7 @@ func TestSignedZeroPointDomainSQLValueEquality(t *testing.T) {
 		return planpb.NewColExpr(planpb.Type{Id: int32(types.T_float64)}, 0, 1, "f")
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
@@ -1501,8 +1491,7 @@ func TestUnicodeCollationPointDomainSQLValueEquality(t *testing.T) {
 		return planpb.NewColExpr(ptype, 0, 1, "s")
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	eq := func(ptype planpb.Type, lit string) *planpb.Expr {
@@ -1598,8 +1587,7 @@ func TestTemporalPrecisionPointDomainSQLValueEquality(t *testing.T) {
 		return makePlan2Type(&tt)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
@@ -1730,8 +1718,7 @@ func TestDecimalWidthPointDomainSQLValueEquality(t *testing.T) {
 	bigColType := types.New(types.T_decimal128, 38, 2)
 	bigColPlanType := makePlan2Type(&bigColType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
@@ -1829,8 +1816,7 @@ func TestDecimalProvenancePointDomainSQLValueEquality(t *testing.T) {
 	colType := types.New(types.T_decimal64, 16, 2)
 	colPlanType := makePlan2Type(&colType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
@@ -1927,8 +1913,7 @@ func TestIntegerCastPointDomainSQLValueEquality(t *testing.T) {
 	colType := types.New(types.T_int64, 0, 0)
 	colPlanType := makePlan2Type(&colType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
@@ -2014,8 +1999,7 @@ func TestIntegerCastPointDomainSQLValueEquality(t *testing.T) {
 // guarding any path that delivers those shapes to domain normalization.
 func TestDoubleCastPointDomainSQLValueEquality(t *testing.T) {
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	eqNode := func(name string, args ...*planpb.Expr) *planpb.Expr {
@@ -2161,8 +2145,7 @@ func TestFoldedSourcePointDomainSQLValueEquality(t *testing.T) {
 	colType := types.New(types.T_int64, 0, 0)
 	colPlanType := makePlan2Type(&colType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
@@ -2329,8 +2312,7 @@ func TestConsolidatedOrAndInListSelectivityControls(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
 		defer stmts[0].Free()
-		built, err := BuildPlan(ctx, stmts[0], false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmts[0])
 		var scan *planpb.Node
 		for _, node := range built.GetQuery().Nodes {
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -2670,8 +2652,7 @@ func TestGuardedDiagnosticKeepsLoopJoinSupportedOrientation(t *testing.T) {
 	timeType := planpb.Type{Id: int32(types.T_time)}
 	leftTag, rightTag := int32(10), int32(20)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), name, args)
 		return expr
 	}
 	key := bind("=", GetColExpr(intType, leftTag, 0), GetColExpr(intType, rightTag, 0))
@@ -3513,11 +3494,10 @@ func TestHasRecursiveScanHandlesGeneralPlanGraphs(t *testing.T) {
 func TestDetermineBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
 	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64)}
-	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	joinCond := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
 		GetColExpr(intType, 20, 0),
 	})
-	require.NoError(t, err)
 
 	makeBuilder := func(scanOption string) *QueryBuilder {
 		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
@@ -3569,11 +3549,10 @@ func TestDetermineBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
 func TestDetermineInnerBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
 	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64)}
-	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	joinCond := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
 		GetColExpr(intType, 20, 0),
 	})
-	require.NoError(t, err)
 
 	makeBuilder := func(leftOption, rightOption string) *QueryBuilder {
 		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
@@ -4405,8 +4384,7 @@ func TestCachedLimitZeroFinalPlan(t *testing.T) {
 	statements, err := mysql.Parse(ctx.GetContext(), "select n_nationkey from nation limit 0", 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	qry := p.GetQuery()
 	require.NotNil(t, qry)
 	root := qry.Nodes[qry.Steps[0]]
@@ -4511,8 +4489,7 @@ func TestCachedPlanStatsAdmissionQueryShapes(t *testing.T) {
 			stmts, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			p, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmts[0])
 			require.Equal(t, tc.strict, cachedPlanRequiresExactStats(p.GetQuery()), "%s", p.String())
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN {

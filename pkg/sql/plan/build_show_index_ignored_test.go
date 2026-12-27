@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,8 +73,7 @@ func newShowIndexIgnoredTestContext(t *testing.T) *MockCompilerContext {
 
 func buildShowIndexIgnoredTestPlan(t *testing.T, sql string) (*planpb.Query, error) {
 	cc := newShowIndexIgnoredTestContext(t)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
 	p, err := BuildPlan(cc, stmt, false, nil)
 	if err != nil {

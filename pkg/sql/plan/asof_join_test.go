@@ -22,13 +22,11 @@ import (
 )
 
 func TestBuildAsofJoin(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"select l.k, r.ts from "+
-			"(select 1 k, cast('2026-01-01 10:00:00' as timestamp) ts) l "+
-			"asof left join "+
-			"(select 99 unused, 1 k, cast('2026-01-01 09:59:00' as timestamp) ts) r "+
-			"on l.k = r.k and l.ts >= r.ts tolerance interval 2 minute")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select l.k, r.ts from "+
+		"(select 1 k, cast('2026-01-01 10:00:00' as timestamp) ts) l "+
+		"asof left join "+
+		"(select 99 unused, 1 k, cast('2026-01-01 09:59:00' as timestamp) ts) r "+
+		"on l.k = r.k and l.ts >= r.ts tolerance interval 2 minute")
 
 	var join *planpb.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -42,23 +40,19 @@ func TestBuildAsofJoin(t *testing.T) {
 	// equality key, temporal predecessor predicate, and tolerance lower bound
 	require.Len(t, join.OnList, 3)
 
-	commuted, err := runOneStmt(newTestOptimizer(t), t,
-		"select * from "+
-			"(select 1 k, cast('2026-01-01' as timestamp) ts) AS l "+
-			"asof join (select 1 k, cast('2026-01-01' as timestamp) ts) r "+
-			"on r.k = l.k and r.ts <= l.ts")
-	require.NoError(t, err)
+	commuted := mustPlanSQL(t, "select * from "+
+		"(select 1 k, cast('2026-01-01' as timestamp) ts) AS l "+
+		"asof join (select 1 k, cast('2026-01-01' as timestamp) ts) r "+
+		"on r.k = l.k and r.ts <= l.ts")
 	require.NotNil(t, commuted)
 }
 
 func TestBuildAsofJoinAfterDerivedAliasColumnList(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"select l.k, r.ts from "+
-			"(select 1 source_k, cast('2026-01-01 10:00:00' as timestamp) source_ts) l(k, ts) "+
-			"asof join "+
-			"(select 1 k, cast('2026-01-01 09:59:00' as timestamp) ts) r "+
-			"on l.k = r.k and l.ts >= r.ts")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select l.k, r.ts from "+
+		"(select 1 source_k, cast('2026-01-01 10:00:00' as timestamp) source_ts) l(k, ts) "+
+		"asof join "+
+		"(select 1 k, cast('2026-01-01 09:59:00' as timestamp) ts) r "+
+		"on l.k = r.k and l.ts >= r.ts")
 
 	var join *planpb.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -72,12 +66,10 @@ func TestBuildAsofJoinAfterDerivedAliasColumnList(t *testing.T) {
 }
 
 func TestBuildAsofPreservesLegacyImplicitAliasJoin(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t,
-		"select asof.k from "+
-			"(select 1 k, cast('2026-01-01' as timestamp) ts) asof "+
-			"join (select 1 k, cast('2026-01-02' as timestamp) ts) u "+
-			"on asof.k = u.k and asof.ts > u.ts")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select asof.k from "+
+		"(select 1 k, cast('2026-01-01' as timestamp) ts) asof "+
+		"join (select 1 k, cast('2026-01-02' as timestamp) ts) u "+
+		"on asof.k = u.k and asof.ts > u.ts")
 
 	var join *planpb.Node
 	for _, node := range logicPlan.GetQuery().Nodes {

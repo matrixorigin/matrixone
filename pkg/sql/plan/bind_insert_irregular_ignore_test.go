@@ -48,8 +48,7 @@ func TestInsertIgnoreIrregularMaintenanceReadsAcceptedRows(t *testing.T) {
 				idxTable := mock.ctxt.tables[unique.IndexTableName]
 				idxTable.Cols[idxTable.Name2ColIndex[catalog.IndexTablePrimaryColName]].Typ = table.Cols[0].Typ
 			}
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			q := p.GetQuery()
 			assertEverySinkStepHasConsumer(t, q)
 			var reachesArbitration func(int32) bool
@@ -136,8 +135,7 @@ func TestLoadIgnoreCheckPrecedesIrregularMaintenance(t *testing.T) {
 	table.Indexes = append(table.Indexes, &unique)
 	idxTable := mock.ctxt.tables[unique.IndexTableName]
 	idxTable.Cols[idxTable.Name2ColIndex[catalog.IndexTablePrimaryColName]].Typ = table.Cols[0].Typ
-	p, err := runOneStmt(mock, t, "load data inline format='csv', data='1,alpha,-1' ignore into table docs_ft fields terminated by ',' (id,body,payload)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "load data inline format='csv', data='1,alpha,-1' ignore into table docs_ft fields terminated by ',' (id,body,payload)")
 	q := p.GetQuery()
 	assertEverySinkStepHasConsumer(t, q)
 	var reachesCheck func(int32) bool

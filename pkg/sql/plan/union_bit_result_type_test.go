@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -87,10 +85,8 @@ func TestUnionPureBitBranchesKeepBitDomain(t *testing.T) {
 
 	buildQuery := func(t *testing.T, sql string) *plan.Query {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
+		p := mustBuildPlan(t, ctx, stmt)
 		return p.GetQuery()
 	}
 	requireBit := func(t *testing.T, e *plan.Expr, width int32, msg string) {

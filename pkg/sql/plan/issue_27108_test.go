@@ -18,12 +18,11 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssue27108UnionAllKeepsConstantFalseAboveGlobalAgg(t *testing.T) {
-	stmt, err := mysql.ParseOne(t.Context(), `
+	stmt := mustParseStmt(t, t.Context(), `
 		SELECT check_id, status, check_id <> 'excluded' AS should_block
 		FROM (
 			SELECT
@@ -39,8 +38,7 @@ func TestIssue27108UnionAllKeepsConstantFalseAboveGlobalAgg(t *testing.T) {
 			FROM (SELECT 1 AS n) t
 		) v
 		WHERE status = 'FAIL'
-		  AND check_id <> 'excluded'`, 1)
-	require.NoError(t, err)
+		  AND check_id <> 'excluded'`)
 
 	query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 	require.NoError(t, err)

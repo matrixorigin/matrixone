@@ -69,12 +69,11 @@ func BenchmarkFlattenSubqueriesWithoutSubquery(b *testing.B) {
 }
 
 func TestScalarAggregateSubqueryRefreshesConsumerNullability(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		select ps.PS_PARTKEY from PARTSUPP ps
 		where ps.PS_SUPPLYCOST = (
 			select min(inner_ps.PS_SUPPLYCOST) from PARTSUPP inner_ps
 			where inner_ps.PS_PARTKEY = ps.PS_PARTKEY)`)
-	require.NoError(t, err)
 
 	found := false
 	var visit func(*planpb.Expr)
@@ -115,7 +114,7 @@ func TestScalarAggregateSubqueryRefreshesConsumerNullability(t *testing.T) {
 }
 
 func TestScalarAggregateSubqueryRefreshPreservesIfNullContract(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		select ifnull((
 			select min(r.R_REGIONKEY) from REGION r
 			where r.R_REGIONKEY = n.N_REGIONKEY), 0),
@@ -129,7 +128,6 @@ func TestScalarAggregateSubqueryRefreshPreservesIfNullContract(t *testing.T) {
 				select min(r.R_REGIONKEY) from REGION r
 				where r.R_REGIONKEY = n.N_REGIONKEY) as bigint) as decimal(20,0)), 0)
 		from NATION n`)
-	require.NoError(t, err)
 
 	columns := GetResultColumnsFromPlan(logicPlan)
 	require.Len(t, columns, 4)
@@ -216,8 +214,7 @@ func TestRowConstructorScalarSubqueryComparisonBuilds(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 			require.NotNil(t, logicPlan.GetQuery())
 			require.False(t, queryContainsSubqueryRef(logicPlan.GetQuery()))
 			assertReachablePlanHasNoCorrelatedExpr(t, logicPlan.GetQuery())
@@ -240,10 +237,9 @@ func TestRowConstructorCorrelatedAggregateUnsupportedWrapperFailsClosed(t *testi
 }
 
 func TestRowConstructorNonEqAggregateMasksDistinctLiteral(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `select n.N_NATIONKEY
+	logicPlan := mustPlanSQL(t, `select n.N_NATIONKEY
 		from NATION n where (1,2) <=>
 		(select count(distinct 1),sum(1) from REGION r where r.R_REGIONKEY<n.N_REGIONKEY)`)
-	require.NoError(t, err)
 	masked := 0
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.NodeType != planpb.Node_AGG {
@@ -288,8 +284,7 @@ func TestRowConstructorNonEqAggregateKeepsCompleteRelation(t *testing.T) {
 			(select count(*),sum(r.R_REGIONKEY) from REGION r where r.R_REGIONKEY<n.N_REGIONKEY)
 			from NATION n`,
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err)
+		p := mustPlanSQL(t, sql)
 		require.NotNil(t, p.GetQuery().Correlation)
 		require.NoError(t, p.GetQuery().ValidateCorrelation())
 	}

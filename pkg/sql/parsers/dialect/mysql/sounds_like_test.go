@@ -46,14 +46,12 @@ func TestSoundsLikeSyntaxAndPrecedence(t *testing.T) {
 		{`select case when a sounds like b then 1 else 0 end from t where a sounds like ?`, `select case when soundex(a) = soundex(b) then 1 else 0 end from t where soundex(a) = soundex(?)`},
 	} {
 		t.Run(test.input, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.input)
 			t.Cleanup(stmt.Free)
 			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
 			require.Equal(t, test.want, formatted)
 
-			roundTrip, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			roundTrip := mustParseStatement(t, context.Background(), formatted)
 			t.Cleanup(roundTrip.Free)
 			require.Equal(t, formatted, tree.StringWithOpts(roundTrip, dialect.MYSQL, tree.WithSingleQuoteString()))
 		})
@@ -61,8 +59,7 @@ func TestSoundsLikeSyntaxAndPrecedence(t *testing.T) {
 }
 
 func TestSoundsLikeComparisonNesting(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "select a = b sounds like c", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "select a = b sounds like c")
 	defer stmt.Free()
 	outer := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.ComparisonExpr)
 	require.Equal(t, tree.EQUAL, outer.Op)
@@ -89,8 +86,7 @@ func TestSoundsLikeIdentifierAndErrors(t *testing.T) {
 		"create table sounds (sounds varchar(32))",
 		"select sounds like 'hello'",
 	} {
-		stmt, err := ParseOne(context.Background(), input, 1)
-		require.NoError(t, err, input)
+		stmt := mustParseStatement(t, context.Background(), input)
 		stmt.Free()
 	}
 	for _, input := range []string{
@@ -105,8 +101,7 @@ func TestSoundsLikeIdentifierAndErrors(t *testing.T) {
 }
 
 func TestSoundsLikeParameterOrder(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "select ? sounds like concat(?, ?), ?", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "select ? sounds like concat(?, ?), ?")
 	defer stmt.Free()
 	exprs := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
 	cmp := exprs[0].Expr.(*tree.ComparisonExpr)

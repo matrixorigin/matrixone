@@ -176,8 +176,7 @@ func TestCoverage_buildShowIndex(t *testing.T) {
 }
 
 func TestShowIndexExpressionResultType(t *testing.T) {
-	p, err := runOneStmt(newTestOptimizer(t), t, "show index from tpch.nation")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "show index from tpch.nation")
 	columns := GetResultColumnsFromPlan(p)
 	require.NotEmpty(t, columns)
 	expression := columns[len(columns)-1]
@@ -194,8 +193,7 @@ func TestShowKeysUsesMySQLIndexOrder(t *testing.T) {
 
 	for _, sql := range testCases {
 		t.Run(sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 
 			var sortNodes []*plan.Node
 			for _, node := range logicPlan.GetQuery().GetNodes() {
@@ -233,8 +231,7 @@ func TestShowKeysUsesMySQLIndexOrder(t *testing.T) {
 
 func TestShowEventsResultColumns(t *testing.T) {
 	mock := newTestOptimizer(t)
-	ddl, err := buildSingleStmt(mock, t, sysview.InformationSchemaEventsDDL)
-	require.NoError(t, err)
+	ddl := mustBuildAndCopy(t, mock, sysview.InformationSchemaEventsDDL)
 	mock.ctxt.tables["events"] = ddl.GetDdl().GetCreateTable().GetTableDef()
 	mock.ctxt.objects["events"] = &ObjectRef{SchemaName: "information_schema", ObjName: "events"}
 	ctx := mock.CurrentContext()
@@ -245,12 +242,10 @@ func TestShowEventsResultColumns(t *testing.T) {
 	}
 	for _, sql := range []string{"show events", "show events from tpch", "show events in tpch"} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), sql)
 			defer stmt.Free()
 
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			cols := GetResultColumnsFromPlan(p)
 			names := make([]string, len(cols))
 			for i, col := range cols {
@@ -412,11 +407,9 @@ func TestSequenceDumpMetadata(t *testing.T) {
 
 func TestShowCreateSequenceWithoutPersistedDDL(t *testing.T) {
 	mock := newTestCompiler(t, false)
-	sequenceStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "CREATE SEQUENCE seq_empty", 1)
-	require.NoError(t, err)
+	sequenceStmt := mustParseStmt(t, t.Context(), "CREATE SEQUENCE seq_empty")
 	defer sequenceStmt.Free()
-	sequencePlan, err := BuildPlan(mock, sequenceStmt, false, nil)
-	require.NoError(t, err)
+	sequencePlan := mustBuildPlan(t, mock, sequenceStmt)
 
 	sequenceDef := DeepCopyTableDef(sequencePlan.GetDdl().GetCreateSequence().GetTableDef(), true)
 	sequenceDef.DbName = mock.DefaultDatabase()
@@ -428,10 +421,9 @@ func TestShowCreateSequenceWithoutPersistedDDL(t *testing.T) {
 		ObjName:    sequenceDef.Name,
 	}
 
-	showStmt, err := mysql.ParseOne(t.Context(), "SHOW CREATE TABLE seq_empty", 1)
-	require.NoError(t, err)
+	showStmt := mustParseStmt(t, t.Context(), "SHOW CREATE TABLE seq_empty")
 	defer showStmt.Free()
-	_, err = BuildPlan(mock, showStmt, false, nil)
+	_, err := BuildPlan(mock, showStmt, false, nil)
 	require.ErrorContains(t, err, "sequence tpch.seq_empty has no create statement")
 }
 
@@ -465,8 +457,7 @@ func TestShowTablesBeforePrivilegeCatalogs(t *testing.T) {
 					mock.ctxt.SetContext(context.WithValue(mock.ctxt.GetContext(), defines.InternalExecutorKey{}, mode == "internal"))
 				}
 				ctx := &showTablesBootstrapContext{CompilerContext: mock.CurrentContext()}
-				stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, ctx.GetContext(), sql)
 				defer stmt.Free()
 				built, err := BuildPlan(ctx, stmt, false, nil)
 				if mode == "internal" {
@@ -489,11 +480,9 @@ func TestShowTablesUserVisibilityPlan(t *testing.T) {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			setPlanTestGlobalVariable(t, mock.ctxt.GetProcess().GetService(), moruntime.MOProtocolVersion, version)
-			stmt, err := mysql.ParseOne(mock.ctxt.GetContext(), "show tables from tpch", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, mock.ctxt.GetContext(), "show tables from tpch")
 			defer stmt.Free()
-			built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, mock.CurrentContext(), stmt)
 			filtered := false
 			for _, node := range built.GetQuery().GetNodes() {
 				if node.GetNodeType() == plan.Node_TABLE_SCAN && node.GetTableDef().GetName() == "mo_role_privs" {
@@ -646,16 +635,14 @@ func TestShowColumnsPreparePreservesWhereParameters(t *testing.T) {
 				if entry == "SQL" {
 					stmt = tree.NewPrepareString("show_params", tc.sql)
 				} else {
-					inner, err := mysql.ParseOne(mock.ctxt.GetContext(), tc.sql, 1)
-					require.NoError(t, err)
+					inner := mustParseStmt(t, mock.ctxt.GetContext(), tc.sql)
 					stmt = tree.NewPrepareStmt("show_params", inner)
 				}
 				defer stmt.Free()
 
 				// Rebuilding the saved AST must not lose or consume its predicate.
 				for range 2 {
-					built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-					require.NoError(t, err)
+					built := mustBuildPlan(t, mock.CurrentContext(), stmt)
 					prepared := built.GetDcl().GetPrepare()
 					require.NotNil(t, prepared)
 					require.Len(t, prepared.GetParamTypes(), tc.paramCount)
@@ -685,8 +672,7 @@ func TestShowColumnsPreparePreservesWhereParameters(t *testing.T) {
 		defer stmt.Free()
 		_, err = BuildPlan(mock.CurrentContext(), stmt, false, nil)
 		require.ErrorContains(t, err, "only prepare statement can use ? expr")
-		_, err = runOneStmt(mock, t, "show columns from nation where Field = 'n_name'")
-		require.NoError(t, err)
+		mustPlan(t, mock, "show columns from nation where Field = 'n_name'")
 	})
 }
 
@@ -701,8 +687,7 @@ func TestShowColumnsTracksTargetDependency(t *testing.T) {
 			mock := newTestOptimizer(t)
 			def := mock.ctxt.tables["nation"]
 			def.DbId, def.TblId, def.Version = 42, 100, 7
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, sql)
 			dependencies := p.GetQuery().GetCatalogDependencies()
 			require.Len(t, dependencies, 3, "retain both catalog scans and SHOW's embedded target metadata")
 			targetIndex := -1
@@ -735,23 +720,20 @@ func TestShowColumnsTracksTargetDependency(t *testing.T) {
 	t.Run("View retains source and target", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		mock.ctxt.tables["v1"].ViewSql.View = `{"Stmt":"create view v1 as select n_name from nation","DefaultDatabase":"tpch"}`
-		p, err := runOneStmt(mock, t, "show columns from v1")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "show columns from v1")
 		dependencies := p.GetQuery().GetCatalogDependencies()
 		require.Len(t, dependencies, 3)
 		require.ElementsMatch(t, []string{"mo_tables", "nation", "v1"}, []string{dependencies[0].ObjName, dependencies[1].ObjName, dependencies[2].ObjName})
 	})
 	t.Run("ordinary SELECT keeps scan dependencies", func(t *testing.T) {
-		p, err := runOneStmt(newTestOptimizer(t), t, "select n_name from nation")
-		require.NoError(t, err)
+		p := mustPlanSQL(t, "select n_name from nation")
 		require.Len(t, p.GetQuery().GetCatalogDependencies(), 1)
 		require.Equal(t, "nation", p.GetQuery().CatalogDependencies[0].ObjName)
 	})
 }
 
 func TestShowColumnsSkipsNilIndexMetadata(t *testing.T) {
-	control, err := runOneStmt(newTestOptimizer(t), t, "show columns from single_idx_t")
-	require.NoError(t, err)
+	control := mustPlanSQL(t, "show columns from single_idx_t")
 
 	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["single_idx_t"]
@@ -759,8 +741,7 @@ func TestShowColumnsSkipsNilIndexMetadata(t *testing.T) {
 	require.NotEmpty(t, tableDef.Indexes)
 	tableDef.Indexes = append([]*plan.IndexDef{nil}, tableDef.Indexes...)
 
-	got, err := runOneStmt(mock, t, "show columns from single_idx_t")
-	require.NoError(t, err)
+	got := mustPlan(t, mock, "show columns from single_idx_t")
 	require.Equal(t, control.GetQuery().GetHeadings(), got.GetQuery().GetHeadings())
 	require.True(t, queryContainsStringLiteral(control.GetQuery(), "MUL"))
 	require.True(t, queryContainsStringLiteral(got.GetQuery(), "MUL"))
@@ -802,8 +783,7 @@ func TestShowMetadataEscapesQuotedIdentifiers(t *testing.T) {
 		"show index from quote_col",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			mustPlan(t, mock, sql)
 		})
 	}
 }
@@ -820,8 +800,7 @@ func TestShowColumnsUsesTemporaryPhysicalName(t *testing.T) {
 		"show full columns from temp_alias",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, sql)
 			require.True(t, queryContainsStringLiteral(logicPlan.GetQuery(), "__mo_tmp_physical_temp_alias"),
 				"temporary SHOW metadata must query the physical catalog relation")
 		})
@@ -885,11 +864,9 @@ func TestShowTablesLiteralInternalIndexPrefix(t *testing.T) {
 	} {
 		t.Run(statement, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			stmt, err := mysql.ParseOne(mock.ctxt.GetContext(), statement, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, mock.ctxt.GetContext(), statement)
 			defer stmt.Free()
-			built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, mock.CurrentContext(), stmt)
 			require.True(t, queryContainsStringLiteral(built.GetQuery(), "__mo_index_"))
 			require.False(t, queryContainsStringLiteral(built.GetQuery(), "__mo_index_%"))
 		})
@@ -920,8 +897,7 @@ func TestDescColNameKeepsSavedASTPristine(t *testing.T) {
 	// statement (#32197 review).
 	sc, free := build("desc nation n_name")
 	require.Nil(t, sc.Like, "saved prepared AST must stay pristine: the derived LIKE must not persist past the first build")
-	replan, err := BuildPlan(ctx, sc, false, nil)
-	require.NoError(t, err)
+	replan := mustBuildPlan(t, ctx, sc)
 	require.NotNil(t, replan)
 	require.Nil(t, sc.Like, "a replan of the saved AST must regenerate the derived predicate, not retain it")
 	free()
@@ -950,11 +926,9 @@ func TestShowMetadataFiltersPhysicalIndexesBeforeProjection(t *testing.T) {
 	} {
 		t.Run(statement, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			stmt, err := mysql.ParseOne(mock.ctxt.GetContext(), statement, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, mock.ctxt.GetContext(), statement)
 			defer stmt.Free()
-			built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, mock.CurrentContext(), stmt)
 			query := built.GetQuery()
 			require.NotNil(t, query)
 
@@ -1010,8 +984,7 @@ func TestIndexCollationAdmittedAtBootstrap(t *testing.T) {
 	require.NoError(t, err)
 	mock.ctxt.tables[source.Name] = source
 	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
-	p, err := buildSingleStmt(mock, t, "SELECT "+sysview.IndexCollationExpr+" FROM index_meta AS idx")
-	require.NoError(t, err)
+	p := mustBuildAndCopy(t, mock, "SELECT "+sysview.IndexCollationExpr+" FROM index_meta AS idx")
 	require.NotNil(t, p.GetQuery())
 	floor, err := RequiredPersistedExpressionProtocolVersion(p.GetQuery())
 	require.NoError(t, err)
@@ -1049,11 +1022,9 @@ func TestTenantProtectionShowSources(t *testing.T) {
 		{"show pitr where pitr_name in (select sname from mo_catalog.mo_snapshots)", catalog.MO_PITR, 1},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			require.Equal(t, previous, ctx.GetContext())
 			var local, system int
 			for _, node := range p.GetQuery().Nodes {

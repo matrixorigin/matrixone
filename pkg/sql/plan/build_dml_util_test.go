@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -493,8 +492,7 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.Equal(t, int32(tc.colType.Oid), expr.Typ.Id)
-				exec, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, expr)
 				t.Cleanup(func() { exec.Free() })
 				value, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				if tc.overflow && mode.name == "strict" {
@@ -1128,8 +1126,7 @@ func TestPrefixIndexDMLPlansMaterializePrefixKeys(t *testing.T) {
 	assertPlanHasEnamePrefix := func(t *testing.T, sql string) {
 		t.Helper()
 
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sql)
 		require.NotNil(t, logicPlan.GetQuery())
 
 		require.True(
@@ -1146,8 +1143,7 @@ func TestPrefixIndexDMLPlansMaterializePrefixKeys(t *testing.T) {
 	assertPlanHasPrefixCount := func(t *testing.T, sql, colName string, minCount int) {
 		t.Helper()
 
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sql)
 		require.NotNil(t, logicPlan.GetQuery())
 
 		got := countQueryPrefixSubstrings(logicPlan.GetQuery(), colName, 4)

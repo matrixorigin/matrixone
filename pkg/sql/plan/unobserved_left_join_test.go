@@ -27,8 +27,7 @@ var unobservedLeftJoinIntType = planpb.Type{Id: int32(types.T_int64), NotNullabl
 
 func unobservedLeftJoinBind(t *testing.T, name string, args ...*planpb.Expr) *planpb.Expr {
 	t.Helper()
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), name, args)
 	return expr
 }
 
@@ -528,8 +527,7 @@ func TestUnobservedLeftJoinSQL(t *testing.T) {
 			if tc.hint != "" {
 				setPlanTestGlobalVariable(t, mock.CurrentContext().GetProcess().GetService(), "optimizer_hints", tc.hint)
 			}
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			require.Equal(t, tc.keepJoin, reachablePlanHasNodeType(p.GetQuery(), planpb.Node_JOIN))
 			if tc.singleInRight {
 				query := p.GetQuery()

@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -89,8 +88,7 @@ func TestNumericContextLeavesOrdinaryArithmeticOnOriginalPath(t *testing.T) {
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, optimizer.CurrentContext(), stmts[0])
 		})
 	}
 }
@@ -151,8 +149,7 @@ func TestIssue28396StringFunctionNumericPrefixResults(t *testing.T) {
 			proc := testutil.NewProc(t)
 			defer proc.Free()
 			expr := pl.GetQuery().Nodes[1].ProjectList[0]
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, nil, nil)
 			require.NoError(t, err)

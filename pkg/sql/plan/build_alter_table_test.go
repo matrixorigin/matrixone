@@ -188,8 +188,7 @@ func TestAlterTableAutoIncrementPlan(t *testing.T) {
 		{sql: `ALTER TABLE constraint_test.auto_incr_t ADD COLUMN c int, AUTO_INCREMENT = 100;`, wantOffset: 99, wantCopy: true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := buildSingleStmt(newAutoIncrementAlterOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, newAutoIncrementAlterOptimizer(t), tc.sql)
 			alter := p.GetDdl().GetAlterTable()
 			if tc.wantCopy {
 				require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -226,8 +225,7 @@ func TestAlterCopyNewPrimaryKeyRowValue(t *testing.T) {
 		{"generated key", "ADD COLUMN b INT AS (a+1) STORED PRIMARY KEY", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := buildSingleStmt(mock, t, "ALTER TABLE pk_copy "+tc.clause)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "ALTER TABLE pk_copy "+tc.clause)
 			alter := p.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
 			key := FindColumn(alter.CopyTableDef.Cols, "b")
@@ -323,8 +321,7 @@ func TestExplicitVisibleColumnClausesRemainSupported(t *testing.T) {
 		`ALTER TABLE t1 ALTER COLUMN b SET VISIBLE;`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := buildSingleStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			mustBuildAndCopy(t, newTestOptimizer(t), sql)
 		})
 	}
 }
@@ -332,12 +329,7 @@ func TestExplicitVisibleColumnClausesRemainSupported(t *testing.T) {
 func TestSameNameChangeColumnUsesInplaceAlter(t *testing.T) {
 	mock := newMetadataOnlyChangeColumnOptimizer(t)
 	const sql = `ALTER TABLE metadata_only CHANGE v v INT NULL COMMENT 'metadata only';`
-	logicPlan, err := buildSingleStmt(
-		mock,
-		t,
-		sql,
-	)
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, sql)
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
@@ -349,23 +341,13 @@ func TestSameNameChangeColumnUsesInplaceAlter(t *testing.T) {
 
 func TestRenameChangeColumnStillUsesCopyAlter(t *testing.T) {
 	mock := newMetadataOnlyChangeColumnOptimizer(t)
-	logicPlan, err := buildSingleStmt(
-		mock,
-		t,
-		`ALTER TABLE metadata_only CHANGE v renamed_v INT;`,
-	)
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, `ALTER TABLE metadata_only CHANGE v renamed_v INT;`)
 	require.Equal(t, plan.AlterTable_COPY, logicPlan.GetDdl().GetAlterTable().AlgorithmType)
 }
 
 func TestCaseOnlyChangeColumnUsesCopyAlterAndUpdatesForeignKeyCatalog(t *testing.T) {
 	mock := newMetadataOnlyChangeColumnOptimizer(t)
-	logicPlan, err := buildSingleStmt(
-		mock,
-		t,
-		`ALTER TABLE metadata_only CHANGE v V INT;`,
-	)
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, `ALTER TABLE metadata_only CHANGE v V INT;`)
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -460,8 +442,7 @@ func TestAlterTableCopySupportsForeignKeyOnAddedColumn(t *testing.T) {
 		`ALTER TABLE t1 ADD CONSTRAINT fk_t1_parent FOREIGN KEY (parent_id) REFERENCES t1(a), ADD COLUMN parent_id BIGINT`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			logicPlan, err := buildSingleStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), sql)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -500,8 +481,7 @@ func TestAlterTableCopyForeignKeyUsesAddedUniqueIndex(t *testing.T) {
 			ADD UNIQUE INDEX uk_parent(parent_code)`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			logicPlan, err := buildSingleStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), sql)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -518,12 +498,11 @@ func TestAlterTableCopyForeignKeyUsesAddedUniqueIndex(t *testing.T) {
 }
 
 func TestAlterTableCopySupportsExternalForeignKeyOnAddedColumn(t *testing.T) {
-	logicPlan, err := buildSingleStmt(newTestOptimizer(t), t, `
+	logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), `
 		ALTER TABLE constraint_test.t1
 		ADD COLUMN parent_id INT,
 		ADD CONSTRAINT fk_t1_external FOREIGN KEY (parent_id)
 			REFERENCES constraint_test.replace_fk_p(id)`)
-	require.NoError(t, err)
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -699,8 +678,7 @@ func TestAlterTableAddColumnOverridesBinaryTableCharsetBeforeTypeConversion(t *t
 }
 
 func TestAlterEnumCollationRequiresCopy(t *testing.T) {
-	stmt, err := mysql.ParseOne(t.Context(), "create table t (e enum('a','b'))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t (e enum('a','b'))")
 	defer stmt.Free()
 	column := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	typ, err := getColumnTypeFromAst(t.Context(), column, uint32(types.CharsetUTF8MB4Bin), nil)
@@ -850,8 +828,7 @@ func TestAlterTableCopySupportsActionsOnEarlierAddedColumn(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := buildSingleStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), tc.sql)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -899,9 +876,7 @@ func TestAlterTableInplaceAllowsReplacingEarlierDroppedIndexName(t *testing.T) {
 				TableExist: true,
 			}}
 
-			logicPlan, err := buildSingleStmt(mock, t,
-				"ALTER TABLE t1 DROP INDEX idx, "+tc.addClause)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, mock, "ALTER TABLE t1 DROP INDEX idx, "+tc.addClause)
 			require.Equal(t, plan.AlterTable_INPLACE,
 				logicPlan.GetDdl().GetAlterTable().AlgorithmType)
 		})
@@ -935,34 +910,26 @@ func TestIndexNameLookupIsCaseInsensitiveAndPreservesCatalogCase(t *testing.T) {
 	}
 
 	t.Run("standalone create", func(t *testing.T) {
-		logicPlan, err := buildSingleStmt(newTestOptimizer(t), t,
-			"CREATE INDEX MixedCaseIdx ON t1(b)")
-		require.NoError(t, err)
+		logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), "CREATE INDEX MixedCaseIdx ON t1(b)")
 		indexes := logicPlan.GetDdl().GetCreateIndex().GetIndex().GetTableDef().GetIndexes()
 		require.Len(t, indexes, 1)
 		require.Equal(t, "MixedCaseIdx", indexes[0].IndexName)
 	})
 
 	t.Run("alter visibility", func(t *testing.T) {
-		logicPlan, err := buildSingleStmt(newMock(), t,
-			"ALTER TABLE t1 ALTER INDEX mixedcaseidx INVISIBLE")
-		require.NoError(t, err)
+		logicPlan := mustBuildAndCopy(t, newMock(), "ALTER TABLE t1 ALTER INDEX mixedcaseidx INVISIBLE")
 		action := logicPlan.GetDdl().GetAlterTable().Actions[0].GetAlterIndex()
 		require.Equal(t, "MixedCaseIdx", action.IndexName)
 	})
 
 	t.Run("alter drop", func(t *testing.T) {
-		logicPlan, err := buildSingleStmt(newMock(), t,
-			"ALTER TABLE t1 DROP INDEX MIXEDCASEIDX")
-		require.NoError(t, err)
+		logicPlan := mustBuildAndCopy(t, newMock(), "ALTER TABLE t1 DROP INDEX MIXEDCASEIDX")
 		action := logicPlan.GetDdl().GetAlterTable().Actions[0].GetDrop()
 		require.Equal(t, "MixedCaseIdx", action.Name)
 	})
 
 	t.Run("standalone drop", func(t *testing.T) {
-		logicPlan, err := buildSingleStmt(newMock(), t,
-			"DROP INDEX mixedcaseidx ON t1")
-		require.NoError(t, err)
+		logicPlan := mustBuildAndCopy(t, newMock(), "DROP INDEX mixedcaseidx ON t1")
 		require.Equal(t, "MixedCaseIdx", logicPlan.GetDdl().GetDropIndex().IndexName)
 	})
 
@@ -992,9 +959,7 @@ func TestUnicodeIndexNamesUseSameCreationAndLookupContract(t *testing.T) {
 	}
 
 	t.Run("inline create preserves distinct final sigma", func(t *testing.T) {
-		logicPlan, err := buildSingleStmt(newTestOptimizer(t), t,
-			"CREATE TABLE unicode_idx (a INT, b INT, KEY `Σ` (a), KEY `ς` (b))")
-		require.NoError(t, err)
+		logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), "CREATE TABLE unicode_idx (a INT, b INT, KEY `Σ` (a), KEY `ς` (b))")
 		indexes := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()
 		require.Len(t, indexes, 2)
 		require.Equal(t, "Σ", indexes[0].IndexName)
@@ -1020,16 +985,12 @@ func TestUnicodeIndexNamesUseSameCreationAndLookupContract(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "ς", logicPlan.GetDdl().GetDropIndex().IndexName)
 
-		logicPlan, err = buildSingleStmt(newMock("Σ", "ς"), t,
-			"DROP INDEX `σ` ON t1")
-		require.NoError(t, err)
+		logicPlan = mustBuildAndCopy(t, newMock("Σ", "ς"), "DROP INDEX `σ` ON t1")
 		require.Equal(t, "Σ", logicPlan.GetDdl().GetDropIndex().IndexName)
 	})
 
 	t.Run("sequential alter keeps distinct state", func(t *testing.T) {
-		logicPlan, err := buildSingleStmt(newMock("Σ", "ς"), t,
-			"ALTER TABLE t1 DROP INDEX `ς`, DROP INDEX `Σ`")
-		require.NoError(t, err)
+		logicPlan := mustBuildAndCopy(t, newMock("Σ", "ς"), "ALTER TABLE t1 DROP INDEX `ς`, DROP INDEX `Σ`")
 		actions := logicPlan.GetDdl().GetAlterTable().GetActions()
 		require.Len(t, actions, 2)
 		require.Equal(t, "ς", actions[0].GetDrop().GetName())
@@ -1037,9 +998,7 @@ func TestUnicodeIndexNamesUseSameCreationAndLookupContract(t *testing.T) {
 	})
 
 	t.Run("alter visibility resolves unique catalog object", func(t *testing.T) {
-		logicPlan, err := buildSingleStmt(newMock("Σ", "ς"), t,
-			"ALTER TABLE t1 ALTER INDEX `ς` INVISIBLE")
-		require.NoError(t, err)
+		logicPlan := mustBuildAndCopy(t, newMock("Σ", "ς"), "ALTER TABLE t1 ALTER INDEX `ς` INVISIBLE")
 		require.Equal(t, "ς",
 			logicPlan.GetDdl().GetAlterTable().GetActions()[0].GetAlterIndex().GetIndexName())
 	})
@@ -1061,8 +1020,7 @@ func TestAlterTableInplaceUsesOrderedIndexState(t *testing.T) {
 		`ALTER TABLE t1 ADD INDEX fresh_idx(b), DROP INDEX fresh_idx`,
 		`ALTER TABLE t1 DROP INDEX idx, ADD INDEX idx(b), DROP INDEX idx`,
 	} {
-		logicPlan, err := buildSingleStmt(newMock(), t, sql)
-		require.NoError(t, err, sql)
+		logicPlan := mustBuildAndCopy(t, newMock(), sql)
 		require.Equal(t, plan.AlterTable_INPLACE,
 			logicPlan.GetDdl().GetAlterTable().AlgorithmType)
 	}
@@ -1088,8 +1046,7 @@ func TestAlterTableInplaceUsesOrderedForeignKeyState(t *testing.T) {
 		`ALTER TABLE t1 ADD CONSTRAINT fk_new FOREIGN KEY (b) REFERENCES t1(a), DROP FOREIGN KEY fk_new`,
 		`ALTER TABLE t1 DROP FOREIGN KEY fk_x, ADD CONSTRAINT fk_x FOREIGN KEY (b) REFERENCES t1(a), DROP FOREIGN KEY fk_x`,
 	} {
-		logicPlan, err := buildSingleStmt(newMock(), t, sql)
-		require.NoError(t, err, sql)
+		logicPlan := mustBuildAndCopy(t, newMock(), sql)
 		require.Equal(t, plan.AlterTable_INPLACE,
 			logicPlan.GetDdl().GetAlterTable().AlgorithmType)
 	}
@@ -1137,8 +1094,7 @@ func TestAlterTableInplaceForeignKeysUseFinalTableName(t *testing.T) {
 			mock.ctxt.tables[parent.Name] = parent
 			mock.ctxt.objects[parent.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: parent.Name, Obj: int64(parent.TblId)}
 
-			logicPlan, err := buildSingleStmt(mock, t, "ALTER TABLE t1 "+tc.options)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, mock, "ALTER TABLE t1 "+tc.options)
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
 			require.Equal(t, "t1", alter.TableDef.Name, "execution must still open the original relation")
@@ -1158,8 +1114,7 @@ func TestAlterTableInplaceForeignKeysUseFinalTableName(t *testing.T) {
 				} else {
 					require.Contains(t, alter.DetectSqls[0], "from `tpch`.`fk_parent`")
 				}
-				parsed, err := mysql.ParseOne(t.Context(), alter.DetectSqls[0], 1)
-				require.NoError(t, err)
+				parsed := mustParseStmt(t, t.Context(), alter.DetectSqls[0])
 				parsed.Free()
 			}
 			for _, action := range alter.Actions {
@@ -1259,23 +1214,20 @@ func TestAlterTableInplaceUsesOrderedSelfForeignKeyDependencies(t *testing.T) {
 	require.Empty(t, failedMock.ctxt.tables["t1"].Fkeys)
 	require.Equal(t, "idx_b", failedMock.ctxt.tables["t1"].Indexes[0].IndexName)
 
-	logicPlan, err = buildSingleStmt(newMock(true, true), t, `ALTER TABLE t1
+	logicPlan = mustBuildAndCopy(t, newMock(true, true), `ALTER TABLE t1
 		DROP FOREIGN KEY fk_old,
 		DROP INDEX idx_b`)
-	require.NoError(t, err)
 	require.Len(t, logicPlan.GetDdl().GetAlterTable().GetActions(), 2)
 
-	logicPlan, err = buildSingleStmt(newMock(true, false), t, `ALTER TABLE t1
+	logicPlan = mustBuildAndCopy(t, newMock(true, false), `ALTER TABLE t1
 		ADD CONSTRAINT fk_new FOREIGN KEY (a) REFERENCES t1(b),
 		DROP FOREIGN KEY fk_new,
 		DROP INDEX idx_b`)
-	require.NoError(t, err)
 	require.Len(t, logicPlan.GetDdl().GetAlterTable().GetActions(), 3)
 
-	logicPlan, err = buildSingleStmt(newMock(false, false), t, `ALTER TABLE t1
+	logicPlan = mustBuildAndCopy(t, newMock(false, false), `ALTER TABLE t1
 		ADD UNIQUE KEY idx_b(b),
 		ADD CONSTRAINT fk_new FOREIGN KEY (a) REFERENCES t1(b)`)
-	require.NoError(t, err)
 	require.Len(t, logicPlan.GetDdl().GetAlterTable().GetActions(), 2)
 	require.Equal(t, "idx_b",
 		logicPlan.GetDdl().GetAlterTable().GetActions()[1].GetAddFk().GetFkey().GetReferencedIndexName())
@@ -1297,9 +1249,8 @@ func TestAlterTableInplaceSelfForeignKeyPersistsCompositeCatalogRows(t *testing.
 	)
 	tableDef.Pkey = &plan.PrimaryKeyDef{Names: []string{"a", "b"}}
 
-	logicPlan, err := buildSingleStmt(mock, t, `ALTER TABLE t1
+	logicPlan := mustBuildAndCopy(t, mock, `ALTER TABLE t1
 		ADD CONSTRAINT fk_composite FOREIGN KEY (c, d) REFERENCES t1(a, b)`)
-	require.NoError(t, err)
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
 	require.Len(t, alter.UpdateFkSqls, 1)
@@ -1329,9 +1280,7 @@ func TestAlterTableInplaceUsesEvolvingIndexesForEngineConflicts(t *testing.T) {
 		TableExist: true,
 	}}
 
-	logicPlan, err := buildSingleStmt(mock, t,
-		`ALTER TABLE t1 DROP INDEX ft, ADD FULLTEXT2 ft(b)`)
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, `ALTER TABLE t1 DROP INDEX ft, ADD FULLTEXT2 ft(b)`)
 	require.Equal(t, plan.AlterTable_INPLACE,
 		logicPlan.GetDdl().GetAlterTable().AlgorithmType)
 }
@@ -1345,9 +1294,7 @@ func TestAlterTableCopyDoesNotSkipDedupForSameNamePrimaryKeyReplacement(t *testi
 	tableDef.Cols[0].Typ.NotNullable = false
 	tableDef.Cols[0].Typ.Width = 64
 	tableDef.Cols[0].Typ.Scale = -1
-	logicPlan, err := buildSingleStmt(mock, t,
-		`ALTER TABLE constraint_test.t1 DROP COLUMN a, ADD COLUMN a BIGINT NOT NULL DEFAULT 0 PRIMARY KEY;`)
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, `ALTER TABLE constraint_test.t1 DROP COLUMN a, ADD COLUMN a BIGINT NOT NULL DEFAULT 0 PRIMARY KEY;`)
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.NotNil(t, alter)
@@ -1438,9 +1385,7 @@ func TestAlterTableCopyPreservesInvisibleIndex(t *testing.T) {
 		}),
 	)
 
-	logicPlan, err := buildSingleStmt(mock, t,
-		"ALTER TABLE t1 ADD COLUMN added_col INT")
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, "ALTER TABLE t1 ADD COLUMN added_col INT")
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.Len(t, alter.CopyTableDef.Indexes, 2)
@@ -1554,8 +1499,7 @@ func TestBuildShowCreateTableReconcilesLegacyIndexVisibility(t *testing.T) {
 	}}
 	mock.ctxt.tables["t1"] = tableDef
 
-	got, err := buildSingleStmt(mock, t, "SHOW CREATE TABLE t1")
-	require.NoError(t, err)
+	got := mustBuildAndCopy(t, mock, "SHOW CREATE TABLE t1")
 	var createSQL string
 	require.True(t, queryContainsExpr(got.GetQuery(), func(expr *plan.Expr) bool {
 		lit, ok := expr.GetLit().GetValue().(*plan.Literal_Sval)
@@ -1622,8 +1566,7 @@ func TestAlterTableCopyDropsEveryAdjacentIndexForDroppedColumn(t *testing.T) {
 		}),
 	)
 
-	logicPlan, err := buildSingleStmt(mock, t, "ALTER TABLE t1 DROP COLUMN b")
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, "ALTER TABLE t1 DROP COLUMN b")
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.Empty(t, alter.CopyTableDef.Indexes)
@@ -2417,8 +2360,7 @@ func TestAlterTableCopyAddIndex(t *testing.T) {
 				tableDef.Cols[0].Typ.Id = int32(types.T_int64)
 				tableDef.Pkey.CompPkeyCol.Typ.Id = int32(types.T_int64)
 			}
-			logicPlan, err := buildSingleStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, mock, test.sql)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -2464,9 +2406,7 @@ func TestAlterTableCopyAddIndex(t *testing.T) {
 }
 
 func TestAlterTableCopyNewUniqueIndexKeepsDedup(t *testing.T) {
-	logicPlan, err := buildSingleStmt(newTestOptimizer(t), t,
-		`ALTER TABLE constraint_test.t1 ADD COLUMN c INT, ADD UNIQUE INDEX uk_b(b);`)
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), `ALTER TABLE constraint_test.t1 ADD COLUMN c INT, ADD UNIQUE INDEX uk_b(b);`)
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
@@ -2511,8 +2451,7 @@ func TestAlterTemporaryTablePlan(t *testing.T) {
 			source.IsTemporary = true
 			source.TableType = catalog.SystemTemporaryTable
 			source.Name = "__mo_tmp_physical_source"
-			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t "+tc.option)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "ALTER TABLE constraint_test.auto_incr_t "+tc.option)
 			alter := p.GetDdl().GetAlterTable()
 			require.True(t, alter.TableDef.IsTemporary)
 			require.Equal(t, "auto_incr_t", alter.TableDef.Name)
@@ -2791,8 +2730,7 @@ func TestAlterBinaryConversionPreservesDeclaredCapacity(t *testing.T) {
 			original.DefaultCharset = definition.DefaultCharset
 			before, err := original.Marshal()
 			require.NoError(t, err)
-			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t CONVERT TO CHARACTER SET binary")
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "ALTER TABLE constraint_test.auto_incr_t CONVERT TO CHARACTER SET binary")
 			copy := p.GetDdl().GetAlterTable().CopyTableDef
 			require.Equal(t, int32(tc.target), copy.Cols[1].Typ.Id)
 			require.Equal(t, original.Cols[1].Typ.Width, copy.Cols[1].Typ.Width)
@@ -2832,8 +2770,7 @@ func TestAlterBinaryConvertAlgorithm(t *testing.T) {
 		{"ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4", plan.AlterTable_COPY},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			got, err := ResolveAlterTableAlgorithm(context.Background(), stmt.(*tree.AlterTable).Options, &TableDef{})
 			require.NoError(t, err)
@@ -2860,8 +2797,7 @@ func TestAlterBinaryConversionUsesFinalCombinedSchema(t *testing.T) {
 			old.Cols[1].Typ = Type{Id: int32(types.T_varchar), Width: 2, Charset: uint32(types.CharsetUTF8)}
 			before, err := old.Marshal()
 			require.NoError(t, err)
-			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t "+clauses)
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "ALTER TABLE constraint_test.auto_incr_t "+clauses)
 			copy := p.GetDdl().GetAlterTable().CopyTableDef
 			for _, col := range copy.Cols {
 				if col.Name == "v" || col.Name == "extra" || col.Name == "extra2" || col.Name == "value_col" {

@@ -75,11 +75,10 @@ func TestBindApproxPercentileAcceptsFoldableConstants(t *testing.T) {
 		Typ:  planpb.Type{Id: int32(types.T_text)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
-	_, err = BindFuncExprImplByPlanExpr(ctx, "approx_percentile", []*planpb.Expr{
+	mustBindFunction(t, ctx, "approx_percentile", []*planpb.Expr{
 		approxPercentileValueColumn(),
 		parameter,
 	})
-	require.NoError(t, err)
 }
 
 func TestBuildPlanApproxPercentileRejectsInvalidPercentileSQL(t *testing.T) {

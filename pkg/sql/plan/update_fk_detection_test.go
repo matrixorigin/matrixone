@@ -34,8 +34,7 @@ func TestUpdateSelfFKDetectionUsesOnlyWrittenTargets(t *testing.T) {
 		{"self reference only read", "update constraint_test.self_ref s join tpch.nation n on s.id=n.n_nationkey set n.n_name='changed'", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			var checks []string
 			for _, sql := range p.GetQuery().DetectSqls {
 				if strings.HasPrefix(sql, "select count(*)") {

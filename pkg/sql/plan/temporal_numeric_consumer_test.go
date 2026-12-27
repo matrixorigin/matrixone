@@ -26,8 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -62,8 +60,7 @@ func TestTemporalNumericConsumers(t *testing.T) {
 		{name: "time sec to time", expr: "sec_to_time(time'01:02:03')", wantTime: &secToTime},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+tc.expr, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select "+tc.expr)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -202,8 +199,7 @@ func TestTemporalNumericConsumerColumns(t *testing.T) {
 					args = []*Expr{constant, source}
 				}
 			}
-			bound, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.function, args)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, proc.Ctx, tc.function, args)
 			cast := bound.GetF().Args[tc.sourceArg].GetF()
 			require.NotNil(t, cast)
 			id, overload := function.DecodeOverloadID(cast.Func.Obj)
@@ -229,9 +225,7 @@ func TestTemporalNumericConsumerColumns(t *testing.T) {
 
 func TestPreparedTemporalNumericConsumers(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		`prepare temporal_numeric_prepared from 'select ? & 3, 3 & ?, bit_count(?), sec_to_time(?), ~?'`)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, `prepare temporal_numeric_prepared from 'select ? & 3, 3 & ?, bit_count(?), sec_to_time(?), ~?'`)
 	original := prepared.GetDcl().GetPrepare().Plan
 	snapshot := proto.Clone(original)
 	firstTime, err := types.ParseTime("02:50:03.500000", 6)
@@ -325,10 +319,8 @@ func TestUnaryTildeDefaultKeepsOperandBinding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewPlanProcess(t)
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
-			built, err := BuildPlan(NewMockCompilerContext(false, proc), stmt, false, nil)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, tc.sql)
+			built := mustBuildPlan(t, NewMockCompilerContext(false, proc), stmt)
 			expr := built.GetDdl().GetCreateTable().TableDef.Cols[0].Default.Expr
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{batch.EmptyForConstFoldBatch})
 			require.NoError(t, err)
@@ -356,8 +348,7 @@ func TestUnaryTildeBindsOperandInOrdinaryContext(t *testing.T) {
 		{sql: "~X'0102'", wantOperand: types.T_binary},
 		{sql: "~date'2024-06-18'", wantOperand: types.T_int64, wantTemporal: true},
 	} {
-		stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select "+tc.sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, proc.Ctx, "select "+tc.sql)
 		ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 		expr, err := binder.BindExpr(ast, 0, false)
 		require.NoError(t, err, tc.sql)
@@ -439,8 +430,7 @@ func TestSecToTimeTemporalColumns(t *testing.T) {
 			proc.GetSessionInfo().TimeZone = time.UTC
 			sink := &temporalNumericWarningSink{}
 			proc.WarningSink = sink
-			bound, err := BindFuncExprImplByPlanExpr(proc.Ctx, "sec_to_time", []*Expr{temporalNumericColumn(tc.typ)})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, proc.Ctx, "sec_to_time", []*Expr{temporalNumericColumn(tc.typ)})
 			require.Equal(t, types.T_time, types.T(bound.Typ.Id))
 			require.Equal(t, tc.wantScale, bound.Typ.Scale)
 			input := newTemporalNumericColumnBatch(t, proc, tc.typ, tc.values, tc.nulls)

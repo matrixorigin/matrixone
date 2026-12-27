@@ -77,12 +77,10 @@ func TestExpressionDefaultNullIfStringSource(t *testing.T) {
 			if tc.integerResult {
 				resultType, resultOID = "bigint", types.T_int64
 			}
-			stmt, err := mysql.ParseOne(proc.Ctx, "create table t(txt "+tc.sourceType+
-				", result "+resultType+" default ("+tc.expression+"))", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "create table t(txt "+tc.sourceType+
+				", result "+resultType+" default ("+tc.expression+"))")
 			t.Cleanup(stmt.Free)
-			bound, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			bound := mustBuildPlan(t, ctx, stmt)
 			original := DeepCopyPlan(bound)
 			require.Equal(t, bound.GetDdl().GetCreateTable().TableDef.Cols[1].Default.Expr,
 				original.GetDdl().GetCreateTable().TableDef.Cols[1].Default.Expr)
@@ -102,8 +100,7 @@ func TestExpressionDefaultNullIfStringSource(t *testing.T) {
 			input.Vecs[0] = vector.NewVec(makeTypeByPlan2Expr(&Expr{Typ: cols[0].Typ}), proc.Mp())
 			require.NoError(t, vector.AppendBytes(input.Vecs[0], []byte(tc.input), tc.nullInput, proc.Mp()))
 			input.SetRowCount(1)
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			t.Cleanup(executor.Free)
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)
@@ -137,8 +134,7 @@ func TestExpressionDefaultProtocolAdmission(t *testing.T) {
 		} else {
 			require.ErrorContains(t, err, "protocol version 60")
 		}
-		stmt, err = mysql.ParseOne(context.Background(), "create table t(a int default (1+1))", 1)
-		require.NoError(t, err)
+		stmt = mustParseStmt(t, context.Background(), "create table t(a int default (1+1))")
 		_, err = BuildPlan(ctx, stmt, false, nil)
 		stmt.Free()
 		require.NoError(t, err, "constant defaults remain compatible")
@@ -148,8 +144,7 @@ func TestExpressionDefaultProtocolAdmission(t *testing.T) {
 
 func TestCTASDefaultRebindAndReplay(t *testing.T) {
 	mock := newTestOptimizer(t)
-	stmt, err := mysql.ParseOne(context.Background(), "create table src(a bigint, b bigint default (a+a))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table src(a bigint, b bigint default (a+a))")
 	p, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -162,11 +157,9 @@ func TestCTASDefaultRebindAndReplay(t *testing.T) {
 		"create table dst as select a as x,b from src",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
-			p, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, mock.CurrentContext(), stmt)
 			cols := p.GetDdl().GetCreateTable().TableDef.Cols
 			ref := expressionDefaultFindLocalCol(cols[1].Default.Expr)
 			require.NotNil(t, ref)
@@ -180,9 +173,8 @@ func TestCTASDefaultRebindAndReplay(t *testing.T) {
 			require.NoError(t, finalizeCTASDefaults(mock.CurrentContext(), cols))
 		})
 	}
-	stmt, err = mysql.ParseOne(context.Background(),
-		"create table dst(a int default (1+1), b int default (a+1)) as select 10 as a", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, context.Background(),
+		"create table dst(a int default (1+1), b int default (a+1)) as select 10 as a")
 	defer stmt.Free()
 	_, err = BuildPlan(mock.CurrentContext(), stmt, false, nil)
 	require.ErrorContains(t, err, "defined after it", "reject non-replayable physical order before publication")
@@ -317,9 +309,8 @@ func TestCTASInheritedDefaultKeepsBoundDivisionPrecision(t *testing.T) {
 func TestLoadDefaultMaterialization(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
 		ctx := newTestCompiler(t, true)
-		stmt, err := mysql.ParseOne(context.Background(),
-			"create table t(a bigint, b bigint, c bigint default (a+1), d bigint default (c+1))", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(),
+			"create table t(a bigint, b bigint, c bigint default (a+1), d bigint default (c+1))")
 		p, err := BuildPlan(ctx, stmt, false, nil)
 		stmt.Free()
 		require.NoError(t, err)
@@ -404,13 +395,11 @@ func expressionDefaultFindLocalCol(expr *planpb.Expr) *planpb.Expr {
 }
 
 func TestExpressionDefaultBindsAgainstCompleteRowSchema(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(),
-		"create table t (id int primary key, a int default 5, b int default (a+1), c int default (b+1))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(),
+		"create table t (id int primary key, a int default 5, b int default (a+1), c int default (b+1))")
 	defer stmt.Free()
 
-	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.Len(t, cols, 4)
 	require.Equal(t, []int32{1}, collectRefColPos(cols[2].GetDefault().GetExpr()))
@@ -421,13 +410,11 @@ func TestExpressionDefaultBindsAgainstCompleteRowSchema(t *testing.T) {
 }
 
 func TestExpressionDefaultAllowsForwardReferenceToBaseColumn(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(),
-		"create table forward_base (b int default (a+1), a int)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(),
+		"create table forward_base (b int default (a+1), a int)")
 	defer stmt.Free()
 
-	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	cols := p.GetDdl().GetCreateTable().GetTableDef().GetCols()
 	require.GreaterOrEqual(t, len(cols), 2)
 	require.Equal(t, "b", cols[0].Name)
@@ -695,11 +682,9 @@ func TestInsertExpressionDefaultReadsMaterializedVolatileDependency(t *testing.T
 		tableName = "expression_default_dml"
 		tableID   = uint64(29001)
 	)
-	stmt, err := mysql.ParseOne(context.Background(),
-		"create table expression_default_dml (id int primary key, a double default (rand()), b double default (a))", 1)
-	require.NoError(t, err)
-	createPlan, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(),
+		"create table expression_default_dml (id int primary key, a double default (rand()), b double default (a))")
+	createPlan := mustBuildPlan(t, mock.CurrentContext(), stmt)
 	stmt.Free()
 	tableDef := createPlan.GetDdl().GetCreateTable().GetTableDef()
 	tableDef.Name = tableName
@@ -714,9 +699,7 @@ func TestInsertExpressionDefaultReadsMaterializedVolatileDependency(t *testing.T
 	mock.ctxt.legacyObjectOwners[tableName] = qualifiedName
 	mock.ctxt.id2name[tableID] = qualifiedName
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into expression_default_dml(id) values (1)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into expression_default_dml(id) values (1)")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 
@@ -750,9 +733,7 @@ func TestInsertExpressionDefaultReadsMaterializedVolatileDependency(t *testing.T
 	// carry it as an internal input column. Otherwise b's DEFAULT(a) would
 	// inline rand() and the later table projection would evaluate a second,
 	// unrelated rand() for the stored a value.
-	logicPlan, err = runOneStmt(mock, t,
-		"insert into expression_default_dml(id, b) values (1, default)")
-	require.NoError(t, err)
+	logicPlan = mustPlan(t, mock, "insert into expression_default_dml(id, b) values (1, default)")
 	query = logicPlan.GetQuery()
 	var valueScan *planpb.Node
 	for _, node := range query.Nodes {

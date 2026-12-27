@@ -362,9 +362,8 @@ func TestTimeNumericArithmeticPreservesFractionAndMetadata(t *testing.T) {
 		{name: "modulo", operator: "%", wantReturn: types.New(types.T_decimal128, 19, 3)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, tc.operator,
+			resolved := mustResolveFunction(t, proc.Ctx, tc.operator,
 				[]types.Type{timeType, types.T_int64.ToType()})
-			require.NoError(t, err)
 			targets, needsCast := resolved.ShouldDoImplicitTypeCast()
 			require.True(t, needsCast)
 			wantTargets := []types.Type{
@@ -520,10 +519,9 @@ func TestTemporalNumericCastOverloadSupportsDateAndYearDecimal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.True(t, IfTypeCastSupported(tc.source, tc.target))
-			_, err := GetFunctionByName(context.Background(), "cast", []types.Type{
+			mustResolveFunction(t, context.Background(), "cast", []types.Type{
 				tc.source.ToType(), tc.target.ToType(),
 			})
-			require.NoError(t, err)
 		})
 	}
 }
@@ -637,10 +635,9 @@ func TestTimestampToTimeCastUsesSessionTimeZone(t *testing.T) {
 	require.NoError(t, err)
 
 	require.True(t, IfTypeCastSupported(types.T_timestamp, types.T_time))
-	_, err = GetFunctionByName(context.Background(), "cast", []types.Type{
+	mustResolveFunction(t, context.Background(), "cast", []types.Type{
 		types.T_timestamp.ToTypeWithScale(6), types.T_time.ToTypeWithScale(6),
 	})
-	require.NoError(t, err)
 
 	checkFunction(t, proc, NewCast,
 		NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false, []types.Time{expectedTime, 0}, []bool{false, true}),

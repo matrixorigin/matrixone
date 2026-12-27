@@ -880,9 +880,8 @@ func TestFullTextJoinBackScanIsNarrow(t *testing.T) {
 			t.Run(algo.name+"/"+tc.name, func(t *testing.T) {
 				optimizer := algo.new(t)
 				optimizer.ctx.fulltextBloomFilterPushdown = tc.pushdown
-				p, err := runOneStmt(optimizer, t, `SELECT ft.id, ft.title FROM ft
+				p := mustPlan(t, optimizer, `SELECT ft.id, ft.title FROM ft
 					WHERE MATCH(title, body) AGAINST('hello' IN BOOLEAN MODE)`+tc.residual+" LIMIT 2")
-				require.NoError(t, err)
 				query := p.GetQuery()
 				joined := make(map[int32]bool)
 				for _, n := range query.Nodes {
@@ -921,8 +920,7 @@ func TestDedupTargetScanIsNarrow(t *testing.T) {
 		"replace into constraint_test.emp values (1, 'a', 'b', 1, '2020-01-01', 1.0, 1.0, 1)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, sql)
 			query := p.GetQuery()
 			dedups := 0
 			for _, n := range query.Nodes {
@@ -958,8 +956,7 @@ func TestScanOfSomeColumnsReadsColumnRanges(t *testing.T) {
 		{"select * from constraint_test.emp", false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			scans := 0
 			for _, n := range p.GetQuery().Nodes {
 				if n.NodeType != plan.Node_TABLE_SCAN {
@@ -996,8 +993,7 @@ func TestOneVisibleColumnKeepsWholeObjectPolicy(t *testing.T) {
 					Name: catalog.Row_ID, Hidden: true, Typ: pb.Type{Id: int32(types.T_Rowid)},
 				})
 			}
-			p, err := runOneStmt(opt, t, "select "+tc.column+" from one_visible_column")
-			require.NoError(t, err)
+			p := mustPlan(t, opt, "select "+tc.column+" from one_visible_column")
 			scans := 0
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != pb.Node_TABLE_SCAN {

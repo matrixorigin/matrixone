@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,11 +42,9 @@ func TestCharsetConversionRetainsUnaffectedSubtrees(t *testing.T) {
 			compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 			build := func(increment int64, sql string) *planpb.Plan {
 				t.Helper()
-				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), sql)
 				defer stmt.Free()
-				p, err := BuildPlan(divPrecisionCompilerContext{CompilerContext: compiler, increment: increment}, stmt, false, nil)
-				require.NoError(t, err)
+				p := mustBuildPlan(t, divPrecisionCompilerContext{CompilerContext: compiler, increment: increment}, stmt)
 				return p
 			}
 			source := build(10, "create table t(v "+tc.sourceType+",a decimal(10,2),b decimal(10,2),g "+tc.resultType+" generated always as("+tc.expression+") stored) collate utf8mb4_bin").GetDdl().GetCreateTable().TableDef

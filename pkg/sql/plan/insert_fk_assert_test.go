@@ -42,8 +42,7 @@ func TestBindInsertForeignKeyUsesTypedAssert(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
-		logicPlan, err := runOneStmt(mock, t, "INSERT INTO emp(deptno) VALUES (2)")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "INSERT INTO emp(deptno) VALUES (2)")
 		require.True(t, updateFkPlanContainsTypedAssert(
 			logicPlan.GetQuery(),
 			foreignKeyNoReferencedRowAssert,
@@ -54,9 +53,7 @@ func TestBindInsertForeignKeyUsesTypedAssert(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
-		logicPlan, err := runOneStmt(mock, t,
-			"INSERT INTO emp(empno, deptno) VALUES (1, 2) ON DUPLICATE KEY UPDATE deptno = 2")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "INSERT INTO emp(empno, deptno) VALUES (1, 2) ON DUPLICATE KEY UPDATE deptno = 2")
 		require.True(t, updateFkPlanContainsTypedAssert(
 			logicPlan.GetQuery(),
 			foreignKeyNoReferencedRowAssert,
@@ -67,8 +64,7 @@ func TestBindInsertForeignKeyUsesTypedAssert(t *testing.T) {
 		mock := newTestOptimizer(t)
 		prepareEmpDept(mock)
 
-		logicPlan, err := runOneStmt(mock, t, "REPLACE INTO emp(empno, deptno) VALUES (1, 2)")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "REPLACE INTO emp(empno, deptno) VALUES (1, 2)")
 		require.True(t, updateFkPlanContainsTypedAssert(
 			logicPlan.GetQuery(),
 			foreignKeyNoReferencedRowAssert,

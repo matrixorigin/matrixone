@@ -32,13 +32,11 @@ func TestAutoIDCachePlanAndPersistence(t *testing.T) {
 	for _, size := range []uint64{0, 1, 2, 1000000} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			sql := fmt.Sprintf("create table t(id bigint auto_increment primary key) auto_id_cache = %d", size)
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
 			require.Contains(t, tree.String(stmt, dialect.MYSQL), fmt.Sprintf("auto_id_cache = %d", size))
 			ctx := newTestCompiler(t, false)
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmt)
 			def := p.GetDdl().GetCreateTable().GetTableDef()
 			require.Equal(t, size, def.AutoIdCache)
 			require.Equal(t, size, DeepCopyTableDef(def, true).AutoIdCache)
@@ -78,13 +76,11 @@ func TestAutoIDCacheAlterFinalDefinition(t *testing.T) {
 			mock := newAutoIncrementAlterOptimizer(t)
 			source := mock.ctxt.tables["auto_incr_t"]
 			source.AutoIdCache = 1
-			p, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t "+tc.options+", algorithm=copy")
-			require.NoError(t, err)
+			p := mustBuildAndCopy(t, mock, "alter table constraint_test.auto_incr_t "+tc.options+", algorithm=copy")
 			alter := p.GetDdl().GetAlterTable()
 			require.Equal(t, tc.want, alter.CopyTableDef.AutoIdCache)
 			require.Equal(t, uint64(1), source.AutoIdCache, "the original catalog definition must remain unchanged")
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, alter.CreateTmpTableSql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), alter.CreateTmpTableSql)
 			defer stmt.Free()
 			rebuilt, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 			require.NoError(t, err, "the internal CREATE must accept the final ALTER definition")
@@ -94,11 +90,9 @@ func TestAutoIDCacheAlterFinalDefinition(t *testing.T) {
 }
 
 func TestAutoIDCacheZeroWithoutAutoColumn(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(id bigint) auto_id_cache=0", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(id bigint) auto_id_cache=0")
 	defer stmt.Free()
-	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	require.Zero(t, p.GetDdl().GetCreateTable().GetTableDef().AutoIdCache)
 }
 

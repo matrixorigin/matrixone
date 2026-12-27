@@ -22,11 +22,10 @@ import (
 )
 
 func TestInRangeAcceptsPromotedDecimalConstants(t *testing.T) {
-	logicPlan, err := runOneStmt(newTestOptimizer(t), t, `
+	logicPlan := mustPlanSQL(t, `
 		select in_range(c, 9999999999999999999999999999999999999.9,
 			99999999999999999999999999999999999999, 0)
 		from (select cast(1 as decimal(38,0)) as c) t`)
-	require.NoError(t, err)
 	found := false
 	for _, node := range logicPlan.GetQuery().Nodes {
 		for _, expr := range node.ProjectList {

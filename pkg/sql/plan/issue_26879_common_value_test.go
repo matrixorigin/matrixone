@@ -25,8 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,8 +45,7 @@ func TestPreparedCommonValueAggregatesPeerDomains(t *testing.T) {
 					require.NoError(t, vector.AppendBytes(params, []byte("1"), false, proc.Mp()))
 				}
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+expression, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select "+expression)
 				defer stmt.Free()
 				bindings := []PreparedSourceBinding{
 					{Position: 0, Type: types.T_varchar.ToType()},
@@ -101,8 +98,7 @@ func TestPreparedCommonValueRootStringBoundary(t *testing.T) {
 						require.NoError(t, vector.AppendBytes(params, []byte("0002"), false, proc.Mp()))
 					}
 					proc.SetPrepareParams(params)
-					stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+expression, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, context.Background(), "select "+expression)
 					defer stmt.Free()
 					for _, root := range []string{"abc", "!", "", "0xx", "abc"} {
 						for _, spelling := range []string{"0002", strings.Repeat("9", 77)} {
@@ -181,8 +177,7 @@ func TestPreparedCommonValueJointMarkerDomains(t *testing.T) {
 						require.NoError(t, vector.AppendBytes(params, []byte("1"), false, proc.Mp()))
 					}
 					proc.SetPrepareParams(params)
-					stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+tc.expression, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, context.Background(), "select "+tc.expression)
 					defer stmt.Free()
 					for _, integral := range []string{strings.Repeat("9", 65), "1", strings.Repeat("9", 77), strings.Repeat("9", 65)} {
 						func() {
@@ -283,8 +278,7 @@ func TestIssue26879PreparedExecutionCommonValue(t *testing.T) {
 							proc.SetPrepareParams(params)
 							decimal := fmt.Sprintf("cast(%s%d as decimal(%d,%d))", domain.prefix, row+1, domain.width, domain.scale)
 							sql := "select " + strings.ReplaceAll(tc.expression, "@peer@", decimal) + "=" + decimal
-							stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-							require.NoError(t, err)
+							stmt := mustParseStmt(t, context.Background(), sql)
 							defer stmt.Free()
 							bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 							require.NoError(t, err)

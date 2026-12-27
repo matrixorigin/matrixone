@@ -112,8 +112,7 @@ func TestUpdateCTETargetNamespace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
-			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			p, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 			if tc.wantError != "" {

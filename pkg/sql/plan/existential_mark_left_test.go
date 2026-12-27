@@ -102,8 +102,7 @@ func existentialPlanShape(t *testing.T, sql, inner string, hints ...string) exis
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	logicPlan, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmts[0])
 
 	nodes := logicPlan.GetQuery().Nodes
 	shape := existentialShape{joins: make(map[plan.Node_JoinType]int)}

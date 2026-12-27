@@ -21,8 +21,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -46,11 +44,9 @@ func TestTableDumpHistoricalJSONDefaults(t *testing.T) {
 			require.NoError(t, source.Unmarshal(fixture.TableDef))
 			compiler := newTestCompiler(t, false)
 			contextBefore := compiler.GetProcess().Ctx
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fixture.SQL, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), fixture.SQL)
 			defer stmt.Free()
-			fresh, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			fresh := mustBuildPlan(t, compiler, stmt)
 			target := fresh.GetDdl().GetCreateTable().GetTableDef()
 			for _, pair := range []struct {
 				name             string
@@ -61,8 +57,7 @@ func TestTableDumpHistoricalJSONDefaults(t *testing.T) {
 				{"current_payload", target, target},
 			} {
 				t.Run(pair.name, func(t *testing.T) {
-					sensitive, err := AnalyzeTableDumpBindings(compiler, pair.target, pair.supplied)
-					require.NoError(t, err)
+					sensitive := mustAnalyzeDumpBindings(t, compiler, pair.target, pair.supplied)
 					require.True(t, sensitive, "MONTHNAME must retain the bound archive format")
 				})
 			}
@@ -82,8 +77,7 @@ func TestTableDumpHistoricalJSONDefaults(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, fixture.TableDef, after, "verification must not rewrite archived expressions")
 			require.Equal(t, contextBefore, compiler.GetProcess().Ctx)
-			current, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			current := mustBuildPlan(t, compiler, stmt)
 			require.True(t, proto.Equal(target, current.GetDdl().GetCreateTable().GetTableDef()), "legacy verification must not change ordinary DDL")
 		})
 	}
@@ -91,12 +85,9 @@ func TestTableDumpHistoricalJSONDefaults(t *testing.T) {
 
 func TestTableDumpRejectsMixedJSONEra(t *testing.T) {
 	compiler := newTestCompiler(t, false)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table mixed_json_era(a int default (ifnull(json_length('null'),0) + ifnull(json_length('null'),0)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table mixed_json_era(a int default (ifnull(json_length('null'),0) + ifnull(json_length('null'),0)))")
 	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, stmt)
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	item := tableDumpExpressions(target)[0]
 	parsed, ast, _, err := parseTableDumpExpression(t.Context(), item.origin, "")

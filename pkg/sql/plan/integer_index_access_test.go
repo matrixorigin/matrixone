@@ -47,8 +47,7 @@ func TestExactDecimalIntegerDomain(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.fits, exactDecimalIntegerFits(expr, tc.target))
 			col := GetColExpr(pb.Type{Id: int32(tc.target)}, 0, 0)
-			bound, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*pb.Expr{col, expr})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, context.Background(), "=", []*pb.Expr{col, expr})
 			require.Equal(t, tc.fits, bound.GetF().Args[0].GetCol() != nil)
 		})
 	}
@@ -78,8 +77,7 @@ func TestExactDecimalNativeIntegerFilters(t *testing.T) {
 		t.Run(predicate, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
-			query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
-			require.NoError(t, err)
+			query := mustPlan(t, mock, "select id from index_hint_t use index() where "+predicate)
 			var scan *pb.Node
 			for _, n := range query.GetQuery().Nodes {
 				if n.NodeType == pb.Node_TABLE_SCAN && !n.IndexScanInfo.IsIndexScan {
@@ -111,8 +109,7 @@ func TestExplicitIntegerCastNativeFilters(t *testing.T) {
 				addIndexHintChoiceTableForTest(mock)
 				mock.ctxt.tables["index_hint_t"].Cols[0].Typ = makeSimplePlan2Type(columnType)
 				mock.ctxt.tables["index_hint_t"].Cols[0].Typ.NotNullable = true
-				query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
-				require.NoError(t, err)
+				query := mustPlan(t, mock, "select id from index_hint_t use index() where "+predicate)
 				var scan *pb.Node
 				for _, node := range query.GetQuery().Nodes {
 					if node.NodeType == pb.Node_TABLE_SCAN && !node.IndexScanInfo.IsIndexScan {
@@ -141,8 +138,7 @@ func TestExplicitIntegerCastSecondaryAccess(t *testing.T) {
 				mock := newTestOptimizer(t)
 				addIndexHintChoiceTableForTest(mock)
 				mock.ctxt.tables["index_hint_t"].Cols[1].Typ = makeSimplePlan2Type(columnType)
-				query, err := runOneStmt(mock, t, "select id from index_hint_t force index(idx_a) where "+predicate)
-				require.NoError(t, err)
+				query := mustPlan(t, mock, "select id from index_hint_t force index(idx_a) where "+predicate)
 				require.Equal(t, "idx_a", findFirstIndexScanName(query), query.String())
 			})
 		}
@@ -199,8 +195,7 @@ func TestIntegerCastChainProof(t *testing.T) {
 func TestIntegerCastPredicatePreservesProjection(t *testing.T) {
 	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
-	query, err := runOneStmt(mock, t, "select cast(a as signed) as widened from index_hint_t use index() where cast(a as int)=3")
-	require.NoError(t, err)
+	query := mustPlan(t, mock, "select cast(a as signed) as widened from index_hint_t use index() where cast(a as int)=3")
 	root := query.GetQuery().Nodes[query.GetQuery().Steps[0]]
 	require.Len(t, root.ProjectList, 1)
 	projection := root.ProjectList[0]
@@ -239,8 +234,7 @@ func TestNullableUniqueHintCompleteness(t *testing.T) {
 		t.Run(tc.sql, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
-			query, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			query := mustPlan(t, mock, tc.sql)
 			require.Equal(t, tc.usesIndex, findFirstIndexScanName(query) != "")
 		})
 	}
@@ -250,8 +244,7 @@ func TestNullableUniqueHintCompleteness(t *testing.T) {
 		c.Typ.NotNullable = true
 		c.Default = nil
 	}
-	query, err := runOneStmt(mock, t, "select a,b from index_hint_t force index(uk_ab) order by a")
-	require.NoError(t, err)
+	query := mustPlan(t, mock, "select a,b from index_hint_t force index(uk_ab) order by a")
 	require.Equal(t, "uk_ab", findFirstIndexScanName(query))
 }
 
@@ -280,8 +273,7 @@ func TestExactDecimalPreservesOtherDomains(t *testing.T) {
 		t.Run(predicate, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
-			query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
-			require.NoError(t, err)
+			query := mustPlan(t, mock, "select id from index_hint_t use index() where "+predicate)
 			casts := 0
 			for _, n := range query.GetQuery().Nodes {
 				if n.NodeType == pb.Node_TABLE_SCAN {
@@ -390,8 +382,7 @@ func TestNativeIntegerNormalizationSafety(t *testing.T) {
 	// treating the other JOIN column as a constant.
 	for _, peer := range []*pb.Expr{decimalPeer, GetColExpr(decimalPeer.Typ, 1, 0)} {
 		condition := &pb.Expr{Expr: &pb.Expr_F{F: &pb.Function{Func: &pb.ObjectRef{ObjName: "="}, Args: []*pb.Expr{DeepCopyExpr(cast), DeepCopyExpr(peer)}}}}
-		parent, err := BindFuncExprImplByPlanExpr(ctx, "and", []*pb.Expr{condition, MakePlan2BoolConstExprWithType(true)})
-		require.NoError(t, err)
+		parent := mustBindFunction(t, ctx, "and", []*pb.Expr{condition, MakePlan2BoolConstExprWithType(true)})
 		parent.Ndv, parent.Selectivity = 37, .8
 		builder.qry.Nodes = []*pb.Node{{NodeType: pb.Node_JOIN, OnList: []*pb.Expr{parent}}}
 		require.NoError(t, builder.rewriteNumericDomainFilters(0, pb.Node_TABLE_SCAN))

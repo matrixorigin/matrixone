@@ -503,8 +503,7 @@ func TestArrayMath(t *testing.T) {
 			for i := range tc.inputs {
 				args[i] = tc.inputs[i].typ
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, tc.function, args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, tc.function, args)
 			_, cast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, cast)
 			require.Equal(t, tc.expected.typ, resolved.GetReturnType())
@@ -539,8 +538,7 @@ func TestArrayMath(t *testing.T) {
 	}
 	for _, oid := range []types.T{types.T_array_int8, types.T_array_uint8} {
 		t.Run("normalize_l2/"+oid.String()+"/return_metadata_dim4", func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "normalize_l2", []types.Type{types.New(oid, 4, 0)})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "normalize_l2", []types.Type{types.New(oid, 4, 0)})
 			_, cast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, cast)
 			require.Equal(t, types.New(types.T_array_float32, 4, 0), resolved.GetReturnType())

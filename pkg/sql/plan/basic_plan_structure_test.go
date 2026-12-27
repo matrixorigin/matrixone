@@ -45,8 +45,7 @@ func TestSelectPlanStructure(t *testing.T) {
 		{"count", "SELECT COUNT(n_nationkey) FROM nation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			built := mustPlan(t, mock, tc.sql)
 			query := built.GetQuery()
 			require.NotNil(t, query)
 			require.Equal(t, pbplan.Query_SELECT, query.StmtType)

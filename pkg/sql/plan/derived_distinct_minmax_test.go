@@ -75,8 +75,7 @@ func TestRemoveDerivedDistinctBelowScalarMinMax(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			groupingOnlyAggs := 0
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -144,16 +143,14 @@ func TestCollapseDerivedBigintMax(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opt := newTestOptimizer(t)
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, opt, tc.sql)
 			grouped := false
 			visitGroupedCountPlan(p.GetQuery(), func(node *plan.Node) {
 				grouped = grouped || node.NodeType == plan.Node_AGG && len(node.GroupBy) != 0
 			})
 			require.Equal(t, tc.grouped, grouped)
 			if !tc.grouped {
-				control, err := runOneStmt(opt, t, "select max(l_orderkey) as result from lineitem where l_orderkey%2=0")
-				require.NoError(t, err)
+				control := mustPlan(t, opt, "select max(l_orderkey) as result from lineitem where l_orderkey%2=0")
 				got, want := GetResultColumnsFromPlan(p), GetResultColumnsFromPlan(control)
 				require.Len(t, got, 1)
 				require.Equal(t, want[0].Name, got[0].Name)

@@ -32,11 +32,9 @@ func TestBoundUnsignedDomainSurvivesParentAndPlanTransport(t *testing.T) {
 	zero := makePlan2Int64ConstExprWithType(0)
 	unsignedZero, err := appendCastBeforeExpr(context.Background(), DeepCopyExpr(zero), planpb.Type{Id: int32(types.T_uint64), Width: 64, Scale: -1})
 	require.NoError(t, err)
-	inner, err := BindFuncExprImplByPlanExpr(context.Background(), "+", []*Expr{unsignedZero, zero})
-	require.NoError(t, err)
+	inner := mustBindFunction(t, context.Background(), "+", []*Expr{unsignedZero, zero})
 	require.Equal(t, int32(types.T_uint64), inner.Typ.Id)
-	outer, err := BindFuncExprImplByPlanExpr(context.Background(), "-", []*Expr{inner, makePlan2Int64ConstExprWithType(1)})
-	require.NoError(t, err)
+	outer := mustBindFunction(t, context.Background(), "-", []*Expr{inner, makePlan2Int64ConstExprWithType(1)})
 	_, err = ConstantFold(batch.EmptyForConstFoldBatch, outer, proc, true, true)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%v", err)
 
@@ -48,8 +46,7 @@ func TestBoundUnsignedDomainSurvivesParentAndPlanTransport(t *testing.T) {
 			ctx.SetSqlModeOverride("")
 		}
 		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
-		expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "-", []*Expr{DeepCopyExpr(unsignedZero), makePlan2Int64ConstExprWithType(1)})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, builder.GetContext(), "-", []*Expr{DeepCopyExpr(unsignedZero), makePlan2Int64ConstExprWithType(1)})
 		data, err := expr.Marshal()
 		require.NoError(t, err)
 		restored := new(planpb.Expr)
@@ -69,8 +66,7 @@ func TestBoundUnsignedDomainSurvivesParentAndPlanTransport(t *testing.T) {
 func TestPreparedUnsignedSubtractionRebindingKeepsBoundMode(t *testing.T) {
 	ctx := function.WithNoUnsignedSubtraction(context.Background(), true)
 	args := []*Expr{makePlan2Uint64ConstExprWithType(0), {Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}}
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "-", args)
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "-", args)
 	rule := NewResetParamRefRule(ctx, []*Expr{makePlan2Int64ConstExprWithType(1)})
 	bound, err := rule.ApplyExpr(expr)
 	require.NoError(t, err)
@@ -89,10 +85,8 @@ func TestPreparedIntegerPeerRetainsOriginalDomain(t *testing.T) {
 			peer.GetF().SyntaxExplicitCast = true
 		}
 		marker := &Expr{Typ: planpb.Type{Id: int32(types.T_uint64)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-		prepared, err := BindFuncExprImplByPlanExpr(ctx, "+", []*Expr{DeepCopyExpr(peer), marker})
-		require.NoError(t, err)
-		direct, err := BindFuncExprImplByPlanExpr(ctx, "+", []*Expr{DeepCopyExpr(peer), makePlan2Int64ConstExprWithType(-1)})
-		require.NoError(t, err)
+		prepared := mustBindFunction(t, ctx, "+", []*Expr{DeepCopyExpr(peer), marker})
+		direct := mustBindFunction(t, ctx, "+", []*Expr{DeepCopyExpr(peer), makePlan2Int64ConstExprWithType(-1)})
 		rule := NewResetParamRefRule(ctx, []*Expr{makePlan2Int64ConstExprWithType(-1)})
 		rebound, err := rule.ApplyExpr(prepared)
 		require.NoError(t, err)

@@ -64,11 +64,10 @@ func TestBindDateFormatMetadata(t *testing.T) {
 	dateArg := GetColExpr(makePlan2Type(&dateType), 0, 0)
 	dateArg.Typ.NotNullable = true
 
-	literal, err := BindFuncExprImplByPlanExpr(context.Background(), "date_format", []*planpb.Expr{
+	literal := mustBindFunction(t, context.Background(), "date_format", []*planpb.Expr{
 		dateArg,
 		makePlan2StringConstExprWithType("%W %M %Y"),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_varchar), literal.Typ.Id)
 	require.Equal(t, int32(134), literal.Typ.Width)
 	require.False(t, literal.Typ.NotNullable)
@@ -78,10 +77,9 @@ func TestBindDateFormatMetadata(t *testing.T) {
 		operandType := oid.ToType()
 		operand := GetColExpr(makePlan2Type(&operandType), 0, 0)
 		for _, format := range []string{"%X", "%x", "%v"} {
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), "date_format", []*planpb.Expr{
+			expr := mustBindFunction(t, context.Background(), "date_format", []*planpb.Expr{
 				operand, makePlan2StringConstExprWithType(format),
 			})
-			require.NoError(t, err)
 			wantWidth := int32(10)
 			if format == "%v" {
 				wantWidth = 9
@@ -108,11 +106,10 @@ func TestBindDateFormatMetadata(t *testing.T) {
 		{format: "%T", width: 17},
 		{format: "%i", width: 3},
 	} {
-		literal, err = BindFuncExprImplByPlanExpr(context.Background(), "time_format", []*planpb.Expr{
+		literal = mustBindFunction(t, context.Background(), "time_format", []*planpb.Expr{
 			timeArg,
 			makePlan2StringConstExprWithType(test.format),
 		})
-		require.NoError(t, err)
 		require.Equal(t, test.width, literal.Typ.Width, test.format)
 	}
 }
@@ -120,13 +117,10 @@ func TestBindDateFormatMetadata(t *testing.T) {
 func TestBuildCTASDateFormatMetadataAndHeading(t *testing.T) {
 	ctx := newDateFormatCompilerContext(t)
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create table time02 as select date_format(col2, '%W %M %Y') from time01", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table time02 as select date_format(col2, '%W %M %Y') from time01")
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 	wantName := "date_format(col2, '%W %M %Y')"
 
 	var visible []*planpb.ColDef
@@ -180,13 +174,10 @@ func TestBuildCTASPreservesBinaryDateTimeFormatHeadings(t *testing.T) {
 func TestBuildCTASPreservesNestedDateFormatHeading(t *testing.T) {
 	ctx := newDateFormatCompilerContext(t)
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create table time02 as select concat(date_format(col2, '%M'), 'X'), concat(date_format(col2, '%m'), 'X') from time01", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table time02 as select concat(date_format(col2, '%M'), 'X'), concat(date_format(col2, '%m'), 'X') from time01")
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -259,8 +250,7 @@ func TestDateFormatHeadingTraversalHandlesUnsupportedExprNodes(t *testing.T) {
 
 func parseSelectHeadingExpr(t *testing.T, sql string) tree.Expr {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	selectStmt, ok := stmt.(*tree.Select)
 	require.True(t, ok)
 	selectClause, ok := selectStmt.Select.(*tree.SelectClause)
@@ -271,13 +261,10 @@ func parseSelectHeadingExpr(t *testing.T, sql string) tree.Expr {
 
 func TestBuildCTASLowercasesApostropheInQuotedAlias(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create table t as select 1 as `A'B`", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t as select 1 as `A'B`")
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -330,12 +317,10 @@ func newDateFormatCompilerContext(t testing.TB) *MockCompilerContext {
 
 func requireCTASColumnName(t *testing.T, ctx *MockCompilerContext, sql, want string) {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
 		if !col.Hidden {
@@ -382,12 +367,10 @@ func TestBuildCTASUsesSafeHeadingForMismatchedFullJoinUsing(t *testing.T) {
 func TestBuildCTASPreservesDateFormatHeadingThroughRollupWindowRewrite(t *testing.T) {
 	ctx := newDateFormatCompilerContext(t)
 	sql := "create table time02 as select date_format(col2, '%M'), date_format(col2, '%m'), row_number() over () from time01 group by col2 with rollup"
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
 		if !col.Hidden {
@@ -475,14 +458,12 @@ func TestCTASRepeatedPlanningPreservesSource(t *testing.T) {
 	} {
 		t.Run(tc.source, func(t *testing.T) {
 			ctx := newDateFormatCompilerContext(t)
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table time02 as select "+tc.source, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table time02 as select "+tc.source)
 			defer stmt.Free()
 			source := tree.String(stmt.(*tree.CreateTable).AsSource, dialect.MYSQL)
 			var first *Plan
 			for i := 0; i < 3; i++ {
-				got, err := BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, err)
+				got := mustBuildPlan(t, ctx, stmt)
 				require.Equal(t, tc.want, got.GetDdl().GetCreateTable().TableDef.Cols[0].Name)
 				require.Equal(t, source, tree.String(stmt.(*tree.CreateTable).AsSource, dialect.MYSQL))
 				if first == nil {
@@ -505,21 +486,18 @@ func TestCTASFailedPlanningAndSourceReplacement(t *testing.T) {
 	_, err = BuildPlan(ctx, stmt, false, nil)
 	require.Error(t, err)
 	require.Equal(t, original, tree.String(stmt.(*tree.CreateTable).AsSource, dialect.MYSQL))
-	replacement, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select time_format(time_col, '%H') from time01", 1)
-	require.NoError(t, err)
+	replacement := mustParseStmt(t, t.Context(), "select time_format(time_col, '%H') from time01")
 	defer replacement.Free()
 	ctas := stmt.(*tree.CreateTable)
 	oldSource := ctas.AsSource
 	ctas.AsSource = replacement.(*tree.Select)
 	defer func() { ctas.AsSource = oldSource }()
-	got, err := BuildPlan(ctx, ctas, false, nil)
-	require.NoError(t, err)
+	got := mustBuildPlan(t, ctx, ctas)
 	require.Equal(t, "time_format(time_col, '%H')", got.GetDdl().GetCreateTable().TableDef.Cols[0].Name)
 }
 
 func TestTreeCloneIsolatesMapsAndSampleColumns(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select sample(col2, 1 rows) from time01", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select sample(col2, 1 rows) from time01")
 	defer stmt.Free()
 	source := stmt.(*tree.Select)
 	source.RankOption = &tree.RankOption{Option: map[string]string{"mode": "original"}}

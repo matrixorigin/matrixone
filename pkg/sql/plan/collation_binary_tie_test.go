@@ -18,9 +18,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -78,8 +75,7 @@ func TestPatternBinaryCastCoercibilitySurvivesFolding(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	bindConstant := func(expr string) *Expr {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+expr, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "select "+expr)
 		defer stmt.Free()
 		ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 		bound, err := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil).BindExpr(ast, 0, false)
@@ -110,10 +106,8 @@ func TestPatternBinaryCastCoercibilitySurvivesFolding(t *testing.T) {
 		return bat
 	}
 	evalLike := func(args []*Expr, value string) bool {
-		bound, err := BindFuncExprImplByPlanExpr(t.Context(), "like", args)
-		require.NoError(t, err)
-		executor, err := colexec.NewExpressionExecutor(proc, bound)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, t.Context(), "like", args)
+		executor := mustNewExecutor(t, proc, bound)
 		defer executor.Free()
 		bat := newBatch(value)
 		defer bat.Clean(proc.Mp())
@@ -130,18 +124,15 @@ func TestPatternBinaryCastCoercibilitySurvivesFolding(t *testing.T) {
 	require.True(t, evalLike([]*Expr{newCol(), bindConstant("'a%'")}, "A"))
 	// The binary() operand must reach the executor unconverted: wrapping it in
 	// a VARCHAR cast would erase the byte-wise routing.
-	bound, err := BindFuncExprImplByPlanExpr(t.Context(), "like",
+	bound := mustBindFunction(t, t.Context(), "like",
 		[]*Expr{newCol(), bindConstant("binary 'a%'")})
-	require.NoError(t, err)
 	pattern := bound.GetF().Args[1]
 	require.Equal(t, "binary", pattern.GetF().Func.GetObjName())
 	require.Equal(t, uint32(types.CharsetBinary), pattern.Typ.Charset)
 	// FIND_IN_SET honors the same tie: the binary list stays byte-wise.
-	findInSet, err := BindFuncExprImplByPlanExpr(t.Context(), "find_in_set",
+	findInSet := mustBindFunction(t, t.Context(), "find_in_set",
 		[]*Expr{newCol(), bindConstant("binary 'A,b'")})
-	require.NoError(t, err)
-	executor, err := colexec.NewExpressionExecutor(proc, findInSet)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, findInSet)
 	defer executor.Free()
 	bat := newBatch("a")
 	defer bat.Clean(proc.Mp())

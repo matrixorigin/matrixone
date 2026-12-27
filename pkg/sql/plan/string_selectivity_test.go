@@ -99,17 +99,14 @@ func (c stringColumn) selectivity(t *testing.T, predicate string) float64 {
 		for _, literal := range strings.Split(literals, "..") {
 			args = append(args, makePlan2StringConstExprWithType(literal))
 		}
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), op, DeepCopyExprList(args))
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), op, DeepCopyExprList(args))
 		// Binding can wrap the arguments in casts, which a real plan folds.
 		copy(expr.GetF().Args, args)
 		exprs = append(exprs, expr)
 	}
 	expr := exprs[0]
 	for _, next := range exprs[1:] {
-		var err error
-		expr, err = BindFuncExprImplByPlanExpr(context.Background(), "and", []*planpb.Expr{expr, next})
-		require.NoError(t, err)
+		expr = mustBindFunction(t, context.Background(), "and", []*planpb.Expr{expr, next})
 	}
 	return estimateExprSelectivity(expr, builder, stats)
 }

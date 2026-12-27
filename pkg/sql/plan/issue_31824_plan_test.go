@@ -110,10 +110,8 @@ func TestUpdateRepeatedPhysicalTargetUniqueDedupPlan(t *testing.T) {
 		secondIndex.IndexTableName = tableDef.Indexes[1].IndexTableName
 		secondIndex.Parts = []string{"loc"}
 		tableDef.Indexes[1] = &secondIndex
-		logicPlan, err := runOneStmt(mock, t,
-			"UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
-				"SET a.dname = 'a', a.loc = 'a', b.dname = 'b', b.loc = 'b'")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
+			"SET a.dname = 'a', a.loc = 'a', b.dname = 'b', b.loc = 'b'")
 		query := logicPlan.GetQuery()
 		dedups := repeatedTargetDedupsByIndexTable(query)
 
@@ -142,10 +140,8 @@ func TestUpdateRepeatedPhysicalTargetUniqueDedupPlan(t *testing.T) {
 	t.Run("NULL assignment adds no independent alias check", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		tableDef := mock.ctxt.tables["dept"]
-		logicPlan, err := runOneStmt(mock, t,
-			"UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
-				"SET a.dname = NULL, b.dname = NULL")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
+			"SET a.dname = NULL, b.dname = NULL")
 		dedups := repeatedTargetDedupsByIndexTable(logicPlan.GetQuery())
 		require.Len(t, dedups[tableDef.Indexes[0].IndexTableName], 1)
 		require.Empty(t, dedups[tableDef.Indexes[1].IndexTableName])
@@ -154,10 +150,8 @@ func TestUpdateRepeatedPhysicalTargetUniqueDedupPlan(t *testing.T) {
 	t.Run("ordinary non unique index adds no check", func(t *testing.T) {
 		mock := newTestOptimizer(t)
 		tableDef := mock.ctxt.tables["dept"]
-		logicPlan, err := runOneStmt(mock, t,
-			"UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
-				"SET a.loc = 'a', b.loc = 'b'")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "UPDATE dept a JOIN dept b ON a.deptno = b.deptno "+
+			"SET a.loc = 'a', b.loc = 'b'")
 		dedups := repeatedTargetDedupsByIndexTable(logicPlan.GetQuery())
 		require.Empty(t, dedups[tableDef.Indexes[0].IndexTableName])
 		require.Empty(t, dedups[tableDef.Indexes[1].IndexTableName])
@@ -172,10 +166,8 @@ func TestUpdateIgnoreRepeatedPhysicalTargetKeepsAliasChecks(t *testing.T) {
 	secondIndex.IndexTableName = tableDef.Indexes[1].IndexTableName
 	secondIndex.Parts = []string{"loc"}
 	tableDef.Indexes[1] = &secondIndex
-	logicPlan, err := runOneStmt(mock, t,
-		"UPDATE IGNORE dept a JOIN dept b ON a.deptno = b.deptno "+
-			"SET a.dname = 'a', a.loc = 'a', b.dname = 'b', b.loc = 'b'")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "UPDATE IGNORE dept a JOIN dept b ON a.deptno = b.deptno "+
+		"SET a.dname = 'a', a.loc = 'a', b.dname = 'b', b.loc = 'b'")
 	query := logicPlan.GetQuery()
 	dedups := repeatedTargetDedupsByIndexTable(query)
 

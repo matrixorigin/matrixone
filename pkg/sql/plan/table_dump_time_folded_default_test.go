@@ -22,8 +22,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -32,11 +30,9 @@ func buildFoldedDefaultFixture(t *testing.T, table, ddl string) *plan.TableDef {
 	t.Helper()
 	compiler := newTestCompiler(t, false)
 	compiler.tables[table] = &plan.TableDef{Name: table}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), ddl)
 	defer stmt.Free()
-	built, err := BuildPlan(tableDumpBindContext{CompilerContext: compiler, ctx: compiler.GetContext(), increment: 4}, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, tableDumpBindContext{CompilerContext: compiler, ctx: compiler.GetContext(), increment: 4}, stmt)
 	return built.GetDdl().GetCreateTable().GetTableDef()
 }
 
@@ -100,8 +96,7 @@ func TestTableDumpTimeFoldedDefaultEra(t *testing.T) {
 	// The published intermediate-era metadata: the TIME-derived literal is
 	// NOT NULL while the DATE-derived literal stays nullable.
 	persistedArgs[0].Typ.NotNullable = true
-	_, err = AnalyzeTableDumpBindings(compiler, persisted, persisted)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, persisted, persisted)
 }
 
 // TestTableDumpTimeJSONEraDefault covers the post-JSON/pre-TIME window from
@@ -124,8 +119,7 @@ func TestTableDumpTimeJSONEraDefault(t *testing.T) {
 	require.True(t, jsonLit.Typ.NotNullable)
 	compiler := newTestCompiler(t, false)
 	compiler.tables[table] = &plan.TableDef{Name: table}
-	_, err := AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 
 	// The published intermediate-era fixture binds the same DDL under the
 	// dump-origin era: the conversion, its derived cast metadata and the
@@ -133,15 +127,13 @@ func TestTableDumpTimeJSONEraDefault(t *testing.T) {
 	// JSON-era semantics.
 	eraCompiler := newTestCompiler(t, false)
 	eraCompiler.tables[table] = &plan.TableDef{Name: table}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), ddl)
 	defer stmt.Free()
-	built, err := BuildPlan(tableDumpBindContext{
+	built := mustBuildPlan(t, tableDumpBindContext{
 		CompilerContext: eraCompiler,
 		ctx:             function.WithLegacyTimeNullability(eraCompiler.GetContext()),
 		increment:       4,
-	}, stmt, false, nil)
-	require.NoError(t, err)
+	}, stmt)
 	persisted := built.GetDdl().GetCreateTable().GetTableDef()
 	persistedArgs := defaultConcatArgs(t, persisted.Cols[1].Default.GetExpr())
 	persistedTime := findTimeStringFunction(persistedArgs[0])
@@ -149,8 +141,7 @@ func TestTableDumpTimeJSONEraDefault(t *testing.T) {
 	require.True(t, persistedTime.Typ.NotNullable)
 	require.True(t, persistedArgs[0].Typ.NotNullable)
 	require.NotNil(t, persistedArgs[1].GetLit(), "current JSON semantics fold the stored value")
-	_, err = AnalyzeTableDumpBindings(eraCompiler, persisted, persisted)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, eraCompiler, persisted, persisted)
 }
 
 // TestReviewFixturesFromFrozenBase replays the stored-default fixtures
@@ -195,8 +186,7 @@ func TestReviewFixturesFromFrozenBase(t *testing.T) {
 			compiler.tables[table] = &plan.TableDef{Name: table}
 
 			// DUMP export consumer: AnalyzeTableDumpBindings(ctx, def, def).
-			_, err = AnalyzeTableDumpBindings(compiler, fixture, fixture)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, fixture, fixture)
 
 			// LOAD consumer: the catalog target rebuilt by the current
 			// binder carries the historical stored default; the
@@ -207,8 +197,7 @@ func TestReviewFixturesFromFrozenBase(t *testing.T) {
 			target := proto.Clone(current).(*plan.TableDef)
 			target.Cols[1].Default.Expr = proto.Clone(stored).(*plan.Expr)
 			restored := proto.Clone(fixture).(*plan.TableDef)
-			_, err = AnalyzeTableDumpBindings(compiler, target, restored)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, target, restored)
 
 			// Current-shape control: the same DDL bound by the current
 			// binder still self-verifies.

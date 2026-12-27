@@ -20,8 +20,6 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -79,8 +77,7 @@ func fkChecks(enabled bool) func(string, bool, bool) (interface{}, error) {
 
 func parseDDLForTest(t *testing.T, sql string) tree.Statement {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	return stmt
 }
 
@@ -121,8 +118,7 @@ func TestBuildDropReferencedParentAllowedWhenForeignKeyChecksDisabled(t *testing
 
 	ctx := newTestCompiler(t, false)
 	ctx.ResolveVariableFunc = fkChecks(false)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	require.NotNil(t, p.GetDdl().GetDropTable())
 }
 

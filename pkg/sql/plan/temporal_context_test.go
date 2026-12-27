@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -42,8 +41,7 @@ func TestTemporalMathBinderUsesDirectDoubleCast(t *testing.T) {
 				if name == "round" || name == "truncate" {
 					args += ", 2"
 				}
-				p, err := runOneStmt(mock, t, fmt.Sprintf("select %s(%s) from nation", name, args))
-				require.NoError(t, err)
+				p := mustPlan(t, mock, fmt.Sprintf("select %s(%s) from nation", name, args))
 				q := p.GetQuery()
 				math := q.Nodes[q.Steps[0]].ProjectList[0].GetF()
 				require.NotNil(t, math)
@@ -121,14 +119,12 @@ func TestTemporalContextSQLExpressions(t *testing.T) {
 		{"abs(cast('2024-01-02' as date))", float64(20240102)},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
-			p, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.expr)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select "+tc.expr)
 			query := p.GetQuery()
 			expr := query.Nodes[query.Steps[0]].ProjectList[0]
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)

@@ -86,9 +86,7 @@ func TestRegularIndexMergePublicPlans(t *testing.T) {
 	for _, projection := range []string{"count(*)", "id"} {
 		t.Run(projection, func(t *testing.T) {
 			ctx := newIndexMergePlanContext(t)
-			p, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-				"select "+projection+" from index_hint_t where a=3 or b=10")
-			require.NoError(t, err)
+			p := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "select "+projection+" from index_hint_t where a=3 or b=10")
 			q := p.GetQuery()
 			require.ElementsMatch(t, []string{"idx_a", "idx_b"}, reachableIndexScanNames(q))
 			require.Len(t, indexMergePlanNodes(q, planpb.Node_UNION), 1, "主键并集必须去重")
@@ -175,8 +173,7 @@ func TestRegularIndexMergePublicControls(t *testing.T) {
 			if tc.change != nil {
 				tc.change(ctx)
 			}
-			p, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, tc.sql)
 			q := p.GetQuery()
 			require.Equal(t, tc.merge, len(indexMergePlanNodes(q, planpb.Node_UNION)) != 0)
 			if !tc.merge {
@@ -216,9 +213,7 @@ func TestRegularIndexMergeCompositeIdentity(t *testing.T) {
 			ctx.tables["cost_activity"].Indexes = nil
 			addCostActivityRegularIndex(t, ctx, "idx_amount", []string{"amount", catalog.CreateAlias(catalog.CPrimaryKeyColName)}, false)
 			addCostActivityRegularIndex(t, ctx, "idx_activity", []string{"activity_id", catalog.CreateAlias(catalog.CPrimaryKeyColName)}, false)
-			p, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-				"select "+projection+" from cost_activity where amount=10 or activity_id=7")
-			require.NoError(t, err)
+			p := mustPlan(t, &encodedIndexPlanTestOptimizer{ctx: ctx}, "select "+projection+" from cost_activity where amount=10 or activity_id=7")
 			require.ElementsMatch(t, []string{"idx_amount", "idx_activity"}, reachableIndexScanNames(p.GetQuery()))
 			unions := indexMergePlanNodes(p.GetQuery(), planpb.Node_UNION)
 			require.Len(t, unions, 1)
@@ -231,8 +226,7 @@ func TestRegularIndexMergeCompositeIdentity(t *testing.T) {
 func TestRegularIndexMergeBranchBudget(t *testing.T) {
 	ctx := newIndexMergePlanContext(t)
 	makeOR := func(a, b *planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{a, b})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), "or", []*planpb.Expr{a, b})
 		return expr
 	}
 	leaf := MakePlan2BoolConstExprWithType(true)
@@ -249,8 +243,7 @@ func TestRegularIndexMergeBranchBudget(t *testing.T) {
 	}
 	var arms []*planpb.Expr
 	require.False(t, regularIndexMergeArms(nil, &arms))
-	and, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{makeOR(leaf, leaf), makeOR(leaf, leaf)})
-	require.NoError(t, err)
+	and := mustBindFunction(t, ctx.GetContext(), "and", []*planpb.Expr{makeOR(leaf, leaf), makeOR(leaf, leaf)})
 	require.True(t, regularIndexMergeArms(and, &arms))
 	require.Len(t, arms, 1, "AND 不能展开为笛卡尔积")
 }
@@ -262,8 +255,7 @@ func TestRegularIndexOnlyAliasedSinglePartMapping(t *testing.T) {
 	tag := builder.genNewBindTag()
 	typ := table.Cols[2].Typ
 	bound := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 10}}}}
-	filter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, tag, 2), bound})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, tag, 2), bound})
 	index := &planpb.IndexDef{IndexName: "idx_b", IndexTableName: "idx_hint_b", Unique: true, Parts: []string{catalog.CreateAlias("b")}}
 	ctx.tables[index.IndexTableName].Cols[0].Typ = typ
 	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, TableDef: table, ObjRef: ctx.objects[table.Name],
@@ -339,13 +331,11 @@ func TestRegularIndexMergeConstructionFailure(t *testing.T) {
 	tag := builder.genNewBindTag()
 	eq := func(col, value int32) *planpb.Expr {
 		literal := &planpb.Expr{Typ: table.Cols[col].Typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: value}}}}
-		expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{GetColExpr(table.Cols[col].Typ, tag, col), literal})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{GetColExpr(table.Cols[col].Typ, tag, col), literal})
 		return expr
 	}
 	left, right := eq(1, 3), eq(2, 10)
-	predicate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*planpb.Expr{left, right})
-	require.NoError(t, err)
+	predicate := mustBindFunction(t, builder.GetContext(), "or", []*planpb.Expr{left, right})
 	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, TableDef: table, ObjRef: ctx.objects[table.Name],
 		BindingTags: []int32{tag}, FilterList: []*planpb.Expr{predicate}, Limit: MakePlan2Uint64ConstExprWithType(5)}
 	id := builder.appendNode(node, NewBindContext(builder, nil))
@@ -424,14 +414,12 @@ func TestRegularIndexMergeInvalidCost(t *testing.T) {
 	table := ctx.tables["index_hint_t"]
 	tag := builder.genNewBindTag()
 	makeEq := func(col int32, value int64) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{
+		expr := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{
 			GetColExpr(table.Cols[col].Typ, tag, col), MakePlan2Int64ConstExprWithType(value),
 		})
-		require.NoError(t, err)
 		return expr
 	}
-	expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*planpb.Expr{makeEq(1, 3), makeEq(2, 10)})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, builder.GetContext(), "or", []*planpb.Expr{makeEq(1, 3), makeEq(2, 10)})
 	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, TableDef: table, ObjRef: ctx.objects[table.Name], BindingTags: []int32{tag}, FilterList: []*planpb.Expr{expr}}
 	id := builder.appendNode(node, NewBindContext(builder, nil))
 	refs := map[[2]int32]int{{tag, 1}: 1, {tag, 2}: 1}

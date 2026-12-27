@@ -80,9 +80,7 @@ func TestQueryBuilderCarriesDivPrecisionIncrementIntoBinding(t *testing.T) {
 				increment:       test.increment,
 			}
 			builder := NewQueryBuilder(planpb.Query_SELECT, compiler, false, true)
-			expr, err := BindFuncExprImplByPlanExpr(
-				builder.GetContext(), "/", []*Expr{newColumn(0), newColumn(1)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, builder.GetContext(), "/", []*Expr{newColumn(0), newColumn(1)})
 			require.Equal(t, test.want, makeTypeByPlan2Expr(expr))
 		})
 	}
@@ -153,8 +151,7 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("increment_%d", tc.increment), func(t *testing.T) {
 			ctx := divPrecisionCompilerContext{CompilerContext: compiler, increment: tc.increment}
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 			table := built.GetDdl().GetCreateTable().GetTableDef()
 			require.NotNil(t, table)
 			encoded, err := proto.Marshal(table)
@@ -163,8 +160,7 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 			require.NoError(t, proto.Unmarshal(encoded, &restored))
 			require.Len(t, restored.Checks, 1)
 			original := proto.Clone(&restored).(*planpb.TableDef)
-			sensitive, err := AnalyzeTableDumpBindings(ctx, &restored, &restored)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, ctx, &restored, &restored)
 			require.True(t, sensitive)
 			require.True(t, proto.Equal(original, &restored), "DUMP analysis mutated a schema with a CHECK")
 			for _, expr := range []*planpb.Expr{restored.Cols[2].GeneratedCol.Expr, restored.Checks[0].Check} {
@@ -185,14 +181,12 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 			{"last", "a decimal(10,2), b decimal(10,2), q decimal(30,12) generated always as (a/b) stored", 0, 1},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				stmt, parseErr := mysql.ParseOne(t.Context(), "create table t("+tc.columns+")", 1)
-				require.NoError(t, parseErr)
+				stmt := mustParseStmt(t, t.Context(), "create table t("+tc.columns+")")
 				defer stmt.Free()
 				build := func(increment int64) *planpb.TableDef {
-					planned, buildErr := BuildPlan(divPrecisionCompilerContext{
+					planned := mustBuildPlan(t, divPrecisionCompilerContext{
 						CompilerContext: compiler, increment: increment,
-					}, stmt, false, nil)
-					require.NoError(t, buildErr)
+					}, stmt)
 					return planned.GetDdl().GetCreateTable().GetTableDef()
 				}
 				source := build(10)
@@ -212,8 +206,7 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 				sensitive, analyzeErr := AnalyzeTableDumpBindings(compiler, source, source)
 				require.NoError(t, analyzeErr)
 				require.True(t, sensitive)
-				_, analyzeErr = AnalyzeTableDumpBindings(compiler, target, source)
-				require.NoError(t, analyzeErr)
+				mustAnalyzeDumpBindings(t, compiler, target, source)
 			})
 		}
 	})
@@ -222,14 +215,12 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 		mixedDDL := "create table t(a decimal(10,2), b decimal(10,2), " +
 			"q decimal(30,12) default (a/b), " +
 			"r decimal(30,12) generated always as (a/b) stored)"
-		mixedStmt, parseErr := mysql.ParseOne(t.Context(), mixedDDL, 1)
-		require.NoError(t, parseErr)
+		mixedStmt := mustParseStmt(t, t.Context(), mixedDDL)
 		defer mixedStmt.Free()
 		at := func(increment int64) *planpb.TableDef {
-			p, buildErr := BuildPlan(divPrecisionCompilerContext{
+			p := mustBuildPlan(t, divPrecisionCompilerContext{
 				CompilerContext: compiler, increment: increment,
-			}, mixedStmt, false, nil)
-			require.NoError(t, buildErr)
+			}, mixedStmt)
 			return p.GetDdl().GetCreateTable().GetTableDef()
 		}
 		source := DeepCopyTableDef(at(4), true)
@@ -240,11 +231,9 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 		sensitive, analyzeErr := AnalyzeTableDumpBindings(compiler, source, source)
 		require.NoError(t, analyzeErr)
 		require.True(t, sensitive)
-		sensitive, analyzeErr = AnalyzeTableDumpBindings(compiler, target, source)
-		require.NoError(t, analyzeErr)
+		sensitive = mustAnalyzeDumpBindings(t, compiler, target, source)
 		require.True(t, sensitive)
-		sensitive, analyzeErr = AnalyzeTableDumpBindings(compiler, target, nil)
-		require.NoError(t, analyzeErr)
+		sensitive = mustAnalyzeDumpBindings(t, compiler, target, nil)
 		require.True(t, sensitive)
 		require.True(t, proto.Equal(originalSource, source), "DUMP analysis mutated the source schema")
 		require.True(t, proto.Equal(originalTarget, target), "DUMP analysis mutated the target schema")
@@ -260,21 +249,18 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 		t.Run("reversed mixed bindings", func(t *testing.T) {
 			reversed := DeepCopyTableDef(at(10), true)
 			reversed.Cols[2].Default = at(4).Cols[2].Default
-			_, analyzeErr := AnalyzeTableDumpBindings(compiler, at(0), reversed)
-			require.NoError(t, analyzeErr)
+			mustAnalyzeDumpBindings(t, compiler, at(0), reversed)
 		})
 	})
 	t.Run("nested and folded division", func(t *testing.T) {
-		stmt, parseErr := mysql.ParseOne(t.Context(),
+		stmt := mustParseStmt(t, t.Context(),
 			"create table t(a decimal(10,2), b decimal(10,2), "+
 				"q decimal(30,12) default ((a/b)/3), "+
-				"r decimal(30,12) default (cast(1 as decimal(10,2))/cast(3 as decimal(10,2))))", 1)
-		require.NoError(t, parseErr)
+				"r decimal(30,12) default (cast(1 as decimal(10,2))/cast(3 as decimal(10,2))))")
 		defer stmt.Free()
-		built, buildErr := BuildPlan(divPrecisionCompilerContext{
+		built := mustBuildPlan(t, divPrecisionCompilerContext{
 			CompilerContext: compiler, increment: 10,
-		}, stmt, false, nil)
-		require.NoError(t, buildErr)
+		}, stmt)
 		definition := built.GetDdl().GetCreateTable().GetTableDef()
 		nested := DeepCopyTableDef(definition, true)
 		nested.Cols[3].Default = nil
@@ -283,8 +269,7 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 		require.True(t, sensitive)
 		folded := DeepCopyTableDef(definition, true)
 		folded.Cols[2].Default = nil
-		sensitive, analyzeErr = AnalyzeTableDumpBindings(compiler, folded, folded)
-		require.NoError(t, analyzeErr)
+		sensitive = mustAnalyzeDumpBindings(t, compiler, folded, folded)
 		require.True(t, sensitive)
 	})
 	t.Run("parser mode profiles", func(t *testing.T) {
@@ -354,9 +339,7 @@ func BenchmarkAnalyzeTableDumpBindingsChecks(b *testing.B) {
 }
 
 func TestPreparedDivisionSpecializationUsesPrecisionIncrementContext(t *testing.T) {
-	prepared, err := runOneStmt(newTestOptimizer(t), t,
-		`prepare div_precision from 'select ? / 2 as q'`)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, `prepare div_precision from 'select ? / 2 as q'`)
 
 	ctx := function.WithDivPrecisionIncrement(context.Background(), 10)
 	bound, specialized, err := FillValuesOfParamsInPlanWithSpecialization(
@@ -517,11 +500,9 @@ func TestDivisionSQLBoundaries(t *testing.T) {
 			mock := NewMockCompilerContext(true, nil)
 			mock.GetProcessFunc = func() *process.Process { return proc }
 			ctx := divPrecisionCompilerContext{CompilerContext: mock, increment: test.increment}
-			statement, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
+			statement := mustParseStmt(t, t.Context(), test.sql)
 			defer statement.Free()
-			plan, err := BuildPlan(ctx, statement, false, nil)
-			require.NoError(t, err)
+			plan := mustBuildPlan(t, ctx, statement)
 			query := plan.GetQuery()
 			expr := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[0]
 			result, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, expr)

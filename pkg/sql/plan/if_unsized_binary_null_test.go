@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -152,8 +151,7 @@ func TestIfUnsizedBinaryNullBoundEval(t *testing.T) {
 
 		srcBat := newSrcBatch(t, eproc.Mp())
 		defer srcBat.Clean(eproc.Mp()) // released after the executor on every path
-		executor, err := colexec.NewExpressionExecutor(eproc, ifExpr)
-		require.NoError(t, err)
+		executor := mustNewExecutor(t, eproc, ifExpr)
 		defer executor.Free() // result aliases go before the caller-owned batch
 		res, err := executor.Eval(eproc, []*batch.Batch{srcBat}, nil)
 		require.NoError(t, err)

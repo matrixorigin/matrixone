@@ -62,8 +62,7 @@ func TestPartitionJSONBoundsUseRequestContext(t *testing.T) {
 				sql := "create table t (a int) partition by " + tc.method + " (a) (partition p0 " +
 					tc.clause + " (1), partition p1 " + tc.clause +
 					" (json_length(json_extract('" + document + "', '$.n'))))"
-				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), sql)
 				defer stmt.Free()
 				return BuildPlan(compiler, stmt, false, nil)
 			}
@@ -167,8 +166,7 @@ func TestConstructRangeExpression(t *testing.T) {
 func TestConstructRangeExpressionWithMaxValue(t *testing.T) {
 	ctx := context.Background()
 	sql := "create table t3 ( a int NOT NULL AUTO_INCREMENT, key_num int NOT NULL DEFAULT '0', hiredate date NOT NULL, PRIMARY KEY (a), KEY key_num (key_num) ) PARTITION BY RANGE COLUMNS(a) ( PARTITION p0 VALUES LESS THAN(10), PARTITION p1 VALUES LESS THAN(20), PARTITION p2 VALUES LESS THAN(30), PARTITION p3 VALUES LESS THAN(MAXVALUE) );"
-	ast, err := mysql.ParseOne(ctx, sql, 1)
-	require.NoError(t, err)
+	ast := mustParseStmt(t, ctx, sql)
 
 	option := ast.(*tree.CreateTable).PartitionOption
 	method := option.PartBy.PType.(*tree.RangeType)
@@ -203,8 +201,7 @@ func TestConstructRangeExpressionWithMaxValue(t *testing.T) {
 func TestConstructRangeExpressionWithMaxValueFirstPartition(t *testing.T) {
 	ctx := context.Background()
 	sql := "create table t4 ( a int NOT NULL ) PARTITION BY RANGE COLUMNS(a) ( PARTITION p0 VALUES LESS THAN(MAXVALUE) );"
-	ast, err := mysql.ParseOne(ctx, sql, 1)
-	require.NoError(t, err)
+	ast := mustParseStmt(t, ctx, sql)
 
 	option := ast.(*tree.CreateTable).PartitionOption
 	method := option.PartBy.PType.(*tree.RangeType)

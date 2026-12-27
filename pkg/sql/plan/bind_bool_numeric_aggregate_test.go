@@ -168,9 +168,7 @@ func TestBoolNumericAggregatePreparedMarkerKeepsAdapter(t *testing.T) {
 	mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY," + mysql.SQLModeEnableBoolSumAvg)
 	for _, aggregate := range []string{"sum", "avg"} {
 		t.Run(aggregate, func(t *testing.T) {
-			statement, err := runOneStmt(mock, t,
-				"prepare bool_aggregate from 'select "+aggregate+"(? like ''____'') from nation'")
-			require.NoError(t, err)
+			statement := mustPlan(t, mock, "prepare bool_aggregate from 'select "+aggregate+"(? like ''____'') from nation'")
 			prepared := statement.GetDcl().GetPrepare().Plan
 			arg := firstAggregate(t, prepared).GetF().Args[0]
 			require.Equal(t, types.T_int8, types.T(arg.Typ.Id))
@@ -191,9 +189,7 @@ func TestBoolStatisticalAggregatePreparedMarkerKeepsAdapter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
-			statement, err := runOneStmt(mock, t,
-				"prepare stat_aggregate from 'select "+name+"(? like ''____'') from nation'")
-			require.NoError(t, err)
+			statement := mustPlan(t, mock, "prepare stat_aggregate from 'select "+name+"(? like ''____'') from nation'")
 			prepared := statement.GetDcl().GetPrepare().Plan
 			require.Equal(t, []types.T{types.T_int8}, aggregateArgTypes(t, prepared))
 			snapshot := prepared.String()

@@ -291,8 +291,7 @@ func TestIssue33591LegacyStoredGeneratedCascadeBuildsRuntimeGuard(t *testing.T) 
 		t.Run(sql, func(t *testing.T) {
 			stmts, err := parsers.Parse(mock.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
-			p, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 			qry := p.GetQuery()
 			require.NotNil(t, qry)
 			foundGuard := false
@@ -316,10 +315,9 @@ func TestIssue33591RepeatedGeneratedChainAvoidsExponentialBlowup(t *testing.T) {
 	mock := newTestOptimizer(t)
 	intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
 	makeAdd := func(pos int32, name string) *plan.Expr {
-		e, err := BindFuncExprImplByPlanExpr(mock.CurrentContext().GetContext(), "+", []*plan.Expr{
+		e := mustBindFunction(t, mock.CurrentContext().GetContext(), "+", []*plan.Expr{
 			makeColPosExpr(pos, name), makeColPosExpr(pos, name),
 		})
-		require.NoError(t, err)
 		return e
 	}
 	pDef := &plan.TableDef{
@@ -380,8 +378,7 @@ func TestIssue33591RepeatedGeneratedChainAvoidsExponentialBlowup(t *testing.T) {
 	for _, sql := range []string{"DELETE FROM lin_p WHERE id = 1", "REPLACE INTO lin_p VALUES (1)"} {
 		stmts, err := parsers.Parse(mock.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		p, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 		totalExprs := 0
 		for _, node := range p.GetQuery().Nodes {
 			for _, e := range node.ProjectList {
@@ -427,8 +424,7 @@ func TestIssue33591LegacyDirectGeneratedSetNullNoOOB(t *testing.T) {
 	for _, sql := range []string{"DELETE FROM ld_p WHERE id = 1", "REPLACE INTO ld_p VALUES (1)"} {
 		stmts, err := parsers.Parse(mock.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		p, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 		q := p.GetQuery()
 		require.NotNil(t, q)
 		foundDirectGuard := false
@@ -628,8 +624,7 @@ func TestIssue33591LegacyCompositeGeneratedFkGuardedAtomically(t *testing.T) {
 	for _, sql := range []string{"DELETE FROM lg_p WHERE id = 1", "REPLACE INTO lg_p VALUES (1)"} {
 		stmts, err := parsers.Parse(mock.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		p, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 		q := p.GetQuery()
 		require.NotNil(t, q)
 		leafGuard := findAssertNode(q, "fk_leaf_mid")
@@ -694,8 +689,7 @@ func TestIssue33591LegacyCompositeGeneratedFkGuardedAtomically(t *testing.T) {
 	}
 	stmts, err := parsers.Parse(mock.CurrentContext().GetContext(), dialect.MYSQL, "REPLACE INTO lg_mp(id, u) VALUES (1, 1)", 1)
 	require.NoError(t, err)
-	p, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 	q := p.GetQuery()
 	require.NotNil(t, q)
 	mpGuard := findAssertNode(q, "fk_mp_mm")
@@ -868,8 +862,7 @@ func TestIssue33591ReplaceDiamondPreRemapPlanInvariants(t *testing.T) {
 
 	stmts, err := parsers.Parse(mock.CurrentContext().GetContext(), dialect.MYSQL, "REPLACE INTO rd_p(id) VALUES (1)", 1)
 	require.NoError(t, err)
-	p, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 	q := p.GetQuery()
 	require.NotNil(t, q)
 

@@ -185,9 +185,7 @@ func TestInsertIgnoreFilledNullDefaultKeepsUniqueArbitrationAndIndexWorks(t *tes
 	mock.ctxt.legacyObjectOwners[table.Name] = qualifiedName
 	mock.ctxt.id2name[tableID] = qualifiedName
 
-	p, err := runOneStmt(mock, t,
-		"insert ignore into constraint_test.uniq_null_default(id) values (1),(2)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "insert ignore into constraint_test.uniq_null_default(id) values (1),(2)")
 	q := p.GetQuery()
 	assertEverySinkStepHasConsumer(t, q)
 

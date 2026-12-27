@@ -20,9 +20,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 // #31731: a generated (unaliased) select heading derived from source text can
@@ -46,10 +43,8 @@ func TestBuildPlanGeneratedHeadingsAreLegalUTF8(t *testing.T) {
 	ctx := newTestCompiler(t, true)
 	headingsOf := func(sql string) []string {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
+		p := mustBuildPlan(t, ctx, stmt)
 		hs := p.GetQuery().GetHeadings()
 		require.NotEmpty(t, hs)
 		return hs
@@ -81,10 +76,8 @@ func TestBuildPlanRollupWindowGeneratedHeadingsAreLegalUTF8(t *testing.T) {
 	ctx := newTestCompiler(t, true)
 	headingsOf := func(sql string) []string {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
+		p := mustBuildPlan(t, ctx, stmt)
 		hs := p.GetQuery().GetHeadings()
 		require.NotEmpty(t, hs)
 		return hs

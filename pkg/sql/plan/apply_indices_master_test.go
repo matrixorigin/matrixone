@@ -56,11 +56,10 @@ func TestMasterIndexPaginationIsAppliedOnce(t *testing.T) {
 		Pkey:          &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
 	}
 	mp := mpool.MustNew(t.Name())
-	filter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "in", []*planpb.Expr{
+	filter := mustBindFunction(t, builder.GetContext(), "in", []*planpb.Expr{
 		GetColExpr(baseDef.Cols[1].Typ, baseTag, 1),
 		MakePlan2StringVecExprWithType(mp, "same", "other"),
 	})
-	require.NoError(t, err)
 
 	scanID := builder.appendNode(&planpb.Node{
 		NodeType:    planpb.Node_TABLE_SCAN,
@@ -131,11 +130,10 @@ func TestMasterIndexPublishesSortedPrefixPayload(t *testing.T) {
 	mp := mpool.MustNew(t.Name())
 	// Descending on purpose: the encoded order follows the values here, since every
 	// needle carries the same column-sequence prefix.
-	filter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "in", []*planpb.Expr{
+	filter := mustBindFunction(t, builder.GetContext(), "in", []*planpb.Expr{
 		GetColExpr(baseDef.Cols[1].Typ, baseTag, 1),
 		MakePlan2StringVecExprWithType(mp, "z", "m", "a"),
 	})
-	require.NoError(t, err)
 
 	scanID := builder.appendNode(&planpb.Node{
 		NodeType:    planpb.Node_TABLE_SCAN,

@@ -31,8 +31,7 @@ func TestXMLFunctionBinding(t *testing.T) {
 		`select updatexml('<a>x</a>', '/a', '<b/>')`,
 		`select extractvalue(null, '[')`, // Must remain runtime validation, not folded NULL.
 	} {
-		p, err := runOneStmt(newTestOptimizer(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlanSQL(t, sql)
 		name := "extractvalue"
 		if sql[7] == 'u' {
 			name = "updatexml"
@@ -52,8 +51,7 @@ func TestXMLFunctionBinding(t *testing.T) {
 	}
 	ctx := context.Background()
 	param := &Expr{Typ: planpb.Type{Id: int32(types.T_any)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "extractvalue", []*Expr{makePlan2StringConstExprWithType("<a>x</a>"), param})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "extractvalue", []*Expr{makePlan2StringConstExprWithType("<a>x</a>"), param})
 	require.NotNil(t, expr.GetF())
 	fn, ok := function.GetFunctionByIdWithoutError(expr.GetF().Func.Obj)
 	require.True(t, ok)
@@ -61,8 +59,7 @@ func TestXMLFunctionBinding(t *testing.T) {
 	// A marker remains execution-invariant through deterministic functions,
 	// even when their current binding must be probed for diagnostics.
 	textParam := &Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-	bits, err := BindFuncExprImplByPlanExpr(ctx, "bit_count", []*Expr{textParam})
-	require.NoError(t, err)
+	bits := mustBindFunction(t, ctx, "bit_count", []*Expr{textParam})
 	xpath, err := BindFuncExprImplByPlanExpr(ctx, "concat", []*Expr{
 		makePlan2StringConstExprWithType("/a["), bits, makePlan2StringConstExprWithType("]"),
 	})
@@ -72,7 +69,6 @@ func TestXMLFunctionBinding(t *testing.T) {
 		if name == "updatexml" {
 			args = append(args, makePlan2StringConstExprWithType("<b/>"))
 		}
-		_, err = BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err, name)
+		mustBindFunction(t, ctx, name, args)
 	}
 }

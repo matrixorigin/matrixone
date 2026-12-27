@@ -77,8 +77,7 @@ func TestNativeModeSelectKeepsDisplayLabelTruthPath(t *testing.T) {
 
 	// A bare WHERE predicate over the display label binds the base cast: the
 	// BOOL cast source is the display type, never the raw ENUM storage.
-	p, err = runOneStmt(mock, t, "select id from enum_order_t where e")
-	require.NoError(t, err)
+	p = mustPlan(t, mock, "select id from enum_order_t where e")
 	source, ok := firstFilterBoolCastSource(p)
 	require.True(t, ok)
 	require.NotEqual(t, int32(types.T_enum), source.Id,
@@ -86,16 +85,14 @@ func TestNativeModeSelectKeepsDisplayLabelTruthPath(t *testing.T) {
 
 	// CASE WHEN over the display label binds (the legacy string admission)
 	// instead of rejecting as though a raw ENUM condition had been offered.
-	p, err = runOneStmt(mock, t, "select case when e then 1 else 0 end from enum_order_t")
-	require.NoError(t, err)
+	p = mustPlan(t, mock, "select case when e then 1 else 0 end from enum_order_t")
 	require.NotNil(t, findPlanFunctionExpr(p, moEnumCastIndexToValueFun),
 		"the display wrapper survives on a native-mode statement")
 
 	// MySQL mode keeps the repaired contract on the same statements: the raw
 	// ENUM storage decides truth.
 	mysql := newMySQLSpecialOrderMock(t)
-	p, err = runOneStmt(mysql, t, "select id from enum_order_t where e")
-	require.NoError(t, err)
+	p = mustPlan(t, mysql, "select id from enum_order_t where e")
 	source, ok = firstFilterBoolCastSource(p)
 	require.True(t, ok)
 	require.Equal(t, int32(types.T_enum), source.Id,
@@ -191,12 +188,11 @@ func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
 	// A plain numeric expression never carries the contracts and stays
 	// consumable in both session modes.
 	numeric := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)
-	numericIf, err := BindFuncExprImplByPlanExpr(context.Background(), "if", []*plan.Expr{
+	numericIf := mustBindFunction(t, context.Background(), "if", []*plan.Expr{
 		numeric,
 		MakePlan2Int64ConstExprWithType(1),
 		MakePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), nativeProc, numericIf))
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), mysqlProc, numericIf))
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), nativeProc, nil))
@@ -217,12 +213,11 @@ func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
 	// stay consumable in BOTH session modes - a native refusal here would lock
 	// native sessions out of SET persisted definitions base already serves.
 	setStorage := GetColExpr(plan.Type{Id: int32(types.T_uint64), Enumvalues: "'a','b'"}, 0, 0)
-	setIf, err := BindFuncExprImplByPlanExpr(context.Background(), "if", []*plan.Expr{
+	setIf := mustBindFunction(t, context.Background(), "if", []*plan.Expr{
 		setStorage,
 		MakePlan2Int64ConstExprWithType(1),
 		MakePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), nativeProc, setIf),
 		"a native-mode session keeps consuming SET IF conditions")
 	require.NoError(t, RequireMySQLConditionalBooleanConsumption(context.Background(), mysqlProc, setIf))
@@ -249,9 +244,7 @@ func TestCrossModeConsumptionGateRequiresMySQLMode(t *testing.T) {
 // pre-fix this arm kept a flag-false sibling - and the arm without the ENUM
 // key keeps both slots inactive.
 func TestGroupingSetArmsActivateDisplayAndStorageJointly(t *testing.T) {
-	p, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-		"select e, if(e, 1, 0) as c from enum_empty_label_t group by grouping sets ((e), ())")
-	require.NoError(t, err)
+	p := mustPlan(t, newMySQLSpecialOrderMock(t), "select e, if(e, 1, 0) as c from enum_empty_label_t group by grouping sets ((e), ())")
 	joint, synthetic := false, false
 	for _, node := range p.GetQuery().GetNodes() {
 		if node.NodeType != plan.Node_AGG {

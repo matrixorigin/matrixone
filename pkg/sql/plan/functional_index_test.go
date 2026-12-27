@@ -31,9 +31,7 @@ func TestFunctionalIndexOwnershipAfterDropColumn(t *testing.T) {
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)
 	t.Cleanup(func() { rt.SetGlobalVariables(runtime.MOProtocolVersion, old) })
 	for _, order := range [][]string{{"tenant", "spare"}, {"spare", "tenant"}} {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table t(id int primary key,tenant int,name varchar(40),spare int,index ix(tenant,(lower(name)),spare,(upper(name)),(lower(name))),index iy((lower(name)),tenant))", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "create table t(id int primary key,tenant int,name varchar(40),spare int,index ix(tenant,(lower(name)),spare,(upper(name)),(lower(name))),index iy((lower(name)),tenant))")
 		p, err := BuildPlan(ctx, stmt, false, nil)
 		stmt.Free()
 		require.NoError(t, err)
@@ -68,8 +66,7 @@ func TestFunctionalIndexOwnershipAfterDropColumn(t *testing.T) {
 
 func TestFunctionalIndexLegacyVisibleColumn(t *testing.T) {
 	ctx := newTestCompiler(t, false)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table legacy(id int primary key,user_value int,index ordinary(user_value))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table legacy(id int primary key,user_value int,index ordinary(user_value))")
 	p, err := BuildPlan(ctx, stmt, false, nil)
 	stmt.Free()
 	require.NoError(t, err)
@@ -100,8 +97,7 @@ func TestFunctionalIndexLegacyVisibleColumn(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, ctx, stmt)
 		})
 	}
 	bad := DeepCopyTableDef(table, true)
@@ -114,9 +110,7 @@ func TestFunctionalIndexLegacyVisibleColumn(t *testing.T) {
 	old, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)
 	t.Cleanup(func() { rt.SetGlobalVariables(runtime.MOProtocolVersion, old) })
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table collision(name varchar(40),"+functionalColumnName("ix")+" int,index ix((lower(name))))", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "create table collision(name varchar(40),"+functionalColumnName("ix")+" int,index ix((lower(name))))")
 	defer stmt.Free()
 	_, err = BuildPlan(ctx, stmt, false, nil)
 	require.ErrorContains(t, err, "backing column already exists")
@@ -132,8 +126,7 @@ func TestFunctionalIndexSyntheticKeyLayout(t *testing.T) {
 		"create table t(a int,b int,primary key(a,b),index ix((a+1)),index iy(b,(a+2)))",
 		"create table t(a int,b int,index ix((a+1)),index iy(b,(a+2))) cluster by(a,b)",
 	} {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		p, err := BuildPlan(ctx, stmt, false, nil)
 		stmt.Free()
 		require.NoError(t, err)
@@ -156,8 +149,7 @@ func TestFunctionalIndexDDL(t *testing.T) {
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)
 	t.Cleanup(func() { rt.SetGlobalVariables(runtime.MOProtocolVersion, old) })
 	build := func(sql string) (*Plan, error) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(ctx, stmt, false, nil)
 	}
@@ -327,8 +319,7 @@ func TestFunctionalCompositeIndexDDL(t *testing.T) {
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion107)
 	t.Cleanup(func() { rt.SetGlobalVariables(runtime.MOProtocolVersion, old) })
 	build := func(sql string) (*Plan, error) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(ctx, stmt, false, nil)
 	}
@@ -380,11 +371,9 @@ func TestFunctionalIndexOriginStringQuotesLiterals(t *testing.T) {
 	t.Cleanup(func() { rt.SetGlobalVariables(runtime.MOProtocolVersion, old) })
 
 	build := func(sql string) *TableDef {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
-		plan, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		plan := mustBuildPlan(t, ctx, stmt)
 		return plan.GetDdl().GetCreateTable().TableDef
 	}
 

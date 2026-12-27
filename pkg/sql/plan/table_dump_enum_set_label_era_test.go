@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -42,11 +40,9 @@ func (c tableDumpEnumSetEraContext) GetContext() context.Context {
 
 func buildTableDumpLabelEraTableDef(t *testing.T, ctx CompilerContext, sql string) *planpb.TableDef {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, def)
 	return def
@@ -109,8 +105,7 @@ func TestTableDumpEnumSetLabelEraVerificationAndRecovery(t *testing.T) {
 	t.Run("unaffected definitions stay SQL-only", func(t *testing.T) {
 		plain := buildTableDumpLabelEraTableDef(t, compiler,
 			"create table t(v int, g int generated always as (v+1) stored, check (v is not null))")
-		sensitive, err := AnalyzeTableDumpBindings(compiler, plain, plain)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, plain, plain)
 		require.False(t, sensitive, "no era candidate applies without an ENUM/SET reference")
 		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, plain)
 		require.NoError(t, err)

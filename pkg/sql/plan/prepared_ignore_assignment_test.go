@@ -28,8 +28,7 @@ func TestPreparedIgnoreAssignmentKeepsRuntimeCast(t *testing.T) {
 	}
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			prepared, err := runOneStmt(newTestOptimizer(t), t, sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, sql)
 			casts := queryFunctionsNamed(resolveQueryPlan(prepared).GetQuery(), "cast_ignore")
 			require.NotEmpty(t, casts, "prepared IGNORE assignment must use cast_ignore")
 			foundDirectParam := false

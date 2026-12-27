@@ -55,8 +55,7 @@ func TestAsyncDatalinkUpdateFinalAssignments(t *testing.T) {
 			stmts, err := mysql.Parse(ctx.GetContext(), "update constraint_test.t_on_update_gen set "+tc.assignment, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			p, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmts[0])
 			checks := 0
 			for _, node := range p.GetQuery().Nodes {
 				for _, filter := range node.FilterList {

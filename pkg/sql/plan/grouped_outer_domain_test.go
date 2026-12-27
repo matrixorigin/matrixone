@@ -31,8 +31,7 @@ func groupedOuterDomainTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	keyType := plan.Type{Id: int32(types.T_int64)}
 	valType := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		e, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, b.GetContext(), name, args)
 		return e
 	}
 	groups := make([]*plan.Node, 0, 3)

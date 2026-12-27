@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/stretchr/testify/require"
@@ -105,13 +104,11 @@ func TestPreparedTemporalResultContracts(t *testing.T) {
 				if ctas {
 					sql = "create table temporal_result as " + sql
 				}
-				stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), sql)
 				defer stmt.Free()
 				var query *planpb.Query
 				if ctas {
-					prepared, err := runOneStmt(mock, t, "prepare temporal_result from '"+strings.ReplaceAll(sql, "'", "''")+"'")
-					require.NoError(t, err)
+					prepared := mustPlan(t, mock, "prepare temporal_result from '"+strings.ReplaceAll(sql, "'", "''")+"'")
 					original := prepared.GetDcl().GetPrepare().Plan
 					if strings.HasPrefix(tc.expression, "from_unixtime") {
 						originalExpr := findPlanFunctionExpr(&Plan{Plan: &planpb.Plan_Query{Query: original.GetDdl().Query}}, "from_unixtime")
@@ -134,8 +131,7 @@ func TestPreparedTemporalResultContracts(t *testing.T) {
 				}
 				expr := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[0]
 				assertTemporalResultType(t, expr.Typ, tc.result, tc.fsp)
-				executor, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, expr)
 				defer executor.Free()
 				result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, err)
@@ -181,8 +177,7 @@ func TestPreparedTemporalWriteConsumers(t *testing.T) {
 			table.Cols[0].Typ = planpb.Type{Id: int32(types.T_datetime), Width: 6, Scale: 6}
 			table.Cols[0].Default = nil
 			table.Name2ColIndex = map[string]int32{"n_nationkey": 0, rowID.Name: 1}
-			prepared, err := runOneStmt(mock, t, "prepare p from 'insert into nation(n_nationkey) select "+tc.expression+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, mock, "prepare p from 'insert into nation(n_nationkey) select "+tc.expression+"'")
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer params.Free(proc.Mp())
 			defer proc.SetPrepareParams(nil)
@@ -247,8 +242,7 @@ func TestPreparedCalendarSelectHistory(t *testing.T) {
 	ctx := &mock.ctxt
 	originalContext := ctx.GetContext()
 	defer ctx.SetContext(originalContext)
-	stmt, err := mysql.ParseOne(context.Background(), "select date_add(?, interval 1 day) as a, date_sub(?, interval 1 month) as b", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select date_add(?, interval 1 day) as a, date_sub(?, interval 1 month) as b")
 	defer stmt.Free()
 	var history *PreparedTemporalTypes
 	for _, tc := range []struct {
@@ -312,11 +306,9 @@ func TestPreparedTemporalMarkerReuse(t *testing.T) {
 			proc := mock.ctxt.GetProcess()
 			proc.GetSessionInfo().TimeZone = time.UTC
 			sql := "create table temporal_reuse as select " + expression + " as v"
-			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
-			prepared, err := runOneStmt(mock, t, "prepare temporal_reuse from '"+strings.ReplaceAll(sql, "'", "''")+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, mock, "prepare temporal_reuse from '"+strings.ReplaceAll(sql, "'", "''")+"'")
 			original := prepared.GetDcl().GetPrepare().Plan
 			before, err := original.Marshal()
 			require.NoError(t, err)
@@ -336,8 +328,7 @@ func TestPreparedTemporalMarkerReuse(t *testing.T) {
 					if strings.HasPrefix(expression, "timestamp") {
 						require.Equal(t, function.EncodeOverloadID(function.TIMESTAMP, 9), expr.GetF().Func.Obj)
 					}
-					executor, err := colexec.NewExpressionExecutor(proc, expr)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, expr)
 					defer executor.Free()
 					result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					require.NoError(t, err)
@@ -385,11 +376,9 @@ func TestPreparedCalendarUnitWithCountMarker(t *testing.T) {
 		t.Run(tc.expression, func(t *testing.T) {
 			mock := newTestOptimizer(t)
 			sql := "create table temporal_count as select " + tc.expression + " as v"
-			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
-			prepared, err := runOneStmt(mock, t, "prepare temporal_count from '"+sql+"'")
-			require.NoError(t, err)
+			prepared := mustPlan(t, mock, "prepare temporal_count from '"+sql+"'")
 			date := ParamValue{Value: "2024-01-31 12:34:56.123456", SourceType: types.T_varchar.ToType(), HasSourceType: true}
 			sourceDates := []ParamValue{date}
 			if strings.HasPrefix(tc.expression, "date_") {
@@ -409,8 +398,7 @@ func TestPreparedCalendarUnitWithCountMarker(t *testing.T) {
 					expr := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[0]
 					assertTemporalResultType(t, expr.Typ, tc.oid, tc.fsp)
 					func() {
-						executor, err := colexec.NewExpressionExecutor(mock.ctxt.GetProcess(), expr)
-						require.NoError(t, err)
+						executor := mustNewExecutor(t, mock.ctxt.GetProcess(), expr)
 						defer executor.Free()
 						result, err := executor.Eval(mock.ctxt.GetProcess(), []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 						require.NoError(t, err)
@@ -445,8 +433,7 @@ func TestPreparedCalendarNullCountDoesNotReport(t *testing.T) {
 				}
 			}
 			proc := mock.ctxt.GetProcess()
-			stmt, err := mysql.ParseOne(context.Background(), "select date_add(?, interval ? "+unit+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select date_add(?, interval ? "+unit+")")
 			defer stmt.Free()
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer params.Free(proc.Mp())

@@ -218,12 +218,10 @@ func TestJsonTypeOverloadCompatibility(t *testing.T) {
 	require.Equal(t, int32(456), int32(JSON_TYPE))
 	require.Equal(t, int32(456), functionIdRegister["json_type"])
 	for _, typ := range []types.T{types.T_json, types.T_varchar, types.T_any} {
-		bound, err := GetFunctionByName(t.Context(), "json_type", []types.Type{typ.ToType()})
-		require.NoError(t, err)
+		bound := mustResolveFunction(t, t.Context(), "json_type", []types.Type{typ.ToType()})
 		require.Equal(t, EncodeOverloadID(JSON_TYPE, 1), bound.GetEncodedOverloadID())
 		require.Equal(t, types.T_varchar, bound.GetReturnType().Oid)
-		replayed, err := GetFunctionByName(WithV42TableDumpBinding(t.Context()), "json_type", []types.Type{typ.ToType()})
-		require.NoError(t, err)
+		replayed := mustResolveFunction(t, WithV42TableDumpBinding(t.Context()), "json_type", []types.Type{typ.ToType()})
 		require.Equal(t, EncodeOverloadID(JSON_TYPE, 0), replayed.GetEncodedOverloadID())
 	}
 
