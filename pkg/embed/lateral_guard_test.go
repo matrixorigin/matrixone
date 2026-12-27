@@ -208,6 +208,13 @@ func TestLateralGuardMySQL(t *testing.T) {
 			require.Equal(t, []string{"7"}, got)
 		})
 
+		t.Run("procedure_if_merge_insert_cols_returning_udf", func(t *testing.T) {
+			exec("create procedure r8_guard() 'begin if 0 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); end if; select 7; end'")
+			got, err := query(t, "call r8_guard()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
 		t.Run("like_0900_prepared_param", func(t *testing.T) {
 			exec("prepare lat_like from 'select q.id, x.m1 from qc q join lateral (select q.v like ? m1) x on true where q.id = 1'")
 			defer exec("deallocate prepare lat_like")

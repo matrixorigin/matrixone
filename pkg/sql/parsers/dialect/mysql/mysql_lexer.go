@@ -550,8 +550,8 @@ func (l *Lexer) advanceLateralContext(typ int) {
 			if l.lastToken != OR && !l.nextTokenIs('(') {
 				l.lateralAllowReturning = true
 			}
-		case MERGE:
-			if (l.lastToken == 0 || l.lastToken == ';' || l.lastToken == ')') && l.nextTokenIs(INTO) {
+		case INTO:
+			if l.lastToken == MERGE && !l.nextTokenIs(OUTFILE) {
 				l.lateralAllowReturning = true
 			}
 		}

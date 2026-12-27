@@ -89,12 +89,15 @@ func TestLateralContextExpressions(t *testing.T) {
 		"insert into r select p.k from p join q on p.v::binary = q.v::binary returning left('abc', 1), lateral(values(k))",
 		"insert into r select p.k from p join q on p.v::binary = q.v::binary returning right('abc', 1), lateral(values(k))",
 		"insert into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
+		"insert r(k) select p.k from p join q on p.k = q.k returning 1, lateral(values(k))",
 		"replace into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"update t set k = 1 from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"update t set k = 1 returning 1, lateral((select 7))",
 		"merge into t using s on t.k = s.k when matched then delete returning 1, lateral((select 7))",
 		"merge into t using s on t.k = s.k when matched then delete returning left('abc', 1), lateral((select 7))",
+		"merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7))",
 		"with c as (select 1 as k) merge into t using s on t.k = s.k when matched then delete returning left('abc', 1), lateral((select 7))",
+		"with c as (select 1 as k) merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning left('abc', 1), lateral((select 7))",
 		"with c as (select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x) delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 	} {
 		t.Run(sql, func(t *testing.T) {
@@ -121,6 +124,17 @@ func TestLateralContextExpressions(t *testing.T) {
 		call, ok := ext.Exprs[1].(*tree.FuncExpr)
 		require.True(t, ok)
 		require.Equal(t, "lateral", call.FuncName.Compare())
+	})
+
+	t.Run("select_from_merge_into_outfile", func(t *testing.T) {
+		const sql = "select * from merge into outfile '/tmp/lateral_merge_outfile'"
+		stmt, err := ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err, sql)
+		defer stmt.Free()
+		sel, ok := stmt.(*tree.Select)
+		require.True(t, ok)
+		require.NotNil(t, sel.Ep)
+		require.True(t, sel.Ep.Outfile)
 	})
 
 	t.Run("multi_statement_reset", func(t *testing.T) {
@@ -247,6 +261,8 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 		"select replace(p.s, 'a', 'b'), x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
 		"select insert(p.s, 1, 1, 'b'), x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
 		"select merge into @v from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
+		"select merge into @v from p {timestamp = 1 + returning}, lateral (select 7 as z) x",
+		"select (1) merge into @v from p {timestamp = 1 + returning}, lateral (select 7 as z) x",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := ParseOne(t.Context(), sql, 1)
@@ -509,5 +525,119 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 		insFn, ok := ins.Returning[1].Expr.(*tree.FuncExpr)
 		require.True(t, ok)
 		require.Equal(t, "lateral", insFn.FuncName.Compare())
+	})
+
+	t.Run("compound_stmt_merge_insert_cols_returning_udf", func(t *testing.T) {
+		var checkMergeReturningFunc func(t *testing.T, stmts []tree.Statement) int
+		checkMergeReturningFunc = func(t *testing.T, stmts []tree.Statement) int {
+			t.Helper()
+			found := 0
+			for _, st := range stmts {
+				switch node := st.(type) {
+				case *tree.Merge:
+					require.Len(t, node.Returning, 2)
+					fn, ok := node.Returning[1].Expr.(*tree.FuncExpr)
+					require.True(t, ok, "expected FuncExpr in MERGE RETURNING[1], got %T", node.Returning[1].Expr)
+					require.Equal(t, "lateral", fn.FuncName.Compare())
+					found++
+				case *tree.IfStmt:
+					found += checkMergeReturningFunc(t, node.Body)
+					for _, elif := range node.Elifs {
+						found += checkMergeReturningFunc(t, elif.Body)
+					}
+					found += checkMergeReturningFunc(t, node.Else)
+				case *tree.WhileStmt:
+					found += checkMergeReturningFunc(t, node.Body)
+				case *tree.LoopStmt:
+					found += checkMergeReturningFunc(t, node.Body)
+				case *tree.RepeatStmt:
+					found += checkMergeReturningFunc(t, node.Body)
+				case *tree.CaseStmt:
+					for _, w := range node.Whens {
+						found += checkMergeReturningFunc(t, w.Body)
+					}
+					found += checkMergeReturningFunc(t, node.Else)
+				case *tree.CompoundStmt:
+					found += checkMergeReturningFunc(t, node.Stmts)
+				}
+			}
+			return found
+		}
+
+		for _, tc := range []struct {
+			name      string
+			sql       string
+			wantMerge int
+		}{
+			{
+				name:      "spbegin",
+				sql:       "begin merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); end",
+				wantMerge: 1,
+			},
+			{
+				name:      "if_then_and_trailing_select",
+				sql:       "begin if 0 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); end if; select 7; end",
+				wantMerge: 1,
+			},
+			{
+				name:      "elseif_and_else_left_and_values",
+				sql:       "begin if 0 then select 1; elseif 0 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning left('abc', 1), lateral((select 7)); else merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral(values(k)); end if; end",
+				wantMerge: 2,
+			},
+			{
+				name:      "while_do",
+				sql:       "begin while 0 do merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral(values(k)); end while; end",
+				wantMerge: 1,
+			},
+			{
+				name:      "loop_and_labeled_loop",
+				sql:       "begin loop merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); end loop; lbl: loop merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning left('abc', 1), lateral((select 7)); end loop lbl; end",
+				wantMerge: 2,
+			},
+			{
+				name:      "repeat",
+				sql:       "begin repeat merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); until 1 end repeat; end",
+				wantMerge: 1,
+			},
+			{
+				name:      "case_when_and_else",
+				sql:       "begin case 1 when 1 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); else merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning left('abc', 1), lateral((select 7)); end case; end",
+				wantMerge: 2,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), tc.sql, 1)
+				require.NoError(t, err, tc.sql)
+				defer stmt.Free()
+				cs, ok := stmt.(*tree.CompoundStmt)
+				require.True(t, ok, "expected *tree.CompoundStmt, got %T", stmt)
+				require.Equal(t, tc.wantMerge, checkMergeReturningFunc(t, cs.Stmts))
+				s := tree.String(stmt, dialect.MYSQL)
+				again, err := ParseOne(t.Context(), s, 1)
+				require.NoError(t, err, s)
+				defer again.Free()
+				require.Equal(t, s, tree.String(again, dialect.MYSQL))
+			})
+		}
+
+		t.Run("compound_merge_then_select_into_var_lateral", func(t *testing.T) {
+			const sql = "begin merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); select (1) merge into @v from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end"
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err, sql)
+			defer stmt.Free()
+			cs, ok := stmt.(*tree.CompoundStmt)
+			require.True(t, ok)
+			require.GreaterOrEqual(t, len(cs.Stmts), 2)
+			require.Equal(t, 1, checkMergeReturningFunc(t, cs.Stmts[:1]))
+			sc := cs.Stmts[1].(*tree.Select).Select.(*tree.SelectClause)
+			hasLat := false
+			for _, tbl := range sc.From.Tables {
+				if tableExprHasLateral(tbl) {
+					hasLat = true
+					break
+				}
+			}
+			require.True(t, hasLat, "expected Lateral derived table after MERGE in compound block")
+		})
 	})
 }
