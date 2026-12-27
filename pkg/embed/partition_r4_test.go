@@ -17,6 +17,7 @@ package embed
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -58,6 +59,35 @@ func TestPartitionDDLR7Wire(t *testing.T) {
 		"mergeobjects_guard",
 		"sub_col_extrema",
 	)
+}
+
+// Only the reader's persisted object metadata may lag behind TN flush.
+// Once it is visible, SQL errors and the first pair of extrema are final.
+func checkFlushedPartitionExtrema(
+	t testing.TB, ctx context.Context,
+	persisted func(context.Context) (bool, error),
+	read func(context.Context) (sql.NullString, sql.NullString, error),
+	wantMin, wantMax sql.NullString,
+) {
+	t.Helper()
+	visible, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	for {
+		ready, err := persisted(visible)
+		require.NoError(t, err)
+		if ready {
+			break
+		}
+		select {
+		case <-visible.Done():
+			t.Fatalf("waiting for flushed partition objects: %v", visible.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	minValue, maxValue, err := read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, wantMin, minValue)
+	require.Equal(t, wantMax, maxValue)
 }
 
 func runPartitionWireCases(t *testing.T, scenarios ...string) {
@@ -441,37 +471,75 @@ func runPartitionWireCases(t *testing.T, scenarios ...string) {
 					exec(a, "rollback")
 					// Populate across partitions, flush every physical partition, and verify min/max.
 					exec(a, "create table dst(id int primary key)", "insert into t values(1,30),(2,10),(11,50),(12,20)")
-					var partIDs []uint64
+					partCount := 1
+					if scenario == "col_extrema_p2" {
+						partCount = 2
+					}
+					type child struct {
+						id   uint64
+						name string
+					}
+					parts := make([]child, 0, partCount)
 					func() {
-						rs, err := a.QueryContext(ctx, `select p.partition_id from mo_catalog.mo_partition_tables p
-							join mo_catalog.mo_tables t on t.rel_id=p.primary_table_id
-							where t.account_id=0 and t.reldatabase=database() and t.relname='t' order by p.partition_id`)
+						rs, err := a.QueryContext(ctx, `select p.partition_name, p.partition_id, p.partition_table_name
+							from mo_catalog.mo_partition_tables p join mo_catalog.mo_tables t on t.rel_id=p.primary_table_id
+							where t.account_id=0 and t.reldatabase=database() and t.relname='t' order by p.partition_name`)
 						require.NoError(t, err)
 						defer rs.Close()
 						for rs.Next() {
-							var pid uint64
-							require.NoError(t, rs.Scan(&pid))
-							partIDs = append(partIDs, pid)
+							var part string
+							var physical child
+							require.NoError(t, rs.Scan(&part, &physical.id, &physical.name))
+							require.Equal(t, fmt.Sprintf("p%d", len(parts)), part)
+							require.NotEmpty(t, physical.name)
+							require.NotZero(t, physical.id)
+							parts = append(parts, physical)
 						}
 						require.NoError(t, rs.Err())
 					}()
-					require.NotEmpty(t, partIDs)
-					for _, pid := range partIDs {
+					require.Len(t, parts, partCount)
+					if partCount == 2 {
+						require.NotEqual(t, parts[0].id, parts[1].id)
+						require.NotEqual(t, parts[0].name, parts[1].name)
+					}
+					for _, p := range parts {
 						var resp string
-						require.NoError(t, a.QueryRowContext(ctx, fmt.Sprintf("select mo_ctl('dn','flush','%d')", pid)).Scan(&resp))
+						require.NoError(t, a.QueryRowContext(ctx, fmt.Sprintf("select mo_ctl('dn','flush','%d')", p.id)).Scan(&resp))
+						var flush struct {
+							Method string `json:"method"`
+							Result []struct {
+								ReturnStr string `json:"returnStr"`
+							} `json:"result"`
+						}
+						require.NoError(t, json.Unmarshal([]byte(resp), &flush), "flush %s: %s", p.name, resp)
+						require.Equal(t, "Flush", flush.Method, resp)
+						require.NotEmpty(t, flush.Result, resp)
+						for _, result := range flush.Result {
+							require.Equal(t, "OK", result.ReturnStr, resp)
+						}
 					}
 					wantMin := sql.NullString{String: "10", Valid: true}
 					wantMax := sql.NullString{String: "50", Valid: true}
-					// TN flush can finish before the reader CN sees the persisted
-					// objects in its logtail. Only this first autocommit read polls.
-					visible, stop := context.WithTimeout(ctx, 5*time.Second)
-					defer stop()
-					require.EventuallyWithT(t, func(check *assert.CollectT) {
-						minValue, maxValue, err := readExtrema(visible, b, "t", "a")
-						require.NoError(check, err)
-						assert.Equal(check, wantMin, minValue)
-						assert.Equal(check, wantMax, maxValue)
-					}, 5*time.Second, 50*time.Millisecond)
+					// One column per child counts each persisted object exactly once.
+					// A normal COUNT(*) would include rows that are still in memory.
+					persisted := func(ctx context.Context) (bool, error) {
+						ready := true
+						for _, p := range parts {
+							q := "select coalesce(sum(rows_cnt),0) from metadata_scan(" + sqlquote.String(name+"."+p.name) + ",'id') m"
+							var n int
+							if err := b.QueryRowContext(ctx, q).Scan(&n); err != nil {
+								return false, err
+							}
+							want := 4 / partCount
+							require.GreaterOrEqual(t, n, 0, p.name)
+							require.LessOrEqual(t, n, want, p.name)
+							ready = ready && n == want
+						}
+						return ready, nil
+					}
+					checkFlushedPartitionExtrema(t, ctx, persisted, func(ctx context.Context) (sql.NullString, sql.NullString, error) {
+						return readExtrema(ctx, b, "t", "a")
+					}, wantMin, wantMax)
 					exec(a, "begin", "alter table t comment='populated'")
 					extrema(a, "t", "a", wantMin, wantMax)
 					exec(a, "alter table t rename to t2")

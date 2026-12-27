@@ -83,8 +83,12 @@ index that already contains incorrect keys needs rebuilding from base rows.
 A single-column Unicode UNIQUE can store raw VARCHAR or VARBINARY weights.
 The recorded key encoding and the hidden key column travel together on
 partition replay. The column collation alone cannot distinguish a legacy raw
-key from a weighted key. COPY identifies a surviving key by its backing table
-and source column, even when the index has been renamed.
+key from a weighted key. During ALTER COPY the new parent chooses its encoding
+from the target column declaration. A surviving legacy Unicode key is identified
+by its backing table and source column, even after an index rename. The index
+order alone conveys no encoding decision. A collation change requires
+rebuilding the key and checking for duplicates before publishing the parent.
+Each physical child then uses the completed parent's encoding.
 
 ## Reading a subset
 

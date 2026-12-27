@@ -1162,7 +1162,7 @@ func buildCreateTable(
 				return nil, err
 			}
 			if isPartitionedTableDef(tableDef) {
-				if err := orderPartitionCreateIndexes(ctx.GetContext(), p.GetDdl().GetCreateTable(), tableDef.Indexes, false); err != nil {
+				if err := orderPartitionCreateIndexes(ctx.GetContext(), stmtLike, p.GetDdl().GetCreateTable(), tableDef.Indexes, false); err != nil {
 					return nil, err
 				}
 			}
@@ -1239,7 +1239,7 @@ func buildCreateTable(
 	// compile allocates the corresponding SchemaExtra.IndexTables IDs.
 	if replay, ok := ctx.(interface{ PartitionIndexOrder() []*plan.IndexDef }); ok {
 		if order := replay.PartitionIndexOrder(); order != nil {
-			if err = orderPartitionCreateIndexes(ctx.GetContext(), createTable, order, stmt.PartitionOption == nil); err != nil {
+			if err = orderPartitionCreateIndexes(ctx.GetContext(), stmt, createTable, order, stmt.PartitionOption == nil); err != nil {
 				return nil, err
 			}
 		}
@@ -2470,7 +2470,7 @@ func inheritPartitionUniqueEncoding(ctx context.Context, source, fresh *plan.Ind
 // orderPartitionCreateIndexes reorders the freshly built definitions and their
 // backing tables together. Index names survive physical recreation, whereas
 // randomly generated backing table names only identify members of this CREATE.
-func orderPartitionCreateIndexes(ctx context.Context, create *plan.CreateTable, source []*plan.IndexDef, physical bool) error {
+func orderPartitionCreateIndexes(ctx context.Context, stmt *tree.CreateTable, create *plan.CreateTable, source []*plan.IndexDef, physical bool) error {
 	indexes := create.TableDef.Indexes
 	if len(indexes) != len(source) || len(indexes) != len(create.IndexTables) {
 		return moerr.NewInternalErrorf(ctx, "partition index count mismatch on %q", create.TableDef.Name)
@@ -2485,6 +2485,7 @@ func orderPartitionCreateIndexes(ctx context.Context, create *plan.CreateTable, 
 	ordered := make([]*plan.IndexDef, 0, len(indexes))
 	tables := make([]*plan.TableDef, 0, len(indexes))
 	parent := &plan.TableDef{Indexes: source}
+	collations, _ := createColumnCollations(stmt)
 	for _, logical := range source {
 		if logical == nil {
 			return moerr.NewInternalErrorf(ctx, "invalid logical partition index on %q", create.TableDef.Name)
@@ -2497,8 +2498,13 @@ func orderPartitionCreateIndexes(ctx context.Context, create *plan.CreateTable, 
 			!match.TableExist || backing[match.IndexTableName] == nil {
 			return moerr.NewInternalErrorf(ctx, "missing or incompatible partition index %q (role %q) on %q", logical.IndexName, logical.IndexAlgoTableType, create.TableDef.Name)
 		}
-		if err := inheritPartitionUniqueEncoding(ctx, logical, match, create.TableDef, backing[match.IndexTableName]); err != nil {
-			return err
+		// Only an explicit Unicode CI declaration can have both a legacy
+		// raw key and a weighted key. Other declarations keep the fresh
+		// encoding and must still pass the physical compatibility check.
+		if len(match.Parts) == 1 && collations[match.Parts[0]] == "utf8mb4_unicode_ci" {
+			if err := inheritPartitionUniqueEncoding(ctx, logical, match, create.TableDef, backing[match.IndexTableName]); err != nil {
+				return err
+			}
 		}
 		match.IndexName = logical.IndexName
 		if physical {

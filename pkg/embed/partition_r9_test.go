@@ -26,7 +26,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPartitionDDLR9Wire(t *testing.T) {
+type partitionIndexWireRunner func(string, func(*testing.T, renameIndexSession, renameIndexSession))
+
+func runPartitionIndexWire(t *testing.T, prefix string, cases func(partitionIndexWireRunner)) {
+	t.Helper()
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -46,7 +49,7 @@ func TestPartitionDDLR9Wire(t *testing.T) {
 				require.NoError(t, err)
 				defer b.Close()
 				writer, reader := renameIndexSession{ctx, a}, renameIndexSession{ctx, b}
-				database := "partition_r9_" + name
+				database := prefix + name
 				writer.exec(t, "CREATE DATABASE "+database)
 				t.Cleanup(func() {
 					clean, stop := context.WithTimeout(context.Background(), 30*time.Second)
@@ -60,7 +63,12 @@ func TestPartitionDDLR9Wire(t *testing.T) {
 				test(t, writer, reader)
 			})
 		}
+		cases(run)
+	})
+}
 
+func TestPartitionDDLR9Wire(t *testing.T) {
+	runPartitionIndexWire(t, "partition_r9_", func(run partitionIndexWireRunner) {
 		for _, change := range []string{"add", "inline_add", "truncate_partition", "truncate_table", "copy", "redefine"} {
 			run("unicode_"+change, func(t *testing.T, writer, reader renameIndexSession) {
 				checkPartitionUnicodeReplay(t, writer, reader, change)

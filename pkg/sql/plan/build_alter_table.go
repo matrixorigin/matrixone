@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -93,6 +94,7 @@ func skipUniqueIdxDedup(old, new *TableDef, sourceColumns map[string]selectExpr,
 				continue
 			}
 			if oldidx.IndexName == idx.IndexName &&
+				oldidx.IndexTableName == idx.IndexTableName &&
 				slices.Equal(idx.Parts, oldidx.Parts) &&
 				oldidx.IndexAlgo == idx.IndexAlgo &&
 				oldidx.IndexAlgoParams == idx.IndexAlgoParams &&
@@ -494,6 +496,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 	var autoIncrement *tree.TableOptionAutoIncrement
 	columnCollations, tableDefault := declaredColumnCollations(ctx, tableDef)
+	sourceCollations := maps.Clone(columnCollations)
 	if columnCollations == nil {
 		columnCollations = make(map[string]string)
 	}
@@ -679,6 +682,21 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 	}
 
 	opt.SkipIndexesCopy = cloneIndexes
+	// At this point COPY still carries the old index marker. The replacement
+	// CREATE chooses the encoding from its final declaration. General CI and
+	// Unicode CI share a type selector, so type equality alone cannot prove
+	// that the old keys are safe to clone or the new keys are unique.
+	for _, idx := range copyTableDef.Indexes {
+		if !idx.Unique || len(idx.Parts) != 1 {
+			continue
+		}
+		part := idx.Parts[0]
+		if sourceCollations[part] != columnCollations[part] ||
+			(IsUnicodeCIIndex(idx) && columnCollations[part] != "utf8mb4_unicode_ci") {
+			delete(opt.SkipUniqueIdxDedup, idx.IndexName)
+			delete(opt.SkipIndexesCopy, idx.IndexName)
+		}
+	}
 
 	alterTablePlan.Options = opt
 	logutil.Info("alter copy option",
