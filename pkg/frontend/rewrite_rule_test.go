@@ -2834,3 +2834,27 @@ func newMrsForRewriteRules(rows [][]interface{}) *MysqlResultSet {
 
 	return mrs
 }
+
+func TestUseAccountRoleRulesUseLoginCatalog(t *testing.T) {
+	ses := newSes(&privilege{}, gomock.NewController(t))
+	defer ses.Close()
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID})
+	ses.executionAccount.Store(&executionAccount{id: 42, name: "ua"})
+	ses.SetAccountId(42)
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(moAdminRoleID)] = newMrsForInheritedRoleIdOfRoleId(nil)
+	ruleSQL := getSqlForRoleRulesOfRoleIDs([]int64{moAdminRoleID})
+	bh.sql2result[ruleSQL] = newMrsForRewriteRules(nil)
+	stub := gostub.StubFunc(&NewBackgroundExec, bh)
+	defer stub.Reset()
+
+	ctx := defines.AttachAccountId(t.Context(), 42)
+	_, err := captureRewritePolicy(ctx, ses)
+	require.NoError(t, err)
+	require.Contains(t, bh.executedSQLs, ruleSQL)
+	for i, sql := range bh.executedSQLs {
+		require.Equal(t, uint32(sysAccountID), bh.executionAccountIDs[i], sql)
+	}
+	require.Equal(t, uint32(42), ses.GetAccountId())
+}

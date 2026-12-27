@@ -5168,6 +5168,11 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 			tenant.mu.Lock()
 			account, user, role := tenant.Tenant, tenant.User, tenant.DefaultRole
 			tenant.mu.Unlock()
+			if client, ok := ses.(*Session); ok {
+				if a := client.executionAccount.Load(); a != nil {
+					account = a.name
+				}
+			}
 			proc.Base.SessionInfo.Account = account
 			proc.Base.SessionInfo.User = user
 			proc.Base.SessionInfo.Role = role
@@ -5471,6 +5476,7 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 	if err := bindPropertyGraphGrant(reqCtx, ses, stmt); err != nil {
 		return stats, err
 	}
+	reqCtx = ses.authorizationContext(reqCtx)
 	if getPu(ses.GetService()).SV.SkipCheckPrivilege {
 		return stats, nil
 	}
@@ -5589,6 +5595,7 @@ func authenticateCanExecuteStatementAndPlan(reqCtx context.Context, ses *Session
 		return stats, nil
 	}
 	stmt = unwrapExecutableExplainStatement(stmt)
+	reqCtx = ses.authorizationContext(reqCtx)
 	yes, delta, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(reqCtx, ses, stmt, p)
 	if err != nil {
 		return stats, err
@@ -6279,6 +6286,12 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	if client, ok := ses.(*Session); ok && client.accountRollbackPending.Load() {
+		client.accountRollbackPending.Store(false)
+		if _, rollingBack := execCtx.stmt.(*tree.RollbackTransaction); !rollingBack {
+			return executionAccountRollback(execCtx.reqCtx)
+		}
+	}
 	var autocommit bool
 	//derived stmt shares the same txn with ancestor.
 	//it only executes select statements.
@@ -6389,6 +6402,13 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 	finishTxnOnReturn = true
 
+	if client, ok := ses.(*Session); ok {
+		if u, switching := execCtx.stmt.(*tree.Use); !switching || u.Account == "" {
+			if err = client.enterExecutionAccount(execCtx, client.executionAccount.Load(), false); err != nil {
+				return err
+			}
+		}
+	}
 	//skip BEGIN stmt
 	if beginStmt {
 		return err
@@ -7615,6 +7635,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				if statementBaseCtx == nil {
 					statementBaseCtx = statistic.ContextWithStatsInfo(
 						defines.AttachDDLOwnerRoleIDProvider(appendStatementAt(statementParentCtx, beginInstant), ses), statsInfo)
+				}
+				// Sibling statements rebuild their context from the original request.
+				// Carry forward account changes without inheriting a cancelled epoch.
+				if u, ok := stmt.(*tree.Use); ok && u.Account != "" {
+					statementBaseCtx = defines.AttachAccountId(statementBaseCtx, ses.executionAccountID(sysAccountID))
 				}
 				epoch.end()
 				execCtx.reqCtx, epoch = beginAuthorizationEpoch(statementBaseCtx, ses, execCtx)

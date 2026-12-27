@@ -300,7 +300,8 @@ func (rt *Routine) handleRequest(req *Request) error {
 	ses := rt.getSession()
 
 	execCtx := ExecCtx{
-		ses: ses,
+		ses:              ses,
+		clientSQLRequest: req.GetCmd() == COM_QUERY,
 	}
 	defer execCtx.Close()
 	v2.StartHandleRequestCounter.Inc()
@@ -327,7 +328,7 @@ func (rt *Routine) handleRequest(req *Request) error {
 	if ses.getRoutineManager().baseService != nil {
 		nodeCtx = context.WithValue(cancelRequestCtx, defines.NodeIDKey{}, ses.getRoutineManager().baseService.ID())
 	}
-	tenantCtx := defines.AttachAccount(nodeCtx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
+	tenantCtx := defines.AttachAccount(nodeCtx, ses.executionAccountID(tenant.GetTenantID()), tenant.GetUserID(), tenant.GetDefaultRoleID())
 
 	rt.increaseCount(func() {
 		metric.ConnectionCounter(ses.GetTenantInfo().GetTenant(), ses.GetTenantInfo().GetTenantID()).Inc()
@@ -854,6 +855,10 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		ses.userLevelLocksMigrated = false
 		return nil
 	}
+	// A switched session or an unreported rollback cannot be replayed on another CN.
+	if ses.executionAccount.Load() != nil || ses.accountRollbackPending.Load() {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	tenant := ses.GetTenantInfo()
 	if tenant == nil || resp == nil {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
@@ -1252,7 +1257,8 @@ func (rt *Routine) resetSessionWithAdmission(
 	// COM_RESET_CONNECTION contract preserves it across a session reset.
 	protocol := rt.getProtocol()
 	previousDB := protocol.GetStr(DBNAME)
-	if !wireReset {
+	// A database chosen in another execution account cannot follow a reset to sys.
+	if !wireReset || oldSession.executionAccount.Load() != nil {
 		protocol.SetStr(DBNAME, "")
 	}
 
