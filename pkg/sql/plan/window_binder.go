@@ -132,7 +132,7 @@ func semanticAstKey(astExpr tree.Expr) string {
 
 func semanticNodeKey(node tree.NodeFormatter) string {
 	display := tree.String(node, dialect.MYSQL)
-	identity := tree.StringWithOpts(node, dialect.MYSQL, tree.WithParamExprOffset())
+	identity := tree.StringWithOpts(node, dialect.MYSQL, tree.WithParamExprOffset(), tree.WithExplicitFloatZeroScale())
 	if identity == display {
 		return display
 	}
