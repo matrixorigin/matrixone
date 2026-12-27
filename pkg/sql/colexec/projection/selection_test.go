@@ -49,19 +49,13 @@ func TestProjectionSelectedInput(t *testing.T) {
 		arg := NewArgument()
 		arg.ProjectList = []*plan.Expr{
 			makeProjectionCol(1, types.T_int32),
-			{
-				Typ: plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "+", Obj: plus.GetEncodedOverloadID()},
-					Args: []*plan.Expr{
-						makeProjectionCol(0, types.T_int32),
-						{
-							Typ:  plan.Type{Id: int32(types.T_int32), NotNullable: true},
-							Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1000}}},
-						},
-					},
-				}},
-			},
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int32)}, &plan.ObjectRef{ObjName: "+", Obj: plus.GetEncodedOverloadID()}, []*plan.Expr{
+				makeProjectionCol(0, types.T_int32),
+				{
+					Typ:  plan.Type{Id: int32(types.T_int32), NotNullable: true},
+					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1000}}},
+				},
+			}),
 		}
 		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 		arg.AppendChild(child)

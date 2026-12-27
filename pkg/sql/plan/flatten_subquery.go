@@ -1126,15 +1126,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			}
 			retExpr = postJoinProjections[0]
 		} else if retExpr == nil {
-			retExpr = &plan.Expr{
-				Typ: subCtx.results[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: subCtx.topTag(),
-						ColPos: 0,
-					},
-				},
-			}
+			retExpr = GetColExpr(subCtx.results[0].Typ, subCtx.topTag(), 0)
 			retExpr.Typ.NotNullable = false // the scalar join can have no matching row
 		}
 		if len(scalarOuterResults) > 0 && scalarOuterResults[0] != nil {
@@ -1827,18 +1819,7 @@ func (builder *QueryBuilder) insertMarkJoin(left, right int32, joinPreds []*plan
 		SpillMem:          builder.joinSpillMem,
 	}, ctx)
 
-	markExpr = &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: markNotNullable,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: markTag,
-				ColPos: 0,
-			},
-		},
-	}
+	markExpr = GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: markNotNullable}, markTag, 0)
 
 	if existential {
 		markExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*plan.Expr{markExpr})
@@ -1897,15 +1878,7 @@ func getProjectExpr(idx int, ctx *BindContext, strip bool) *plan.Expr {
 		newProj, _ := decreaseDepth(ctx.results[idx])
 		return newProj
 	} else {
-		return &plan.Expr{
-			Typ: ctx.results[idx].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: ctx.rootTag(),
-					ColPos: int32(idx),
-				},
-			},
-		}
+		return GetColExpr(ctx.results[idx].Typ, ctx.rootTag(), int32(idx))
 	}
 }
 
@@ -3502,13 +3475,7 @@ func (builder *QueryBuilder) pushdownScalarAggregateKeys(subID int32, preds []*p
 	joinPreds := make([]*plan.Expr, len(pairs))
 	for i, pair := range pairs {
 		innerKey := DeepCopyExpr(aggNode.GroupBy[pair.groupPos])
-		domainKey := &plan.Expr{
-			Typ: *outerBinding.types[pair.outerPos],
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: domainTag,
-				ColPos: pair.outerPos,
-			}},
-		}
+		domainKey := GetColExpr(*outerBinding.types[pair.outerPos], domainTag, pair.outerPos)
 		cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{innerKey, domainKey})
 		if err != nil {
 			return
@@ -4222,10 +4189,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	}
 	outerGroupBy := make([]*plan.Expr, 0, len(outerBinding.cols))
 	for i := range outerBinding.cols {
-		outerGroupBy = append(outerGroupBy, &plan.Expr{
-			Typ:  *outerBinding.types[i],
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: outerBinding.tag, ColPos: int32(i)}},
-		})
+		outerGroupBy = append(outerGroupBy, GetColExpr(*outerBinding.types[i], outerBinding.tag, int32(i)))
 	}
 	passthrough := make([]scalarReaggAlias, 0, len(outerOutputs))
 	aliased := make(map[[2]int32]bool)
@@ -4252,12 +4216,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 				aliased[alias] = true
 			}
 		}
-		outerGroupBy = append(outerGroupBy, &plan.Expr{
-			Typ: output.typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: output.ref[0], ColPos: output.ref[1],
-			}},
-		})
+		outerGroupBy = append(outerGroupBy, GetColExpr(output.typ, output.ref[0], output.ref[1]))
 	}
 	// Reuse the outer binding tag as groupTag so outer column refs
 	// (RelPos == outerBinding.tag) resolve through the AGG node directly.
@@ -4519,10 +4478,7 @@ func (builder *QueryBuilder) findRowIDColRef(nodeID int32) *plan.Expr {
 			col := node.TableDef.Cols[idx]
 			typ := col.Typ
 			typ.NotNullable = true
-			return &plan.Expr{
-				Typ:  typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: node.BindingTags[0], ColPos: idx}},
-			}
+			return GetColExpr(typ, node.BindingTags[0], idx)
 		}
 		if len(node.Children) != 1 {
 			return nil
@@ -5369,15 +5325,7 @@ func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node,
 			builder.nameByColRef[newMapId] = builder.nameByColRef[oldMapId]
 		}
 
-		return &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: colPos,
-				},
-			},
-		}
+		return GetColExpr(expr.Typ, tag, colPos)
 	}
 
 	switch exprImpl := expr.Expr.(type) {
@@ -5416,15 +5364,7 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 			builder.nameByColRef[newMapId] = builder.nameByColRef[oldMapId]
 		}
 
-		return &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: colPos,
-				},
-			},
-		}
+		return GetColExpr(expr.Typ, tag, colPos)
 	}
 
 	switch exprImpl := expr.Expr.(type) {

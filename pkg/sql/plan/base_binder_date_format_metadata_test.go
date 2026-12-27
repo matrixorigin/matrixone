@@ -61,10 +61,7 @@ func TestMySQLDateFormatWidth(t *testing.T) {
 
 func TestBindDateFormatMetadata(t *testing.T) {
 	dateType := types.T_datetime.ToType()
-	dateArg := &planpb.Expr{
-		Typ:  makePlan2Type(&dateType),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-	}
+	dateArg := GetColExpr(makePlan2Type(&dateType), 0, 0)
 	dateArg.Typ.NotNullable = true
 
 	literal, err := BindFuncExprImplByPlanExpr(context.Background(), "date_format", []*planpb.Expr{
@@ -79,10 +76,7 @@ func TestBindDateFormatMetadata(t *testing.T) {
 	// Both the raw string and typed temporal overloads use the shared bound.
 	for _, oid := range []types.T{types.T_varchar, types.T_datetime} {
 		operandType := oid.ToType()
-		operand := &planpb.Expr{
-			Typ:  makePlan2Type(&operandType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-		}
+		operand := GetColExpr(makePlan2Type(&operandType), 0, 0)
 		for _, format := range []string{"%X", "%x", "%v"} {
 			expr, err := BindFuncExprImplByPlanExpr(context.Background(), "date_format", []*planpb.Expr{
 				operand, makePlan2StringConstExprWithType(format),
@@ -99,19 +93,13 @@ func TestBindDateFormatMetadata(t *testing.T) {
 	dynamicPatternType := types.New(types.T_varchar, 12, 0)
 	dynamic, err := BindFuncExprImplByPlanExpr(context.Background(), "date_format", []*planpb.Expr{
 		dateArg,
-		{
-			Typ:  makePlan2Type(&dynamicPatternType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
-		},
+		GetColExpr(makePlan2Type(&dynamicPatternType), 0, 1),
 	})
 	require.NoError(t, err)
 	require.Equal(t, int32(types.MaxVarcharLen), dynamic.Typ.Width)
 
 	timeType := types.T_time.ToType()
-	timeArg := &planpb.Expr{
-		Typ:  makePlan2Type(&timeType),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-	}
+	timeArg := GetColExpr(makePlan2Type(&timeType), 0, 0)
 	for _, test := range []struct {
 		format string
 		width  int32

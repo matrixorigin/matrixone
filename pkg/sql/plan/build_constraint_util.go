@@ -162,16 +162,7 @@ func bindRowCheckPredicates(builder *QueryBuilder, tableDef *TableDef, inputTag 
 				col.Name,
 			)
 		}
-		tableColProjList[i] = &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: inputTag,
-					ColPos: colPos,
-					Name:   col.Name,
-				},
-			},
-		}
+		tableColProjList[i] = plan.NewColExpr(col.Typ, inputTag, colPos, col.Name)
 	}
 
 	filterList := make([]*plan.Expr, 0, len(tableDef.Checks))
@@ -618,15 +609,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	insertColToExpr := make(map[string]*Expr)
 	for i, column := range insertColumns {
 		colIdx := colToIdx[column]
-		projExpr := &plan.Expr{
-			Typ: oldProject[i].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: int32(i),
-				},
-			},
-		}
+		projExpr := GetColExpr(oldProject[i].Typ, tag, int32(i))
 		if isEnumPlanType(&tableDef.Cols[colIdx].Typ) {
 			projExpr, err = funcCastForEnumType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
 			if err != nil {
@@ -759,15 +742,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 
 	info.projectList = make([]*Expr, 0, len(projectList))
 	for i, e := range projectList {
-		info.projectList = append(info.projectList, &plan.Expr{
-			Typ: e.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(i),
-				},
-			},
-		})
+		info.projectList = append(info.projectList, GetColExpr(e.Typ, lastTag, int32(i)))
 	}
 	info.idx = int32(len(info.projectList))
 
@@ -836,13 +811,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 						rowValues := make(map[int32]*plan.Expr, len(tableDef.Cols))
 						for colIdx, rowCol := range tableDef.Cols {
 							if colIdx < len(rightTableDef.Cols) {
-								rowValues[int32(colIdx)] = &plan.Expr{
-									Typ: rowCol.Typ,
-									Expr: &plan.Expr_Col{Col: &plan.ColRef{
-										RelPos: rightTag,
-										ColPos: int32(colIdx),
-									}},
-								}
+								rowValues[int32(colIdx)] = GetColExpr(rowCol.Typ, rightTag, int32(colIdx))
 							}
 						}
 						defExpr, err = expandDefaultExprWithColumnExprs(
@@ -867,15 +836,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 					}
 					updateExprs[col.Name] = defExpr
 				}
-				info.projectList = append(info.projectList, &plan.Expr{
-					Typ: col.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: rightTag,
-							ColPos: int32(i),
-						},
-					},
-				})
+				info.projectList = append(info.projectList, GetColExpr(col.Typ, rightTag, int32(i)))
 			}
 
 			// get join condition
@@ -886,24 +847,8 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				condIdx := int(0)
 				for _, colIdx := range uniqueColMap {
 					col := rightTableDef.Cols[colIdx]
-					leftExpr := &Expr{
-						Typ: col.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: baseNodeTag,
-								ColPos: int32(colIdx),
-							},
-						},
-					}
-					rightExpr := &plan.Expr{
-						Typ: col.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: rightTag,
-								ColPos: int32(colIdx),
-							},
-						},
-					}
+					leftExpr := GetColExpr(col.Typ, baseNodeTag, int32(colIdx))
+					rightExpr := GetColExpr(col.Typ, rightTag, int32(colIdx))
 					eqExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{leftExpr, rightExpr})
 					if err != nil {
 						return false, nil, nil, err
@@ -1206,18 +1151,11 @@ func forceUnsignedDecimalAdmissionExpr(
 				Args: []*Expr{expr, &plan.Expr{
 					Typ:  targetType,
 					Expr: &plan.Expr_T{T: &plan.TargetType{}},
-				}, {
-					Typ: plan.Type{
-						Id:          int32(types.T_varchar),
-						NotNullable: true,
-						Width:       int32(len(columnName)),
-					},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-						Isnull:      false,
-						LiteralForm: plan.StringLiteralForm_STRING_LITERAL_TEXT,
-						Value:       &plan.Literal_Sval{Sval: columnName},
-					}},
-				}},
+				}, plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar), NotNullable: true, Width: int32(len(columnName))}, &plan.Literal{
+					Isnull:      false,
+					LiteralForm: plan.StringLiteralForm_STRING_LITERAL_TEXT,
+					Value:       &plan.Literal_Sval{Sval: columnName},
+				})},
 			},
 		},
 		Typ: resultType,
@@ -2157,10 +2095,7 @@ func (builder *QueryBuilder) materializeProjectedStorageAtNode(
 	var raw *Expr
 	if isNullLiteralExpr(displayExpr) {
 		storageType.NotNullable = false
-		raw = &plan.Expr{
-			Typ:  storageType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		raw = plan.NewLiteralExpr(storageType, &plan.Literal{Isnull: true})
 	} else {
 		var found bool
 		raw, found = builder.materializeProjectedStorage(displayExpr, storageType, visited)
@@ -2756,15 +2691,7 @@ func buildValueScan(
 			Name:  colName,
 			Typ:   col.Typ,
 		}
-		expr := &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(i),
-				},
-			},
-		}
+		expr := GetColExpr(col.Typ, lastTag, int32(i))
 		projectList[i] = expr
 	}
 
@@ -2813,13 +2740,7 @@ func buildValueScan(
 				Name:  fmt.Sprintf("column_%d", len(valueScanTableDef.Cols)),
 				Typ:   col.Typ,
 			})
-			projectList = append(projectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(len(projectList)),
-				}},
-			})
+			projectList = append(projectList, GetColExpr(col.Typ, lastTag, int32(len(projectList))))
 		}
 		if err := expandDefaultExprsInValueScan(
 			builder.GetContext(), tableDef, effectiveColumns, rowsetData,
@@ -2946,15 +2867,7 @@ func appendPrimaryConstraintPlan(
 		if needCheck && !useFuzzyFilter {
 			// make plan: sink_scan -> group_by -> filter  //check if pk is unique in rows
 			lastNodeId = appendSinkScanNode(builder, bindCtx, sourceStep)
-			pkColExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(pkPos),
-						Name:   tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			pkColExpr := plan.NewColExpr(pkTyp, 0, int32(pkPos), tableDef.Pkey.PkeyColName)
 			pkColExpr, err = bindPrimaryKeyIdentityExpr(builder, pkColExpr, pkTyp)
 			if err != nil {
 				return err
@@ -2965,14 +2878,7 @@ func appendPrimaryConstraintPlan(
 			}
 
 			countType := types.T_int64.ToType()
-			countColExpr := &plan.Expr{
-				Typ: makePlan2TypeValue(&countType),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						Name: tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			countColExpr := plan.NewColExpr(makePlan2TypeValue(&countType), 0, 0, tableDef.Pkey.PkeyColName)
 
 			eqCheckExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{MakePlan2Int64ConstExprWithType(1), countColExpr})
 			if err != nil {
@@ -2982,12 +2888,7 @@ func appendPrimaryConstraintPlan(
 			// therefore arrive here as serial(...) bytes; recover the original
 			// value for the user-facing duplicate-entry message without changing
 			// the bit-preserving grouping semantics.
-			displayExpr := &Expr{
-				Typ: pkColExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{ColPos: 1, Name: tableDef.Cols[pkPos].Name},
-				},
-			}
+			displayExpr := plan.NewColExpr(pkColExpr.Typ, 0, 1, tableDef.Cols[pkPos].Name)
 			pkType := types.T(pkTyp.Id)
 			if pkType == types.T_float32 || pkType == types.T_float64 {
 				displayExpr, err = MakeSerialExtractExpr(builder.GetContext(), displayExpr, pkTyp, 0)
@@ -3024,28 +2925,12 @@ func appendPrimaryConstraintPlan(
 
 		if needCheck && useFuzzyFilter {
 			rfTag := builder.genNewMsgTag()
-			probeExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						Name:   tableDef.Pkey.PkeyColName,
-						ColPos: int32(pkPos),
-					},
-				},
-			}
+			probeExpr := plan.NewColExpr(pkTyp, 0, int32(pkPos), tableDef.Pkey.PkeyColName)
 			probeExpr, err = bindPrimaryKeyIdentityExpr(builder, probeExpr, pkTyp)
 			if err != nil {
 				return err
 			}
-			sourcePKExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(pkPos),
-						Name:   tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			sourcePKExpr := plan.NewColExpr(pkTyp, 0, int32(pkPos), tableDef.Pkey.PkeyColName)
 			sourcePKExpr, err = bindPrimaryKeyIdentityExpr(builder, sourcePKExpr, pkTyp)
 			if err != nil {
 				return err
@@ -3078,15 +2963,7 @@ func appendPrimaryConstraintPlan(
 				}
 			}
 
-			scanPKExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						ColPos: int32(len(scanTableDef.Cols) - 1),
-						Name:   tableDef.Pkey.PkeyColName,
-					},
-				},
-			}
+			scanPKExpr := plan.NewColExpr(pkTyp, 0, int32(len(scanTableDef.Cols)-1), tableDef.Pkey.PkeyColName)
 			scanPKExpr, err = bindPrimaryKeyIdentityExpr(builder, scanPKExpr, pkTyp)
 			if err != nil {
 				return err
@@ -3136,15 +3013,7 @@ func appendPrimaryConstraintPlan(
 			}
 
 			if len(pkFilterExprs) == 0 {
-				buildExpr := &plan.Expr{
-					Typ: scanPKExpr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: 0,
-						},
-					},
-				}
+				buildExpr := GetColExpr(scanPKExpr.Typ, 0, 0)
 				probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(
 					rfTag,
 					false,
@@ -3181,32 +3050,10 @@ func appendPrimaryConstraintPlan(
 
 				scanTableDef.Cols = []*plan.ColDef{tableDef.Cols[pkPos], rowIdDef}
 
-				scanPkExpr := &Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							Name: tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
-				scanRowIdExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							ColPos: 1,
-							Name:   rowIdDef.Name,
-						},
-					},
-				}
+				scanPkExpr := plan.NewColExpr(pkTyp, 0, 0, tableDef.Pkey.PkeyColName)
+				scanRowIdExpr := plan.NewColExpr(rowIdDef.Typ, 0, 1, rowIdDef.Name)
 
-				probeExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							Name: tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
+				probeExpr := plan.NewColExpr(pkTyp, 0, 0, tableDef.Pkey.PkeyColName)
 				scanNode := &Node{
 					NodeType:    plan.Node_TABLE_SCAN,
 					Stats:       &plan.Stats{},
@@ -3216,57 +3063,16 @@ func appendPrimaryConstraintPlan(
 				}
 				rightId := builder.appendNode(scanNode, bindCtx)
 
-				pkColExpr := &Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							RelPos: 1,
-							ColPos: int32(pkPos),
-							Name:   tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
-				rightExpr := &Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							Name: tableDef.Pkey.PkeyColName,
-						},
-					},
-				}
+				pkColExpr := plan.NewColExpr(pkTyp, 1, int32(pkPos), tableDef.Pkey.PkeyColName)
+				rightExpr := plan.NewColExpr(pkTyp, 0, 0, tableDef.Pkey.PkeyColName)
 				condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{pkColExpr, rightExpr})
 				if err != nil {
 					return err
 				}
-				rightRowIdExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							ColPos: 1,
-							Name:   rowIdDef.Name,
-						},
-					},
-				}
-				rowIdExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							RelPos: 1,
-							ColPos: int32(rowIdIdx),
-							Name:   rowIdDef.Name,
-						},
-					},
-				}
+				rightRowIdExpr := plan.NewColExpr(rowIdDef.Typ, 0, 1, rowIdDef.Name)
+				rowIdExpr := plan.NewColExpr(rowIdDef.Typ, 1, int32(rowIdIdx), rowIdDef.Name)
 
-				buildExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: 0,
-						},
-					},
-				}
+				buildExpr := GetColExpr(pkTyp, 0, 0)
 				probeSpec, buildSpec, hasRuntimeFilter := builder.makeExactRuntimeFilterPair(
 					rfTag,
 					false,
@@ -3296,59 +3102,14 @@ func appendPrimaryConstraintPlan(
 
 				// append agg node.
 				aggGroupBy := []*Expr{
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								ColPos: 0,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								ColPos: 1,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: pkColExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								ColPos: 2,
-								Name:   tableDef.Pkey.PkeyColName,
-							},
-						}},
+					plan.NewColExpr(rowIdExpr.Typ, 0, 0, catalog.Row_ID),
+					plan.NewColExpr(rowIdExpr.Typ, 0, 1, catalog.Row_ID),
+					plan.NewColExpr(pkColExpr.Typ, 0, 2, tableDef.Pkey.PkeyColName),
 				}
 				aggProject := []*Expr{
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								RelPos: -1,
-								ColPos: 0,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								RelPos: -1,
-								ColPos: 1,
-								Name:   catalog.Row_ID,
-							},
-						}},
-					{
-						Typ: pkColExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{
-								RelPos: -1,
-								ColPos: 2,
-								Name:   tableDef.Pkey.PkeyColName,
-							},
-						}},
+					plan.NewColExpr(rowIdExpr.Typ, -1, 0, catalog.Row_ID),
+					plan.NewColExpr(rowIdExpr.Typ, -1, 1, catalog.Row_ID),
+					plan.NewColExpr(pkColExpr.Typ, -1, 2, tableDef.Pkey.PkeyColName),
 				}
 				aggNode := &Node{
 					NodeType:    plan.Node_AGG,
@@ -3361,30 +3122,13 @@ func appendPrimaryConstraintPlan(
 
 				// append filter node
 				filterExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not_in_rows", []*Expr{
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{ColPos: 1, Name: catalog.Row_ID},
-						},
-					},
-					{
-						Typ: rowIdExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &ColRef{ColPos: 0, Name: catalog.Row_ID},
-						},
-					},
+					plan.NewColExpr(rowIdExpr.Typ, 0, 1, catalog.Row_ID),
+					plan.NewColExpr(rowIdExpr.Typ, 0, 0, catalog.Row_ID),
 				})
 				if err != nil {
 					return err
 				}
-				colExpr := &Expr{
-					Typ: rowIdDef.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							Name: rowIdDef.Name,
-						},
-					},
-				}
+				colExpr := plan.NewColExpr(rowIdDef.Typ, 0, 0, rowIdDef.Name)
 
 				lastNodeId = builder.appendNode(&Node{
 					NodeType:   plan.Node_FILTER,
@@ -3392,12 +3136,7 @@ func appendPrimaryConstraintPlan(
 					FilterList: []*Expr{filterExpr},
 					ProjectList: []*Expr{
 						colExpr,
-						{
-							Typ: tableDef.Cols[pkPos].Typ,
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{ColPos: 2, Name: tableDef.Cols[pkPos].Name},
-							},
-						},
+						plan.NewColExpr(tableDef.Cols[pkPos].Typ, 0, 2, tableDef.Cols[pkPos].Name),
 					},
 				}, bindCtx)
 
@@ -3408,12 +3147,11 @@ func appendPrimaryConstraintPlan(
 				}
 
 				varcharType := types.T_varchar.ToType()
-				varcharExpr, err := makePlan2CastExpr(builder.GetContext(), &Expr{
-					Typ: tableDef.Cols[pkPos].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{ColPos: 1, Name: tableDef.Cols[pkPos].Name},
-					},
-				}, makePlan2Type(&varcharType))
+				varcharExpr, err := makePlan2CastExpr(
+					builder.GetContext(),
+					plan.NewColExpr(tableDef.Cols[pkPos].Typ, 0, 1, tableDef.Cols[pkPos].Name),
+					makePlan2Type(&varcharType),
+				)
 				if err != nil {
 					return err
 				}

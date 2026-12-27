@@ -57,15 +57,7 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 
 	if !b.insideAgg {
 		if colPos, ok := b.lookupGroupByExpr(astExpr, astStr); ok {
-			return &plan.Expr{
-				Typ: b.ctx.groupOutputType(colPos),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.groupTag,
-						ColPos: colPos,
-					},
-				},
-			}, nil
+			return GetColExpr(b.ctx.groupOutputType(colPos), b.ctx.groupTag, colPos), nil
 		}
 	}
 
@@ -82,55 +74,23 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 
 	if !b.insideAgg {
 		if colPos, ok := b.ctx.groupConcatAggregatePosition(astExpr); ok {
-			return &plan.Expr{
-				Typ: b.ctx.aggregates[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.aggregateTag,
-						ColPos: colPos,
-					},
-				},
-			}, nil
+			return GetColExpr(b.ctx.aggregates[colPos].Typ, b.ctx.aggregateTag, colPos), nil
 		}
 	}
 
 	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok &&
 		!isGroupConcatAggregateExpr(astExpr) {
 		if !b.insideAgg {
-			return &plan.Expr{
-				Typ: b.ctx.aggregates[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.aggregateTag,
-						ColPos: colPos,
-					},
-				},
-			}, nil
+			return GetColExpr(b.ctx.aggregates[colPos].Typ, b.ctx.aggregateTag, colPos), nil
 		}
 	}
 
 	if colPos, ok := b.ctx.sampleByAst[astStr]; ok {
-		return &plan.Expr{
-			Typ: b.ctx.sampleFunc.columns[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.sampleTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.sampleFunc.columns[colPos].Typ, b.ctx.sampleTag, colPos), nil
 	}
 
 	if colPos, ok := b.ctx.windowByAst[astStr]; ok {
-		return &plan.Expr{
-			Typ: b.ctx.windows[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.windowTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.windows[colPos].Typ, b.ctx.windowTag, colPos), nil
 	}
 
 	return b.baseBindExpr(astExpr, depth, isRoot)
@@ -288,15 +248,7 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 			}
 			b.ctx.implicitGroupHaving[int32(colPos)] = expr
 		}
-		return &plan.Expr{
-			Typ: b.ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.aggregateTag,
-					ColPos: int32(colPos),
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.aggregates[colPos].Typ, b.ctx.aggregateTag, int32(colPos)), nil
 	} else if b.builder.mysqlFullGroupByCompat {
 		expr, err := b.baseBindColRef(astExpr, depth, isRoot)
 		if err != nil {
@@ -328,15 +280,7 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 		newExpr, _ := BindFuncExprImplByPlanExpr(b.builder.compCtx.GetContext(), "any_value", []*plan.Expr{expr})
 		colPos := len(b.ctx.aggregates)
 		b.ctx.aggregates = append(b.ctx.aggregates, newExpr)
-		return &plan.Expr{
-			Typ: b.ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.aggregateTag,
-					ColPos: int32(colPos),
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.aggregates[colPos].Typ, b.ctx.aggregateTag, int32(colPos)), nil
 	} else {
 		if expr, err := b.baseBindColRef(astExpr, depth, isRoot); err == nil {
 			if corr, ok := expr.Expr.(*plan.Expr_Corr); ok &&
@@ -543,15 +487,7 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 		b.ctx.groupConcatByExpr[astExpr] = colPos
 	}
 
-	return &plan.Expr{
-		Typ: expr.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: b.ctx.aggregateTag,
-				ColPos: colPos,
-			},
-		},
-	}, nil
+	return GetColExpr(expr.Typ, b.ctx.aggregateTag, colPos), nil
 }
 
 // bindOrderedSetAggregate lowers an ordered-set call to the existing aggregate
@@ -797,16 +733,7 @@ func makeTimeWindowProjectionExpr(ctx context.Context, bindCtx *BindContext, ast
 			name = col.Name
 		}
 	}
-	expr := &plan.Expr{
-		Typ: bindCtx.times[colPos].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: bindCtx.timeTag,
-				ColPos: colPos,
-				Name:   name,
-			},
-		},
-	}
+	expr := plan.NewColExpr(bindCtx.times[colPos].Typ, bindCtx.timeTag, colPos, name)
 	if bindCtx.sliding && isCountFuncExpr(astExpr) && types.T(expr.Typ.Id) != types.T_int64 {
 		int64Type := types.T_int64.ToType()
 		return appendCastBeforeExpr(ctx, expr, makePlan2Type(&int64Type))
@@ -1031,15 +958,7 @@ func (b *HavingBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExp
 	remapResult := b.ctx.sliding || needsTimeWindowResultAggRemap(expr)
 	outerFn := expr.Expr.(*plan.Expr_F).F
 	outerFn.Args = []*plan.Expr{
-		{
-			Typ: b.ctx.aggregates[aggColPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.aggregateTag,
-					ColPos: aggColPos,
-				},
-			},
-		},
+		GetColExpr(b.ctx.aggregates[aggColPos].Typ, b.ctx.aggregateTag, aggColPos),
 	}
 	// The outer time-window aggregate consumes the inner aggregate result, so
 	// argument-layout-dependent configuration from the inner aggregate cannot

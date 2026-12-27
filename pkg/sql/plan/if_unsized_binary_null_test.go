@@ -103,23 +103,16 @@ func TestIfUnsizedBinaryNullBoundEval(t *testing.T) {
 	// 'eq' is an internal overload resolved by the binder itself, so compose
 	// the comparison node the way the binder emits it: the resolver's encoded
 	// overload id plus the raw column/constant operands.
-	idCol := &Expr{
-		Typ: idTyp.PlanType(),
-		Expr: &planpb.Expr_Col{
-			Col: &ColRef{RelPos: 0, ColPos: 0, Name: "id"},
-		},
-	}
+	idCol := planpb.NewColExpr(idTyp.PlanType(), 0, 0, "id")
 	// `=` is the registered function-id name for equality (function_id.go);
 	// the composed Function node mirrors what the binder emits for `id = 0`.
 	eqGet, err := function.GetFunctionByName(ctx, "=", []types.Type{idTyp, idTyp})
 	require.NoError(t, err)
-	condExpr := &Expr{
-		Typ: eqGet.GetReturnType().PlanType(),
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: eqGet.GetEncodedOverloadID(), ObjName: "eq"},
-			Args: []*Expr{idCol, makePlan2Int32ConstExprWithType(0)},
-		}},
-	}
+	condExpr := planpb.NewFunctionExpr(
+		eqGet.GetReturnType().PlanType(),
+		&planpb.ObjectRef{Obj: eqGet.GetEncodedOverloadID(), ObjName: "eq"},
+		[]*Expr{idCol, makePlan2Int32ConstExprWithType(0)},
+	)
 
 	newSrcBatch := func(t *testing.T, mp *mpool.MPool) *batch.Batch {
 		t.Helper()
@@ -137,12 +130,11 @@ func TestIfUnsizedBinaryNullBoundEval(t *testing.T) {
 	runCase := func(t *testing.T, binaryWidth int32, nullLast bool, wantBytes []byte, wantNullRow0 bool) {
 		t.Helper()
 		eproc := testutil.NewProcess(t)
-		castExpr, err := makePlan2CastExpr(ctx, &Expr{
-			Typ: vTyp.PlanType(),
-			Expr: &planpb.Expr_Col{
-				Col: &ColRef{RelPos: 0, ColPos: 1, Name: "v"},
-			},
-		}, Type{Id: int32(types.T_binary), Width: binaryWidth, Scale: -1})
+		castExpr, err := makePlan2CastExpr(
+			ctx,
+			planpb.NewColExpr(vTyp.PlanType(), 0, 1, "v"),
+			Type{Id: int32(types.T_binary), Width: binaryWidth, Scale: -1},
+		)
 		require.NoError(t, err)
 		nullExpr := makePlan2NullConstExprWithType()
 

@@ -374,16 +374,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 
 	makeDeleteIndexPartExpr := func(tableDef *plan.TableDef, colPos int32, rawPart string, prefixLengths map[string]int, idxDef *plan.IndexDef) (*plan.Expr, error) {
 		partName := catalog.ResolveAlias(rawPart)
-		inputExpr := &plan.Expr{
-			Typ: selectNode.ProjectList[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectNodeTag,
-					ColPos: colPos,
-					Name:   partName,
-				},
-			},
-		}
+		inputExpr := plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos, partName)
 		return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, rawPart, prefixLengths, idxDef)
 	}
 
@@ -429,30 +420,14 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 			rightPkPos := idxTableDef.Name2ColIndex[lookupColName]
 			pkTyp := idxTableDef.Cols[rightPkPos].Typ
 
-			rightExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxTag,
-						ColPos: rightPkPos,
-					},
-				},
-			}
+			rightExpr := GetColExpr(pkTyp, idxTag, rightPkPos)
 
 			var leftExpr *plan.Expr
 
 			argsLen := len(idxDef.Parts)
 			if isSpatialIndexDef(idxDef) {
 				pkPos := colName2Idx[i][tableDef.Pkey.PkeyColName]
-				leftExpr = &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: selectNodeTag,
-							ColPos: int32(pkPos),
-						},
-					},
-				}
+				leftExpr = GetColExpr(pkTyp, selectNodeTag, int32(pkPos))
 			} else if !indexTableStoresSerializedKey(idxDef) {
 				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
 				if err != nil {

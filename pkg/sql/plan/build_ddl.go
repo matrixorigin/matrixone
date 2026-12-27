@@ -3864,17 +3864,9 @@ func normalizeLegacyTextCollationForCreateLike(tableDef *plan.TableDef) *plan.Ta
 
 func makeClusterTableAttributeDefault(colType plan.Type) *plan.Default {
 	return &plan.Default{
-		Expr: &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Value: &plan.Literal_U32Val{U32Val: catalog.System_Account},
-				},
-			},
-			Typ: plan.Type{
-				Id:          colType.Id,
-				NotNullable: true,
-			},
-		},
+		Expr: plan.NewLiteralExpr(plan.Type{Id: colType.Id, NotNullable: true}, &Const{
+			Value: &plan.Literal_U32Val{U32Val: catalog.System_Account},
+		}),
 		NullAbility: false,
 	}
 }

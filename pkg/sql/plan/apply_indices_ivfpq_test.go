@@ -346,11 +346,8 @@ func TestApplyIndicesForSortUsingIvfpq_Success(t *testing.T) {
 						{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanNode.BindingTags[0], ColPos: 1}}},
 					},
 				},
-				distFnExpr: distFnExpr,
-				orderExpr: &plan.Expr{
-					Typ:  plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-				},
+				distFnExpr:  distFnExpr,
+				orderExpr:   GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 				limit:       &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}}},
 				resultLimit: makePlan2Uint64ConstExprWithType(10),
 				rankOption:  &plan.RankOption{Mode: "post", Nprobe: nprobe},
@@ -442,36 +439,18 @@ func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 	scanTag := builder.genNewBindTag()
 	vecTyp := plan.Type{Id: int32(types.T_array_float32)}
 
-	priceFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "price"}}},
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 10}}}},
-			},
-		}},
-	}
+	priceFilter := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: "<"}, []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "price"}}},
+		{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 10}}}},
+	})
 
-	distFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &ObjectRef{ObjName: "l2_distance"},
-						Args: []*plan.Expr{
-							{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
-							{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
-						},
-					}},
-				},
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 0.5}}}},
-			},
-		}},
-	}
+	distFilter := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: "<"}, []*plan.Expr{
+		plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+			{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
+			{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
+		}),
+		{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 0.5}}}},
+	})
 
 	residual := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}}}
 
@@ -500,16 +479,10 @@ func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 		NodeType:    plan.Node_PROJECT,
 		BindingTags: []int32{childTag},
 		ProjectList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_float64)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &ObjectRef{ObjName: "l2_distance"},
-					Args: []*plan.Expr{
-						{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
-						{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
-					},
-				}},
-			},
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+				{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
+				{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
+			}),
 			{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 0}}},
 		},
 	}
@@ -525,15 +498,12 @@ func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 	}
 
 	vecCtx := &vectorSortContext{
-		scanNode:   scanNode,
-		sortNode:   &plan.Node{NodeType: plan.Node_SORT, Offset: &plan.Expr{}},
-		projNode:   projNode,
-		childNode:  childNode,
-		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		scanNode:    scanNode,
+		sortNode:    &plan.Node{NodeType: plan.Node_SORT, Offset: &plan.Expr{}},
+		projNode:    projNode,
+		childNode:   childNode,
+		distFnExpr:  distFnExpr,
+		orderExpr:   GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		limit:       &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 5}}}},
 		resultLimit: makePlan2Uint64ConstExprWithType(5),
 		// The default mode runs the INCLUDE filter in the search and the residual
@@ -634,11 +604,8 @@ func TestApplyIndicesForSortUsingIvfpq_Success_WithFiltersAsksForLimit(t *testin
 				{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanNode.BindingTags[0], ColPos: 1}}},
 			},
 		},
-		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		distFnExpr:  distFnExpr,
+		orderExpr:   GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		limit:       &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
 		resultLimit: &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
 		rankOption:  &plan.RankOption{Mode: "post"},

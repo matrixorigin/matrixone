@@ -200,21 +200,15 @@ func TestIssue28158CompositePrimaryKeyProofRequiresAllKeyParts(t *testing.T) {
 	}
 	require.True(t, scalarAggregateDomainHasPrimaryKeyPointFilter(binding, scan, filters))
 	require.False(t, scalarAggregateDomainHasPrimaryKeyPointFilter(binding, scan, filters[:1]))
-	orFilter := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "or"},
-		Args: []*plan.Expr{filters[0], filters[1]},
-	}}}
+	orFilter := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "or"}, []*plan.Expr{filters[0], filters[1]})
 	require.False(t, scalarAggregateDomainHasPrimaryKeyPointFilter(binding, scan, []*plan.Expr{orFilter}))
 }
 
 func issue28158EqualityFilter(tag, colPos int32, value int64) *plan.Expr {
-	return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "="},
-		Args: []*plan.Expr{
-			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: colPos}}},
-			{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: value}}}},
-		},
-	}}}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: colPos}}},
+		{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: value}}}},
+	})
 }
 
 func TestIssue28158KeepsUnsafeOrUnfilteredShapesUnchanged(t *testing.T) {

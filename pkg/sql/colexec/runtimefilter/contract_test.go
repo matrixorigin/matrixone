@@ -104,16 +104,11 @@ func TestTupleContractRejectsForgedNonVarcharResult(t *testing.T) {
 	intType := types.T_int32.ToType()
 	intPlanType := *exactContractPlanType(intType)
 	spec := &plan.RuntimeFilterSpec{
-		BuildExpr: &plan.Expr{
-			Typ: intPlanType,
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: planfunction.SerialFunctionName,
-					Obj:     planfunction.SerialFunctionEncodeID,
-				},
-				Args: []*plan.Expr{exactContractCol(intType)},
-			}},
-		},
+		BuildExpr: plan.NewFunctionExpr(
+			intPlanType,
+			&plan.ObjectRef{ObjName: planfunction.SerialFunctionName, Obj: planfunction.SerialFunctionEncodeID},
+			[]*plan.Expr{exactContractCol(intType)},
+		),
 		ProbeType:              &intPlanType,
 		KeyComponentProbeTypes: []plan.Type{intPlanType},
 		KeyEncoding: plan.
@@ -126,26 +121,15 @@ func TestTupleContractRejectsForgedNonVarcharResult(t *testing.T) {
 }
 
 func exactContractCol(typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: *exactContractPlanType(typ),
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0},
-		},
-	}
+	return plan.NewColExpr(*exactContractPlanType(typ), 0, 0, "")
 }
 
 func TestTupleComponentSlotCastContract(t *testing.T) {
 	makeCast := func(sourceType, targetType types.Type, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ: *exactContractPlanType(targetType),
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: name},
-				Args: []*plan.Expr{
-					exactContractCol(sourceType),
-					{Typ: *exactContractPlanType(targetType), Expr: &plan.Expr_T{T: &plan.TargetType{}}},
-				},
-			}},
-		}
+		return plan.NewFunctionExpr(*exactContractPlanType(targetType), &plan.ObjectRef{ObjName: name}, []*plan.Expr{
+			exactContractCol(sourceType),
+			{Typ: *exactContractPlanType(targetType), Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		})
 	}
 
 	for _, test := range []struct {
