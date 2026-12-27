@@ -319,10 +319,9 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
-	// nullAwarePlain maps a null-aware ANTI join that runs as main's plain
-	// ANTI join on a reused shuffle (nullAwareStaysPlainOnReuse) to the copy
-	// of its node that its operators are built from.
-	nullAwarePlain map[*plan.Node]*plan.Node
+	// Consumer decisions for this compilation only. The cached query retains
+	// its null-aware facts even while physical operators are being built.
+	nullAwarePlain map[*plan.Node]struct{}
 	// nullAwareLimit: see NullAwareSessionLimit.
 	nullAwareLimit nullAwareLimit
 	// Unprepared source metadata owners, never scheduled or run.
