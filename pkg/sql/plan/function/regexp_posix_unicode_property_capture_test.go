@@ -237,3 +237,182 @@ func TestRegexpPosixUnicodePropertyFolding(t *testing.T) {
 		}
 	}
 }
+
+func TestRegexpPosixUnicodeMalformedNestedSubtraction(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, pattern := range []string{
+		`^(?<v>x)[^[:digit:]-[0]`,
+		`^(?<v>x)[^[:upper:][:digit:]-[0]`,
+	} {
+		for _, matchType := range []string{"", "i"} {
+			for _, subject := range []string{"x0", "x1", "x!"} {
+				_, err := rs.regularMatchWithPureMatchType(pattern, subject, false, matchType)
+				assert.Error(t, err, "pattern=%q subject=%q flags=%q", pattern, subject, matchType)
+			}
+		}
+	}
+}
+
+func TestRegexpPosixUnicodeNestedSubtraction(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	const target = `^(?<v>[[:upper:][:digit:]-[0]])$`
+	for _, tc := range []struct {
+		name, pattern, subject, matchType string
+		binary, want                      bool
+	}{
+		{name: "target_one", pattern: target, subject: "1", matchType: "i", want: true},
+		{name: "target_zero", pattern: target, subject: "0", matchType: "i", want: false},
+		{name: "target_trailing_bracket", pattern: target, subject: "1]", matchType: "i", want: false},
+		{name: "target_other_digit", pattern: target, subject: "2", matchType: "i", want: true},
+		{name: "target_upper", pattern: target, subject: "A", matchType: "i", want: true},
+		{name: "target_lower", pattern: target, subject: "a", matchType: "i", want: true},
+		{name: "case_sensitive_one", pattern: target, subject: "1", matchType: "", want: true},
+		{name: "case_sensitive_zero", pattern: target, subject: "0", matchType: "", want: false},
+		{name: "case_sensitive_upper", pattern: target, subject: "A", matchType: "", want: true},
+		{name: "case_sensitive_lower", pattern: target, subject: "a", matchType: "", want: false},
+		{name: "binary_one", pattern: target, subject: "1", matchType: "i", binary: true, want: true},
+		{name: "binary_zero", pattern: target, subject: "0", matchType: "i", binary: true, want: false},
+		{name: "nested_empty_subtractor_zero", pattern: `^(?<v>[[:digit:]-[0-[0]]])$`, subject: "0", matchType: "i", want: true},
+		{name: "nested_empty_subtractor_one", pattern: `^(?<v>[[:digit:]-[0-[0]]])$`, subject: "1", matchType: "i", want: true},
+		{name: "outer_negation_zero", pattern: `^(?<v>[^[:upper:][:digit:]-[0]])$`, subject: "0", matchType: "i", want: true},
+		{name: "nested_nonalpha_digit", pattern: `^(?<v>[[:digit:]-[[:^alpha:]]])$`, subject: "1", matchType: "", want: false},
+		{name: "nested_nonalpha_zero", pattern: `^(?<v>[[:digit:]-[[:^alpha:]]])$`, subject: "0", matchType: "", want: false},
+		{name: "nested_nonalpha_punctuation", pattern: `^(?<v>[[:digit:]-[[:^alpha:]]])$`, subject: "!", matchType: "", want: false},
+		{name: "outer_nested_nonalpha_digit", pattern: `^(?<v>[^[:digit:]-[[:^alpha:]]])$`, subject: "1", matchType: "", want: true},
+		{name: "outer_nested_nonalpha_punctuation", pattern: `^(?<v>[^[:digit:]-[[:^alpha:]]])$`, subject: "!", matchType: "", want: true},
+		{name: "alpha_subtract_nonalpha_digit", pattern: `^(?<v>[[:alpha:]-[[:^alpha:]]])$`, subject: "1", matchType: "", want: false},
+		{name: "alpha_subtract_nonalpha_letter", pattern: `^(?<v>[[:alpha:]-[[:^alpha:]]])$`, subject: "A", matchType: "", want: true},
+		{name: "alpha_subtract_nonalpha_unicode_letter", pattern: `^(?<v>[[:alpha:]-[[:^alpha:]]])$`, subject: "é", matchType: "", want: true},
+		{name: "upper_subtract_nonalpha_digit", pattern: `^(?<v>[[:upper:]-[[:^alpha:]]])$`, subject: "1", matchType: "", want: false},
+		{name: "upper_subtract_nonalpha_upper", pattern: `^(?<v>[[:upper:]-[[:^alpha:]]])$`, subject: "A", matchType: "", want: true},
+		{name: "upper_subtract_nonalpha_lower", pattern: `^(?<v>[[:upper:]-[[:^alpha:]]])$`, subject: "a", matchType: "", want: false},
+		{name: "escaped_hyphen_digit", pattern: `^(?<v>[[:digit:]\-[[:^alpha:]]])$`, subject: "1", matchType: "", want: true},
+		{name: "escaped_hyphen_punctuation", pattern: `^(?<v>[[:digit:]\-[[:^alpha:]]])$`, subject: "!", matchType: "", want: true},
+		{name: "escaped_hyphen_literal", pattern: `^(?<v>[[:digit:]\-[[:^alpha:]]])$`, subject: "-", matchType: "", want: true},
+		{name: "escaped_hyphen_letter", pattern: `^(?<v>[[:digit:]\-[[:^alpha:]]])$`, subject: "A", matchType: "", want: false},
+		{name: "escaped_hyphen_union_digit", pattern: `^(?<v>[[:digit:]\-[:^alpha:]])$`, subject: "1", matchType: "", want: true},
+		{name: "escaped_hyphen_union_literal", pattern: `^(?<v>[[:digit:]\-[:^alpha:]])$`, subject: "-", matchType: "", want: true},
+		{name: "escaped_hyphen_union_letter", pattern: `^(?<v>[[:digit:]\-[:^alpha:]])$`, subject: "A", matchType: "", want: false},
+		{name: "escaped_hyphen_posix_union_lower_sensitive", pattern: `^(?<v>[[:digit:]\-[:^alpha:]])$`, subject: "a", matchType: "", want: false},
+		{name: "escaped_hyphen_posix_union_lower_folded", pattern: `^(?<v>[[:digit:]\-[:^alpha:]])$`, subject: "a", matchType: "i", want: false},
+		{name: "escaped_hyphen_trailing_dash_b_sensitive", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "b", matchType: "", want: false},
+		{name: "escaped_hyphen_trailing_dash_a_sensitive", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "a", matchType: "", want: true},
+		{name: "escaped_hyphen_trailing_dash_c_sensitive", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "c", matchType: "", want: true},
+		{name: "escaped_hyphen_trailing_dash_literal_sensitive", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "-", matchType: "", want: true},
+		{name: "escaped_hyphen_trailing_dash_digit_sensitive", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "1", matchType: "", want: true},
+		{name: "escaped_hyphen_trailing_dash_b_folded", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "b", matchType: "i", want: false},
+		{name: "escaped_hyphen_trailing_dash_a_folded", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "a", matchType: "i", want: true},
+		{name: "escaped_hyphen_trailing_dash_c_folded", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "c", matchType: "i", want: true},
+		{name: "escaped_hyphen_trailing_dash_literal_folded", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "-", matchType: "i", want: true},
+		{name: "escaped_hyphen_trailing_dash_digit_folded", pattern: `^(?<v>[[:digit:]\-[a-]c])$`, subject: "1", matchType: "i", want: true},
+		{name: "escaped_hyphen_posix_union_colon_sensitive", pattern: `^(?<v>[[:digit:]\-[:^alpha:]])$`, subject: ":", matchType: "", want: true},
+		{name: "escaped_hyphen_posix_union_colon_folded", pattern: `^(?<v>[[:digit:]\-[:^alpha:]])$`, subject: ":", matchType: "i", want: true},
+		{name: "outer_negation_one", pattern: `^(?<v>[^[:upper:][:digit:]-[0]])$`, subject: "1", matchType: "i", want: false},
+		{name: "outer_negation_lower", pattern: `^(?<v>[^[:upper:][:digit:]-[0]])$`, subject: "a", matchType: "i", want: false},
+		{name: "outer_negation_punctuation", pattern: `^(?<v>[^[:upper:][:digit:]-[0]])$`, subject: "!", matchType: "i", want: true},
+		{name: "inner_negation_zero", pattern: `^(?<v>[[:upper:][:digit:]-[^0]])$`, subject: "0", matchType: "i", want: true},
+		{name: "inner_negation_one", pattern: `^(?<v>[[:upper:][:digit:]-[^0]])$`, subject: "1", matchType: "i", want: false},
+		{name: "range_subtract_lower", pattern: `^(?<v>[a-z-[b]])$`, subject: "b", matchType: "i", want: false},
+		{name: "range_subtract_upper", pattern: `^(?<v>[a-z-[b]])$`, subject: "B", matchType: "i", want: false},
+		{name: "range_remaining_fold", pattern: `^(?<v>[a-z-[b]])$`, subject: "A", matchType: "i", want: true},
+		{name: "literal_hyphen_posix_adjacency", pattern: `^[[:digit:]-[:space:]]$`, subject: "-", matchType: "i", want: true},
+		{name: "literal_hyphen_after_expanded_member", pattern: `^[[:upper:][:space:]-+]$`, subject: "-", matchType: "i", want: true},
+		{name: "escaped_union_upper_digit_sensitive_one", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "1", matchType: "", want: true},
+		{name: "escaped_union_upper_digit_sensitive_trailing", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "1]", matchType: "", want: false},
+		{name: "escaped_union_upper_digit_sensitive_hyphen", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "-", matchType: "", want: true},
+		{name: "escaped_union_upper_digit_sensitive_lower", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "a", matchType: "", want: false},
+		{name: "escaped_union_upper_digit_sensitive_zero", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "0", matchType: "", want: true},
+		{name: "escaped_union_upper_digit_folded_one", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "1", matchType: "i", want: true},
+		{name: "escaped_union_upper_digit_folded_trailing", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "1]", matchType: "i", want: false},
+		{name: "escaped_union_upper_digit_folded_hyphen", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "-", matchType: "i", want: true},
+		{name: "escaped_union_upper_digit_folded_lower", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "a", matchType: "i", want: true},
+		{name: "escaped_union_upper_digit_folded_zero", pattern: `^(?<v>[[:upper:][:digit:]\-[0]])$`, subject: "0", matchType: "i", want: true},
+		{name: "escaped_union_digit_a_sensitive_one", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "1", matchType: "", want: true},
+		{name: "escaped_union_digit_a_sensitive_trailing", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "1]", matchType: "", want: false},
+		{name: "escaped_union_digit_a_sensitive_hyphen", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "-", matchType: "", want: true},
+		{name: "escaped_union_digit_a_sensitive_a", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "a", matchType: "", want: true},
+		{name: "escaped_union_digit_a_sensitive_zero", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "0", matchType: "", want: true},
+		{name: "escaped_union_digit_a_folded_one", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "1", matchType: "i", want: true},
+		{name: "escaped_union_digit_a_folded_trailing", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "1]", matchType: "i", want: false},
+		{name: "escaped_union_digit_a_folded_hyphen", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "-", matchType: "i", want: true},
+		{name: "escaped_union_digit_a_folded_a", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "a", matchType: "i", want: true},
+		{name: "escaped_union_digit_a_folded_zero", pattern: `^(?<v>[[:digit:]\-[a]])$`, subject: "0", matchType: "i", want: true},
+		{name: "property_subtract_sensitive", pattern: `^(?<v>[\p{Lu}-[A]])$`, subject: "B", matchType: "", want: true},
+		{name: "property_subtract_removed", pattern: `^(?<v>[\p{Lu}-[A]])$`, subject: "A", matchType: "", want: false},
+		{name: "property_subtract_folded", pattern: `^(?<v>[\p{Lu}-[A]])$`, subject: "a", matchType: "i", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, tc.subject, tc.binary, tc.matchType)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for _, class := range []string{`[[:upper:][:digit:]-[0]]`, `[[:digit:]-[0-[0]]]`, `[[:digit:]-[:space:]]`, `[[:digit:]\-[[:^alpha:]]]`, `[[:upper:][:digit:]\-[0]]`, `[[:digit:]\-[a]]`} {
+		end, closed := regexpCharClassEndWithStatus(class, 0)
+		require.True(t, closed, class)
+		require.Equal(t, len(class), end, class)
+		end, closed = skipRegexpClass(class, true)
+		require.True(t, closed, class)
+		require.Equal(t, len(class), end, class)
+	}
+	translated, err := translateRegexp2Pattern(`(?i)`+target, false)
+	require.NoError(t, err)
+	require.Equal(t, `(?i)^(?<v>[[:upper:]\p{Nd}-[0]])$`, translated)
+	translated, err = translateRegexp2Pattern(`(?i)^(?<v>[^[:upper:][:digit:]-[0]])$`, false)
+	require.NoError(t, err)
+	require.Equal(t, `(?i)^(?<v>[\s\S-[[:upper:]\p{Nd}-[0]]])$`, translated)
+	translated, err = translateRegexp2Pattern(`^(?<v>[[:digit:]-[[:^alpha:]]])$`, false)
+	require.NoError(t, err)
+	require.Equal(t, `^(?<v>[\p{Nd}-[`+regexpRE2NotAlphabetic+`]])$`, translated)
+	translated, err = translateRegexp2Pattern(`^(?<v>[[:digit:]\-[[:^alpha:]]])$`, false)
+	require.NoError(t, err)
+	require.Equal(t, `^(?<v>[\p{Nd}\-`+regexpRE2NotAlphabetic+`])$`, translated)
+	translated, err = translateRegexp2Pattern(`^(?<v>[[:digit:]\-[:^alpha:]])$`, false)
+	require.NoError(t, err)
+	require.Equal(t, `^(?<v>[\p{Nd}\-`+regexpRE2NotAlphabetic+`])$`, translated)
+	translated, err = translateRegexp2Pattern(`^(?<v>[[:upper:][:digit:]\-[0]])$`, false)
+	require.NoError(t, err)
+	require.Equal(t, `^(?<v>[[:upper:]\p{Nd}\-0])$`, translated)
+	translated, err = translateRegexp2Pattern(`^(?<v>[[:digit:]\-[a]])$`, false)
+	require.NoError(t, err)
+	require.Equal(t, `^(?<v>[\p{Nd}\-a])$`, translated)
+
+	matched, got, err := rs.regularSubstrWithMatchType(target, "1", 1, 1, false, "i")
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.Equal(t, "1", got)
+	at, err := rs.regularInstrWithMatchType(target, "1", 1, 1, 0, false, "i")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), at)
+	replaced, err := rs.regularReplaceWithMatchType(target, "1", `<${v}>`, 1, 0, false, "i")
+	require.NoError(t, err)
+	require.Equal(t, "<1>", replaced)
+	replaced, err = rs.regularReplaceWithMatchType(target, "0", `<${v}>`, 1, 0, false, "i")
+	require.NoError(t, err)
+	require.Equal(t, "0", replaced)
+
+	key := regexpCacheKey{pattern: target, matchType: "i"}
+	matcher := rs.icu[key]
+	require.NotNil(t, matcher)
+	cacheEntries := len(rs.icu)
+	for range 3 {
+		matched, err := rs.regularMatchWithPureMatchType(target, "1", false, "i")
+		require.NoError(t, err)
+		require.True(t, matched)
+	}
+	require.Same(t, matcher, rs.icu[key])
+	require.Len(t, rs.icu, cacheEntries)
+
+	for _, pattern := range []string{
+		`^(?<v>[[:upper:][:digit:]-[0]x])$`,
+		`^(?<v>[[:upper:][:digit:]-[0]$`,
+		`^(?<v>x)[^[:digit:]-[0`,
+		`^(?<v>x)[^[:upper:][:digit:]-[0`,
+	} {
+		_, err := rs.regularMatchWithPureMatchType(pattern, "1", false, "i")
+		require.Error(t, err, pattern)
+	}
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}

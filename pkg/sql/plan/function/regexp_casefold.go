@@ -2122,6 +2122,16 @@ func skipRegexpClass(pat string, regexp2 bool) (int, bool) {
 					break
 				}
 			}
+			if regexp2 && i >= 2 && pat[i-1] == '-' && pat[i-2] == '\\' {
+				// An escaped hyphen keeps the following nested set in the
+				// union. Do not let its closing bracket end the outer class.
+				n, closed := skipRegexpClass(pat[i:], regexp2)
+				if !closed {
+					return len(pat), false
+				}
+				i += n
+				break
+			}
 			i++
 		case '-':
 			if regexp2 && !first && i+1 < len(pat) && pat[i+1] == '[' {

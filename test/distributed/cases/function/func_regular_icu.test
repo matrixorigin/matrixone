@@ -507,3 +507,78 @@ EXECUTE regexp_posix_large_rebind USING @large_posix_alpha, @regexp_posix_large_
 DEALLOCATE PREPARE regexp_posix_large_rebind;
 -- @regex("regular expression subject exceeds the maximum supported size", true)
 SELECT REGEXP_LIKE(@large_posix_digit, '(?=[[:digit:]])[[:digit:]]');
+
+# Nested subtraction stays intact on case-insensitive compatibility classes.
+SET @regexp_posix_subtraction = '^(?<v>[[:upper:][:digit:]-[0]])$';
+SELECT REGEXP_LIKE('1', @regexp_posix_subtraction, 'i') AS subtraction_one,
+       REGEXP_LIKE('0', @regexp_posix_subtraction, 'i') AS subtraction_zero,
+       REGEXP_LIKE('1]', @regexp_posix_subtraction, 'i') AS subtraction_trailing_bracket,
+       REGEXP_LIKE('2', @regexp_posix_subtraction, 'i') AS subtraction_other_digit,
+       REGEXP_LIKE('A', @regexp_posix_subtraction, 'i') AS subtraction_upper,
+       REGEXP_LIKE('a', @regexp_posix_subtraction, 'i') AS subtraction_lower;
+SELECT REGEXP_LIKE('1', @regexp_posix_subtraction, 'c') AS subtraction_sensitive_one,
+       REGEXP_LIKE('a', @regexp_posix_subtraction, 'c') AS subtraction_sensitive_lower,
+       REGEXP_LIKE('-', '^[[:digit:]-[:space:]]$', 'i') AS subtraction_hyphen_adjacency,
+       REGEXP_LIKE('-', '^[[:digit:][:space:]-+]$', 'i') AS subtraction_literal_hyphen,
+       REGEXP_LIKE('0', '^(?<v>[[:digit:]-[0-[0]]])$', 'i') AS subtraction_nested_empty,
+       REGEXP_LIKE('!', '^(?<v>[^[:upper:][:digit:]-[0]])$', 'i') AS subtraction_outer_negation;
+SELECT REGEXP_LIKE('0', '^(?<v>[^[:upper:][:digit:]-[0]])$', 'i') AS subtraction_outer_zero,
+       REGEXP_LIKE('1', '^(?<v>[[:digit:]-[[:^alpha:]]])$', 'c') AS subtraction_nested_nonalpha_digit,
+       REGEXP_LIKE('!', '^(?<v>[[:digit:]-[[:^alpha:]]])$', 'c') AS subtraction_nested_nonalpha_punct,
+       REGEXP_LIKE('1', '^(?<v>[^[:digit:]-[[:^alpha:]]])$', 'c') AS subtraction_outer_nested_digit,
+       REGEXP_LIKE('!', '^(?<v>[^[:digit:]-[[:^alpha:]]])$', 'c') AS subtraction_outer_nested_punct,
+       REGEXP_LIKE('-', '^(?<v>[[:digit:]\\-[[:^alpha:]]])$', 'c') AS subtraction_escaped_hyphen,
+       REGEXP_LIKE('A', '^(?<v>[[:digit:]\\-[[:^alpha:]]])$', 'c') AS subtraction_escaped_hyphen_reject,
+       REGEXP_INSTR('0', '^(?<v>[^[:upper:][:digit:]-[0]])$', 1, 1, 0, 'i') = 1 AS subtraction_outer_instr,
+       REGEXP_REPLACE('0', '^(?<v>[^[:upper:][:digit:]-[0]])$', '<${v}>', 1, 0, 'i') = '<0>' AS subtraction_outer_replace;
+SELECT REGEXP_SUBSTR('1', @regexp_posix_subtraction, 1, 1, 'i') = '1' AS subtraction_substr,
+       REGEXP_INSTR('1', @regexp_posix_subtraction, 1, 1, 0, 'i') = 1 AS subtraction_instr,
+       REGEXP_REPLACE('1', @regexp_posix_subtraction, '<${v}>', 1, 0, 'i') = '<1>' AS subtraction_replace,
+       REGEXP_REPLACE('0', @regexp_posix_subtraction, '<${v}>', 1, 0, 'i') = '0' AS subtraction_replace_reject,
+       REGEXP_LIKE('0', '^(?<v>[[:upper:][:digit:]-[^0]])$', 'i') AS subtraction_inner_negation,
+       REGEXP_LIKE('1', '^(?<v>[[:upper:][:digit:]-[^0]])$', 'i') AS subtraction_inner_negation_reject;
+SET @regexp_posix_escaped_upper = '^(?<v>[[:upper:][:digit:]\\-[0]])$';
+SET @regexp_posix_escaped_digit_a = '^(?<v>[[:digit:]\\-[a]])$';
+SELECT REGEXP_LIKE('1', @regexp_posix_escaped_upper, 'c') AS escaped_union_upper_sensitive_one,
+       REGEXP_LIKE('1]', @regexp_posix_escaped_upper, 'c') AS escaped_union_upper_sensitive_trailing,
+       REGEXP_LIKE('-', @regexp_posix_escaped_upper, 'c') AS escaped_union_upper_sensitive_hyphen,
+       REGEXP_LIKE('a', @regexp_posix_escaped_upper, 'c') AS escaped_union_upper_sensitive_lower,
+       REGEXP_LIKE('0', @regexp_posix_escaped_upper, 'c') AS escaped_union_upper_sensitive_zero;
+SELECT REGEXP_LIKE('1', @regexp_posix_escaped_upper, 'i') AS escaped_union_upper_folded_one,
+       REGEXP_LIKE('1]', @regexp_posix_escaped_upper, 'i') AS escaped_union_upper_folded_trailing,
+       REGEXP_LIKE('-', @regexp_posix_escaped_upper, 'i') AS escaped_union_upper_folded_hyphen,
+       REGEXP_LIKE('a', @regexp_posix_escaped_upper, 'i') AS escaped_union_upper_folded_lower,
+       REGEXP_LIKE('0', @regexp_posix_escaped_upper, 'i') AS escaped_union_upper_folded_zero;
+SELECT REGEXP_LIKE('1', @regexp_posix_escaped_digit_a, 'c') AS escaped_union_digit_a_sensitive_one,
+       REGEXP_LIKE('1]', @regexp_posix_escaped_digit_a, 'c') AS escaped_union_digit_a_sensitive_trailing,
+       REGEXP_LIKE('-', @regexp_posix_escaped_digit_a, 'c') AS escaped_union_digit_a_sensitive_hyphen,
+       REGEXP_LIKE('a', @regexp_posix_escaped_digit_a, 'c') AS escaped_union_digit_a_sensitive_a,
+       REGEXP_LIKE('0', @regexp_posix_escaped_digit_a, 'c') AS escaped_union_digit_a_sensitive_zero;
+SELECT REGEXP_LIKE('1', @regexp_posix_escaped_digit_a, 'i') AS escaped_union_digit_a_folded_one,
+       REGEXP_LIKE('1]', @regexp_posix_escaped_digit_a, 'i') AS escaped_union_digit_a_folded_trailing,
+       REGEXP_LIKE('-', @regexp_posix_escaped_digit_a, 'i') AS escaped_union_digit_a_folded_hyphen,
+       REGEXP_LIKE('a', @regexp_posix_escaped_digit_a, 'i') AS escaped_union_digit_a_folded_a,
+       REGEXP_LIKE('0', @regexp_posix_escaped_digit_a, 'i') AS escaped_union_digit_a_folded_zero;
+SELECT REGEXP_SUBSTR('1', @regexp_posix_escaped_upper, 1, 1, 'i') = '1' AS escaped_union_substr,
+       REGEXP_INSTR('1', @regexp_posix_escaped_upper, 1, 1, 0, 'i') = 1 AS escaped_union_instr,
+       REGEXP_REPLACE('1', @regexp_posix_escaped_upper, '<${v}>', 1, 0, 'i') = '<1>' AS escaped_union_replace;
+-- @regex("regular expression subject exceeds the maximum supported size", true)
+SELECT REGEXP_LIKE(@large_posix_digit, @regexp_posix_subtraction, 'i');
+
+# Unterminated outer subtraction classes retain parser errors.
+-- @regex("error parsing regexp: unterminated", true)
+SELECT REGEXP_LIKE('x0', CONVERT(UNHEX('5e283f3c763e78295b5e5b3a64696769743a5d2d5b305d') USING utf8mb4), 'c');
+-- @regex("error parsing regexp: unterminated", true)
+SELECT REGEXP_LIKE('x0', CONVERT(UNHEX('5e283f3c763e78295b5e5b3a75707065723a5d5b3a64696769743a5d2d5b305d') USING utf8mb4), 'i');
+# A nested trailing dash remains literal when another literal follows the union.
+SET @regexp_posix_escaped_trailing_dash = '^(?<v>[[:digit:]\\-[a-]c])$';
+SELECT REGEXP_LIKE('b', @regexp_posix_escaped_trailing_dash, 'c') AS escaped_dash_b_sensitive,
+       REGEXP_LIKE('a', @regexp_posix_escaped_trailing_dash, 'c') AS escaped_dash_a_sensitive,
+       REGEXP_LIKE('c', @regexp_posix_escaped_trailing_dash, 'c') AS escaped_dash_c_sensitive,
+       REGEXP_LIKE('-', @regexp_posix_escaped_trailing_dash, 'c') AS escaped_dash_literal_sensitive,
+       REGEXP_LIKE('1', @regexp_posix_escaped_trailing_dash, 'c') AS escaped_dash_digit_sensitive;
+SELECT REGEXP_LIKE('b', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_b_folded,
+       REGEXP_LIKE('a', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_a_folded,
+       REGEXP_LIKE('c', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_c_folded,
+       REGEXP_LIKE('-', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_literal_folded,
+       REGEXP_LIKE('1', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_digit_folded;

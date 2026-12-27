@@ -1259,14 +1259,34 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed, c
 		bodyEnd--
 	}
 	foldCaseClass := !binary && caseInsensitive && closed && regexp2ClassHasCaseToken(pattern, bodyStart, bodyEnd)
+	hasSubtraction := regexp2ClassHasSubtraction(pattern, bodyStart, bodyEnd)
+	hasEscapedHyphen := regexp2ClassHasEscapedHyphen(pattern, bodyStart, bodyEnd)
 	negatedAlpha := false
+	hasTranslatedPOSIXMember := false
+	flattenEscapedHyphenClassEnd := 0
 	var body strings.Builder
 	body.Grow(end - start + 64)
 	for i := bodyStart; i < bodyEnd; {
+		if flattenEscapedHyphenClassEnd > 0 && i == flattenEscapedHyphenClassEnd-1 {
+			i = flattenEscapedHyphenClassEnd
+			flattenEscapedHyphenClassEnd = 0
+			continue
+		}
 		if foldCaseClass && body.Len() > regexp2MaxTranslatedPatternBytes {
 			return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 		}
 		if !binary && pattern[i] == '[' {
+			if closed && hasEscapedHyphen && i >= bodyStart+2 && pattern[i-1] == '-' && pattern[i-2] == '\\' {
+				if _, posix := regexpPOSIXTokenEnd(pattern, i); !posix {
+					if nestedEnd, ok := regexp2EscapedHyphenUnionEnd(pattern, i, bodyEnd); ok {
+						// A flat, non-negated nested union is associative. Omit only
+						// its brackets so regexp2 cannot close the outer class early.
+						flattenEscapedHyphenClassEnd = nestedEnd
+						i++
+						continue
+					}
+				}
+			}
 			if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok && tokenEnd <= bodyEnd {
 				token := pattern[i:tokenEnd]
 				member, _ := regexpPOSIXMember(token)
@@ -1277,14 +1297,18 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed, c
 					case "[:alpha:]":
 						member = regexp2AlphabeticProperty
 					case "[:^alpha:]":
-						// A neutral member keeps neighboring ^ and - in place.
-						// Nd is disjoint from Alphabetic.
-						negatedAlpha = true
-						member = `\p{Nd}`
+						if !hasSubtraction && !hasEscapedHyphen {
+							// A neutral member keeps neighboring ^ and - in place.
+							// Nd is disjoint from Alphabetic. Subtraction and escaped
+							// hyphens need the actual complemented member.
+							negatedAlpha = true
+							member = `\p{Nd}`
+						}
 					case "[:space:]", "[:^space:]":
 						member = token
 					}
 				}
+				hasTranslatedPOSIXMember = hasTranslatedPOSIXMember || member != token
 				if err := appendRegexpTranslatedPart(&body, member); err != nil {
 					return "", err
 				}
@@ -1298,6 +1322,13 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed, c
 				i = tokenEnd
 				continue
 			}
+		}
+		if flattenEscapedHyphenClassEnd > 0 && i == flattenEscapedHyphenClassEnd-2 && pattern[i] == '-' {
+			// Flattening [a-] before a following literal would create a-c.
+			// Preserve the nested trailing hyphen as a literal member instead.
+			body.WriteString(`\-`)
+			i++
+			continue
 		}
 		if pattern[i] != '\\' || i+1 >= bodyEnd {
 			body.WriteByte(pattern[i])
@@ -1335,6 +1366,18 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed, c
 
 	if foldCaseClass && body.Len() > regexp2MaxTranslatedPatternBytes {
 		return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
+	}
+	if hasSubtraction {
+		if closed && outerNegated && !binary && (foldCaseClass || hasTranslatedPOSIXMember) {
+			// ICU complements the completed subtraction for these POSIX classes.
+			// An unterminated class must retain its parser error instead of
+			// synthesizing the missing outer bracket.
+			// Other regexp2 classes retain their established outer-^ behavior.
+			return `[\s\S-[` + body.String() + `]]`, nil
+		}
+		// Go's regexp/syntax has no class-subtraction node. Keep nested
+		// sets in regexp2's dialect for folding and subtraction.
+		return pattern[start:bodyStart] + body.String() + pattern[bodyEnd:end], nil
 	}
 	if foldCaseClass {
 		return foldRegexp2CharClass(body.String(), outerNegated)
@@ -1456,6 +1499,89 @@ func regexpCharClassEnd(pattern string, start int) int {
 	return end
 }
 
+func regexp2SubtractionStart(pattern string, i, end int, first bool) bool {
+	if first || i+1 >= end || pattern[i] != '-' || pattern[i+1] != '[' {
+		return false
+	}
+	// A hyphen before a POSIX token remains a literal class member.
+	_, posix := regexpPOSIXTokenEnd(pattern, i+1)
+	return !posix
+}
+
+func regexp2ClassHasSubtraction(pattern string, start, end int) bool {
+	first := true
+	for i := start; i < end; {
+		if pattern[i] == '\\' {
+			length := regexpEscapeTokenLen(pattern, i)
+			if i+length > end {
+				length = end - i
+			}
+			i += length
+			first = false
+			continue
+		}
+		if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok && tokenEnd <= end {
+			i = tokenEnd
+			first = false
+			continue
+		}
+		if regexp2SubtractionStart(pattern, i, end, first) {
+			return true
+		}
+		first = false
+		i++
+	}
+	return false
+}
+
+func regexp2ClassHasEscapedHyphen(pattern string, start, end int) bool {
+	for i := start; i < end; {
+		if pattern[i] != '\\' {
+			i++
+			continue
+		}
+		length := regexpEscapeTokenLen(pattern, i)
+		if i+length > end {
+			length = end - i
+		}
+		if length == 2 && i+1 < end && pattern[i+1] == '-' {
+			return true
+		}
+		i += length
+	}
+	return false
+}
+
+// regexp2EscapedHyphenUnionEnd recognizes a flat, non-negated nested union
+// whose brackets can be removed without changing membership. Keep negated,
+// subtraction, and further nested classes grouped for their existing handling.
+func regexp2EscapedHyphenUnionEnd(pattern string, start, limit int) (int, bool) {
+	end, closed := regexpCharClassEndWithStatus(pattern, start)
+	if !closed || end > limit || end <= start+2 || pattern[start+1] == '^' {
+		return 0, false
+	}
+	bodyEnd := end - 1
+	for i := start + 1; i < bodyEnd; {
+		if pattern[i] == '\\' {
+			length := regexpEscapeTokenLen(pattern, i)
+			if i+length > bodyEnd {
+				length = bodyEnd - i
+			}
+			i += length
+			continue
+		}
+		if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok && tokenEnd <= bodyEnd {
+			i = tokenEnd
+			continue
+		}
+		if pattern[i] == '[' {
+			return 0, false
+		}
+		i++
+	}
+	return end, true
+}
+
 func regexpCharClassEndWithStatus(pattern string, start int) (int, bool) {
 	i := start + 1
 	if i < len(pattern) && pattern[i] == '^' {
@@ -1470,6 +1596,26 @@ func regexpCharClassEndWithStatus(pattern string, start int) (int, bool) {
 		}
 		if tokenEnd, ok := regexpPOSIXTokenEnd(pattern, i); ok {
 			i = tokenEnd
+			first = false
+			continue
+		}
+		if i >= start+3 && pattern[i] == '[' && pattern[i-1] == '-' && pattern[i-2] == '\\' {
+			// An escaped hyphen does not start subtraction. ICU still treats
+			// the following nested class as a union member; find its end first.
+			nestedEnd, closed := regexpCharClassEndWithStatus(pattern, i)
+			if !closed {
+				return len(pattern), false
+			}
+			i = nestedEnd
+			first = false
+			continue
+		}
+		if regexp2SubtractionStart(pattern, i, len(pattern), first) {
+			nestedEnd, closed := regexpCharClassEndWithStatus(pattern, i+1)
+			if !closed {
+				return len(pattern), false
+			}
+			i = nestedEnd
 			first = false
 			continue
 		}
