@@ -67,9 +67,7 @@ func (c sequenceShowContext) Resolve(db, name string, snapshot *plan2.Snapshot, 
 }
 
 func TestSequenceShowSession(t *testing.T) {
-	fs := testutil.NewFS(nil)
-	t.Cleanup(func() { fs.Close(context.Background()) })
-	proc := testutil.NewProcess(t, testutil.WithFileService(fs))
+	proc := testutil.NewPlanProcess(t)
 	mock := plan2.NewMockCompilerContext(false, proc)
 	client := func(program string) *Session {
 		ses := &Session{}

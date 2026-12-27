@@ -1136,7 +1136,7 @@ func Test_BuiltIn_MoShowVisibleBinArrayMetadata(t *testing.T) {
 }
 
 func Test_BuiltIn_MoShowVisibleBinEnumAndSetPayload(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range []struct {
 		oid              types.T

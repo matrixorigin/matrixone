@@ -19,13 +19,14 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 // summation, l1_norm and l2_norm take the narrow vector types directly and return DOUBLE;
 // subvector slices them and keeps their type (#31666).
 func TestNarrowArrayReductionsAndSubvector(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	bf16 := func(v ...float32) []types.BF16 { return types.Float32ToBF16Slice(v) }
 	f16 := func(v ...float32) []types.Float16 { return types.Float32ToFloat16Slice(v) }
 	i64 := func(v int64) FunctionTestInput { return NewFunctionTestInput(types.T_int64.ToType(), []int64{v}, nil) }

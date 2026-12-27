@@ -571,7 +571,7 @@ func TestCeil(t *testing.T) {
 		0, 2, 5, 9, 17, 33, 65, math.MaxInt64, math.MaxFloat64, 0}, [3]string{"test ceil", "test ceil", "test ceil"})
 
 	// do the test work.
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		var fcTC FunctionTestCase
@@ -626,7 +626,7 @@ func TestCeilDecimal128RequestedScale(t *testing.T) {
 }
 
 func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	decimalType := types.New(types.T_decimal128, 38, 20)
 	value, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
@@ -672,7 +672,7 @@ func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
 }
 
 func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	decimalType := types.New(types.T_decimal128, 38, 20)
 	positive, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
@@ -752,7 +752,7 @@ func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
 }
 
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	decimalType := types.New(types.T_decimal128, 19, 0)
 	values := make([]types.Decimal128, 0, 6)
@@ -792,7 +792,7 @@ func TestFloor(t *testing.T) {
 		0, 1, 4, 8, 16, 32, 64, math.MaxInt64, math.MaxFloat64, 0}, [3]string{"test floor uint64", "test floor int64", "test floor floa64"})
 
 	// do the test work.
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		var fcTC FunctionTestCase
@@ -813,7 +813,7 @@ func TestFloor(t *testing.T) {
 }
 
 func TestFloorStrSkipsNullAndMaskedRows(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	for _, tc := range []struct {
@@ -882,7 +882,7 @@ func TestFloorStrSkipsNullAndMaskedRows(t *testing.T) {
 }
 
 func TestFloorStrDecimalPlacesMustBeConstant(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	for _, tc := range []struct {
@@ -962,7 +962,7 @@ func TestRound(t *testing.T) {
 	testCases := initRoundTestCase()
 
 	// do the test work.
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		var fcTC FunctionTestCase
@@ -4601,7 +4601,7 @@ func TestFindInSet(t *testing.T) {
 }
 
 func TestFindInSetConstantInputs(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	typ := types.T_varchar.ToType()
 	for _, tc := range []struct {
@@ -4656,7 +4656,7 @@ func TestFindInSetEmptyStringListInt32ResultWrapper(t *testing.T) {
 }
 
 func TestFindInSetListBoundaries(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	// Pin the boundary scan to the byte domain: under the default general_ci
 	// varchar charset the needle "A" fold-matches the member "a" (issue
@@ -4942,7 +4942,7 @@ func TestInstr(t *testing.T) {
 }
 
 func TestInstrConstantArguments(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	varchar := types.T_varchar.ToType()
 	cases := []struct {
@@ -5442,7 +5442,7 @@ func TestUnsignedFloorAndTruncateDigits(t *testing.T) {
 		{"truncate", TruncateUint64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 			for _, c := range []struct {
 				digits int64
@@ -5465,7 +5465,7 @@ func TestUnsignedFloorAndTruncateDigits(t *testing.T) {
 func TestTruncate(t *testing.T) {
 	testCases := initTruncateTestCase()
 
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		checkNamedFunction(t, proc, TruncateFloat64, tc.info, tc.expect, tc.inputs...)
@@ -5484,7 +5484,7 @@ func TestMathPrecisionNullContract(t *testing.T) {
 		{"truncate", TruncateFloat64, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 			for _, nullValue := range []bool{false, true} {
 				checkFunction(t, proc, tc.fn,
@@ -5514,7 +5514,7 @@ func TestRoundAndTruncateReusePrecisionFrame(t *testing.T) {
 		{"truncate", TruncateFloat64, []float64{140, 149}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 			result := vector.NewFunctionResultWrapper(types.T_float64.ToType(), proc.Mp())
 			defer result.Free()
@@ -5558,7 +5558,7 @@ func TestRoundAndTruncateReusePrecisionFrame(t *testing.T) {
 }
 
 func TestRoundAndTruncateWithDynamicDigits(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{123.4567, 123.4567, 123.4567, 123.4567, -123.4567, 123.4567}, nil)
 	digits := NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1, 2, -1, 1, 0}, []bool{false, false, false, false, false, true})
@@ -9789,7 +9789,7 @@ func TestReplaceVectorAndConstantInputs(t *testing.T) {
 		{"per-row arguments", []string{"Matrix", "Origin"}, []string{"a", "i"}, []string{"b", "d"}, []string{"Mbtrix", "Ordgdn"}, false, false, false},
 		{"single row", []string{"cool"}, []string{"o"}, []string{"a"}, []string{"caal"}, false, false, false},
 	}
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -9885,7 +9885,7 @@ func TestReplaceIdentitySemantics(t *testing.T) {
 		},
 	}
 
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -9925,7 +9925,7 @@ func TestReplaceIdentitySemantics(t *testing.T) {
 }
 
 func TestReplaceIdentityPreservesAppendErrors(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range []struct {
 		name, needle, replacement string
@@ -9974,7 +9974,7 @@ func BenchmarkReplaceIdentity(b *testing.B) {
 		{name: "longer than source last byte different", needle: longNeedle, replacement: string(longReplacementDifferent)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			proc := newMemoryFunctionTestProcess(b)
+			proc := testutil.NewPlanProcess(b)
 			b.Cleanup(func() { proc.Free(); require.Zero(b, proc.Mp().CurrNB()) })
 			typ := types.T_varbinary.ToType()
 			fc := NewFunctionTestCase(proc,

@@ -36,7 +36,7 @@ import (
 
 // TestCastStringWidthContracts preserves the string and JSON width-owner contracts.
 func TestCastStringWidthContracts(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -1058,7 +1058,7 @@ func TestJSONBlobAssignmentWidthWarning(t *testing.T) {
 // Binary assignment widths count bytes, even when a truncated payload is not
 // valid UTF-8. SQL mode/IGNORE belongs to the existing assignment cast owner.
 func TestCastBinaryAssignmentByteWidth(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
 		for _, tc := range []struct {
@@ -1204,7 +1204,7 @@ func TestNumericBinaryAssignmentSQLModes(t *testing.T) {
 						continue
 					}
 					t.Run(fmt.Sprintf("%s/%s/%d/%s", input.name, oid, width, mode), func(t *testing.T) {
-						proc := newMemoryFunctionTestProcess(t)
+						proc := testutil.NewPlanProcess(t)
 						t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 						proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) {
 							if mode == "nonstrict" {

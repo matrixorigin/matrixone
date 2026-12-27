@@ -5906,7 +5906,7 @@ func initRtrimTestCase() []scalarCase {
 func TestRtrim(t *testing.T) {
 	testCases := initRtrimTestCase()
 
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		checkNamedFunction(t, proc, Rtrim, tc.info, tc.expect, tc.inputs...)
@@ -5914,7 +5914,7 @@ func TestRtrim(t *testing.T) {
 }
 
 func TestRtrimNullAndWhitespace(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	nulls := []bool{false, true, false, false, false, false}
 	checkFunction(t, proc, Rtrim,
@@ -5958,7 +5958,7 @@ func initReverseTestCase() []scalarCase {
 }
 
 func TestReverseConstantAndNull(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, c := range []struct {
 		name   string

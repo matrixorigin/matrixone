@@ -14,13 +14,14 @@ package function
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 	"testing"
 )
 
 // Share the unchanged process configuration; each serial case owns fresh vectors.
 func TestArrayMath(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	cases := []struct {
 		name, function string
 		inputs         []FunctionTestInput
