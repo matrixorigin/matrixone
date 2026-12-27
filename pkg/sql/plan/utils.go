@@ -1626,7 +1626,7 @@ func (builder *QueryBuilder) unwindTupleComparison(nonEqOp, op string, leftExprs
 		return builder.bindSubqueryComparison(op, leftExprs[idx], rightExprs[idx], ctx)
 	}
 
-	expr, err := builder.bindSubqueryComparison(nonEqOp, DeepCopyExpr(leftExprs[idx]), DeepCopyExpr(rightExprs[idx]), ctx)
+	expr, err := builder.bindSubqueryComparison(nonEqOp, ctx.copyComparisonExpr(leftExprs[idx]), ctx.copyComparisonExpr(rightExprs[idx]), ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,8 @@ package function
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -94,6 +96,81 @@ func matchUnicodeWeights(ctx context.Context, value, pattern []byte, escape rune
 	}
 }
 
+// Collation 224 has no contractions. Its primary weights concatenate in
+// code point order. Populate only the BMP pages used by a query, using the
+// same UCA table as persisted keys. Zero means to use the original encoder.
+var unicodeCIASCII = func() [utf8.RuneSelf]uint16 {
+	var weights [utf8.RuneSelf]uint16
+	for i := range weights {
+		w := unicodeCI.WeightString(nil, []byte{byte(i)}, 0)
+		if len(w) == 2 {
+			weights[i] = binary.BigEndian.Uint16(w)
+		}
+	}
+	return weights
+}()
+
+var unicodeCIPages [256]struct {
+	once    sync.Once
+	weights [256]uint32
+}
+
+func unicodeCIWeightPage(pageNum int) *[256]uint32 {
+	page := &unicodeCIPages[pageNum]
+	page.once.Do(func() {
+		var src [utf8.UTFMax]byte
+		var dst [8]byte
+		for i := range page.weights {
+			n := utf8.EncodeRune(src[:], rune(pageNum<<8|i))
+			w := unicodeCI.WeightString(dst[:0], src[:n], 0)
+			switch len(w) {
+			case 2:
+				page.weights[i] = uint32(binary.BigEndian.Uint16(w))
+			case 4:
+				page.weights[i] = binary.BigEndian.Uint32(w)
+			}
+		}
+	})
+	return &page.weights
+}
+
+func unicodeCIKeyWeights(dst, value []byte) []byte {
+	pageNum := -1
+	var page *[256]uint32
+	for len(value) != 0 {
+		if value[0] < utf8.RuneSelf {
+			w := unicodeCIASCII[value[0]]
+			if w == 0 {
+				return unicodeCI.WeightString(dst, value, 0)
+			}
+			dst = binary.BigEndian.AppendUint16(dst, w)
+			value = value[1:]
+			continue
+		}
+
+		r, n := utf8.DecodeRune(value)
+		if r > 0xffff || r == utf8.RuneError {
+			return unicodeCI.WeightString(dst, value, 0)
+		}
+		nextPage := int(r) >> 8
+		if nextPage != pageNum {
+			pageNum = nextPage
+			page = unicodeCIWeightPage(pageNum)
+		}
+		w := page[byte(r)]
+		switch {
+		case w == 0:
+			return unicodeCI.WeightString(dst, value, 0)
+		case w <= 0xffff:
+			dst = binary.BigEndian.AppendUint16(dst, uint16(w))
+		default:
+			dst = binary.BigEndian.AppendUint32(dst, w)
+		}
+		value = value[n:]
+	}
+	return dst
+}
+
 func unicodeCIKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
 	input := vector.GenerateFunctionStrParameter(args[0])
 	out := vector.MustFunctionResult[types.Varlena](result)
@@ -103,7 +180,7 @@ func unicodeCIKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ 
 		null = null || selected.Contains(row)
 		key = key[:0]
 		if !null {
-			key = unicodeCI.WeightString(key, v, 0)
+			key = unicodeCIKeyWeights(key, v)
 			for bytes.HasSuffix(key, unicodeSpaceWeight) {
 				key = key[:len(key)-len(unicodeSpaceWeight)]
 			}

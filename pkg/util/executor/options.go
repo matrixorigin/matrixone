@@ -653,6 +653,15 @@ func (opts StatementOption) WithInheritedGenerated(generated map[string]tree.Inh
 	return opts
 }
 
+func (opts StatementOption) InheritedRawUniqueIndexes() map[string]bool {
+	return opts.inheritedRawUniqueIndexes
+}
+
+func (opts StatementOption) WithInheritedRawUniqueIndexes(raw map[string]bool) StatementOption {
+	opts.inheritedRawUniqueIndexes = raw
+	return opts
+}
+
 func (opts StatementOption) InheritedLegacyBinaryPrefixIndexes() map[string]bool {
 	return opts.inheritedLegacyBinaryPrefixIndexes
 }

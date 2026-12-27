@@ -189,6 +189,7 @@ id    name
 2    apple
 SELECT * FROM t_query_collate WHERE name COLLATE utf8mb4_general_ci = 'apple' ORDER BY id;
 id    name
+1    Apple
 2    apple
 CREATE TABLE t_type_conversion (
 id INT PRIMARY KEY,

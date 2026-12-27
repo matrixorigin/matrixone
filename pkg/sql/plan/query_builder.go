@@ -1379,6 +1379,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		clear(node.ProjectList[width:])
 		node.ProjectList = node.ProjectList[:width]
 
+		if !pruneOutput && int(nodeID) < len(builder.ctxByNode) {
+			if err := builder.ctxByNode[nodeID].bindSetGroupKeys(builder.GetContext(), node); err != nil {
+				return nil, err
+			}
+		}
+
 		// Only a surviving UNION can authorize local duplicate suppression.
 		// Its children now have their final probe orientation and projections.
 		if node.NodeType == plan.Node_UNION && slices.Contains(builder.distinctPageUnions, nodeID) && builder.canUseDistinctPageProbe() {
@@ -3806,6 +3812,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// Use COALESCE coercion for each output column. In a comparison
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
+	var unicodeOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -3881,6 +3888,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
 				if hasSetCollation {
 					setCollation.apply(&targetType)
+					// Resolve the logical domain in each branch before casts
+					// erase its provenance. Keep the existing physical type.
+					if setCollation.identity == types.EnumCollationGeneralCI && unicodeCISetOutput(subCtxList, columnIdx) {
+						unicodeOutputs = append(unicodeOutputs, columnIdx)
+					}
 				}
 			}
 
@@ -3953,6 +3965,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			if i < len(ctx.headings) {
 				builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
 			}
+		}
+		// Keep the resolved identity on intermediate set outputs too. A
+		// repeated UNION may also become a DISTINCT on this projection.
+		for _, idx := range unicodeOutputs {
+			ctx.rememberUnicodeCI(projectList[idx], true)
 		}
 		return projectList
 	}
@@ -4096,6 +4113,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		if slot := ctx.quotients.columns[pos].digits.GetCol(); slot != nil {
 			slot.RelPos = lastTag
 		}
+	}
+	for _, idx := range unicodeOutputs {
+		ctx.rememberUnicodeCI(ctx.projects[idx], true)
 	}
 	// A SQL set operation preserves a special type only when a single branch
 	// supplies it and all other branches are untyped NULLs. Two ENUM/SET
@@ -10044,7 +10064,7 @@ func (builder *QueryBuilder) appendAggNode(
 				return
 			}
 		}
-		key, _, keyErr := PhysicalEqualityKey(builder.GetContext(), equality)
+		key, _, keyErr := ctx.groupEqualityKey(builder.GetContext(), equality)
 		if keyErr != nil {
 			err = keyErr
 			return
@@ -10788,14 +10808,9 @@ func appendSelectList(
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
 				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
 			} else {
-				for {
-					if parenExpr, ok := expr.(*tree.ParenExpr); ok {
-						expr = parenExpr.Expr
-					} else {
-						break
-					}
-				}
-				headingExpr := expr
+				// Parentheses may carry COLLATE. Strip them for the heading
+				// only, keeping the complete expression for binding.
+				headingExpr := unwrapParenExpr(expr)
 				if selectExpr.DisplayExpr != nil {
 					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
 				}
@@ -12485,8 +12500,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			return moerr.NewSyntaxErrorf(builder.GetContext(), "table name %q specified more than once", table)
 		}
 
+		var unicodeCI []bool
 		if node.NodeType == plan.Node_TABLE_SCAN {
-			node.TableDef = bindRawTextKeys(node.TableDef)
+			node.TableDef, unicodeCI = bindTableTextColumns(builder.GetContext(), node.TableDef)
 		}
 		colLength := len(node.TableDef.Cols)
 		cols = make([]string, colLength)
@@ -12528,6 +12544,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding = NewBinding(tag, nodeID, db, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
 		binding.originCols = originCols
+		binding.unicodeCI = unicodeCI
 	} else {
 		// Subquery
 		subCtx := builder.ctxByNode[nodeID]
@@ -12569,7 +12586,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			}
 			originCols[i] = cols[i]
 			cols[i] = sqlcompat.ToLower(cols[i])
-			types[i] = &projects[i].Typ
+			types[i] = projectedColumnType(projects[i])
 			colIsHidden[i] = false
 			if orderType := subCtx.mysqlSpecialOrderTypeForProject(int32(i)); orderType != nil {
 				if mysqlSpecialOrderTypes == nil {
@@ -12586,6 +12603,11 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
 		if subCtx.division.working {
 			binding.quotients = subCtx.quotients
+		}
+		for i := range headings {
+			if subCtx.unicodeCIResult(projects[i]) {
+				binding.markUnicodeCIColumn(i)
+			}
 		}
 	}
 
