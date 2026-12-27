@@ -33,9 +33,11 @@ out-of-day clocks and `date64` values that do not represent whole days.
 
 Reject boolean values outside 0/1; boolean-to-integer conversion remains lossless.
 
-For an Arrow extension field, apply the same checked conversion to its storage
-type, including nested extensions. Wrap the validated array without recasting
-its values. Preserve the requested field metadata and nullability.
+Resolve dictionary value types and extension storage types before checking
+the column, including nested combinations. Uploads normalize the checked
+values to the wire schema. Queries encode them per batch, preserving field
+metadata, nullability, dictionary index type and the ordered flag. Equal
+converted values share an index. Reject a batch if its indices do not fit.
 
 For a floating-point target, compare integer conversions in the source
 integer type. Check decimals and finite ASCII numeric text against the
@@ -71,9 +73,10 @@ Preserve declared/protocol scalar types and NULLs, reject requested lossy conver
 | S09 | SQLAlchemy 1.4.54/2.1.4 and PyArrow 18.0/18.1/21 | Compatibility matrix passes without skips | Full `tests/analytics` matrix |
 | S10 | Two-second TIME to seconds/milliseconds/microseconds/nanoseconds; default Parquet `time32(ms)`; fractional narrowing | Correct units and NULLs; lossy narrowing closes the stream and allows pool reuse | `test_time_units.py` offline and native cases |
 | S11 | DECIMAL to float32 and float64, including large scales, integer boundaries and overflow | Preserve exact values and NULLs and reject rounding | `test_decimal_result_rejects_inexact_float`, `test_decimal_result_preserves_exact_float_regardless_of_scale`, `test_decimal_result_float32_range` |
-| S12 | Plain and wrapped fields, including a later inexact batch | Enforce the same storage checks, preserve metadata and release the connection on failure | `test_extension_result_checks_storage_values`, `test_inexact_decimal_closes_async_stream_after_exact_batch` |
+| S12 | Plain, dictionary and extension fields, including a later inexact batch | Enforce the same value checks, preserve metadata and release the connection on failure | `test_extension_result_checks_storage_values`, `test_inexact_decimal_closes_async_stream_after_exact_batch` |
 | S13 | Integer and text to floats, large decimal rescaling | Accept exactly representable values and reject rounding or overflow | `test_exact_numeric_result_preserves_value_or_fails`, `test_decimal_result_rescales_large_values_in_both_directions` |
-| S13 | Numeric inputs for time and date fields | Preserve integer units and reject invalid clock or date storage before delivery | `test_temporal_result_preserves_integer_units_and_valid_dates`, `test_temporal_result_rejects_loss_and_invalid_storage` |
+| S14 | Numeric inputs for time and date fields | Preserve integer units and reject invalid clock or date storage before delivery | `test_temporal_result_preserves_integer_units_and_valid_dates`, `test_temporal_result_rejects_loss_and_invalid_storage` |
+| S15 | Dictionary index at its capacity | Count distinct converted values per batch and reject overflow | `test_dictionary_result_index_limit_counts_distinct_converted_values` |
 
 ## Implementation and validation
 

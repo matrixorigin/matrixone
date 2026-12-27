@@ -266,10 +266,22 @@ def _ddl_columns(schema):
     )
 
 
+def _value_type(dtype):
+    """Resolve the type whose values must be checked, independent of their encoding."""
+    pa = _arrow()
+    while True:
+        if pa.types.is_dictionary(dtype):
+            dtype = dtype.value_type
+        elif isinstance(dtype, pa.BaseExtensionType):
+            dtype = dtype.storage_type
+        else:
+            return dtype
+
+
 def _validate_scan_precision(schema):
     pa = _arrow()
     for field in schema:
-        dtype = field.type.value_type if pa.types.is_dictionary(field.type) else field.type
+        dtype = _value_type(field.type)
         if (pa.types.is_timestamp(dtype) or pa.types.is_time(dtype)) and dtype.unit == "ns":
             raise TypeError(
                 "Nanosecond file column %s cannot be scanned losslessly by MatrixOne; "
@@ -281,7 +293,7 @@ def _wire_schema(schema):
     pa = _arrow()
     fields = []
     for f in schema:
-        dtype = f.type.value_type if pa.types.is_dictionary(f.type) else f.type
+        dtype = _value_type(f.type)
         if pa.types.is_decimal128(dtype):
             dtype = pa.decimal128(max(19, dtype.precision), dtype.scale)
         elif pa.types.is_timestamp(dtype):
@@ -540,7 +552,7 @@ def _exact_decimals(source, target, column):
         raise ValueError("Invalid or inexact decimal in %s" % column) from exc
 
 
-def _exact_floats(source, target, column, values):
+def _exact_floats(source, target, column, values, *, dictionary=False):
     pa = _arrow()
     if pa.types.is_integer(source.type):
         # Arrow can round to half precision and reject exact powers of two
@@ -548,6 +560,14 @@ def _exact_floats(source, target, column, values):
         return _roundtrip_cast(source, target, column, safe=False)
 
     if not pa.types.is_floating(source.type):
+        # Parse repeated text and decimals once per distinct input. The result
+        # encoder still merges equivalent spellings such as "1" and "1.0".
+        if dictionary and len(source) > 1:
+            encoded = source.dictionary_encode()
+            if len(encoded.dictionary) < len(source) - source.null_count:
+                checked = _exact_floats(encoded.dictionary, target, column, None)
+                return checked.take(encoded.indices)
+
         # Text and decimals must first be exactly representable in binary64.
         # Casting back to the source scale would conceal rounding such as 0.1.
         if values is None:
@@ -586,16 +606,12 @@ def _validate_temporal(array, column):
 
 
 def _checked_cast(source, field, column, values=None):
-    """Convert one typed column. Query callers already have detached Python values."""
+    """Convert to the underlying value type shared by query and upload."""
     pa = _arrow()
     t = pa.types
-    target = field.type
-    if isinstance(target, pa.BaseExtensionType):
-        storage = _checked_cast(source, field.with_type(target.storage_type), column, values)
-        return pa.ExtensionArray.from_storage(target, storage)
-
     if not field.nullable and source.null_count:
         raise ValueError("NULL in non-nullable %s" % column)
+    target = _value_type(field.type)
     if t.is_time(target):
         if source.type == pa.duration("us"):
             # SQL TIME arrives as a duration. Only this representation uses
@@ -620,12 +636,32 @@ def _checked_cast(source, field, column, values=None):
             return source.cast(target, safe=True)
         if t.is_decimal(target):
             return _exact_decimals(source, target, column)
-        return _exact_floats(source, target, column, values)
+        return _exact_floats(source, target, column, values, dictionary=t.is_dictionary(field.type))
 
     array = source.cast(target, safe=True)
     if t.is_date64(target):
         _validate_temporal(array, column)
     return array
+
+
+def _encode_result(array, target, column):
+    """Restore the requested representation without casting the checked values again."""
+    if array.type == target:
+        return array
+    pa = _arrow()
+    if isinstance(target, pa.BaseExtensionType):
+        return pa.ExtensionArray.from_storage(target, _encode_result(array, target.storage_type, column))
+
+    # Arrow has no float16 dictionary kernel. Encode its bits without rounding.
+    half = pa.types.is_float16(array.type)
+    encoded = (array.view(pa.uint16()) if half else array).dictionary_encode()
+    labels = encoded.dictionary.view(array.type) if half else encoded.dictionary
+    try:
+        indices = encoded.indices.cast(target.index_type, safe=True)
+    except pa.ArrowInvalid as exc:
+        raise ValueError("Too many distinct values for %s indices in %s" % (target.index_type, column)) from exc
+    dictionary = _encode_result(labels, target.value_type, column)
+    return pa.DictionaryArray.from_arrays(indices, dictionary, ordered=target.ordered)
 
 
 def _rows_to_batch(rows, source_schema, schema):
@@ -640,7 +676,8 @@ def _rows_to_batch(rows, source_schema, schema):
             # Building the requested target directly can silently truncate
             # fractional values, even with safe=True.
             source = _boolean_array(values, column) if pa.types.is_boolean(dtype) else pa.array(values, type=dtype)
-            arrays.append(_checked_cast(source, field, column, values))
+            checked = _checked_cast(source, field, column, values)
+            arrays.append(_encode_result(checked, field.type, column))
         return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
@@ -1137,8 +1174,6 @@ def _upload_batch(batch, schema, wire):
     for source, field, dest in zip(batch.columns, schema, wire):
         while pa.types.is_dictionary(source.type) or isinstance(source.type, pa.BaseExtensionType):
             source = source.dictionary_decode() if pa.types.is_dictionary(source.type) else source.storage
-        if pa.types.is_dictionary(field.type):
-            field = field.with_type(field.type.value_type)
         column = "input column %s" % field.name
         try:
             array = _checked_cast(source, field, column)

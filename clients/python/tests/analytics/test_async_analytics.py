@@ -56,7 +56,9 @@ async def test_async_stream_exact_types_empty_result_and_early_close(trial, asyn
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('dtype', [pa.float64(), pa.opaque(pa.float64(), 'amount', 'mo')])
+@pytest.mark.parametrize(
+    'dtype', [pa.float64(), pa.opaque(pa.float64(), 'amount', 'mo'), pa.dictionary(pa.int16(), pa.float64())]
+)
 async def test_inexact_decimal_closes_async_stream_after_exact_batch(async_client, dtype):
     sql = (
         "SELECT CAST(v AS DECIMAL(30,11)) AS amount FROM "

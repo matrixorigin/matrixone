@@ -245,18 +245,34 @@ def test_decimal_result_float32_range():
         (pa.int64(), pa.float16(), 65504, 65536),
         (pa.int64(), pa.float32(), 2**25, 2**25 + 1),
         (pa.uint64(), pa.float64(), 2**63, 2**64 - 1),
+        (pa.string(), pa.float16(), "0.125", "2049"),
         (pa.string(), pa.float64(), "1.25e-1", "9007199254740993"),
         (pa.large_string(), pa.float32(), "16777216", "16777217"),
         (pa.binary(), pa.float64(), b"-0.125", b"1e500"),
     ],
 )
-def test_exact_numeric_result_preserves_value_or_fails(source_type, target_type, exact, inexact):
+@pytest.mark.parametrize("dictionary", [False, True], ids=["plain", "dictionary"])
+def test_exact_numeric_result_preserves_value_or_fails(source_type, target_type, exact, inexact, dictionary):
     source = pa.schema([("v", source_type)])
+    if dictionary:
+        target_type = pa.dictionary(pa.int8(), target_type, ordered=True)
     target = pa.schema([("v", target_type)])
-    result = _rows_to_batch([(None,), (exact,)], source, target)
-    assert result.column(0).to_pylist() == [None, float(exact)]
+    result = _rows_to_batch([(None,), (exact,), (exact,)], source, target)
+    assert result.schema == target
+    assert result.column(0).to_pylist() == [None, float(exact), float(exact)]
     with pytest.raises(ValueError, match="result column v"):
-        _rows_to_batch([(exact,), (inexact,)], source, target)
+        _rows_to_batch([(exact,), (inexact,), (inexact,)], source, target)
+
+
+def test_dictionary_result_index_limit_counts_distinct_converted_values():
+    source = pa.schema([("v", pa.string())])
+    target = pa.schema([("v", pa.dictionary(pa.int8(), pa.float64()))])
+    rows = [(str(i),) for i in range(128)] + [("1.0",), ("1",), (None,)]
+    column = _rows_to_batch(rows, source, target).column(0)
+    assert column.indices.to_pylist() == list(range(128)) + [1, 1, None]
+    assert column.dictionary.to_pylist() == list(range(128))
+    with pytest.raises(ValueError, match="int8 indices in result column v"):
+        _rows_to_batch(rows + [("128",)], source, target)
 
 
 def test_decimal_result_rescales_large_values_in_both_directions():
@@ -278,13 +294,17 @@ def test_decimal_result_rescales_large_values_in_both_directions():
         (pa.duration("us"), pa.time32("s"), timedelta(seconds=2), time(0, 0, 2), timedelta(days=1)),
     ],
 )
-def test_extension_result_checks_storage_values(source_type, storage_type, valid, expected, invalid):
+@pytest.mark.parametrize("dictionary", [False, True], ids=["extension", "extension-dictionary"])
+def test_extension_result_checks_storage_values(source_type, storage_type, valid, expected, invalid, dictionary):
     source = pa.schema([("v", source_type)])
-    wrapped = pa.opaque(pa.opaque(storage_type, "inner", "mo"), "outer", "mo")
+    inner = pa.opaque(storage_type, "inner", "mo")
+    if dictionary:
+        inner = pa.dictionary(pa.uint16(), inner, ordered=True)
+    wrapped = pa.opaque(inner, "outer", "mo")
     target = pa.schema([pa.field("v", wrapped, metadata={"unit": "test"})])
     batch = _rows_to_batch([(valid,), (None,)], source, target)
     assert batch.schema.equals(target, check_metadata=True)
-    assert batch.column(0).storage.storage.to_pylist() == [expected, None]
+    assert batch.column(0).to_pylist() == [expected, None]
     with pytest.raises(ValueError):
         _rows_to_batch([(valid,), (invalid,)], source, target)
 

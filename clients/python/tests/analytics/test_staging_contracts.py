@@ -125,6 +125,7 @@ def assert_rejected_input(data, tmp_path, schema, column):
         (pa.array([0.1]), pa.decimal128(38, 6)),
         (pa.array([Decimal(2**64 - 1)], pa.decimal128(20, 0)), pa.decimal128(38, 30)),
         (pa.array(['1e500']), pa.float64()),
+        (pa.array(['9007199254740993']), pa.dictionary(pa.int8(), pa.dictionary(pa.int16(), pa.float64()))),
         (pa.array([b'0.1']), pa.float32()),
         (pa.array([2]), pa.bool_()),
         (pa.array([1], pa.int64()), pa.date64()),
@@ -133,6 +134,19 @@ def assert_rejected_input(data, tmp_path, schema, column):
 )
 def test_checked_staging_rejects_inexact_or_invalid_values(tmp_path, values, target):
     assert_rejected_input(pa.table({'v': values}), tmp_path, pa.schema([('v', target)]), 'v')
+
+
+def test_checked_staging_normalizes_nested_dictionary_values(tmp_path):
+    dtype = pa.dictionary(pa.int8(), pa.dictionary(pa.int16(), pa.decimal128(8, 2)))
+    schema = pa.schema([('v', dtype)])
+    staged, paths = stage(pa.table({'v': ['1.25', None]}), tmp_path, schema=schema)
+    try:
+        with pa.ipc.open_file(staged.path) as reader:
+            assert reader.schema.types == [pa.decimal128(19, 2)]
+            assert reader.read_all()['v'].to_pylist() == [Decimal('1.25'), None]
+    finally:
+        for path in paths:
+            os.unlink(path)
 
 
 def test_checked_staging_projects_pandas_before_casting(tmp_path):

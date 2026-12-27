@@ -341,6 +341,8 @@ def test_result_conversion_failure_releases_connection(trial):
         ("SELECT CAST(16777217 AS DECIMAL(10,0)) AS n", pa.float32()),
         ("SELECT CAST(2049 AS INT) AS n", pa.float16()),
         ("SELECT '9007199254740993' AS n", pa.float64()),
+        ("SELECT '9007199254740993' AS n", pa.dictionary(pa.int32(), pa.float64())),
+        ("SELECT '16777217' AS n", pa.dictionary(pa.int32(), pa.float32())),
         ("SELECT CAST('2026-10-13 01:02:03.000001' AS DATETIME(6)) AS n", pa.timestamp("ms")),
         ("SELECT CAST('2026-10-13 01:02:03' AS DATETIME(6)) AS n", pa.date32()),
     ],

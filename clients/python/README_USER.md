@@ -323,8 +323,10 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
   SQL `TIME` values are rescaled from microseconds. Integers supplied for
   clock fields count ticks in the requested unit. Clock values must fit
   within one day and `date64` values must represent whole days.
-  Arrow extension types follow the same checks as their underlying storage
-  types. Returned batches preserve the requested extension and field metadata.
+  Dictionary and extension fields use the same checks as plain values.
+  Each batch preserves the requested encoding and field metadata. Choose a
+  dictionary index wide enough for the distinct values in one batch. For
+  example, `int8` holds 128 distinct non-null values.
 - Queries enable strict SQL mode and use UTC for protocol timestamps. Normal
   stream exhaustion restores both session settings and returns the connection;
   early close or conversion failure discards it instead of draining unread rows.
