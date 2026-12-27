@@ -220,8 +220,7 @@ install/include/usearch.h: $(USEARCH_DEPS) | init
 		sed -i -e "s/march=native/march=armv8-a/g" $(USEARCH_DIR)/CMakeLists.txt; \
 	fi
 # Keep integer dot products exact through 65535 dimensions (255^2 * 65535
-# fits uint32). Finish 1 - dot and cosine normalization in double before
-# USearch rounds the distance to float32 for candidate selection.
+# fits uint32). Keep IP in double through native Top-K and the wide\n# output used for shard merging. The original C distance ABI stays float.
 	patch -d $(USEARCH_DIR) -p1 < usearch-integer.patch
 	(cd $(USEARCH_DIR) && cmake -B build $(USEARCH_CMAKE_FLAG) && cmake --build build --config Release)
 ifeq ($(UNAME_S),darwin)

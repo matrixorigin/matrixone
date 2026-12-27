@@ -1,63 +1,235 @@
 --- a/include/usearch/index_plugins.hpp
 +++ b/include/usearch/index_plugins.hpp
-@@ -2254,3 +2254,4 @@
+@@ -2259,8 +2259,9 @@
   */
 -template <typename scalar_at = float, typename result_at = scalar_at> struct metric_ip_gt {
 +template <typename scalar_at = float, typename result_at = scalar_at, typename accumulator_at = result_at>
 +struct metric_ip_gt {
      using scalar_t = scalar_at;
-@@ -2259,3 +2260,3 @@
+     using result_t = result_at;
+-
++
      inline result_t operator()(scalar_t const* a, scalar_t const* b, std::size_t dim) const noexcept {
 -        result_t ab{};
 +        accumulator_at ab{};
  #if USEARCH_USE_OPENMP
-@@ -2268,4 +2269,4 @@
+@@ -2273,4 +2274,4 @@
          for (std::size_t i = 0; i != dim; ++i)
 -            ab += result_t(a[i]) * result_t(b[i]);
 -        return 1 - ab;
 +            ab += accumulator_at(a[i]) * accumulator_at(b[i]);
 +        return 1 - result_t(ab);
      }
-@@ -2555,5 +2556,5 @@
- struct metric_cos_i8_t {
+@@ -2597,4 +2598,4 @@
      using scalar_t = i8_t;
 -    using result_t = f32_t;
--
 +    using result_t = f64_t;
+-
 +
      inline result_t operator()(i8_t const* a, i8_t const* b, std::size_t dim) const noexcept {
-@@ -2575,3 +2576,3 @@
+@@ -2616,7 +2617,7 @@
          // Same tail as `nk_angular_i8_serial`: a zero dot product is orthogonal, not identical.
 -        if (a2 == 0 && b2 == 0)
 +        if (ab == a2 && ab == b2)
              return 0;
-@@ -2579,3 +2580,3 @@
+         if (ab == 0)
              return 1;
 -        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
 +        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
          result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
-@@ -2612,5 +2613,5 @@
- struct metric_cos_u8_t {
+@@ -2654,4 +2655,4 @@
      using scalar_t = u8_t;
 -    using result_t = f32_t;
--
 +    using result_t = f64_t;
+-
 +
      inline result_t operator()(u8_t const* a, u8_t const* b, std::size_t dim) const noexcept {
-@@ -2632,3 +2633,3 @@
+@@ -2673,7 +2674,7 @@
          // Same tail as `nk_angular_u8_serial`: a zero dot product is orthogonal, not identical.
 -        if (a2 == 0 && b2 == 0)
 +        if (ab == a2 && ab == b2)
              return 0;
-@@ -2636,3 +2637,3 @@
+         if (ab == 0)
              return 1;
 -        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
 +        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
          result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
-@@ -3157,4 +3158,4 @@
+@@ -2949,4 +2950,4 @@
+     /// Distance function callback, like `metric_array_array_size_t`, but depends on member variables.
+-    using metric_routed_t = result_t (metric_punned_t::*)(uptr_t, uptr_t) const;
++    using metric_routed_t = f64_t (metric_punned_t::*)(uptr_t, uptr_t) const;
+-
++
+     metric_routed_t metric_routed_ = nullptr;
+@@ -2969,3 +2970,3 @@
+      */
+-    inline result_t operator()(byte_t const* a, byte_t const* b) const noexcept {
++    inline f64_t operator()(byte_t const* a, byte_t const* b) const noexcept {
+         return (this->*metric_routed_)(reinterpret_cast<uptr_t>(a), reinterpret_cast<uptr_t>(b));
+@@ -3004,4 +3005,12 @@
+         metric.scalar_kind_ = scalar_kind;
+-
++
+-        if (!metric.configure_with_numkong())
++        // Select once, before either backend can narrow an integer IP distance.
++        // Custom metric callbacks keep their original float return ABI.
++        if (metric_kind == metric_kind_t::ip_k &&
++            (scalar_kind == scalar_kind_t::i8_k || scalar_kind == scalar_kind_t::u8_k)) {
++            metric.metric_routed_ = &metric_punned_t::invoke_integer_ip;
++            metric.metric_ptr_ = scalar_kind == scalar_kind_t::i8_k
++                ? (uptr_t)&integer_ip<i8_t, std::int32_t>
++                : (uptr_t)&integer_ip<u8_t, std::uint32_t>;
++        } else if (!metric.configure_with_numkong())
+             metric.configure_with_autovec();
+@@ -3109,3 +3118,3 @@
+ #endif
+-    result_t invoke_numkong(uptr_t a, uptr_t b) const noexcept {
++    f64_t invoke_numkong(uptr_t a, uptr_t b) const noexcept {
+         accumulator_at result = 0;
+@@ -3176,8 +3185,16 @@
+ #endif
+-    result_t invoke_array_array_third(uptr_t a, uptr_t b) const noexcept {
++    template <typename element_at, typename sum_at>
++    static f64_t integer_ip(uptr_t a, uptr_t b, uptr_t n) noexcept {
++        return metric_ip_gt<element_at, f64_t, sum_at>{}((element_at const*)a, (element_at const*)b, n);
++    }
++    f64_t invoke_integer_ip(uptr_t a, uptr_t b) const noexcept {
++        using ip_t = f64_t (*)(uptr_t, uptr_t, uptr_t);
++        return ((ip_t)metric_ptr_)(a, b, metric_third_arg_);
++    }
++    f64_t invoke_array_array_third(uptr_t a, uptr_t b) const noexcept {
+         auto function_pointer = (metric_array_array_size_t)(metric_ptr_);
+         result_t result = function_pointer(a, b, metric_third_arg_);
+         return result;
+     }
+-    result_t invoke_array_array(uptr_t a, uptr_t b) const noexcept {
++    f64_t invoke_array_array(uptr_t a, uptr_t b) const noexcept {
+         auto function_pointer = (metric_array_array_t)(metric_ptr_);
+@@ -3198,4 +3215,2 @@
              case scalar_kind_t::e2m3_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<e2m3_t, f32_t>>; break;
 -            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f32_t>>; break;
 -            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f32_t>>; break;
-+            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f64_t, std::int32_t>>; break;
-+            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f64_t, std::uint32_t>>; break;
              default: metric_ptr_ = 0; break;
+--- a/include/usearch/index_dense.hpp
++++ b/include/usearch/index_dense.hpp
+@@ -410,3 +410,4 @@
+     using compressed_slot_t = compressed_slot_at;
+-    using distance_t = distance_punned_t;
++    // Candidate ordering precedes dump_to. Narrow only at the legacy API boundary.
++    using distance_t = f64_t;
+     using metric_t = metric_punned_t;
+--- a/include/usearch/index.hpp
++++ b/include/usearch/index.hpp
+@@ -3150,3 +3150,4 @@
+          */
+-        inline std::size_t dump_to(vector_key_t* keys, distance_t* distances, std::size_t capacity) const noexcept {
++        template <typename output_at>
++        inline std::size_t dump_to(vector_key_t* keys, output_at* distances, std::size_t capacity) const noexcept {
+             std::size_t i = 0;
+@@ -3160,5 +3161,5 @@
+                 keys[i] = vector_key_t{};
+-                distances[i] = std::numeric_limits<distance_t>::has_signaling_NaN
+-                                   ? std::numeric_limits<distance_t>::signaling_NaN()
+-                                   : (std::numeric_limits<distance_t>::max)();
++                distances[i] = std::numeric_limits<output_at>::has_signaling_NaN
++                                   ? std::numeric_limits<output_at>::signaling_NaN()
++                                   : (std::numeric_limits<output_at>::max)();
+             }
+--- a/c/lib.cpp
++++ b/c/lib.cpp
+@@ -23,4 +23,4 @@
+ static_assert(std::is_same<usearch_key_t, index_dense_t::vector_key_t>::value, "Type mismatch between C and C++");
+-static_assert(std::is_same<usearch_distance_t, index_dense_t::distance_t>::value, "Type mismatch between C and C++");
++static_assert(std::is_same<double, index_dense_t::distance_t>::value, "Type mismatch between C and C++");
+-
++
+ metric_kind_t metric_kind_to_cpp(usearch_metric_kind_t kind) {
+@@ -143,2 +143,21 @@
+     }
++}
++
++template <typename output_at>
++static size_t filtered_search_to(                                 //
++    usearch_index_t index,                                                     //
++    void const* query, usearch_scalar_kind_t query_kind, size_t results_limit, //
++    usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
++    usearch_key_t* found_keys, output_at* found_distances, usearch_error_t* error) {
++
++    USEARCH_ASSERT(index && query && filter && error && "Missing arguments");
++    search_result_t result = search_(
++        reinterpret_cast<index_dense_t*>(index), query, scalar_kind_to_cpp(query_kind), results_limit,
++        [=](usearch_key_t key) noexcept { return filter(key, filter_state); }, exact);
++    if (!result) {
++        *error = result.error.release();
++        return 0;
++    }
++
++    return result.dump_to(found_keys, found_distances, results_limit);
+ }
+@@ -457,13 +476,13 @@
+     usearch_key_t* found_keys, usearch_distance_t* found_distances, usearch_error_t* error) {
++    return filtered_search_to(index, query, query_kind, results_limit, filter, filter_state, exact,
++                              found_keys, found_distances, error);
++}
+-
++
+-    USEARCH_ASSERT(index && query && filter && error && "Missing arguments");
+-    search_result_t result = search_(
+-        reinterpret_cast<index_dense_t*>(index), query, scalar_kind_to_cpp(query_kind), results_limit,
+-        [=](usearch_key_t key) noexcept { return filter(key, filter_state); }, exact);
+-    if (!result) {
+-        *error = result.error.release();
+-        return 0;
+-    }
+-
+-    return result.dump_to(found_keys, found_distances, results_limit);
++USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
++    usearch_index_t index,                                                     //
++    void const* query, usearch_scalar_kind_t query_kind, size_t results_limit, //
++    usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
++    usearch_key_t* found_keys, double* found_distances, usearch_error_t* error) {
++    return filtered_search_to(index, query, query_kind, results_limit, filter, filter_state, exact,
++                              found_keys, found_distances, error);
+ }
+@@ -496,4 +515,4 @@
+ }
+-
++
+-USEARCH_EXPORT usearch_distance_t usearch_distance(       //
++USEARCH_EXPORT double usearch_distance_f64(       //
+     void const* vector_first, void const* vector_second,  //
+@@ -505,2 +524,9 @@
+     return metric((byte_t const*)vector_first, (byte_t const*)vector_second);
++}
++
++USEARCH_EXPORT usearch_distance_t usearch_distance(       //
++    void const* vector_first, void const* vector_second,  //
++    usearch_scalar_kind_t scalar_kind, size_t dimensions, //
++    usearch_metric_kind_t metric_kind, usearch_error_t* error) {
++    return (usearch_distance_t)usearch_distance_f64(vector_first, vector_second, scalar_kind, dimensions, metric_kind, error);
+ }
+--- a/c/usearch.h
++++ b/c/usearch.h
+@@ -416,3 +416,10 @@
+     usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error);
+-
++
++// Preserve byte inner products through shard merging.
++USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
++    usearch_index_t index,                                                     //
++    void const* query_vector, usearch_scalar_kind_t query_kind, size_t count,  //
++    usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
++    usearch_key_t* keys, double* distances, usearch_error_t* error);
++
+ /**
+@@ -465,3 +472,9 @@
+     usearch_metric_kind_t metric_kind, usearch_error_t* error);
+-
++
++// Preserve byte inner products through shard merging.
++USEARCH_EXPORT double usearch_distance_f64(       //
++    void const* vector_first, void const* vector_second,  //
++    usearch_scalar_kind_t scalar_kind, size_t dimensions, //
++    usearch_metric_kind_t metric_kind, usearch_error_t* error);
++
+ /**
