@@ -324,13 +324,10 @@ func TestCompositeUniqueMissingStatsPreferCompleteEquality(t *testing.T) {
 
 func makeCompositeUniqueInt32EqualFilterExpr(relPos, colPos, value int32) *pb.Expr {
 	typ := pb.Type{Id: int32(types.T_int32)}
-	return &pb.Expr{Typ: pb.Type{Id: int32(types.T_bool)}, Expr: &pb.Expr_F{F: &pb.Function{
-		Func: &pb.ObjectRef{ObjName: "="},
-		Args: []*pb.Expr{
-			GetColExpr(typ, relPos, colPos),
-			{Typ: typ, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_I32Val{I32Val: value}}}},
-		},
-	}}}
+	return pb.NewFunctionExpr(pb.Type{Id: int32(types.T_bool)}, &pb.ObjectRef{ObjName: "="}, []*pb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{Typ: typ, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_I32Val{I32Val: value}}}},
+	})
 }
 
 func makeCompositeUniqueInt32VecInFilterExpr(t *testing.T, relPos, colPos int32, values ...int32) *pb.Expr {
@@ -346,13 +343,10 @@ func makeCompositeUniqueInt32VecInFilterExpr(t *testing.T, relPos, colPos int32,
 	vec.Free(mp)
 
 	colType := pb.Type{Id: int32(types.T_int32)}
-	return &pb.Expr{Typ: pb.Type{Id: int32(types.T_bool)}, Expr: &pb.Expr_F{F: &pb.Function{
-		Func: &pb.ObjectRef{ObjName: "in"},
-		Args: []*pb.Expr{
-			{Typ: colType, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: relPos, ColPos: colPos}}},
-			{Typ: typ, Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(len(values)), Data: data}}},
-		},
-	}}}
+	return pb.NewFunctionExpr(pb.Type{Id: int32(types.T_bool)}, &pb.ObjectRef{ObjName: "in"}, []*pb.Expr{
+		{Typ: colType, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: relPos, ColPos: colPos}}},
+		{Typ: typ, Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(len(values)), Data: data}}},
+	})
 }
 
 func findCompositeUniqueSerializedKeySet(p *Plan) *pb.Node {
@@ -554,9 +548,7 @@ func TestIndexKeySetLiteralBoundVariants(t *testing.T) {
 		{name: "varbinary", typ: types.T_varbinary, value: "abc"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr := &pb.Expr{Typ: pb.Type{Id: int32(tc.typ)}, Expr: &pb.Expr_Lit{Lit: &pb.Literal{
-				Value: &pb.Literal_Sval{Sval: tc.value},
-			}}}
+			expr := pb.NewLiteralExpr(pb.Type{Id: int32(tc.typ)}, &pb.Literal{Value: &pb.Literal_Sval{Sval: tc.value}})
 			got, ok := indexKeySetLiteralBound(expr)
 			require.True(t, ok)
 			require.Equal(t, 2*uint64(len(tc.value))+3, got)

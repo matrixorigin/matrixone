@@ -149,16 +149,11 @@ func TestMathBoolCastTargetsPreserveValuesAndNulls(t *testing.T) {
 		{name: "float64", targetType: types.T_float64.ToType(), target: []float64{}, want: []float64{1, 0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caseTest := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, []bool{false, true, false}),
-					NewFunctionTestInput(tc.targetType, tc.target, nil),
-				},
+			checkFunction(t, proc, NewCast,
 				NewFunctionTestResult(tc.targetType, false, tc.want, []bool{false, true, false}),
-				NewCast)
-
-			succeed, info := caseTest.RunAndFree()
-			require.True(t, succeed, info)
+				NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, []bool{false, true, false}),
+				NewFunctionTestInput(tc.targetType, tc.target, nil),
+			)
 		})
 	}
 }

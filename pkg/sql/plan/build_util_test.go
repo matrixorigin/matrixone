@@ -46,27 +46,9 @@ import (
 )
 
 func Test_replaceFuncId(t *testing.T) {
-	case1 := &Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{
-					ObjName: "current_timestamp",
-					Obj:     function.CURRENT_TIMESTAMP,
-				},
-				Args: []*Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 1,
-								ColPos: 10,
-								Name:   "a",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	case1 := plan.NewFunctionExpr(plan.Type{}, &ObjectRef{ObjName: "current_timestamp", Obj: function.CURRENT_TIMESTAMP}, []*Expr{
+		plan.NewColExpr(plan.Type{}, 1, 10, "a"),
+	})
 
 	err := replaceFuncId(context.Background(), case1)
 	assert.NoError(t, err)
@@ -232,17 +214,7 @@ func TestStoredEnumConversionsWithUnannotatedOperands(t *testing.T) {
 
 func makeSequenceFuncExpr(t *testing.T, name string, fid, overloadIdx int32, args ...*Expr) *Expr {
 	t.Helper()
-	return &Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{
-					ObjName: name,
-					Obj:     function.EncodeOverloadID(fid, overloadIdx),
-				},
-				Args: args,
-			},
-		},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, overloadIdx)}, args)
 }
 
 func requireSequencePin(t *testing.T, expr *Expr, wantFid, wantOverloadIdx int32, wantArgs int) {
@@ -420,16 +392,9 @@ func TestRewriteCountNotNullColToStarcount(t *testing.T) {
 
 	node := &plan.Node{
 		AggList: []*plan.Expr{
-			{
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: aggObjectRef("count"),
-						Args: []*plan.Expr{
-							{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
-						},
-					},
-				},
-			},
+			plan.NewFunctionExpr(plan.Type{}, aggObjectRef("count"), []*plan.Expr{
+				{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
+			}),
 		},
 	}
 	tableDef := &plan.TableDef{
@@ -1964,10 +1929,8 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 	source := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_text)},
 		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: NameGroupConcat},
-			Args: []*plan.Expr{{
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-			}},
+			Func:      &plan.ObjectRef{ObjName: NameGroupConcat},
+			Args:      []*plan.Expr{GetColExpr(plan.Type{}, 0, 0)},
 			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}

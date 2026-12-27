@@ -64,7 +64,7 @@ func TestInternalIndexSubPartDeclaredPrefixes(t *testing.T) {
 			}
 			result := NewFunctionTestResult(types.T_int64.ToType(), false,
 				[]int64{tc.want}, []bool{tc.missing})
-			op := allSupportedFunctions[MO_INDEX_SUB_PART].Overloads[0].newOp()
+			op := allSupportedFunctions[MO_INDEX_SUB_PART].Overloads[0].testEval(t)
 			testCase := NewFunctionTestCase(testutil.NewProcess(t), inputs, result, op)
 			ok, info := testCase.RunAndFree()
 			require.True(t, ok, tc.name+": "+info)

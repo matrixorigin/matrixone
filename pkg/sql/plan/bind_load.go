@@ -173,16 +173,12 @@ func (builder *QueryBuilder) bindExternalScan(
 							"the value specified for generated column '%s' in table '%s' is not allowed",
 							colName, tableDef.Name)
 					}
-					colExpr := &plan.Expr{
-						Typ: loadTimeInputType(stmt.Param.Format, tableDef.Cols[tbColIdx].Typ),
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: externalScanTag,
-								ColPos: int32(colPos),
-								Name:   tableDef.Name + "." + colName,
-							},
-						},
-					}
+					colExpr := plan.NewColExpr(
+						loadTimeInputType(stmt.Param.Format, tableDef.Cols[tbColIdx].Typ),
+						externalScanTag,
+						int32(colPos),
+						tableDef.Name+"."+colName,
+					)
 					insertColToExpr[colName] = colExpr
 					colToIndex[colName] = int32(colPos)
 					colPos++
@@ -215,15 +211,7 @@ func (builder *QueryBuilder) bindExternalScan(
 			if !col.Hidden && col.GeneratedCol == nil {
 				tbColToDataCol[col.Name] = int32(len(insertColToExpr))
 
-				insertColToExpr[col.Name] = &plan.Expr{
-					Typ: loadTimeInputType(stmt.Param.Format, col.Typ),
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: externalScanTag,
-							ColPos: int32(idx),
-						},
-					},
-				}
+				insertColToExpr[col.Name] = GetColExpr(loadTimeInputType(stmt.Param.Format, col.Typ), externalScanTag, int32(idx))
 				idx++
 			}
 		}

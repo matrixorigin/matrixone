@@ -53,23 +53,13 @@ func TestRunFilePathFilters_LeftoverContainsUnconsumed(t *testing.T) {
 			{Name: catalog.ExternalFilePath},
 		},
 	}
-	orExpr := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.OR) << 32, ObjName: "or"},
-			Args: []*plan.Expr{
-				{
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &plan.ObjectRef{Obj: function.EqualFunctionEncodedID},
-						Args: []*plan.Expr{
-							{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.ExternalFilePath}}},
-							{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "x"}}}},
-						},
-					}},
-				},
-				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}}},
-			},
-		}},
-	}
+	orExpr := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(function.OR) << 32, ObjName: "or"}, []*plan.Expr{
+		plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: function.EqualFunctionEncodedID}, []*plan.Expr{
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.ExternalFilePath}}},
+			{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "x"}}}},
+		}),
+		{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}}},
+	})
 
 	fileList := []string{"/warehouse/data/year=2024/f.parquet"}
 	fileSize := []int64{100}
@@ -308,22 +298,10 @@ func TestGetHivePartitionFileListCoverageHack(t *testing.T) {
 				Typ:   plan.Type{Id: int32(types.T_varchar)},
 			},
 		}},
-		FilterList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EqualFunctionEncodedID},
-				Args: []*plan.Expr{
-					{
-						Typ:  plan.Type{Id: int32(types.T_varchar)},
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2, Name: catalog.ExternalFilePath}},
-					},
-					{
-						Typ:  plan.Type{Id: int32(types.T_varchar)},
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: selectedFile}}},
-					},
-				},
-			}},
-		}},
+		FilterList: []*plan.Expr{plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: function.EqualFunctionEncodedID}, []*plan.Expr{
+			plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 2, catalog.ExternalFilePath),
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: selectedFile}}),
+		})},
 		Stats: &plan.Stats{},
 	}
 	param := &tree.ExternParam{

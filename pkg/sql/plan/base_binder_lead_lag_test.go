@@ -29,61 +29,31 @@ func makeDecimal128ConstExpr(val string, width int32, scale int32) *plan.Expr {
 	if err != nil {
 		panic(err)
 	}
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal128),
-			Width:       width,
-			Scale:       scale,
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Decimal128Val{
-					Decimal128Val: &plan.Decimal128{
-						A: int64(dec.B0_63),
-						B: int64(dec.B64_127),
-					},
-				},
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: width, Scale: scale, NotNullable: true}, &plan.Literal{
+		Isnull: false,
+		Value: &plan.Literal_Decimal128Val{
+			Decimal128Val: &plan.Decimal128{
+				A: int64(dec.B0_63),
+				B: int64(dec.B64_127),
 			},
 		},
-	}
+	})
 }
 
 // makeInt64ConstPlanExpr creates an int64 constant plan.Expr.
 func makeInt64ConstPlanExpr(val int64) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_I64Val{
-					I64Val: val,
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: val}},
+	)
 }
 
 // makeInt32ConstPlanExpr creates an int32 constant plan.Expr.
 func makeInt32ConstPlanExpr(val int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int32),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_I32Val{
-					I32Val: val,
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int32), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_I32Val{I32Val: val}},
+	)
 }
 
 // isCastExpr checks if an expression is a cast function wrapping.

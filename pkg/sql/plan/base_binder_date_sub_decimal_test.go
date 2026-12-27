@@ -26,96 +26,45 @@ import (
 // Helper function to create a DATETIME constant expression
 func makeDatetimeConst(dtStr string) *plan.Expr {
 	dt, _ := types.ParseDatetime(dtStr, 6)
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Datetimeval{
-					Datetimeval: int64(dt),
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_datetime),
-			NotNullable: true,
-			Scale:       6,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_datetime), NotNullable: true, Scale: 6},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Datetimeval{Datetimeval: int64(dt)}},
+	)
 }
 
 // Helper function to create a float64 constant expression
 func makeFloat64Const(val float64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Dval{
-					Dval: val,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float64),
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_float64), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Dval{Dval: val}},
+	)
 }
 
 // Helper function to create a decimal64 constant expression
 func makeDecimal64Const(val float64, scale int32) *plan.Expr {
 	d64, _ := types.Decimal64FromFloat64(val, 18, scale)
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Decimal64Val{
-					Decimal64Val: &plan.Decimal64{A: int64(d64)},
-				},
-			},
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal64), NotNullable: true, Scale: scale}, &plan.Literal{
+		Isnull: false,
+		Value: &plan.Literal_Decimal64Val{
+			Decimal64Val: &plan.Decimal64{A: int64(d64)},
 		},
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal64),
-			NotNullable: true,
-			Scale:       scale,
-		},
-	}
+	})
 }
 
 // Helper function to create an int64 constant expression
 func makeInt64Const(val int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_I64Val{
-					I64Val: val,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: val}},
+	)
 }
 
 // Helper function to create a string constant expression
 func makeStringConst(s string) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Sval{
-					Sval: s,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_char),
-			NotNullable: true,
-			Width:       int32(len(s)),
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_char), NotNullable: true, Width: int32(len(s))},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Sval{Sval: s}},
+	)
 }
 
 // Helper function to create INTERVAL expression
@@ -136,45 +85,15 @@ func makeIntervalExpr(valueExpr *plan.Expr, unit string) *plan.Expr {
 }
 
 func makeFloat64ColumnExpr(relPos, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float64),
-			NotNullable: true,
-		},
-	}
+	return GetColExpr(plan.Type{Id: int32(types.T_float64), NotNullable: true}, relPos, colPos)
 }
 
 func makeVarcharColumnExpr(relPos, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_varchar),
-			NotNullable: true,
-		},
-	}
+	return GetColExpr(plan.Type{Id: int32(types.T_varchar), NotNullable: true}, relPos, colPos)
 }
 
 func makeFunctionExprForResetDate(name string, typ plan.Type, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: name},
-				Args: args,
-			},
-		},
-		Typ: typ,
-	}
+	return plan.NewFunctionExpr(typ, &plan.ObjectRef{ObjName: name}, args)
 }
 
 // Helper to extract int64 value from a constant expression
@@ -408,21 +327,16 @@ func TestResetDateFunctionArgsExactDecimalHalfMicrosecond(t *testing.T) {
 				if width == 18 {
 					value, err := types.ParseDecimal64(text, width, 7)
 					require.NoError(t, err)
-					literal = &plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_decimal64), Width: width, Scale: 7},
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Decimal64Val{
-							Decimal64Val: &plan.Decimal64{A: int64(value)},
-						}}},
-					}
+					literal = plan.NewLiteralExpr(
+						plan.Type{Id: int32(types.T_decimal64), Width: width, Scale: 7},
+						&plan.Literal{Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(value)}}},
+					)
 				} else {
 					value, err := types.ParseDecimal128(text, width, 7)
 					require.NoError(t, err)
-					literal = &plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_decimal128), Width: width, Scale: 7},
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{A: int64(value.B0_63), B: int64(value.B64_127)},
-						}}},
-					}
+					literal = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: width, Scale: 7}, &plan.Literal{Value: &plan.Literal_Decimal128Val{
+						Decimal128Val: &plan.Decimal128{A: int64(value.B0_63), B: int64(value.B64_127)},
+					}})
 				}
 				args, err := resetDateFunctionArgs(context.Background(), makeDatetimeConst("2024-01-01 00:00:00"), makeIntervalExpr(literal, "SECOND"))
 				require.NoError(t, err)

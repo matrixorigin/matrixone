@@ -290,7 +290,7 @@ func TestOnnxRunZeroRows(t *testing.T) {
 }
 
 // TestOnnxRunRegistration covers the list_builtIn.go registration: overload
-// lookup, return type, and the newOpWithFree lifecycle closures.
+// lookup, return type, and the execution lifecycle hooks.
 func TestOnnxRunRegistration(t *testing.T) {
 	skipNoOnnxRuntime(t)
 	proc := testutil.NewProcess(t)

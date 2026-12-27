@@ -72,13 +72,7 @@ func TestBindUTCFunctionReturnTypeScale(t *testing.T) {
 
 func TestBindUTCFunctionRejectsInvalidFractionalSecondPrecision(t *testing.T) {
 	ctx := context.Background()
-	column := &Expr{
-		Typ: Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	column := GetColExpr(Type{Id: int32(types.T_int64)}, 0, 0)
 	expression, err := BindFuncExprImplByPlanExpr(ctx, "+", []*Expr{
 		makePlan2Int64ConstExprWithType(1),
 		makePlan2Int64ConstExprWithType(2),

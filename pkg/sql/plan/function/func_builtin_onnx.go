@@ -45,7 +45,7 @@ const maxOnnxModelBytes = int64(onnx.MaxModelBytes)
 // The operator caches one onnx.Session per expression instance and reuses it
 // across rows; the session is closed when the expression executor is freed
 // (Close) or reset for the next query (Reset). See the serial/serial_full
-// builtins for the same newOpWithFree lifecycle.
+// builtins for the same execution lifecycle.
 type opOnnxRun struct {
 	sess    *onnx.Session
 	lastArg []byte // raw model argument (datalink string or bytes) of the cached session

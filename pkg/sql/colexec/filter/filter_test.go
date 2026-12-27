@@ -55,31 +55,10 @@ func makeTestCases(t testing.TB) []filterTestCase {
 			proc: testutil.NewProcess(t),
 			arg: &Filter{
 				FilterExprs: []*plan.Expr{
-					{
-						Typ: plan2.MakePlan2Type(&boolType),
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: ">",
-									Obj:     fid1,
-								},
-
-								Args: []*plan.Expr{
-									{
-										Typ: plan2.MakePlan2Type(&int32Type),
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{
-												RelPos: 0,
-												ColPos: 0,
-												Name:   "a",
-											},
-										},
-									},
-									makePlan2Int32ConstExprWithType(10),
-								},
-							},
-						},
-					},
+					plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: ">", Obj: fid1}, []*plan.Expr{
+						plan.NewColExpr(plan2.MakePlan2Type(&int32Type), 0, 0, "a"),
+						makePlan2Int32ConstExprWithType(10),
+					}),
 				},
 			},
 			getRowCount: 20,
@@ -89,56 +68,14 @@ func makeTestCases(t testing.TB) []filterTestCase {
 			proc: testutil.NewProcess(t),
 			arg: &Filter{
 				FilterExprs: []*plan.Expr{
-					{
-						Typ: plan2.MakePlan2Type(&boolType),
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: ">",
-									Obj:     fid1,
-								},
-
-								Args: []*plan.Expr{
-									{
-										Typ: plan2.MakePlan2Type(&int32Type),
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{
-												RelPos: 0,
-												ColPos: 0,
-												Name:   "a",
-											},
-										},
-									},
-									makePlan2Int32ConstExprWithType(10),
-								},
-							},
-						},
-					},
-					{
-						Typ: plan2.MakePlan2Type(&boolType),
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: "<",
-									Obj:     fid2,
-								},
-
-								Args: []*plan.Expr{
-									{
-										Typ: plan2.MakePlan2Type(&int32Type),
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{
-												RelPos: 0,
-												ColPos: 1,
-												Name:   "b",
-											},
-										},
-									},
-									makePlan2Int32ConstExprWithType(40),
-								},
-							},
-						},
-					},
+					plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: ">", Obj: fid1}, []*plan.Expr{
+						plan.NewColExpr(plan2.MakePlan2Type(&int32Type), 0, 0, "a"),
+						makePlan2Int32ConstExprWithType(10),
+					}),
+					plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "<", Obj: fid2}, []*plan.Expr{
+						plan.NewColExpr(plan2.MakePlan2Type(&int32Type), 0, 1, "b"),
+						makePlan2Int32ConstExprWithType(40),
+					}),
 				},
 			},
 			getRowCount: 10,
@@ -198,12 +135,7 @@ func makeCheckConstraintAssertExprs(t testing.TB, conditions []*plan.Expr) []*pl
 	t.Helper()
 	assertions := make([]*plan.Expr, len(conditions))
 	for i, condition := range conditions {
-		message := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: "check failed"},
-			}},
-		}
+		message := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "check failed"}})
 		var err error
 		assertions[i], err = plan2.BindFuncExprImplByPlanExpr(
 			context.Background(), "_check_constraint_assert", []*plan.Expr{condition, message})
@@ -406,12 +338,7 @@ func TestFilterLiteralFalseSkipsChild(t *testing.T) {
 
 func TestAssertFilterFastPath(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	message := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "check failed"},
-		}},
-	}
+	message := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "check failed"}})
 	assertExpr, err := plan2.BindFuncExprImplByPlanExpr(
 		t.Context(),
 		"_check_constraint_assert",
@@ -437,12 +364,10 @@ func TestFilterReturnsSelectionOnLaterExecutorError(t *testing.T) {
 	tcs := makeTestCases(t)
 	tc := tcs[0]
 	tcs[1].proc.Free()
-	message := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "later check failed"},
-		}},
-	}
+	message := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar)},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: "later check failed"}},
+	)
 	assertExpr, err := plan2.BindFuncExprImplByPlanExpr(
 		t.Context(),
 		"_check_constraint_assert",
@@ -764,76 +689,13 @@ func newParamForFoldCase2(proc *process.Process) {
 
 // util function to generate expr to test constand fold performance
 func generateFoldCase1() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "=",
-					Obj:     function.EQUAL,
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{
-							Id:    int32(types.T_varchar),
-							Width: 65535,
-						},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 0,
-								ColPos: 1,
-								Name:   "compound_key_col",
-							},
-						},
-					},
-					{
-						Typ: plan.Type{
-							Id:    int32(types.T_varchar),
-							Width: 65535,
-						},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: "serial",
-									Obj:     function.SerialFunctionEncodeID,
-								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{
-											Id: int32(types.T_int64),
-										},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Isnull: false,
-												Value: &plan.Literal_I64Val{
-													I64Val: 1,
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{
-											Id: int32(types.T_int64),
-										},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Isnull: false,
-												Value: &plan.Literal_I64Val{
-													I64Val: 1,
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "=", Obj: function.EQUAL}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 65535}, 0, 1, "compound_key_col"),
+		plan.NewFunctionExpr(plan.Type{Id: int32(types.T_varchar), Width: 65535}, &plan.ObjectRef{ObjName: "serial", Obj: function.SerialFunctionEncodeID}, []*plan.Expr{
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 1}}),
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 1}}),
+		}),
+	})
 }
 
 // Expr_F(
@@ -856,119 +718,51 @@ func generateFoldCase1() *plan.Expr {
 //
 // )Expr_Selectivity(0.01)
 func generateFoldCase2() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "=",
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{
-							Id:    int32(types.T_varchar),
-							Width: 65535,
-						},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 0,
-								ColPos: 1,
-								Name:   "compound_key_col",
-							},
-						},
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 65535}, 0, 1, "compound_key_col"),
+		plan.NewFunctionExpr(plan.Type{Id: int32(types.T_varchar), Width: 65535}, &plan.ObjectRef{ObjName: "serial", Obj: function.SerialFunctionEncodeID}, []*plan.Expr{
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int32), Width: 32, Scale: -1}, &plan.ObjectRef{ObjName: "cast", Obj: function.CastFunctionEncodeID}, []*plan.Expr{
+				{
+					Typ: plan.Type{
+						Id: int32(types.T_text),
 					},
-					{
-						Typ: plan.Type{
-							Id:    int32(types.T_varchar),
-							Width: 65535,
-						},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: "serial",
-									Obj:     function.SerialFunctionEncodeID,
-								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{
-											Id:    int32(types.T_int32),
-											Width: 32,
-											Scale: -1,
-										},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													ObjName: "cast",
-													Obj:     function.CastFunctionEncodeID,
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{
-															Id: int32(types.T_text),
-														},
-														Expr: &plan.Expr_P{
-															P: &plan.ParamRef{
-																Pos: 0,
-															},
-														},
-													},
-													{
-														Typ: plan.Type{
-															Id:    int32(types.T_int32),
-															Width: 32,
-															Scale: -1,
-														},
-														Expr: &plan.Expr_T{},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{
-											Id:    int32(types.T_int32),
-											Width: 32,
-											Scale: -1,
-										},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													ObjName: "cast",
-													Obj:     function.CastFunctionEncodeID,
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{
-															Id: int32(types.T_text),
-														},
-														Expr: &plan.Expr_P{
-															P: &plan.ParamRef{
-																Pos: 1,
-															},
-														},
-													},
-													{
-														Typ: plan.Type{
-															Id:    int32(types.T_int32),
-															Width: 32,
-															Scale: -1,
-														},
-														Expr: &plan.Expr_T{},
-													},
-												},
-											},
-										},
-									},
-								},
-							},
+					Expr: &plan.Expr_P{
+						P: &plan.ParamRef{
+							Pos: 0,
 						},
 					},
 				},
-			},
-		},
-	}
+				{
+					Typ: plan.Type{
+						Id:    int32(types.T_int32),
+						Width: 32,
+						Scale: -1,
+					},
+					Expr: &plan.Expr_T{},
+				},
+			}),
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int32), Width: 32, Scale: -1}, &plan.ObjectRef{ObjName: "cast", Obj: function.CastFunctionEncodeID}, []*plan.Expr{
+				{
+					Typ: plan.Type{
+						Id: int32(types.T_text),
+					},
+					Expr: &plan.Expr_P{
+						P: &plan.ParamRef{
+							Pos: 1,
+						},
+					},
+				},
+				{
+					Typ: plan.Type{
+						Id:    int32(types.T_int32),
+						Width: 32,
+						Scale: -1,
+					},
+					Expr: &plan.Expr_T{},
+				},
+			}),
+		}),
+	})
 }
 
 func TestConstantTranspose(t *testing.T) {
@@ -983,18 +777,10 @@ func TestConstantTranspose(t *testing.T) {
 	fid := fr.GetEncodedOverloadID()
 
 	makeConstExpr := func(val int32) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_int32),
-				NotNullable: true,
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: false,
-					Value:  &plan.Literal_I32Val{I32Val: val},
-				},
-			},
-		}
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int32), NotNullable: true},
+			&plan.Literal{Isnull: false, Value: &plan.Literal_I32Val{I32Val: val}},
+		)
 	}
 
 	makeAddExpr := func(left, right *plan.Expr) *plan.Expr {
@@ -1007,12 +793,7 @@ func TestConstantTranspose(t *testing.T) {
 		return expr
 	}
 
-	colExpr := &plan.Expr{
-		Typ: plan2.MakePlan2Type(&int32Type),
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0},
-		},
-	}
+	colExpr := plan.NewColExpr(plan2.MakePlan2Type(&int32Type), 0, 0, "")
 
 	tests := []struct {
 		name   string
@@ -1021,189 +802,117 @@ func TestConstantTranspose(t *testing.T) {
 	}{
 		{
 			name: "simple-const-right",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							colExpr,
-							makeConstExpr(42),
-						},
-					},
-				},
-			},
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				colExpr,
+				makeConstExpr(42),
+			}),
 			expect: nil,
 		},
 		{
 			name: "complex-expr",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							makeAddExpr(
-								colExpr,
-								makeConstExpr(10),
-							),
-							makeConstExpr(42),
-						},
-					},
-				},
-			},
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				makeAddExpr(
+					colExpr,
+					makeConstExpr(10),
+				),
+				makeConstExpr(42),
+			}),
 			expect: nil,
 		},
 		{
 			name: "only-swap-already-simple",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							makeConstExpr(100),
-							colExpr,
-						},
-					},
-				},
-			},
-			expect: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							colExpr,
-							makeConstExpr(100),
-						},
-					},
-				},
-			},
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				makeConstExpr(100),
+				colExpr,
+			}),
+			expect: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				colExpr,
+				makeConstExpr(100),
+			}),
 		},
 		{
 			name: "complex-expression-with-multiple-ops",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							makeConstExpr(-1),
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				makeConstExpr(-1),
+				makeAddExpr(
+					makeAddExpr(
+						makeAddExpr(
 							makeAddExpr(
-								makeAddExpr(
-									makeAddExpr(
-										makeAddExpr(
-											makeConstExpr(-8),
-											makeConstExpr(2),
-										),
-										colExpr,
-									),
-									makeConstExpr(-1),
-								),
-								makeConstExpr(5),
+								makeConstExpr(-8),
+								makeConstExpr(2),
 							),
-						},
-					},
-				},
-			},
+							colExpr,
+						),
+						makeConstExpr(-1),
+					),
+					makeConstExpr(5),
+				),
+			}),
 			expect: nil,
 		},
 		{
 			name: "multiple-constants-in-both-sides",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							makeAddExpr(
-								colExpr,
-								makeConstExpr(10),
-							),
-							makeAddExpr(
-								makeConstExpr(5),
-								makeConstExpr(5),
-							),
-						},
-					},
-				},
-			},
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				makeAddExpr(
+					colExpr,
+					makeConstExpr(10),
+				),
+				makeAddExpr(
+					makeConstExpr(5),
+					makeConstExpr(5),
+				),
+			}),
 			expect: nil,
 		},
 		{
 			name: "nested-expressions",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							makeAddExpr(
-								makeAddExpr(
-									makeConstExpr(100),
-									colExpr,
-								),
-								makeConstExpr(50),
-							),
-							makeConstExpr(200),
-						},
-					},
-				},
-			},
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				makeAddExpr(
+					makeAddExpr(
+						makeConstExpr(100),
+						colExpr,
+					),
+					makeConstExpr(50),
+				),
+				makeConstExpr(200),
+			}),
 			expect: nil,
 		},
 		{
 			name: "unsupported-expression",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "*", Obj: fid},
-						Args: []*plan.Expr{
-							colExpr,
-							makeConstExpr(5),
-						},
-					},
-				},
-			},
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "*", Obj: fid}, []*plan.Expr{
+				colExpr,
+				makeConstExpr(5),
+			}),
 			expect: nil,
 		},
 		{
 			name: "more-complex-expression-with-multiple-operations",
-			input: &plan.Expr{
-				Typ: plan2.MakePlan2Type(&boolType),
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "=", Obj: fid},
-						Args: []*plan.Expr{
-							makeConstExpr(2),
+			input: plan.NewFunctionExpr(plan2.MakePlan2Type(&boolType), &plan.ObjectRef{ObjName: "=", Obj: fid}, []*plan.Expr{
+				makeConstExpr(2),
+				makeAddExpr(
+					makeSubExpr(
+						makeAddExpr(
 							makeAddExpr(
-								makeSubExpr(
-									makeAddExpr(
+								makeAddExpr(
+									makeSubExpr(
 										makeAddExpr(
-											makeAddExpr(
-												makeSubExpr(
-													makeAddExpr(
-														makeConstExpr(-9),
-														makeConstExpr(8),
-													),
-													makeConstExpr(7),
-												),
-												makeConstExpr(6),
-											),
-											makeConstExpr(2),
+											makeConstExpr(-9),
+											makeConstExpr(8),
 										),
-										colExpr,
+										makeConstExpr(7),
 									),
-									makeConstExpr(1),
+									makeConstExpr(6),
 								),
-								makeConstExpr(5),
+								makeConstExpr(2),
 							),
-						},
-					},
-				},
-			},
+							colExpr,
+						),
+						makeConstExpr(1),
+					),
+					makeConstExpr(5),
+				),
+			}),
 			expect: nil,
 		},
 	}

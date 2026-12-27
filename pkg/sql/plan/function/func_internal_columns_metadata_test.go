@@ -65,7 +65,7 @@ type internalMetadataRow struct {
 
 func runInternalMetadataOverload(t *testing.T, fid int32, rows []internalMetadataRow) {
 	t.Helper()
-	op := allSupportedFunctions[fid].Overloads[len(allSupportedFunctions[fid].Overloads)-1].newOp()
+	op := allSupportedFunctions[fid].Overloads[len(allSupportedFunctions[fid].Overloads)-1].testEval(t)
 	proc := testutil.NewProcess(t)
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,7 +89,7 @@ func runInternalMetadataOverload(t *testing.T, fid int32, rows []internalMetadat
 // definitions from older binaries must keep observing.
 func runInternalMetadataSingleArg(t *testing.T, fid int32, rows []internalMetadataRow) {
 	t.Helper()
-	op := allSupportedFunctions[fid].Overloads[0].newOp()
+	op := allSupportedFunctions[fid].Overloads[0].testEval(t)
 	proc := testutil.NewProcess(t)
 	for _, tc := range rows {
 		t.Run("historical/"+tc.name, func(t *testing.T) {

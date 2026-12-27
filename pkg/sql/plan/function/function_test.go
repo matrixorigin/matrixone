@@ -1925,7 +1925,7 @@ func TestUserLevelLockBuiltinRegistration(t *testing.T) {
 				require.True(t, overload.volatile)
 				require.True(t, overload.realTimeRelated)
 				require.Equal(t, tc.ret, overload.retType(nil))
-				require.NotNil(t, overload.newOp())
+				require.NotNil(t, overload.testEval(t))
 			}
 		})
 	}
@@ -2031,27 +2031,21 @@ func TestCastNanoToTimestamp(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, CastNanoToTimestamp)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("err info is '%s'", info))
+		checkFunction(t, proc, CastNanoToTimestamp, tc.expect, tc.inputs...)
 	}
 
 }
 
-func initCastNanoToTimestampTestCase(inputs []string, outputs []int64) []tcTemp {
-	res := make([]tcTemp, len(inputs))
+func initCastNanoToTimestampTestCase(inputs []string, outputs []int64) []scalarCase {
+	res := make([]scalarCase, len(inputs))
 	for i := range inputs {
-		res[i] = tcTemp{
+		res[i] = scalarCase{
 			info: fmt.Sprintf("case %d", i),
 			typ:  types.T_int64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{outputs[i]},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{outputs[i]}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{inputs[i]},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{inputs[i]}, nil),
 		}
 	}
 	return res

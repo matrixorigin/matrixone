@@ -27,13 +27,7 @@ import (
 )
 
 func makePreparedDecimalComparisonColumn(typ types.Type) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: makePlan2Type(&typ),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	return GetColExpr(makePlan2Type(&typ), 0, 0)
 }
 
 func makePreparedDecimalComparisonParam(pos int32) *planpb.Expr {
@@ -194,10 +188,7 @@ func TestFoldableDecimalStringComparisonUsesExactCoercion(t *testing.T) {
 	}
 
 	t.Run("runtime varchar", func(t *testing.T) {
-		varcharColumn := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
-		}
+		varcharColumn := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 1)
 		concat, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "concat", []*planpb.Expr{
 			varcharColumn,
 			makePlan2StringConstExprWithType(""),
@@ -646,10 +637,7 @@ func TestDecimalRuntimeStringComparisonsKeepRealCoercion(t *testing.T) {
 		{name: "non-numeric literal", expr: makePlan2StringConstExprWithType("not-a-number")},
 		{name: "null literal", expr: MakePlan2NullTextConstExprWithType("")},
 		{name: "raw binary literal", expr: makePlan2StringConstExprWithType("9007199254740992.0001", true)},
-		{name: "varchar column", expr: &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
-		}},
+		{name: "varchar column", expr: GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 1)},
 	}
 
 	for _, tc := range controls {

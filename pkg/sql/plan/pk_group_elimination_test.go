@@ -576,22 +576,10 @@ func TestSingleRowAggregateExprRequiresWellTypedReplacement(t *testing.T) {
 	functionExpr := func(name string, resultType planpb.Type, args ...*planpb.Expr) *planpb.Expr {
 		functionID, ok := singleRowAggregateFunctionID(name)
 		require.True(t, ok)
-		return &planpb.Expr{
-			Typ: resultType,
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{
-					ObjName: name,
-					Obj:     function.EncodeOverloadID(functionID, 0),
-				},
-				Args: args,
-			}},
-		}
+		return planpb.NewFunctionExpr(resultType, &planpb.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(functionID, 0)}, args)
 	}
 
-	starCountArg := &planpb.Expr{
-		Typ:  intType,
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}}},
-	}
+	starCountArg := planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}})
 	_, ok := builder.singleRowAggregateExpr(functionExpr("starcount", intType, starCountArg))
 	require.True(t, ok)
 	_, ok = builder.singleRowAggregateExpr(functionExpr("starcount", intType))

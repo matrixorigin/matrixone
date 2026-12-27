@@ -32,12 +32,7 @@ import (
 
 func TestFuncCastForEnumTypeKeepsMatchingErrorMember(t *testing.T) {
 	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
-	expr := &plan.Expr{
-		Typ: target,
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_EnumVal{EnumVal: 0},
-		}},
-	}
+	expr := plan.NewLiteralExpr(target, &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: 0}})
 
 	got, err := funcCastForEnumType(context.Background(), expr, target)
 	require.NoError(t, err)
@@ -293,10 +288,7 @@ func TestSumAvgRawSetBindingUsesDoubleDomain(t *testing.T) {
 				label = "ordinary UINT64"
 			}
 			t.Run(name+"/"+label, func(t *testing.T) {
-				source := &plan.Expr{
-					Typ:  plan.Type{Id: int32(types.T_uint64), Enumvalues: members},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-				}
+				source := GetColExpr(plan.Type{Id: int32(types.T_uint64), Enumvalues: members}, 1, 0)
 				original := DeepCopyExpr(source)
 				args, err := (*baseBinder)(nil).useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 					ctx, name, []*plan.Expr{source})
@@ -340,10 +332,7 @@ func TestBitwiseAggregateBindingUsesStoredValues(t *testing.T) {
 			{"raw enum", types.T_enum, false},
 		} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				storage := &plan.Expr{
-					Typ:  plan.Type{Id: int32(tc.typ), Enumvalues: "z,a,m"},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-				}
+				storage := GetColExpr(plan.Type{Id: int32(tc.typ), Enumvalues: "z,a,m"}, 1, 0)
 				arg := storage
 				if tc.display {
 					var err error
@@ -379,10 +368,7 @@ func TestFindInSetRewriteHelpersRejectInvalidProvenance(t *testing.T) {
 	search := makePlan2StringConstExprWithType("a")
 	plain := makePlan2StringConstExprWithType("a,b")
 	setType := plan.Type{Id: int32(types.T_uint64), Enumvalues: "z,a,m"}
-	rawSet := &plan.Expr{
-		Typ:  setType,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-	}
+	rawSet := GetColExpr(setType, 1, 0)
 
 	for _, tc := range []struct {
 		name string
@@ -393,26 +379,18 @@ func TestFindInSetRewriteHelpersRejectInvalidProvenance(t *testing.T) {
 		{name: "ordinary string", args: []*plan.Expr{search, plain}},
 		{
 			name: "malformed display wrapper",
-			args: []*plan.Expr{search, {
-				Typ: plan.Type{Id: int32(types.T_varchar)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
-					Args: []*plan.Expr{makePlan2StringConstExprWithType(setType.Enumvalues)},
-				}},
-			}},
+			args: []*plan.Expr{search, plan.NewFunctionExpr(
+				plan.Type{Id: int32(types.T_varchar)},
+				&plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
+				[]*plan.Expr{makePlan2StringConstExprWithType(setType.Enumvalues)},
+			)},
 		},
 		{
 			name: "display wrapper with non SET storage",
-			args: []*plan.Expr{search, {
-				Typ: plan.Type{Id: int32(types.T_varchar)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
-					Args: []*plan.Expr{
-						makePlan2StringConstExprWithType(setType.Enumvalues),
-						makePlan2StringConstExprWithType("a"),
-					},
-				}},
-			}},
+			args: []*plan.Expr{search, plan.NewFunctionExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.ObjectRef{ObjName: moSetCastIndexToValueFun}, []*plan.Expr{
+				makePlan2StringConstExprWithType(setType.Enumvalues),
+				makePlan2StringConstExprWithType("a"),
+			})},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -438,10 +416,7 @@ func TestFindInSetSetProvenanceThroughBindingBoundary(t *testing.T) {
 	bindCtx.bindingByTag[7] = &Binding{
 		mysqlSpecialOrderTypes: []*plan.Type{&setType},
 	}
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 7, ColPos: 0}},
-	}
+	column := GetColExpr(plan.Type{Id: int32(types.T_varchar)}, 7, 0)
 	args := []*plan.Expr{makePlan2StringConstExprWithType("a"), column}
 
 	rewritten, ok, err := rewriteFindInSetSetProvenance(ctx, nil, bindCtx, args)
@@ -530,10 +505,7 @@ func TestFindInSetPlannerPreservesSetContractAcrossQueryBoundary(t *testing.T) {
 // bare WKB and SRID lives in the type).
 func TestGeomFromTextSRIDInResultType(t *testing.T) {
 	ctx := context.Background()
-	wktArg := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}}},
-	}
+	wktArg := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}})
 	sridArg := makePlan2Int64ConstExprWithType(4326)
 
 	expr, err := BindFuncExprImplByPlanExpr(ctx, "st_geomfromtext", []*plan.Expr{wktArg, sridArg})
@@ -552,18 +524,11 @@ func TestGeomFromTextSRIDInResultType(t *testing.T) {
 
 func TestGeometrySRIDOverloadsAndPreparedMetadata(t *testing.T) {
 	ctx := context.Background()
-	wkbArg := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "wkb"}}},
-	}
-	geometryArg := &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(types.T_geometry32),
-			Scale: 1,
-			Width: encodeGeometrySRIDWidth(4326, true),
-		},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}}},
-	}
+	wkbArg := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "wkb"}})
+	geometryArg := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_geometry32), Scale: 1, Width: encodeGeometrySRIDWidth(4326, true)},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}},
+	)
 
 	for _, name := range []string{"st_geomfromwkb", "st_geometryfromwkb"} {
 		expr, err := BindFuncExprImplByPlanExpr(ctx, name, []*plan.Expr{
@@ -849,18 +814,8 @@ func TestGeometrySubtypeCompatible(t *testing.T) {
 func TestFuncCastForGeometryTypeNull(t *testing.T) {
 	target := *geometryPlanType(types.T_geometry, "GEOMETRY", 0, false)
 	for _, expr := range []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_any)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		},
-		{
-			Typ: plan.Type{Id: int32(types.T_text)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true}),
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_text)}, &plan.Literal{Isnull: true}),
 	} {
 		casted, err := funcCastForGeometryType(context.Background(), expr, target)
 		require.NoError(t, err)

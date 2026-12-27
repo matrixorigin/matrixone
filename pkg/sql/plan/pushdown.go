@@ -2295,15 +2295,7 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 
 	orderFuncTag := builder.genNewBindTag()
 	scanNode.BindingTags = append(scanNode.BindingTags, orderFuncTag)
-	projNode.ProjectList[orderCol.ColPos] = &plan.Expr{
-		Typ: orderFunc.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: orderFuncTag,
-				ColPos: 0,
-			},
-		},
-	}
+	projNode.ProjectList[orderCol.ColPos] = GetColExpr(orderFunc.Typ, orderFuncTag, 0)
 
 	builder.nameByColRef[[2]int32{orderFuncTag, 0}] = "__dist_func__"
 }

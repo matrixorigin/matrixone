@@ -131,15 +131,20 @@ func TestDecimalIntegerDivUnsignedVectorAdmission(t *testing.T) {
 			right := NewFunctionTestInput(typ, tc.right, rightNull)
 			left.isConst = len(tc.left) == 1
 			right.isConst = len(tc.right) == 1
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{left, right}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, tc.wantNull), decimalIntegerDivUnsignedFn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, decimalIntegerDivUnsignedFn,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, tc.wantNull),
+				left,
+				right,
+			)
 		})
 	}
 	// A NULL negative row must not reach the kernel's range check.
-	fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, []types.Decimal256{{B0_63: 5}, {B0_63: ^uint64(4), B64_127: ^uint64(0), B128_191: ^uint64(0), B192_255: ^uint64(0)}}, []bool{false, true}), NewFunctionTestInput(typ, []types.Decimal256{{B0_63: 2}, {B0_63: 2}}, []bool{false, false})}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2, 0}, []bool{false, true}), decimalIntegerDivUnsignedFn)
-	ok, info := fc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, decimalIntegerDivUnsignedFn,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2, 0}, []bool{false, true}),
+		NewFunctionTestInput(typ,
+			[]types.Decimal256{{B0_63: 5}, {B0_63: ^uint64(4), B64_127: ^uint64(0), B128_191: ^uint64(0), B192_255: ^uint64(0)}}, []bool{false, true}),
+		NewFunctionTestInput(typ, []types.Decimal256{{B0_63: 2}, {B0_63: 2}}, nil),
+	)
 }
 
 // Exercise the new overload's diagnostic boundary, including failed kernels.

@@ -236,17 +236,11 @@ func TestDecimal256DivisionAvoidsScaledNumeratorOverflow(t *testing.T) {
 	wantThird, err := types.ParseDecimal256("0.333333333333333333333333333333", resultType.Width, resultType.Scale)
 	require.NoError(t, err)
 
-	caseUnderTest := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(inputType, []types.Decimal256{value, third}, nil),
-			NewFunctionTestInput(inputType, []types.Decimal256{value, value}, nil),
-		},
+	checkFunction(t, proc, divFn,
 		NewFunctionTestResult(resultType, false, []types.Decimal256{wantOne, wantThird}, nil),
-		divFn,
+		NewFunctionTestInput(inputType, []types.Decimal256{value, third}, nil),
+		NewFunctionTestInput(inputType, []types.Decimal256{value, value}, nil),
 	)
-	passed, info := caseUnderTest.RunAndFree()
-	require.True(t, passed, info)
 }
 
 func TestDecimalDivisionScaleCapBelowInputScale(t *testing.T) {

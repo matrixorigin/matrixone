@@ -53,24 +53,24 @@ func TestIncompleteDateFormatFields(t *testing.T) {
 		{"", "%Y", "", true},
 	} {
 		t.Run(tc.input+tc.format, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, DateFormat,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.input}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.format}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}), DateFormat)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 	require.Len(t, session.warnings, 1)
 	require.Equal(t, "Incorrect datetime value: ''", session.warnings[0].msg)
 	session.warnings = nil
 	proc.GetSessionInfo().LCTimeNames = "fr_FR"
-	c := NewFunctionTestCase(proc, []FunctionTestInput{
-		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-02-00", "2024-00-00", "2024-00-00", "bad"}, []bool{false, false, true, true}),
+	checkFunction(t, proc, DateFormat,
+		NewFunctionTestResult(types.T_varchar.ToType(), false,
+			[]string{"février", "jeudi", "", ""}, []bool{false, false, true, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"2024-02-00", "2024-00-00", "2024-00-00", "bad"}, []bool{false, false, true, true}),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"%M", "%W", "%Y", "%Y"}, nil),
-	}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"février", "jeudi", "", ""}, []bool{false, false, true, true}), DateFormat)
-	ok, info := c.RunAndFree()
-	require.True(t, ok, info)
+	)
 }
 
 // Expected calendar-derived fields were obtained by compiling the unmodified
@@ -88,12 +88,11 @@ func TestIncompleteDateFormatCalendarDirectives(t *testing.T) {
 		{"0001-00-00", "-31|4|Thursday|Thu|613566752|613566753|613566752|01|0001|0002"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, DateFormat,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.input}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"%j|%w|%W|%a|%U|%u|%V|%v|%X|%x"}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil), DateFormat)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 }
@@ -120,9 +119,10 @@ func TestIncompleteCalendarFunctionWarnings(t *testing.T) {
 			session := &numericWarningSession{}
 			proc.Session = session
 			inputs := append([]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-00-00", "2024-02-29", "2024-00-00", "2024-00-00"}, []bool{false, false, true, true})}, tc.extra...)
-			c := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(tc.typ.ToType(), false, tc.want, []bool{true, false, true, true}), tc.fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(tc.typ.ToType(), false, tc.want, []bool{true, false, true, true}),
+				inputs...,
+			)
 			require.Equal(t, []numericWarning{{code: moerr.ER_TRUNCATED_WRONG_VALUE, msg: "Incorrect datetime value: '2024-00-00'"}}, session.warnings)
 		})
 	}
@@ -144,13 +144,12 @@ func TestIncompleteCalendarTotalsConversionPolicy(t *testing.T) {
 			session := &numericWarningSession{}
 			proc.Session = session
 			inputs := []string{"2024-02-30", "2024-02-29", "bad", "2024-02-29 24:00:00", "2024-00-00", "", "ignored NULL", "2024-00-00", "0000-00-00", "2024-13-00"}
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), inputs, []bool{false, false, false, false, false, false, true, true, false, false}),
-			}, NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0, tc.want, 0, 0, 0, 0, 0, 0, 0, 0},
-				[]bool{true, false, true, true, true, true, true, true, true, true}), tc.fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_int64.ToType(), false,
+					[]int64{0, tc.want, 0, 0, 0, 0, 0, 0, 0, 0}, []bool{true, false, true, true, true, true, true, true, true, true}),
+				NewFunctionTestInput(types.T_varchar.ToType(),
+					inputs, []bool{false, false, false, false, false, false, true, true, false, false}),
+			)
 			// Only the incomplete calendar adds a diagnostic. Malformed, empty,
 			// zero and NULL inputs keep expression-cast behavior.
 			require.Equal(t, []numericWarning{{code: moerr.ER_TRUNCATED_WRONG_VALUE, msg: "Incorrect datetime value: '2024-00-00'"}}, session.warnings)
@@ -166,9 +165,10 @@ func TestIncompleteDateDiffOperandDiagnostics(t *testing.T) {
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-00-00", "2024-00-00", "2024-01-01", "2024-00-00"}, []bool{false, false, false, true}),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-01-00", "2024-01-01", "2024-00-15", "2024-00-00"}, []bool{false, true, false, false}),
 	}
-	c := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0, 0}, []bool{true, true, true, true}), stringDateDiff)
-	ok, info := c.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, stringDateDiff,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0, 0}, []bool{true, true, true, true}),
+		inputs...,
+	)
 	require.Len(t, session.warnings, 3)
 	for _, w := range session.warnings {
 		require.Equal(t, moerr.ER_TRUNCATED_WRONG_VALUE, w.code)
@@ -227,9 +227,10 @@ func TestIncompleteLastDayZeroDayDoesNotWarn(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	session := &numericWarningSession{}
 	proc.Session = session
-	c := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-02-00"}, nil)}, NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{0}, []bool{true}), LastDay)
-	ok, info := c.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, LastDay,
+		NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{0}, []bool{true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-02-00"}, nil),
+	)
 	require.Empty(t, session.warnings)
 }
 
@@ -239,12 +240,11 @@ func TestIncompleteDateFormatKeepsConversionPolicy(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			session := &numericWarningSession{}
 			proc.Session = session
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, DateFormat,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{text}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"%Y-%m-%d"}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), DateFormat)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			)
 			require.Len(t, session.warnings, 1)
 			require.Equal(t, "Incorrect datetime value: '"+text+"'", session.warnings[0].msg)
 		})
@@ -257,11 +257,13 @@ func TestIncompleteDateFormatKeepsConversionPolicy(t *testing.T) {
 		if dynamic {
 			format = NewFunctionTestInput(types.T_varchar.ToType(), []string{"%Y-%m-%d", "%Y-%m-%d", "%Y-%m-%d", "%Y-%m-%d", "%Y-%m-%d"}, nil)
 		}
-		c := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"2026-02-30", "2024-02-29", "2024-00-00", "", "invalid skipped row"}, []bool{false, false, false, true, true}), format,
-		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "2024-02-29", "2024-00-00", "", ""}, []bool{true, false, false, true, true}), DateFormat)
-		ok, info := c.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, DateFormat,
+			NewFunctionTestResult(types.T_varchar.ToType(), false,
+				[]string{"", "2024-02-29", "2024-00-00", "", ""}, []bool{true, false, false, true, true}),
+			NewFunctionTestInput(types.T_varchar.ToType(),
+				[]string{"2026-02-30", "2024-02-29", "2024-00-00", "", "invalid skipped row"}, []bool{false, false, false, true, true}),
+			format,
+		)
 		require.Len(t, session.warnings, 1)
 		require.Equal(t, "Incorrect datetime value: '2026-02-30'", session.warnings[0].msg)
 		session.warnings = nil
@@ -283,12 +285,11 @@ func TestIncompleteDateFormatKeepsConversionPolicy(t *testing.T) {
 				}
 				return nil, nil
 			})
-			c := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, DateFormat,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.text}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"%Y-%m-%d %T.%f"}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.null}), DateFormat)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 }

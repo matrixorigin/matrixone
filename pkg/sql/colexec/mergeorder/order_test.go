@@ -2519,16 +2519,7 @@ func newTestCase(t testing.TB, ts []types.Type, fs []*plan.OrderBySpec) orderTes
 }
 
 func newExpression(pos int32, typeID types.T) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-		Typ: plan.Type{
-			Id: int32(typeID),
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typeID)}, 0, pos, "")
 }
 
 func newIntBatch(ts []types.Type, proc *process.Process, rows int64, fs []*plan.OrderBySpec) *batch.Batch {

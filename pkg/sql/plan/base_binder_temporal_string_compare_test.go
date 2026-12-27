@@ -25,13 +25,7 @@ import (
 )
 
 func makeTemporalCompareColumn(oid types.T, scale int32, colPos int32) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(oid), Scale: scale},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: colPos,
-		}},
-	}
+	return GetColExpr(planpb.Type{Id: int32(oid), Scale: scale}, 0, colPos)
 }
 
 func makeTemporalCompareParam(pos int32) *planpb.Expr {

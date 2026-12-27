@@ -56,23 +56,14 @@ const (
 )
 
 func TestFileLevelFilterRejectsNestedZeroArgumentFunction(t *testing.T) {
-	filter := &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: ">"},
-				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_F{
-							F: &plan.Function{Func: &plan.ObjectRef{ObjName: "rand"}},
-						},
-					},
-					{
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{}},
-					},
-				},
+	filter := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: ">"}, []*plan.Expr{
+		{
+			Expr: &plan.Expr_F{
+				F: &plan.Function{Func: &plan.ObjectRef{ObjName: "rand"}},
 			},
 		},
-	}
+		plan.NewLiteralExpr(plan.Type{}, &plan.Literal{}),
+	})
 
 	require.False(t, isFileLevelFilter(nil, filter))
 }
@@ -1838,45 +1829,15 @@ func Test_fliterByAccountAndFilename(t *testing.T) {
 	tableName := "dummy_table"
 
 	mologdateConst := func(idx int) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{
-				Id: int32(types.T_date),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: false,
-					Value: &plan.Literal_Dateval{
-						Dateval: int32(files[idx].date),
-					},
-				},
-			},
-		}
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_date)},
+			&plan.Literal{Isnull: false, Value: &plan.Literal_Dateval{Dateval: int32(files[idx].date)}},
+		)
 	}
 	mologdateFunc := func() *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{
-				Id: int32(types.T_date),
-			},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: mologdateFid, ObjName: "mo_log_date"},
-					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{
-								Id: int32(types.T_varchar),
-							},
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									RelPos: 0,
-									ColPos: 0,
-									Name:   tableName + "." + catalog.ExternalFilePath,
-								},
-							},
-						},
-					},
-				},
-			},
-		}
+		return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_date)}, &plan.ObjectRef{Obj: mologdateFid, ObjName: "mo_log_date"}, []*plan.Expr{
+			plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0, tableName+"."+catalog.ExternalFilePath),
+		})
 	}
 
 	nodeWithFunction := func(expr *plan.Expr_F) *plan.Node {
@@ -2016,38 +1977,19 @@ func filePruningTestNode(physicalCols ...string) *plan.Node {
 }
 
 func filePruningColumn(pos int32, name string) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos, Name: name}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, pos, name)
 }
 
 func filePruningStringLiteral(value string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: value},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: value}})
 }
 
 func filePruningBoolLiteral(value bool) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Bval{Bval: value},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: value}})
 }
 
 func filePruningFunction(name string, id int64, typ types.T, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(typ)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: id, ObjName: name},
-			Args: args,
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(typ)}, &plan.ObjectRef{Obj: id, ObjName: name}, args)
 }
 
 func filePruningEqual(left, right *plan.Expr) *plan.Expr {
@@ -2178,10 +2120,13 @@ func TestFileLevelFilterClassifiesBoundaryExpressions(t *testing.T) {
 	lessFn, err := function.GetFunctionByName(context.Background(), "<", []types.Type{types.T_float64.ToType(), types.T_float64.ToType()})
 	require.NoError(t, err)
 	randExpr := filePruningFunction("rand", randFn.GetEncodedOverloadID(), types.T_float64)
-	randFilter := filePruningFunction("<", lessFn.GetEncodedOverloadID(), types.T_bool, randExpr, &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: 0.5}}},
-	})
+	randFilter := filePruningFunction(
+		"<",
+		lessFn.GetEncodedOverloadID(),
+		types.T_bool,
+		randExpr,
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_float64)}, &plan.Literal{Value: &plan.Literal_Dval{Dval: 0.5}}),
+	)
 	volatileFilter := filePruningFunction("and", function.AndFunctionEncodedID, types.T_bool, randFilter, virtualFilter)
 	require.False(t, isFileLevelFilter(node, volatileFilter), "volatile predicates must stay at row level")
 
@@ -2272,30 +2217,10 @@ func TestFilterByAccountAndFilenamePrunesAfterColumnRemap(t *testing.T) {
 func TestFilterByAccountAndFilenameKeepsMixedColumnFilterAtRowLevel(t *testing.T) {
 	const tableName = "ext"
 	varcharType := plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen, Table: tableName}
-	filter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EqualFunctionEncodedID, ObjName: "="},
-			Args: []*plan.Expr{
-				{
-					Typ: varcharType,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   tableName + ".account",
-					}},
-				},
-				{
-					Typ: varcharType,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 1,
-						Name:   tableName + ".account_id",
-					}},
-				},
-			},
-		}},
-	}
+	filter := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: function.EqualFunctionEncodedID, ObjName: "="}, []*plan.Expr{
+		plan.NewColExpr(varcharType, 0, 0, tableName+".account"),
+		plan.NewColExpr(varcharType, 0, 1, tableName+".account_id"),
+	})
 	node := &plan.Node{
 		NodeType: plan.Node_EXTERNAL_SCAN,
 		TableDef: &plan.TableDef{Cols: []*plan.ColDef{

@@ -1967,16 +1967,7 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 				if srcIdx, ok := table.genCols[idx]; ok {
 					srcCol := table.cols[srcIdx]
 					colDef.GeneratedCol = &plan.GeneratedCol{
-						Expr: &plan.Expr{
-							Typ: plan.Type{Id: int32(srcCol.Id)},
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									RelPos: 0,
-									ColPos: int32(srcIdx),
-									Name:   strings.ToLower(srcCol.Name),
-								},
-							},
-						},
+						Expr:         plan.NewColExpr(plan.Type{Id: int32(srcCol.Id)}, 0, int32(srcIdx), strings.ToLower(srcCol.Name)),
 						IsStored:     true,
 						OriginString: strings.ToLower(srcCol.Name),
 					}

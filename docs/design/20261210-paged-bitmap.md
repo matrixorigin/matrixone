@@ -5,7 +5,55 @@ its membership join).
 
 Status: implemented in #34195 with the pbitmap library, github.com/cpegeric/pbitmap, release
 `v1.0.3`, built from `thirdparties/pbitmap-1.0.3.tar.gz` into `libpbitmap.a` and linked
-statically by `pkg/common/docfilter`, the XCall SDK (usearch search) and `libmocuvs`.
+statically by the XCall SDK (including usearch search) and `libmocuvs`.
+
+## Go binding through XCall
+
+The direct cgo binding in `docfilter` violates the native boundary in #34224.
+Keep the same pbitmap implementation and serialized bytes. The SDK already
+links it for filtered search. Using a second Go implementation would require
+maintaining the native reader layout twice. Binding the archive's symbols
+directly would rely on incidental exports and exceed XCall's six arguments
+for fixed columns.
+
+`XCPBitmap_V1(uint64_t table_size, uint64_t fixed_size)` returns a pointer to
+the SDK's immutable table or NULL for a size or status mismatch (OK 0,
+budget 5). It follows the C ABI in `pbitmap.h` v1.0.3. In order the slots are
+`pbitmap_` create, free, add_fixed_from, next, need, finish, merge_all, finalize,
+bytes, count, range, or_words, contains, test_fixed, serialized_size,
+serialize_into and load. Only add and test need adapters. Both take the
+handle, a descriptor pointer, data and NULL words, then either start and
+budget for add, or the result pointer for test. The descriptor is four
+consecutive uint64 values in order of data bytes, element bytes, physical
+rows and NULL buffer bytes. Constants have at most one physical row.
+
+Use named C initializers, compile-time C offsets and a Go layout test to
+pin the order on both sides. Change the symbol version for a change in
+order, signature or meaning. The loader rejects incomplete tables before
+publishing the binding. Each handle holds its table for the lifetime of
+the SDK. Probes borrow buffers only for the synchronous call, with no
+per-row allocation, lookup or lock.
+
+`docfilter` retains admission and cancellation checks. A budget stop resumes
+from the library's next row with the existing growing reservation. Denied
+admission returns an error after settling unused bytes. Merge borrows one
+native pointer per source for all attempts and frees sources on every exit.
+For sparse sets the collector transfers its handle and reservation to
+the finalized filter. The last reader frees both. For a dense copy, an
+empty set or a failure, the caller still frees the collector. A dense
+result has its own allocation and reservation. Loading a serialized filter
+creates a separate native copy. No new worker or retry loop is required.
+
+Deploy and roll back the binary and SDK together on a stopped instance.
+A missing or incompatible table must fail `xcall.Ready` before service startup
+and return an error on first use in standalone callers. The diagnostic names
+`XCPBitmap_V1`. Replacing the SDK and restarting restores the matched pair.
+No data migration or change to the SQL kernel ABI is required.
+
+Verify matching and mismatched layouts, a stale SDK, constant and NULL
+vectors, budget retry and release, multi-source merge, serialization and
+filtered search against synthetic inputs. Run the native boundary check,
+the affected packages under the race detector and the full static check.
 
 ## Problem
 

@@ -59,8 +59,7 @@ func TestHistoricalCDCAccountRestorePreflight(t *testing.T) {
 		{name: "tenant predates CDC catalog", account: 42, noTaskCatalog: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			var rows [][]interface{}
 			for _, col := range columns {
 				if col != tc.missing {
@@ -106,8 +105,7 @@ func TestClusterRestoreRejectsLegacyCDCBeforeAccountSideEffects(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	defer ses.Close()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	const ts = int64(123)
 	current := getCurrentExistsAccountsFmt
 	past := fmt.Sprintf(getPastAccountsFmt, ts)
@@ -123,8 +121,7 @@ func TestClusterRestoreRejectsLegacyCDCBeforeAccountSideEffects(t *testing.T) {
 }
 
 func TestPitrRestoreRejectsLegacyCDCBeforeSideEffects(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	const query = "select attname from mo_catalog.mo_columns {MO_TS = 123} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')"
 	bh.sql2result[query] = newMrsForRestoreStringRows([]string{"attname"}, nil)
 	err := preflightRestorePitrEntry(context.Background(), "", bh, "old", 123, tree.RESTORELEVELACCOUNT, "", 0)
@@ -133,8 +130,7 @@ func TestPitrRestoreRejectsLegacyCDCBeforeSideEffects(t *testing.T) {
 }
 
 func TestSnapshotRestoreRejectsCDCBeforeSideEffects(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	const targetQuery = "select cast(account_id as varchar(20)) from mo_catalog.mo_account where account_name = 'dst'"
 	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} where account_id = 42 limit 1"
 	bh.sql2result[targetQuery] = newMrsForRestoreStringRows([]string{"account_id"}, [][]interface{}{{"43"}})
@@ -152,8 +148,7 @@ func TestSnapshotRestoreRejectsCDCBeforeSideEffects(t *testing.T) {
 }
 
 func TestPitrRestoreRejectsCDCBeforeSideEffects(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} where account_id = 42 limit 1"
 	bh.sql2result[taskQuery] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
 	err := preflightRestorePitrEntry(context.Background(), "", bh, "old", 123, tree.RESTORELEVELACCOUNT, "", 42)

@@ -25,78 +25,37 @@ import (
 
 // Helper function to create a float32 constant expression
 func makeFloat32Const(val float32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Fval{
-					Fval: val,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float32),
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_float32), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Fval{Fval: val}},
+	)
 }
 
 // Helper function to create a decimal128 constant expression
 func makeDecimal128Const(val float64, scale int32) *plan.Expr {
 	d128, _ := types.Decimal128FromFloat64(val, 38, scale)
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Decimal128Val{
-					Decimal128Val: &plan.Decimal128{
-						A: int64(d128.B0_63),
-						B: int64(d128.B64_127),
-					},
-				},
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), NotNullable: true, Scale: scale}, &plan.Literal{
+		Isnull: false,
+		Value: &plan.Literal_Decimal128Val{
+			Decimal128Val: &plan.Decimal128{
+				A: int64(d128.B0_63),
+				B: int64(d128.B64_127),
 			},
 		},
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal128),
-			NotNullable: true,
-			Scale:       scale,
-		},
-	}
+	})
 }
 
 // Helper function to create a varchar constant expression
 func makeVarcharConst(s string) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Sval{
-					Sval: s,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_varchar),
-			NotNullable: true,
-			Width:       int32(len(s)),
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar), NotNullable: true, Width: int32(len(s))},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Sval{Sval: s}},
+	)
 }
 
 // Helper function to create a NULL literal expression
 func makeNullConst(oid types.T, scale int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(oid),
-			NotNullable: false,
-			Scale:       scale,
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(oid), NotNullable: false, Scale: scale}, &plan.Literal{Isnull: true})
 }
 
 // extractInt64FromExpr checks an int64 literal, optionally wrapped in casts.
@@ -398,18 +357,7 @@ func TestResetIntervalFunctionArgsNonLiteral(t *testing.T) {
 	ctx := context.Background()
 
 	// Test non-literal int64 expression
-	colRefExpr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-	}
+	colRefExpr := GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 0, 0)
 
 	intervalExpr := makeIntervalExpr(colRefExpr, "SECOND")
 	args, err := resetIntervalFunctionArgs(ctx, intervalExpr)
@@ -419,18 +367,7 @@ func TestResetIntervalFunctionArgsNonLiteral(t *testing.T) {
 	require.NotNil(t, args[1])
 
 	// Test non-literal float64 expression (should not convert, GetLit() is nil)
-	colRefFloatExpr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 1,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float64),
-			NotNullable: true,
-		},
-	}
+	colRefFloatExpr := GetColExpr(plan.Type{Id: int32(types.T_float64), NotNullable: true}, 0, 1)
 
 	intervalExpr2 := makeIntervalExpr(colRefFloatExpr, "SECOND")
 	args2, err := resetIntervalFunctionArgs(ctx, intervalExpr2)
@@ -440,19 +377,7 @@ func TestResetIntervalFunctionArgsNonLiteral(t *testing.T) {
 	require.NotNil(t, args2[1])
 
 	// Test non-literal decimal64 expression
-	colRefDecimalExpr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 2,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal64),
-			NotNullable: true,
-			Scale:       1,
-		},
-	}
+	colRefDecimalExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal64), NotNullable: true, Scale: 1}, 0, 2)
 
 	intervalExpr3 := makeIntervalExpr(colRefDecimalExpr, "SECOND")
 	args3, err := resetIntervalFunctionArgs(ctx, intervalExpr3)
@@ -463,18 +388,7 @@ func TestResetIntervalFunctionArgsNonLiteral(t *testing.T) {
 
 	// Test non-literal VARCHAR expression. It must remain a row-dependent
 	// expression rather than being normalized as an empty string literal.
-	colRefVarcharExpr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 3,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_varchar),
-			NotNullable: true,
-		},
-	}
+	colRefVarcharExpr := GetColExpr(plan.Type{Id: int32(types.T_varchar), NotNullable: true}, 0, 3)
 
 	intervalExpr4 := makeIntervalExpr(colRefVarcharExpr, "SECOND")
 	args4, err := resetIntervalFunctionArgs(ctx, intervalExpr4)
@@ -540,20 +454,10 @@ func TestResetIntervalFunction(t *testing.T) {
 // Helper function to create a date constant expression
 func makeDateConstForResetDate(dateStr string) *plan.Expr {
 	d, _ := types.ParseDateCast(dateStr)
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Dateval{
-					Dateval: int32(d),
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_date),
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_date), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Dateval{Dateval: int32(d)}},
+	)
 }
 
 // TestResetDateFunction tests resetDateFunction with various scenarios
@@ -569,18 +473,9 @@ func TestResetDateFunction(t *testing.T) {
 		checkFunc     func(t *testing.T, args []*plan.Expr, err error)
 	}{
 		{
-			name:     "NULL interval - should return syntax error",
-			dateExpr: makeDatetimeConst("2000-01-01 00:00:00"),
-			intervalExpr: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: true,
-					},
-				},
-				Typ: plan.Type{
-					Id: int32(types.T_any),
-				},
-			},
+			name:          "NULL interval - should return syntax error",
+			dateExpr:      makeDatetimeConst("2000-01-01 00:00:00"),
+			intervalExpr:  plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true}),
 			expectError:   true,
 			errorContains: "syntax",
 		},
