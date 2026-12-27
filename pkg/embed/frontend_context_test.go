@@ -1683,16 +1683,18 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 		require.Equal(t, 1, id)
 		require.Equal(t, "a", v)
 		for _, q := range []string{"values row(?,?)", "table t order by id limit 1"} {
-			stmt, err := conn.PrepareContext(ctx, q)
-			require.NoError(t, err, q)
-			var args []any
-			if strings.Contains(q, "?") {
-				args = []any{1, "a"}
-			}
-			require.NoError(t, stmt.QueryRowContext(ctx, args...).Scan(&id, &v))
-			require.Equal(t, 1, id)
-			require.Equal(t, "a", v)
-			require.NoError(t, stmt.Close())
+			func() {
+				stmt, err := conn.PrepareContext(ctx, q)
+				require.NoError(t, err, q)
+				defer stmt.Close()
+				var args []any
+				if strings.Contains(q, "?") {
+					args = []any{1, "a"}
+				}
+				require.NoError(t, stmt.QueryRowContext(ctx, args...).Scan(&id, &v))
+				require.Equal(t, 1, id)
+				require.Equal(t, "a", v)
+			}()
 		}
 		stmt, err := conn.PrepareContext(ctx, "select (1,'a')=(select id,v from t where id=?)")
 		require.NoError(t, err)
@@ -1716,11 +1718,13 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 			var got sql.NullBool
 			require.NoError(t, conn.QueryRowContext(ctx, tc.query).Scan(&got), tc.query)
 			require.Equal(t, tc.want, got, tc.query)
-			prepared, err := conn.PrepareContext(ctx, tc.query)
-			require.NoError(t, err, tc.query)
-			require.NoError(t, prepared.QueryRowContext(ctx).Scan(&got), tc.query)
-			require.Equal(t, tc.want, got, tc.query)
-			require.NoError(t, prepared.Close())
+			func() {
+				prepared, err := conn.PrepareContext(ctx, tc.query)
+				require.NoError(t, err, tc.query)
+				defer prepared.Close()
+				require.NoError(t, prepared.QueryRowContext(ctx).Scan(&got), tc.query)
+				require.Equal(t, tc.want, got, tc.query)
+			}()
 		}
 		_, err = conn.ExecContext(ctx, "create sequence seq_24500 start with 1")
 		require.NoError(t, err)
@@ -1729,7 +1733,10 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 		const volatilePrefix = "select (nextval('seq_24500'),2)<(select 2,3)"
 		err = conn.QueryRowContext(ctx, volatilePrefix).Scan(&id)
 		require.ErrorContains(t, err, "volatile row comparison prefix")
-		_, err = conn.PrepareContext(ctx, volatilePrefix)
+		unexpected, err := conn.PrepareContext(ctx, volatilePrefix)
+		if unexpected != nil {
+			defer unexpected.Close()
+		}
 		require.ErrorContains(t, err, "volatile row comparison prefix")
 		require.NoError(t, conn.QueryRowContext(ctx, "select currval('seq_24500')").Scan(&id))
 		require.Equal(t, 1, id)
