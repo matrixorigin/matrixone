@@ -1740,11 +1740,21 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
  (id,%[1]s)=(select 1,'alice' order by 1 limit 1),
  (id,%[1]s)=(select distinct 1,'alice'),
  (id,%[1]s)=(select 1,'alice' collate utf8mb4_bin order by 1),
- (id,%[1]s)=(select distinct 1,'alice' collate utf8mb4_general_ci) from names_24500`, tc.col)
+ (id,%[1]s)=(select distinct 1,'alice' collate utf8mb4_general_ci),
+ (id,%[1]s)<(select id,'alice' from t where id=1 group by 1),
+ (id,%[1]s)<(select id,'alice' from t where id=1 group by 1,2),
+ (id,%[1]s)=(select id,'alice' collate utf8mb4_bin from t where id=1 group by 1,2),
+ (id,%[1]s)=(select id,'alice' collate utf8mb4_general_ci from t where id=1 group by 1,2) from names_24500`, tc.col)
 			check := func(row *sql.Row) {
 				t.Helper()
 				var direct, projected, less, ordered, distinct, explicitBin, explicitCI bool
-				require.NoError(t, row.Scan(&direct, &projected, &less, &ordered, &distinct, &explicitBin, &explicitCI), q)
+				var grouped, groupedLiteral, groupedBin, groupedCI bool
+				require.NoError(t, row.Scan(&direct, &projected, &less, &ordered, &distinct, &explicitBin, &explicitCI,
+					&grouped, &groupedLiteral, &groupedBin, &groupedCI), q)
+				require.Equal(t, less, grouped, q)
+				require.Equal(t, grouped, groupedLiteral, q)
+				require.False(t, groupedBin, q)
+				require.True(t, groupedCI, q)
 				require.Equal(t, tc.want, direct, q)
 				require.Equal(t, direct, projected, q)
 				require.Equal(t, !tc.want, less, q)

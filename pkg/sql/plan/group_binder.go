@@ -159,7 +159,9 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 // groupedColumnRef binds the visible value to the aggregate output, including
 // an outer aggregate referenced by a correlated subquery.
 func (b *baseBinder) groupedColumnRef(pos, depth int32) (*plan.Expr, error) {
-	typ := b.ctx.groups[pos].Typ
+	// A grouping key can be a literal selected by ordinal. Preserve its
+	// coercibility before both local and correlated references lose that shape.
+	typ := *projectedColumnType(b.ctx.groups[pos])
 	display := b.ctx.memberStorageGroups[pos]
 	tag := b.ctx.groupTag
 	var ref *plan.Expr
