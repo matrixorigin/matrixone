@@ -4477,6 +4477,15 @@ func validatePreparedWindowFrameBound(
 		return nil
 	}
 	position, ok := preparedWindowArgumentParamPosition(bound.Val)
+	if !ok && window.Frame.Type == plan.FrameClause_RANGE && bound.Val.GetF() != nil {
+		// The binder admits a single direct numeric marker per edge.
+		// Look through the generated floor/ceiling expression so the
+		// original negative fraction or NULL is checked before rounding.
+		oid := types.T(bound.Val.Typ.Id)
+		if oid.IsInteger() || oid.IsDecimal() {
+			position, ok = firstPlanParamPosition(bound.Val)
+		}
+	}
 	if !ok {
 		return nil
 	}
