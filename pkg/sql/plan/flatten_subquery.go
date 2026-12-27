@@ -376,7 +376,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 					cached.generation != entryGeneration || cached.visibleAtNodeID != nodeID {
 					return 0, nil, moerr.NewNYI(builder.GetContext(), "repeated scalar subquery in incompatible evaluation contexts")
 				}
-				return nodeID, DeepCopyExpr(cached.expr), nil
+				result := DeepCopyExpr(cached.expr)
+				ctx.inheritTextCollation(result, expr, ctx)
+				return nodeID, result, nil
 			}
 		}
 
@@ -404,7 +406,7 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 				if ref.Typ == plan.SubqueryRef_ANY || ref.Typ == plan.SubqueryRef_ALL {
 					op = ref.Op
 				}
-				comparison, compareErr := builder.generateRowComparison(op, DeepCopyExpr(ref.Child), builder.ctxByNode[ref.NodeId], false)
+				comparison, compareErr := builder.generateRowComparison(op, subCtx.copyComparisonExpr(ref.Child), subCtx, false)
 				canReuseSet = compareErr == nil && paginationExpressionSafeWithLiteralCasts(comparison, true) &&
 					!unsafeCorrelatedSetMembership(comparison)
 			}
@@ -413,7 +415,11 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		// LIMIT and OFFSET apply to completed groups. An aggregate input
 		// still consumes every filtered row, subject to its CASE guard.
 		canEvaluateAllRows := allowDemand || scope != nil && scope.where || reboundInput
+		source := expr
 		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, scope, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
+		if err == nil && ref.Typ == plan.SubqueryRef_SCALAR {
+			ctx.inheritTextCollation(expr, source, ctx)
+		}
 		if err == nil && (ownsSet || ownsWindow || ownsPartition) {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr

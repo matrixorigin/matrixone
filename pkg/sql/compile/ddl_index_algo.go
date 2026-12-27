@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -71,22 +72,22 @@ func (s *Scope) createAndInsertForUniqueOrRegularIndexTable(c *Compile, sourceID
 }
 
 func buildCreateUniqueIndexDuplicateCheckSQL(dbName string, tableDef *plan.TableDef, indexDef *plan.IndexDef) (string, error) {
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(indexDef.IndexAlgoParams)
+	partExprs, err := indexPartExpressions(tableDef, indexDef)
 	if err != nil {
 		return "", err
 	}
-	binaryBytesV1, err := catalog.HasBinaryPrefixBytesV1Encoding(indexDef.IndexAlgoParams)
-	if err != nil {
-		return "", err
-	}
-	partExprs := indexPartExpressions(tableDef, indexDef.Parts, prefixLengths, binaryBytesV1)
 	nullChecks := make([]string, len(partExprs))
 	for i, expr := range partExprs {
 		nullChecks[i] = expr + " IS NOT NULL"
 	}
 	groupExpr := strings.Join(partExprs, ",")
+	displayExpr := groupExpr
+	if plan2.IsUnicodeCIIndex(indexDef) {
+		// Report a conflicting source value, never the binary weight string.
+		displayExpr = "min(" + quoteMySQLIdent(indexDef.Parts[0]) + ")"
+	}
 	return fmt.Sprintf("SELECT %s FROM %s.%s WHERE %s GROUP BY %s HAVING count(*) > 1 LIMIT 1",
-		groupExpr,
+		displayExpr,
 		quoteMySQLIdent(dbName),
 		quoteMySQLIdent(tableDef.Name),
 		strings.Join(nullChecks, " AND "),
@@ -104,8 +105,8 @@ func (c *Compile) precheckAndInsertUniqueIndexTable(
 	if sourceID == 0 {
 		return moerr.NewInternalError(c.proc.Ctx, "index backfill source table ID is missing")
 	}
-	// The backfill source binding exposes stored ENUM and SET values.
-	// Group each non-NULL key part with its SQL equality semantics.
+	// The internal source exposes physical values. Group by exactly the
+	// non-NULL key parts that the backfill will write.
 	duplicateCheckSQL, err := buildCreateUniqueIndexDuplicateCheckSQL(dbName, tableDef, indexDef)
 	if err != nil {
 		return err

@@ -265,12 +265,16 @@ CREATE TABLE t_query_collate (
     name VARCHAR(100)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 
-INSERT INTO t_query_collate VALUES (1, 'Apple');
-INSERT INTO t_query_collate VALUES (2, 'apple');
+INSERT INTO t_query_collate VALUES (1, 'Apple'), (2, 'apple'), (3, 'pear');
 
--- Override table collation in query
+-- An explicit collation on either operand overrides the binary default.
 SELECT * FROM t_query_collate WHERE name = 'apple' ORDER BY id;
 SELECT * FROM t_query_collate WHERE name COLLATE utf8mb4_general_ci = 'apple' ORDER BY id;
+SELECT * FROM t_query_collate WHERE name = 'apple' COLLATE utf8mb4_general_ci ORDER BY id;
+SELECT * FROM t_query_collate WHERE name COLLATE utf8mb4_bin = 'apple' ORDER BY id;
+
+DELETE FROM t_query_collate WHERE name COLLATE utf8mb4_unicode_ci = 'apple';
+SELECT * FROM t_query_collate ORDER BY id;
 
 -- @case
 -- @desc: Test implicit type conversion with charset
