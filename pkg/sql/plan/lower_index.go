@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -117,11 +118,11 @@ func lowerIndexNames(stmt *tree.CreateTable) (map[string]bool, map[string]bool) 
 		case *tree.ColumnTableDef:
 			columns[strings.ToLower(def.Name.ColName())] = true
 		case *tree.Index:
-			indexes[strings.ToLower(def.Name)] = true
+			indexes[sqlcompat.ToLower(def.Name)] = true
 		case *tree.UniqueIndex:
-			indexes[strings.ToLower(def.Name)] = true
+			indexes[sqlcompat.ToLower(def.Name)] = true
 		case *tree.FullTextIndex:
-			indexes[strings.ToLower(def.Name)] = true
+			indexes[sqlcompat.ToLower(def.Name)] = true
 		}
 	}
 	return columns, indexes
@@ -133,8 +134,12 @@ func findLowerIndex(table *TableDef, name string) (int, *ColDef) {
 	if table == nil {
 		return -1, nil
 	}
+	resolved, ok := resolveIndexName(table.Indexes, name)
+	if !ok {
+		return -1, nil
+	}
 	for i, index := range table.Indexes {
-		if !strings.EqualFold(index.IndexName, name) {
+		if index.IndexName != resolved {
 			continue
 		}
 		var owned *ColDef
@@ -158,6 +163,27 @@ func hasLowerIndex(table *TableDef, name string) bool {
 	return owned != nil
 }
 
+// Algorithm selection and COPY validation run before the statement is
+// applied. Trace the DROP name back through earlier clauses to its owner.
+// A released name can be reused for an ordinary index later in the ALTER.
+func dropsLowerIndex(table *TableDef, prior []tree.AlterTableOption, name string) bool {
+	for i := len(prior) - 1; i >= 0; i-- {
+		switch opt := prior[i].(type) {
+		case *tree.AlterOptionRenameIndex:
+			if sameIndexName(name, opt.NewName) {
+				name = opt.OldName
+			} else if sameIndexName(name, opt.OldName) {
+				return false
+			}
+		case *tree.AlterOptionDrop:
+			if (opt.Typ == tree.AlterTableDropIndex || opt.Typ == tree.AlterTableDropKey) && sameIndexName(name, string(opt.Name)) {
+				return false
+			}
+		}
+	}
+	return hasLowerIndex(table, name)
+}
+
 // The caller owns a deep copy. Preserve shared columns until the last
 // dependent index is removed.
 func dropLowerIndexFromTableDef(table *TableDef, name string) bool {
@@ -179,22 +205,39 @@ func isLowerIndexColumn(col *plan.ColDef) bool {
 	return col.Hidden && col.GeneratedCol != nil && col.GeneratedCol.IsStored && strings.HasPrefix(col.Name, lowerIndexPrefix)
 }
 
+// A LOWER key has exactly one bound input, optionally under the
+// assignment cast to the stored column's type.
+func lowerIndexFunction(col *ColDef) *plan.Function {
+	if !isLowerIndexColumn(col) || types.T(col.Typ.Id) != types.T_varchar {
+		return nil
+	}
+	gen := col.GeneratedCol.Expr.GetF()
+	if gen != nil && gen.GetFunc().GetObjName() == "cast" && len(gen.Args) > 0 {
+		gen = gen.Args[0].GetF()
+	}
+	if gen == nil || gen.GetFunc().GetObjName() != "lower" || len(gen.Args) != 1 || gen.Args[0].GetCol() == nil {
+		return nil
+	}
+	return gen
+}
+
 // Only rewrite direct equality on the bound source column. A similarly
 // named column from another relation, or a cast on the input, is not a match.
-func useLowerIndexKeys(node *plan.Node, refs map[[2]int32]int) {
+func (builder *QueryBuilder) useLowerIndexKeys(node *plan.Node, refs map[[2]int32]int) {
 	if len(node.BindingTags) != 1 || refs == nil {
 		return
 	}
 	tag := node.BindingTags[0]
 	for pos, col := range node.TableDef.Cols {
-		if !isLowerIndexColumn(col) || types.T(col.Typ.Id) != types.T_varchar {
+		gen := lowerIndexFunction(col)
+		if gen == nil {
 			continue
 		}
-		gen := col.GeneratedCol.Expr.GetF()
-		if gen != nil && gen.Func.ObjName == "cast" && len(gen.Args) > 0 {
-			gen = gen.Args[0].GetF()
-		}
-		if gen == nil || gen.Func.ObjName != "lower" || len(gen.Args) != 1 || gen.Args[0].GetCol() == nil {
+		// Two keys can have identical expressions but distinct hidden columns.
+		// Bind the predicate only to an index allowed by the scan hints.
+		if hint := builder.indexHintsByScan[node.NodeId]; hint != nil && !slices.ContainsFunc(node.TableDef.Indexes, func(idx *IndexDef) bool {
+			return len(idx.Parts) > 0 && idx.Parts[0] == col.Name && indexAllowedByHintScope(idx.IndexName, hint.scan)
+		}) {
 			continue
 		}
 		base := gen.Args[0].GetCol().ColPos

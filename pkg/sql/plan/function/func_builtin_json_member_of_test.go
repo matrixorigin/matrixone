@@ -130,7 +130,11 @@ func TestJSONMemberOfNonDocumentRows(t *testing.T) {
 
 	require.NoError(t, result.PreExtendAndReset(2))
 	err = jsonMemberOf(args, result, proc, 2, nil)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidTypeForJSON), "%v", err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidTypeForJSONParam), "%v", err)
+	var wireErr *moerr.Error
+	require.ErrorAs(t, err, &wireErr)
+	require.Equal(t, moerr.ER_INVALID_TYPE_FOR_JSON, wireErr.MySQLCode())
+	require.Equal(t, "22032", wireErr.SqlState())
 	require.ErrorContains(t, err, "argument 2 to function member of")
 }
 

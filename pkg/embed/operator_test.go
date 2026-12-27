@@ -122,6 +122,8 @@ func (client *testHAKClient) GetBackupData(ctx context.Context) ([]byte, error) 
 	panic("implement me")
 }
 
+func (*testHAKClient) UpdateGCReader(context.Context, pb.GCReaderUpdate) error { return nil }
+
 func (client *testHAKClient) SendCNHeartbeat(ctx context.Context, hb pb.CNStoreHeartbeat) (pb.CommandBatch, error) {
 	return pb.CommandBatch{}, moerr.NewInternalErrorNoCtx("return_err")
 }

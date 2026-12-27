@@ -213,6 +213,11 @@ func (a *stringCollationAccumulator) result() stringCollation {
 	if a.idCount == 1 {
 		return stringCollation{identity: a.ids[0], rank: a.minRank}
 	}
+	// Keep the 4.2 general_ci behavior for equally coercible mixed general_ci
+	// and unicode_ci operands. Explicit conflicts at minRank == 0 are handled above.
+	if a.idCount == 2 && has(types.EnumCollationGeneralCI) && has(unicodeCILiteralCollation) {
+		return stringCollation{identity: types.EnumCollationGeneralCI, rank: a.minRank}
+	}
 	left, right := smallestTwoDistinct(a.ids[:a.idCount])
 	return stringCollation{rank: 1, conflictLeft: left, conflictRight: right}
 }
@@ -282,54 +287,56 @@ func stringResultValueIndexes(name string, count int) []int {
 	return nil
 }
 
-func stringResultCollation(ctx context.Context, name string, args []*Expr, typ *Type) error {
-	if !types.T(typ.Id).IsMySQLString() {
-		return nil
-	}
-	// Both CONVERT USING and CHAR USING carry the target charset as
-	// their second argument; CHAR USING adds an internal validation marker.
-	if name == "binary" || name == "char" ||
-		(name == "convert" && (len(args) == 2 || len(args) == 3) && strings.EqualFold(args[1].GetLit().GetSval(), "binary")) {
-		(stringCollation{identity: uint32(types.CharsetBinary), rank: 2}).apply(typ)
-		return nil
-	}
-	indexes := stringResultValueIndexes(name, len(args))
+func inheritedStringCollation(name string, args []*Expr, resolve func(*Expr) (stringCollation, bool)) (stringCollation, bool) {
 	var acc stringCollationAccumulator
-	for _, index := range indexes {
-		if candidate, ok := expressionStringCollation(args[index]); ok {
+	for _, index := range stringResultValueIndexes(name, len(args)) {
+		if candidate, ok := resolve(args[index]); ok {
 			acc.add(candidate)
 		}
 	}
-	if acc.hasAny {
-		result := acc.result()
+	if !acc.hasAny {
+		return stringCollation{}, false
+	}
+	return acc.result(), true
+}
+
+func (bc *BindContext) inheritedTextCollation(name string, args []*Expr) (stringCollation, bool) {
+	return inheritedStringCollation(name, args, func(arg *Expr) (stringCollation, bool) {
+		return expressionStringCollationForComparison(arg, bc, 0)
+	})
+}
+
+func (bc *BindContext) stringResultCollation(ctx context.Context, name string, args []*Expr, oid types.T) (stringCollation, bool, error) {
+	if !oid.IsMySQLString() {
+		return stringCollation{}, false, nil
+	}
+	// Both CONVERT USING and CHAR USING carry the target charset as
+	// their second argument. CHAR USING adds an internal validation marker.
+	if name == "binary" || name == "char" ||
+		(name == "convert" && (len(args) == 2 || len(args) == 3) && strings.EqualFold(args[1].GetLit().GetSval(), "binary")) {
+		return stringCollation{identity: uint32(types.CharsetBinary), rank: 2}, true, nil
+	}
+	result, found := bc.inheritedTextCollation(name, args)
+	if found {
 		if result.rank == 0 && result.hasConflict() {
-			return result.conflictError(ctx, name)
+			return stringCollation{}, false, result.conflictError(ctx, name)
 		}
-		// A coercible result with the type's own default needs no additional
-		// metadata. In particular, keep ordinary binary-valued functions
-		// indistinguishable from an equivalent declared binary type.
-		if result.rank != 4 || !stringCollationIsTypeDefault(result.identity, types.T(typ.Id)) {
-			result.apply(typ)
+	} else {
+		// Independent results (for example HEX or SHA2) use their own domain.
+		result.rank = 4
+		switch name {
+		case "user", "current_user", "version", "database", "schema":
+			result.rank = 3
+		case "cast", "convert":
+			result.rank = 2
 		}
-		return nil
+		switch oid {
+		case types.T_binary, types.T_varbinary, types.T_blob:
+			result.identity = uint32(types.CharsetBinary)
+		}
 	}
-	// Independent string results (for example HEX or SHA2) take their own
-	// domain rather than inheriting the collation of an input value.
-	result := stringCollation{rank: 4}
-	switch name {
-	case "user", "current_user", "version", "database", "schema":
-		result.rank = 3
-	case "cast", "convert":
-		result.rank = 2
-	}
-	switch types.T(typ.Id) {
-	case types.T_binary, types.T_varbinary, types.T_blob:
-		result.identity = uint32(types.CharsetBinary)
-	}
-	if result.rank != 4 || !stringCollationIsTypeDefault(result.identity, types.T(typ.Id)) {
-		result.apply(typ)
-	}
-	return nil
+	// Coercible results with the type's default need no extra metadata.
+	return result, result.rank != 4 || !stringCollationIsTypeDefault(result.identity, oid), nil
 }
 
 // These scalar functions produce new character text rather than returning a

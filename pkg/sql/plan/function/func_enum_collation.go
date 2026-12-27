@@ -335,6 +335,8 @@ func enumParamCompare(args []*vector.Vector, result vector.FunctionResultWrapper
 				cmp = int64(collation.CompareGeneralCI(left, right))
 			case identity == int64(types.EnumCollationUTF8Bin) && !binary:
 				cmp = int64(collation.CompareUTF8Bin(left, right))
+			case identity == int64(unicodeCI.ID()) && !binary:
+				cmp = int64(compareUnicodeCI(left, right))
 			default:
 				cmp = int64(strings.Compare(left, right))
 			}

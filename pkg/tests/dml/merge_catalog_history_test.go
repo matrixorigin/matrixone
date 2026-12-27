@@ -59,25 +59,10 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		execSQLDB(t, ctx, db, "create table a_unrelated (id int primary key)")
 		execSQLDB(t, ctx, db, "create table z_unrelated (id int primary key)")
 		execSQLDB(t, ctx, db, "drop table a_unrelated")
-		gcTS := types.BuildTS(time.Now().UnixNano(), 0)
-		queryStringRows(t, ctx, db, "select mo_ctl('dn','checkpoint','')")
 
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
-		service := cn.RawService().(cnservice.Service)
-		eng := service.GetEngine().(*disttae.Engine)
-		// Exercise the catalog's history boundary without truncating unrelated
-		// system tables or advancing beyond the completed checkpoint.
-		part := eng.GetOrCreateLatestPart(ctx, uint64(catalog.System_Account), catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID)
-		require.NoError(t, part.Truncate(ctx, [2]uint64{catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID}, gcTS, nil))
-		read, err := service.GetTxnClient().New(ctx, types.TS{}.ToTimestamp())
-		require.NoError(t, err)
-		require.NoError(t, eng.New(ctx, read))
-		_, _, rel, err := eng.GetRelationById(ctx, read, catalog.MO_TABLES_ID)
-		require.NoError(t, err)
-		stateStart, err := disttae.GetPartitionStateStart(ctx, rel)
-		require.NoError(t, err)
-		require.NoError(t, read.Rollback(ctx))
+		stateStart := checkpointAndTruncateCatalog(t, cn, ctx, db)
 		require.True(t, stateStart.GT(&beforeCreate), "the catalog history must require snapshot recovery")
 
 		start := time.Now()
@@ -398,6 +383,33 @@ func mergeWithCatalogReplayBlocked(
 	return time.Since(start), replayStalled.Load(), err
 }
 
+func checkpointAndTruncateCatalog(t *testing.T, cn embed.ServiceOperator, ctx context.Context, db *sql.DB) types.TS {
+	t.Helper()
+	service := cn.RawService().(cnservice.Service)
+	eng := service.GetEngine().(*disttae.Engine)
+	part := eng.GetOrCreateLatestPart(ctx, uint64(catalog.System_Account), catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID)
+	previousStart := part.Snapshot().GetStart()
+
+	// Flush before choosing the cutoff so the checkpoint covers the retired
+	// catalog objects. GC cannot advance history by collecting an empty range.
+	queryStringRows(t, ctx, db, "select mo_ctl('dn','flush','mo_catalog.mo_tables')")
+	cutoff, _ := service.GetClock().Now()
+	queryStringRows(t, ctx, db, "select mo_ctl('dn','checkpoint','')")
+	testutils.WaitLogtailApplied(t, cutoff, cn)
+	require.NoError(t, part.Truncate(ctx, [2]uint64{catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID}, types.TimestampToTS(cutoff), nil))
+
+	read, err := service.GetTxnClient().New(ctx, types.TS{}.ToTimestamp())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, read.Rollback(ctx)) }()
+	require.NoError(t, eng.New(ctx, read))
+	_, _, rel, err := eng.GetRelationById(ctx, read, catalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	start, err := disttae.GetPartitionStateStart(ctx, rel)
+	require.NoError(t, err)
+	require.True(t, start.GT(&previousStart), "GC must retire catalog history before MERGE")
+	return start
+}
+
 func stallTableCreationCatalogReplay(
 	t *testing.T,
 	cn embed.ServiceOperator,
@@ -405,11 +417,7 @@ func stallTableCreationCatalogReplay(
 	db *sql.DB,
 ) (*atomic.Bool, func()) {
 	t.Helper()
-	gcTS := types.BuildTS(time.Now().UnixNano(), 0)
-	queryStringRows(t, ctx, db, "select mo_ctl('dn','checkpoint','')")
-	eng := cn.RawService().(cnservice.Service).GetEngine().(*disttae.Engine)
-	part := eng.GetOrCreateLatestPart(ctx, uint64(catalog.System_Account), catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID)
-	require.NoError(t, part.Truncate(ctx, [2]uint64{catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID}, gcTS, nil))
+	checkpointAndTruncateCatalog(t, cn, ctx, db)
 
 	var replayStalled atomic.Bool
 	restore := logtailreplay.SetCheckpointReaderFactoryForTest(func(

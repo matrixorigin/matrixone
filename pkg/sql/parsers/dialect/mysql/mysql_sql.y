@@ -732,7 +732,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <pickKeys> pick_keys_clause
 %type <diffOutputOpt> diff_output_opt
 
-%type <select> select_stmt select_no_parens perform_select replace_table_source
+%type <select> select_stmt select_no_parens select_into_vars_stmt perform_select replace_table_source
 %type <selectStatement> simple_select select_with_parens simple_select_clause table_query_subquery table_query_expr table_query_term table_query_primary values_query_subquery values_query_expr values_query_term values_query_primary
 %type <selectExprs> select_expression_list returning_clause_opt
 %type <selectExpr> select_expression
@@ -864,7 +864,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <comparisionExpr> like_opt
 %type <fullOpt> full_opt
 %type <str> database_name_opt auth_string constraint_keyword_opt constraint_keyword
-%type <userMiscOption> pwd_or_lck pwd_or_lck_opt
+%type <userMiscOption> pwd_or_lck pwd_or_lck_opt user_lock_option
 //%type <userMiscOptions> pwd_or_lck_list
 
 %type <expr> literal num_literal
@@ -1179,21 +1179,9 @@ normal_stmt:
     {
         $$ = $1
     }
-|   SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt window_clause_opt order_by_opt limit_opt
+|   select_into_vars_stmt
     {
-        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
-        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
-            yylex.Error("ALL and DISTINCT cannot be combined")
-            goto ret1
-        }
-        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
-            yylex.(*Lexer).calcFoundRowsCount++
-        }
-        clause := &tree.SelectClause{
-            Distinct: distinct,
-            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Windows: $10, Option: $2,
-        }
-        $$ = &tree.Select{Select: clause, OrderBy: $11, Limit: $12}
+        $$ = $1
     }
 |   kill_stmt
 |   backup_stmt
@@ -3550,6 +3538,10 @@ prepareable_stmt:
     {
         $$ = $1
     }
+|   select_into_vars_stmt
+    {
+        $$ = $1
+    }
 
 prepare_stmt:
     prepare_sym stmt_name FROM prepareable_stmt
@@ -4417,6 +4409,10 @@ alter_option:
         opt := tree.NewAlterTableChangeColumnClause(typ, oldColumnName, newColumn, position)
     	$$ = tree.AlterTableOption(opt)
     }
+|  RENAME key_or_index ident TO ident
+    {
+        $$ = &tree.AlterOptionRenameIndex{OldName: $3.Origin(), NewName: $5.Origin()}
+    }
 |  RENAME COLUMN column_name TO column_name
     {
         var typ = tree.AlterTableRenameColumn
@@ -4880,27 +4876,10 @@ alter_user_stmt:
         // Use the temporary variables to call the function
         $$ = tree.NewAlterUser(ifExists, users, role, miscOpt, commentOrAttribute)
     }
-|   ALTER USER exists_opt user_name UNLOCK user_comment_or_attribute_opt
+|   ALTER USER exists_opt user_name user_lock_option user_comment_or_attribute_opt
     {
-        ifExists := $3
-        var Username = $4.Username
-        var Hostname = $4.Hostname
-        user := tree.NewUser(Username,Hostname,nil)
-        users := []*tree.User{user}
-        miscOpt := tree.NewUserMiscOptionAccountUnlock()
-        commentOrAttribute := $6
-        $$ = tree.NewAlterUser(ifExists, users, nil, miscOpt, commentOrAttribute)
-    }
-|   ALTER USER exists_opt user_name LOCK user_comment_or_attribute_opt
-    {
-        ifExists := $3
-        var Username = $4.Username
-        var Hostname = $4.Hostname
-        user := tree.NewUser(Username,Hostname,nil)
-        users := []*tree.User{user}
-        miscOpt := tree.NewUserMiscOptionAccountLock()
-        commentOrAttribute := $6
-        $$ = tree.NewAlterUser(ifExists, users, nil, miscOpt, commentOrAttribute)
+        user := tree.NewUser($4.Username, $4.Hostname, nil)
+        $$ = tree.NewAlterUser($3, []*tree.User{user}, nil, $5, $6)
     }
 
 default_role_opt:
@@ -4943,8 +4922,20 @@ pwd_or_lck_opt:
 //        $$ = append($1, $2)
 //    }
 
-pwd_or_lck:
-    UNLOCK
+user_lock_option:
+    ACCOUNT UNLOCK
+    {
+        opt := tree.NewUserMiscOptionAccountUnlock()
+        opt.AccountKeyword = true
+        $$ = opt
+    }
+|   ACCOUNT LOCK
+    {
+        opt := tree.NewUserMiscOptionAccountLock()
+        opt.AccountKeyword = true
+        $$ = opt
+    }
+|   UNLOCK
     {
         $$ = tree.NewUserMiscOptionAccountUnlock()
     }
@@ -4952,6 +4943,9 @@ pwd_or_lck:
     {
         $$ = tree.NewUserMiscOptionAccountLock()
     }
+
+pwd_or_lck:
+    user_lock_option
 |   pwd_expire
     {
         $$ = tree.NewUserMiscOptionPasswordExpireNone()
@@ -5428,6 +5422,18 @@ show_target_filter_stmt:
         s.Where = $4
         $$ = s
     }
+|   SHOW ENGINES
+    {
+        $$ = &tree.ShowTarget{Type: tree.ShowEngines}
+    }
+|   SHOW STORAGE ENGINES
+    {
+        $$ = &tree.ShowTarget{Type: tree.ShowEngines}
+    }
+|   SHOW PRIVILEGES
+    {
+        $$ = &tree.ShowTarget{Type: tree.ShowPrivileges}
+    }
 
 show_target:
     CONFIG
@@ -5437,10 +5443,6 @@ show_target:
 |    charset_keyword
     {
         $$ = &tree.ShowTarget{Type: tree.ShowCharset}
-    }
-|    ENGINES
-    {
-        $$ = &tree.ShowTarget{Type: tree.ShowEngines}
     }
 |    TRIGGERS from_or_in_opt db_name_opt
     {
@@ -5453,10 +5455,6 @@ show_target:
 |    PLUGINS
     {
         $$ = &tree.ShowTarget{Type: tree.ShowPlugins}
-    }
-|    PRIVILEGES
-    {
-        $$ = &tree.ShowTarget{Type: tree.ShowPrivileges}
     }
 |    PROFILES
     {
@@ -5726,6 +5724,22 @@ show_create_stmt:
             Name: $5,
             AtTsExpr: $6,
         }
+    }
+|   SHOW CREATE PROCEDURE table_name_unresolved
+    {
+        $$ = &tree.ShowCreateProcedure{Name: $4}
+    }
+|   SHOW CREATE USER
+    {
+        $$ = &tree.ShowCreateUserStmt{}
+    }
+|   SHOW CREATE USER CURRENT_USER braces_opt
+    {
+        $$ = &tree.ShowCreateUserStmt{}
+    }
+|   SHOW CREATE USER user_name
+    {
+        $$ = &tree.ShowCreateUserStmt{User: $4}
     }
 |   SHOW CREATE PUBLICATION db_name
     {
@@ -6698,6 +6712,24 @@ force_quote_list:
 |   force_quote_list ',' ident
     {
         $$ = append($1, $3.Compare())
+    }
+
+select_into_vars_stmt:
+    SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt window_clause_opt order_by_opt limit_opt
+    {
+        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+            yylex.Error("ALL and DISTINCT cannot be combined")
+            goto ret1
+        }
+        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+            yylex.(*Lexer).calcFoundRowsCount++
+        }
+        clause := &tree.SelectClause{
+            Distinct: distinct,
+            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Windows: $10, Option: $2,
+        }
+        $$ = &tree.Select{Select: clause, OrderBy: $11, Limit: $12}
     }
 
 select_stmt:
@@ -7917,7 +7949,7 @@ json_table_policies:
     }
 |   json_table_response ON JSON_TABLE_ERROR json_table_on_empty
     {
-        $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}
+        $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}; if $4 != nil { yylex.(*Lexer).recordJSONTablePolicyWarning() }
     }
 
 json_table_on_empty:
@@ -14093,6 +14125,7 @@ name_braces:
 
 name_confict:
     ASCII
+|   DEFAULT
 |   CHARSET
 |   COALESCE
 |   COLLATION
@@ -16247,42 +16280,53 @@ func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
     expr := operandExpr
     for {
         paren, ok := expr.(*tree.ParenExpr)
-        if !ok {
+        if !ok || paren.ExplicitCollation != "" {
             break
         }
         expr = paren.Expr
     }
     normalized := strings.ToLower(name)
-    if normalized == "utf8mb4_0900_as_cs" {
+    switch normalized {
+    case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8_bin",
+        "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
         switch operand := expr.(type) {
         case *tree.UnresolvedName:
-            operand.ExplicitCollation = normalized
-            return operandExpr
+            if operand.ExplicitCollation == "" {
+                operand.ExplicitCollation = normalized
+                return operandExpr
+            }
         case *tree.ParamExpr:
-            operand.ExplicitCollation = normalized
-            return operandExpr
+            if operand.ExplicitCollation == "" {
+                operand.ExplicitCollation = normalized
+                return operandExpr
+            }
         case *tree.NumVal:
             if operand.ValType == tree.P_char {
-                operand.ExplicitCollation = name
+                if operand.ExplicitCollation == "" {
+                    operand.ExplicitCollation = name
+                    return operandExpr
+                }
             }
-            return operandExpr
+        case *tree.ParenExpr:
+            // Preserve chained COLLATE clauses via CollateExpr below.
         default:
             group, ok := operandExpr.(*tree.ParenExpr)
             if !ok {
                 group = tree.NewParentExpr(operandExpr)
             }
-            group.ExplicitCollation = normalized
-            return group
+            if group.ExplicitCollation == "" {
+                group.ExplicitCollation = normalized
+                return group
+            }
         }
+        return &tree.CollateExpr{Expr: operandExpr, Collation: name}
     }
-    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
+    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char && lit.ExplicitCollation == "" {
         switch normalized {
-        case "utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin",
-            "utf8_unicode_ci", "utf8_general_ci", "utf8_bin",
-            "utf8mb3_unicode_ci", "utf8mb3_general_ci", "utf8mb3_bin":
+        case "utf8_unicode_ci", "utf8mb3_unicode_ci", "utf8mb3_general_ci", "utf8mb3_bin":
             lit.ExplicitCollation = name
+            return operandExpr
         }
-        return operandExpr
     }
     return &tree.CollateExpr{Expr: operandExpr, Collation: name}
 }

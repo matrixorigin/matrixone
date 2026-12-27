@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -267,18 +268,19 @@ func TestTrackLoadFilesDeletesOnlyRolledBackGeneration(t *testing.T) {
 }
 
 func TestLoadFileCleanupFailureDoesNotAbortTransactionTeardown(t *testing.T) {
+	const cleanupTimeout = 20 * time.Millisecond
 	for _, tc := range []struct {
 		name           string
 		deleteErr      error
 		waitForContext bool
-		timeout        time.Duration
 	}{
-		{name: "delete error", deleteErr: errors.New("delete failed"), timeout: 20 * time.Millisecond},
-		{name: "blocked delete", waitForContext: true, timeout: 20 * time.Millisecond},
+		{name: "delete error", deleteErr: errors.New("delete failed")},
+		{name: "blocked delete", waitForContext: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			baseFS := newCleanFS(t)
+			defer baseFS.Close(ctx)
 			fs := &loadCleanupFileService{
 				FileService:    baseFS,
 				err:            tc.deleteErr,
@@ -290,25 +292,29 @@ func TestLoadFileCleanupFailureDoesNotAbortTransactionTeardown(t *testing.T) {
 			txn := &Transaction{
 				engine:             &Engine{cloneTxnCache: newCloneTxnCache(), fs: fs},
 				op:                 txnOp,
-				loadCleanupTimeout: tc.timeout,
+				loadCleanupTimeout: cleanupTimeout,
 			}
 			txnOp.AddWorkspace(txn)
 			txn.SetCloneTxn(1)
 			name := mockStatsList(t, 1)[0].ObjectName().String()
 			txn.TrackLoadFiles(name)
+			txnID := txnOp.Txn().ID
+			require.True(t, txn.engine.cloneTxnCache.IsSharedFile(txnID, name))
 
-			start := time.Now()
-			err := txn.Rollback(ctx)
-			require.Error(t, err)
-			require.True(t, fs.deleteCalled)
+			// Only a blocked Delete should consume the cleanup timeout.
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				err := txn.Rollback(ctx)
+				require.True(t, fs.deleteCalled, "rollback returned %v before calling Delete", err)
+				if tc.waitForContext {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, cleanupTimeout, time.Since(start))
+				} else {
+					require.ErrorIs(t, err, tc.deleteErr)
+				}
+			})
 			require.True(t, txn.removed)
-			require.False(t, txn.engine.cloneTxnCache.IsSharedFile(txnOp.Txn().ID, name))
-			if tc.waitForContext {
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				require.Less(t, time.Since(start), time.Second)
-			} else {
-				require.ErrorIs(t, err, tc.deleteErr)
-			}
+			require.False(t, txn.engine.cloneTxnCache.IsSharedFile(txnID, name))
 		})
 	}
 }

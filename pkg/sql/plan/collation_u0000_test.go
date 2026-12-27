@@ -882,9 +882,9 @@ func TestCollationU0000R3Residuals(t *testing.T) {
 						continue
 					}
 					foundSet = true
-					require.Equal(t, []int32{1}, n.GroupByHashKey, tc.sql)
-					require.Len(t, n.GroupBy, 2, tc.sql)
-					require.True(t, exprHasFuncName(n.GroupBy[1], tc.keyFn), "expected %s in set node GroupBy: %s", tc.keyFn, tc.sql)
+					require.Empty(t, n.GroupByHashKey, tc.sql)
+					require.Len(t, n.GroupBy, len(n.ProjectList), tc.sql)
+					require.True(t, exprHasFuncName(n.GroupBy[0], tc.keyFn), "expected %s in set node GroupBy: %s", tc.keyFn, tc.sql)
 				}
 				require.True(t, foundSet, "missing expected set node %v for %s", tc.nodeType, tc.sql)
 			})
@@ -937,7 +937,8 @@ func TestCollationU0000R3Residuals(t *testing.T) {
 		for _, n := range pEUUnion.GetQuery().GetNodes() {
 			if n.NodeType == planpb.Node_UNION {
 				foundEUUnion = true
-				require.True(t, len(n.GroupBy) > len(n.ProjectList))
+				require.Len(t, n.GroupBy, len(n.ProjectList))
+				require.NotEmpty(t, n.GroupByHashKey)
 				hasUCA := false
 				for _, g := range n.GroupBy {
 					if exprHasFuncName(g, "_uca0900_ai_ci_key") {
@@ -997,19 +998,22 @@ func TestCollationU0000R3Residuals(t *testing.T) {
 			})
 		}
 
-		// Three-way CI conflicts and unicode_ci vs general_ci REGEXP/REGEXP_LIKE reject in ALL orders.
+		// Three-way CI conflicts and 0900_ai_ci vs general_ci/unicode_ci REGEXP/REGEXP_LIKE reject in ALL orders.
 		for _, sql := range []string{
 			"SELECT a IN (b, g) FROM u0000_m",
 			"SELECT a IN (g, b) FROM u0000_m",
 			"SELECT b IN (a, g) FROM u0000_m",
-			"SELECT b REGEXP g FROM u0000_m",
-			"SELECT g REGEXP b FROM u0000_m",
-			"SELECT b NOT REGEXP g FROM u0000_m",
-			"SELECT g NOT REGEXP b FROM u0000_m",
-			"SELECT REGEXP_LIKE(b, g) FROM u0000_m",
-			"SELECT REGEXP_LIKE(g, b) FROM u0000_m",
+			"SELECT a REGEXP g FROM u0000_m",
+			"SELECT g REGEXP a FROM u0000_m",
+			"SELECT a NOT REGEXP g FROM u0000_m",
+			"SELECT g NOT REGEXP a FROM u0000_m",
+			"SELECT REGEXP_LIKE(a, g) FROM u0000_m",
+			"SELECT REGEXP_LIKE(g, a) FROM u0000_m",
+			"SELECT b REGEXP a FROM u0000_m",
+			"SELECT a REGEXP b FROM u0000_m",
 			"SELECT CONCAT('a' COLLATE utf8mb4_0900_ai_ci, 'b' COLLATE utf8mb4_unicode_ci, 'c' COLLATE utf8mb4_general_ci)",
 			"SELECT CONCAT('c' COLLATE utf8mb4_general_ci, 'a' COLLATE utf8mb4_0900_ai_ci, 'b' COLLATE utf8mb4_unicode_ci)",
+			"SELECT 'a' COLLATE utf8mb4_unicode_ci REGEXP 'a' COLLATE utf8mb4_general_ci",
 		} {
 			t.Run("conflict/"+sql, func(t *testing.T) {
 				_, qErr := runOneStmt(mock, t, sql)
@@ -2054,15 +2058,17 @@ func TestCollationU0000R7RegexpMatchType(t *testing.T) {
 	}
 
 	// 3. Incompatible implicit/explicit UCA ties & rank-1 NONE MUST raise ER_CANT_AGGREGATE_2COLLATIONS.
+	// Implicit unicode_ci vs general_ci preserves 4.2 general_ci compatibility per #36258.
 	for _, sql := range []string{
-		"SELECT REGEXP_INSTR(p, g, 1, 1, 0, 'u') FROM r6_regexp_pattern",
-		"SELECT REGEXP_INSTR(g, p, 1, 1, 0, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_INSTR(p0900, g, 1, 1, 0, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_INSTR(g, p0900, 1, 1, 0, 'u') FROM r6_regexp_pattern",
 		"SELECT REGEXP_SUBSTR(p, p0900, 1, 1, 'u') FROM r6_regexp_pattern",
 		"SELECT REGEXP_SUBSTR(p0900, p, 1, 1, 'u') FROM r6_regexp_pattern",
 		"SELECT REGEXP_REPLACE(p0900, g, 'X', 1, 0, 'u') FROM r6_regexp_pattern",
 		"SELECT REGEXP_REPLACE(g, p0900, 'X', 1, 0, 'u') FROM r6_regexp_pattern",
 		"SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, 'abc' COLLATE utf8mb4_unicode_ci, 1, 1, 0, 'u')",
-		"SELECT REGEXP_INSTR(CONCAT(p, g), 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern",
+		"SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_unicode_ci, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 0, 'u')",
+		"SELECT REGEXP_INSTR(CONCAT(p0900, g), 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern",
 	} {
 		t.Run("conflict/"+sql, func(t *testing.T) {
 			_, qErr := buildSingleStmt(mock, t, sql)

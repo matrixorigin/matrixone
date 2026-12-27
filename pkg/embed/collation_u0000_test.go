@@ -549,10 +549,12 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 				require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT a FROM t_perm UNION SELECT b FROM t_perm UNION SELECT k FROM t_perm) u"))
 				require.Equal(t, 2, queryInt("SELECT COUNT(*) FROM (SELECT a FROM t_perm UNION SELECT k FROM t_perm UNION SELECT b FROM t_perm) u"))
 
-				assertIllegalMix("SELECT b REGEXP g FROM t_perm")
-				assertIllegalMix("SELECT g REGEXP b FROM t_perm")
-				assertIllegalMix("SELECT REGEXP_LIKE(b, g) FROM t_perm")
-				assertIllegalMix("SELECT REGEXP_LIKE(g, b) FROM t_perm")
+				assertIllegalMix("SELECT a REGEXP g FROM t_perm")
+				assertIllegalMix("SELECT g REGEXP a FROM t_perm")
+				assertIllegalMix("SELECT REGEXP_LIKE(a, g) FROM t_perm")
+				assertIllegalMix("SELECT REGEXP_LIKE(g, a) FROM t_perm")
+				assertIllegalMix("SELECT b REGEXP a FROM t_perm")
+				assertIllegalMix("SELECT 'a' COLLATE utf8mb4_unicode_ci REGEXP 'a' COLLATE utf8mb4_general_ci")
 				require.Equal(t, 1, queryInt("SELECT 'a' COLLATE utf8mb4_unicode_ci REGEXP '^A$'"))
 			})
 
@@ -865,11 +867,13 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 				require.ErrorContains(t, invErr, "Cannot convert string")
 
 				// Incompatible implicit/explicit ties & rank-1 NONE raise ER_CANT_AGGREGATE_2COLLATIONS.
-				assertIllegalMix("SELECT REGEXP_INSTR(p, g, 1, 1, 0, 'u') FROM r6_regexp_pattern")
+				// Implicit unicode_ci vs general_ci preserves 4.2 general_ci compatibility per #36258.
+				assertIllegalMix("SELECT REGEXP_INSTR(p0900, g, 1, 1, 0, 'u') FROM r6_regexp_pattern")
 				assertIllegalMix("SELECT REGEXP_SUBSTR(p, p0900, 1, 1, 'u') FROM r6_regexp_pattern")
 				assertIllegalMix("SELECT REGEXP_REPLACE(p0900, g, 'X', 1, 0, 'u') FROM r6_regexp_pattern")
 				assertIllegalMix("SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_0900_ai_ci, 'abc' COLLATE utf8mb4_unicode_ci, 1, 1, 0, 'u')")
-				assertIllegalMix("SELECT REGEXP_INSTR(CONCAT(p, g), 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern")
+				assertIllegalMix("SELECT REGEXP_INSTR('Abc abc' COLLATE utf8mb4_unicode_ci, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 0, 'u')")
+				assertIllegalMix("SELECT REGEXP_INSTR(CONCAT(p0900, g), 'abc', 1, 1, 0, 'u') FROM r6_regexp_pattern")
 
 				// Downstream consumers of REGEXP_SUBSTR/5 & REGEXP_REPLACE/6 preserve logical UCA identity & PAD/NO PAD.
 				require.Equal(t, 1, queryInt("SELECT REGEXP_SUBSTR(CONCAT('a', CONVERT(0x00 USING utf8mb4), 'b') COLLATE utf8mb4_0900_ai_ci, '^a.*$', 1, 1, 'u') = 'ab'"))

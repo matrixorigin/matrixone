@@ -104,7 +104,11 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, versions.MODIFY_VIEW, columnsDataType.UpgType)
 	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), columnsDataType.UpgSql)
 	require.Equal(t, sysview.InformationSchemaTablesDDL, tenantUpgEntries[16].UpgSql)
-	require.Equal(t, sysview.InformationSchemaKeyColumnUsageDDL, tenantUpgEntries[17].UpgSql)
+	keyColumnUsage := tenantUpgEntries[17]
+	require.Equal(t, sysview.InformationDBConst, keyColumnUsage.Schema)
+	require.Equal(t, "key_column_usage", keyColumnUsage.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, keyColumnUsage.UpgType)
+	require.Equal(t, expectedKeyColumnUsageReplacement(t), keyColumnUsage.UpgSql)
 	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[18].UpgSql)
 	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[19].UpgSql)
 	require.Equal(t, "schemata", tenantUpgEntries[20].TableName)
@@ -327,7 +331,18 @@ func TestRetireKafkaSinkDaemonTasks(t *testing.T) {
 		"an already-retired cluster must not execute the update again")
 }
 
+const keyColumnUsageViewName = "information_schema.KEY_COLUMN_USAGE"
+
+func expectedKeyColumnUsageReplacement(t *testing.T) string {
+	t.Helper()
+	query, ok := strings.CutPrefix(sysview.InformationSchemaKeyColumnUsageDDL, "CREATE VIEW "+keyColumnUsageViewName)
+	require.True(t, ok, "fresh bootstrap must use CREATE VIEW")
+	return "CREATE OR REPLACE VIEW " + keyColumnUsageViewName + query
+}
+
 func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
+	keyColumnUsageReplacement := expectedKeyColumnUsageReplacement(t)
+	const keyColumnUsageDropTable = "DROP TABLE IF EXISTS information_schema.key_column_usage"
 	// An existing tenant may have current metadata views except for SCHEMATA.
 	const previousSchemata = "CREATE VIEW information_schema.SCHEMATA AS SELECT " +
 		"'def' AS CATALOG_NAME," +
@@ -382,7 +397,7 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 			collationsPopulated = true
 		case strings.HasPrefix(sql, "SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = 'information_schema'"):
 			return executor.Result{}, nil
-		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"), sql == "DROP TABLE IF EXISTS information_schema.key_column_usage":
+		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"), sql == keyColumnUsageDropTable:
 			mutations = append(mutations, sql)
 		default:
 			t.Fatalf("unexpected upgrade SQL %s", sql)
@@ -417,7 +432,7 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
 		sysview.InformationSchemaColumnsDataTypeDDL(),
 		"DROP VIEW IF EXISTS information_schema.tables", sysview.InformationSchemaTablesDDL,
-		"DROP TABLE IF EXISTS information_schema.key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL,
+		keyColumnUsageDropTable, keyColumnUsageReplacement,
 		"DROP VIEW IF EXISTS information_schema.views",
 		sysview.InformationSchemaViewsDDL,
 		"DROP VIEW IF EXISTS information_schema.partitions",
@@ -434,6 +449,15 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	}
 	require.Equal(t, []string{"DROP VIEW IF EXISTS information_schema.schemata", sysview.InformationSchemaSchemataDDL}, mutations)
 	require.Equal(t, sysview.InformationSchemaSchemataDDL, views["schemata"])
+
+	// Refresh an existing foreign-key-only view while retaining the same upgrade entry.
+	views["key_column_usage"] = "CREATE VIEW information_schema.KEY_COLUMN_USAGE AS SELECT 1"
+	mutations = nil
+	for _, entry := range entries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Equal(t, []string{keyColumnUsageDropTable, keyColumnUsageReplacement}, mutations)
+	require.Equal(t, keyColumnUsageReplacement, views["key_column_usage"])
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).
 	mutations = nil

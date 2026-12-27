@@ -168,7 +168,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2NodeID:                       make(map[int32]int32),
 		isPrepareStatement:               isPrepareStatement,
 		bindingSetExpression:             bindingSetExpression,
-		deleteNode:                       make(map[uint64]int32),
+		deleteStreams:                    make(map[uint64]deleteStream),
 		skipStats:                        skipStats,
 		optimizationHistory:              make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an
@@ -1379,6 +1379,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		clear(node.ProjectList[width:])
 		node.ProjectList = node.ProjectList[:width]
 
+		if !pruneOutput && int(nodeID) < len(builder.ctxByNode) {
+			if err := builder.ctxByNode[nodeID].bindSetGroupKeys(builder.GetContext(), node); err != nil {
+				return nil, err
+			}
+		}
+
 		// Only a surviving UNION can authorize local duplicate suppression.
 		// Its children now have their final probe orientation and projections.
 		if node.NodeType == plan.Node_UNION && slices.Contains(builder.distinctPageUnions, nodeID) && builder.canUseDistinctPageProbe() {
@@ -1394,6 +1400,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		var markOperandNotNullable [][]bool
 		if node.JoinType == plan.Node_MARK && len(node.Children) == 2 {
+			if builder.nullableInsertFKMarks[nodeID] {
+				builder.selectInsertFKMarkKey(node)
+			}
 			leftTags := make(map[int32]bool)
 			for _, tag := range builder.enumerateTags(node.Children[0]) {
 				leftTags[tag] = true
@@ -3165,6 +3174,11 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
 		exprs := node.ProjectList
+		if node.UpdateUniqueCtx.GetKeepLast() {
+			// The final ownership flag is produced by UPDATE_UNIQUE itself.
+			// Only the preceding key and payload columns belong to the child.
+			exprs = exprs[:len(exprs)-1]
+		}
 		if node.NodeType == plan.Node_PRE_INSERT_UK {
 			actions := node.PreInsertUkCtx.GetOdkuActions()
 			if actions == nil {
@@ -3607,7 +3621,10 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 // planner-only collation markers (224/255) are lowered at planner exit.
 func (builder *QueryBuilder) materializeSetEqualityKeys() error {
 	for _, node := range builder.qry.Nodes {
-		if node == nil || len(node.ProjectList) == 0 || len(node.GroupBy) > 0 {
+		if node == nil || len(node.ProjectList) == 0 {
+			continue
+		}
+		if len(node.GroupBy) > 0 && len(node.GroupBy) != len(node.ProjectList) {
 			continue
 		}
 		switch node.NodeType {
@@ -3615,39 +3632,29 @@ func (builder *QueryBuilder) materializeSetEqualityKeys() error {
 		default:
 			continue
 		}
-		needsUCAKey := false
-		checkIdx := func(pos int) {
-			if pos < 0 || pos >= len(node.ProjectList) || node.ProjectList[pos] == nil {
-				return
-			}
-			enc := node.ProjectList[pos].Typ.EnumEncoding
-			if types.T(node.ProjectList[pos].Typ.Id).IsMySQLString() &&
-				isUCAPlannerCollation(enc) {
-				needsUCAKey = true
-			}
-		}
-		if len(node.GroupByHashKey) == 0 {
-			for i := range node.ProjectList {
-				checkIdx(i)
-			}
-		} else {
-			for _, pos := range node.GroupByHashKey {
-				checkIdx(int(pos))
-			}
-		}
-		if !needsUCAKey {
-			continue
-		}
-		visible := make([]*plan.Expr, len(node.ProjectList))
 		for i, expr := range node.ProjectList {
-			visible[i] = GetColExpr(expr.Typ, 0, int32(i))
+			if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() || !isUCAPlannerCollation(expr.Typ.EnumEncoding) {
+				continue
+			}
+			if len(node.GroupBy) == len(node.ProjectList) && node.GroupBy[i].GetF() != nil {
+				continue
+			}
+			typ := expr.Typ
+			if node.NodeType == plan.Node_UNION {
+				typ.NotNullable = false
+			}
+			key, ok, err := PhysicalEqualityKey(builder.GetContext(), GetColExpr(typ, 0, int32(i)))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			if len(node.GroupBy) == 0 {
+				node.GroupBy = slices.Clone(node.ProjectList)
+			}
+			node.GroupBy[i] = key
 		}
-		groups, hashKeys, err := MaterializeSetEqualityKeys(builder.GetContext(), visible, node.GroupByHashKey)
-		if err != nil {
-			return err
-		}
-		node.GroupBy = groups
-		node.GroupByHashKey = hashKeys
 	}
 	return nil
 }
@@ -3697,6 +3704,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		groupingOrderResolve == nil && !slices.ContainsFunc(unionTypes, func(t plan.Node_NodeType) bool {
 		return t != plan.Node_UNION && t != plan.Node_UNION_ALL
 	})
+	hasSetEquality := slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool {
+		return op != plan.Node_UNION_ALL
+	})
+	filterUnion := (ctx.memberConsumer == derivedMember || ctx.memberConsumer == unionAllMember) &&
+		!hasSetEquality && !distinct && groupingOrderResolve == nil && astLimit == nil && astRankOption == nil
 	// build selects
 	var projectTypList [][]types.Type
 	selectStmtLength := len(selectStmts)
@@ -3715,6 +3727,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		if ctx.memberConsumer == quantifiedMember {
 			subCtx.memberConsumer = quantifiedMember
 			subCtx.division.working = ctx.division.working
+		} else if filterUnion {
+			subCtx.memberConsumer = unionAllMember
 		}
 		subCtx.numericProjectionTypes = setProjectionTypes
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
@@ -3805,19 +3819,21 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 
 		if idx == 0 {
-			projectLength = len(builder.qry.Nodes[nodeID].ProjectList)
+			projectLength = len(subCtx.results)
 			projectTypList = make([][]types.Type, projectLength)
 			for i := 0; i < projectLength; i++ {
 				projectTypList[i] = make([]types.Type, selectStmtLength)
 			}
-		} else {
-			if projectLength != len(builder.qry.Nodes[nodeID].ProjectList) {
-				return 0, moerr.NewParseError(builder.GetContext(), "SELECT statements have different number of columns")
-			}
+		} else if projectLength != len(subCtx.results) {
+			return 0, moerr.NewParseError(builder.GetContext(), "SELECT statements have different number of columns")
 		}
 
 		for i, expr := range subCtx.results {
-			projectTypList[i][idx] = makeTypeByPlan2Expr(expr)
+			typ := expr.Typ
+			if d, ok := subCtx.quotients.columns[int32(i)]; filterUnion && ok {
+				typ = d.typ
+			}
+			projectTypList[i][idx] = makeTypeByPlan2Type(typ)
 		}
 		subCtxList[idx] = subCtx
 		nodes[idx] = nodeID
@@ -3838,16 +3854,28 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 	}
 
+	// Keep the logical width for coercion and ORDER BY. Branches can have
+	// different scale slots even when their SQL columns match exactly.
+	var scales [][]*Expr
+	if filterUnion && slices.ContainsFunc(subCtxList, func(arm *BindContext) bool { return len(arm.quotients.columns) != 0 }) {
+		scales = make([][]*Expr, len(nodes))
+	}
+
 	// Use COALESCE coercion for each output column. In a comparison
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
 	var setLikeCollations []likeWalkResult
+	var unicodeOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
 		var tmpArgsType []types.Type
+		decimalFilter := scales != nil && slices.ContainsFunc(subCtxList, func(arm *BindContext) bool {
+			_, ok := arm.quotients.columns[int32(columnIdx)]
+			return ok
+		})
 		for i, typ := range argsType {
-			if typ.Oid != types.T_any && !(comparison && setBranchPureNull[i][columnIdx]) {
+			if typ.Oid != types.T_any && !((comparison || decimalFilter) && setBranchPureNull[i][columnIdx]) {
 				tmpArgsType = append(tmpArgsType, typ)
 			}
 		}
@@ -3899,6 +3927,10 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				targetArgType = types.T_blob.ToType()
 			}
 			targetType = makePlan2Type(&targetArgType)
+			if decimalFilter && targetArgType.Oid.IsDecimal() {
+				targetType = builder.unionFilterType(ctx, subCtxList, nodes, scales, int32(columnIdx), targetType)
+				targetArgType = makeTypeByPlan2Type(targetType)
+			}
 			var setCollation stringCollation
 			var hasSetCollation bool
 			if targetArgType.Oid.IsMySQLString() {
@@ -3955,6 +3987,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 							}
 						}
 					}
+					// Resolve the logical domain in each branch before casts
+					// erase its provenance. Keep the existing physical type.
+					if setCollation.identity == unicodeCILiteralCollation ||
+						(setCollation.identity == types.EnumCollationGeneralCI && unicodeCISetOutput(subCtxList, columnIdx)) {
+						unicodeOutputs = append(unicodeOutputs, columnIdx)
+					}
 				}
 			}
 
@@ -3967,7 +4005,19 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 					node.ProjectList[columnIdx] = converted[0]
 				}
-				if !argsType[idx].Eq(targetArgType) {
+				actual := argsType[idx]
+				if decimalFilter {
+					actual = makeTypeByPlan2Expr(node.ProjectList[columnIdx])
+					if !targetArgType.Oid.IsDecimal() && !actual.Eq(argsType[idx]) {
+						// Text conversions must not expose guard digits.
+						node.ProjectList[columnIdx], err = appendCastBeforeExpr(builder.GetContext(), node.ProjectList[columnIdx], makePlan2Type(&argsType[idx]))
+						if err != nil {
+							return 0, err
+						}
+						actual = argsType[idx]
+					}
+				}
+				if !actual.Eq(targetArgType) {
 					// Retype a NULL literal directly; an explicit CAST is still
 					// an expression and can affect the common set-operation type.
 					if argsType[idx].Oid == types.T_any || isNullLiteralExpr(node.ProjectList[columnIdx]) {
@@ -3986,6 +4036,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				}
 			}
 		}
+	}
+
+	for i, slots := range scales {
+		node := builder.qry.Nodes[nodes[i]]
+		node.ProjectList = append(node.ProjectList[:projectLength], slots...)
 	}
 
 	// set ctx's headings  projects  results
@@ -4009,7 +4064,14 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					},
 				},
 			}
-			builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
+			if i < len(ctx.headings) {
+				builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
+			}
+		}
+		// Keep the resolved identity on intermediate set outputs too. A
+		// repeated UNION may also become a DISTINCT on this projection.
+		for _, idx := range unicodeOutputs {
+			ctx.rememberUnicodeCI(projectList[idx], true)
 		}
 		return projectList
 	}
@@ -4126,6 +4188,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if reuseUnionInput {
 		setOutputProjectList = builder.qry.Nodes[reusedOutputID].ProjectList
 	}
+	if scales != nil {
+		setOutputProjectList = setOutputProjectList[:projectLength]
+	}
 	// Determine the star-expanded visible width before exposing ORDER BY names.
 	// Appended branch sort keys are internal projections, even when their
 	// display headings coincide with a visible column or alias.
@@ -4159,15 +4224,14 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 	}
 	for i, expr := range setOutputProjectList {
-		ctx.projects = append(ctx.projects, &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(i),
-				},
-			},
-		})
+		pos := int32(i)
+		ctx.projects = append(ctx.projects, GetColExpr(expr.Typ, lastTag, pos))
+		if slot := ctx.quotients.columns[pos].digits.GetCol(); slot != nil {
+			slot.RelPos = lastTag
+		}
+	}
+	for _, idx := range unicodeOutputs {
+		ctx.rememberUnicodeCI(ctx.projects[idx], true)
 	}
 	// A SQL set operation preserves a special type only when a single branch
 	// supplies it and all other branches are untyped NULLs. Two ENUM/SET
@@ -4207,9 +4271,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// Set membership owns row equality even when the parent only counts rows.
 	// Carry the logical ENUM ordinal before later projection binding so its
 	// physical equality key does not depend on what the parent selects.
-	hasSetEquality := slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool {
-		return op != plan.Node_UNION_ALL
-	})
 	if groupingOrderResolve == nil && hasSetEquality {
 		for colIdx, output := range ctx.projects {
 			domain := ctx.mysqlSpecialOrderTypeForProject(int32(colIdx))
@@ -4450,10 +4511,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		// tuple used for duplicate elimination.
 		ctx.projects = ctx.projects[:resultLen+hiddenResultLen]
 	}
-	projectList := ctx.projects
-	lastNodeID = builder.appendNode(&plan.Node{
+	lastNodeID = builder.appendScaledProject(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
-		ProjectList: projectList,
+		ProjectList: ctx.projects,
 		Children:    []int32{lastNodeID},
 		BindingTags: []int32{ctx.projectTag},
 	}, ctx)
@@ -4527,7 +4587,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		ctx.resultTag = builder.genNewBindTag()
 
-		lastNodeID = builder.appendNode(&plan.Node{
+		lastNodeID = builder.appendScaledProject(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
 			ProjectList: ctx.results,
 			Children:    []int32{lastNodeID},
@@ -4545,6 +4605,59 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	}
 
 	return lastNodeID, nil
+}
+
+// A UNION ALL filter can consume an arm before its common-type cast. Keep
+// the declared UNION type for readers and enough digits for that filter.
+func (builder *QueryBuilder) unionFilterType(
+	ctx *BindContext, arms []*BindContext, nodes []int32, scales [][]*Expr, pos int32, declared Type,
+) Type {
+	working := declared
+	minimum := declared.Scale
+	for _, arm := range arms {
+		t := arm.results[pos].Typ
+		if types.T(t.Id) == types.T_any {
+			continue
+		}
+		if !types.T(t.Id).IsDecimal() {
+			return declared // a type conversion blocks predicate pushdown
+		}
+		scale := t.Scale
+		d := arm.quotients.columns[pos]
+		if d.digits.GetCol() != nil {
+			scale = d.minimum
+		}
+		minimum = min(minimum, scale)
+		working.Scale = max(working.Scale, t.Scale)
+	}
+	working.Width += working.Scale - declared.Scale
+	if working.Width > 38 {
+		working.Id = int32(types.T_decimal256)
+		working.Width = min(76, working.Width)
+	}
+	d := divisionDisplay{typ: declared, selectedScale: selectedScale{minimum: minimum}}
+	if minimum < working.Scale {
+		// Capture fixed scales before coercion overwrites the input types.
+		for i, arm := range arms {
+			var scale *Expr
+			if slot := arm.quotients.columns[pos].digits.GetCol(); slot != nil {
+				scale = builder.qry.Nodes[nodes[i]].ProjectList[slot.ColPos]
+			} else {
+				scale = makePlan2Int64ConstExprWithType(int64(arm.results[pos].Typ.Scale))
+			}
+			scales[i] = append(scales[i], scale)
+		}
+		// The UNION output tag is assigned when its arms are linked.
+		slot := len(scales[0]) - 1
+		d.digits = GetColExpr(scales[0][slot].Typ, 0, int32(len(arms[0].results)+slot))
+	}
+	if ctx.quotients.columns == nil {
+		ctx.quotients.columns = make(map[int32]divisionDisplay)
+		ctx.division.working = true
+		ctx.quotients.filterOnly = true
+	}
+	ctx.quotients.columns[pos] = d
+	return working
 }
 
 func (builder *QueryBuilder) numericSetProjectionTypes(ctx *BindContext, stmts []tree.Statement) []Type {
@@ -4636,9 +4749,8 @@ func (builder *QueryBuilder) bindNoRecursiveCte(
 
 	cols := cteRef.ast.Name.Cols
 
-	if len(cols) > 0 && (len(cols) != len(builder.qry.Nodes[nodeID].ProjectList) ||
-		len(cols) != len(subCtx.headings)) {
-		return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "table %q has %d columns available but %d columns specified", table, len(builder.qry.Nodes[nodeID].ProjectList), len(cteRef.ast.Name.Cols))
+	if len(cols) > 0 && len(cols) != len(subCtx.headings) {
+		return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "table %q has %d columns available but %d columns specified", table, len(subCtx.headings), len(cols))
 	}
 
 	for i, col := range cols {
@@ -5394,11 +5506,12 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 		// A merged table exposes its input expression. For a non-merged
 		// block only an eligible outer filter can see the unrounded value.
-		// Never push working digits through row selection or duplicate keys.
-		if ctx.memberConsumer == derivedMember && !block.aggregate && !block.window &&
-			!ctx.isDistinct && !ctx.isGroupingSet && astLimit == nil && astRankOption == nil && astTimeWindow == nil {
+		// DISTINCT groups on the declared value. LIMIT still blocks pushdown.
+		if (ctx.memberConsumer == derivedMember || ctx.memberConsumer == unionAllMember) &&
+			!block.aggregate && !block.window && !ctx.isGroupingSet && astLimit == nil && astRankOption == nil && astTimeWindow == nil {
 			ctx.division.working = true
-			ctx.quotients.filterOnly = len(ctx.bindings) == 0 || len(ctx.groups) != 0 || selectClause.Having != nil
+			ctx.quotients.filterOnly = ctx.isDistinct || ctx.memberConsumer == unionAllMember ||
+				len(ctx.bindings) == 0 || len(ctx.groups) != 0 || selectClause.Having != nil
 		}
 	case *tree.UnionClause:
 		return builder.buildUnion(selectClause, astOrderBy, astLimit, astRankOption, ctx, isRoot)
@@ -5648,7 +5761,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// Refer to the projected slot rather than evaluating the alias twice.
 		value := GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
 		if len(havingBinder.rowAliasCollations) > 0 {
-			value, err = applyExplicitCollationChain(builder.GetContext(), value, havingBinder.rowAliasCollations)
+			value, err = applyExplicitCollationChain(builder.GetContext(), ctx, value, havingBinder.rowAliasCollations)
 			if err != nil {
 				return
 			}
@@ -6694,7 +6807,7 @@ func seedNumericColumnTarget(sources []numericProjectionSourceInfo, name *tree.U
 			continue
 		}
 		for pos, outputName := range sources[i].outputNames {
-			if !sqlcompat.EqualFold(outputName, name.ColName()) {
+			if !SameColumnName(outputName, name.ColName()) {
 				continue
 			}
 			if matchedSource >= 0 {
@@ -8301,7 +8414,7 @@ func (builder *QueryBuilder) bindResultOrigins(ctx *BindContext) []plan.ResultCo
 		*origin = plan.ResultColumnOrigin{Schema: binding.db, Table: table.Name, Alias: binding.table,
 			Column: source.GetOriginCaseName(), TypeId: source.Typ.Id, EnumCollation: source.Typ.EnumCollation}
 		for _, index := range table.Indexes {
-			if len(index.Parts) > 0 && strings.EqualFold(index.Parts[0], source.Name) && (!index.Unique || len(index.Parts) > 1) {
+			if len(index.Parts) > 0 && SameColumnName(index.Parts[0], source.Name) && (!index.Unique || len(index.Parts) > 1) {
 				origin.MultipleKey = true
 				break
 			}
@@ -8347,7 +8460,7 @@ func (builder *QueryBuilder) singleInputRow(ctx *BindContext, aggregate bool) bo
 // A membership predicate needs only a match. Other DISTINCT consumers
 // compare stored values unless the projection is already unique.
 func (builder *QueryBuilder) distinctStoresQuotients(ctx *BindContext) bool {
-	if !ctx.isDistinct || len(ctx.quotients.display) == 0 || ctx.memberConsumer == quantifiedMember ||
+	if !ctx.isDistinct || len(ctx.quotients.columns) == 0 || ctx.memberConsumer == quantifiedMember ||
 		builder.singleInputRow(ctx, len(ctx.aggregates) > 0) {
 		return false
 	}
@@ -8380,16 +8493,16 @@ func (builder *QueryBuilder) bindProjectionWithGroupingOrders(
 	}
 
 	resultLen = len(ctx.projects)
-	if builder.distinctStoresQuotients(ctx) {
+	if !ctx.quotients.filterOnly && builder.distinctStoresQuotients(ctx) {
 		// A constant cannot distinguish two rows. Keep its working value
 		// for HAVING or assignment even when other keys need grouping.
-		for pos, display := range ctx.quotients.display {
+		for pos, display := range ctx.quotients.columns {
 			if !function.IsRuntimeConstant(ctx.projects[pos]) {
-				ctx.projects[pos], err = appendCastBeforeExpr(builder.GetContext(), ctx.projects[pos], display)
+				ctx.projects[pos], err = appendCastBeforeExpr(builder.GetContext(), ctx.projects[pos], display.typ)
 				if err != nil {
 					return
 				}
-				delete(ctx.quotients.display, pos)
+				delete(ctx.quotients.columns, pos)
 			}
 		}
 	}
@@ -8897,7 +9010,7 @@ func groupingSetOrderMatchesSelectExpr(
 			if name, ok := bareUnresolvedName(astExpr); ok && name.NumParts == 1 {
 				for _, selectExpr := range selectList {
 					if selectExpr.As == nil || selectExpr.As.Empty() ||
-						!strings.EqualFold(selectExpr.As.Compare(), name.ColName()) {
+						!SameColumnName(selectExpr.As.Compare(), name.ColName()) {
 						continue
 					}
 					if orderExprEqual(qualifiedOrder, selectExpr.Expr) {
@@ -9804,11 +9917,15 @@ func (builder *QueryBuilder) bindOrderBy(
 	return
 }
 
-func bindCollatedOrderKey(ctx context.Context, expr *plan.Expr) (*plan.Expr, bool, error) {
+func bindCollatedOrderKey(ctx context.Context, bindCtx *BindContext, expr *plan.Expr) (*plan.Expr, bool, error) {
 	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
 		return expr, false, nil
 	}
-	switch expr.Typ.EnumEncoding {
+	enc := expr.Typ.EnumEncoding
+	if enc == types.EnumCollationGeneralCI && bindCtx.unicodeCIResult(expr) {
+		enc = unicodeCILiteralCollation
+	}
+	switch enc {
 	case uca0900AICollation:
 		key, err := BindFuncExprImplByPlanExpr(ctx, "_uca0900_ai_ci_key", []*plan.Expr{expr})
 		return key, true, err
@@ -9832,7 +9949,7 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	col := expr.GetCol()
 	if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
 		if containsOnlyTags(expr, map[int32]bool{ctx.projectTag: true}) {
-			if key, ok, err := bindCollatedOrderKey(builder.GetContext(), expr); ok || err != nil {
+			if key, ok, err := bindCollatedOrderKey(builder.GetContext(), ctx, expr); ok || err != nil {
 				return key, err
 			}
 		}
@@ -9886,7 +10003,7 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 		// Compute UCA sort keys from the already-projected column rather than
 		// copying projectExpr into the same PROJECT so volatile expressions
 		// (such as NEXTVAL()) are evaluated only once per row.
-		if key, ok, err := bindCollatedOrderKey(builder.GetContext(), expr); ok || err != nil {
+		if key, ok, err := bindCollatedOrderKey(builder.GetContext(), ctx, expr); ok || err != nil {
 			return key, err
 		}
 		if explicitCollate && types.T(expr.Typ.Id).IsMySQLString() {
@@ -10219,7 +10336,7 @@ func (builder *QueryBuilder) appendAggNode(
 				return
 			}
 		}
-		key, _, keyErr := PhysicalEqualityKey(builder.GetContext(), equality)
+		key, _, keyErr := ctx.groupEqualityKey(builder.GetContext(), equality)
 		if keyErr != nil {
 			err = keyErr
 			return
@@ -10548,6 +10665,46 @@ func (builder *QueryBuilder) flattenProjectionSubqueries(ctx *BindContext, nodeI
 	return nodeID, nil
 }
 
+// Physical scale slots follow the selected row through the same projection
+// and sort as the value. Keep them out of the logical result (in particular,
+// a scalar subquery must still return exactly one column).
+func (builder *QueryBuilder) appendScaledProject(node *plan.Node, ctx *BindContext) int32 {
+	if len(ctx.quotients.columns) == 0 {
+		return builder.appendNode(node, ctx)
+	}
+	tag := node.BindingTags[0]
+	for i := range node.ProjectList {
+		pos := int32(i)
+		d, ok := ctx.quotients.columns[pos]
+		if !ok || d.digits == nil || scalarResultMayChangeWhenRepeated(d.digits) {
+			continue
+		}
+		if ctx.memberConsumer == scalarMember {
+			// Constants and outer references need no inner slot. For
+			// mixed expressions pull up only the local inputs.
+			if !exprHasColRef(d.digits) {
+				continue
+			}
+			if hasCorrCol(node.ProjectList[i]) && !hasCorrCol(d.digits) {
+				// Its value is lifted by scalar decorrelation. Keep the
+				// same evaluation boundary for the matching selector.
+				lift := scalarLeafLifter(func(e *Expr) *Expr {
+					return builder.pullupThroughProj(ctx, node, tag, e)
+				})
+				d.digits = lift(d.digits)
+			} else {
+				d.digits = builder.pullupThroughProj(ctx, node, tag, DeepCopyExpr(d.digits))
+			}
+		} else {
+			ref := GetColExpr(d.digits.Typ, tag, int32(len(node.ProjectList)))
+			node.ProjectList = append(node.ProjectList, DeepCopyExpr(d.digits))
+			d.digits = ref
+		}
+		ctx.quotients.columns[pos] = d
+	}
+	return builder.appendNode(node, ctx)
+}
+
 func (builder *QueryBuilder) appendProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
@@ -10560,16 +10717,14 @@ func (builder *QueryBuilder) appendProjectionNode(
 		return
 	}
 
-	nodeID = builder.appendNode(&plan.Node{
+	project := &plan.Node{
 		NodeType:     plan.Node_PROJECT,
 		ProjectList:  ctx.projects,
 		Children:     []int32{nodeID},
 		BindingTags:  []int32{ctx.projectTag},
 		NotCacheable: notCacheable,
-	}, ctx)
-
-	newNodeID = nodeID
-	return
+	}
+	return builder.appendScaledProject(project, ctx), nil
 }
 
 func (builder *QueryBuilder) appendGroupingSetDistinctProjectionNode(
@@ -10708,7 +10863,7 @@ func (builder *QueryBuilder) appendOrderProjectionNode(
 		orderBy.Expr = GetColExpr(orderExpr.Typ, outputTag, pos)
 	}
 
-	newNodeID = builder.appendNode(&plan.Node{
+	newNodeID = builder.appendScaledProject(&plan.Node{
 		NodeType:     plan.Node_PROJECT,
 		ProjectList:  projects,
 		Children:     []int32{nodeID},
@@ -10745,13 +10900,19 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 	// ordered DELETE needs the original bitmap to remove its index entry.
 	// GROUPING SETS branches carry internal sort keys to the enclosing UNION.
 	materialize := restoreMember && !ctx.isGroupingSet &&
-		(ctx.memberConsumer == derivedMember || ctx.memberConsumer == projectedMember) &&
+		(ctx.memberConsumer == derivedMember || ctx.memberConsumer == projectedMember || ctx.memberConsumer == unionAllMember) &&
 		(ctx.isDistinct || len(ctx.groups) > 0 || (ctx.memberConsumer == derivedMember && node.Limit != nil))
 	if node.NodeType == plan.Node_PROJECT && (!materialize || !slices.ContainsFunc(ctx.projects[:resultLen], ambiguousSetDisplay)) {
 		ctx.results = ctx.projects
 		return nodeID, nil
 	}
 	for i, expr := range ctx.projects[:resultLen] {
+		// UPDATE resolves DEFAULT against its target column after row
+		// selection. Forward the marker itself, not its boolean slot.
+		if isDefaultValExpr(expr) {
+			ctx.results = append(ctx.results, expr)
+			continue
+		}
 		pos := int32(i)
 		if materialize && ambiguousSetDisplay(expr) {
 			member, err := builder.materializedSetBitmap(GetColExpr(expr.Typ, sourceTag, pos), expr.GetF().Args[1].Typ)
@@ -10767,9 +10928,9 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
 		// HAVING read the shared, unrounded slot. Apply its visible type in
 		// the existing result projection without re-evaluating the alias.
-		if display, ok := ctx.quotients.display[pos]; ok && !ctx.division.working {
+		if display, ok := ctx.quotients.columns[pos]; ok && !ctx.division.working {
 			var err error
-			ref, err = appendCastBeforeExpr(builder.GetContext(), ref, display)
+			ref, err = appendCastBeforeExpr(builder.GetContext(), ref, display.typ)
 			if err != nil {
 				return 0, err
 			}
@@ -10778,12 +10939,13 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 	}
 
 	ctx.resultTag = builder.genNewBindTag()
-	return builder.appendNode(&plan.Node{
+	project := &plan.Node{
 		NodeType:    plan.Node_PROJECT,
 		ProjectList: ctx.results,
 		Children:    []int32{nodeID},
 		BindingTags: []int32{ctx.resultTag},
-	}, ctx), nil
+	}
+	return builder.appendScaledProject(project, ctx), nil
 }
 
 type helpFunc struct {
@@ -10945,6 +11107,8 @@ func appendSelectList(
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
 				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
 			} else {
+				// Parentheses may carry COLLATE. Strip them for the heading
+				// only, keeping the complete expression for binding.
 				headingExpr := unwrapParenExpr(expr)
 				if selectExpr.DisplayExpr != nil {
 					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
@@ -11104,12 +11268,25 @@ func bindProjectionExprWithNumericTarget(
 	if err != nil {
 		return nil, err
 	}
-	if display, ok := projectionBinder.division.display[expr]; ok &&
-		(testsAlias || ctx.isDistinct || ctx.memberConsumer == scalarMember || ctx.memberConsumer == derivedMember) {
-		if ctx.quotients.display == nil {
-			ctx.quotients.display = make(map[int32]Type)
+	display, tracked := projectionBinder.division.display[expr]
+	// A membership test or HAVING alias consumes the result itself. Only
+	// a subsequent numeric operand needs a physical scale slot.
+	var scale selectedScale
+	derived := ctx.memberConsumer == derivedMember || ctx.memberConsumer == unionAllMember
+	if ctx.division.working && (derived || ctx.memberConsumer == scalarMember) &&
+		(display.inputs != nil || display.digits != nil) {
+		op, err := projectionBinder.prepareDivisionOperand(expr)
+		if err != nil {
+			return nil, err
 		}
-		ctx.quotients.display[int32(projectIdx)] = display.typ
+		expr, scale = op.value, op.selectedScale
+	}
+	if tracked && (testsAlias || ctx.isDistinct || ctx.memberConsumer == scalarMember || derived) {
+		column := divisionDisplay{typ: display.typ, selectedScale: scale}
+		if ctx.quotients.columns == nil {
+			ctx.quotients.columns = make(map[int32]divisionDisplay)
+		}
+		ctx.quotients.columns[int32(projectIdx)] = column
 	}
 	return expr, err
 }
@@ -12413,6 +12590,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err = builder.recordIndexHints(nodeID, midNode.TableDef, tbl.IndexHints); err != nil {
 				return 0, err
 			}
+			// A covering index can replace the original scan entirely. Index
+			// names belong to the parent, whose version changes on RENAME even
+			// though the hidden table keeps its identity and version.
+			if len(tbl.IndexHints) > 0 && midNode.ObjRef != nil && midNode.TableDef != nil {
+				builder.qry.CatalogDependencies = appendPrepareSchemas(builder.qry.CatalogDependencies,
+					prepareSchemaRefWithSnapshot(midNode.ObjRef, midNode.TableDef, midNode.ScanSnapshot))
+			}
 		}
 		//if it is the non-sys account and reads the cluster table,
 		//we add an account_id filter to make sure that the non-sys account
@@ -12616,8 +12800,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			return moerr.NewSyntaxErrorf(builder.GetContext(), "table name %q specified more than once", table)
 		}
 
+		var unicodeCI []bool
 		if node.NodeType == plan.Node_TABLE_SCAN {
-			node.TableDef = bindColumnCollations(builder.GetContext(), node.TableDef)
+			node.TableDef, unicodeCI = bindTableTextColumns(builder.GetContext(), node.TableDef)
 		}
 		colLength := len(node.TableDef.Cols)
 		cols = make([]string, colLength)
@@ -12659,6 +12844,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding = NewBinding(tag, nodeID, db, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
 		binding.originCols = originCols
+		binding.unicodeCI = unicodeCI
 	} else {
 		// Subquery
 		subCtx := builder.ctxByNode[nodeID]
@@ -12700,7 +12886,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			}
 			originCols[i] = cols[i]
 			cols[i] = sqlcompat.ToLower(cols[i])
-			types[i] = &projects[i].Typ
+			types[i] = projectedColumnType(projects[i])
 			colIsHidden[i] = false
 			if orderType := subCtx.mysqlSpecialOrderTypeForProject(int32(i)); orderType != nil {
 				if mysqlSpecialOrderTypes == nil {
@@ -12717,6 +12903,11 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
 		if subCtx.division.working {
 			binding.quotients = subCtx.quotients
+		}
+		for i := range headings {
+			if subCtx.unicodeCIResult(projects[i]) {
+				binding.markUnicodeCIColumn(i)
+			}
 		}
 	}
 

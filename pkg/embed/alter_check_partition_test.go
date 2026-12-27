@@ -826,6 +826,14 @@ func TestAlterCheckAutoColumnRename(t *testing.T) {
 				next, err := svc.CurrentValue(accountCtx, tableID, "final_id")
 				require.NoError(t, err)
 				require.Equal(t, uint64(id+1), next)
+				// SHOW CREATE reads by the visible name. A renamed allocator
+				// must still resolve, while the reused name is not an allocator.
+				var peek uint64
+				var reused sql.NullInt64
+				query := fmt.Sprintf("SELECT internal_auto_increment('%s','%s','final_id'), internal_auto_increment('%s','%s','old_id')", db, tc.name, db, tc.name)
+				require.NoError(t, b.QueryRowContext(ctx, query).Scan(&peek, &reused))
+				require.Equal(t, next, peek)
+				require.False(t, reused.Valid)
 				// The name reused by a non-auto column cannot resolve the allocator.
 				next, err = svc.CurrentValue(accountCtx, tableID, "old_id")
 				require.NoError(t, err)

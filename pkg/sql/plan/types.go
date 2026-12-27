@@ -307,6 +307,8 @@ type QueryBuilder struct {
 	odkuValidationParams map[int32]*plan.Expr
 	// Generated PK, UNIQUE and old-row lookups for a single VALUES row.
 	singleRowODKUProbes map[int32]bool
+	// Only these MARK consumers reduce UNKNOWN to false before MATCH SIMPLE.
+	nullableInsertFKMarks map[int32]bool
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
@@ -388,7 +390,7 @@ type QueryBuilder struct {
 	// write policy. Legacy DML also starts with a Query_SELECT plan.
 	collectSelectWarnings bool
 
-	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
+	deleteStreams map[uint64]deleteStream
 
 	// spill memory for aggregate function
 	aggSpillMem int64
@@ -419,6 +421,8 @@ type QueryBuilder struct {
 	// for plain INSERT/LOAD where no old rows exist.
 	irregularMaintSourceStep int32
 	irregularMaintDeleteStep int32
+	// Applies only to new entries. The same source can carry delete-only rows.
+	irregularMaintInsertFilter *plan.Expr
 	// The tagged original-PK reference survives pruning until the source SINK
 	// resolves it to its child's physical output position. SINK's own projection
 	// is metadata; the compiler dispatches the child batch unchanged.
@@ -426,6 +430,7 @@ type QueryBuilder struct {
 	irregularMaintDeletePkPos int32
 	irregularMaintDeletePkTyp plan.Type
 	irregularMaintIndexes     []*plan.IndexDef
+	fkWriters                 []dmlPlanCtx
 	irregularMaintTableDef    *plan.TableDef
 	irregularMaintObjRef      *plan.ObjectRef
 	irregularMaintSkipInsert  bool
@@ -551,14 +556,19 @@ const (
 	derivedMember                         // the output becomes a table in another query block
 	scalarMember
 	quantifiedMember
+	unionAllMember // a branch that can receive an outer filter
 )
 
 type BindContext struct {
 	// Working projections retain their declared scale for consumers that
 	// materialize a value, including text conversion and client output.
-	division           divisionContext
-	quotients          projectedQuotients
-	decimalOrderKeys   map[*Expr]*Expr
+	division         divisionContext
+	quotients        projectedQuotients
+	decimalOrderKeys map[*Expr]*Expr
+	// The two CI collations share a physical type. Keep explicit choices
+	// (including general_ci overriding Unicode) and set output identities
+	// local to the query binder.
+	unicodeCIOverrides map[*Expr]bool
 	materializedWindow bool
 	insertAlias        *insertRowAlias
 	// Structural scopes inherit their SELECT. Subqueries start a new one.
@@ -785,15 +795,24 @@ type divisionContext struct {
 
 type divisionDisplay struct {
 	typ Type
-	// Only IF and CASE expose the selected arm's own scale to a string
-	// consumer. Keep their bound operands before common-type coercion.
-	arms []*Expr
+	// Preserve operands before coercion for scale-sensitive consumers.
+	// Only IF and CASE also render each arm at its own display scale.
+	inputs     []*Expr
+	renderArms bool
+	selectedScale
 }
 
-// A derived binding shares the projection's sparse type map. Slot numbers
-// are stable even when flattening rewrites a subquery into a column.
+// Retain a scale expression only while different rows can need different
+// precision. Once every branch reaches the vector scale, discard it.
+type selectedScale struct {
+	digits  *Expr
+	minimum int32
+}
+
+// Keep display and working precision together across query blocks.
+// Positions survive flattening, unlike the original expression pointers.
 type projectedQuotients struct {
-	display    map[int32]Type
+	columns    map[int32]divisionDisplay
 	filterOnly bool
 }
 
@@ -820,6 +839,7 @@ type boundColumn struct {
 
 type DefaultBinder struct {
 	baseBinder
+	defaultTable     *plan.TableDef // target of DEFAULT(column) in VALUES
 	typ              Type
 	cols             []string
 	storedEnumDomain *storedEnumDomain
@@ -859,6 +879,7 @@ type TableBinder struct {
 
 type WhereBinder struct {
 	baseBinder
+	condition tree.Expr
 }
 
 type GroupBinder struct {
@@ -930,6 +951,8 @@ type Binding struct {
 	tableID uint64
 	// Index backfill expressions consume the physical values of this binding.
 	indexBackfillRaw bool
+	// Planner-only Unicode comparison flags, aligned with cols when present.
+	unicodeCI []bool
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)

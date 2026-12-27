@@ -232,11 +232,10 @@ func TestCompileSetOperationPreMaterializedUCAKeysAndValueScanVector(t *testing.
 
 		// UNION with pre-materialized _uca0900_ai_ci_key in node.GroupBy.
 		unionNode := &plan.Node{
-			NodeType:       plan.Node_UNION,
-			ProjectList:    []*plan.Expr{visible},
-			GroupBy:        []*plan.Expr{visible, ucaKey},
-			GroupByHashKey: []int32{1},
-			Stats:          &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
+			NodeType:    plan.Node_UNION,
+			ProjectList: []*plan.Expr{visible},
+			GroupBy:     []*plan.Expr{ucaKey},
+			Stats:       &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
 		}
 		uScopes, err := c.compileUnion(unionNode, []*Scope{newInput()}, []*Scope{newInput()})
 		require.NoError(t, err)
@@ -303,11 +302,10 @@ func TestCompileSetOperationPreMaterializedUCAKeysAndValueScanVector(t *testing.
 		// INTERSECT / MINUS with pre-materialized _uca0900_ai_ci_key in node.GroupBy.
 		for _, nt := range []plan.Node_NodeType{plan.Node_INTERSECT, plan.Node_MINUS, plan.Node_INTERSECT_ALL, plan.Node_MINUS_ALL} {
 			setNode := &plan.Node{
-				NodeType:       nt,
-				ProjectList:    []*plan.Expr{visible},
-				GroupBy:        []*plan.Expr{visible, ucaKey},
-				GroupByHashKey: []int32{1},
-				Stats:          &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
+				NodeType:    nt,
+				ProjectList: []*plan.Expr{visible},
+				GroupBy:     []*plan.Expr{ucaKey},
+				Stats:       &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{}},
 			}
 			leftIn, rightIn := []*Scope{newInput()}, []*Scope{newInput()}
 			mScopes, mErr := c.compileMinusAndIntersect(setNode, leftIn, rightIn, nt)
@@ -361,11 +359,15 @@ func TestCompileSetOperationPreMaterializedUCAKeysAndValueScanVector(t *testing.
 
 				if tc.prep {
 					// Substitute the ? parameter with a concrete runtime string literal and
-					// evaluate the non-constant CAST expression via colexec.NewExpressionExecutor.
-					fn := rowExpr.GetF()
-					require.NotNil(t, fn)
-					require.NotEmpty(t, fn.Args)
-					fn.Args[0] = plan2.MakePlan2StringConstExprWithType("a")
+					// evaluate the non-constant expression via colexec.NewExpressionExecutor.
+					if fn := rowExpr.GetF(); fn != nil && len(fn.Args) > 0 {
+						fn.Args[0] = plan2.MakePlan2StringConstExprWithType("a")
+					} else if rowExpr.GetP() != nil {
+						lit := plan2.MakePlan2StringConstExprWithType("a")
+						rowExpr = &plan.Expr{Typ: rowExpr.Typ, Expr: lit.Expr}
+					} else {
+						require.Failf(t, "unexpected prepared rowExpr", "%v", rowExpr)
+					}
 				}
 				exec, err := colexec.NewExpressionExecutor(proc, rowExpr)
 				require.NoError(t, err)
@@ -381,4 +383,34 @@ func TestCompileSetOperationPreMaterializedUCAKeysAndValueScanVector(t *testing.
 			})
 		}
 	})
+}
+
+func TestSetEqualityKeysKeepBoundUnicodeAndExistingSlots(t *testing.T) {
+	c := &Compile{proc: testutil.NewProcess(t)}
+	text := plan.Type{Id: int32(types.T_varchar), EnumEncoding: types.EnumCollationGeneralCI}
+	u, g := plan2.GetColExpr(text, 0, 0), plan2.GetColExpr(text, 0, 1)
+	raw := plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 2)
+	weight, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "_unicode_ci_key", []*plan.Expr{u})
+	require.NoError(t, err)
+	in := []*plan.Expr{u, g, raw}
+	node := &plan.Node{GroupBy: []*plan.Expr{weight, g, raw}}
+	out, keys, err := c.setEqualityKeys(in, node)
+	require.NoError(t, err)
+	require.Equal(t, []int32{2, 3, 4}, keys)
+	require.Equal(t, in, out[:3])
+	require.Equal(t, "_unicode_ci_key", out[3].GetF().Func.ObjName)
+	require.Equal(t, "_enum_general_ci_key", out[4].GetF().Func.ObjName)
+
+	// A preselected shadow slot replaces the corresponding display value.
+	node.GroupByHashKey = []int32{0, 2}
+	out, keys, err = c.setEqualityKeys(in, node)
+	require.NoError(t, err)
+	require.Equal(t, []int32{2, 3}, keys)
+	require.Equal(t, "_unicode_ci_key", out[3].GetF().Func.ObjName)
+	require.NotSame(t, weight, out[3])
+	node.GroupByHashKey = []int32{0, 3}
+	_, _, err = c.setEqualityKeys(in, node)
+	require.ErrorContains(t, err, "invalid set-operation equality key")
+	_, _, err = c.setEqualityKeys(in[:2], node)
+	require.ErrorContains(t, err, "invalid set-operation group width")
 }

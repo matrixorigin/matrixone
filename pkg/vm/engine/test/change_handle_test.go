@@ -1562,15 +1562,6 @@ func TestChangesHandle7(t *testing.T) {
 }
 
 func TestPartitionChangesHandle(t *testing.T) {
-	/*
-		t1 insert 1 row
-		force ckp
-		force ckp
-		t2 insert 1 row
-		ps.gc t1.next
-		collect[t1, now]
-	*/
-
 	catalog.SetupDefines("")
 
 	var (
@@ -1579,13 +1570,10 @@ func TestPartitionChangesHandle(t *testing.T) {
 		databaseName = "db1"
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	engineCtx := defines.AttachAccountId(t.Context(), accountId)
+	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(engineCtx, testutil.TestOptions{}, t)
 	defer func() {
-		disttaeEngine.Close(ctx)
+		disttaeEngine.Close(engineCtx)
 		taeHandler.Close(true)
 		rpcAgent.Close()
 	}()
@@ -1602,61 +1590,61 @@ func TestPartitionChangesHandle(t *testing.T) {
 		),
 	)
 	defer ssStub.Reset()
-	// insert 1 row
-	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
+
+	ctx, cancel := context.WithTimeout(engineCtx, 5*time.Minute)
 	defer cancel()
 	_, _, err := disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
 	require.NoError(t, err)
 	txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	require.Nil(t, rel.Append(ctx, bats[0]))
-	require.Nil(t, txn.Commit(ctx))
+	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
+	require.NoError(t, rel.Append(ctx, bats[0]))
+	require.NoError(t, txn.Commit(ctx))
 	t1 := txn.GetCommitTS()
 
-	txn, rel = testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	require.Nil(t, txn.Commit(ctx))
+	// The first checkpoint flushes the appendable object. The second covers
+	// its deletion. Keep the second insert beyond that GC cutoff.
+	db := taeHandler.GetDB()
+	require.NoError(t, db.ForceCheckpoint(ctx, db.TxnMgr.Now()))
+	cutoff := db.TxnMgr.Now()
+	require.NoError(t, db.ForceCheckpoint(ctx, cutoff))
 
-	// force ckp
-	now := taeHandler.GetDB().TxnMgr.Now()
-	taeHandler.GetDB().ForceCheckpoint(ctx, now)
-	now = taeHandler.GetDB().TxnMgr.Now()
-	taeHandler.GetDB().ForceCheckpoint(ctx, now)
-
-	// insert 1 row
-
-	txn, rel = testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	require.Nil(t, rel.Append(ctx, bats[1]))
-	require.Nil(t, txn.Commit(ctx))
+	txn, rel = testutil2.GetRelation(t, accountId, db, databaseName, tableName)
+	require.NoError(t, rel.Append(ctx, bats[1]))
+	require.NoError(t, txn.Commit(ctx))
 	t2 := txn.GetCommitTS()
 
-	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
-	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+	require.NoError(t, disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false))
+	disttaeEngine.Engine.ForceGC(ctx, cutoff)
+	_, table, read, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, read.Rollback(ctx)) }()
+	start, err := disttae.GetPartitionStateStart(ctx, table)
+	require.NoError(t, err)
+	require.True(t, start.GT(&t1), "the first insert must require checkpoint replay")
+	require.True(t, start.LE(&t2), "the second insert must remain in the partition")
+
 	mp := common.DebugAllocator
-
-	disttaeEngine.Engine.ForceGC(ctx, t1.Next())
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, t1.Prev(), t2.Next(), true, mp)
-		assert.NoError(t, err)
-		var totalRows int
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			totalRows += data.Vecs[0].Length()
-			data.Clean(mp)
+	handle, err := table.CollectChanges(ctx, t1.Prev(), t2.Next(), true, mp)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, handle.Close()) }()
+	var commits []types.TS
+	for {
+		data, tombstone, hint, err := handle.Next(ctx, mp)
+		require.NoError(t, err)
+		if tombstone != nil {
+			tombstone.Clean(mp)
+			t.Error("unexpected tombstone for insert-only changes")
 		}
-		assert.Equal(t, totalRows, 2)
-		assert.NoError(t, handle.Close())
+		if data == nil {
+			break
+		}
+		assert.Equal(t, engine.ChangesHandle_Tail_done, hint)
+		ts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[len(data.Vecs)-1])
+		assert.Len(t, ts, data.Vecs[0].Length())
+		commits = append(commits, ts...)
+		data.Clean(mp)
 	}
+	require.Equal(t, []types.TS{t1, t2}, commits)
 }
 
 func TestGetObjectsFromCheckpointEntriesDedup(t *testing.T) {

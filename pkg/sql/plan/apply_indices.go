@@ -515,7 +515,7 @@ func (builder *QueryBuilder) applyIndicesForFilters(nodeID int32, node *plan.Nod
 		return nodeID
 	}
 
-	useLowerIndexKeys(node, colRefCnt)
+	builder.useLowerIndexKeys(node, colRefCnt)
 	// 1. Master Index Check
 	{
 		masterIndexes := make([]*plan.IndexDef, 0)
@@ -774,7 +774,7 @@ func (builder *QueryBuilder) pushRegularIndexBackfillTop(projNode *plan.Node, co
 	}
 	var def *plan.IndexDef
 	for _, candidate := range base.TableDef.Indexes {
-		if usableRegularHintIndex(candidate) && sqlcompat.EqualFold(candidate.IndexName, index.IndexScanInfo.IndexName) {
+		if usableRegularHintIndex(candidate) && sameIndexName(candidate.IndexName, index.IndexScanInfo.IndexName) {
 			def = candidate
 			break
 		}
@@ -1404,7 +1404,7 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 				continue
 			}
 			builder.protectedScans[scanNode.NodeId]++
-			if requirement.scope == forceIndexForOrder && !unicodeCIIndex(idxDef) && encodedOrderMatchesSQLOrder(requirement.columns...) {
+			if requirement.scope == forceIndexForOrder && !IsUnicodeCIIndex(idxDef) && encodedOrderMatchesSQLOrder(requirement.columns...) {
 				idxNode := builder.qry.Nodes[idxNodeID]
 				idxNode.OrderBy = []*plan.OrderBySpec{{
 					Expr: GetColExpr(idxNode.TableDef.Cols[0].Typ, idxNode.BindingTags[0], 0),
@@ -2405,7 +2405,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 	indexes := make([]*IndexDef, 0, len(node.TableDef.Indexes))
 	spatialIndexes := make([]*IndexDef, 0, len(node.TableDef.Indexes))
 	for i := range node.TableDef.Indexes {
-		if unicodeCIIndex(node.TableDef.Indexes[i]) || !node.TableDef.Indexes[i].TableExist || !catalog.IsRegularIndexAlgo(node.TableDef.Indexes[i].IndexAlgo) {
+		if IsUnicodeCIIndex(node.TableDef.Indexes[i]) || !node.TableDef.Indexes[i].TableExist || !catalog.IsRegularIndexAlgo(node.TableDef.Indexes[i].IndexAlgo) {
 			continue
 		}
 		if isSpatialIndexDef(node.TableDef.Indexes[i]) {
@@ -4761,7 +4761,7 @@ func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32, colRefCnt map
 	}
 	if indexScan.IndexScanInfo.IsIndexScan {
 		for _, idxDef := range indexes {
-			if sqlcompat.EqualFold(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
+			if sameIndexName(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
 				return accessID, nil
 			}
 		}

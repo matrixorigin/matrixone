@@ -980,9 +980,9 @@ func (b cdcSQLBuilder) ISCPLogInsertSQL(
 		CDCSQLTemplates[CDCInsertMOISCPLogSqlTemplate_Idx].SQL,
 		accountID,
 		tableID,
-		jobName,
+		sqlquote.EscapeString(jobName),
 		jobID,
-		jobSpec,
+		sqlquote.EscapeString(jobSpec),
 		jobState,
 		watermark.ToString(),
 		jobStatus,
@@ -1040,7 +1040,7 @@ func (b cdcSQLBuilder) ISCPLogUpdateDropAtSQL(
 		CDCSQLTemplates[CDCUpdateMOISCPLogDropAtSqlTemplate_Idx].SQL,
 		accountID,
 		tableID,
-		jobName,
+		sqlquote.EscapeString(jobName),
 		jobID,
 	)
 }
@@ -1054,10 +1054,10 @@ func (b cdcSQLBuilder) ISCPLogUpdateJobSpecSQL(
 ) string {
 	return fmt.Sprintf(
 		CDCSQLTemplates[CDCUpdateMOISCPLogJobSpecSqlTemplate_Idx].SQL,
-		jobSpec,
+		sqlquote.EscapeString(jobSpec),
 		accountID,
 		tableID,
-		jobName,
+		sqlquote.EscapeString(jobName),
 		jobID,
 	)
 }
@@ -1082,7 +1082,7 @@ func (b cdcSQLBuilder) ISCPLogSelectByTableSQL(
 		CDCSQLTemplates[CDCSelectMOISCPLogByTableSqlTemplate_Idx].SQL,
 		accountID,
 		tableID,
-		jobName,
+		sqlquote.EscapeString(jobName),
 	)
 }
 

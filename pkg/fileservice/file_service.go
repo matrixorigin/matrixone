@@ -140,6 +140,13 @@ const (
 	restoreRawRequest
 )
 
+// readResources is immutable once published. Copies of an IOEntry can
+// publish different readers even when they share the original record.
+type readResources struct {
+	buffer *readBuffer
+	reader io.ReadCloser
+}
+
 type IOEntry struct {
 	// offset in file
 	// when writing or mutating, offset can be arbitrary value, gaps between provided data are zero-filled
@@ -152,8 +159,8 @@ type IOEntry struct {
 
 	// Raw content. With no stream destination, a non-nil slice requests the
 	// file bytes even when ToCacheData is set. Read grows it as needed.
-	Data        []byte
-	releaseData func()
+	Data      []byte
+	resources *readResources
 
 	// Write the raw extent synchronously. A reader requested on the same entry
 	// replays the bytes delivered to the writer.
@@ -163,9 +170,6 @@ type IOEntry struct {
 	// when the caller reaches EOF. With ToCacheData, consume the range
 	// and close the reader before using CachedData or releasing the vector.
 	ReadCloserForRead *io.ReadCloser
-	// The reader to close if the batch fails. The caller may reuse the
-	// output variable before cleaning up this vector.
-	ownedReader io.ReadCloser
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
 	// number of bytes to be read is specified by Size field

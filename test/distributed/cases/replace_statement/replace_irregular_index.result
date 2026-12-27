@@ -29,6 +29,36 @@ replace into t_ft values (4, 40, 'lambda mu');
 select id from t_ft where match(body) against('lambda') order by id;
 ➤ id[4,32,0]  𝄀
 4
+delete from t_ft;
+insert into t_ft values (0,77,'neutral'),(1,99,'oldword');
+set @ft=(select index_table_name from mo_catalog.mo_indexes where algo='fulltext' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='t_ft') limit 1);
+set @q=concat('select doc_id,pos,word from `',@ft,'` order by doc_id,pos,word');
+prepare postings from @q;
+replace into t_ft values (1,10,'ghostword'),(2,10,'liveword');
+select id,uk,body from t_ft order by id;
+➤ id[4,32,0]  ¦  uk[4,32,0]  ¦  body[12,0,0]  𝄀
+0  ¦  77  ¦  neutral  𝄀
+2  ¦  10  ¦  liveword
+select id from t_ft where match(body) against('+ghostword' in boolean mode);
+➤ id[4,32,0]
+select id from t_ft where match(body) against('+liveword' in boolean mode);
+➤ id[4,32,0]  𝄀
+2
+execute postings;
+➤ doc_id[4,32,0]  ¦  pos[4,32,0]  ¦  word[12,-1,0]  𝄀
+0  ¦  0  ¦  neutral  𝄀
+0  ¦  1  ¦  __DocLen  𝄀
+2  ¦  0  ¦  liveword  𝄀
+2  ¦  1  ¦  __DocLen
+delete from t_ft where id=2;
+replace into t_ft values (1,10,'ghostword'),(2,10,'liveword');
+execute postings;
+➤ doc_id[4,32,0]  ¦  pos[4,32,0]  ¦  word[12,-1,0]  𝄀
+0  ¦  0  ¦  neutral  𝄀
+0  ¦  1  ¦  __DocLen  𝄀
+2  ¦  0  ¦  liveword  𝄀
+2  ¦  1  ¦  __DocLen
+deallocate prepare postings;
 drop table if exists t_ft;
 set experimental_ivf_index = 1;
 drop table if exists t_vec;

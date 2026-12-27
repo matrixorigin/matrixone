@@ -20,86 +20,297 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// COPY replays COLLATE even for a 4.2 table whose keys were written as
-// raw text. Do not fold distinct stored keys into the same DML target.
-// Both expression binding and runtime matchers consume the scan schema.
-// Copy only affected columns, leaving the catalog and DDL types intact.
-func bindRawTextKeys(table *TableDef) *TableDef {
+// Bind from the catalog once, keeping the logical Unicode comparison
+// separate from the vector encoding shared with general_ci. A raw primary
+// or full unique key must still address one stored value on upgraded tables.
+func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bool) {
 	bound := table
+	var unicodeCI []bool
+	var declared map[string]string
+	checked := false
+	lowerSQL := ""
+	loadDeclared := func() {
+		if !checked {
+			checked = true
+			if lowerSQL == "" {
+				lowerSQL = strings.ToLower(table.Createsql)
+			}
+			if strings.Contains(lowerSQL, "unicode_ci") || strings.Contains(lowerSQL, "utf8mb4_0900_") {
+				declared, _ = declaredColumnCollations(ctx, table)
+			}
+		}
+	}
 	for i, col := range table.Cols {
-		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) || !hasRawTextKey(table, col.Name) {
+		if !supportsColumnCharset(&col.Typ) {
 			continue
 		}
-		if bound == table {
-			bound = CloneTableDefForPlan(table, true)
+		if col.Typ.EnumEncoding == types.EnumCollationGeneralCI {
+			// A marked weight index is authoritative even without the source DDL.
+			if !hasUnicodeCIIndex(table, col.Name) {
+				loadDeclared()
+				name := declared[col.Name]
+				unicode := name == "utf8mb4_unicode_ci" || name == "utf8_unicode_ci" || name == "utf8mb3_unicode_ci"
+				if hasRawTextKey(table, col.Name, unicode) {
+					// Both expression binding and runtime matchers use the scan
+					// schema. Never mutate the catalog or the DDL column type.
+					if bound == table {
+						bound = CloneTableDefForPlan(table, true)
+					}
+					key := *col
+					key.Typ.EnumEncoding = types.EnumCollationLegacy
+					bound.Cols[i] = &key
+					continue
+				}
+				if !unicode {
+					continue
+				}
+			}
+			if unicodeCI == nil {
+				unicodeCI = make([]bool, len(table.Cols))
+			}
+			unicodeCI[i] = true
+			continue
 		}
-		key := *col
-		key.Typ.EnumEncoding = types.EnumCollationLegacy
-		bound.Cols[i] = &key
+		if col.Typ.EnumEncoding == types.EnumCollationLegacy && !hasExplicitUTF8MB4Bin(&col.Typ) {
+			if lowerSQL == "" && table.Createsql != "" {
+				lowerSQL = strings.ToLower(table.Createsql)
+			}
+			if !strings.Contains(lowerSQL, "utf8mb4_0900_") {
+				continue
+			}
+			loadDeclared()
+			var identity uint32
+			switch declared[col.Name] {
+			case "utf8mb4_0900_ai_ci":
+				identity = uca0900AICollation
+			case "utf8mb4_0900_as_cs":
+				identity = uca0900ASCSCollation
+			default:
+				continue
+			}
+			if hasRawTextKey(table, col.Name, false) {
+				continue
+			}
+			if bound == table {
+				bound = CloneTableDefForPlan(table, true)
+			}
+			copied := *bound.Cols[i]
+			copied.Typ.EnumEncoding = identity
+			bound.Cols[i] = &copied
+		}
 	}
-	return bound
+	return bound, unicodeCI
 }
 
-// bindColumnCollations applies declared UCA column collations (utf8mb4_0900_ai_ci
-// and utf8mb4_unicode_ci) onto the scan schema without altering catalog storage.
-func bindColumnCollations(ctx context.Context, table *TableDef) *TableDef {
-	bound := bindRawTextKeys(table)
-	declared, _ := declaredColumnCollations(ctx, bound)
-	if len(declared) == 0 {
-		return bound
+// ALTER COPY replays the original COLLATE clause. A legacy text column
+// can carry that declaration without a CI selector. The final COPY schema
+// already accounts for renamed, added and explicitly redefined columns.
+func AlterCopyTableDefault(table *TableDef) *tree.InheritedTableDefault {
+	inherited := tree.NewInheritedTableDefault(table)
+	for _, col := range table.Cols {
+		if supportsColumnCharset(&col.Typ) && col.Typ.EnumEncoding == types.EnumCollationLegacy {
+			if inherited.LegacyTextColumns == nil {
+				inherited.LegacyTextColumns = make(map[string]bool)
+			}
+			inherited.LegacyTextColumns[col.Name] = true
+		}
 	}
-	for i, col := range bound.Cols {
-		if !supportsColumnCharset(&col.Typ) || hasRawTextKey(bound, col.Name) {
-			continue
+	return inherited
+}
+
+func (b *Binding) markUnicodeCIColumn(pos int) {
+	if b.unicodeCI == nil {
+		b.unicodeCI = make([]bool, len(b.cols))
+	}
+	b.unicodeCI[pos] = true
+}
+
+func (b *Binding) isUnicodeCIColumn(pos int32) bool {
+	return pos >= 0 && int(pos) < len(b.unicodeCI) && b.unicodeCI[pos]
+}
+
+func (bc *BindContext) applyExplicitTextCollation(expr *Expr, name string) {
+	if name == "" || expr == nil || (!supportsColumnCharset(&expr.Typ) && !isNullLiteralExpr(expr)) {
+		return
+	}
+	id, ok := explicitCollationIdentity(name)
+	if !ok {
+		return
+	}
+	bc.applyTextCollation(expr, stringCollation{identity: id, rank: 0})
+}
+
+// Both CI domains use one vector encoding. Record either choice, including
+// general_ci when a scalar is replaced by its underlying Unicode column.
+func (bc *BindContext) applyTextCollation(expr *Expr, domain stringCollation) {
+	if bc != nil && (domain.identity == unicodeCILiteralCollation || domain.identity == types.EnumCollationGeneralCI) {
+		bc.rememberUnicodeCI(expr, domain.identity == unicodeCILiteralCollation)
+		domain.identity = types.EnumCollationGeneralCI
+	}
+	domain.apply(&expr.Typ)
+}
+
+func (bc *BindContext) rememberUnicodeCI(expr *Expr, unicode bool) {
+	if bc.unicodeCIOverrides == nil {
+		bc.unicodeCIOverrides = make(map[*Expr]bool)
+	}
+	bc.unicodeCIOverrides[expr] = unicode
+}
+
+func (bc *BindContext) unicodeCIResult(expr *Expr) bool {
+	if bc == nil || expr == nil || expr.Typ.EnumEncoding != types.EnumCollationGeneralCI {
+		return false
+	}
+	// The outer operand of IN/ANY/ALL was bound before the inner
+	// comparison. An explicit general_ci (false) must also win here.
+	for scope := bc; scope != nil; scope = scope.parent {
+		if unicode, ok := scope.unicodeCIOverrides[expr]; ok {
+			return unicode
 		}
-		name, ok := declared[col.Name]
-		if !ok {
-			continue
+	}
+	// Resolve only arguments that determine the returned text. A CASE
+	// condition, for example, must not influence its result's collation.
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		domain, ok := bc.inheritedTextCollation(strings.ToLower(fn.Func.ObjName), fn.Args)
+		return ok && domain.identity == unicodeCILiteralCollation
+	}
+	var rel, pos int32
+	if col := expr.GetCol(); col != nil {
+		rel, pos = col.RelPos, col.ColPos
+	} else if corr := expr.GetCorr(); corr != nil {
+		rel, pos = corr.RelPos, corr.ColPos
+	} else {
+		return false
+	}
+	// A quantified comparison is bound in the inner scope. Its left operand
+	// may still refer to the outer table, and its right to a projected column.
+	for scope := bc; scope != nil && pos >= 0; scope = scope.parent {
+		if b := scope.bindingByTag[rel]; b != nil {
+			return b.isUnicodeCIColumn(pos)
 		}
-		var identity uint32
-		switch name {
-		case "utf8mb4_0900_ai_ci":
-			identity = uca0900AICollation
-		case "utf8mb4_0900_as_cs":
-			identity = uca0900ASCSCollation
-		case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
-			identity = unicodeCILiteralCollation
+		// A reference to a materialized slot retains the physical type
+		// and coercibility, but its logical collation belongs to the
+		// expression that produced it. Only follow the window value,
+		// never its partition or ordering keys.
+		if rel <= 0 {
+			return false
+		}
+		var source *Expr
+		switch {
+		case (rel == scope.rootTag() || rel == scope.projectTag) && int(pos) < len(scope.projects):
+			source = scope.projects[pos]
+		case rel == scope.groupTag && int(pos) < len(scope.groups):
+			source = scope.groups[pos]
+		case rel == scope.aggregateTag && int(pos) < len(scope.aggregates):
+			source = scope.aggregates[pos]
+		case rel == scope.windowTag && int(pos) < len(scope.windows):
+			source = scope.windows[pos].GetW().GetWindowFunc()
 		default:
 			continue
 		}
-		if bound == table {
-			bound = CloneTableDefForPlan(table, true)
-		}
-		copied := *bound.Cols[i]
-		copied.Typ.EnumEncoding = identity
-		bound.Cols[i] = &copied
-	}
-	return bound
-}
-
-func hasRawTextKey(table *TableDef, name string) bool {
-	pk := table.Pkey
-	raw := pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name))
-	for _, idx := range table.Indexes {
-		if !idx.Unique || !slices.Contains(idx.Parts, name) {
-			continue
-		}
-		if unicodeCIIndex(idx) {
+		if col := source.GetCol(); col != nil && col.RelPos == rel {
 			return false
 		}
-		raw = true
+		return scope.unicodeCIResult(source)
 	}
-	return raw
+	return false
+}
+
+// A derived column retains the precedence of its source. Capture it
+// before a literal or computed value becomes a column reference.
+// Keep the added metadata local to the binding.
+func projectedColumnType(expr *Expr) *Type {
+	typ := &expr.Typ
+	if !supportsColumnCharset(typ) || typ.CollationCoercibilitySet || expr.GetCol() != nil || expr.GetCorr() != nil {
+		return typ
+	}
+	domain, ok := expressionStringCollation(expr)
+	if !ok || domain.rank == 2 {
+		return typ
+	}
+	projected := *typ
+	domain.apply(&projected)
+	return &projected
+}
+
+// A projected value can become a scalar and then a join column. Resolve
+// coercibility while the source still has its original expression shape.
+// The logical Unicode identity must never become a vector encoding.
+func (bc *BindContext) inheritTextCollation(dst, src *Expr, owner *BindContext) {
+	if bc == nil || dst == nil || src == nil || !supportsColumnCharset(&dst.Typ) || !supportsColumnCharset(&src.Typ) {
+		return
+	}
+	if domain, ok := expressionStringCollationForComparison(src, owner, 0); ok {
+		bc.applyTextCollation(dst, domain)
+	}
+}
+
+// Quantified set and tuple comparisons can bind an independent copy of
+// an operand. Preserve its resolved collation without changing the wire type.
+func (bc *BindContext) copyComparisonExpr(expr *Expr) *Expr {
+	clone := DeepCopyExpr(expr)
+	if bc == nil || expr == nil {
+		return clone
+	}
+	preserve := func(src, dst *Expr) {
+		if src.Typ.EnumEncoding == types.EnumCollationGeneralCI {
+			bc.rememberUnicodeCI(dst, bc.unicodeCIResult(src))
+		}
+	}
+	if items := expr.GetList(); items != nil {
+		for i, item := range items.List {
+			preserve(item, clone.GetList().List[i])
+		}
+	} else {
+		preserve(expr, clone)
+	}
+	return clone
+}
+
+func unicodeCISetOutput(branches []*BindContext, idx int) bool {
+	var selected stringCollation
+	found := false
+	for _, branch := range branches {
+		candidate, ok := expressionStringCollationForComparison(branch.results[idx], branch, 0)
+		if !ok {
+			continue
+		}
+		if !found {
+			selected, found = candidate, true
+		} else {
+			selected = mergeStringCollation(selected, candidate)
+		}
+	}
+	return found && selected.identity == unicodeCILiteralCollation
+}
+
+func hasRawTextKey(table *TableDef, name string, unicode bool) bool {
+	if pk := table.Pkey; pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name)) {
+		return true
+	}
+	for _, idx := range table.Indexes {
+		if !idx.Unique || !slices.Contains(idx.Parts, name) || IsUnicodeCIIndex(idx) {
+			continue
+		}
+		// Composite and prefix indexes store raw parts. Their backfill
+		// compares the stored keys, but adding one must not change the
+		// declared Unicode comparison of the whole column in a predicate.
+		if unicode && (len(idx.Parts) > 1 || catalog.IndexPrefixLengthsFromParams(idx.IndexAlgoParams)[name] > 0) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func textColumnCollationScale(name string) (int32, bool) {
@@ -595,6 +806,26 @@ func (w *likeCollationWalk) resolveTableCollation(table *TableDef, colPos int32)
 		return 0, false
 	}
 	if col.Typ.EnumEncoding != types.EnumCollationLegacy {
+		if col.Typ.EnumEncoding == types.EnumCollationGeneralCI {
+			if hasUnicodeCIIndex(table, col.Name) {
+				return unicodeCILiteralCollation, true
+			}
+			if w.builder.likeTableDeclCache == nil {
+				w.builder.likeTableDeclCache = make(map[*TableDef]likeTableDeclCache)
+			}
+			entry, cached := w.builder.likeTableDeclCache[table]
+			if !cached {
+				declared, tableDefault := declaredColumnCollations(w.ctx, table)
+				entry = likeTableDeclCache{declared: declared, tableDefault: tableDefault}
+				w.builder.likeTableDeclCache[table] = entry
+			}
+			switch effectiveColumnCollation(entry.declared, entry.tableDefault, col.Name) {
+			case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
+				if !hasRawTextKey(table, col.Name, true) {
+					return unicodeCILiteralCollation, true
+				}
+			}
+		}
 		return col.Typ.EnumEncoding, true
 	}
 	if w.builder.likeTableDeclCache == nil {
@@ -612,7 +843,7 @@ func (w *likeCollationWalk) resolveTableCollation(table *TableDef, colPos int32)
 	case "utf8mb4_0900_as_cs":
 		return uca0900ASCSCollation, true
 	case "utf8mb4_unicode_ci", "utf8_unicode_ci", "utf8mb3_unicode_ci":
-		if hasRawTextKey(table, col.Name) {
+		if hasRawTextKey(table, col.Name, true) {
 			return 0, false
 		}
 		return unicodeCILiteralCollation, true
@@ -911,7 +1142,10 @@ func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWa
 	if !ok {
 		return likeWalkResult{}
 	}
-	if expr.GetP() != nil {
+	if base.identity == types.EnumCollationGeneralCI && bindCtx.unicodeCIResult(expr) {
+		base.identity = unicodeCILiteralCollation
+	}
+	if expr.GetP() != nil && base.rank != 0 {
 		return likeWalkResult{}
 	}
 	if isNullLiteralExpr(expr) {

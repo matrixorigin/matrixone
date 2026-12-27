@@ -69,6 +69,8 @@ type TxnComputationWrapper struct {
 	runResult     *util2.RunResult
 	publishedView *publishedViewAttempt
 
+	jsonTablePolicyWarnings uint64
+
 	ifIsExeccute bool
 	// stmtBorrowed identifies ASTs owned by a prepared handle, plan cache, or
 	// ExecStmt caller. The zero value means the wrapper owns the AST.
@@ -240,6 +242,17 @@ func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Conte
 }
 
 func statementResultColumns(stmt tree.Statement, p *plan.Plan) []*plan2.ColDef {
+	if fields := showMetaColumns(stmt); fields != nil {
+		cols := make([]*plan2.ColDef, len(fields))
+		for i, field := range fields {
+			cols[i] = &plan2.ColDef{
+				Name:    field.name,
+				Typ:     plan2.Type{Id: int32(types.T_varchar), Width: int32(field.width)},
+				NotNull: !field.nullable,
+			}
+		}
+		return cols
+	}
 	cols := plan2.GetResultColumnsFromPlan(p)
 	if _, ok := stmt.(*tree.ShowColumns); !ok {
 		return cols
@@ -258,6 +271,14 @@ func statementResultColumns(stmt tree.Statement, p *plan.Plan) []*plan2.ColDef {
 }
 
 func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
+	if fields := showMetaColumns(cwft.GetAst()); fields != nil {
+		collation, mbmaxlen := showResultCollation(cwft.ses)
+		columns := make([]any, len(fields))
+		for i, field := range fields {
+			columns[i] = field.column(collation, mbmaxlen)
+		}
+		return columns, nil
+	}
 	cols := statementResultColumns(cwft.GetAst(), cwft.plan)
 	return columnsToMysqlColumns(ctx, cols, cwft.plan.GetQuery())
 }
@@ -458,7 +479,8 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.Do, *tree.ShowCreateProcedure, *tree.ShowCreateUserStmt,
+			*tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount:
 			return nil, nil
 		}
@@ -468,10 +490,13 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 
 		// A text EXECUTE's original callback was chosen for the wrapper.
-		// Bind the assignment now that the actual SELECT is known, including
-		// when resetting the saved compile for another execution.
-		if isTextProtExecute && !cwft.ses.IsBackgroundSession() {
-			fill = owner.selectAssignmentOutputCallback(execCtx, cwft.stmt, fill)
+		// Bind the actual SELECT's variable target for this execution.
+		if !cwft.ses.IsBackgroundSession() {
+			if collect := owner.selectIntoOutputCallback(execCtx, cwft.stmt); collect != nil {
+				fill = collect
+			} else if isTextProtExecute {
+				fill = owner.selectAssignmentOutputCallback(execCtx, cwft.stmt, fill)
+			}
 		}
 
 		if retComp == nil {
@@ -1058,9 +1083,14 @@ func initExecuteStmtParamWithResolverInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, newPlan))
-		if err != nil {
-			return nil, nil, nil, "", false, err
+		// SHOW uses its own descriptors, independent of the rebuilt plan.
+		// Drop the packet cache and let execution publish fresh metadata.
+		var newColDefData [][]byte
+		if showMetaColumns(prepareStmt.PrepareStmt) == nil {
+			newColDefData, err = resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, preparedResultOriginsQuery(prepareStmt.PrepareStmt, newPlan))
+			if err != nil {
+				return nil, nil, nil, "", false, err
+			}
 		}
 
 		preparePlan = newPreparePlan

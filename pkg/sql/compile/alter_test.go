@@ -256,6 +256,23 @@ func TestAlterCopyMasterOptions(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 }
 
+func TestRenameIndexSnapshotColumnIdentity(t *testing.T) {
+	qry := &plan2.AlterTable{
+		TableDef:          &plan2.TableDef{Cols: []*plan2.ColDef{{Name: "s", ColId: 1}, {Name: "v", ColId: 2}}},
+		ChangeTblColIdMap: map[uint64]*plan2.ColDef{1: {Name: "S"}},
+		CopyTableDef:      &plan2.TableDef{Cols: []*plan2.ColDef{{Name: "s", ColId: 1}, {Name: "ſ", ColId: plan.UnKnownColId}}},
+	}
+	name, replaced := alterCopySameStatementColumnReplacement(qry)
+	require.True(t, replaced)
+	require.Equal(t, "ſ", name)
+	lineage := alterDataBranchLineagePlan{enabled: true}
+	require.ErrorContains(t, validateAlterCopyLineageColumns(qry, lineage), "cannot drop and add column 'ſ'")
+	// Keeping v makes this a pure addition, which is safe under a snapshot.
+	qry.ChangeTblColIdMap[2] = qry.TableDef.Cols[1]
+	qry.CopyTableDef.Cols = append(qry.CopyTableDef.Cols, qry.TableDef.Cols[1])
+	require.NoError(t, validateAlterCopyLineageColumns(qry, lineage))
+}
+
 func TestAlterCopySameStatementColumnReplacement(t *testing.T) {
 	tableDef := &plan2.TableDef{Cols: []*plan2.ColDef{
 		{Name: "a", ColId: 1, Seqnum: 0},
@@ -3168,6 +3185,14 @@ func TestAttachInheritedCopyExpressions(t *testing.T) {
 	require.Same(t, source.Cols[1].GeneratedCol.Expr, stmt.InheritedGenerated["g"].Expr)
 	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
 	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt, stmt}, opts))
+}
+
+func TestAttachInheritedRawUniqueIndexes(t *testing.T) {
+	opts := executor.StatementOption{}.WithInheritedRawUniqueIndexes(map[string]bool{"uk": true})
+	stmt := &tree.CreateTable{}
+	require.NoError(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt}, opts))
+	require.True(t, stmt.InheritedRawUniqueIndexes["uk"])
+	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
 }
 
 func TestAttachInheritedTableDefaultWithoutEnumSetColumns(t *testing.T) {

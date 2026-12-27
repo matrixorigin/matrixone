@@ -60,6 +60,10 @@ func (o *objectStorageSemaphore) release() {
 	}
 }
 
+func (o *objectStorageSemaphore) full() bool {
+	return o != nil && len(o.semaphore) == cap(o.semaphore)
+}
+
 var _ ObjectStorage = new(objectStorageSemaphore)
 var _ ParallelMultipartWriter = new(objectStorageSemaphore)
 var _ objectStorageCopier = new(objectStorageSemaphore)

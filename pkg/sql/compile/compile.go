@@ -4577,24 +4577,15 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 
 func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) ([]*Scope, error) {
 	gn := new(plan.Node)
-	if len(node.GroupBy) > 0 {
-		gn.GroupBy = make([]*plan.Expr, len(node.GroupBy))
-		for i := range node.GroupBy {
-			gn.GroupBy[i] = plan2.DeepCopyExpr(node.GroupBy[i])
-			gn.GroupBy[i].Typ.NotNullable = false
-		}
-		gn.GroupByHashKey = slices.Clone(node.GroupByHashKey)
-	} else {
-		gn.GroupBy = make([]*plan.Expr, len(node.ProjectList))
-		for i := range gn.GroupBy {
-			gn.GroupBy[i] = plan2.DeepCopyExpr(node.ProjectList[i])
-			gn.GroupBy[i].Typ.NotNullable = false
-		}
-		var err error
-		gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node.GroupByHashKey)
-		if err != nil {
-			return nil, err
-		}
+	gn.GroupBy = make([]*plan.Expr, len(node.ProjectList))
+	for i := range gn.GroupBy {
+		gn.GroupBy[i] = plan2.DeepCopyExpr(node.ProjectList[i])
+		gn.GroupBy[i].Typ.NotNullable = false
+	}
+	var err error
+	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node)
+	if err != nil {
+		return nil, err
 	}
 	left = c.mergeShuffleScopesIfNeeded(left, false)
 	right = c.mergeShuffleScopesIfNeeded(right, false)
@@ -4619,8 +4610,52 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 }
 
 // setEqualityKeys appends canonical keys without replacing output values.
-func (c *Compile) setEqualityKeys(exprs []*plan.Expr, indexes []int32) ([]*plan.Expr, []int32, error) {
-	return plan2.MaterializeSetEqualityKeys(c.proc.Ctx, exprs, indexes)
+func (c *Compile) setEqualityKeys(exprs []*plan.Expr, node *plan.Node) ([]*plan.Expr, []int32, error) {
+	// Key positions address input columns, never the appended weight keys.
+	width := len(exprs)
+	if len(node.GroupBy) != 0 && len(node.GroupBy) != width {
+		return nil, nil, moerr.NewInternalError(c.proc.Ctx, "invalid set-operation group width")
+	}
+	keyAt := func(i int) (*plan.Expr, bool, error) {
+		if len(node.GroupBy) != 0 && node.GroupBy[i].GetF() != nil {
+			return plan2.DeepCopyExpr(node.GroupBy[i]), true, nil
+		}
+		return plan2.PhysicalEqualityKey(c.proc.Ctx, exprs[i])
+	}
+	indexes := node.GroupByHashKey
+	if len(indexes) == 0 {
+		var physical []*plan.Expr
+		for i, expr := range exprs {
+			key, ok, err := keyAt(i)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok && key != expr {
+				if physical == nil {
+					physical = slices.Clone(exprs)
+				}
+				physical[i] = key
+			}
+		}
+		return plan2.CompactPhysicalGroupKeys(exprs, physical)
+	}
+	keys := slices.Clone(indexes)
+	for i, pos := range keys {
+		if pos < 0 || int(pos) >= width {
+			return nil, nil, moerr.NewInternalError(c.proc.Ctx, "invalid set-operation equality key")
+		}
+		expr := exprs[pos]
+		key, ok, err := keyAt(int(pos))
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok && key != expr {
+			keys[i] = int32(len(exprs))
+			exprs = append(exprs, key)
+		}
+	}
+	slices.Sort(keys)
+	return exprs, slices.Compact(keys), nil
 }
 
 func (c *Compile) compileTpMinusAndIntersect(left []*Scope, right []*Scope, nodeType plan.Node_NodeType, hashKey []int32) ([]*Scope, error) {
@@ -4672,27 +4707,19 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) ([]*Scope, error) {
 	var hashKey []int32
 	var inputProjection []*plan.Expr
-	if len(node.GroupBy) > 0 {
-		inputProjection = make([]*plan.Expr, len(node.GroupBy))
-		for i := range node.GroupBy {
-			inputProjection[i] = plan2.DeepCopyExpr(node.GroupBy[i])
+	needsKeys := len(node.GroupBy) != 0 || len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
+		return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
+			(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
+	})
+	if needsKeys {
+		inputProjection = make([]*plan.Expr, len(node.ProjectList))
+		for i, expr := range node.ProjectList {
+			inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
 		}
-		hashKey = slices.Clone(node.GroupByHashKey)
-	} else {
-		needsKeys := len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
-			return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
-				(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
-		})
-		if needsKeys {
-			inputProjection = make([]*plan.Expr, len(node.ProjectList))
-			for i, expr := range node.ProjectList {
-				inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
-			}
-			var err error
-			inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node.GroupByHashKey)
-			if err != nil {
-				return nil, err
-			}
+		var err error
+		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if len(inputProjection) > len(node.ProjectList) {
@@ -6229,13 +6256,7 @@ func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, er
 
 func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	if node.PreInsertUkCtx.GetOdkuActions() != nil {
-		if len(ss) == 1 && c.canInlineODKUArbiter(ss[0]) {
-			// Keep concurrent dependency scheduling even though this single
-			// local stream needs no additional merge/connector boundary.
-			c.hasMergeOp = true
-		} else {
-			ss = []*Scope{c.newMergeScope(ss)}
-		}
+		ss = c.keyOwnerScopes(ss)
 	}
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
@@ -6272,12 +6293,11 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 		return nil, err
 	}
 	if len(keys) > 0 || !c.singleLocalMerge(ss) {
-		ss = c.mergeShuffleScopesIfNeeded(ss, false)
-		ss = []*Scope{c.newMergeScope(ss)}
+		ss = c.keyOwnerScopes(c.mergeShuffleScopesIfNeeded(ss, false))
 	}
 	for _, scope := range ss {
 		op := &updateunique.UpdateUnique{
-			RowID: int(ctx.RowId), Active: int(ctx.Active), Keys: keys, Values: values, Checks: checks,
+			RowID: int(ctx.RowId), Active: int(ctx.Active), KeepLast: ctx.KeepLast, MatchStart: int(ctx.MatchStart), Keys: keys, Values: values, Checks: checks,
 			RejectZeroTemporal: rejectZeroTemporal,
 			SpillConfig: materialized.SpillConfig{
 				FileFactory: func(ctx context.Context, name string) (*os.File, error) {
@@ -6297,7 +6317,17 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	return c.compileProjection(node, ss), nil
 }
 
-func (c *Compile) canInlineODKUArbiter(s *Scope) bool {
+// Ordered key arbitration needs one coordinator stream. Reuse it when
+// already present, keeping its input dependencies scheduled concurrently.
+func (c *Compile) keyOwnerScopes(ss []*Scope) []*Scope {
+	if len(ss) == 1 && c.canInlineKeyOwner(ss[0]) {
+		c.hasMergeOp = true
+		return ss
+	}
+	return []*Scope{c.newMergeScope(ss)}
+}
+
+func (c *Compile) canInlineKeyOwner(s *Scope) bool {
 	return s != nil && s.RootOp != nil && s.Proc != nil && s.Proc.Base != nil &&
 		c.proc != nil && c.proc.Base != nil && s.Proc.Base == c.proc.Base &&
 		s.NodeInfo.Addr != "" && c.addr != "" && sameExecutionAddr(s.NodeInfo.Addr, c.addr) &&

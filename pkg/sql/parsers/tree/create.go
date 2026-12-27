@@ -976,19 +976,35 @@ type CreateTable struct {
 	// indexes that must retain pre-bytes_v1 legacy representation during
 	// physical CLONE / snapshot restore and in-place partition operations.
 	InheritedLegacyBinaryPrefixIndexes map[string]bool
+	// InheritedRawUniqueIndexes identifies surviving raw keys during ALTER COPY.
+	InheritedRawUniqueIndexes map[string]bool
 }
 
-// InheritedTableDefault carries the persisted ENUM/SET defaults during replay.
+// InheritedTableDefault carries table metadata lost when replaying CREATE SQL.
 type InheritedTableDefault struct {
+	// CREATE folds identifiers. COPY, LIKE, CLONE and partition creation
+	// must use the same spelling for every member of a renamed index.
+	IndexNames             map[string]string
+	LegacyTextColumns      map[string]bool // ALTER COPY only
 	DefaultCharset         uint32
 	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
 }
 
 func NewInheritedTableDefault(table *planpb.TableDef) *InheritedTableDefault {
-	return &InheritedTableDefault{
+	inherited := &InheritedTableDefault{
 		DefaultCharset:         table.DefaultCharset,
 		EnumUnsupportedDefault: table.EnumUnsupportedDefault,
 	}
+	for _, idx := range table.Indexes {
+		key := sqlcompat.ToLower(idx.IndexName)
+		if key != idx.IndexName {
+			if inherited.IndexNames == nil {
+				inherited.IndexNames = make(map[string]string)
+			}
+			inherited.IndexNames[key] = idx.IndexName
+		}
+	}
+	return inherited
 }
 
 // InheritedSchemaExpr retains the source order used by its bound column references.
@@ -5273,6 +5289,7 @@ func (node *UserMiscOptionPasswordLockTimeUnbounded) Free() {
 
 type UserMiscOptionAccountLock struct {
 	userMiscOptionImpl
+	AccountKeyword bool
 }
 
 func NewUserMiscOptionAccountLock() *UserMiscOptionAccountLock {
@@ -5281,6 +5298,9 @@ func NewUserMiscOptionAccountLock() *UserMiscOptionAccountLock {
 }
 
 func (node *UserMiscOptionAccountLock) Format(ctx *FmtCtx) {
+	if node.AccountKeyword {
+		ctx.WriteString("account ")
+	}
 	ctx.WriteString("lock")
 }
 
@@ -5296,9 +5316,13 @@ func (node *UserMiscOptionAccountLock) Free() {
 
 type UserMiscOptionAccountUnlock struct {
 	userMiscOptionImpl
+	AccountKeyword bool
 }
 
 func (node *UserMiscOptionAccountUnlock) Format(ctx *FmtCtx) {
+	if node.AccountKeyword {
+		ctx.WriteString("account ")
+	}
 	ctx.WriteString("unlock")
 }
 

@@ -873,7 +873,9 @@ const (
 	UCA0900_AI_CI_LIKE    = 668
 	JSON_SEARCH           = 669
 	MO_DATABASE_COLLATION = 670
-	FUNCTION_END_NUMBER   = 671
+	// Planner-only scale calculation for mixed-scale decimal division.
+	DECIMAL_DIV_SCALE   = 671
+	FUNCTION_END_NUMBER = 672
 )
 
 // functionIdRegister is what function we have registered already.

@@ -126,11 +126,11 @@ func TestCollateExprRoundTripAndAccept(t *testing.T) {
 	}
 
 	t.Run("visitor accept", func(t *testing.T) {
-		stmt, err := ParseOne(t.Context(), "SELECT c COLLATE utf8mb4_0900_ai_ci FROM t", 1)
+		stmt, err := ParseOne(t.Context(), "SELECT c COLLATE utf8mb3_unicode_ci FROM t", 1)
 		require.NoError(t, err)
 		defer stmt.Free()
 		expr := firstSelectExpr(t, stmt)
-		require.Contains(t, strings.ToLower(tree.String(expr, dialect.MYSQL)), "collate utf8mb4_0900_ai_ci")
+		require.Contains(t, strings.ToLower(tree.String(expr, dialect.MYSQL)), "collate utf8mb3_unicode_ci")
 
 		full := &collateTestVisitor{}
 		_, ok := expr.Accept(full)

@@ -828,7 +828,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 			// }
 			// }
 		} else {
-			defExpr, err := getDefaultExpr(builder.GetContext(), col)
+			defExpr, err := assignmentDefault(builder.GetContext(), col, builder.isInsertIgnore)
 			if err != nil {
 				return false, nil, nil, err
 			}
@@ -1902,7 +1902,7 @@ func buildValueScan(
 		colTyp := makeTypeByPlan2Type(col.Typ)
 		var defExpr *Expr
 		if isAllDefault {
-			defExpr, err := getDefaultExpr(builder.GetContext(), col)
+			defExpr, err := assignmentDefault(builder.GetContext(), col, builder.isInsertIgnore)
 			if err != nil {
 				return err
 			}
@@ -1944,7 +1944,7 @@ func buildValueScan(
 				}
 
 				if _, ok := r[i].(*tree.DefaultVal); ok {
-					defExpr, err = getDefaultExpr(builder.GetContext(), col)
+					defExpr, err = assignmentDefault(builder.GetContext(), col, builder.isInsertIgnore)
 					if err != nil {
 						return err
 					}

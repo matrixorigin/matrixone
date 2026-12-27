@@ -129,32 +129,40 @@ func (b *baseBinder) bindEnumVariableTypes(args []*Expr) error {
 					}
 				}
 			}
-			if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 {
+			if hasExplicitCollation(expr) {
 				return false, nil
 			}
 			if valueChanged && fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() && len(valueIndexes) != 0 {
-				if isRegexpMatchTypeValueFunc(fnName, len(fn.Args)) &&
-					expr.Typ.CollationCoercibilitySet &&
-					isUCAPlannerCollation(expr.Typ.EnumEncoding) {
+				isLogicalUCA := expr.Typ.CollationCoercibilitySet &&
+					(isUCAPlannerCollation(expr.Typ.EnumEncoding) || b.ctx.unicodeCIResult(expr))
+				if isRegexpMatchTypeValueFunc(fnName, len(fn.Args)) && isLogicalUCA {
 					// Preserve the logical UCA result domain across enclosing
 					// rebinds instead of re-deriving from physically lowered
 					// CharsetUTF8(3) runtime matcher arguments.
+					curID := expr.Typ.EnumEncoding
+					if curID == types.EnumCollationGeneralCI && b.ctx.unicodeCIResult(expr) {
+						curID = unicodeCILiteralCollation
+					}
 					var acc stringCollationAccumulator
-					acc.add(stringCollation{identity: expr.Typ.EnumEncoding, rank: expr.Typ.CollationCoercibility})
+					acc.add(stringCollation{identity: curID, rank: expr.Typ.CollationCoercibility})
 					for _, arg := range changedValueArgs {
-						if cand, ok := expressionStringCollation(arg); ok {
+						if cand, ok := expressionStringCollationForComparison(arg, b.ctx, 0); ok {
 							acc.add(cand)
 						}
 					}
-					acc.result().apply(&expr.Typ)
+					b.ctx.applyTextCollation(expr, acc.result())
 				} else {
-					result := Type{Id: expr.Typ.Id}
-					if err := stringResultCollation(b.GetContext(), fnName, fn.Args, &result); err != nil {
+					domain, ok, err := b.ctx.stringResultCollation(b.GetContext(), fnName, fn.Args, types.T(expr.Typ.Id))
+					if err != nil {
 						return false, err
 					}
-					expr.Typ.EnumEncoding = result.EnumEncoding
-					expr.Typ.CollationCoercibility = result.CollationCoercibility
-					expr.Typ.CollationCoercibilitySet = result.CollationCoercibilitySet
+					if ok {
+						b.ctx.applyTextCollation(expr, domain)
+					} else {
+						expr.Typ.EnumEncoding = 0
+						expr.Typ.CollationCoercibility = 0
+						expr.Typ.CollationCoercibilitySet = false
+					}
 				}
 			}
 			if fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() {
@@ -994,16 +1002,20 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 			}
 			return
 		}
-		// Parameters and variables retain their runtime source kind. They are
-		// resolved by the execution contract rather than guessed at binding.
-		if expr.GetP() != nil || (expr.GetV() != nil && !expr.GetV().ValueKindBound) {
+		// An untyped parameter has no collation until execution. An
+		// explicit COLLATE is known even before a value is supplied.
+		if (expr.GetP() != nil && !hasExplicitCollation(expr)) || (expr.GetV() != nil && !expr.GetV().ValueKindBound) {
 			return
 		}
 		var candidate stringCollation
 		var ok bool
 		if expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0 &&
 			(types.T(expr.Typ.Id).IsMySQLString() || isNullLiteralExpr(expr)) {
-			candidate, ok = stringCollation{identity: expr.Typ.EnumEncoding, rank: 0}, true
+			id := expr.Typ.EnumEncoding
+			if id == types.EnumCollationGeneralCI && bindCtx.unicodeCIResult(expr) {
+				id = unicodeCILiteralCollation
+			}
+			candidate, ok = stringCollation{identity: id, rank: 0}, true
 		} else {
 			var source *plan.Type
 			if isEnumPlanType(&expr.Typ) {
@@ -1040,6 +1052,9 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 
 func expressionStringCollationForComparison(expr *Expr, bindCtx *BindContext, connection uint32) (stringCollation, bool) {
 	candidate, ok := expressionStringCollation(expr)
+	if ok && candidate.identity == types.EnumCollationGeneralCI && bindCtx.unicodeCIResult(expr) {
+		candidate.identity = unicodeCILiteralCollation
+	}
 	if !ok || connection == 0 || candidate.identity != types.EnumCollationLegacy {
 		return candidate, ok
 	}
@@ -1062,15 +1077,11 @@ func expressionStringCollationForComparison(expr *Expr, bindCtx *BindContext, co
 			candidate.identity = connection
 			return candidate, true
 		}
-		indexes := stringResultValueIndexes(name, len(fn.Args))
-		var acc stringCollationAccumulator
-		for _, index := range indexes {
-			if value, exists := expressionStringCollationForComparison(fn.Args[index], bindCtx, connection); exists {
-				acc.add(value)
-			}
-		}
-		if acc.hasAny {
-			return acc.result(), true
+		merged, found := inheritedStringCollation(name, fn.Args, func(arg *Expr) (stringCollation, bool) {
+			return expressionStringCollationForComparison(arg, bindCtx, connection)
+		})
+		if found {
+			return merged, true
 		}
 		if stringResultUsesConnectionCollation(name) {
 			candidate.identity = connection
@@ -1412,7 +1423,8 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 			continue
 		}
 		selected, found := stringComparisonCollation(args, bindCtx)
-		if !found || selected.hasConflict() || isUCAPlannerCollation(selected.identity) ||
+		if !found || selected.hasConflict() ||
+			selected.identity == uca0900AICollation || selected.identity == uca0900ASCSCollation ||
 			(!isParameter && (binary || selected.identity != types.EnumCollationGeneralCI)) {
 			continue
 		}
@@ -1465,9 +1477,13 @@ func explicitCollationName(id uint32) string {
 	}
 }
 
+func hasExplicitCollation(expr *Expr) bool {
+	return expr != nil && expr.Typ.CollationCoercibilitySet && expr.Typ.CollationCoercibility == 0
+}
+
 // An explicit derivation cannot lose a tie to another explicit collation.
 // Check before rewriting either operand into an ordinal or a weight string.
-func checkExplicitCollations(ctx context.Context, name string, args []*Expr) error {
+func checkExplicitCollations(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) error {
 	var first uint32
 	var visit func(*Expr) error
 	visit = func(arg *Expr) error {
@@ -1477,12 +1493,16 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 					return err
 				}
 			}
-		} else if arg != nil && arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0 {
-			if first != 0 && first != arg.Typ.EnumEncoding {
-				return moerr.NewIllegalMixOfCollations(ctx, explicitCollationName(first), "EXPLICIT",
-					explicitCollationName(arg.Typ.EnumEncoding), "EXPLICIT", name)
+		} else if hasExplicitCollation(arg) {
+			id := arg.Typ.EnumEncoding
+			if bindCtx.unicodeCIResult(arg) {
+				id = unicodeCILiteralCollation
 			}
-			first = arg.Typ.EnumEncoding
+			if first != 0 && first != id {
+				return moerr.NewIllegalMixOfCollations(ctx, explicitCollationName(first), "EXPLICIT",
+					explicitCollationName(id), "EXPLICIT", name)
+			}
+			first = id
 		}
 		return nil
 	}
@@ -1494,25 +1514,29 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 	return nil
 }
 
-func hasExplicitRangeCollation(args []*Expr) bool {
-	explicit := false
+// Both BETWEEN and its negation must resolve a single collation across
+// all three operands. The column can supply it without an explicit COLLATE.
+func hasRangeCollation(args []*Expr) bool {
+	collated := false
 	for _, arg := range args {
 		if !enumTextOperand(arg) || arg.GetList() != nil {
 			return false
 		}
-		explicit = explicit ||
-			(arg.Typ.CollationCoercibilitySet && (arg.Typ.CollationCoercibility == 0 || arg.Typ.CollationCoercibility == 1)) ||
-			isUCAPlannerCollation(arg.Typ.EnumEncoding)
+		if hasExplicitCollation(arg) ||
+			(arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 1) ||
+			isCollatedTextIdentity(arg.Typ.EnumEncoding) {
+			collated = true
+		}
 	}
-	return explicit
+	return collated
 }
 
 func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) (string, []*Expr, error) {
 	const name = "between"
-	if len(args) != 3 || !hasExplicitRangeCollation(args) {
+	if len(args) != 3 || !hasRangeCollation(args) {
 		return "between", args, nil
 	}
-	if err := checkExplicitCollations(ctx, name, args); err != nil {
+	if err := checkExplicitCollations(ctx, name, args, bindCtx); err != nil {
 		return "", nil, err
 	}
 	selected, found := enumComparisonCollation(args, bindCtx)
@@ -1561,13 +1585,13 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like", "reg_match", "not_reg_match", "regexp_like":
 		// ESCAPE and REGEXP_LIKE flags are not comparison operands.
 		if len(args) >= 2 {
-			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
+			if err := checkExplicitCollations(ctx, name, args[:2], bindCtx); err != nil {
 				return nil, err
 			}
 		}
 	default:
 		if isRegexpMatchTypeValueFunc(name, len(args)) {
-			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
+			if err := checkExplicitCollations(ctx, name, args[:2], bindCtx); err != nil {
 				return nil, err
 			}
 		}
@@ -1629,8 +1653,10 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		// neither string explicitly selects a collation.
 		operands := args[:2]
 		explicitOrUCA := func(e *Expr) bool {
-			return (e.Typ.CollationCoercibilitySet && (e.Typ.CollationCoercibility == 0 || e.Typ.CollationCoercibility == 1)) ||
-				isUCAPlannerCollation(e.Typ.EnumEncoding)
+			return hasExplicitCollation(e) ||
+				(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1) ||
+				isUCAPlannerCollation(e.Typ.EnumEncoding) ||
+				bindCtx.unicodeCIResult(e)
 		}
 		if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) {
 			selected, found := enumComparisonCollation(operands, bindCtx)
@@ -1666,7 +1692,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		// COLLATE on the escape character must not choose the comparison
 		// collation. Keep the existing byte semantics of ESCAPE BINARY.
 		operands := args
-		if len(args) == 3 && args[2].Typ.CollationCoercibilitySet && args[2].Typ.CollationCoercibility == 0 {
+		if len(args) == 3 && hasExplicitCollation(args[2]) {
 			operands = args[:2]
 		}
 		var cmpOperands []*Expr
@@ -1740,8 +1766,10 @@ func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stri
 func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
 	operands := args[:2]
 	explicitOrUCA := func(e *Expr) bool {
-		return (e.Typ.CollationCoercibilitySet && (e.Typ.CollationCoercibility == 0 || e.Typ.CollationCoercibility == 1)) ||
-			isUCAPlannerCollation(e.Typ.EnumEncoding)
+		return hasExplicitCollation(e) ||
+			(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1) ||
+			isUCAPlannerCollation(e.Typ.EnumEncoding) ||
+			bindCtx.unicodeCIResult(e)
 	}
 	if explicitOrUCA(operands[0]) || explicitOrUCA(operands[1]) {
 		selected, found := enumComparisonCollation(operands, bindCtx)
@@ -1757,8 +1785,8 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 			case operands[0].Typ.EnumEncoding == uca0900ASCSCollation &&
 				!(operands[1].Typ.CollationCoercibilitySet && operands[1].Typ.CollationCoercibility == 0):
 				selected.identity = types.EnumCollationUTF8Bin
-			case (operands[0].Typ.EnumEncoding == uca0900AICollation || operands[0].Typ.EnumEncoding == unicodeCILiteralCollation) &&
-				!(operands[1].Typ.CollationCoercibilitySet && operands[1].Typ.CollationCoercibility == 0):
+			case (operands[0].Typ.EnumEncoding == uca0900AICollation || operands[0].Typ.EnumEncoding == unicodeCILiteralCollation || bindCtx.unicodeCIResult(operands[0])) &&
+				!hasExplicitCollation(operands[1]):
 				selected.identity = types.EnumCollationGeneralCI
 			}
 		}
@@ -1895,6 +1923,7 @@ func bindUsingEqExpr(bc *BindContext, leftEq, rightEq *Expr) (*Expr, error) {
 	eqArgs := []*Expr{leftEq, rightEq}
 	hasUCAOrConflict := func(e *Expr) bool {
 		return e != nil && (isUCAPlannerCollation(e.Typ.EnumEncoding) ||
+			bc.unicodeCIResult(e) ||
 			(e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 1))
 	}
 	if hasUCAOrConflict(leftEq) || hasUCAOrConflict(rightEq) {

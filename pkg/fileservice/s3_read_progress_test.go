@@ -18,7 +18,11 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -45,7 +49,279 @@ func (s *progressStorage) Read(ctx context.Context, _ string, start, end *int64)
 
 func progressFS(s *progressStorage) (*S3FS, *objectStorageSemaphore) {
 	sem := newObjectStorageSemaphore(s, 2)
-	return &S3FS{name: "s3", rawStorage: &QCloudSDK{}, storage: sem, ioMerger: NewIOMerger()}, sem
+	return &S3FS{name: "s3", rawStorage: &QCloudSDK{}, storage: sem, storageSlots: sem, ioMerger: NewIOMerger()}, sem
+}
+
+func TestS3FSReadMoreStreamsThanPermits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(), Concurrency: 2,
+	}, DisabledCacheConfig, nil, false, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.NoError(t, fs.Write(ctx, IOVector{
+		FilePath: "obj", Entries: []IOEntry{{Size: 6, Data: []byte("abcdef")}},
+	}))
+
+	// The caller cannot close a reader until the whole vector returns.
+	var a, b, c io.ReadCloser
+	v := IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 2, ReadCloserForRead: &a},
+		{Offset: 2, Size: 2, ReadCloserForRead: &b, ToCacheData: CacheOriginalData},
+		{Offset: 4, Size: 2, ReadCloserForRead: &c},
+	}}
+	if err := fs.Read(ctx, &v); err != nil {
+		v.ReleaseReadResultOnError()
+		t.Fatal(err)
+	}
+	defer v.Release()
+	require.Nil(t, v.Entries[1].CachedData)
+	for _, i := range []int{2, 1, 0} {
+		r := *v.Entries[i].ReadCloserForRead
+		require.NotNil(t, r)
+		data, err := io.ReadAll(r)
+		require.NoError(t, r.Close())
+		require.NoError(t, err)
+		require.Equal(t, "abcdef"[2*i:2*i+2], string(data))
+	}
+	require.Equal(t, "cd", string(v.Entries[1].CachedData.Bytes()))
+	require.Zero(t, fs.sparseReads.pool.active.Load())
+}
+
+// HTTP/1.1 cannot reuse the first GET's connection until its response body
+// has been consumed or closed. The caller only gets its readers after Read.
+func TestS3FSReadMoreStreamsThanConnections(t *testing.T) {
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("abcdef"))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
+		Concurrency: 2, MaxConnsPerHost: 1,
+	}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+
+	var first, last io.ReadCloser
+	v := IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 2, ReadCloserForRead: &first, ToCacheData: CacheOriginalData},
+		{Offset: 2, Size: 2},
+		{Offset: 4, Size: 2, ReadCloserForRead: &last},
+	}}
+	if err := fs.Read(ctx, &v); err != nil {
+		v.ReleaseReadResultOnError()
+		t.Fatal(err)
+	}
+	defer v.Release()
+	require.EqualValues(t, 3, gets.Load())
+	require.EqualValues(t, 1, fs.sparseReads.pool.active.Load(), "last stream stays live")
+	require.Nil(t, v.Entries[0].CachedData)
+	require.Equal(t, "cd", string(v.Entries[1].Data))
+	for _, i := range []int{2, 0} {
+		r := *v.Entries[i].ReadCloserForRead
+		require.NotNil(t, r)
+		data, err := io.ReadAll(r)
+		require.NoError(t, r.Close())
+		require.NoError(t, err)
+		require.Equal(t, "abcdef"[2*i:2*i+2], string(data))
+	}
+	require.Equal(t, "ab", string(v.Entries[0].CachedData.Bytes()))
+	require.Zero(t, fs.sparseReads.pool.active.Load())
+}
+
+// The last GET is a stream even though the final entry is buffered. The
+// first GET already covers that entry. A replay would require scratch space.
+func TestS3FSLastGETRemainsLive(t *testing.T) {
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("abcdef"))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
+		Concurrency: 1, MaxConnsPerHost: 1,
+	}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	t.Setenv("TMPDIR", t.TempDir()+"/missing")
+	var stream io.ReadCloser
+	v := IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 2},
+		{Offset: 4, Size: -1, ReadCloserForRead: &stream},
+		{Offset: 2, Size: 2},
+	}}
+	if err := fs.Read(ctx, &v); err != nil {
+		v.ReleaseReadResultOnError()
+		t.Fatal(err)
+	}
+	defer v.Release()
+	defer stream.Close()
+	require.EqualValues(t, 2, gets.Load())
+	require.Len(t, fs.storageSlots.semaphore, 1)
+	require.Equal(t, "ab", string(v.Entries[0].Data))
+	require.Equal(t, "cd", string(v.Entries[2].Data))
+	body, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, "ef", string(body))
+}
+
+// Use the actual SDK transport with a small limit. A peer can hold a
+// connection without acquiring a storage permit, as signed HTTP reads do.
+func TestS3FSSharedStreamPressure(t *testing.T) {
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("abcdef"))
+	})
+	srv, other := httptest.NewServer(serve), httptest.NewServer(serve)
+	defer srv.Close()
+	defer other.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
+		Concurrency: 3, MaxConnsPerHost: 2,
+	}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	client := fs.rawStorage.(*AwsSDKv2).client.Options().HTTPClient
+	hold := func(endpoint string) io.ReadCloser {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		return resp.Body
+	}
+	check := func(wantLive int) {
+		t.Helper()
+		var a, b io.ReadCloser
+		v := IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+			{Size: 1, ReadCloserForRead: &a},
+			{Offset: 1, Size: 1, ReadCloserForRead: &b},
+		}}
+		if err := fs.Read(ctx, &v); err != nil {
+			v.ReleaseReadResultOnError()
+			t.Fatal(err)
+		}
+		defer v.Release()
+		defer a.Close()
+		defer b.Close()
+		require.Len(t, fs.storageSlots.semaphore, wantLive)
+		for i, r := range []io.Reader{b, a} {
+			data, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, []string{"b", "a"}[i], string(data))
+		}
+	}
+	foreign := hold(other.URL)
+	defer foreign.Close()
+	check(2) // An unrelated origin has its own connection limit.
+	peer := hold(srv.URL)
+	defer peer.Close()
+	check(1) // One connection left on this origin.
+	_, err = io.Copy(io.Discard, peer)
+	require.NoError(t, err)
+	check(2) // EOF returns the connection before Close.
+	require.NoError(t, peer.Close())
+	next := hold(srv.URL)
+	defer next.Close()
+	check(1) // Closing an already drained body did not release twice.
+	require.NoError(t, next.Close())
+	check(2) // Early Close also returns capacity.
+}
+
+func TestS3FSStreamPressurePreservesSourceErrors(t *testing.T) {
+	s := &progressStorage{open: func(_ context.Context, offset int64) io.Reader {
+		if offset == 0 {
+			return strings.NewReader("a")
+		}
+		return io.MultiReader(strings.NewReader("b"), iotest.ErrReader(io.ErrClosedPipe))
+	}}
+	fs, sem := progressFS(s)
+	var first, second io.ReadCloser
+	v := IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+		{Size: 1, ReadCloserForRead: &first},
+		{Offset: 1, Size: -1, ReadCloserForRead: &second},
+		{Offset: 2, Size: 1},
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.ErrorIs(t, fs.Read(ctx, &v), io.ErrClosedPipe)
+	require.NotNil(t, first)
+	require.Nil(t, second)
+	require.EqualValues(t, 2, s.opens.Load())
+	v.ReleaseReadResultOnError()
+	require.Equal(t, s.opens.Load(), s.closes.Load())
+	require.Empty(t, sem.semaphore)
+}
+
+func TestS3StreamReplaysShareFile(t *testing.T) {
+	ctx := t.Context()
+	var replays s3StreamReplays
+	save := func(value string, size int64) io.ReadCloser {
+		t.Helper()
+		src := io.NopCloser(strings.NewReader(value))
+		replay, err := replays.save(ctx, src, size)
+		require.NoError(t, err)
+		return replay
+	}
+	a := save("first", -1)
+	file := replays.file
+	b := save("second", rangeReadSmall+1)
+	require.Same(t, file, replays.file)
+
+	// A subsequent partial write must not become part of the prior section.
+	bad := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrClosedPipe))
+	r, err := replays.save(ctx, io.NopCloser(bad), -1)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Nil(t, r)
+	replays.close()
+	require.EqualValues(t, 2, file.refs.Load())
+
+	var wg sync.WaitGroup
+	for reader, want := range map[io.ReadCloser]string{a: "first", b: "second"} {
+		wg.Go(func() {
+			data, err := io.ReadAll(reader)
+			if err != nil || string(data) != want {
+				t.Errorf("read %q, want %q, err %v", data, want, err)
+			}
+			if err := reader.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	require.Zero(t, file.refs.Load())
+	_, err = file.Stat()
+	require.ErrorIs(t, err, os.ErrClosed)
+}
+
+func TestS3StreamReplaySmallRange(t *testing.T) {
+	var replays s3StreamReplays
+	payload := bytes.Repeat([]byte("a"), rangeReadSmall)
+	reader, err := replays.save(t.Context(), io.NopCloser(bytes.NewReader(payload)), rangeReadSmall)
+	require.NoError(t, err)
+	require.Nil(t, replays.file)
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, payload, data)
+	require.NoError(t, reader.Close())
+
+	// Preserve an error returned with the last byte of a bounded source.
+	bad := readerFunc(func(p []byte) (int, error) { return copy(p, "abc"), io.ErrClosedPipe })
+	reader, err = replays.save(t.Context(), io.NopCloser(bad), 3)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Nil(t, reader)
 }
 
 func stalledBody(ctx context.Context) io.Reader {
