@@ -19,6 +19,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/spoolcleanup"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -174,34 +175,12 @@ func (connector *Connector) Reset(proc *process.Process, pipelineFailed bool, er
 	// dropped with the rest of the pipeline's output.
 	connector.ctr.freePending()
 	terminalSignal := process.BuildCleanupSignal(pipelineFailed, err)
-	terminalErr := terminalSignal.TerminalErr()
 	effective, published := connector.publishTerminalWithLog(proc, terminalSignal)
-	if published && effective.EventType != process.EventEnd {
-		terminalErr = effective.TerminalErr()
-	}
-
 	if connector.ctr.sp != nil {
-		sp := connector.ctr.sp
-
-		if terminalSignal.EventType == process.EventEnd && published && effective.EventType == process.EventEnd {
-			connector.cleanupSpool = sp
-		} else if connector.PreserveQueuedPrefixOnError &&
-			terminalSignal.EventType == process.EventError &&
-			published &&
-			(proc == nil || proc.GetQueryContextError() == nil) {
-			connector.cleanupSpool = sp
-		} else {
-			abortErr := terminalErr
-			if !published && abortErr == nil {
-				abortErr = process.ResolvePipelineSpoolAbortError(connector.Reg)
-			}
-			sp.Abort(abortErr)
-			if connector.allocationAccount != nil {
-				connector.cleanupSpool = sp
-			} else {
-				connector.cleanupSpool = nil
-			}
-		}
+		var delivery spoolcleanup.Delivery
+		delivery.Record(effective, published)
+		connector.cleanupSpool = connector.spoolPolicy().Finish(
+			connector.ctr.sp, proc, terminalSignal, delivery, connector.Reg)
 		connector.ctr.sp = nil
 	}
 }
@@ -232,22 +211,18 @@ func (connector *Connector) publishTerminalWithLog(proc *process.Process, signal
 	return process.PipelineSignal{}, false
 }
 
-// Release the cache as soon as the sender is done. A recursive sender can
-// still have pending slots behind a terminal signal. Retain the same spool
-// until every receiver has joined, just as for allocation-account draining.
-func (connector *Connector) CleanupDeferredSpool() {
-	if connector.cleanupSpool == nil {
-		return
+func (connector *Connector) spoolPolicy() spoolcleanup.Policy {
+	return spoolcleanup.Policy{
+		PreservePrefix: connector.PreserveQueuedPrefixOnError,
+		Accounted:      connector.allocationAccount != nil,
 	}
-	connector.cleanupSpool.ReleaseCache()
-	if connector.allocationAccount != nil || connector.PreserveQueuedPrefixOnError {
-		return
-	}
-	connector.cleanupSpool = nil
 }
 
-// FinalizeDeferredSpool releases any retained spool batches after all
-// pipeline goroutines have quiesced.
+func (connector *Connector) CleanupDeferredSpool() {
+	connector.cleanupSpool = connector.spoolPolicy().ReleaseCache(connector.cleanupSpool)
+}
+
+// FinalizeDeferredSpool runs only after all consumers have quiesced.
 func (connector *Connector) FinalizeDeferredSpool() {
 	if connector.cleanupSpool != nil {
 		connector.cleanupSpool.FinalizeAfterConsumersQuiesced()
