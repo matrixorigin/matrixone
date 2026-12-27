@@ -3048,3 +3048,88 @@ func TestEnumBoolCastContractBoundaries(t *testing.T) {
 	require.Error(t, err,
 		"the binding seam stays mode-free: a raw ENUM operand still rejects AND even in MySQL mode; the rewiring belongs to the binder-side recovery")
 }
+
+func TestConditionalTemporalTextBranchResolution(t *testing.T) {
+	boolType := types.T_bool.ToType()
+	textType := types.New(types.T_varchar, 3, 0)
+	for _, mode := range []struct {
+		name  string
+		mysql bool
+	}{{"mysql", true}, {"native", false}} {
+		for _, name := range []string{"if", "case"} {
+			for _, temporal := range []types.Type{
+				types.T_date.ToType(), types.New(types.T_datetime, 6, 6),
+				types.New(types.T_timestamp, 6, 6), types.New(types.T_time, 6, 6),
+			} {
+				t.Run(mode.name+"/"+name+"/"+temporal.Oid.String(), func(t *testing.T) {
+					ctx := WithMySQLConditionalBooleanContracts(t.Context(), mode.mysql)
+					for _, branches := range [][2]types.Type{{temporal, textType}, {textType, temporal}} {
+						resolved, err := GetFunctionByName(ctx, name, []types.Type{boolType, branches[0], branches[1]})
+						require.NoError(t, err)
+						require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
+					}
+					temporalOnly, err := GetFunctionByName(ctx, name, []types.Type{boolType, temporal, temporal})
+					require.NoError(t, err)
+					require.Equal(t, temporal.Oid, temporalOnly.GetReturnType().Oid)
+					require.Equal(t, temporal.Scale, temporalOnly.GetReturnType().Scale)
+				})
+			}
+		}
+	}
+}
+
+func TestConditionalTemporalTextBoundaries(t *testing.T) {
+	b, d := types.T_bool.ToType(), types.T_date.ToType()
+	txt := types.NewWithCharset(types.T_text, types.MaxMediumTextLen, 0, types.CharsetUTF8MB4UnicodeCI)
+	for _, tc := range []struct {
+		name   string
+		fn     string
+		inputs []types.Type
+		want   types.T
+	}{
+		{"empty literal", "case", []types.Type{b, types.New(types.T_char, 0, 0), d}, types.T_varchar},
+		{"wide text", "if", []types.Type{b, txt, types.T_time.ToType()}, types.T_text},
+		{"untyped null", "case", []types.Type{b, d, b, types.T_any.ToType(), txt}, types.T_text},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved, err := GetFunctionByName(t.Context(), tc.fn, tc.inputs)
+			require.NoError(t, err)
+			result := resolved.GetReturnType()
+			require.Equal(t, tc.want, result.Oid)
+			casts, ok := resolved.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			require.Len(t, casts, len(tc.inputs))
+			if tc.want == types.T_text {
+				require.Equal(t, txt.Charset, result.Charset)
+				require.Equal(t, txt.CollationVersion, result.CollationVersion)
+				require.Equal(t, txt.Width, result.Width)
+			}
+			for i, typ := range tc.inputs {
+				if typ.Oid != types.T_bool {
+					require.Equal(t, result, casts[i])
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		input types.Type
+		width int32
+	}{
+		{types.New(types.T_text, types.MaxTinyTextLen, 0), types.MaxTinyTextLen},
+		{types.New(types.T_text, types.MaxLongTextLen, 0), types.MaxLongTextLen},
+		{types.T_text.ToType(), types.MaxLongTextLen},
+		{types.New(types.T_varchar, types.MaxVarcharLen+1, 0), types.MaxMediumTextLen},
+		{types.New(types.T_varchar, -1, 0), types.MaxLongTextLen},
+	} {
+		result, ok := mixedConditionalStringType([]types.Type{d, tc.input})
+		require.True(t, ok)
+		require.Equal(t, types.T_text, result.Oid)
+		require.Equal(t, tc.width, result.Width)
+	}
+
+	// A binary literal can have a VARCHAR-shaped container.
+	raw := types.NewWithCharset(types.T_varchar, 3, 0, types.CharsetBinary)
+	_, ok := mixedConditionalStringType([]types.Type{d, raw})
+	require.False(t, ok)
+}
