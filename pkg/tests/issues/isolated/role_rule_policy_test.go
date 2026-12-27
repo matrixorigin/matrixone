@@ -190,28 +190,33 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 
 	sourceID := connectionID(reader)
 	destinationID := connectionID(migrationTarget)
-	// The client can read the last row before the frontend clears its
-	// in-flight flag. Retry only that export refusal on the pinned reader.
-	// A persistent prepared-state error must still fail either assertion.
-	exportReader := func() (*query.Response, error) {
-		exportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Either CN can still be finishing a request after the client reads
+	// its last row. Retry only the prepared-state refusal on the same
+	// connection. A persistent refusal must reach the caller's assertion.
+	sendMigration := func(address string, newRequest func() *query.Request) (*query.Response, error) {
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		for {
+			resp, err := rpc.SendMessage(callCtx, address, newRequest())
+			if !moerr.IsMoErrCode(err, moerr.OkExpectedMigrationPreparedState) {
+				return resp, err
+			}
+			select {
+			case <-callCtx.Done():
+				return nil, err
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	exportReader := func() (*query.Response, error) {
+		return sendMigration(sourceAddress, func() *query.Request {
 			call := rpc.NewRequest(query.CmdMethod_MigrateConnFrom)
 			call.MigrateConnFromRequest = &query.MigrateConnFromRequest{
 				ConnID:                   sourceID,
 				UserDefinedVarsSupported: true,
 			}
-			resp, err := rpc.SendMessage(exportCtx, sourceAddress, call)
-			if !moerr.IsMoErrCode(err, moerr.OkExpectedMigrationPreparedState) {
-				return resp, err
-			}
-			select {
-			case <-exportCtx.Done():
-				return nil, err
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
+			return call
+		})
 	}
 
 	showFields := func(conn *sql.Conn, want uint64) {
@@ -247,23 +252,24 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	require.NotEmpty(t, snapshot.UserDefinedVars)
 
 	replay := func(id uint32) error {
-		call := rpc.NewRequest(query.CmdMethod_MigrateConnToSnapshot)
-		call.MigrateConnToRequest = &query.MigrateConnToRequest{
-			ConnID:          id,
-			PrepareStmts:    snapshot.PrepareStmts,
-			RoleState:       snapshot.RoleState,
-			UserDefinedVars: snapshot.UserDefinedVars,
+		resp, err := sendMigration(targetAddress, func() *query.Request {
+			call := rpc.NewRequest(query.CmdMethod_MigrateConnToSnapshot)
+			call.MigrateConnToRequest = &query.MigrateConnToRequest{
+				ConnID:          id,
+				PrepareStmts:    snapshot.PrepareStmts,
+				RoleState:       snapshot.RoleState,
+				UserDefinedVars: snapshot.UserDefinedVars,
+			}
+			return call
+		})
+		if err != nil {
+			return err
 		}
-		resp, err := rpc.SendMessage(ctx, targetAddress, call)
-		if err == nil {
-			ack := resp.GetMigrateConnToResponse()
-			require.NotNil(t, ack)
-			require.True(t, ack.Success)
-		}
-		if resp != nil {
-			rpc.Release(resp)
-		}
-		return err
+		defer rpc.Release(resp)
+		ack := resp.GetMigrateConnToResponse()
+		require.NotNil(t, ack)
+		require.True(t, ack.Success)
+		return nil
 	}
 	require.NoError(t, replay(destinationID))
 	showFields(migrationTarget, 1)
