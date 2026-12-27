@@ -120,6 +120,165 @@ select distinct name, algo, algo_params from mo_catalog.mo_indexes where table_i
 ➤ name[12,64,0]  ¦  algo[12,11,0]  ¦  algo_params[12,2048,0]  𝄀
 ix  ¦  ivfflat  ¦  {"lists":"1","op_type":"vector_l2_ops"}
 call p_drop();
+create table empty_vectors(id bigint primary key, v vecf32(4));
+set @populated_table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = 'procedure_hnsw_ddl' and relname = 'vectors');
+set @empty_table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = 'procedure_hnsw_ddl' and relname = 'empty_vectors');
+create index ix using hnsw on vectors(v) op_type 'VECTOR_L2_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on vectors(v) op_type 'Vector_L2_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on vectors(v) op_type 'VECTOR_IP_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on vectors(v) op_type 'Vector_IP_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on vectors(v) op_type 'VECTOR_COSINE_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on vectors(v) op_type 'Vector_Cosine_OPS' async;
+internal error: Invalid op_type
+select (select count(*) from mo_catalog.mo_indexes where table_id = @populated_table_id and name = 'ix') as remaining_indexes,
+(select count(*) from mo_catalog.mo_indexes where table_id = @populated_table_id and name = 'ix' and algo_table_type = 'hnsw_meta') as remaining_models,
+(select count(*) from mo_catalog.mo_iscp_log where account_id = current_account_id() and table_id = @populated_table_id and job_name = 'index_ix' and drop_at is null) as remaining_tasks;
+➤ remaining_indexes[-5,64,0]  ¦  remaining_models[-5,64,0]  ¦  remaining_tasks[-5,64,0]  𝄀
+0  ¦  0  ¦  0
+create index ix using hnsw on empty_vectors(v) op_type 'VECTOR_L2_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on empty_vectors(v) op_type 'Vector_L2_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on empty_vectors(v) op_type 'VECTOR_IP_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on empty_vectors(v) op_type 'Vector_IP_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on empty_vectors(v) op_type 'VECTOR_COSINE_OPS' async;
+internal error: Invalid op_type
+create index ix using hnsw on empty_vectors(v) op_type 'Vector_Cosine_OPS' async;
+internal error: Invalid op_type
+select (select count(*) from mo_catalog.mo_indexes where table_id = @empty_table_id and name = 'ix') as remaining_indexes,
+(select count(*) from mo_catalog.mo_indexes where table_id = @empty_table_id and name = 'ix' and algo_table_type = 'hnsw_meta') as remaining_models,
+(select count(*) from mo_catalog.mo_iscp_log where account_id = current_account_id() and table_id = @empty_table_id and job_name = 'index_ix' and drop_at is null) as remaining_tasks;
+➤ remaining_indexes[-5,64,0]  ¦  remaining_models[-5,64,0]  ¦  remaining_tasks[-5,64,0]  𝄀
+0  ¦  0  ¦  0
+create index create_mixed using hnsw on empty_vectors(v) op_type 'Vector_L2_OPS';
+internal error: Invalid op_type
+alter table empty_vectors add index ix_alter using hnsw(v) op_type 'Vector_Cosine_OPS';
+internal error: Invalid op_type
+select (select count(*) from mo_catalog.mo_indexes where table_id = @empty_table_id and name in ('create_mixed', 'ix_alter')) as remaining_indexes,
+(select count(*) from mo_catalog.mo_iscp_log where account_id = current_account_id() and table_id = @empty_table_id and drop_at is null) as remaining_tasks;
+➤ remaining_indexes[-5,64,0]  ¦  remaining_tasks[-5,64,0]  𝄀
+0  ¦  0
+create table inline_upper(id bigint primary key, v vecf32(4), key ix_inline using hnsw(v) op_type 'VECTOR_L2_OPS');
+internal error: Invalid op_type
+select (select count(*) from mo_catalog.mo_tables where reldatabase = 'procedure_hnsw_ddl' and relname = 'inline_upper') as remaining_tables,
+(select count(*) from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on t.rel_id = i.table_id where t.reldatabase = 'procedure_hnsw_ddl' and t.relname = 'inline_upper') as remaining_indexes,
+(select count(*) from mo_catalog.mo_iscp_log j join mo_catalog.mo_tables t on t.rel_id = j.table_id where j.account_id = current_account_id() and t.reldatabase = 'procedure_hnsw_ddl' and t.relname = 'inline_upper' and j.job_name = 'index_ix_inline' and j.drop_at is null) as remaining_tasks;
+➤ remaining_tables[-5,64,0]  ¦  remaining_indexes[-5,64,0]  ¦  remaining_tasks[-5,64,0]  𝄀
+0  ¦  0  ¦  0
+create table inline_mixed(id bigint primary key, v vecf32(4), key ix_inline using hnsw(v) op_type 'Vector_IP_OPS');
+internal error: Invalid op_type
+select (select count(*) from mo_catalog.mo_tables where reldatabase = 'procedure_hnsw_ddl' and relname = 'inline_mixed') as remaining_tables,
+(select count(*) from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on t.rel_id = i.table_id where t.reldatabase = 'procedure_hnsw_ddl' and t.relname = 'inline_mixed') as remaining_indexes,
+(select count(*) from mo_catalog.mo_iscp_log j join mo_catalog.mo_tables t on t.rel_id = j.table_id where j.account_id = current_account_id() and t.reldatabase = 'procedure_hnsw_ddl' and t.relname = 'inline_mixed' and j.job_name = 'index_ix_inline' and j.drop_at is null) as remaining_tasks;
+➤ remaining_tables[-5,64,0]  ¦  remaining_indexes[-5,64,0]  ¦  remaining_tasks[-5,64,0]  𝄀
+0  ¦  0  ¦  0
+create table inline_vectors(id bigint primary key, v vecf32(4), key ix_inline using hnsw(v) op_type 'vector_l2_ops');
+insert into inline_vectors values (1,'[1,0,0,0]'),(2,'[0,1,0,0]'),(3,'[-1,0,0,0]');
+set @inline_table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = 'procedure_hnsw_ddl' and relname = 'inline_vectors');
+create index ix using hnsw on vectors(v) op_type 'vector_l2_ops' async;
+create index ix using hnsw on empty_vectors(v) op_type 'vector_l2_ops' async;
+set @populated_meta = (select index_table_name from mo_catalog.mo_indexes where table_id = @populated_table_id and name = 'ix' and algo_table_type = 'hnsw_meta');
+set @empty_meta = (select index_table_name from mo_catalog.mo_indexes where table_id = @empty_table_id and name = 'ix' and algo_table_type = 'hnsw_meta');
+set @inline_meta = (select index_table_name from mo_catalog.mo_indexes where table_id = @inline_table_id and name = 'ix_inline' and algo_table_type = 'hnsw_meta');
+set @wait_models_sql = concat('select (select count(*) = 1 from `procedure_hnsw_ddl`.`', @populated_meta, '`) and (select count(*) = 0 from `procedure_hnsw_ddl`.`', @empty_meta, '`) and (select count(*) = 1 from `procedure_hnsw_ddl`.`', @inline_meta, '`) and (select count(distinct table_id) = 3 from mo_catalog.mo_iscp_log j where j.account_id = current_account_id() and j.table_id in (', @populated_table_id, ',', @empty_table_id, ',', @inline_table_id, ') and j.job_name in (''index_ix'',''index_ix_inline'') and j.drop_at is null and j.job_state = 3 and cast(json_unquote(json_extract(j.job_status,''$.ErrorCode'')) as signed) = 0 and cast(json_unquote(json_extract(j.job_status,''$.Stage'')) as signed) = 1 and cast(json_unquote(json_extract(j.job_status,''$.LSN'')) as signed) > 0) as models_ready');
+prepare wait_models from @wait_models_sql;
+execute wait_models;
+➤ models_ready[-6,8,0]  𝄀
+1
+deallocate prepare wait_models;
+show create table vectors;
+-- @regex("op_type 'vector_l2_ops'", true)
+➤ Table[12,7,0]  ¦  Create Table[12,162,0]  𝄀
+vectors  ¦  CREATE TABLE `vectors` (
+  `id` bigint NOT NULL,
+  `v` vecf32(4) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `ix` USING hnsw (`v`) op_type 'vector_l2_ops'  async
+)
+show create table empty_vectors;
+-- @regex("op_type 'vector_l2_ops'", true)
+➤ Table[12,13,0]  ¦  Create Table[12,168,0]  𝄀
+empty_vectors  ¦  CREATE TABLE `empty_vectors` (
+  `id` bigint NOT NULL,
+  `v` vecf32(4) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `ix` USING hnsw (`v`) op_type 'vector_l2_ops'  async
+)
+show create table inline_vectors;
+-- @regex("op_type 'vector_l2_ops'", true)
+➤ Table[12,14,0]  ¦  Create Table[12,170,0]  𝄀
+inline_vectors  ¦  CREATE TABLE `inline_vectors` (
+  `id` bigint NOT NULL,
+  `v` vecf32(4) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `ix_inline` USING hnsw (`v`) op_type 'vector_l2_ops'
+)
+select t.relname, i.algo, i.algo_params from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on t.rel_id = i.table_id where i.table_id in (@populated_table_id, @empty_table_id) and i.name = 'ix' and i.algo_table_type = 'hnsw_index' order by t.relname;
+➤ relname[12,5000,0]  ¦  algo[12,11,0]  ¦  algo_params[12,2048,0]  𝄀
+empty_vectors  ¦  hnsw  ¦  {"async":"true","op_type":"vector_l2_ops"}  𝄀
+vectors  ¦  hnsw  ¦  {"async":"true","op_type":"vector_l2_ops"}
+select t.relname, i.algo, i.algo_params from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on t.rel_id = i.table_id where i.table_id = @inline_table_id and i.name = 'ix_inline' and i.algo_table_type = 'hnsw_index';
+➤ relname[12,5000,0]  ¦  algo[12,11,0]  ¦  algo_params[12,2048,0]  𝄀
+inline_vectors  ¦  hnsw  ¦  {"op_type":"vector_l2_ops"}
+show index status from vectors;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix  ¦  vectors  ¦  running  ¦  null  ¦  0  ¦  0  ¦  2026-12-27 10:21:50
+show index status from empty_vectors;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix  ¦  empty_vectors  ¦  running  ¦  null  ¦  0  ¦  0  ¦  2026-12-27 10:21:50
+show index status from inline_vectors;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix_inline  ¦  inline_vectors  ¦  running  ¦  null  ¦  0  ¦  0  ¦  2026-12-27 10:21:50
+alter table vectors alter reindex ix hnsw force_sync;
+alter table empty_vectors alter reindex ix hnsw force_sync;
+alter table inline_vectors alter reindex ix_inline hnsw force_sync;
+show index status from vectors;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix  ¦  vectors  ¦  running  ¦  null  ¦  0  ¦  0  ¦  2026-12-27 10:21:58
+select id from inline_vectors order by l2_distance(v, '[1,0,0,0]'), id limit 3;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+explain select id, l2_distance(v, '[1,0,0,0]') as d from vectors order by d limit 2;
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (vectors.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on procedure_hnsw_ddl.vectors  𝄀
+                    Filter Cond: (vectors.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: vectors.id  𝄀
+              ->  Vector Index Scan on ix [l2_distance]  𝄀
+                    Vector Index: ix, Metric: l2_distance, Candidate Limit: 2
+explain select id, l2_distance(v, '[1,0,0,0]') as d from inline_vectors order by d limit 3;
+-- @regex("Vector Index Scan on ix_inline", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (inline_vectors.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on procedure_hnsw_ddl.inline_vectors  𝄀
+                    Filter Cond: (inline_vectors.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: inline_vectors.id  𝄀
+              ->  Vector Index Scan on ix_inline [l2_distance]  𝄀
+                    Vector Index: ix_inline, Metric: l2_distance, Candidate Limit: 3
 set experimental_hnsw_index = @saved_hnsw;
 set experimental_ivf_index = @saved_ivf;
 drop database procedure_hnsw_ddl;
