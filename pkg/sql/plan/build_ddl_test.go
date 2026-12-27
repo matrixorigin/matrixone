@@ -6398,6 +6398,18 @@ func TestMediumIntCatalogAuthoringProtocolFence(t *testing.T) {
 	require.ErrorContains(t, err, "protocol version 110")
 }
 
+func TestInlineVectorIndexDuplicateColumn(t *testing.T) {
+	for _, def := range []string{"hnsw(v)", "ivfflat(v)", "cagra(v)", "ivfpq(v) lists = 2"} {
+		t.Run(def, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			sql := fmt.Sprintf("create table t (id bigint primary key, v vecf32(8), k int, key ix using %s, key ik(k), key iy using %s)", def, def)
+			_, err := runOneStmt(mock, t, sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
+			require.ErrorContains(t, err, "indexes are not allowed to use the same column")
+		})
+	}
+}
+
 // An inline vector index without options takes the params, or the refusal, of the
 // plugin's ParamsFromTree with an empty option list, as CREATE INDEX does.
 func TestInlineVectorIndexWithoutOptionsUsesParamsFromTree(t *testing.T) {

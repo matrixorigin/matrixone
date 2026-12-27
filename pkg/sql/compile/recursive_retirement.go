@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
@@ -33,8 +34,15 @@ import (
 // Scopes (including parallel clones) borrow this immutable owner. Only the
 // reader counters change during execution.
 type recursiveGroup struct {
-	scopes    []*Scope
-	publish   bool
+	scopes  []*Scope
+	publish bool
+
+	// An exclusive anchor remains in the loop's retirement group. Its
+	// output, unlike feedback, is read in order before recursion begins.
+	anchorStep int32
+	anchor     *Scope
+	anchorEdge *process.WaitRegister
+
 	readers   []*atomic.Bool
 	remaining atomic.Int32
 }
@@ -47,7 +55,7 @@ type recursiveRetirementState struct {
 }
 
 func (s *recursiveRetirementState) addGroup(step int32, publish bool) *recursiveGroup {
-	group := &recursiveGroup{publish: publish}
+	group := &recursiveGroup{publish: publish, anchorStep: -1}
 	s.groups = append(s.groups, group)
 	s.stepToGroup[step] = group
 	return group
@@ -170,6 +178,9 @@ func newRecursiveRetirementState(qry *plan.Query) *recursiveRetirementState {
 			if sink == nil || sink.RecursiveSink || sink.RecursiveCte != (j != 0) || uses[src] != 1 {
 				continue
 			}
+			if j == 0 {
+				group.anchorStep = src
+			}
 			state.stepToGroup[src] = group
 			queue = append(queue, src)
 		}
@@ -213,12 +224,20 @@ func (s *recursiveRetirementState) recordStepScopes(step int32, scopes []*Scope)
 		return
 	}
 	group.scopes = append(group.scopes, scopes...)
+	if step == group.anchorStep && len(scopes) == 1 && scopes[0] != nil {
+		// Capture the actual ordered edge before the pipelines start. A
+		// shared, materialized or remote source has no such guarantee.
+		if d, ok := scopes[0].RootOp.(*dispatch.Dispatch); ok && d.PreserveQueuedPrefixOnError &&
+			d.FuncId == dispatch.SendToAllLocalFunc && len(d.LocalRegs) == 1 {
+			group.anchor, group.anchorEdge = scopes[0], d.LocalRegs[0]
+		}
+	}
 	for _, root := range scopes {
 		walkScopeTree(root, func(sc *Scope) bool {
 			sc.recursiveProducer = group
-			// With one input a publishing merge must see the prefix before
-			// the terminal error. Cancelling it from the child loses rows.
-			if group.publish && len(sc.PreScopes) == 1 && sc.PreScopes[0] != nil {
+			// A publishing or anchor merge with one input must see the FIFO
+			// prefix before the error. Cancelling it from the child loses rows.
+			if (group.publish || root == group.anchor) && len(sc.PreScopes) == 1 && sc.PreScopes[0] != nil {
 				child := sc.PreScopes[0]
 				if conn, ok := child.RootOp.(*connector.Connector); ok && conn.PreserveQueuedPrefixOnError {
 					child.preserveParentPrefixOnError = true
@@ -293,9 +312,26 @@ func (s *recursiveRetirementState) finalizeDeferredSpools() {
 	}
 }
 
+// An anchor may read another recursive CTE. Its error can arrive while
+// MergeCTE is forwarding a row already taken from the anchor. Let MergeCTE
+// consume the ordered terminal itself, even when it did not fit in the
+// channel. Cancelling the loop here could discard that in-flight row.
+// Abort and failures without a published terminal must still wake the loop.
+func (g *recursiveGroup) canDrainAnchor(s *Scope) bool {
+	if s != g.anchor || g.anchorEdge.Err() == nil {
+		return false
+	}
+	select {
+	case <-g.anchorEdge.Aborted():
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *Scope) cancelProducerOnError(cause error) {
-	if !s.preserveParentPrefixOnError && s.recursiveProducer != nil {
-		cancelScopes(s.recursiveProducer.scopes, cause)
+	if g := s.recursiveProducer; g != nil && !s.preserveParentPrefixOnError && !g.canDrainAnchor(s) {
+		cancelScopes(g.scopes, cause)
 	}
 	if s.Proc != nil && s.Proc.Cancel != nil {
 		s.Proc.Cancel(cause)

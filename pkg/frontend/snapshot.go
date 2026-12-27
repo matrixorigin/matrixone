@@ -974,7 +974,7 @@ func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, a
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	ctx, _ = compile.WithSchemaEvolutionDeferredBatch(ctx)
 	opts := &BackgroundExecOption{
 		forcePessimisticRC: true,
 		txnUnlockWait:      publicationTxnUnlockWait,
@@ -1096,9 +1096,6 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err = restoreToCluster(ctx, ses, bh, snapshotName, snapshot.ts, &retiredMongoDBAccountIDs); err != nil {
 			return
 		}
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s]restore cluster success", snapshotName))
 		return
 	}
@@ -1111,7 +1108,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err != nil {
 			return stats, err
 		}
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
+		if err = verifyRestoredSchema(ctx, ses, bh); err != nil {
 			return stats, err
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
@@ -1293,55 +1290,14 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
-	// A successful worker may deliberately skip a database (e.g. external
-	// foreign keys). Its live publications were not removed and must not replay.
-	pubReplayCtx := ctx
-	if evoBatch.HasEvolvedTables() {
-		pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+	completion := restoreCompletion{
+		level: stmt.Level, name: snapshotName, ts: snapshot.ts, fromSnapshot: true,
+		sourceAccount: restoreAccount, targetAccount: toAccountId,
+		database: dbName, replayDatabase: databaseRecreated,
+		accountPubs: accountPubs, views: viewMap, privileges: partialPrivileges,
 	}
-	if databaseRecreated {
-		if err = recreatePublicationsAfterDbRestoreTS(
-			pubReplayCtx, ses.GetService(), bh, stmt.Level, dbName, restoreAccount, toAccountId, snapshot.ts, publicationOmittedViews(viewMap)); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level == tree.RESTORELEVELTABLE {
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
-	}
-	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+	if err = completion.finish(ctx, ses, bh); err != nil {
 		return stats, err
-	}
-
-	if stmt.Level == tree.RESTORELEVELACCOUNT {
-		if err = createPubs(pubReplayCtx, ses.GetService(), bh, snapshotName, snapshot.ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level != tree.RESTORELEVELTABLE {
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level == tree.RESTORELEVELACCOUNT {
-		if err = restoreSystemCatalogsAfterObjects(ctx, ses.GetService(), bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
-			return stats, err
-		}
-		if err = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
-			return stats, err
-		}
-	}
-	if stmt.Level == tree.RESTORELEVELACCOUNT && toAccountId == catalog.System_Account {
-		if err = seedMissingViewMetadataAfterCatalogReset(ctx, ses, bh); err != nil {
-			return stats, err
-		}
-	}
-
-	if partialPrivileges != nil {
-		if err = partialPrivileges.rebind(ctx, bh); err != nil {
-			return stats, err
-		}
 	}
 
 	// checks if the given context has been canceled.
@@ -4017,7 +3973,9 @@ func restoreToCluster(ctx context.Context,
 		return err
 	}
 
-	return nil
+	// All accounts and subscriptions share one batch. Both snapshot and
+	// PITR cluster restores must verify it before the transaction can commit.
+	return verifyRestoredSchema(ctx, ses, bh)
 }
 
 func restoreToAccountUsingCluster(
