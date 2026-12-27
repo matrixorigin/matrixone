@@ -141,7 +141,6 @@ func compoundTablePrivileges(tables ...string) *privilege {
 func newCompoundPrivilegeSession(t *testing.T, priv *privilege, grants map[int64][]string, inherited map[int64][]int64, cacheEnabled bool) (*Session, *backgroundExecTest) {
 	t.Helper()
 	ses := newPrivilegeSession(t, priv)
-	t.Cleanup(ses.Close)
 	ses.GetTenantInfo().SetDefaultRoleID(5)
 	stub := gostub.Stub(&privilegeCacheIsEnabled, func(context.Context, *Session) (bool, error) { return cacheEnabled, nil })
 	t.Cleanup(stub.Reset)

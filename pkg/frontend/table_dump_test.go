@@ -310,7 +310,6 @@ func TestTableDumpPrivileges(t *testing.T) {
 	require.Empty(t, dumpPriv.entries)
 
 	ses := newPrivilegeSession(t, dumpPriv)
-	defer ses.Close()
 	allowed, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(context.Background(), ses, dump)
 	require.NoError(t, err)
 	require.True(t, allowed)

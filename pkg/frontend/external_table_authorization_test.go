@@ -197,7 +197,6 @@ func authenticatePlanWithTablePrivilegesInDatabase(
 	defer ctrl.Finish()
 
 	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
-	t.Cleanup(ses.Close)
 	ses.SetDatabaseName(databaseName)
 	sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)
 	for _, table := range tables {

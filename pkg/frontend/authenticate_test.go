@@ -746,7 +746,6 @@ func Test_initFunction(t *testing.T) {
 func TestSQLUdfCatalogPowerBody(t *testing.T) {
 
 	ses := newPrivilegeSession(t, nil)
-	t.Cleanup(ses.Close)
 	bh, stub := stubBackgroundExec()
 	defer stub.Reset()
 
@@ -860,7 +859,6 @@ func TestHandleGrantPrivilegeForcesPessimisticRC(t *testing.T) {
 
 func Test_initUser(t *testing.T) {
 	ses := newPrivilegeSession(t, nil)
-	defer ses.Close()
 	ctx := t.Context()
 	tenant := ses.GetTenantInfo()
 	accountSQL := fmt.Sprintf("select admin_name from mo_catalog.mo_account where account_id = %d for update;", tenant.GetTenantID())
@@ -929,7 +927,6 @@ func Test_initRole(t *testing.T) {
 			},
 		}
 		ses := newPrivilegeSession(t, nil)
-		defer ses.Close()
 
 		err := InitRole(ctx, ses, tenant, cr)
 		convey.So(err, convey.ShouldBeNil)
@@ -1355,7 +1352,6 @@ func checkAccountPrivileges(t *testing.T, stmt tree.Statement, want PrivilegeTyp
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ses := newPrivilegeSession(t, priv)
-			defer ses.Close()
 			results := make(map[string]ExecResult)
 			makeRowsOfMoUserGrant(results, 0, [][]interface{}{{0, false}})
 			for role := 0; role <= tc.role; role++ {
@@ -10735,6 +10731,7 @@ func newPrivilegeSession(t testing.TB, priv *privilege) *Session {
 	proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
 
 	ses := NewSession(ctx, "", proto, nil)
+	t.Cleanup(ses.Close)
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 	seedRewriteRuleCacheProofForTest(ses)

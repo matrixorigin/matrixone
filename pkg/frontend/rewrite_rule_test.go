@@ -730,7 +730,6 @@ func TestCaptureRewritePolicyValidatesExistingPreparedHandlesOnReload(t *testing
 			bh, bhStub := stubBackgroundExec()
 			defer bhStub.Reset()
 			ses := newPrivilegeSession(t, &privilege{})
-			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant: sysAccountName, TenantID: sysAccountID, UserID: 42, DefaultRoleID: 10,
 			})

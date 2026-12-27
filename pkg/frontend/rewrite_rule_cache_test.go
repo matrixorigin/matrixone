@@ -466,7 +466,6 @@ func TestPreparedRoleRuleParserModeChange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ses := newPrivilegeSession(t, &privilege{})
-			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 			seedRewriteRuleCacheProofForTest(ses)
 			ctx := context.WithValue(t.Context(), rewritePolicyRequestKey{}, &rewritePolicyRequest{owner: ses})

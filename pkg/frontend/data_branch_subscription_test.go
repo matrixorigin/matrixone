@@ -166,7 +166,6 @@ func TestRejectSubscriptionBranchWriteDestinationCoversC5(t *testing.T) {
 	ctx := context.Background()
 
 	ses := newPrivilegeSession(t, nil)
-	defer ses.Close()
 
 	t.Run("subscription destination is rejected", func(t *testing.T) {
 		stubBranchSubscriptionMeta(t, &plan.SubscriptionMeta{
@@ -218,7 +217,6 @@ func TestBranchPrivilegeClassificationReportsVisibilityCause(t *testing.T) {
 	ctx := context.Background()
 
 	ses := newPrivilegeSession(t, nil)
-	defer ses.Close()
 
 	bh := newBackgroundExecTest()
 	stub := gostub.Stub(&branchPrivilegeBackExecutor,
@@ -471,7 +469,6 @@ func TestBuildBranchOperandThreadsTheOperandTransaction(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	ses := newPrivilegeSession(t, nil)
-	defer ses.Close()
 
 	var gotTxn TxnOperator
 	recordStub := gostub.Stub(&resolveBranchSubscriptionMeta,
@@ -534,7 +531,6 @@ func TestBranchClassificationUsesPinnedTransactionView(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	ses := newPrivilegeSession(t, nil)
-	defer ses.Close()
 
 	liveTxn := mock_frontend.NewMockTxnOperator(ctrl)
 	ses.GetTxnHandler().SetShareTxn(liveTxn)

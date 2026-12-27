@@ -92,7 +92,6 @@ func TestSelectLockPrivilege(t *testing.T) {
 			}
 			ctrl := gomock.NewController(t)
 			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
-			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{Tenant: "test_account", User: "reader", DefaultRole: "reader_role", TenantID: 1, UserID: 1, DefaultRoleID: 2})
 			results := makeSql2ExecResult2(1, nil, nil, nil, nil, nil, nil, nil, nil)
 			for _, table := range []string{"nation", "region"} {
@@ -386,7 +385,6 @@ func newSelectLockBatchCatalog(t *testing.T, security string, targets int) *sele
 		bh: mock_frontend.NewMockBackgroundExec(ctrl), query: &plan.Query{},
 		results: map[selectLockCatalogKey]ExecResult{}, counts: map[selectLockCatalogKey]int{}, fail: map[selectLockCatalogKey]error{},
 	}
-	t.Cleanup(f.ses.Close)
 	f.ses.SetTenantInfo(&TenantInfo{Tenant: "subscriber", TenantID: 7, UserID: 1, DefaultRoleID: 50})
 	f.results[selectLockCatalogKey{7, getSqlForCheckUserGrantForAuthorization(50, 1)}] = newMrsForCheckUserGrant([][]interface{}{{int64(50), int64(1), false}})
 	for _, account := range []uint32{7, 9} {

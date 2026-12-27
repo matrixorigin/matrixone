@@ -611,12 +611,15 @@ func TestRestoreSystemDatabaseCloneFailure(t *testing.T) {
 	bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{"mo_user", "BASE TABLE", "r", ""}})
 	master := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(moCatalog), quoteSQLStringLiteral("mo_user"))
 	bh.sql2result[master] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, nil)
-	// CLONE owns the historical schema lookup in both restore paths.
-	fault := errors.New("catalog clone failed")
-	bh.sql2err[restoreTableDataByTsSQL(moCatalog, "mo_user", ts)] = fault
-	require.ErrorIs(t, restoreSystemDatabaseWithPitr(ctx, "", bh, "pitr01", ts, 0), fault)
-	bh.sql2err[restoreTableDataByNameSQL(moCatalog, "mo_user", "pitr01")] = fault
-	require.ErrorIs(t, restoreSystemDatabase(ctx, "", bh, "pitr01", 0, ts, 0), fault)
+	// Only a cross-account restore clones by snapshot name.
+	byTime := errors.New("timestamp clone failed")
+	byName := errors.New("named snapshot clone failed")
+	bh.sql2err[restoreTableDataByTsSQL(moCatalog, "mo_user", ts)] = byTime
+	bh.sql2err[restoreTableDataByNameSQL(moCatalog, "mo_user", "pitr01")] = byName
+
+	require.ErrorIs(t, restoreSystemDatabaseWithPitr(ctx, "", bh, "pitr01", ts, sysAccountID), byTime)
+	require.ErrorIs(t, restoreSystemDatabase(ctx, "", bh, "pitr01", sysAccountID, ts, sysAccountID), byTime)
+	require.ErrorIs(t, restoreSystemDatabase(ctx, "", bh, "pitr01", 42, ts, sysAccountID), byName)
 }
 
 func TestGetSqlForCheckPitrDup(t *testing.T) {

@@ -50,8 +50,7 @@ func newSessionForPrivilegeOwner(t *testing.T, stmt tree.Statement) *Session {
 	t.Helper()
 
 	priv := determinePrivilegeSetOfStatement(stmt)
-	ses := newPrivilegeSession(t, priv)
-	return ses
+	return newPrivilegeSession(t, priv)
 }
 
 // Test_doGrantPrivilegeRejectsColumnQualifiedPrivileges proves that a parsed

@@ -42,7 +42,6 @@ func TestSetDefaultRolePrivilegeAndSelfAuthorization(t *testing.T) {
 	require.Len(t, priv.entries, 2)
 
 	ses := newPrivilegeSession(t, priv)
-	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        "acme",
 		User:          "alice",
@@ -438,7 +437,6 @@ func newSetDefaultRoleTestSession(t *testing.T, tenant, username string, userID 
 	t.Helper()
 
 	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(setDefaultRoleTestStatement("writer", username)))
-	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        tenant,
 		User:          username,

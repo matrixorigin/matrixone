@@ -59,7 +59,6 @@ func (bh *accountDropTestExec) getTxn() TxnOperator {
 func newAccountDropTest(t *testing.T) (context.Context, *Session, *accountDropTestExec, string) {
 	t.Helper()
 	ses := newPrivilegeSession(t, nil)
-	t.Cleanup(ses.Close)
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	bh := &accountDropTestExec{}
 	bh.init()
