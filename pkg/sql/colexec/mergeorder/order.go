@@ -31,6 +31,12 @@ import (
 
 const opName = "merge_order"
 
+// finalBatchForwarder is implemented only by producers that can extend the
+// final run's lifetime across their EOF call without transferring cleanup.
+type finalBatchForwarder interface {
+	ForwardFinalBatch(*batch.Batch) bool
+}
+
 func newBatchWithAllocation(
 	proc *process.Process,
 	source *batch.Batch,
@@ -166,8 +172,8 @@ func (ctr *container) advanceInMemoryBatch(proc *process.Process, index int, chu
 func (ctr *container) removeInMemoryBatch(proc *process.Process, index int) {
 	bat := ctr.batchList[index]
 	ctr.spillMemUsage -= int64(bat.Allocated())
-	freeOrderColumns(proc.GetMPool(), bat, ctr.orderCols[index])
-	bat.Clean(ctr.residentMP(proc))
+	ctr.freeResidentOrderColumns(proc, index)
+	ctr.releaseResidentBatch(proc, index)
 	ctr.batchList[index] = nil
 	ctr.orderCols[index] = nil
 	if ctr.orderKeys != nil {
@@ -435,44 +441,61 @@ func (mergeOrder *MergeOrder) Call(
 				continue
 			}
 
-			retained, err := ctr.retainedView(proc)
-			if err != nil {
-				freeOrderColumns(proc.Mp(), input.Batch, orderCols)
-				return vm.CancelResult, err
+			bat := input.Batch
+			forwarded := false
+			if len(ctr.batchList) == 0 && !ctr.spilling {
+				if producer, ok := mergeOrder.GetChildren(0).(finalBatchForwarder); ok {
+					forwarded = producer.ForwardFinalBatch(bat)
+				}
 			}
-			bat, err := cloneBatchWithAllocation(
-				proc,
-				input.Batch,
-				retained,
-			)
-			if err != nil && mpool.IsRetryableAllocationCapacity(err) {
-				if err := ctr.generateCompares(mergeOrder.OrderBySpecs); err != nil {
+			if !forwarded {
+				retained, err := ctr.retainedView(proc)
+				if err != nil {
 					freeOrderColumns(proc.Mp(), input.Batch, orderCols)
 					return vm.CancelResult, err
 				}
-				if spillErr := ctr.spillCachedRuns(proc, analyzer); spillErr != nil {
-					freeOrderColumns(proc.Mp(), input.Batch, orderCols)
-					return vm.CancelResult, spillErr
-				}
-				err = ctr.spillEvaluatedBatch(
+				bat, err = cloneBatchWithAllocation(
 					proc,
 					input.Batch,
-					orderCols,
-					analyzer,
+					retained,
 				)
-				freeOrderColumns(proc.Mp(), input.Batch, orderCols)
-				cleanOwned(input.Batch)
+				if err != nil && mpool.IsRetryableAllocationCapacity(err) {
+					if err := ctr.generateCompares(mergeOrder.OrderBySpecs); err != nil {
+						freeOrderColumns(proc.Mp(), input.Batch, orderCols)
+						return vm.CancelResult, err
+					}
+					if spillErr := ctr.spillCachedRuns(proc, analyzer); spillErr != nil {
+						freeOrderColumns(proc.Mp(), input.Batch, orderCols)
+						return vm.CancelResult, spillErr
+					}
+					err = ctr.spillEvaluatedBatch(
+						proc,
+						input.Batch,
+						orderCols,
+						analyzer,
+					)
+					freeOrderColumns(proc.Mp(), input.Batch, orderCols)
+					cleanOwned(input.Batch)
+					if err != nil {
+						return vm.CancelResult, err
+					}
+					continue
+				}
 				if err != nil {
+					freeOrderColumns(proc.Mp(), input.Batch, orderCols)
 					return vm.CancelResult, err
 				}
-				continue
-			}
-			if err != nil {
-				freeOrderColumns(proc.Mp(), input.Batch, orderCols)
-				return vm.CancelResult, err
 			}
 			ctr.remapRetainedOrderColumns(bat, orderCols)
-			analyzer.Alloc(int64(bat.Size()))
+			if forwarded {
+				ctr.forwardedOrderColOwned = make([]bool, len(orderCols))
+				for i, vec := range orderCols {
+					ctr.forwardedOrderColOwned[i] = !batchContainsVector(bat, vec)
+				}
+				ctr.forwardedRun = true
+			} else {
+				analyzer.Alloc(int64(bat.Size()))
+			}
 			ctr.batchList = append(ctr.batchList, bat)
 			ctr.orderCols = append(ctr.orderCols, orderCols)
 			ctr.spillMemUsage += int64(bat.Allocated())
@@ -489,15 +512,15 @@ func (mergeOrder *MergeOrder) Call(
 
 			// If only one batch, no need to sort. just send it.
 			if len(ctr.batchList) == 1 {
-				freeOrderColumns(
-					proc.Mp(),
-					ctr.batchList[0],
-					ctr.orderCols[0],
-				)
+				ctr.freeResidentOrderColumns(proc, 0)
 				ctr.orderCols[0] = nil
 				ctr.cleanBuf()
 				ctr.buf = ctr.batchList[0]
-				ctr.bufMP = ctr.residentMP(proc)
+				ctr.bufBorrowed = ctr.forwardedRun
+				ctr.forwardedRun = false
+				if !ctr.bufBorrowed {
+					ctr.bufMP = ctr.residentMP(proc)
+				}
 				ctr.batchList[0] = nil
 				result := vm.NewCallResult()
 				result.Batch = ctr.buf
