@@ -40,7 +40,9 @@ previous meaning.
 
 - The frontend resolves the name in the system catalog and accepts only an
   open account. Remember its ID and version. An unsuccessful switch leaves
-  the selection intact. A change clears the default database, prepared
+  the selection intact. If the target is missing or closed, fail the
+  statement and roll back the whole transaction, including earlier writes
+  in other accounts. A change clears the default database, prepared
   statements, privileges and cached plans. Reselecting the same generation
   keeps the database. Drop temporary tables before switching.
 - The selected account survives commit and rollback. A successful change of
@@ -59,6 +61,9 @@ previous meaning.
   cannot revive that transaction. A dropped and recreated name must be
   selected explicitly. Between transactions reject stale use, permit explicit
   restoration to sys or reset, and never redirect failed work to sys.
+- DROP can wait for existing DML locks. Its notification follows successful
+  deletion. To interrupt transactions before deleting a tenant, suspend it
+  first.
 - A notification can be delayed or lost. Check the participants at the
   commit boundary against committed system state independent of the user's
   snapshot. Serialize the decision with administrative changes to the same
