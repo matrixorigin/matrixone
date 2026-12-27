@@ -2448,13 +2448,7 @@ func (builder *QueryBuilder) appendMaterializedExprProjections(
 	for _, columns := range levels {
 		stage := make([]*plan.Expr, len(currentProjection))
 		for pos, expr := range currentProjection {
-			stage[pos] = &plan.Expr{
-				Typ: expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: currentTag,
-					ColPos: int32(pos),
-				}},
-			}
+			stage[pos] = GetColExpr(expr.Typ, currentTag, int32(pos))
 		}
 		for _, colIdx := range columns {
 			raw := expressions[colIdx]
@@ -3360,12 +3354,7 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef, ownerDb string) (*Expr,
 		}
 		typ := d.Typ
 		typ.NotNullable = false
-		return &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{Isnull: true},
-			},
-			Typ: typ,
-		}, nil
+		return plan.NewLiteralExpr(typ, &Const{Isnull: true}), nil
 	}
 	if !d.Default.NullAbility && d.Default.Expr == nil && !d.Typ.AutoIncr {
 		return nil, moerr.NewInvalidInputf(ctx, "invalid default value for column '%s'", d.Name)
@@ -3373,14 +3362,9 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef, ownerDb string) (*Expr,
 	if d.Default.Expr == nil {
 		typ := d.Typ
 		typ.NotNullable = false
-		return &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Isnull: true,
-				},
-			},
-			Typ: typ,
-		}, nil
+		return plan.NewLiteralExpr(typ, &Const{
+			Isnull: true,
+		}), nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
 	restoreStoredTemporalPrecision(newDefExpr)

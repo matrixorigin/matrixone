@@ -350,9 +350,7 @@ func TestRegexpBinaryCastOperand(t *testing.T) {
 		}}}
 	}
 	literal := func(source *Expr) *Expr {
-		return &Expr{Typ: binaryType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Isnull: true, Src: source,
-		}}}
+		return planpb.NewLiteralExpr(binaryType, &planpb.Literal{Isnull: true, Src: source})
 	}
 	runtimeLiteral := func(source types.StringSource) *Expr {
 		expr := literal(nil)
@@ -541,9 +539,7 @@ func TestRegexpConstantLengthBoundaries(t *testing.T) {
 		{3, 3, true}, {2.5, 2, true}, {-3.5, -4, true},
 		{math.Inf(1), 0, false}, {math.NaN(), 0, false}, {math.Exp2(63), 0, false},
 	} {
-		expr := &Expr{Typ: makeSimplePlan2Type(types.T_float64), Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Dval{Dval: tc.value},
-		}}}
+		expr := planpb.NewLiteralExpr(makeSimplePlan2Type(types.T_float64), &planpb.Literal{Value: &planpb.Literal_Dval{Dval: tc.value}})
 		value, _, known := regexpConstantInteger(expr)
 		require.Equal(t, tc.known, known)
 		if known {
@@ -981,13 +977,11 @@ func TestStringDomainWitnessKeepsImplicitTextConversion(t *testing.T) {
 		Typ:  makePlan2Type(&textType),
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
-	source := &planpb.Expr{
-		Typ: makePlan2Type(&textType),
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "substring"},
-			Args: []*planpb.Expr{param, makePlan2Int64ConstExprWithType(1)},
-		}},
-	}
+	source := planpb.NewFunctionExpr(
+		makePlan2Type(&textType),
+		&planpb.ObjectRef{ObjName: "substring"},
+		[]*planpb.Expr{param, makePlan2Int64ConstExprWithType(1)},
+	)
 	domains := possibleStringDomainsForExpr(source)
 	require.Equal(t, possibleStringDomainText|possibleStringDomainBinary, domains)
 	witness := stringDomainSourceWitness(source, domains)
@@ -1062,16 +1056,10 @@ func TestPreparedNumericMetadataIsSparse(t *testing.T) {
 var benchmarkPreparedNumericDeepCopySink *planpb.Expr
 
 func BenchmarkDeepCopyExprPreparedNumericMetadata(b *testing.B) {
-	ordinary := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_float64)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "abs"},
-			Args: []*planpb.Expr{{
-				Typ:  planpb.Type{Id: int32(types.T_float64)},
-				Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
-			}},
-		}},
-	}
+	ordinary := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_float64)}, &planpb.ObjectRef{ObjName: "abs"}, []*planpb.Expr{{
+		Typ:  planpb.Type{Id: int32(types.T_float64)},
+		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
+	}})
 	prepared := DeepCopyExpr(ordinary)
 	prepared.PreparedNumeric = &planpb.PreparedNumericMetadata{Fallback: true, ParamPos: 0}
 
@@ -1230,14 +1218,10 @@ func TestPreparedNumericPlanHelpersCoverDeferredAndIntegerPaths(t *testing.T) {
 		}}
 	}
 	literalExpr := func(value string) *planpb.Expr {
-		return &planpb.Expr{Typ: floatType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Sval{Sval: value},
-		}}}
+		return planpb.NewLiteralExpr(floatType, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: value}})
 	}
 	functionExpr := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{Typ: floatType, Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name}, Args: args,
-		}}}
+		return planpb.NewFunctionExpr(floatType, &planpb.ObjectRef{ObjName: name}, args)
 	}
 
 	deferredArg := functionExpr("cast", paramExpr(0), floatTypeExprForTest())
@@ -1271,9 +1255,7 @@ func TestPreparedNumericPlanHelpersCoverDeferredAndIntegerPaths(t *testing.T) {
 	// including signed, signed-range unsigned, wide unsigned, invalid, NULL,
 	// and missing protocol-kind values.
 	newLiteralParam := func(value string, isNull bool) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Isnull: isNull, Value: &planpb.Literal_Sval{Sval: value},
-		}}}
+		return planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Isnull: isNull, Value: &planpb.Literal_Sval{Sval: value}})
 	}
 	for _, tc := range []struct {
 		name  string
@@ -1474,12 +1456,10 @@ func TestPreparedNumericRuntimeLiteralRebindingHelpers(t *testing.T) {
 	require.Equal(t, int32(types.T_float64), bound.Typ.Id)
 	require.Equal(t, int32(0), bound.GetLit().GetSrc().GetP().Pos)
 
-	boolRule := NewResetParamRefRule(ctx, []*planpb.Expr{{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Bval{Bval: true},
-		}},
-	}})
+	boolRule := NewResetParamRefRule(
+		ctx,
+		[]*planpb.Expr{planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.Literal{Value: &planpb.Literal_Bval{Bval: true}})},
+	)
 	boolRule.SetParamValues([]any{sqlBoolParam(true)})
 	runtimeType, ok := boolRule.runtimeParamType(0)
 	require.True(t, ok)
@@ -1512,9 +1492,7 @@ func TestPreparedNumericRuntimeParamValueLiteralKinds(t *testing.T) {
 		require.Equal(t, want, value, "position %d", pos)
 	}
 
-	nullRule := NewResetParamRefRule(context.Background(), []*planpb.Expr{{
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}},
-	}})
+	nullRule := NewResetParamRefRule(context.Background(), []*planpb.Expr{planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Isnull: true})})
 	value, _, ok := nullRule.runtimeParamValue(0)
 	require.True(t, ok)
 	require.Nil(t, value)

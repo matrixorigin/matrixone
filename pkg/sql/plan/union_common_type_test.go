@@ -389,13 +389,10 @@ func TestSetOperationIntegerLiteralDecimalType(t *testing.T) {
 		},
 		{
 			name: "nested unary operators",
-			expr: &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "unary_plus"},
-				Args: []*planpb.Expr{{Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "unary_minus"},
-					Args: []*planpb.Expr{literalExpr(&planpb.Literal{Value: &planpb.Literal_I8Val{I8Val: 7}})},
-				}}}},
-			}}},
+			expr: planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "unary_plus"}, []*planpb.Expr{{Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "unary_minus"},
+				Args: []*planpb.Expr{literalExpr(&planpb.Literal{Value: &planpb.Literal_I8Val{I8Val: 7}})},
+			}}}}),
 			oid:   types.T_decimal64,
 			width: 1,
 			ok:    true,
@@ -416,10 +413,7 @@ func TestSetOperationIntegerLiteralDecimalType(t *testing.T) {
 		literalExpr(&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}}),
 		{Expr: &planpb.Expr_F{F: &planpb.Function{}}},
 		{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "unary_plus"}}}},
-		{Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "unary_plus"},
-			Args: []*planpb.Expr{nil},
-		}}},
+		planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "unary_plus"}, []*planpb.Expr{nil}),
 		{Expr: &planpb.Expr_F{F: &planpb.Function{
 			Func: &planpb.ObjectRef{ObjName: "abs"},
 			Args: []*planpb.Expr{literalExpr(&planpb.Literal{Value: &planpb.Literal_I8Val{I8Val: 1}})},

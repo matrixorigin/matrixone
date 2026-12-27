@@ -46,13 +46,7 @@ func TestGetResultColumnsFromPlanCarriesConstraintMetadata(t *testing.T) {
 
 	scanProjects := make([]*planpb.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
-		scanProjects[i] = &planpb.Expr{
-			Typ: col.Typ,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				ColPos: int32(i),
-				Name:   "t." + col.Name,
-			}},
-		}
+		scanProjects[i] = planpb.NewColExpr(col.Typ, 0, int32(i), "t."+col.Name)
 	}
 	resultProjects := make([]*planpb.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
@@ -428,13 +422,9 @@ func TestGetResultColumnsFromPlanPreservesTwoWindowOutputOrder(t *testing.T) {
 func TestResultColumnWindowProjectionUsesOutputSlot(t *testing.T) {
 	boolType := planpb.Type{Id: int32(types.T_bool)}
 	stored := func(col int32, name string) *planpb.Expr {
-		return &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0, ColPos: col, Name: name,
-		}}}
+		return planpb.NewColExpr(boolType, 0, col, name)
 	}
-	computedWindow := &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-		RelPos: -1, ColPos: 2, Name: "MAX(t.flag IS NULL) OVER ()",
-	}}}
+	computedWindow := planpb.NewColExpr(boolType, -1, 2, "MAX(t.flag IS NULL) OVER ()")
 	query := &planpb.Query{Nodes: []*planpb.Node{
 		{
 			NodeType:    planpb.Node_TABLE_SCAN,
@@ -445,12 +435,11 @@ func TestResultColumnWindowProjectionUsesOutputSlot(t *testing.T) {
 			Children:    []int32{0},
 			ProjectList: []*planpb.Expr{stored(0, "t.flag"), stored(2, "FIRST_VALUE(t.flag) OVER ()"), computedWindow},
 			WinSpecList: []*planpb.Expr{{Expr: &planpb.Expr_W{W: &planpb.WindowSpec{
-				WindowFunc: &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "max"},
-					Args: []*planpb.Expr{{Typ: boolType, Expr: &planpb.Expr_F{F: &planpb.Function{
-						Func: &planpb.ObjectRef{ObjName: "isnull"}, Args: []*planpb.Expr{stored(0, "t.flag")},
-					}}}},
-				}}},
+				WindowFunc: planpb.NewFunctionExpr(
+					boolType,
+					&planpb.ObjectRef{ObjName: "max"},
+					[]*planpb.Expr{planpb.NewFunctionExpr(boolType, &planpb.ObjectRef{ObjName: "isnull"}, []*planpb.Expr{stored(0, "t.flag")})},
+				),
 			}}}},
 		},
 		{

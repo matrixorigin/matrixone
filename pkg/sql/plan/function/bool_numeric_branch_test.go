@@ -321,9 +321,7 @@ func TestBoolToDecimalAssignmentValues(t *testing.T) {
 			NewFunctionTestInput(d21, []types.Decimal64{}, []bool{}),
 		}
 		expect := NewFunctionTestResult(d21, false, []types.Decimal64{one21}, []bool{false})
-		tcc := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewCast, expect, inputs...)
 	})
 
 	t.Run("false and null fit the narrow domain", func(t *testing.T) {
@@ -332,9 +330,7 @@ func TestBoolToDecimalAssignmentValues(t *testing.T) {
 			NewFunctionTestInput(d11, []types.Decimal64{}, []bool{}),
 		}
 		expect := NewFunctionTestResult(d11, false, []types.Decimal64{0, 0}, []bool{false, true})
-		tcc := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewCast, expect, inputs...)
 	})
 
 	t.Run("high scale keeps the exact coefficient", func(t *testing.T) {
@@ -343,8 +339,6 @@ func TestBoolToDecimalAssignmentValues(t *testing.T) {
 			NewFunctionTestInput(d58, []types.Decimal256{}, []bool{}),
 		}
 		expect := NewFunctionTestResult(d58, false, []types.Decimal256{one256}, []bool{false})
-		tcc := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewCast, expect, inputs...)
 	})
 }

@@ -376,10 +376,7 @@ func (builder *QueryBuilder) appendMultiInsertSelectors(
 	passthrough := func(tag int32, cols []*plan.ColDef) []*plan.Expr {
 		list := make([]*plan.Expr, len(cols))
 		for i, col := range cols {
-			list[i] = &plan.Expr{
-				Typ:  col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: int32(i), Name: col.Name}},
-			}
+			list[i] = plan.NewColExpr(col.Typ, tag, int32(i), col.Name)
 		}
 		return list
 	}
@@ -622,12 +619,7 @@ func (builder *QueryBuilder) bindMultiInsertGroup(
 		unionTag := unionNode.BindingTags[0]
 		insertColToExpr := make(map[string]*plan.Expr, len(insertColumns))
 		for i, column := range insertColumns {
-			insertColToExpr[column] = &plan.Expr{
-				Typ: unionNode.ProjectList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{RelPos: unionTag, ColPos: int32(i)},
-				},
-			}
+			insertColToExpr[column] = GetColExpr(unionNode.ProjectList[i].Typ, unionTag, int32(i))
 		}
 		lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err = builder.appendNodesForInsertStmt(
 			tCtx, unionID, tableDef, objRef, insertColToExpr, builder.isInsertIgnore)
@@ -937,10 +929,7 @@ func (builder *QueryBuilder) appendPositionalInsertSinkScan(bCtx *BindContext, s
 }
 
 func (builder *QueryBuilder) bindInsertRoutePredicate(scanTag, routePos, want int32) (*plan.Expr, error) {
-	col := &plan.Expr{
-		Typ:  makePlan2Int32ConstExprWithType(0).Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: routePos}},
-	}
+	col := GetColExpr(makePlan2Int32ConstExprWithType(0).Typ, scanTag, routePos)
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{col, makePlan2Int32ConstExprWithType(want)})
 }
 
@@ -997,10 +986,7 @@ func (builder *QueryBuilder) bindMultiInsertBranchSource(
 	// "nothing claimed this row".
 	bCtx.binder = NewWhereBinder(builder, bCtx)
 	selector := func(pos int) *plan.Expr {
-		return &plan.Expr{
-			Typ:  boolType,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: int32(pos)}},
-		}
+		return GetColExpr(boolType, scanTag, int32(pos))
 	}
 	var filterList []*plan.Expr
 	switch {
@@ -1046,12 +1032,7 @@ func (builder *QueryBuilder) bindMultiInsertBranchSource(
 	if target.Values == nil {
 		values = make([]*plan.Expr, len(srcCols))
 		for i, col := range srcCols {
-			values[i] = &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{RelPos: scanTag, ColPos: int32(i), Name: col.Name},
-				},
-			}
+			values[i] = plan.NewColExpr(col.Typ, scanTag, int32(i), col.Name)
 		}
 	} else {
 		values = make([]*plan.Expr, 0, len(target.Values))
@@ -1166,12 +1147,7 @@ func (builder *QueryBuilder) appendMultiInsertUnionAll(bindCtx *BindContext, bra
 		leftTag := leftNode.BindingTags[0]
 		projList := make([]*plan.Expr, len(leftNode.ProjectList))
 		for i, expr := range leftNode.ProjectList {
-			projList[i] = &plan.Expr{
-				Typ: setOperationOutputType(plan.Node_UNION_ALL, expr.Typ, rightNode.ProjectList[i].Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{RelPos: leftTag, ColPos: int32(i)},
-				},
-			}
+			projList[i] = GetColExpr(setOperationOutputType(plan.Node_UNION_ALL, expr.Typ, rightNode.ProjectList[i].Typ), leftTag, int32(i))
 		}
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_UNION_ALL,

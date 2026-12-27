@@ -332,12 +332,11 @@ func TestPartitionGroupSearchDoesNotRevisitEarlierHeads(t *testing.T) {
 }
 
 func TestPartitionGroupSearchPreservesGroupsAndReset(t *testing.T) {
-	nullKey := &plan.OrderBySpec{Expr: &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_any)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}}
-	literalKey := &plan.OrderBySpec{Expr: &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 7}}},
-	}}
+	nullKey := &plan.OrderBySpec{Expr: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})}
+	literalKey := &plan.OrderBySpec{Expr: plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int32)},
+		&plan.Literal{Value: &plan.Literal_I32Val{I32Val: 7}},
+	)}
 	idKey := &plan.OrderBySpec{Expr: newExpression(0, types.T_int32)}
 	for _, tc := range []struct {
 		name     string
@@ -420,16 +419,7 @@ func TestPartitionGroupSearchPreservesGroupsAndReset(t *testing.T) {
 }
 
 func newExpression(pos int32, typeID types.T) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-		Typ: plan.Type{
-			Id: int32(typeID),
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typeID)}, 0, pos, "")
 }
 
 func resetChildren(arg *Partition, m *mpool.MPool) {

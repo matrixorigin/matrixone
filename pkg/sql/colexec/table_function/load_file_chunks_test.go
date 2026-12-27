@@ -64,18 +64,7 @@ func TestLoadFileChunks(t *testing.T) {
 				},
 			},
 		},
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_int64),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{
-						I64Val: 4,
-					},
-				},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 4}}),
 	}
 
 	retSchema := make([]types.Type, len(tf.Rets))
@@ -136,9 +125,7 @@ func TestLoadFileChunksRejectsUnprivilegedLocalPath(t *testing.T) {
 		{Typ: plan.Type{Id: int32(types.T_varchar), Width: 256}, Expr: &plan.Expr_Lit{
 			Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "file://" + filePath}},
 		}},
-		{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 4}},
-		}},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 4}}),
 	}
 	tf.ctr.retSchema = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_blob.ToType()}
 

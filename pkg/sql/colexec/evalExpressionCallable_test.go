@@ -32,10 +32,7 @@ import (
 const callableTestDim = 4
 
 func callableTestColumn(col int32) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_array_float32), Width: callableTestDim},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: col}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_array_float32), Width: callableTestDim}, 0, col, "")
 }
 
 // callableTestBatch holds three vecf32(4) columns: a, NULL on every 7th row,
@@ -160,10 +157,12 @@ func TestCallableBuiltinInExecutor(t *testing.T) {
 	// Constant arguments fold to a constant through the executor's folding.
 	typ := types.New(types.T_array_float32, callableTestDim, 0)
 	lit := func(s string) *plan.Expr {
-		return binaryLiteralTestCast(t, proc, &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: s}}},
-		}, typ)
+		return binaryLiteralTestCast(
+			t,
+			proc,
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: s}}),
+			typ,
+		)
 	}
 	constCall := dependentFunction(t, proc, "l2_distance_xc", lit("[1,2,3,4]"), lit("[1,2,3,0]"))
 	folded, err := NewExpressionExecutor(proc, constCall)
@@ -195,10 +194,7 @@ func TestCallableBuiltinInExecutor(t *testing.T) {
 		asked = true
 		return "no-such-runtime", nil
 	})
-	nullLit := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_array_float32), Width: callableTestDim},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
+	nullLit := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32), Width: callableTestDim}, &plan.Literal{Isnull: true})
 	nullFold, err := NewExpressionExecutor(proc, dependentFunction(t, proc, "l2_distance_xc", nullLit, lit("[1,2,3,0]")))
 	require.NoError(t, err)
 	for stmt := 0; stmt < 2; stmt++ {

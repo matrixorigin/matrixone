@@ -100,9 +100,7 @@ func TestCastZeroTemporalToNumericUsesZero(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewCast, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -150,9 +148,7 @@ func TestCastZeroTemporalStringsProducesNonNullSentinels(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, NewCast, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -456,16 +452,13 @@ func TestDatetimeExpressionCastInvalidStrings(t *testing.T) {
 				warnings := &numericWarningSession{}
 				proc.WarningSink = warnings
 				target := types.T_datetime.ToTypeWithScale(6)
-				fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				checkFunction(t, proc, fn,
+					NewFunctionTestResult(target, false,
+						[]types.Datetime{0, 0, 0, 0, 0, 0, types.DatetimeFromClock(2024, 2, 29, 12, 34, 56, 123456), 0}, []bool{true, true, true, true, true, true, false, true}),
 					NewFunctionTestInput(source.ToType(),
-						[]string{"2026-02-30", "2026-13-01", "not a date", "", " ", "ignored", "2024-02-29 12:34:56.123456", "masked"},
-						[]bool{false, false, false, false, false, true, false, true}),
+						[]string{"2026-02-30", "2026-13-01", "not a date", "", " ", "ignored", "2024-02-29 12:34:56.123456", "masked"}, []bool{false, false, false, false, false, true, false, true}),
 					NewFunctionTestInput(target, []types.Datetime{}, nil),
-				}, NewFunctionTestResult(target, false,
-					[]types.Datetime{0, 0, 0, 0, 0, 0, types.DatetimeFromClock(2024, 2, 29, 12, 34, 56, 123456), 0},
-					[]bool{true, true, true, true, true, true, false, true}), fn)
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				)
 				if isTemporalTextSource(source) {
 					require.Len(t, warnings.warnings, 5)
 				} else {
@@ -697,9 +690,7 @@ func TestUnixTimestampInvalidPreEpochAndNull(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, test.inputs, test.expect, test.fn)
-			ok, info := fcTC.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, test.fn, test.expect, test.inputs...)
 		})
 	}
 }
@@ -709,12 +700,10 @@ func TestUnixTimestampPreEpochWholeSecondIsNonNullZero(t *testing.T) {
 	proc.GetSessionInfo().TimeZone = time.UTC
 	preEpoch, err := types.ParseTimestamp(time.UTC, "1969-12-31 23:59:00", 6)
 	require.NoError(t, err)
-	fcTC := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{preEpoch}, []bool{false})},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{false}),
-		builtInUnixTimestamp)
-	ok, info := fcTC.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, builtInUnixTimestamp,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil),
+		NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{preEpoch}, nil),
+	)
 }
 
 func TestUnixTimestampArgumentBounds(t *testing.T) {
@@ -756,16 +745,16 @@ func TestUnixTimestampArgumentBounds(t *testing.T) {
 		{"VARCHAR", NewFunctionTestInput(types.T_varchar.ToType(), values, nil), builtInUnixTimestampVarcharToInt64, builtInUnixTimestampVarcharToDecimal128},
 	} {
 		t.Run(input.name+"/integer", func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, []FunctionTestInput{input.values},
-				NewFunctionTestResult(types.T_int64.ToType(), false, intValues, nil), input.intFn)
-			ok, info := fcTC.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, input.intFn,
+				NewFunctionTestResult(types.T_int64.ToType(), false, intValues, nil),
+				input.values,
+			)
 		})
 		t.Run(input.name+"/decimal", func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, []FunctionTestInput{input.values},
-				NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false, decimalValues, nil), input.decFn)
-			ok, info := fcTC.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, input.decFn,
+				NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false, decimalValues, nil),
+				input.values,
+			)
 		})
 	}
 
@@ -786,11 +775,11 @@ func TestUnixTimestampArgumentBounds(t *testing.T) {
 		{"VARCHAR", NewFunctionTestInput(types.T_varchar.ToType(), localValues, nil), builtInUnixTimestampVarcharToDecimal128},
 	} {
 		t.Run(input.name+"/non-UTC", func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, []FunctionTestInput{input.values},
+			checkFunction(t, proc, input.fn,
 				NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false,
-					[]types.Decimal128{{}, mustDecimal128(t, "1.000000", 38, 6)}, nil), input.fn)
-			ok, info := fcTC.RunAndFree()
-			require.True(t, ok, info)
+					[]types.Decimal128{{}, mustDecimal128(t, "1.000000", 38, 6)}, nil),
+				input.values,
+			)
 		})
 	}
 }
@@ -829,10 +818,10 @@ func TestUnixTimestampSavedAndNewOverloadRanges(t *testing.T) {
 				want any
 			}{{"saved", tc.oldFn, tc.old}, {"new", tc.newFn, tc.now}} {
 				t.Run(binding.name, func(t *testing.T) {
-					caseUnderTest := NewFunctionTestCase(proc, []FunctionTestInput{tc.input},
-						NewFunctionTestResult(tc.resultType, false, binding.want, nil), binding.fn)
-					ok, info := caseUnderTest.RunAndFree()
-					require.True(t, ok, info)
+					checkFunction(t, proc, binding.fn,
+						NewFunctionTestResult(tc.resultType, false, binding.want, nil),
+						tc.input,
+					)
 				})
 			}
 		})
@@ -854,9 +843,7 @@ func TestUnixTimestampReleasedStringNullSemantics(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0, 1, 0}, tc.nulls)
-			test := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, tc.fn)
-			ok, info := test.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, want, input)
 		})
 	}
 }
@@ -957,12 +944,11 @@ func TestUnixTimestampTypedDatetimeDSTGap(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(tc.input,
-					[]types.Datetime{gap, control, preEpoch, types.ZeroDatetime, 0}, []bool{false, false, false, false, true})},
-				tc.expect, builtInUnixTimestampDatetime)
-			ok, info := fcTC.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, builtInUnixTimestampDatetime,
+				tc.expect,
+				NewFunctionTestInput(tc.input,
+					[]types.Datetime{gap, control, preEpoch, types.ZeroDatetime, 0}, []bool{false, false, false, false, true}),
+			)
 		})
 	}
 }
@@ -974,25 +960,11 @@ func TestUnixTimestampTypedTimestampDecimalNulls(t *testing.T) {
 	require.NoError(t, err)
 	preEpoch := types.Timestamp(types.UnixToTimestamp(0) - 1)
 
-	fcTC := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(
-				types.T_timestamp.ToTypeWithScale(6),
-				[]types.Timestamp{preEpoch, ts},
-				[]bool{false, true},
-			),
-		},
-		NewFunctionTestResult(
-			types.New(types.T_decimal128, 38, 6),
-			false,
-			[]types.Decimal128{{}, {}},
-			[]bool{false, true},
-		),
-		builtInUnixTimestamp,
+	checkFunction(t, proc, builtInUnixTimestamp,
+		NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false,
+			[]types.Decimal128{{}, {}}, []bool{false, true}),
+		NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{preEpoch, ts}, []bool{false, true}),
 	)
-	succeed, info := fcTC.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestUnixTimestampNoArgReturnsIntegerSeconds(t *testing.T) {
@@ -1082,16 +1054,10 @@ func TestZeroTemporalIntervalAndDayNumberFunctionsReturnNull(t *testing.T) {
 		{name: "to seconds", fn: builtInToSeconds},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{types.ZeroDatetime}, nil),
-				},
+			checkFunction(t, proc, tc.fn,
 				NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-				tc.fn,
+				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{types.ZeroDatetime}, nil),
 			)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -1129,9 +1095,7 @@ func TestZeroTemporalIntervalOperatorsReturnNull(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, tc.fn)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, tc.fn, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -1169,9 +1133,7 @@ func TestCompleteDateFunctionsReturnNullForZeroTemporal(t *testing.T) {
 		{name: "monthname timestamp", input: NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{types.ZeroTimestamp}, nil), expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), fn: TimestampToMonthName},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, []FunctionTestInput{tc.input}, tc.expect, tc.fn)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, tc.fn, tc.expect, tc.input)
 		})
 	}
 }
@@ -1204,9 +1166,10 @@ func TestDateNameFunctionsHonorLocale(t *testing.T) {
 		{name: "timestamp month", input: NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{ts}, nil), fn: TimestampToMonthName, want: "décembre"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caseTest := NewFunctionTestCase(proc, []FunctionTestInput{tc.input}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil), tc.fn)
-			succeed, info := caseTest.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
+				tc.input,
+			)
 		})
 	}
 }
@@ -1240,12 +1203,12 @@ func TestTimestampCastDSTGapPolicy(t *testing.T) {
 					proc.SetStmtProfile(&process.StmtProfile{})
 					proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
 				}
-				c := NewFunctionTestCase(proc, []FunctionTestInput{input,
-					NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{}, nil)},
+				checkFunction(t, proc, fn,
 					NewFunctionTestResult(types.T_timestamp.ToTypeWithScale(6), policy == "strict",
-						[]types.Timestamp{ordinary.ToTimestamp(zone), types.UnixMicroToTimestamp(boundary.UnixMicro()), 0}, []bool{false, false, true}), fn)
-				ok, info := c.RunAndFree()
-				require.True(t, ok, info)
+						[]types.Timestamp{ordinary.ToTimestamp(zone), types.UnixMicroToTimestamp(boundary.UnixMicro()), 0}, []bool{false, false, true}),
+					input,
+					NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{}, nil),
+				)
 				if policy == "strict" {
 					require.Empty(t, warnings.warnings)
 				} else {
@@ -1275,9 +1238,7 @@ func TestPartialDateFunctionsKeepZeroForZeroTemporal(t *testing.T) {
 		{name: "year datetime", input: NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{types.ZeroDatetime}, nil), expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil), fn: DatetimeToYear},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, []FunctionTestInput{tc.input}, tc.expect, tc.fn)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, tc.fn, tc.expect, tc.input)
 		})
 	}
 }
@@ -1285,17 +1246,11 @@ func TestPartialDateFunctionsKeepZeroForZeroTemporal(t *testing.T) {
 func TestDateDiffZeroTemporalReturnsNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	valid := types.DateFromCalendar(2024, 1, 1)
-	fcTC := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_date.ToType(), []types.Date{types.ZeroDate, valid}, nil),
-			NewFunctionTestInput(types.T_date.ToType(), []types.Date{valid, types.ZeroDate}, nil),
-		},
+	checkFunction(t, proc, builtInDateDiff,
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0}, []bool{true, true}),
-		builtInDateDiff,
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{types.ZeroDate, valid}, nil),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{valid, types.ZeroDate}, nil),
 	)
-	succeed, info := fcTC.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestTimestampDiffZeroTemporalReturnsNull(t *testing.T) {
@@ -1386,9 +1341,7 @@ func TestTimestampDiffZeroTemporalReturnsNull(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, expect, tc.fn)
-			succeed, info := fcTC.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, tc.fn, expect, tc.inputs...)
 		})
 	}
 }

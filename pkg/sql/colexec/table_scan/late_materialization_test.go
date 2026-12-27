@@ -83,13 +83,7 @@ func (*lateMaterializationTestReader) SetIndexParam(*pbplan.IndexReaderParam) {}
 func (*lateMaterializationTestReader) GetOrderBy() []*pbplan.OrderBySpec      { return nil }
 
 func lateTestCol(pos int32, typ types.Type) *pbplan.Expr {
-	return &pbplan.Expr{
-		Typ: plan.MakePlan2Type(&typ),
-		Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{
-			RelPos: 0,
-			ColPos: pos,
-		}},
-	}
+	return pbplan.NewColExpr(plan.MakePlan2Type(&typ), 0, pos, "")
 }
 
 func lateTestCompare(t *testing.T, name string, pos int32, value int32) *pbplan.Expr {
@@ -98,19 +92,10 @@ func lateTestCompare(t *testing.T, name string, pos int32, value int32) *pbplan.
 	boolType := types.T_bool.ToType()
 	fn, err := function.GetFunctionByName(context.Background(), name, []types.Type{intType, intType})
 	require.NoError(t, err)
-	return &pbplan.Expr{
-		Typ: plan.MakePlan2Type(&boolType),
-		Expr: &pbplan.Expr_F{F: &pbplan.Function{
-			Func: &pbplan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()},
-			Args: []*pbplan.Expr{
-				lateTestCol(pos, intType),
-				{
-					Typ:  plan.MakePlan2Type(&intType),
-					Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{Value: &pbplan.Literal_I32Val{I32Val: value}}},
-				},
-			},
-		}},
-	}
+	return pbplan.NewFunctionExpr(plan.MakePlan2Type(&boolType), &pbplan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()}, []*pbplan.Expr{
+		lateTestCol(pos, intType),
+		pbplan.NewLiteralExpr(plan.MakePlan2Type(&intType), &pbplan.Literal{Value: &pbplan.Literal_I32Val{I32Val: value}}),
+	})
 }
 
 func TestConfigureLateMaterialization(t *testing.T) {

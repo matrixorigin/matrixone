@@ -41,8 +41,7 @@ func routineCatalogResult(columns int, rows ...[]interface{}) *MysqlResultSet {
 func TestHandleShowCreateRoutine(t *testing.T) {
 	ses := newTestSession(t, gomock.NewController(t))
 	t.Cleanup(ses.Close)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	previousExec := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec { return bh }
 	t.Cleanup(func() { NewBackgroundExec = previousExec })

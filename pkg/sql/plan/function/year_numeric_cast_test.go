@@ -42,9 +42,7 @@ func TestYearCastNumericAndNull(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := NewFunctionTestInput(year, []types.MoYear{2024, 0}, nulls)
-			test := NewFunctionTestCase(proc, []FunctionTestInput{input, tc.target}, tc.expect, NewCast)
-			ok, info := test.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, NewCast, tc.expect, input, tc.target)
 		})
 	}
 }
@@ -89,10 +87,7 @@ func TestYearCastIntegerRangeAndAssignment(t *testing.T) {
 				NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2024, 0, 0}, nulls),
 				NewFunctionTestInput(tc.target, emptyCastTargetValues(tc.target), nil),
 			}
-			test := NewFunctionTestCase(proc, inputs,
-				NewFunctionTestResult(tc.target, tc.wantErr, tc.want, nulls), tc.fn)
-			ok, info := test.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, NewFunctionTestResult(tc.target, tc.wantErr, tc.want, nulls), inputs...)
 			if tc.wantWarning {
 				require.Equal(t, []numericWarning{{
 					code: moerr.ER_WARN_DATA_OUT_OF_RANGE,

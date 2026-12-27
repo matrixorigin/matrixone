@@ -85,21 +85,12 @@ func TestExplicitCastRuntimeBinaryNullabilityEval(t *testing.T) {
 	dstPlanTyp.NotNullable = true
 
 	build := func() *plan.Expr {
-		colExpr := &plan.Expr{
-			Typ:  srcPlanTyp,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "c"}},
-		}
+		colExpr := plan.NewColExpr(srcPlanTyp, 0, 0, "c")
 		targetArg := &plan.Expr{
 			Typ:  dstPlanTyp,
 			Expr: &plan.Expr_T{T: &plan.TargetType{}},
 		}
-		return &plan.Expr{
-			Typ: dstPlanTyp,
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: encoded, ObjName: "cast"},
-				Args: []*plan.Expr{colExpr, targetArg},
-			}},
-		}
+		return plan.NewFunctionExpr(dstPlanTyp, &plan.ObjectRef{Obj: encoded, ObjName: "cast"}, []*plan.Expr{colExpr, targetArg})
 	}
 
 	evalCase := func(t *testing.T, input *vector.Vector, wantNull []bool, wantWarnings int) {

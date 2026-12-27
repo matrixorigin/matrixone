@@ -213,6 +213,9 @@ func (CatalogHooks) ParamsFromTree(idx *tree.Index) (map[string]string, error) {
 		if _, ok := metric.OpTypeToUsearchMetric[opType]; !ok {
 			return nil, moerr.NewInvalidInputNoCtxf("invalid op_type. '%s'", opType)
 		}
+		if opType != idx.IndexOption.AlgoParamVectorOpType {
+			return nil, moerr.NewInternalErrorNoCtx("Invalid op_type")
+		}
 		res[catalog.IndexAlgoParamOpType] = idx.IndexOption.AlgoParamVectorOpType
 	} else {
 		res[catalog.IndexAlgoParamOpType] = metric.OpType_L2Distance

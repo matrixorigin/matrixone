@@ -81,8 +81,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("ordinary database-scoped publication binds its publisher", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "sub_acc")
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 
@@ -100,8 +99,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 	})
 
 	t.Run("account-covering publication resolves to the publisher without an id-0 probe", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "*", 0, "*", "all")
 
 		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "pubacc", "pub1")
@@ -113,8 +111,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 	})
 
 	t.Run("sys-published foreign source records under the physical owner", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubPublicationRow(bh, "sys", "pub1", false, 0, "sys", "fsrc_db", 42, "base,v_x", "sub_acc")
 		stubDatabaseOwnerByID(bh, "fsrc_db", 42, 2)
 		stubAccountNameByID(bh, 2, "owner_acc")
@@ -141,8 +138,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 
 	t.Run("general publisher foreign source with cross-account targets is rejected", func(t *testing.T) {
 		// (publisher=2, owner=3, targets={1}) — the finding-10 row shape.
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubDatabaseOwnerByID(bh, "tdb", 42, 3)
 		targetStatus(bh, "acc1", 1)
 		row := &snapshotPublicationRow{
@@ -155,8 +151,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 	})
 
 	t.Run("ACCOUNT ALL targets never admit a general publisher's foreign source", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubDatabaseOwnerByID(bh, "tdb", 42, 3)
 		row := &snapshotPublicationRow{
 			accountID: 2, accountName: "pubacc", pubName: "pub1",
@@ -169,8 +164,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 	})
 
 	t.Run("sys publisher over a foreign source is admitted", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubDatabaseOwnerByID(bh, "tdb", 42, 3)
 		row := &snapshotPublicationRow{
 			accountID: 0, accountName: "sys", pubName: "pub1",
@@ -184,8 +178,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 	t.Run("owner-only targets admit a general publisher's foreign source", func(t *testing.T) {
 		// (publisher=2, owner=3, targets={3}): the publication only returns
 		// the owner's own visibility, so the foreign source stays admitted.
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubDatabaseOwnerByID(bh, "tdb", 42, 3)
 		targetStatus(bh, "acc3", 3)
 		row := &snapshotPublicationRow{
@@ -198,8 +191,7 @@ func TestDeriveSnapshotPublicationSourceGate(t *testing.T) {
 	})
 
 	t.Run("ordinary publication needs no gate", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubDatabaseOwnerByID(bh, "tdb", 42, 2)
 		row := &snapshotPublicationRow{
 			accountID: 2, accountName: "acc2", pubName: "pub1",
@@ -225,24 +217,21 @@ func TestSnapshotPublicationCoverageCheck(t *testing.T) {
 	}
 
 	t.Run("persisted database identity covers the matching target", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCoverage(bh, "pubacc", "tdb", 42, "*", "all")
 		require.NoError(t, checkSnapshotPublicationCoverage(
 			ctx, bh, 100, "pubacc", "pub1", "sub_acc", "tdb", "t1", 42))
 	})
 
 	t.Run("a same-named replacement database id fails coverage (decoy)", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCoverage(bh, "pubacc", "tdb", 42, "*", "all")
 		err := checkSnapshotPublicationCoverage(ctx, bh, 100, "pubacc", "pub1", "sub_acc", "tdb", "t1", 43)
 		require.ErrorContains(t, err, "outside current publication coverage")
 	})
 
 	t.Run("table-limited coverage rejects unlisted tables and database snapshots", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCoverage(bh, "pubacc", "tdb", 42, "t1", "all")
 		require.NoError(t, checkSnapshotPublicationCoverage(ctx, bh, 100, "pubacc", "pub1", "sub_acc", "tdb", "t1", 42))
 		require.ErrorContains(t,
@@ -255,8 +244,7 @@ func TestSnapshotPublicationCoverageCheck(t *testing.T) {
 	})
 
 	t.Run("account-covering coverage admits any concrete database", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCoverage(bh, "pubacc", "*", 0, "*", "all")
 		require.NoError(t, checkSnapshotPublicationCoverage(ctx, bh, 100, "pubacc", "pub1", "sub_acc", "anydb", "t1", 77))
 	})
@@ -355,8 +343,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 	}
 
 	t.Run("unchanged locked row revalidates", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := snapshotPublicationTestBinding()
 		stubBindingReread(bh, binding.row)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
@@ -368,16 +355,14 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 	})
 
 	t.Run("missing locked row fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := snapshotPublicationTestBinding()
 		bh.sql2result[snapshotPublicationPubSQL("pubacc", "pub1", false)] = newMrsEmpty()
 		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
 
 	t.Run("lost membership fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := snapshotPublicationTestBinding()
 		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "other_acc")
 		require.ErrorContains(t, revalidateSnapshotPublicationBinding(ctx, bh, binding),
@@ -385,8 +370,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 	})
 
 	t.Run("retargeted database id fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := snapshotPublicationTestBinding()
 		drifted := *binding.row
 		drifted.databaseID = 43
@@ -395,8 +379,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 	})
 
 	t.Run("shape retarget to account-covering fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := snapshotPublicationTestBinding()
 		drifted := *binding.row
 		drifted.databaseName = "*"
@@ -406,8 +389,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 	})
 
 	t.Run("table dropped from the table list fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := snapshotPublicationTestBinding()
 		drifted := *binding.row
 		drifted.tableList = "t1"
@@ -416,8 +398,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 	})
 
 	t.Run("physical owner drift fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := snapshotPublicationTestBinding()
 		binding.row.accountID = 0
 		binding.row.accountName = "sys"
@@ -468,8 +449,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 	}
 
 	t.Run("intact alias binding revalidates", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := aliasBinding()
 		stubBindingReread(bh, binding.row)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
@@ -479,8 +459,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 	})
 
 	t.Run("N rebound to another publication fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := aliasBinding()
 		stubBindingReread(bh, binding.row)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
@@ -490,8 +469,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 	})
 
 	t.Run("N recreated as a local database fails closed", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := aliasBinding()
 		stubBindingReread(bh, binding.row)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
@@ -501,8 +479,7 @@ func TestRevalidateSnapshotPublicationAliasBinding(t *testing.T) {
 	})
 
 	t.Run("N dropped and recreated keeps no stale database id", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		binding := aliasBinding()
 		stubBindingReread(bh, binding.row)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
@@ -541,8 +518,7 @@ func TestBindPublicationSnapshotRecordForDropDatabase(t *testing.T) {
 	}
 
 	t.Run("table-limited publication never deletes a database snapshot", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "pubacc", "tdb", "", 42, 10)
 		before := *record
 		err := bindPublicationSnapshotRecordForDrop(ctx, bh, dbRow("t1", 42), 100, record)
@@ -551,15 +527,13 @@ func TestBindPublicationSnapshotRecordForDropDatabase(t *testing.T) {
 	})
 
 	t.Run("whole-database publication deletes the matching database record", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "pubacc", "tdb", "", 42, 10)
 		require.NoError(t, bindPublicationSnapshotRecordForDrop(ctx, bh, dbRow("*", 42), 100, record))
 	})
 
 	t.Run("a same-named replaced database's stale objId is rejected", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "pubacc", "tdb", "", 41, 10)
 		before := *record
 		err := bindPublicationSnapshotRecordForDrop(ctx, bh, dbRow("*", 42), 100, record)
@@ -574,16 +548,14 @@ func TestBindPublicationSnapshotRecordForDropDatabase(t *testing.T) {
 			databaseName: "*", databaseID: 0, tableList: "*", accountList: "all",
 		}
 		t.Run("current anchor admits the matching objId", func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[anchorSQL] = newMrsForPublicationColumns(
 				[]string{"dat_id", "dat_type"}, [][]interface{}{{uint64(88), ""}})
 			record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "pubacc", "otherdb", "", 88, 10)
 			require.NoError(t, bindPublicationSnapshotRecordForDrop(ctx, bh, row, 100, record))
 		})
 		t.Run("stale objId after replacement is rejected", func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[anchorSQL] = newMrsForPublicationColumns(
 				[]string{"dat_id", "dat_type"}, [][]interface{}{{uint64(89), ""}})
 			record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "pubacc", "otherdb", "", 88, 10)
@@ -593,8 +565,7 @@ func TestBindPublicationSnapshotRecordForDropDatabase(t *testing.T) {
 			require.Equal(t, before, *record)
 		})
 		t.Run("dropped anchor database fails closed", func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[anchorSQL] = newMrsEmpty()
 			record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "pubacc", "otherdb", "", 88, 10)
 			require.ErrorContains(t, bindPublicationSnapshotRecordForDrop(ctx, bh, row, 100, record),
@@ -603,8 +574,7 @@ func TestBindPublicationSnapshotRecordForDropDatabase(t *testing.T) {
 	})
 
 	t.Run("account snapshots delete only for account-covering rows of the publisher", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		covering := &snapshotPublicationRow{
 			accountID: 100, accountName: "pubacc", pubName: "pub1",
 			databaseName: "*", databaseID: 0, tableList: "*", accountList: "all",
@@ -622,8 +592,7 @@ func TestBindPublicationSnapshotRecordForDropDatabase(t *testing.T) {
 	})
 
 	t.Run("cluster-level records are never deletable through a publication", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELCLUSTER.String(), "pubacc", "", "", 0, 10)
 		require.ErrorContains(t, bindPublicationSnapshotRecordForDrop(ctx, bh, dbRow("*", 42), 100, record),
 			"outside the publication's scope")
@@ -680,8 +649,7 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 	}
 
 	t.Run("coverage pins the recorded table name", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "tdb", "t3", 777, 10)
 		before := *record
 		err := bindPublicationSnapshotRecordForDrop(ctx, bh, row("t1,t2"), phys, record)
@@ -690,16 +658,14 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 	})
 
 	t.Run("the record's database qualifier pins the publication database", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "otherdb", "t1", 777, 10)
 		require.ErrorContains(t, bindPublicationSnapshotRecordForDrop(ctx, bh, row("*"), phys, record),
 			"outside the publication's scope")
 	})
 
 	t.Run("current-row binding honors the recorded logical id (COPY ALTER continuity)", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCurrent(bh, "tdb", "t1", 777)
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "tdb", "t1", 777, 10)
 		require.NoError(t, bindPublicationSnapshotRecordForDrop(ctx, bh, row("*"), phys, record),
@@ -707,8 +673,7 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 	})
 
 	t.Run("a drop/recreate replacement with a fresh logical id is rejected", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCurrent(bh, "tdb", "t1", 900)
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "tdb", "t1", 777, 10)
 		before := *record
@@ -719,16 +684,14 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 	})
 
 	t.Run("table-limited publication admits its listed table through logical identity", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCurrent(bh, "tdb", "t1", 777)
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "tdb", "t1", 777, 10)
 		require.NoError(t, bindPublicationSnapshotRecordForDrop(ctx, bh, row("t1,t2"), phys, record))
 	})
 
 	t.Run("name-absent state under a table-limited list fails closed (finding 15)", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCurrent(bh, "tdb", "t1")
 		stubHistory(bh, 777, 10, 42)
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "tdb", "t1", 777, 10)
@@ -742,8 +705,7 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 	})
 
 	t.Run("name-absent state under whole-database coverage uses the historical fallback", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubCurrent(bh, "tdb", "t1")
 		stubHistory(bh, 777, 10, 42)
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "tdb", "t1", 777, 10)
@@ -760,8 +722,7 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 			{"a foreign-database row fails closed", []uint64{43}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				bh := &backgroundExecTest{}
-				bh.init()
+				bh := newBackgroundExecTest()
 				stubCurrent(bh, "tdb", "t1")
 				stubHistory(bh, 777, 10, tc.dbIDs...)
 				record := snapshotDropRecord(tree.SNAPSHOTLEVELTABLE.String(), "pubacc", "tdb", "t1", 777, 10)
@@ -780,8 +741,7 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 			accountID: phys, accountName: "pubacc", pubName: "pub1",
 			databaseName: "*", databaseID: 0, tableList: "*", accountList: "all",
 		}
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[anchorSQL] = newMrsForPublicationColumns(
 			[]string{"dat_id", "dat_type"}, [][]interface{}{{uint64(88), ""}})
 		stubCurrent(bh, "otherdb", "t9", 555)
@@ -802,16 +762,14 @@ func TestBindPublicationSnapshotRecordForDropForeignSource(t *testing.T) {
 	}
 
 	t.Run("records bind under the physical owner's name", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubAccountNameByID(bh, 2, "owner_acc")
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "owner_acc", "fsrc_db", "", 42, 10)
 		require.NoError(t, bindPublicationSnapshotRecordForDrop(ctx, bh, row, 2, record))
 	})
 
 	t.Run("the publisher's own same-named record is rejected and intact", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stubAccountNameByID(bh, 2, "owner_acc")
 		record := snapshotDropRecord(tree.SNAPSHOTLEVELDATABASE.String(), "sys", "fsrc_db", "", 42, 10)
 		before := *record
@@ -925,8 +883,7 @@ func TestAdmitLifecycleRCSplitKeyOrder(t *testing.T) {
 	newRun := func(t *testing.T) (*Session, *backgroundExecTest, *recordingAdmissionLockOps) {
 		t.Helper()
 		ses := newFeatureLimitTestSession(t)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		snapshotQuotaAdmissionSurface(bh, 7, "table")
 		fake := &recordingAdmissionLockOps{proc: testutil.NewProc(t), bh: bh}
 		stub := gostub.Stub(&beginLifecycleAdmission,
@@ -1123,9 +1080,7 @@ func newPublicationCreateFixture(
 ) *publicationCreateFixture {
 	t.Helper()
 	ses := newTestSession(t, ctrl)
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
+	pu := newTestParameterUnit()
 	setPu("", pu)
 	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
 	rm, _ := NewRoutineManager(ctx, "")
@@ -1158,8 +1113,7 @@ func newPublicationCreateFixture(
 	ses.proc = testutil.NewProc(t)
 	ses.proc.Base.TxnOperator = txnOp
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	return &publicationCreateFixture{
 		ses:   ses,
 		ctx:   ctx,
@@ -1681,8 +1635,7 @@ func TestLockPublicationSnapshotOwnerSequence(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("generation then locked row then owner resolution", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		liveSQL := "select account_id from mo_catalog.mo_account where account_name = 'sub_acc'"
 		bh.sql2result[liveSQL] = newMrsForCheckTenant([][]interface{}{{uint64(3), "sub_acc", "open", 0}})
 		stubPublicationRow(bh, "sys", "pub1", true, 0, "sys", "fsrc_db", 42, "*", "sub_acc")
@@ -1700,8 +1653,7 @@ func TestLockPublicationSnapshotOwnerSequence(t *testing.T) {
 	})
 
 	t.Run("a retired subscriber generation fails before the publication read", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		liveSQL := "select account_id from mo_catalog.mo_account where account_name = 'sub_acc'"
 		bh.sql2result[liveSQL] = newMrsForCheckTenant([][]interface{}{{uint64(9), "sub_acc", "open", 0}})
 		_, _, err := lockPublicationSnapshotOwner(ctx, bh, "sys", "pub1", "sub_acc", 3)

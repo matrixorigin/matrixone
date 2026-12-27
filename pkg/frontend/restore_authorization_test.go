@@ -60,8 +60,7 @@ func TestPrepareRestoreOwnershipRetainsPrincipalIDs(t *testing.T) {
 	const oldRoles = "select cast(role_id as char), role_name from mo_catalog.mo_role {MO_TS = 42} where role_id in (2,4)"
 	const currentRoles = "select cast(role_id as char), role_name from mo_catalog.mo_role where role_id in (2,4) order by role_id for update"
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	lockedDatabase, err := getSqlForCheckDatabaseByAccount(defines.AttachAccountId(t.Context(), 10), "app")
 	require.NoError(t, err)
 	lockedDatabase = strings.TrimSuffix(lockedDatabase, ";") + " for update;"
@@ -177,8 +176,7 @@ func TestPartialRestoreFKSourceScope(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 10)
 	info := &tableInfo{dbName: "app", tblName: "t"}
 	source := newPartialRestoreSource([]*tableInfo{info})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	keys := []string{genKey("app", "t"), genKey("app", "hidden"), genKey("other", "t")}
 	snapshot, err := getTableInfoMap(ctx, "", bh, nil, "app", "", keys, source)
 	require.NoError(t, err)
@@ -195,8 +193,7 @@ func TestPartialRestoreRebindsOnlyCurrentScopedIDs(t *testing.T) {
 	const databases = "select cast(dat_id as char), datname from mo_catalog.mo_database where account_id = 20 and datname = 'app'"
 	const lockSQL = databases + " for update"
 	const tables = "select cast(coalesce(rel_logical_id, rel_id) as char), reldatabase, relname, relkind from mo_catalog.mo_tables where account_id = 20 and reldatabase = 'app'"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[databases] = newMrsForRestoreStringRows([]string{"id", "name"}, [][]interface{}{{"10", "app"}})
 	bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"id", "db", "name", "kind"}, [][]interface{}{
 		{"100", "app", "t", catalog.SystemOrdinaryRel}, {"101", "app", "v", catalog.SystemViewRel},
@@ -229,8 +226,7 @@ func TestPartialRestoreRebindsOnlyCurrentScopedIDs(t *testing.T) {
 func TestPartialRestoreKeepsUnchangedIdentities(t *testing.T) {
 	const databases = "select cast(dat_id as char), datname from mo_catalog.mo_database where account_id = 20 and datname = 'app'"
 	const tables = "select cast(coalesce(rel_logical_id, rel_id) as char), reldatabase, relname, relkind from mo_catalog.mo_tables where account_id = 20 and reldatabase = 'app'"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[databases] = newMrsForRestoreStringRows([]string{"id", "name"}, [][]interface{}{{"10", "app"}})
 	bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"id", "db", "name", "kind"}, [][]interface{}{
 		{"100", "app", "t", catalog.SystemOrdinaryRel},
@@ -248,8 +244,7 @@ func TestPartialRestoreReplaysGrantsAfterDropWithUnchangedLogicalID(t *testing.T
 	const lockSQL = "select cast(dat_id as char), datname from mo_catalog.mo_database where account_id = 20 and datname = 'app' for update"
 	const tables = "select cast(coalesce(rel_logical_id, rel_id) as char), reldatabase, relname, relkind from mo_catalog.mo_tables where account_id = 20 and reldatabase = 'app' and relname = 't'"
 	const predicate = "(obj_id in (100) and (obj_type in ('table','view') and privilege_level in ('t','d.t')))"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"id", "db", "name", "kind"}, [][]interface{}{{"100", "app", "t", catalog.SystemOrdinaryRel}})
 	query := rolePrivilegeRestoreSelectSQL + " where " + predicate + " for update"
 	bh.sql2result[query] = newMrsForRestoreStringRows(make([]string, 10), [][]interface{}{
@@ -286,8 +281,7 @@ func TestPartialRestorePropagatesCatalogReadFailures(t *testing.T) {
 		{"rebind tables", tables, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[databases] = newMrsForRestoreStringRows([]string{"id", "name"}, [][]interface{}{{"10", "app"}})
 			bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"id", "db", "name", "kind"}, [][]interface{}{
 				{"100", "app", "t", catalog.SystemOrdinaryRel},
@@ -348,8 +342,7 @@ func TestRestorePrincipalMapIdentityContinuity(t *testing.T) {
 		{"duplicate principal", [][]interface{}{{"3", "owner"}, {"3", "renamed"}}, [][]interface{}{{"100"}}, nil, "duplicate restore principal identity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[historic] = newMrsForRestoreStringRows([]string{"id", "name"}, [][]interface{}{{"3", "owner"}, {"4", "deleted"}})
 			bh.sql2result[current] = newMrsForRestoreStringRows([]string{"id", "name"}, tc.live)
 			bh.sql2result[generation+" {MO_TS = 42}"+filter] = newMrsForRestoreStringRows([]string{"id"}, [][]interface{}{{"100"}})
@@ -389,8 +382,7 @@ func TestRestorePrincipalMapReservedSlotsAcrossGenerations(t *testing.T) {
 		{"wrong bootstrap name", "mo_user", "user_id", "replacement", sysAccountID, rootID, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			nameColumn := "role_name"
 			if tc.table == "mo_user" {
 				nameColumn = "user_name"

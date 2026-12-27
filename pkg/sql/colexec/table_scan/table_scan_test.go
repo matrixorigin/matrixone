@@ -218,49 +218,23 @@ func TestInlineFilter(t *testing.T) {
 
 	// makeColRef creates a column reference expression
 	makeColRef := func(colPos int32, name string) *pbplan.Expr {
-		return &pbplan.Expr{
-			Typ: plan.MakePlan2Type(&int32Type),
-			Expr: &pbplan.Expr_Col{
-				Col: &pbplan.ColRef{
-					RelPos: 0,
-					ColPos: colPos,
-					Name:   name,
-				},
-			},
-		}
+		return pbplan.NewColExpr(plan.MakePlan2Type(&int32Type), 0, colPos, name)
 	}
 
 	// makeInt32Const creates an int32 literal expression
 	makeInt32Const := func(v int32) *pbplan.Expr {
-		return &pbplan.Expr{
-			Typ: pbplan.Type{
-				Id:          int32(types.T_int32),
-				NotNullable: true,
-			},
-			Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{
-				Isnull: false,
-				Value:  &pbplan.Literal_I32Val{I32Val: v},
-			}},
-		}
+		return pbplan.NewLiteralExpr(
+			pbplan.Type{Id: int32(types.T_int32), NotNullable: true},
+			&pbplan.Literal{Isnull: false, Value: &pbplan.Literal_I32Val{I32Val: v}},
+		)
 	}
 
 	// makeGtFilter creates: colRef > constVal
 	makeGtFilter := func(colPos int32, colName string, threshold int32) *pbplan.Expr {
-		return &pbplan.Expr{
-			Typ: plan.MakePlan2Type(&boolType),
-			Expr: &pbplan.Expr_F{
-				F: &pbplan.Function{
-					Func: &pbplan.ObjectRef{
-						ObjName: ">",
-						Obj:     gtFuncID,
-					},
-					Args: []*pbplan.Expr{
-						makeColRef(colPos, colName),
-						makeInt32Const(threshold),
-					},
-				},
-			},
-		}
+		return pbplan.NewFunctionExpr(plan.MakePlan2Type(&boolType), &pbplan.ObjectRef{ObjName: ">", Obj: gtFuncID}, []*pbplan.Expr{
+			makeColRef(colPos, colName),
+			makeInt32Const(threshold),
+		})
 	}
 
 	// Test schema: col_a(int32, output), col_b(int32, filter-only), col_c(int32, output)
@@ -452,13 +426,10 @@ func TestInlineFilter(t *testing.T) {
 
 	// makeConstBool creates a const bool literal expression (evaluates to a const vector)
 	makeConstBool := func(v bool) *pbplan.Expr {
-		return &pbplan.Expr{
-			Typ: pbplan.Type{Id: int32(types.T_bool), NotNullable: true},
-			Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{
-				Isnull: false,
-				Value:  &pbplan.Literal_Bval{Bval: v},
-			}},
-		}
+		return pbplan.NewLiteralExpr(
+			pbplan.Type{Id: int32(types.T_bool), NotNullable: true},
+			&pbplan.Literal{Isnull: false, Value: &pbplan.Literal_Bval{Bval: v}},
+		)
 	}
 
 	t.Run("const false filter eliminates all rows via SetRowCount", func(t *testing.T) {

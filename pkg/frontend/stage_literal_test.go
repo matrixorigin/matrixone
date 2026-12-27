@@ -23,7 +23,6 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,9 +84,7 @@ func TestAlterStageLaterUpdateFailureRollsBack(t *testing.T) {
 			ses := newSes(&privilege{}, ctrl)
 			defer ses.Close()
 			ctx := ses.GetTxnHandler().GetTxnCtx()
-			bh := &backgroundExecTest{}
-			bh.init()
-			stub := gostub.StubFunc(&NewBackgroundExec, bh)
+			bh, stub := stubBackgroundExec()
 			defer stub.Reset()
 			credentials := []string{"AWS_SECRET_KEY", "quoted'value=pad"}
 			if badInput {

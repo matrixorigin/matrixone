@@ -91,8 +91,8 @@ func TestPreparedGeometrySRIDUsesCurrentConfiguration(t *testing.T) {
 					stmt.Free()
 				}
 				require.Nil(t, comp)
-				require.Nil(t, cw.runtimeCachePlan, "value-dependent SRID metadata must be rebuilt for each execution")
-				require.Nil(t, prepared.runtimePlan)
+				require.Nil(t, cw.pendingRuntime.plan, "value-dependent SRID metadata must be rebuilt for each execution")
+				require.Nil(t, prepared.runtime.plan)
 				require.True(t, proto.Equal(snapshot, original), "execution must not mutate the PREPARE plan")
 				if run.fails {
 					require.Error(t, err)

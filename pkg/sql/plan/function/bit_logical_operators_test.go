@@ -191,15 +191,11 @@ func TestBitToBoolCastTruthiness(t *testing.T) {
 	run := func(t *testing.T, width int32, values []uint64, nulls []bool, expected []bool) {
 		t.Helper()
 		from := types.New(types.T_bit, width, 0)
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(from, values, nulls),
-				NewFunctionTestInput(types.T_bool.ToType(), []bool{}, nil),
-			},
+		checkFunction(t, proc, NewCast,
 			NewFunctionTestResult(types.T_bool.ToType(), false, expected, nulls),
-			NewCast)
-		ok, info := fc.RunAndFree()
-		require.True(t, ok, info)
+			NewFunctionTestInput(from, values, nulls),
+			NewFunctionTestInput(types.T_bool.ToType(), []bool{}, nil),
+		)
 	}
 
 	t.Run("bit8", func(t *testing.T) {

@@ -1920,13 +1920,7 @@ func TestBindWindowFuncExprValidationAndHelpers(t *testing.T) {
 	t.Run("bound window result in frame is rejected", func(t *testing.T) {
 		binder := testWindowValidationBinder()
 		binder.makeFrameValueFunc = func(tree.Expr, *planpb.Type) (*planpb.Expr, error) {
-			return &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_int64)},
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: 9,
-					ColPos: 0,
-				}},
-			}, nil
+			return GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 9, 0), nil
 		}
 		ctx := &BindContext{windowTag: 9, windowByAst: make(map[string]int32)}
 		ws := testRowsWindowSpec()
@@ -2278,21 +2272,13 @@ func TestContainsTagCoversWindowSubAndCorrBranches(t *testing.T) {
 	windowExpr := &planpb.Expr{
 		Expr: &planpb.Expr_W{
 			W: &planpb.WindowSpec{
-				WindowFunc: &planpb.Expr{
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{RelPos: 1},
-					},
-				},
+				WindowFunc: GetColExpr(planpb.Type{}, 1, 0),
 				PartitionBy: []*planpb.Expr{
 					{
 						Expr: &planpb.Expr_List{
 							List: &planpb.ExprList{
 								List: []*planpb.Expr{
-									{
-										Expr: &planpb.Expr_Col{
-											Col: &planpb.ColRef{RelPos: 2},
-										},
-									},
+									GetColExpr(planpb.Type{}, 2, 0),
 								},
 							},
 						},
@@ -2319,11 +2305,7 @@ func TestContainsTagCoversWindowSubAndCorrBranches(t *testing.T) {
 	require.True(t, containsTag(&planpb.Expr{
 		Expr: &planpb.Expr_Sub{
 			Sub: &planpb.SubqueryRef{
-				Child: &planpb.Expr{
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{RelPos: 4},
-					},
-				},
+				Child: GetColExpr(planpb.Type{}, 4, 0),
 			},
 		},
 	}, 4))

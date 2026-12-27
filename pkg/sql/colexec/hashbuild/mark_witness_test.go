@@ -47,12 +47,7 @@ func makeMarkWitnessInt64Batch(t *testing.T, mp *mpool.MPool, vals []int64, null
 
 func makeMarkWitnessEqExpr(t *testing.T, target int64) *plan.Expr {
 	t.Helper()
-	colExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0},
-		},
-	}
+	colExpr := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	constExpr := plan2.MakePlan2Int64ConstExprWithType(target)
 	expr, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "=", []*plan.Expr{constExpr, colExpr})
 	require.NoError(t, err)
@@ -164,10 +159,7 @@ func TestHashBuildMarkWitnessEarlyStopAndThreeValuedLogic(t *testing.T) {
 		falseExec.Free()
 
 		// Const NULL
-		nullExec, err := colexec.NewExpressionExecutor(proc, &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		})
+		nullExec, err := colexec.NewExpressionExecutor(proc, plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Isnull: true}))
 		require.NoError(t, err)
 		found, err = evaluateMarkWitness(proc, nullExec, b)
 		require.NoError(t, err)
@@ -180,10 +172,7 @@ func TestHashBuildMarkWitnessEarlyStopAndThreeValuedLogic(t *testing.T) {
 		require.False(t, found)
 
 		// Eval error fallback in build() when not canceled: abandons early stop without erroring
-		colExpr := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-		}
+		colExpr := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 		badStr := plan2.MakePlan2StringConstExprWithType("not_an_int")
 		castBad, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "cast", []*plan.Expr{
 			badStr,

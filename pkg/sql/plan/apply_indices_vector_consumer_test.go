@@ -88,15 +88,10 @@ func newTopKPlan(t *testing.T, limit uint64, projListLen int) topKPlan {
 		NodeType: plan.Node_SORT,
 		Children: []int32{childNodeID},
 		OrderBy: []*plan.OrderBySpec{{
-			Expr: &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_float64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: 1}},
-			},
+			Expr: GetColExpr(plan.Type{Id: int32(types.T_float64)}, projectTag, 1),
 			Flag: plan.OrderBySpec_ASC,
 		}},
-		Limit: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_U64Val{U64Val: limit},
-		}}},
+		Limit: plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: limit}}),
 	}
 	sortNodeID := builder.appendNode(sortNode, ctx)
 
@@ -259,10 +254,7 @@ func TestApplyVectorIndexForSortContext_NilIdxColMap(t *testing.T) {
 // the column remap goes into idxColMap so ancestors pick it up on the way out.
 func TestSpliceVectorRewrite_AnchorAwareness(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, newVectorJoinMockCtx(t), false, true)
-	scoreExpr := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 99, ColPos: 1}},
-	}
+	scoreExpr := GetColExpr(plan.Type{Id: int32(types.T_float64)}, 99, 1)
 	remap := map[[2]int32]*plan.Expr{{7, 1}: scoreExpr}
 
 	// Project anchor: repoint + apply remap locally, return the original id.

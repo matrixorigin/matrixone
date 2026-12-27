@@ -105,7 +105,7 @@ func calendarIntervalOverloads() []overload {
 	for i, source := range sources {
 		result[i] = overload{overloadId: i, args: []types.T{source, types.T_int64},
 			retType: func([]types.Type) types.Type { return types.T_int64.ToType() },
-			newOp:   func() executeLogicOfOverload { return ToCalendarInterval }}
+			eval:    ToCalendarInterval}
 	}
 	return result
 }

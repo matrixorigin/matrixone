@@ -37,7 +37,7 @@ func TestViewDefinitionFunctionRegistration(t *testing.T) {
 	require.Equal(t, MO_VIEW_DEFINITION, registered.functionId)
 	require.Len(t, registered.Overloads, 1)
 	require.Equal(t, types.T_text, registered.Overloads[0].retType(nil).Oid)
-	require.NotNil(t, registered.Overloads[0].newOp())
+	require.NotNil(t, registered.Overloads[0].testEval(t))
 
 	function, err := GetFunctionByName(
 		context.Background(), "mo_view_definition", []types.Type{types.T_varchar.ToType()})
@@ -50,7 +50,7 @@ func TestViewDefinitionFunctionRegistration(t *testing.T) {
 	require.Equal(t, MO_VIEW_CHECK_OPTION, registered.functionId)
 	require.Len(t, registered.Overloads, 1)
 	require.Equal(t, types.T_varchar, registered.Overloads[0].retType(nil).Oid)
-	require.NotNil(t, registered.Overloads[0].newOp())
+	require.NotNil(t, registered.Overloads[0].testEval(t))
 	function, err = GetFunctionByName(
 		context.Background(), "mo_view_check_option", []types.Type{types.T_varchar.ToType()})
 	require.NoError(t, err)

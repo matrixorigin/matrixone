@@ -185,10 +185,7 @@ func TestExpressionRecoveryStringCastBound(t *testing.T) {
 				require.NoError(t, h.op.releaseRecoveryCapacity(h.account, false))
 				h.close(t)
 			})
-			source := &plan.Expr{
-				Typ:  plan.Type{Id: int32(tc.source), Width: 10},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			}
+			source := plan.NewColExpr(plan.Type{Id: int32(tc.source), Width: 10}, 0, 0, "")
 			target := &plan.Expr{
 				Typ:  plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen},
 				Expr: &plan.Expr_T{T: &plan.TargetType{}},
@@ -268,14 +265,8 @@ func TestExpressionRecoveryLiteralBound(t *testing.T) {
 		{"varchar", text(types.T_varchar, "open")},
 		{"empty char", text(types.T_char, "")},
 		{"long text", text(types.T_text, strings.Repeat("x", 200<<10))},
-		{"null", &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}},
-		{"int64", &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 7}}},
-		}},
+		{"null", plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Isnull: true})},
+		{"int64", plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 7}})},
 		{"array text", func() *plan.Expr {
 			expr := text(types.T_array_float64, "["+strings.Repeat("1,", dimension-1)+"1]")
 			expr.Typ.Width = dimension
@@ -320,14 +311,8 @@ func TestExpressionRecoveryLiteralBound(t *testing.T) {
 func TestExpressionRecoveryKeyWithStringConstant(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar), Width: 10},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
-	constant := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar), Width: 4},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "open"}}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 10}, 0, 0, "")
+	constant := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar), Width: 4}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "open"}})
 	key, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "field", []*plan.Expr{column, constant})
 	require.NoError(t, err)
 	peak, err := expressionRecoveryBytes(proc, []*plan.Expr{key}, 8192, false)

@@ -246,9 +246,7 @@ func TestDedupJoinEmitsOrderedODKUActions(t *testing.T) {
 			buildBat.SetRowCount(rowCount)
 			probeBat := makeInt32Batch(proc.Mp(), [][]int32{{tc.probeKey}, {5}}, nil)
 			conditions := [][]*plan.Expr{{newExpr(0, int32Typ)}, {newExpr(0, int32Typ)}}
-			updateExpr := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I32Val{I32Val: 777},
-			}}}
+			updateExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 777}})
 			fkColIdx := int32(1)
 			if tc.fkTracksKey {
 				fkColIdx = 0
@@ -433,12 +431,7 @@ func TestDedupJoinUpdateRestoresProbeVectors(t *testing.T) {
 				{newExpr(0, int32Typ)},
 			}
 			updateValue := int32(777)
-			updateExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Value: &plan.Literal_I32Val{I32Val: updateValue},
-				}},
-			}
+			updateExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: updateValue}})
 
 			dedupArg := &DedupJoin{
 				LeftTypes:  []types.Type{int32Typ, int32Typ},

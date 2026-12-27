@@ -92,10 +92,8 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				aggName: "percent_rank",
+				retType:    returnsFloat64,
+				aggName:    "percent_rank",
 			},
 		},
 	},
@@ -283,9 +281,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -298,9 +294,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -313,9 +307,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -328,9 +320,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -343,9 +333,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -358,9 +346,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -373,9 +359,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -388,9 +372,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -403,9 +385,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -418,9 +398,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
+				retType:    returnsFloat64,
 			},
 		},
 	},
@@ -433,9 +411,7 @@ var supportedWindowInNewFramework = []FuncNew{
 			{
 				overloadId: 0,
 				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
+				retType:    returnsInt64,
 			},
 		},
 	},
