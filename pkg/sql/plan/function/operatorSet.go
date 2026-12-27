@@ -93,20 +93,26 @@ func mixedConditionalStringType(source []types.Type) (types.Type, bool) {
 	}
 	result := types.T_varchar.ToType()
 	if needsLOB {
-		// TEXT widths are byte capacities. A zero-width expression is
-		// unbounded at runtime but becomes ordinary TEXT (65535 bytes) in
-		// CREATE TABLE AS SELECT. Publish a sufficient SQL subtype instead.
 		result = types.T_text.ToType()
-		switch {
-		case bound.unknown || bound.bytes > types.MaxMediumTextLen:
-			result.Width = types.MaxLongTextLen
-		case bound.bytes > types.MaxStringSize:
-			result.Width = types.MaxMediumTextLen
-		case bound.bytes <= types.MaxTinyTextLen:
-			result.Width = types.MaxTinyTextLen
-		}
+		result.Width = conditionalTextWidth(bound)
 	}
 	return commonConditionalStringType(result, source), true
+}
+
+// conditionalTextWidth chooses a SQL byte capacity that survives both implicit
+// casts and CTAS. An unknown bound needs the widest subtype if the caller
+// cannot keep the ordinary TEXT marker.
+func conditionalTextWidth(bound stringResultBound) int32 {
+	switch {
+	case bound.unknown || bound.bytes > types.MaxMediumTextLen:
+		return types.MaxLongTextLen
+	case bound.bytes > types.MaxStringSize:
+		return types.MaxMediumTextLen
+	case bound.bytes <= types.MaxTinyTextLen:
+		return types.MaxTinyTextLen
+	default:
+		return 0 // ordinary TEXT
+	}
 }
 
 // conditionalTemporalCommonType keeps the widest temporal precision when a

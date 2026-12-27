@@ -301,49 +301,45 @@ func commonConditionalStringType(result types.Type, source []types.Type) types.T
 		return result
 	}
 
-	allText := true
-	hasText := false
-	hasUnboundedText := false
+	var hasText bool
+	var bound stringResultBound
 	maxWidth := int32(-1)
 	for _, typ := range source {
 		switch typ.Oid {
 		case types.T_any:
-			// An untyped NULL has no width or collation of its own.
-		case types.T_char, types.T_varchar:
+			continue
+		case types.T_char, types.T_varchar, types.T_text:
 			hasText = true
-			if typ.Width > maxWidth {
-				maxWidth = typ.Width
-			}
 		case types.T_uuid:
-			if width := formattedScalarStringType(typ).Width; width > maxWidth {
-				maxWidth = width
-			}
-		case types.T_text:
-			hasText = true
-			// Width zero is ordinary unbounded TEXT. The non-zero values are
-			// persisted TINYTEXT/MEDIUMTEXT/LONGTEXT markers and must remain
-			// bounded when all conditional branches carry the same family.
-			switch typ.Width {
-			case types.MaxTinyTextLen, types.MaxMediumTextLen, types.MaxLongTextLen:
-				// A persisted TEXT-family subtype marker is a proven bound.
-			default:
-				// Width zero is plain TEXT; any other value is an unknown legacy
-				// representation. Both must fail closed to unbounded TEXT.
-				hasUnboundedText = true
-			}
-			if typ.Width > maxWidth {
-				maxWidth = typ.Width
-			}
+			// A UUID contributes its formatted width only alongside text.
 		default:
-			allText = false
+			return result
+		}
+		if result.Oid == types.T_text {
+			// TEXT capacity counts bytes, while CHAR and VARCHAR widths count
+			// characters. Compare all value branches in the same unit.
+			input := formattedStringByteBound(typ)
+			bound.unknown = bound.unknown || input.unknown
+			bound.bytes = max(bound.bytes, input.bytes)
+		} else {
+			if typ.Oid == types.T_uuid {
+				typ = formattedScalarStringType(typ)
+			}
+			maxWidth = max(maxWidth, typ.Width)
 		}
 	}
-	if hasText && allText {
-		if result.Oid == types.T_text && hasUnboundedText {
-			result.Width = 0
-		} else if maxWidth >= 0 {
-			result.Width = maxWidth
-		}
+	if !hasText {
+		return result
+	}
+	switch {
+	case result.Oid == types.T_text && bound.unknown && bound.bytes <= types.MaxStringSize:
+		// Keep unbounded TEXT when every known peer fits ordinary TEXT.
+		// A wider peer requires a persistent subtype even with a zero-width arm.
+		result.Width = 0
+	case result.Oid == types.T_text:
+		result.Width = conditionalTextWidth(bound)
+	case maxWidth >= 0:
+		result.Width = maxWidth
 	}
 	return result
 }

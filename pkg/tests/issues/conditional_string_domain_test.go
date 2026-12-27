@@ -76,6 +76,19 @@ func TestConditionalStringDomain(t *testing.T) {
 			require.Equal(t, tc.want, queryRowsAsText(t, ctx, conn, tc.sql), tc.sql)
 		}
 
+		t.Run("text byte capacity", func(t *testing.T) {
+			testutils.RequireExec(t, ctx, conn, "create table labels(id int, t tinytext, v varchar(255), s text, m mediumtext)")
+			testutils.RequireExec(t, ctx, conn, `insert into labels values
+				(1, null, concat(repeat('中',85),'A'), null, repeat('x',65536)),
+				(2, null, repeat('中',85), 'short', null)`)
+			testutils.RequireExec(t, ctx, conn, "delete from labels where coalesce(t,v) = repeat('中',85)")
+			requireNoWarnings(t, ctx, conn)
+			require.Equal(t, "1", queryRowsAsText(t, ctx, conn, "select id from labels"))
+			testutils.RequireExec(t, ctx, conn, `create table chosen as
+				select ifnull(t,v) as label, case when s is null then m else s end as payload from labels`)
+			require.Equal(t, "256,A,65536", queryRowsAsText(t, ctx, conn, "select length(label), right(label,1), length(payload) from chosen"))
+		})
+
 		t.Run("temporal text fallbacks", func(t *testing.T) {
 			testutils.RequireExec(t, ctx, conn, "create table dates(id int, d date, dt datetime, tm time, s mediumtext)")
 			testutils.RequireExec(t, ctx, conn, "insert into dates values (1, null, null, null, repeat('x', 66560)), (2, '2024-05-01', '2024-05-01 10:00:00', '10:00:00', null)")

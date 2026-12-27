@@ -12597,7 +12597,11 @@ func adjustControlFlowMetadata(name string, args []*Expr, argTypes []types.Type,
 		}
 		for _, idx := range valueIndexes {
 			src, dst := argTypes[idx], argsCastType[idx]
-			// A zero-width expression has no known bound.
+			// Zero denotes ordinary TEXT on a destination. A zero-width
+			// source expression has no proven byte bound.
+			if dst.Width == 0 {
+				dst.Width = types.MaxStringSize
+			}
 			widens := dst.Width == types.MaxLongTextLen || src.Width > 0 && src.Width < dst.Width
 			if src.Oid != types.T_text || !widens {
 				continue

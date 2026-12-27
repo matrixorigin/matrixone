@@ -2217,6 +2217,18 @@ func TestConditionalTextFamilyMarkersStayBounded(t *testing.T) {
 		length int
 	}{
 		{
+			name:   "tinytext fits 63 utf8mb4 characters",
+			result: iffCheck(nil, []types.Type{types.T_bool.ToType(), tiny, types.New(types.T_varchar, 63, 0)}),
+			width:  types.MaxTinyTextLen,
+			length: 3,
+		},
+		{
+			name:   "tinytext cannot hold 64 utf8mb4 characters",
+			result: iffCheck(nil, []types.Type{types.T_bool.ToType(), types.New(types.T_char, 64, 0), tiny}),
+			width:  0, // ordinary TEXT
+			length: 3,
+		},
+		{
 			name:   "case mediumtext",
 			result: caseCheck(nil, []types.Type{types.T_bool.ToType(), medium, types.New(types.T_varchar, 10, 0)}),
 			width:  types.MaxMediumTextLen,
@@ -2268,11 +2280,10 @@ func TestConditionalTextFamilyMarkersStayBounded(t *testing.T) {
 	require.Equal(t, int32(types.MaxMediumTextLen),
 		coalesceStringReturnType(types.T_text, []types.Type{medium, medium}).Width)
 
-	// Plain TEXT has no persisted subtype bound. It must keep the existing
-	// conservative width when combined with a bounded TEXT-family marker.
-	result := caseCheck(nil, []types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium})
-	require.NotEqual(t, failedFunctionParametersWrong, result.status)
-	require.Zero(t, caseReturnType([]types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium}).Width)
+	// An unbounded expression must not erase the capacity of a wider peer
+	// when the result is materialized as a table column.
+	require.Equal(t, int32(types.MaxLongTextLen),
+		caseReturnType([]types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium}).Width)
 }
 
 func TestConditionalStringCollationRevisionPreserved(t *testing.T) {
