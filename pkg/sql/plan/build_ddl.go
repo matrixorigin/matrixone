@@ -2419,6 +2419,48 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	return nil
 }
 
+// inheritPartitionUniqueEncoding applies only to a newly planned CREATE.
+// A replayed COLLATE clause can select weights even though a surviving
+// UNIQUE stores raw VARCHAR. Choose the marker and hidden column together,
+// before allocating any table. Never reinterpret an existing backing table.
+func inheritPartitionUniqueEncoding(ctx context.Context, source, fresh *plan.IndexDef, table, hidden *TableDef) error {
+	if !source.Unique || source.IndexTableName == "" || len(source.Parts) != 1 ||
+		!slices.Equal(source.Parts, fresh.Parts) || source.IndexAlgoParams == fresh.IndexAlgoParams {
+		return nil
+	}
+	// Only the unadorned single-column form can acquire the Unicode
+	// marker. Prefix lengths, sort order and other options have their own
+	// replay rules and must pass the ordinary compatibility check.
+	marker := fresh.IndexAlgoParams
+	if source.IndexAlgoParams != "" {
+		if fresh.IndexAlgoParams != "" {
+			return nil
+		}
+		marker = source.IndexAlgoParams
+	}
+	params, err := catalog.IndexParamsStringToMap(marker)
+	if err != nil {
+		return err
+	}
+	if len(params) != 1 || params[catalog.IndexAlgoParamKeyEncoding] != unicodeCIIndexVersion {
+		return nil
+	}
+	col := FindColumn(table.Cols, source.Parts[0])
+	key := FindColumn(hidden.Cols, catalog.IndexTableIndexColName)
+	if col == nil || types.T(col.Typ.Id) != types.T_varchar || key == nil ||
+		(fresh.IndexAlgoParams == "" && types.T(key.Typ.Id) != types.T_varchar) ||
+		(fresh.IndexAlgoParams != "" && types.T(key.Typ.Id) != types.T_varbinary) {
+		return moerr.NewInternalErrorf(ctx, "invalid Unicode key for partition index %q on %q", source.IndexName, table.Name)
+	}
+	if source.IndexAlgoParams == "" {
+		key.Typ = indexTableKeyTypeForSinglePart(col, nil)
+	} else {
+		key.Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
+	}
+	fresh.IndexAlgoParams = source.IndexAlgoParams
+	return nil
+}
+
 // orderPartitionCreateIndexes reorders the freshly built definitions and their
 // backing tables together. Index names survive physical recreation, whereas
 // randomly generated backing table names only identify members of this CREATE.
@@ -2441,13 +2483,7 @@ func orderPartitionCreateIndexes(ctx context.Context, create *plan.CreateTable, 
 		if logical == nil {
 			return moerr.NewInternalErrorf(ctx, "invalid logical partition index on %q", create.TableDef.Name)
 		}
-		var match *plan.IndexDef
-		var err error
-		if physical {
-			match, err = catalog.FindPartitionIndex(parent, create.TableDef, logical.IndexTableName)
-		} else {
-			match, err = catalog.MatchPartitionIndex(logical, create.TableDef)
-		}
+		match, err := catalog.MatchPartitionIndex(logical, create.TableDef)
 		if err != nil {
 			return err
 		}
@@ -2455,8 +2491,20 @@ func orderPartitionCreateIndexes(ctx context.Context, create *plan.CreateTable, 
 			!match.TableExist || backing[match.IndexTableName] == nil {
 			return moerr.NewInternalErrorf(ctx, "missing or incompatible partition index %q (role %q) on %q", logical.IndexName, logical.IndexAlgoTableType, create.TableDef.Name)
 		}
+		if err := inheritPartitionUniqueEncoding(ctx, logical, match, create.TableDef, backing[match.IndexTableName]); err != nil {
+			return err
+		}
 		match.IndexName = logical.IndexName
 		if physical {
+			// Check the completed proposal against the same contract used
+			// by readers and writers of already materialized partitions.
+			verified, err := catalog.FindPartitionIndex(parent, create.TableDef, logical.IndexTableName)
+			if err != nil {
+				return err
+			}
+			if verified != match {
+				return moerr.NewInternalErrorf(ctx, "missing partition index %q on %q", logical.IndexName, create.TableDef.Name)
+			}
 			// Preserve catalog metadata which cannot be expressed in the replay
 			// SQL (e.g. a plugin's captured session variables). Visibility is
 			// already rendered from the authoritative mo_indexes catalog.

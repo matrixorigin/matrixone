@@ -1570,6 +1570,18 @@ func reconstructPartitionIndexes(ctx context.Context, table *plan.TableDef, invi
 			case catalog.IndexAlgoParamPrefixLengths, catalog.IndexAlgoParamPrefixLengthsV2, catalog.IndexAlgoParamKeyPartOrder,
 				"parser", catalog.IncludedColumns:
 				continue
+			case catalog.IndexAlgoParamKeyEncoding:
+				// This storage marker has no SQL spelling. The compiler
+				// receives it separately in the source index definitions.
+				if value != catalog.IndexKeyEncodingUnicodeCIV1 || len(params) != 1 || !index.Unique || len(parts) != 1 {
+					return nil, fail()
+				}
+				if !slices.ContainsFunc(table.Cols, func(c *plan.ColDef) bool {
+					return c.Name == parts[0] && types.T(c.Typ.Id) == types.T_varchar
+				}) {
+					return nil, fail()
+				}
+				continue
 			case catalog.IndexAlgoParamBinaryPrefixEncoding:
 				if value == catalog.IndexBinaryPrefixEncodingBytesV1 {
 					continue

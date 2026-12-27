@@ -80,14 +80,22 @@ the key definition and physical owner. A missing or ambiguous mapping for
 a committed index fails the operation. This prevents new misrouting. An
 index that already contains incorrect keys needs rebuilding from base rows.
 
+A single-column Unicode UNIQUE can store raw VARCHAR or VARBINARY weights.
+The recorded key encoding and the hidden key column travel together on
+partition replay. The column collation alone cannot distinguish a legacy raw
+key from a weighted key. COPY identifies a surviving key by its backing table
+and source column, even when the index has been renamed.
+
 ## Reading a subset
 
 A scan carries names through plan copying and serialization. The engine
 resolves names against its transaction's metadata and intersects the result
 with predicate pruning before opening children. An unknown name yields
 MySQL error 1735. Repeating a name reads that partition once. A second alias
-of the same table has an independent selection. Covering index replacement
-is disabled on these scans because a combined index spans every partition.
+of the same table has an independent selection. Binding keeps the logical keys for
+collation and ONLY_FULL_GROUP_BY checks. Before optimization, the planner
+disables index substitution on these scans because a combined index spans
+every partition.
 Ordinary scans retain their index choices.
 
 Binding checks named partitions in the scan's tenant and snapshot even for

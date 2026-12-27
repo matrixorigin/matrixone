@@ -1820,6 +1820,32 @@ func alterCopyTargetTableName(qry *plan.AlterTable) string {
 	return name
 }
 
+// partitionCopyIndexOrder keeps the final names/order, but a newly allocated
+// index on a new column has no source representation to inherit. A surviving
+// key can be renamed, so match by its backing table and original column IDs.
+func partitionCopyIndexOrder(source, target *plan.TableDef) []*plan.IndexDef {
+	order := slices.Clone(target.Indexes)
+	oldKeys := make(map[string]*plan.ColDef)
+	for _, idx := range source.Indexes {
+		if idx.Unique && len(idx.Parts) == 1 && idx.IndexTableName != "" {
+			oldKeys[idx.IndexTableName] = plan2.FindColumn(source.Cols, idx.Parts[0])
+		}
+	}
+	for i, idx := range order {
+		if !idx.Unique || len(idx.Parts) != 1 {
+			continue
+		}
+		old := oldKeys[idx.IndexTableName]
+		col := plan2.FindColumn(target.Cols, idx.Parts[0])
+		if old == nil || col == nil || old.ColId != col.ColId || old.Seqnum != col.Seqnum || old.Typ.Id != col.Typ.Id {
+			def := *idx
+			def.IndexTableName = ""
+			order[i] = &def
+		}
+	}
+	return order
+}
+
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
 	publicationStarted := false
@@ -2117,7 +2143,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	if features.IsPartitioned(qry.GetCopyTableDef().GetFeatureFlag()) {
-		createTmpOpts = createTmpOpts.WithPartitionIndexOrder(qry.GetCopyTableDef().Indexes)
+		createTmpOpts = createTmpOpts.WithPartitionIndexOrder(partitionCopyIndexOrder(qry.TableDef, qry.CopyTableDef))
 	}
 	originalCtx := c.proc.Ctx
 	oldDef := originRel.GetTableDef(originalCtx)

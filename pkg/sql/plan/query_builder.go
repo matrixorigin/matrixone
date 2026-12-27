@@ -3380,6 +3380,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
 
+	builder.disablePartitionSelectionIndexes()
 	builder.applyEnumSetHashKeys()
 	builder.parseOptimizeHints()
 	if builder.sqlCalcFoundRows {

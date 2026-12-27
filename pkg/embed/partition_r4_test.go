@@ -409,14 +409,19 @@ func runPartitionWireCases(t *testing.T, scenarios ...string) {
 						rows(b, "select id from "+table+" partition(p0) order by id", 1, 2)
 					}
 				case "col_extrema_p1", "col_extrema_p2":
-					extrema := func(c *sql.Conn, table, col string, wantMin, wantMax sql.NullString) {
-						t.Helper()
+					readExtrema := func(ctx context.Context, c *sql.Conn, table, col string) (sql.NullString, sql.NullString, error) {
 						var gotMin, gotMax sql.NullString
 						q := fmt.Sprintf("select mo_table_col_min(database(), %s, %s), mo_table_col_max(database(), %s, %s)",
 							sqlquote.String(table), sqlquote.String(col), sqlquote.String(table), sqlquote.String(col))
-						require.NoError(t, c.QueryRowContext(ctx, q).Scan(&gotMin, &gotMax), q)
-						require.Equal(t, wantMin, gotMin, q)
-						require.Equal(t, wantMax, gotMax, q)
+						err := c.QueryRowContext(ctx, q).Scan(&gotMin, &gotMax)
+						return gotMin, gotMax, err
+					}
+					extrema := func(c *sql.Conn, table, col string, wantMin, wantMax sql.NullString) {
+						t.Helper()
+						gotMin, gotMax, err := readExtrema(ctx, c, table, col)
+						require.NoError(t, err)
+						require.Equal(t, wantMin, gotMin, "%s.%s", table, col)
+						require.Equal(t, wantMax, gotMax, "%s.%s", table, col)
 					}
 					partSpec := "range(id) (partition p0 values less than (100))"
 					if scenario == "col_extrema_p2" {
@@ -457,7 +462,16 @@ func runPartitionWireCases(t *testing.T, scenarios ...string) {
 					}
 					wantMin := sql.NullString{String: "10", Valid: true}
 					wantMax := sql.NullString{String: "50", Valid: true}
-					extrema(b, "t", "a", wantMin, wantMax)
+					// TN flush can finish before the reader CN sees the persisted
+					// objects in its logtail. Only this first autocommit read polls.
+					visible, stop := context.WithTimeout(ctx, 5*time.Second)
+					defer stop()
+					require.EventuallyWithT(t, func(check *assert.CollectT) {
+						minValue, maxValue, err := readExtrema(visible, b, "t", "a")
+						require.NoError(check, err)
+						assert.Equal(check, wantMin, minValue)
+						assert.Equal(check, wantMax, maxValue)
+					}, 5*time.Second, 50*time.Millisecond)
 					exec(a, "begin", "alter table t comment='populated'")
 					extrema(a, "t", "a", wantMin, wantMax)
 					exec(a, "alter table t rename to t2")

@@ -24,6 +24,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+// Unicode weights are a storage choice of an individual UNIQUE index.
+// The column COLLATE clause alone does not identify its stored key bytes.
+const (
+	IndexAlgoParamKeyEncoding   = "key_encoding"
+	IndexKeyEncodingUnicodeCIV1 = "utf8mb4_unicode_ci_v1"
+)
+
 // FindPartitionIndex resolves a logical backing table to the corresponding
 // child index definition. Index order is local to each relation and can differ
 // on partitions created by older versions. A nil result denotes an unpublished
@@ -125,7 +132,7 @@ func partitionIndexDefinitionsCompatible(logical, physical *plan.IndexDef) (bool
 	}
 	// An omitted sort direction means ascending. Compare the declared
 	// directions without interpreting the implicit primary-key suffix.
-	if logicalParams["key_encoding"] != physicalParams["key_encoding"] ||
+	if logicalParams[IndexAlgoParamKeyEncoding] != physicalParams[IndexAlgoParamKeyEncoding] ||
 		strings.TrimRight(logicalParams[IndexAlgoParamKeyPartOrder], "A") != strings.TrimRight(physicalParams[IndexAlgoParamKeyPartOrder], "A") {
 		return false, nil
 	}

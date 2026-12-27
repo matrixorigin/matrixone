@@ -255,14 +255,23 @@ func (builder *QueryBuilder) bindPartitionSelection(scan *plan.Node, names tree.
 	if _, err = partitionservice.ResolvePartitionNames(ctx, meta, scan.PartitionNames); err != nil {
 		return err
 	}
-	// The combined secondary index spans all children. A covering-index
-	// substitution would bypass the selected base relations. Keep this local
-	// to the scan so another alias may still use its own indexes.
-	def := *scan.TableDef
-	def.Indexes = nil
-	scan.TableDef = &def
 	scan.NotCacheable = true
 	return nil
+}
+
+// Binding needs the parent's logical keys, including UNIQUE constraints used
+// by ONLY_FULL_GROUP_BY. Once binding is complete, exclude combined indexes
+// from access path selection because they span even the unselected children.
+func (builder *QueryBuilder) disablePartitionSelectionIndexes() {
+	for _, scan := range builder.qry.Nodes {
+		if len(scan.GetPartitionNames()) == 0 || scan.NodeType != plan.Node_TABLE_SCAN || len(scan.TableDef.GetIndexes()) == 0 {
+			continue
+		}
+		// Another alias of the same table may still use its indexes.
+		def := *scan.TableDef
+		def.Indexes = nil
+		scan.TableDef = &def
+	}
 }
 
 // FormatAlterTableReplaySQL serializes an ALTER TABLE statement for partition
