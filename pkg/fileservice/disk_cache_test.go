@@ -277,7 +277,7 @@ func TestIOEntryReadErrorClearsAllocatedDataOwner(t *testing.T) {
 		entry := IOEntry{Size: 3, Data: data}
 		require.ErrorIs(t, entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator()), io.ErrUnexpectedEOF)
 		require.Equal(t, data, entry.Data, "a cache miss must preserve the caller's raw destination for fallback")
-		require.Nil(t, entry.releaseData)
+		require.Nil(t, entry.resources)
 	}
 }
 
@@ -291,7 +291,7 @@ func TestIOEntryAllocatedDataErrorCleanupIsIdempotent(t *testing.T) {
 	finally(&err)
 
 	require.Nil(t, entry.Data)
-	require.Nil(t, entry.releaseData)
+	require.Nil(t, entry.resources)
 }
 
 func TestIOEntryCacheConversionErrorClearsAllocatedReader(t *testing.T) {
@@ -315,7 +315,7 @@ func TestIOEntryCacheConversionErrorClearsAllocatedReader(t *testing.T) {
 	require.EqualError(t, err, "cache conversion failed")
 	require.Nil(t, reader)
 	require.Nil(t, entry.Data)
-	require.Nil(t, entry.releaseData)
+	require.Nil(t, entry.resources)
 }
 
 func TestDiskCacheReusesRangeFileFromStart(t *testing.T) {
