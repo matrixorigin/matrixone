@@ -25,6 +25,7 @@ use account ua_one;
 select current_account_name();
 -- @session
 
+-- @session:id=6{
 select account_id into @ua_id from mo_catalog.mo_account where account_name='ua_one';
 use account ua_one;
 select current_account_name(), current_account_id() = @ua_id, current_user_name(), current_role_name();
@@ -59,6 +60,7 @@ use account ua_one;
 insert into ua_db.t values (1, 11);
 use account sys;
 commit;
+-- @session
 -- @session:id=3&user=ua_one:dump&password=uaPass123
 select * from ua_db.t;
 -- @session
@@ -66,6 +68,7 @@ select * from ua_db.t;
 select * from ua_db.t;
 -- @session
 
+-- @session:id=6{
 use account ua_one;
 use ua_db;
 -- Returning to sys without a SELECT must still reset the planner account.
@@ -113,6 +116,89 @@ select current_account_name();
 alter account ua_one open;
 use account ua_one;
 select v from ua_db.t;
+
+-- Suspended between transactions. Reopening does not revive the old selection.
+-- @session
+-- @session:id=7{
+alter account ua_one suspend;
+-- @session
+-- @session:id=6{
+insert into ua_db.t values (3, 31);
+-- @session
+-- @session:id=7{
+alter account ua_one open;
+-- @session
+-- @session:id=6{
+select v from ua_db.t;
 use account sys;
+-- @session
+
+-- Invalidate an earlier participant after both writes, even after switching
+-- back to sys. The caller must see failure even if A reopens before COMMIT.
+-- @session:id=6{
+begin;
+use account ua_one;
+insert into ua_db.t values (4, 41);
+use account `ua-two`;
+insert into ua_db.t values (4, 42);
+use account sys;
+-- @session
+-- @session:id=7{
+alter account ua_one suspend;
+alter account ua_one open;
+-- @session
+-- @session:id=6{
+commit;
+select current_account_name();
+-- @session
+-- @session:id=8&user=ua_one:dump&password=uaPass123
+select id, v from ua_db.t order by id;
+-- @session
+-- @session:id=4&user=ua-two:admin&password=uaPass123
+select id, v from ua_db.t order by id;
+-- @session
+
+-- Only B participates. Suspending A cannot abort B's transaction.
+-- @session:id=6{
+use account `ua-two`;
+begin;
+insert into ua_db.t values (5, 52);
+-- @session
+-- @session:id=7{
+alter account ua_one suspend;
+-- @session
+-- @session:id=6{
+commit;
+select id, v from ua_db.t order by id;
+
+-- Reaching an already suspended target aborts the earlier B write.
+begin;
+insert into ua_db.t values (6, 62);
+use account ua_one;
+commit;
+select current_account_name();
+select id, v from ua_db.t order by id;
+-- @session
+-- @session:id=7{
+alter account ua_one open;
+-- @session
+
+-- A successful DROP invalidates this transaction. The login catalog must
+-- remain available for recovery even when the selected tenant has gone.
+-- @session:id=6{
+begin;
+insert into ua_db.t values (7, 72);
+use account ua_one;
+-- @session
+-- @session:id=7{
 drop account ua_one;
+-- @session
+-- @session:id=6{
+commit;
+use account sys;
+select current_account_name();
+-- @session
+-- @session:id=4&user=ua-two:admin&password=uaPass123
+select id, v from ua_db.t order by id;
+-- @session
 drop account `ua-two`;

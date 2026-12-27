@@ -5046,6 +5046,12 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	if client, ok := ses.(*Session); ok && client.accountRollbackPending.Load() {
+		client.accountRollbackPending.Store(false)
+		if _, rollingBack := execCtx.stmt.(*tree.RollbackTransaction); !rollingBack {
+			return executionAccountRollback(execCtx.reqCtx)
+		}
+	}
 	execCtx.txnOpt.Close()
 	th := ses.GetTxnHandler()
 	txnStmt := execCtx.stmt
@@ -5149,6 +5155,13 @@ func executeStmtWithWorkspace(ses FeSession,
 		return err
 	}
 
+	if client, ok := ses.(*Session); ok {
+		if u, switching := execCtx.stmt.(*tree.Use); !switching || u.Account == "" {
+			if err = client.enterExecutionAccount(execCtx, client.executionAccount.Load(), false); err != nil {
+				return err
+			}
+		}
+	}
 	//skip BEGIN stmt
 	if beginStmt {
 		return err

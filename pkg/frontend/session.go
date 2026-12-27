@@ -140,7 +140,8 @@ const (
 
 type Session struct {
 	// The authenticated tenant remains the owner of the connection.
-	executionAccount atomic.Pointer[executionAccount]
+	executionAccount       atomic.Pointer[executionAccount]
+	accountRollbackPending atomic.Bool
 	feSessionImpl
 	showFields atomic.Uint64
 

@@ -70,7 +70,7 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 		return execErr
 	}
 	execCtx.txnOpt.byRollback = execCtx.txnOpt.byRollback ||
-		isErrorRollbackWholeTxn(execErr) ||
+		execCtx.txnOpt.accountUnavailable || isErrorRollbackWholeTxn(execErr) ||
 		sessionRollsBackTxnOnError(ses, execErr)
 	txnErr := ses.GetTxnHandler().Rollback(execCtx)
 	if txnErr != nil {
@@ -192,6 +192,8 @@ type FeTxnOption struct {
 	//byRollback denotes the txn rolled back by the ROLLBACK.
 	//or error types that need to roll back the whole txn.
 	byRollback bool
+	// An unavailable USE ACCOUNT target aborts earlier cross-account writes.
+	accountUnavailable bool
 	// Published after the temporary evaluation workspace succeeds.
 	pendingLocks     *explicitTableLocks
 	nextAccessMode   tree.AccessModeType
@@ -206,6 +208,7 @@ func (opt *FeTxnOption) Close() {
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
+	opt.accountUnavailable = false
 	opt.nextAccessMode = tree.ACCESS_MODE_NONE
 	opt.nextTxnIsolation = tree.ISOLATION_LEVEL_NONE
 }
@@ -216,7 +219,8 @@ const (
 )
 
 type TxnHandler struct {
-	mu sync.Mutex
+	accountTxn *executionAccountTxn
+	mu         sync.Mutex
 
 	service string
 	storage engine.Engine
@@ -307,6 +311,10 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 // It preserves autocommit-related flags (SERVER_STATUS_AUTOCOMMIT, OPTION_AUTOCOMMIT, OPTION_NOT_AUTOCOMMIT)
 // since they are session-level settings that should persist across transactions.
 func (th *TxnHandler) invalidateTxnUnsafe() {
+	if th.accountTxn != nil {
+		th.accountTxn.close()
+		th.accountTxn = nil
+	}
 	th.txnOp = nil
 	th.sequenceDDL = nil
 	th.txnReadOnly = false
@@ -721,6 +729,10 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	var err error
 	th.mu.Lock()
 	defer th.mu.Unlock()
+	if tx := th.accountTxn; tx != nil && tx.retired.Load() {
+		sessionFinalizeKafkaProgress(execCtx, false)
+		return errors.Join(executionAccountRollback(execCtx.reqCtx), th.rollbackUnsafe(execCtx, nil))
+	}
 	// Only successful statements reach Commit. An ALTER may stay uncommitted
 	// across requests, while DROP can commit the transaction immediately.
 	switch execCtx.stmt.(type) {
@@ -786,6 +798,21 @@ func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx, pkCheckByDN *int8) error {
 	if sess, ok := execCtx.ses.(*Session); ok {
 		if token := sess.currentRunSQLToken(); token != 0 {
 			ctx2 = txnclient.WithRunSQLSkipToken(ctx2, token)
+		}
+	}
+	if tx := th.accountTxn; tx != nil {
+		validationErr, _ := ExecuteFuncWithRecover(func() error {
+			if tx.retired.Load() {
+				return executionAccountRollback(ctx2)
+			}
+			return validateExecutionAccounts(ctx2, execCtx.ses.(*Session), th.txnOp, tx.accounts)
+		})
+		if validationErr == nil && tx.retired.Load() {
+			validationErr = executionAccountRollback(ctx2)
+		}
+		if validationErr != nil {
+			sessionFinalizeKafkaProgress(execCtx, false)
+			return errors.Join(validationErr, th.rollbackUnsafe(execCtx, nil))
 		}
 	}
 	if pkCheckByDN != nil {
@@ -907,6 +934,9 @@ func (th *TxnHandler) rollback(
 	var hasRecovered bool
 	th.mu.Lock()
 	defer th.mu.Unlock()
+	if tx := th.accountTxn; tx != nil && tx.retired.Load() {
+		execCtx.txnOpt.byRollback = true
+	}
 	// Without a checkpoint for SET, rolling back the last statement could
 	// undo an earlier successful statement and leave the transaction open.
 	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byRollback || setWithoutCheckpoint {

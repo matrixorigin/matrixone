@@ -1446,5 +1446,8 @@ func TestUseAccountPreventsMigration(t *testing.T) {
 	resp := &query.MigrateConnFromResponse{}
 	require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedNotSafeToStartTransfer())
 	ses.executionAccount.Store(nil)
+	ses.accountRollbackPending.Store(true)
+	require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedNotSafeToStartTransfer())
+	ses.accountRollbackPending.Store(false)
 	require.NoError(t, rt.migrateConnectionFrom(resp))
 }

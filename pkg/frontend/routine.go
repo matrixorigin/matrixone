@@ -744,7 +744,8 @@ func (rt *Routine) migrateConnectionFromWithContext(
 		ses.userLevelLocksMigrated = false
 		return nil
 	}
-	if ses.executionAccount.Load() != nil {
+	// A switched session or an unreported rollback cannot be replayed on another CN.
+	if ses.executionAccount.Load() != nil || ses.accountRollbackPending.Load() {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	// Migration replays login capabilities. Keep an altered connection on

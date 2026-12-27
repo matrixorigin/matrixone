@@ -8166,6 +8166,7 @@ func TestLockTablesRequireExplicitKey(t *testing.T) {
 	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: "id"}}))
 	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: catalog.CPrimaryKeyColName}}))
 }
+
 func TestUseAccountKeepsLogin(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))

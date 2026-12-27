@@ -17,15 +17,19 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
 type executionAccount struct {
-	id   uint32
-	name string
+	id      uint32
+	name    string
+	version uint64
 }
 
 func (ses *Session) executionAccountID(login uint32) uint32 {
@@ -50,46 +54,62 @@ func handleUseAccount(ses *Session, execCtx *ExecCtx, name string) error {
 	targetID := uint32(sysAccountID)
 	var target *executionAccount
 	if name != sysAccountName {
-		// Resolve from the system catalog even when switching directly between tenants.
+		// A caller may have an older repeatable-read snapshot. Resolve the
+		// current generation in an independent system catalog read.
 		lookup := defines.AttachAccountId(ctx, sysAccountID)
-		bh := ses.GetShareTxnBackgroundExec(lookup, false)
-		defer bh.Close()
-		sql := fmt.Sprintf("select account_id, account_name, status from mo_catalog.mo_account where account_name = '%s'", name)
-		rs, err := executeSQLInBackgroundSession(lookup, bh, sql)
+		sqlExec, err := executionAccountExecutor(lookup, ses)
 		if err != nil {
 			return err
 		}
-		if !execResultArrayHasData(rs) {
+		frontier, err := protectedPolicyFrontier(ctx, ses)
+		if err != nil {
+			return err
+		}
+		sql := fmt.Sprintf("select account_id, account_name, status, version from mo_catalog.mo_account where account_name = '%s'", name)
+		rows, err := sqlExec.Exec(lookup, sql, executor.Options{}.WithAccountID(sysAccountID).WithMinCommittedTS(frontier))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for _, b := range rows.Batches {
+			if b.RowCount() == 0 {
+				continue
+			}
+			if b.Vecs[2].GetStringAt(0) != tree.AccountStatusOpen.String() {
+				execCtx.txnOpt.accountUnavailable = true
+				return moerr.NewInternalErrorf(ctx, "account %s is not open", name)
+			}
+			targetID = uint32(vector.GetFixedAtWithTypeCheck[int32](b.Vecs[0], 0))
+			target = &executionAccount{
+				id:      targetID,
+				name:    strings.Clone(b.Vecs[1].GetStringAt(0)),
+				version: vector.GetFixedAtWithTypeCheck[uint64](b.Vecs[3], 0),
+			}
+			break
+		}
+		if target == nil {
+			execCtx.txnOpt.accountUnavailable = true
 			return moerr.NewInternalErrorf(ctx, "account %s does not exist", name)
 		}
-		id, err := rs[0].GetUint64(lookup, 0, 0)
-		if err != nil {
-			return err
-		}
-		canonical, err := rs[0].GetString(lookup, 0, 1)
-		if err != nil {
-			return err
-		}
-		status, err := rs[0].GetString(lookup, 0, 2)
-		if err != nil {
-			return err
-		}
-		if status != tree.AccountStatusOpen.String() {
-			return moerr.NewInternalErrorf(ctx, "account %s is not open", name)
-		}
-		targetID = uint32(id)
-		if targetID != sysAccountID {
-			target = &executionAccount{id: targetID, name: canonical}
+		if targetID == sysAccountID {
+			target = nil
 		}
 	}
-	if ses.executionAccountID(sysAccountID) == targetID {
+	current := ses.executionAccount.Load()
+	if current == nil && target == nil {
 		return nil
+	}
+	if current != nil && target != nil && *current == *target {
+		return ses.enterExecutionAccount(execCtx, target, true)
 	}
 	ses.mu.Lock()
 	hasTemp := len(ses.tempTables) > 0
 	ses.mu.Unlock()
 	if hasTemp {
 		return moerr.NewInternalError(ctx, "drop temporary tables before USE ACCOUNT")
+	}
+	if err := ses.enterExecutionAccount(execCtx, target, true); err != nil {
+		return err
 	}
 	ses.RemoveAllPrepareStmts()
 	ses.InvalidatePrivilegeCache()

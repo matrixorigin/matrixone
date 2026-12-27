@@ -148,6 +148,66 @@ use account ua_one;
 select v from ua_db.t;
 ➤ v[4,32,0]  𝄀
 11
+alter account ua_one suspend;
+insert into ua_db.t values (3, 31);
+internal error: execution account is no longer open or has changed, transaction rolled back
+alter account ua_one open;
+select v from ua_db.t;
+internal error: execution account is no longer open or has changed, transaction rolled back
 use account sys;
+begin;
+use account ua_one;
+insert into ua_db.t values (4, 41);
+use account `ua-two`;
+insert into ua_db.t values (4, 42);
+use account sys;
+alter account ua_one suspend;
+alter account ua_one open;
+commit;
+internal error: execution account is no longer open or has changed, transaction rolled back
+select current_account_name();
+➤ current_account_name()[12,-1,0]  𝄀
+sys
+select id, v from ua_db.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  11
+select id, v from ua_db.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  21
+use account `ua-two`;
+begin;
+insert into ua_db.t values (5, 52);
+alter account ua_one suspend;
+commit;
+select id, v from ua_db.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  21  𝄀
+5  ¦  52
+begin;
+insert into ua_db.t values (6, 62);
+use account ua_one;
+internal error: account ua_one is not open
+commit;
+select current_account_name();
+➤ current_account_name()[12,-1,0]  𝄀
+ua-two
+select id, v from ua_db.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  21  𝄀
+5  ¦  52
+alter account ua_one open;
+begin;
+insert into ua_db.t values (7, 72);
+use account ua_one;
 drop account ua_one;
+commit;
+internal error: execution account is no longer open or has changed, transaction rolled back
+use account sys;
+select current_account_name();
+➤ current_account_name()[12,-1,0]  𝄀
+sys
+select id, v from ua_db.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  21  𝄀
+5  ¦  52
 drop account `ua-two`;
