@@ -232,7 +232,7 @@ func loadRegistry(ref string) (registry, error) {
 			if err != nil {
 				return registry{}, fmt.Errorf("%s: %w", ref, err)
 			}
-			// Runtime assignment is ordered. The last JSON_LENGTH entry wins.
+			// Historical trees can contain shadowed entries. Match their last assignment.
 			r.calls[fn] = calls
 		}
 	}
@@ -249,8 +249,7 @@ func isSliceOf(expr ast.Expr, name string) bool {
 }
 
 func (s *treeSource) registration(entry ast.Expr, ids map[string]int) (string, []signature, error) {
-	switch expr := entry.(type) {
-	case *ast.CompositeLit:
+	if expr := s.declaration(entry, "FuncNew"); expr != nil {
 		id, ok := field(expr, "functionId").(*ast.Ident)
 		if ok {
 			if _, known := ids[id.Name]; known {
@@ -261,7 +260,7 @@ func (s *treeSource) registration(entry ast.Expr, ids map[string]int) (string, [
 				return id.Name, s.overloads(calls), nil
 			}
 		}
-	case *ast.CallExpr:
+	} else if expr, ok := entry.(*ast.CallExpr); ok {
 		for _, arg := range expr.Args {
 			if id, ok := arg.(*ast.Ident); ok {
 				if _, found := ids[id.Name]; found {
@@ -335,9 +334,10 @@ func singleReturn(body *ast.BlockStmt) ast.Expr {
 	return nil
 }
 
-// Read transparent overload constructors from the inspected revision. Only
-// inline a direct field-for-parameter copy. Keep anything computed opaque.
-func (s *treeSource) slotLiteral(e ast.Expr) *ast.CompositeLit {
+// Expand a single returned literal only when the fields that identify its
+// persisted slots are passed directly. Keep the fingerprint for factories
+// that construct or transform those fields.
+func (s *treeSource) declaration(e ast.Expr, kind string) *ast.CompositeLit {
 	call, ok := e.(*ast.CallExpr)
 	if !ok {
 		lit, _ := e.(*ast.CompositeLit)
@@ -352,7 +352,7 @@ func (s *treeSource) slotLiteral(e ast.Expr) *ast.CompositeLit {
 		return nil
 	}
 	lit, ok := singleReturn(fn.Body).(*ast.CompositeLit)
-	if !ok || printed(lit.Type) != "overload" {
+	if !ok || printed(lit.Type) != kind {
 		return nil
 	}
 	values := make(map[string]ast.Expr, len(call.Args))
@@ -368,6 +368,9 @@ func (s *treeSource) slotLiteral(e ast.Expr) *ast.CompositeLit {
 		if !ok {
 			return nil
 		}
+		if kind == "FuncNew" && printed(kv.Key) != "functionId" && printed(kv.Key) != "Overloads" {
+			continue
+		}
 		id, ok := kv.Value.(*ast.Ident)
 		if !ok || values[id.Name] == nil {
 			return nil
@@ -381,6 +384,17 @@ func (s *treeSource) resultExpr(e ast.Expr) ast.Expr {
 	switch fn := e.(type) {
 	case *ast.FuncLit:
 		if result := singleReturn(fn.Body); result != nil {
+			// A direct forwarding closure adds no binding rule. Hash the
+			// resolver itself, including its body and dependencies.
+			call, ok := result.(*ast.CallExpr)
+			if ok && len(call.Args) == 1 && !call.Ellipsis.IsValid() && len(fn.Type.Params.List) == 1 {
+				names := fn.Type.Params.List[0].Names
+				target, ok := call.Fun.(*ast.Ident)
+				input, isID := call.Args[0].(*ast.Ident)
+				if ok && isID && len(names) == 1 && input.Name == names[0].Name && s.functions[target.Name] != nil {
+					return s.resultExpr(target)
+				}
+			}
 			return result
 		}
 	case *ast.Ident:
@@ -412,7 +426,7 @@ func (s *treeSource) overloads(node ast.Expr) []signature {
 	}
 	calls := make([]signature, 0, len(lit.Elts))
 	for _, e := range lit.Elts {
-		ov := s.slotLiteral(e)
+		ov := s.declaration(e, "overload")
 		if ov == nil {
 			calls = append(calls, signature{args: s.fingerprint(e)})
 			continue

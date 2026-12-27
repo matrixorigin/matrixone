@@ -603,45 +603,26 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 
 var supportedStringBuiltIns = []FuncNew{
 	// MySQL Performance Schema formatting functions evaluate in the DOUBLE domain.
-	{
-		functionId: FORMAT_BYTES,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsVarchar, formatBytes),
-		},
-	},
-	{
-		functionId: FORMAT_PICO_TIME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsVarchar, formatPicoTime),
-		},
-	},
+	strictBuiltin(FORMAT_BYTES, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsVarchar, formatBytes),
+	}),
+	strictBuiltin(FORMAT_PICO_TIME, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsVarchar, formatPicoTime),
+	}),
 	// function `ascii`
-	{
-		functionId: ASCII,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt32, AsciiString),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt32, AsciiString),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt32, AsciiString),
-			scalarOverload(3, []types.T{types.T_int8}, returnsInt32, AsciiInt[int8]),
-			scalarOverload(4, []types.T{types.T_int16}, returnsInt32, AsciiInt[int16]),
-			scalarOverload(5, []types.T{types.T_int32}, returnsInt32, AsciiInt[int32]),
-			scalarOverload(6, []types.T{types.T_int64}, returnsInt32, AsciiInt[int64]),
-			scalarOverload(7, []types.T{types.T_uint8}, returnsInt32, AsciiUint[uint8]),
-			scalarOverload(8, []types.T{types.T_uint16}, returnsInt32, AsciiUint[uint16]),
-			scalarOverload(9, []types.T{types.T_uint32}, returnsInt32, AsciiUint[uint32]),
-			scalarOverload(10, []types.T{types.T_uint64}, returnsInt32, AsciiUint[uint64]),
-		},
-	},
+	strictBuiltin(ASCII, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt32, AsciiString),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt32, AsciiString),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt32, AsciiString),
+		scalarOverload(3, []types.T{types.T_int8}, returnsInt32, AsciiInt[int8]),
+		scalarOverload(4, []types.T{types.T_int16}, returnsInt32, AsciiInt[int16]),
+		scalarOverload(5, []types.T{types.T_int32}, returnsInt32, AsciiInt[int32]),
+		scalarOverload(6, []types.T{types.T_int64}, returnsInt32, AsciiInt[int64]),
+		scalarOverload(7, []types.T{types.T_uint8}, returnsInt32, AsciiUint[uint8]),
+		scalarOverload(8, []types.T{types.T_uint16}, returnsInt32, AsciiUint[uint16]),
+		scalarOverload(9, []types.T{types.T_uint32}, returnsInt32, AsciiUint[uint32]),
+		scalarOverload(10, []types.T{types.T_uint64}, returnsInt32, AsciiUint[uint64]),
+	}),
 
 	// function `binary`
 	{
@@ -671,53 +652,30 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `ord`
-	{
-		functionId: ORD,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, Ord),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt64, Ord),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt64, Ord),
-		},
-	},
+	strictBuiltin(ORD, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, Ord),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt64, Ord),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt64, Ord),
+	}),
 
 	// function `bit_length`
-	{
-		functionId: BIT_LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar}, // old is t_char, I think t_varchar is more suitable.
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				eval: BitLengthFunc,
-			},
+	strictBuiltin(BIT_LENGTH, stringDomainFixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar}, // old is t_char, I think t_varchar is more suitable.
+			retType:    returnsInt64,
+			eval:       BitLengthFunc,
 		},
-	},
+	}),
 
 	// function `concat`
-	{
-		functionId: CONCAT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    builtInConcatCheck,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				retType:    concatReturnType,
-				eval:       builtInConcat,
-			},
+	strictBuiltin(CONCAT, builtInConcatCheck, []overload{
+		{
+			overloadId: 0,
+			retType:    concatReturnType,
+			eval:       builtInConcat,
 		},
-	},
+	}),
 
 	// function `char`
 	{
@@ -738,81 +696,46 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `concat_ws`
-	{
-		functionId: CONCAT_WS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    concatWsCheck,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, concatWsReturnType, ConcatWs),
-		},
-	},
+	strictBuiltin(CONCAT_WS, concatWsCheck, []overload{
+		scalarOverload(0, []types.T{}, concatWsReturnType, ConcatWs),
+	}),
 
 	// function `convert`
-	{
-		functionId: CONVERT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         convertReturnType,
-				eval:            builtInConvertUsingCharset,
-			},
+	strictBuiltin(CONVERT, stringDomainFixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         convertReturnType,
+			eval:            builtInConvertUsingCharset,
 		},
-	},
+	}),
 
 	// function `empty`
-	{
-		functionId: EMPTY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_char}, returnsBool, Empty),
-		},
-	},
+	strictBuiltin(EMPTY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_char}, returnsBool, Empty),
+	}),
 
 	// function `endswith`
-	{
-		functionId: ENDSWITH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBool, EndsWith),
-		},
-	},
+	strictBuiltin(ENDSWITH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBool, EndsWith),
+	}),
 
 	// function `extract`
-	{
-		functionId: EXTRACT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    extractNumericTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_datetime}, returnsVarchar, legacyExtract),
-			scalarOverload(1, []types.T{types.T_varchar, types.T_date}, returnsUint32, legacyExtractFromDate),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_time}, returnsVarchar, legacyExtract),
-			scalarOverload(3, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, legacyExtract),
-			scalarOverload(4, []types.T{types.T_varchar, types.T_timestamp}, returnsVarchar, legacyExtract),
-			scalarOverload(5, []types.T{types.T_varchar, types.T_datetime}, returnsInt64, ExtractFromDatetime),
-			scalarOverload(6, []types.T{types.T_varchar, types.T_date}, returnsInt64, ExtractFromDate),
-			scalarOverload(7, []types.T{types.T_varchar, types.T_time}, returnsInt64, ExtractFromTime),
-			scalarOverload(8, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, ExtractFromVarchar),
-			scalarOverload(9, []types.T{types.T_varchar, types.T_timestamp}, returnsInt64, ExtractFromTimestamp),
-		},
-	},
+	strictBuiltin(EXTRACT, extractNumericTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_datetime}, returnsVarchar, legacyExtract),
+		scalarOverload(1, []types.T{types.T_varchar, types.T_date}, returnsUint32, legacyExtractFromDate),
+		scalarOverload(2, []types.T{types.T_varchar, types.T_time}, returnsVarchar, legacyExtract),
+		scalarOverload(3, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, legacyExtract),
+		scalarOverload(4, []types.T{types.T_varchar, types.T_timestamp}, returnsVarchar, legacyExtract),
+		scalarOverload(5, []types.T{types.T_varchar, types.T_datetime}, returnsInt64, ExtractFromDatetime),
+		scalarOverload(6, []types.T{types.T_varchar, types.T_date}, returnsInt64, ExtractFromDate),
+		scalarOverload(7, []types.T{types.T_varchar, types.T_time}, returnsInt64, ExtractFromTime),
+		scalarOverload(8, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, ExtractFromVarchar),
+		scalarOverload(9, []types.T{types.T_varchar, types.T_timestamp}, returnsInt64, ExtractFromTimestamp),
+	}),
 
 	// function `elt`
 	{
@@ -849,10 +772,8 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{
 				overloadId: 0,
-				retType: func(parameters []types.Type) types.Type {
-					return makeSetReturnType(parameters)
-				},
-				eval: MakeSet,
+				retType:    makeSetReturnType,
+				eval:       MakeSet,
 			},
 		},
 	},
@@ -868,38 +789,29 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{
 				overloadId: 0,
-				retType: func(parameters []types.Type) types.Type {
-					return exportSetReturnType(parameters)
-				},
-				eval: ExportSet,
+				retType:    exportSetReturnType,
+				eval:       ExportSet,
 			},
 		},
 	},
 
 	// function `field`
-	{
-		functionId: FIELD,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fieldCheck,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_char}, returnsUint64, FieldString),
-			scalarOverload(1, []types.T{types.T_int8}, returnsUint64, FieldNumber[int8]),
-			scalarOverload(2, []types.T{types.T_int16}, returnsUint64, FieldNumber[int16]),
-			scalarOverload(3, []types.T{types.T_int32}, returnsUint64, FieldNumber[int32]),
-			scalarOverload(4, []types.T{types.T_int64}, returnsUint64, FieldNumber[int64]),
-			scalarOverload(5, []types.T{types.T_uint8}, returnsUint64, FieldNumber[uint8]),
-			scalarOverload(6, []types.T{types.T_uint16}, returnsUint64, FieldNumber[uint16]),
-			scalarOverload(7, []types.T{types.T_uint32}, returnsUint64, FieldNumber[uint32]),
-			scalarOverload(8, []types.T{types.T_uint64}, returnsUint64, FieldNumber[uint64]),
-			scalarOverload(9, []types.T{types.T_float32}, returnsUint64, FieldNumber[float32]),
-			scalarOverload(10, []types.T{types.T_float64}, returnsUint64, FieldNumber[float64]),
-			scalarOverload(11, []types.T{types.T_decimal128}, returnsUint64, FieldDecimal128),
-			scalarOverload(12, []types.T{types.T_decimal256}, returnsUint64, FieldDecimal256),
-			scalarOverload(13, []types.T{types.T_int64}, returnsUint64, FieldInteger),
-		},
-	},
+	strictBuiltin(FIELD, fieldCheck, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_char}, returnsUint64, FieldString),
+		scalarOverload(1, []types.T{types.T_int8}, returnsUint64, FieldNumber[int8]),
+		scalarOverload(2, []types.T{types.T_int16}, returnsUint64, FieldNumber[int16]),
+		scalarOverload(3, []types.T{types.T_int32}, returnsUint64, FieldNumber[int32]),
+		scalarOverload(4, []types.T{types.T_int64}, returnsUint64, FieldNumber[int64]),
+		scalarOverload(5, []types.T{types.T_uint8}, returnsUint64, FieldNumber[uint8]),
+		scalarOverload(6, []types.T{types.T_uint16}, returnsUint64, FieldNumber[uint16]),
+		scalarOverload(7, []types.T{types.T_uint32}, returnsUint64, FieldNumber[uint32]),
+		scalarOverload(8, []types.T{types.T_uint64}, returnsUint64, FieldNumber[uint64]),
+		scalarOverload(9, []types.T{types.T_float32}, returnsUint64, FieldNumber[float32]),
+		scalarOverload(10, []types.T{types.T_float64}, returnsUint64, FieldNumber[float64]),
+		scalarOverload(11, []types.T{types.T_decimal128}, returnsUint64, FieldDecimal128),
+		scalarOverload(12, []types.T{types.T_decimal256}, returnsUint64, FieldDecimal256),
+		scalarOverload(13, []types.T{types.T_int64}, returnsUint64, FieldInteger),
+	}),
 
 	// function `findinset`, `find_in_set`
 	{
@@ -920,11 +832,9 @@ var supportedStringBuiltIns = []FuncNew{
 				// (search string, stored bitmap, SET definition). The
 				// definition is planner metadata and is never part of the
 				// public FIND_IN_SET SQL arity.
-				args: []types.T{types.T_varchar, types.T_uint64, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int32.ToType()
-				},
-				eval: FindInSet,
+				args:    []types.T{types.T_varchar, types.T_uint64, types.T_varchar},
+				retType: returnsInt32,
+				eval:    FindInSet,
 			},
 		},
 	},
@@ -968,31 +878,23 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{
 				overloadId: 0,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: greatestFn,
+				retType:    leastGreatestReturnType,
+				eval:       greatestFn,
 			},
 			{
 				overloadId: 1,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: greatestTemporalFn,
+				retType:    leastGreatestReturnType,
+				eval:       greatestTemporalFn,
 			},
 			{
 				overloadId: 2,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: greatestJSONTemporalFn,
+				retType:    leastGreatestReturnType,
+				eval:       greatestJSONTemporalFn,
 			},
 			{
 				overloadId: 3,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: greatestYearNumericFn,
+				retType:    leastGreatestReturnType,
+				eval:       greatestYearNumericFn,
 			},
 			{
 				overloadId: LeastGreatestCollationOverload,
@@ -1039,97 +941,58 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `instr`
-	{
-		functionId: INSTR,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, Instr),
-		},
-	},
+	strictBuiltin(INSTR, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, Instr),
+	}),
 
 	// function `json_extract`
-	{
-		functionId: JSON_EXTRACT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonExtractCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{},
-				retType:    returnsJSON,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtract}
-				},
+	strictBuiltin(JSON_EXTRACT, jsonExtractCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtract}
 			},
 		},
-	},
+	}),
 
 	// function `json_extract_string`
-	{
-		functionId: JSON_EXTRACT_STRING,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonExtractCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtractString}
-				},
+	strictBuiltin(JSON_EXTRACT_STRING, jsonExtractCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtractString}
 			},
 		},
-	},
+	}),
 
 	// function `json_extract_float64`
-	{
-		functionId: JSON_EXTRACT_FLOAT64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonExtractCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{},
-				retType:    returnsFloat64,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtractFloat64}
-				},
+	strictBuiltin(JSON_EXTRACT_FLOAT64, jsonExtractCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{},
+			retType:    returnsFloat64,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonExtract().jsonExtractFloat64}
 			},
 		},
-	},
+	}),
 
 	// function `json_quote`
-	{
-		functionId: JSON_QUOTE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonQuoteTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, jsonQuoteReturnType, JsonQuote),
-		},
-	},
+	strictBuiltin(JSON_QUOTE, jsonQuoteTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, jsonQuoteReturnType, JsonQuote),
+	}),
 
 	// function `json_unquote`
-	{
-		functionId: JSON_UNQUOTE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonUnquoteTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, jsonUnquoteReturnType, JsonUnquote),
-			scalarOverload(1, []types.T{types.T_varchar}, jsonUnquoteReturnType, JsonUnquote),
-			scalarOverload(2, []types.T{types.T_char}, jsonUnquoteReturnType, JsonUnquote),
-			scalarOverload(3, []types.T{types.T_text}, jsonUnquoteReturnType, JsonUnquote),
-		},
-	},
+	strictBuiltin(JSON_UNQUOTE, jsonUnquoteTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_json}, jsonUnquoteReturnType, JsonUnquote),
+		scalarOverload(1, []types.T{types.T_varchar}, jsonUnquoteReturnType, JsonUnquote),
+		scalarOverload(2, []types.T{types.T_char}, jsonUnquoteReturnType, JsonUnquote),
+		scalarOverload(3, []types.T{types.T_text}, jsonUnquoteReturnType, JsonUnquote),
+	}),
 
 	// function `json_row`
 	{
@@ -1241,480 +1104,375 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `json_valid`
-	{
-		functionId: JSON_VALID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, returnsBool, JsonValid),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsBool, JsonValid),
-			scalarOverload(2, []types.T{types.T_char}, returnsBool, JsonValid),
-			scalarOverload(3, []types.T{types.T_text}, returnsBool, JsonValid),
-		},
-	},
+	strictBuiltin(JSON_VALID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_json}, returnsBool, JsonValid),
+		scalarOverload(1, []types.T{types.T_varchar}, returnsBool, JsonValid),
+		scalarOverload(2, []types.T{types.T_char}, returnsBool, JsonValid),
+		scalarOverload(3, []types.T{types.T_text}, returnsBool, JsonValid),
+	}),
 
 	// function `json_storage_size`
-	{
-		functionId: JSON_STORAGE_SIZE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStorageTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, returnsInt64, JsonStorageSize),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, JsonStorageSize),
-		},
-	},
+	strictBuiltin(JSON_STORAGE_SIZE, jsonStorageTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_json}, returnsInt64, JsonStorageSize),
+		scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, JsonStorageSize),
+	}),
 
 	// function `json_storage_free`
-	{
-		functionId: JSON_STORAGE_FREE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStorageTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, returnsInt64, JsonStorageFree),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, JsonStorageFree),
-		},
-	},
+	strictBuiltin(JSON_STORAGE_FREE, jsonStorageTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_json}, returnsInt64, JsonStorageFree),
+		scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, JsonStorageFree),
+	}),
 
 	// function `json_agg_to_double` — internal MySQL warning-conversion
 	// boundary for SUM/AVG/VAR_*/STDDEV_* over JSON operands.
-	{
-		functionId: JSON_AGG_TO_DOUBLE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, returnsFloat64, JsonAggToDouble),
-		},
-	},
+	strictBuiltin(JSON_AGG_TO_DOUBLE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_json}, returnsFloat64, JsonAggToDouble),
+	}),
 
 	// function `json_keys`
-	{
-		functionId: JSON_KEYS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, returnsJSON, JsonKeys),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsJSON, JsonKeys),
-			scalarOverload(2, []types.T{types.T_json, types.T_varchar}, returnsJSON, JsonKeys),
-			scalarOverload(3, []types.T{types.T_varchar, types.T_varchar}, returnsJSON, JsonKeys),
-		},
-	},
+	strictBuiltin(JSON_KEYS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_json}, returnsJSON, JsonKeys),
+		scalarOverload(1, []types.T{types.T_varchar}, returnsJSON, JsonKeys),
+		scalarOverload(2, []types.T{types.T_json, types.T_varchar}, returnsJSON, JsonKeys),
+		scalarOverload(3, []types.T{types.T_varchar, types.T_varchar}, returnsJSON, JsonKeys),
+	}),
 
 	// function `json_pretty`
-	{
-		functionId: JSON_PRETTY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, returnsVarchar, JsonPretty),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsVarchar, JsonPretty),
-		},
-	},
+	strictBuiltin(JSON_PRETTY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_json}, returnsVarchar, JsonPretty),
+		scalarOverload(1, []types.T{types.T_varchar}, returnsVarchar, JsonPretty),
+	}),
 
 	// function `json_schema_valid`
-	{
-		functionId: JSON_SCHEMA_VALID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBool, JsonSchemaValid),
-			scalarOverload(1, []types.T{types.T_json, types.T_json}, returnsBool, JsonSchemaValid),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_json}, returnsBool, JsonSchemaValid),
-			scalarOverload(3, []types.T{types.T_json, types.T_varchar}, returnsBool, JsonSchemaValid),
-		},
-	},
+	strictBuiltin(JSON_SCHEMA_VALID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBool, JsonSchemaValid),
+		scalarOverload(1, []types.T{types.T_json, types.T_json}, returnsBool, JsonSchemaValid),
+		scalarOverload(2, []types.T{types.T_varchar, types.T_json}, returnsBool, JsonSchemaValid),
+		scalarOverload(3, []types.T{types.T_json, types.T_varchar}, returnsBool, JsonSchemaValid),
+	}),
 
 	// function `json_schema_validation_report`
-	{
-		functionId: JSON_SCHEMA_VALID_REPORT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsJSON, JsonSchemaValidationReport),
-			scalarOverload(1, []types.T{types.T_json, types.T_json}, returnsJSON, JsonSchemaValidationReport),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_json}, returnsJSON, JsonSchemaValidationReport),
-			scalarOverload(3, []types.T{types.T_json, types.T_varchar}, returnsJSON, JsonSchemaValidationReport),
-		},
-	},
+	strictBuiltin(JSON_SCHEMA_VALID_REPORT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsJSON, JsonSchemaValidationReport),
+		scalarOverload(1, []types.T{types.T_json, types.T_json}, returnsJSON, JsonSchemaValidationReport),
+		scalarOverload(2, []types.T{types.T_varchar, types.T_json}, returnsJSON, JsonSchemaValidationReport),
+		scalarOverload(3, []types.T{types.T_json, types.T_varchar}, returnsJSON, JsonSchemaValidationReport),
+	}),
 
 	// function `json_value`
-	{
-		functionId: JSON_VALUE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, JsonValue),
-			scalarOverload(1, []types.T{types.T_json, types.T_varchar}, returnsVarchar, JsonValue),
-		},
-	},
+	strictBuiltin(JSON_VALUE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, JsonValue),
+		scalarOverload(1, []types.T{types.T_json, types.T_varchar}, returnsVarchar, JsonValue),
+	}),
 	// function `json_contains`
-	{
-		functionId: JSON_CONTAINS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonContainsCheckFn,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{},
-				retType:    returnsInt64,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonContains().jsonContains}
-				},
+	strictBuiltin(JSON_CONTAINS, jsonContainsCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{},
+			retType:    returnsInt64,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonContains().jsonContains}
 			},
 		},
-	},
+	}),
 	// function `json_overlaps`
-	{
-		functionId: JSON_OVERLAPS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonOverlapsCheckFn,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsInt64, jsonOverlaps),
-		},
-	},
+	strictBuiltin(JSON_OVERLAPS, jsonOverlapsCheckFn, []overload{
+		scalarOverload(0, []types.T{}, returnsInt64, jsonOverlaps),
+	}),
 	// Internal implementation of the MySQL MEMBER [OF] JSON operator.
-	{
-		functionId: INTERNAL_JSON_MEMBER_OF,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonMemberOfCheckFn,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsInt64, jsonMemberOf),
-		},
-	},
+	strictBuiltin(INTERNAL_JSON_MEMBER_OF, jsonMemberOfCheckFn, []overload{
+		scalarOverload(0, []types.T{}, returnsInt64, jsonMemberOf),
+	}),
 	// function `json_contains_path`
-	{
-		functionId: JSON_CONTAINS_PATH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonContainsPathCheckFn,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{},
-				retType:    returnsInt64,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonContainsPath().jsonContainsPath}
-				},
+	strictBuiltin(JSON_CONTAINS_PATH, jsonContainsPathCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{},
+			retType:    returnsInt64,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonContainsPath().jsonContainsPath}
 			},
 		},
-	},
+	}),
 	// function `addtime`
-	{
-		functionId: ADDTIME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    addTimeTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_time, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_time, 0, scale)
-				},
-				eval: AddTime,
+	strictBuiltin(ADDTIME, addTimeTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_time, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_time, 0, scale)
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_time, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_time, 0, scale)
-				},
-				eval: AddTime,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_datetime, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, 0, scale)
-				},
-				eval: AddTime,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_datetime, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, 0, scale)
-				},
-				eval: AddTime,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_timestamp, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, scale, scale)
-				},
-				eval: AddTime,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_timestamp, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, scale, scale)
-				},
-				eval: AddTime,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacyAddTimeString,
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_char, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacyAddTimeString,
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_text, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacyAddTimeString,
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: AddTime,
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_char, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: AddTime,
-			},
-			{
-				overloadId: 11,
-				args:       []types.T{types.T_text, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: AddTime,
-			},
+			eval: AddTime,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_time, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_time, 0, scale)
+			},
+			eval: AddTime,
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_datetime, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, 0, scale)
+			},
+			eval: AddTime,
+		},
+		{
+			overloadId: 3,
+			args:       []types.T{types.T_datetime, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, 0, scale)
+			},
+			eval: AddTime,
+		},
+		{
+			overloadId: 4,
+			args:       []types.T{types.T_timestamp, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, scale, scale)
+			},
+			eval: AddTime,
+		},
+		{
+			overloadId: 5,
+			args:       []types.T{types.T_timestamp, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, scale, scale)
+			},
+			eval: AddTime,
+		},
+		{
+			overloadId: 6,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacyAddTimeString,
+		},
+		{
+			overloadId: 7,
+			args:       []types.T{types.T_char, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacyAddTimeString,
+		},
+		{
+			overloadId: 8,
+			args:       []types.T{types.T_text, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacyAddTimeString,
+		},
+		{
+			overloadId: 9,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: AddTime,
+		},
+		{
+			overloadId: 10,
+			args:       []types.T{types.T_char, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: AddTime,
+		},
+		{
+			overloadId: 11,
+			args:       []types.T{types.T_text, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: AddTime,
+		},
+	}),
 
 	// function `subtime`
-	{
-		functionId: SUBTIME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    subTimeTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_time, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_time, 0, scale)
-				},
-				eval: SubTime,
+	strictBuiltin(SUBTIME, subTimeTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_time, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_time, 0, scale)
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_time, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_time, 0, scale)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_datetime, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, 0, scale)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_datetime, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, 0, scale)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_timestamp, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, scale, scale)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_timestamp, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					scale := parameters[0].Scale
-					if parameters[1].Scale > scale {
-						scale = parameters[1].Scale
-					}
-					return types.New(types.T_datetime, scale, scale)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacySubTimeString,
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_char, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacySubTimeString,
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_varchar, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacySubTimeString,
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_char, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacySubTimeString,
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_text, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, 6)
-				},
-				eval: legacySubTimeString,
-			},
-			{
-				overloadId: 11,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 12,
-				args:       []types.T{types.T_char, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 13,
-				args:       []types.T{types.T_varchar, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 14,
-				args:       []types.T{types.T_char, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: SubTime,
-			},
-			{
-				overloadId: 15,
-				args:       []types.T{types.T_text, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_varchar, 29, 6)
-				},
-				eval: SubTime,
-			},
+			eval: SubTime,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_time, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_time, 0, scale)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_datetime, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, 0, scale)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 3,
+			args:       []types.T{types.T_datetime, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, 0, scale)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 4,
+			args:       []types.T{types.T_timestamp, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, scale, scale)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 5,
+			args:       []types.T{types.T_timestamp, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				scale := parameters[0].Scale
+				if parameters[1].Scale > scale {
+					scale = parameters[1].Scale
+				}
+				return types.New(types.T_datetime, scale, scale)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 6,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacySubTimeString,
+		},
+		{
+			overloadId: 7,
+			args:       []types.T{types.T_char, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacySubTimeString,
+		},
+		{
+			overloadId: 8,
+			args:       []types.T{types.T_varchar, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacySubTimeString,
+		},
+		{
+			overloadId: 9,
+			args:       []types.T{types.T_char, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacySubTimeString,
+		},
+		{
+			overloadId: 10,
+			args:       []types.T{types.T_text, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, 6)
+			},
+			eval: legacySubTimeString,
+		},
+		{
+			overloadId: 11,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 12,
+			args:       []types.T{types.T_char, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 13,
+			args:       []types.T{types.T_varchar, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 14,
+			args:       []types.T{types.T_char, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: SubTime,
+		},
+		{
+			overloadId: 15,
+			args:       []types.T{types.T_text, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_varchar, 29, 6)
+			},
+			eval: SubTime,
+		},
+	}),
 
 	// function `conv`
 	{
@@ -1725,274 +1483,135 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:           convTypeCheck,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_int8, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_int16, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_int32, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_int64, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_uint8, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_uint16, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_uint32, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_uint64, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 11,
-				args:       []types.T{types.T_float32, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
-			{
-				overloadId: 12,
-				args:       []types.T{types.T_float64, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
-			},
+			scalarOverload(0, []types.T{types.T_varchar, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(1, []types.T{types.T_char, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(2, []types.T{types.T_text, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(3, []types.T{types.T_int8, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(4, []types.T{types.T_int16, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(5, []types.T{types.T_int32, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(6, []types.T{types.T_int64, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(7, []types.T{types.T_uint8, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(8, []types.T{types.T_uint16, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(9, []types.T{types.T_uint32, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(10, []types.T{types.T_uint64, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(11, []types.T{types.T_float32, types.T_int64, types.T_int64}, convReturnType, Conv),
+			scalarOverload(12, []types.T{types.T_float64, types.T_int64, types.T_int64}, convReturnType, Conv),
 			{
 				// Conv dispatches the first vector at execution time for an
 				// untyped NULL or prepared marker. Ordinary typed inputs keep
 				// the existing overloads above.
 				overloadId: 13,
 				args:       []types.T{types.T_any, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return convReturnType(parameters)
-				},
-				eval: Conv,
+				retType:    convReturnType,
+				eval:       Conv,
 			},
 		},
 	},
 
 	// function `jq`
-	{
-		functionId: JQ,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJq().jq}
-				},
+	strictBuiltin(JQ, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJq().jq}
 			},
 		},
-	},
+	}),
 
 	// function `try_jq`
-	{
-		functionId: TRY_JQ,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJq().tryJq}
-				},
+	strictBuiltin(TRY_JQ, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJq().tryJq}
 			},
 		},
-	},
+	}),
 
 	// function `wasm`
-	{
-		functionId: WASM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					op := newOpBuiltInWasm()
-					return scalarOp{Eval: op.wasm, Reset: op.Reset, Free: op.Close}
-				},
+	strictBuiltin(WASM, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				op := newOpBuiltInWasm()
+				return scalarOp{Eval: op.wasm, Reset: op.Reset, Free: op.Close}
 			},
 		},
-	},
+	}),
 
 	// function `try_wasm`
-	{
-		functionId: TRY_WASM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					op := newOpBuiltInWasm()
-					return scalarOp{Eval: op.tryWasm, Reset: op.Reset, Free: op.Close}
-				},
+	strictBuiltin(TRY_WASM, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				op := newOpBuiltInWasm()
+				return scalarOp{Eval: op.tryWasm, Reset: op.Reset, Free: op.Close}
 			},
 		},
-	},
+	}),
 
 	// function `onnx_run`
-	{
-		functionId: ONNX_RUN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				// model as raw varbinary bytes. volatile like load_file: the
-				// model argument may be a datalink URL (see the scheme
-				// coercion note in func_builtin_onnx.go) whose target file can
-				// change, so calls must not be constant-folded at plan time.
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varbinary, types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				newOp: func() scalarOp {
-					op := newOpOnnxRun()
-					return scalarOp{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
-				},
-			},
-			{
-				// model as a datalink to a file in a stage
-				overloadId: 1,
-				volatile:   true,
-				args:       []types.T{types.T_datalink, types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				newOp: func() scalarOp {
-					op := newOpOnnxRun()
-					return scalarOp{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
-				},
+	strictBuiltin(ONNX_RUN, fixedTypeMatch, []overload{
+		{
+			// model as raw varbinary bytes. volatile like load_file: the
+			// model argument may be a datalink URL (see the scheme
+			// coercion note in func_builtin_onnx.go) whose target file can
+			// change, so calls must not be constant-folded at plan time.
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varbinary, types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				op := newOpOnnxRun()
+				return scalarOp{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
 			},
 		},
-	},
+		{
+			// model as a datalink to a file in a stage
+			overloadId: 1,
+			volatile:   true,
+			args:       []types.T{types.T_datalink, types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				op := newOpOnnxRun()
+				return scalarOp{Eval: op.onnxRun, Reset: op.Reset, Free: op.Close}
+			},
+		},
+	}),
 
 	// function `starlark`
-	{
-		functionId: STARLARK,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInStarlark().starlark}
-				},
+	strictBuiltin(STARLARK, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInStarlark().starlark}
 			},
 		},
-	},
+	}),
 
 	// function `try_starlark`
-	{
-		functionId: TRY_STARLARK,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInStarlark().tryStarlark}
-				},
+	strictBuiltin(TRY_STARLARK, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInStarlark().tryStarlark}
 			},
 		},
-	},
+	}),
 
 	// function `__mo_starlark_udf`: the id a CREATE FUNCTION ... LANGUAGE
 	// starlark call carries; the executor runs the call's RoutineCall. A
@@ -2070,150 +1689,102 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `llm_chat`
-	{
-		functionId: LLM_CHAT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar},
-				retType:    returnsVarchar,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInLlmFunction().llmChat}
-				},
+	strictBuiltin(LLM_CHAT, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    returnsVarchar,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInLlmFunction().llmChat}
 			},
 		},
-	},
+	}),
 
 	// function `llm_embedding`
-	{
-		functionId: LLM_EMBEDDING,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_array_float32.ToType()
-				},
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInLlmFunction().llmEmbedding}
-				},
+	strictBuiltin(LLM_EMBEDDING, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_array_float32.ToType()
+			},
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInLlmFunction().llmEmbedding}
 			},
 		},
-	},
+	}),
 
 	//function `json_set`
-	{
-		functionId: JSON_SET,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonSetCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
-				retType:    returnsJSON,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonSet}
-				},
+	strictBuiltin(JSON_SET, jsonSetCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_json, types.T_varchar, types.T_any},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonSet}
 			},
 		},
-	},
+	}),
 
 	// function `json_insert`
-	{
-		functionId: JSON_INSERT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonSetCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
-				retType:    returnsJSON,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonInsert}
-				},
+	strictBuiltin(JSON_INSERT, jsonSetCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_json, types.T_varchar, types.T_any},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonInsert}
 			},
 		},
-	},
+	}),
 
 	// function `json_replace`
-	{
-		functionId: JSON_REPLACE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonSetCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
-				retType:    returnsJSON,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonReplace}
-				},
+	strictBuiltin(JSON_REPLACE, jsonSetCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_json, types.T_varchar, types.T_any},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonReplace}
 			},
 		},
-	},
+	}),
 
 	// function `json_array_append`
-	{
-		functionId: JSON_ARRAY_APPEND,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonSetCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
-				retType:    returnsJSON,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonArrayAppend}
-				},
+	strictBuiltin(JSON_ARRAY_APPEND, jsonSetCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_json, types.T_varchar, types.T_any},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonArrayAppend}
 			},
 		},
-	},
+	}),
 
 	// function `json_array_insert`
-	{
-		functionId: JSON_ARRAY_INSERT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonSetCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
-				retType:    returnsJSON,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonArrayInsert}
-				},
+	strictBuiltin(JSON_ARRAY_INSERT, jsonSetCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_json, types.T_varchar, types.T_any},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonSet().buildJsonArrayInsert}
 			},
 		},
-	},
+	}),
 
 	// function `json_remove`
-	{
-		functionId: JSON_REMOVE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonRemoveCheckFn,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_json, types.T_varchar},
-				retType:    returnsJSON,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: newOpBuiltInJsonRemove().buildJsonRemove}
-				},
+	strictBuiltin(JSON_REMOVE, jsonRemoveCheckFn, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_json, types.T_varchar},
+			retType:    returnsJSON,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: newOpBuiltInJsonRemove().buildJsonRemove}
 			},
 		},
-	},
+	}),
 
 	// function `json_merge_patch`
 	{
@@ -2252,26 +1823,14 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `json_length`
-	{
-		functionId: JSON_LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonLengthCheckFn,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsInt64, JsonLength),
-		},
-	},
+	strictBuiltin(JSON_LENGTH, jsonLengthCheckFn, []overload{
+		scalarOverload(0, []types.T{}, returnsInt64, JsonLength),
+	}),
 
 	// function `json_depth`
-	{
-		functionId: JSON_DEPTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonDepthCheckFn,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsInt64, JsonDepth),
-		},
-	},
+	strictBuiltin(JSON_DEPTH, jsonDepthCheckFn, []overload{
+		scalarOverload(0, []types.T{}, returnsInt64, JsonDepth),
+	}),
 
 	// function `least`
 	{
@@ -2283,31 +1842,23 @@ var supportedStringBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{
 				overloadId: 0,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: leastFn,
+				retType:    leastGreatestReturnType,
+				eval:       leastFn,
 			},
 			{
 				overloadId: 1,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: leastTemporalFn,
+				retType:    leastGreatestReturnType,
+				eval:       leastTemporalFn,
 			},
 			{
 				overloadId: 2,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: leastJSONTemporalFn,
+				retType:    leastGreatestReturnType,
+				eval:       leastJSONTemporalFn,
 			},
 			{
 				overloadId: 3,
-				retType: func(parameters []types.Type) types.Type {
-					return leastGreatestReturnType(parameters)
-				},
-				eval: leastYearNumericFn,
+				retType:    leastGreatestReturnType,
+				eval:       leastYearNumericFn,
 			},
 			{
 				overloadId: LeastGreatestCollationOverload,
@@ -2374,57 +1925,39 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `length`
-	{
-		functionId: LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    lengthTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, Length),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt64, Length),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt64, Length),
-			scalarOverload(3, []types.T{types.T_blob}, returnsInt64, Length),
-			{
-				// BIT(M) counts its fixed-width binary string form:
-				// ceil(M/8) bytes for every non-NULL value.
-				overloadId: 4,
-				args:       []types.T{types.T_bit},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				eval: LengthBit,
-			},
+	strictBuiltin(LENGTH, lengthTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, Length),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt64, Length),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt64, Length),
+		scalarOverload(3, []types.T{types.T_blob}, returnsInt64, Length),
+		{
+			// BIT(M) counts its fixed-width binary string form:
+			// ceil(M/8) bytes for every non-NULL value.
+			overloadId: 4,
+			args:       []types.T{types.T_bit},
+			retType:    returnsInt64,
+			eval:       LengthBit,
 		},
-	},
+	}),
 
 	// function `length_utf8`, `char_length`
-	{
-		functionId: LENGTH_UTF8,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    lengthTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, LengthUTF8),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt64, LengthUTF8),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt64, LengthUTF8),
-			scalarOverload(3, []types.T{types.T_binary}, returnsInt64, LengthBinary),
-			scalarOverload(4, []types.T{types.T_varbinary}, returnsInt64, LengthBinary),
-			scalarOverload(5, []types.T{types.T_blob}, returnsInt64, LengthBinary),
-			{
-				// BIT(M) counts its fixed-width binary string form:
-				// ceil(M/8) bytes, and the binary charset is single-byte,
-				// so the character count equals the byte count.
-				overloadId: 6,
-				args:       []types.T{types.T_bit},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				eval: LengthBit,
-			},
+	strictBuiltin(LENGTH_UTF8, lengthTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, LengthUTF8),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt64, LengthUTF8),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt64, LengthUTF8),
+		scalarOverload(3, []types.T{types.T_binary}, returnsInt64, LengthBinary),
+		scalarOverload(4, []types.T{types.T_varbinary}, returnsInt64, LengthBinary),
+		scalarOverload(5, []types.T{types.T_blob}, returnsInt64, LengthBinary),
+		{
+			// BIT(M) counts its fixed-width binary string form:
+			// ceil(M/8) bytes, and the binary charset is single-byte,
+			// so the character count equals the byte count.
+			overloadId: 6,
+			args:       []types.T{types.T_bit},
+			retType:    returnsInt64,
+			eval:       LengthBit,
 		},
-	},
+	}),
 
 	// function `lpad`
 	{
@@ -2449,24 +1982,17 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `ltrim`
-	{
-		functionId: LTRIM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return derivedStringReturnType(parameters, 0, types.T_varchar)
-				},
-				eval: Ltrim,
+	strictBuiltin(LTRIM, stringDomainFixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return derivedStringReturnType(parameters, 0, types.T_varchar)
 			},
-			scalarOverload(0, []types.T{types.T_blob}, returnsBlob, Ltrim),
+			eval: Ltrim,
 		},
-	},
+		scalarOverload(0, []types.T{types.T_blob}, returnsBlob, Ltrim),
+	}),
 
 	// function `not_reg_match`
 	{
@@ -2489,23 +2015,9 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `replace`
-	{
-		functionId: REPLACE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return replacementStringReturnType(parameters)
-				},
-				eval: Replace,
-			},
-		},
-	},
+	strictBuiltin(REPLACE, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, replacementStringReturnType, Replace),
+	}),
 
 	// function `insert`
 	{
@@ -2516,22 +2028,8 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:           stringDomainFixedTypeMatch,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_int64, types.T_int64, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return insertStringReturnType(parameters)
-				},
-				eval: Insert,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char, types.T_int64, types.T_int64, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return insertStringReturnType(parameters)
-				},
-				eval: Insert,
-			},
+			scalarOverload(0, []types.T{types.T_varchar, types.T_int64, types.T_int64, types.T_varchar}, insertStringReturnType, Insert),
+			scalarOverload(1, []types.T{types.T_char, types.T_int64, types.T_int64, types.T_char}, insertStringReturnType, Insert),
 		},
 	},
 
@@ -2649,9 +2147,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpReplaceReturnType(parameters)
-				},
+				retType:    regexpReplaceReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
@@ -2659,9 +2155,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpReplaceReturnType(parameters)
-				},
+				retType:    regexpReplaceReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
@@ -2669,9 +2163,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpReplaceReturnType(parameters)
-				},
+				retType:    regexpReplaceReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
@@ -2679,9 +2171,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpReplaceReturnType(parameters)
-				},
+				retType:    regexpReplaceReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpReplace}
 				},
@@ -2702,9 +2192,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpSubstrReturnType(parameters)
-				},
+				retType:    regexpSubstrReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
@@ -2713,9 +2201,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpSubstrReturnType(parameters)
-				},
+				retType:    regexpSubstrReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
@@ -2724,9 +2210,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpSubstrReturnType(parameters)
-				},
+				retType:    regexpSubstrReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
@@ -2734,9 +2218,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return regexpSubstrReturnType(parameters)
-				},
+				retType:    regexpSubstrReturnType,
 				newOp: func() scalarOp {
 					return scalarOp{Eval: newOpBuiltInRegexp().builtInRegexpSubstr}
 				},
@@ -2765,32 +2247,25 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `reverse`
-	{
-		functionId: REVERSE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return derivedStringReturnType(parameters, 0, types.T_varchar)
-				},
-				eval: Reverse,
+	strictBuiltin(REVERSE, stringDomainFixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return derivedStringReturnType(parameters, 0, types.T_varchar)
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return derivedStringReturnType(parameters, 0, types.T_varchar)
-				},
-				eval: Reverse,
-			},
-			scalarOverload(2, []types.T{types.T_blob}, returnsBlob, Reverse),
+			eval: Reverse,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return derivedStringReturnType(parameters, 0, types.T_varchar)
+			},
+			eval: Reverse,
+		},
+		scalarOverload(2, []types.T{types.T_blob}, returnsBlob, Reverse),
+	}),
 
 	// function `rpad`
 	{
@@ -2815,24 +2290,17 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `rtrim`
-	{
-		functionId: RTRIM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return derivedStringReturnType(parameters, 0, types.T_varchar)
-				},
-				eval: Rtrim,
+	strictBuiltin(RTRIM, stringDomainFixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return derivedStringReturnType(parameters, 0, types.T_varchar)
 			},
-			scalarOverload(0, []types.T{types.T_blob}, returnsBlob, Rtrim),
+			eval: Rtrim,
 		},
-	},
+		scalarOverload(0, []types.T{types.T_blob}, returnsBlob, Rtrim),
+	}),
 
 	// function `serial`
 	{
@@ -2932,15 +2400,9 @@ var supportedStringBuiltIns = []FuncNew{
 
 	// function `physical_collation_key`
 	// Internal only: materialize the one-part key used by a secondary index.
-	{
-		functionId: PHYSICAL_COLLATION_KEY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_char}, physicalCollationKeyReturnType, BuiltInPhysicalCollationKey),
-		},
-	},
+	strictBuiltin(PHYSICAL_COLLATION_KEY, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_char}, physicalCollationKeyReturnType, BuiltInPhysicalCollationKey),
+	}),
 
 	// function `serial_extract`
 	{
@@ -3046,16 +2508,9 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `startswith`
-	{
-		functionId: STARTSWITH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBool, StartsWith),
-		},
-	},
+	strictBuiltin(STARTSWITH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBool, StartsWith),
+	}),
 
 	// function `prefix_eq`
 	{
@@ -3192,190 +2647,127 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// to_base64
-	{
-		functionId: TO_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, base64ReturnType, ToBase64),
-			scalarOverload(1, []types.T{types.T_array_float32}, returnsText, ToBase64),
-			scalarOverload(2, []types.T{types.T_array_float64}, returnsText, ToBase64),
-			scalarOverload(3, []types.T{types.T_binary}, base64ReturnType, ToBase64),
-			scalarOverload(4, []types.T{types.T_varbinary}, base64ReturnType, ToBase64),
-			scalarOverload(5, []types.T{types.T_blob}, base64ReturnType, ToBase64),
-		},
-	},
+	strictBuiltin(TO_BASE64, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, base64ReturnType, ToBase64),
+		scalarOverload(1, []types.T{types.T_array_float32}, returnsText, ToBase64),
+		scalarOverload(2, []types.T{types.T_array_float64}, returnsText, ToBase64),
+		scalarOverload(3, []types.T{types.T_binary}, base64ReturnType, ToBase64),
+		scalarOverload(4, []types.T{types.T_varbinary}, base64ReturnType, ToBase64),
+		scalarOverload(5, []types.T{types.T_blob}, base64ReturnType, ToBase64),
+	}),
 
 	// from_base64
-	{
-		functionId: FROM_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsBlob, FromBase64),
-		},
-	},
+	strictBuiltin(FROM_BASE64, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsBlob, FromBase64),
+	}),
 
 	// vecf32_from_base64
-	{
-		functionId: VECF32_FROM_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_array_float32.ToType()
-				},
-				eval: VecFromBase64[float32],
+	strictBuiltin(VECF32_FROM_BASE64, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_array_float32.ToType()
 			},
+			eval: VecFromBase64[float32],
 		},
-	},
+	}),
 
 	// vecf64_from_base64
-	{
-		functionId: VECF64_FROM_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_array_float64.ToType()
-				},
-				eval: VecFromBase64[float64],
+	strictBuiltin(VECF64_FROM_BASE64, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_array_float64.ToType()
 			},
+			eval: VecFromBase64[float64],
 		},
-	},
+	}),
 
 	// vecbf16_from_base64
-	{
-		functionId: VECBF16_FROM_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_array_bf16.ToType()
-				},
-				eval: VecFromBase64[types.BF16],
+	strictBuiltin(VECBF16_FROM_BASE64, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_array_bf16.ToType()
 			},
+			eval: VecFromBase64[types.BF16],
 		},
-	},
+	}),
 
 	// vecf16_from_base64
-	{
-		functionId: VECF16_FROM_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_array_float16.ToType()
-				},
-				eval: VecFromBase64[types.Float16],
+	strictBuiltin(VECF16_FROM_BASE64, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_array_float16.ToType()
 			},
+			eval: VecFromBase64[types.Float16],
 		},
-	},
+	}),
 
 	// vecint8_from_base64
-	{
-		functionId: VECINT8_FROM_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_array_int8.ToType()
-				},
-				eval: VecFromBase64[int8],
+	strictBuiltin(VECINT8_FROM_BASE64, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_array_int8.ToType()
 			},
+			eval: VecFromBase64[int8],
 		},
-	},
+	}),
 
 	// vecuint8_from_base64
-	{
-		functionId: VECUINT8_FROM_BASE64,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_array_uint8.ToType()
-				},
-				eval: VecFromBase64[uint8],
+	strictBuiltin(VECUINT8_FROM_BASE64, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_array_uint8.ToType()
 			},
+			eval: VecFromBase64[uint8],
 		},
-	},
+	}),
 
 	// compress
-	{
-		functionId: COMPRESS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStringConsumerUnaryDomainTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return compressReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Compress,
+	strictBuiltin(COMPRESS, jsonStringConsumerUnaryDomainTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return compressReturnType(jsonStringConsumerResultParameters(parameters))
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return compressReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Compress,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return compressReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Compress,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return compressReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Compress,
-			},
+			eval: Compress,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return compressReturnType(jsonStringConsumerResultParameters(parameters))
+			},
+			eval: Compress,
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return compressReturnType(jsonStringConsumerResultParameters(parameters))
+			},
+			eval: Compress,
+		},
+		{
+			overloadId: 3,
+			args:       []types.T{types.T_blob},
+			retType: func(parameters []types.Type) types.Type {
+				return compressReturnType(jsonStringConsumerResultParameters(parameters))
+			},
+			eval: Compress,
+		},
+	}),
 
 	// uncompress
 	{
@@ -3423,47 +2815,40 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// uncompressed_length
-	{
-		functionId: UNCOMPRESSED_LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_blob},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsInt64,
-				eval:            UncompressedLength,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsInt64,
-				eval:            UncompressedLength,
-			},
-			{
-				overloadId:      2,
-				args:            []types.T{types.T_char},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsInt64,
-				eval:            UncompressedLength,
-			},
-			{
-				overloadId:      3,
-				args:            []types.T{types.T_text},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsInt64,
-				eval:            UncompressedLength,
-			},
+	strictBuiltin(UNCOMPRESSED_LENGTH, stringDomainFixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_blob},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsInt64,
+			eval:            UncompressedLength,
 		},
-	},
+		{
+			overloadId:      1,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsInt64,
+			eval:            UncompressedLength,
+		},
+		{
+			overloadId:      2,
+			args:            []types.T{types.T_char},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsInt64,
+			eval:            UncompressedLength,
+		},
+		{
+			overloadId:      3,
+			args:            []types.T{types.T_text},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsInt64,
+			eval:            UncompressedLength,
+		},
+	}),
 
 	// random_bytes
 	{
@@ -3500,30 +2885,16 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// validate_password_strength
-	{
-		functionId: VALIDATE_PASSWORD_STRENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, ValidatePasswordStrength),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt64, ValidatePasswordStrength),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt64, ValidatePasswordStrength),
-		},
-	},
+	strictBuiltin(VALIDATE_PASSWORD_STRENGTH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, ValidatePasswordStrength),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt64, ValidatePasswordStrength),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt64, ValidatePasswordStrength),
+	}),
 
 	// strcmp
-	{
-		functionId: STRCMP,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsInt32, StrCmp),
-		},
-	},
+	strictBuiltin(STRCMP, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsInt32, StrCmp),
+	}),
 
 	// function `substring`, `substr`, `mid`
 	{
@@ -3649,28 +3020,14 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `encode`
-	{
-		functionId: ENCODE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBlob, Encode),
-		},
-	},
+	strictBuiltin(ENCODE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBlob, Encode),
+	}),
 
 	// function `decode`
-	{
-		functionId: DECODE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_blob, types.T_varchar}, returnsVarchar, Decode),
-		},
-	},
+	strictBuiltin(DECODE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_blob, types.T_varchar}, returnsVarchar, Decode),
+	}),
 
 	// function `aes_encrypt`
 	{
@@ -3722,42 +3079,14 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `lower`, `to_lower`
-	{
-		functionId: LOWER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return caseConversionReturnType(parameters)
-				},
-				eval: builtInToLower,
-			},
-		},
-	},
+	strictBuiltin(LOWER, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, caseConversionReturnType, builtInToLower),
+	}),
 
 	// function `upper`, `to_upper`
-	{
-		functionId: UPPER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return caseConversionReturnType(parameters)
-				},
-				eval: builtInToUpper,
-			},
-		},
-	},
+	strictBuiltin(UPPER, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, caseConversionReturnType, builtInToUpper),
+	}),
 
 	// function `locate`
 	{
@@ -3790,170 +3119,88 @@ var supportedStringBuiltIns = []FuncNew{
 	},
 
 	// function `quote`
-	{
-		functionId: QUOTE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStringConsumerUnaryDomainTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return quoteReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Quote,
+	strictBuiltin(QUOTE, jsonStringConsumerUnaryDomainTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return quoteReturnType(jsonStringConsumerResultParameters(parameters))
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return quoteReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Quote,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return quoteReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Quote,
-			},
+			eval: Quote,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return quoteReturnType(jsonStringConsumerResultParameters(parameters))
+			},
+			eval: Quote,
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return quoteReturnType(jsonStringConsumerResultParameters(parameters))
+			},
+			eval: Quote,
+		},
+	}),
 
 	// function `st_astext`
-	{
-		functionId: ST_ASTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsVarchar, StAsText),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsVarchar, StAsText),
-		},
-	},
+	strictBuiltin(ST_ASTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsVarchar, StAsText),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsVarchar, StAsText),
+	}),
 
 	// function `st_aswkb` / `st_asbinary`
-	{
-		functionId: ST_ASWKB,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsBlob, StAsWKB),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsBlob, StAsWKB),
-		},
-	},
+	strictBuiltin(ST_ASWKB, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsBlob, StAsWKB),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsBlob, StAsWKB),
+	}),
 
 	// function `st_geomfromwkb` / `st_geomfrombinary`
-	{
-		functionId: ST_GEOMFROMWKB,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StGeomFromWKB),
-			scalarOverload(1, []types.T{types.T_blob}, returnsGeometry, StGeomFromWKB),
-			scalarOverload(2, []types.T{types.T_varbinary}, returnsGeometry, StGeomFromWKB),
-			scalarOverload(3, []types.T{types.T_varchar, types.T_int64}, returnsGeometry, StGeomFromWKBWithSRID),
-			scalarOverload(4, []types.T{types.T_blob, types.T_int64}, returnsGeometry, StGeomFromWKBWithSRID),
-			scalarOverload(5, []types.T{types.T_varbinary, types.T_int64}, returnsGeometry, StGeomFromWKBWithSRID),
-		},
-	},
+	strictBuiltin(ST_GEOMFROMWKB, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StGeomFromWKB),
+		scalarOverload(1, []types.T{types.T_blob}, returnsGeometry, StGeomFromWKB),
+		scalarOverload(2, []types.T{types.T_varbinary}, returnsGeometry, StGeomFromWKB),
+		scalarOverload(3, []types.T{types.T_varchar, types.T_int64}, returnsGeometry, StGeomFromWKBWithSRID),
+		scalarOverload(4, []types.T{types.T_blob, types.T_int64}, returnsGeometry, StGeomFromWKBWithSRID),
+		scalarOverload(5, []types.T{types.T_varbinary, types.T_int64}, returnsGeometry, StGeomFromWKBWithSRID),
+	}),
 
 	// numeric point constructors: st_point(x, y) -> GEOMETRY,
 	// st_point32(x, y) -> GEOMETRY32 (x = X/longitude, y = Y/latitude).
-	{
-		functionId: ST_POINT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64, types.T_float64}, returnsGeometry, StPoint),
-		},
-	},
-	{
-		functionId: ST_POINT32,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_float64, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return types.T_geometry32.ToType() },
-				eval:    StPoint32},
-		},
-	},
+	strictBuiltin(ST_POINT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_float64, types.T_float64}, returnsGeometry, StPoint),
+	}),
+	strictBuiltin(ST_POINT32, fixedTypeMatch, []overload{
+		{overloadId: 0, args: []types.T{types.T_float64, types.T_float64},
+			retType: func(parameters []types.Type) types.Type { return types.T_geometry32.ToType() },
+			eval:    StPoint32},
+	}),
 
 	// typed text constructors: st_pointfromtext, st_linefromtext, ...
-	{
-		functionId: ST_POINTFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StPointFromText),
-		},
-	},
-	{
-		functionId: ST_LINEFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StLineFromText),
-		},
-	},
-	{
-		functionId: ST_POLYFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StPolyFromText),
-		},
-	},
-	{
-		functionId: ST_MPOINTFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StMPointFromText),
-		},
-	},
-	{
-		functionId: ST_MLINEFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StMLineFromText),
-		},
-	},
-	{
-		functionId: ST_MPOLYFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StMPolyFromText),
-		},
-	},
-	{
-		functionId: ST_GEOMCOLLFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StGeomCollFromText),
-		},
-	},
+	strictBuiltin(ST_POINTFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StPointFromText),
+	}),
+	strictBuiltin(ST_LINEFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StLineFromText),
+	}),
+	strictBuiltin(ST_POLYFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StPolyFromText),
+	}),
+	strictBuiltin(ST_MPOINTFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StMPointFromText),
+	}),
+	strictBuiltin(ST_MLINEFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StMLineFromText),
+	}),
+	strictBuiltin(ST_MPOLYFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StMPolyFromText),
+	}),
+	strictBuiltin(ST_GEOMCOLLFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsGeometry, StGeomCollFromText),
+	}),
 
 	// typed WKB constructors: st_pointfromwkb, st_linefromwkb, ...
 	wkbConstructor(ST_POINTFROMWKB, StPointFromWKB),
@@ -3965,1295 +3212,488 @@ var supportedStringBuiltIns = []FuncNew{
 	wkbConstructor(ST_GEOMCOLLFROMWKB, StGeomCollFromWKB),
 
 	// point / misc: st_longitude, st_latitude, st_swapxy, st_validate, st_makeenvelope, st_distance_sphere
-	{
-		functionId: ST_LONGITUDE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StLongitude),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StLongitude32),
-		},
-	},
-	{
-		functionId: ST_LATITUDE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StLatitude),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StLatitude32),
-		},
-	},
-	{
-		functionId: ST_SWAPXY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StSwapXY},
-			{overloadId: 1, args: []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StSwapXY},
-		},
-	},
-	{
-		functionId: ST_VALIDATE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StValidate},
-			{overloadId: 1, args: []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StValidate},
-		},
-	},
-	{
-		functionId: ST_MAKEENVELOPE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsGeometry, StMakeEnvelope),
-		},
-	},
-	{
-		functionId: ST_DISTANCE_SPHERE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StDistanceSphere),
-			scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StDistanceSphere32),
-		},
-	},
+	strictBuiltin(ST_LONGITUDE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StLongitude),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StLongitude32),
+	}),
+	strictBuiltin(ST_LATITUDE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StLatitude),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StLatitude32),
+	}),
+	strictBuiltin(ST_SWAPXY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StSwapXY),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StSwapXY),
+	}),
+	strictBuiltin(ST_VALIDATE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StValidate),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StValidate),
+	}),
+	strictBuiltin(ST_MAKEENVELOPE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsGeometry, StMakeEnvelope),
+	}),
+	strictBuiltin(ST_DISTANCE_SPHERE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StDistanceSphere),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StDistanceSphere32),
+	}),
 
 	// GeoHash: st_geohash, st_latfromgeohash, st_longfromgeohash, st_pointfromgeohash
-	{
-		functionId: ST_GEOHASH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_int64}, returnsVarchar, StGeoHashFromPoint),
-			scalarOverload(1, []types.T{types.T_float64, types.T_float64, types.T_int64}, returnsVarchar, StGeoHashFromLonLat),
-		},
-	},
-	{
-		functionId: ST_LATFROMGEOHASH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsFloat64, StLatFromGeoHash),
-		},
-	},
-	{
-		functionId: ST_LONGFROMGEOHASH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsFloat64, StLongFromGeoHash),
-		},
-	},
-	{
-		functionId: ST_POINTFROMGEOHASH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_int64}, returnsGeometry, StPointFromGeoHash),
-		},
-	},
+	strictBuiltin(ST_GEOHASH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_int64}, returnsVarchar, StGeoHashFromPoint),
+		scalarOverload(1, []types.T{types.T_float64, types.T_float64, types.T_int64}, returnsVarchar, StGeoHashFromLonLat),
+	}),
+	strictBuiltin(ST_LATFROMGEOHASH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsFloat64, StLatFromGeoHash),
+	}),
+	strictBuiltin(ST_LONGFROMGEOHASH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsFloat64, StLongFromGeoHash),
+	}),
+	strictBuiltin(ST_POINTFROMGEOHASH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_int64}, returnsGeometry, StPointFromGeoHash),
+	}),
 
 	// MBR predicates: bounding-box comparisons over two geometries -> bool.
-	{
-		functionId: MBRCONTAINS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRContains),
-		},
-	},
-	{
-		functionId: MBRCOVEREDBY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRCoveredBy),
-		},
-	},
-	{
-		functionId: MBRCOVERS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRCovers),
-		},
-	},
-	{
-		functionId: MBRDISJOINT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRDisjoint),
-		},
-	},
-	{
-		functionId: MBREQUALS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBREquals),
-		},
-	},
-	{
-		functionId: MBRINTERSECTS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRIntersects),
-		},
-	},
-	{
-		functionId: MBROVERLAPS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBROverlaps),
-		},
-	},
-	{
-		functionId: MBRTOUCHES,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRTouches),
-		},
-	},
-	{
-		functionId: MBRWITHIN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRWithin),
-		},
-	},
+	strictBuiltin(MBRCONTAINS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRContains),
+	}),
+	strictBuiltin(MBRCOVEREDBY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRCoveredBy),
+	}),
+	strictBuiltin(MBRCOVERS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRCovers),
+	}),
+	strictBuiltin(MBRDISJOINT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRDisjoint),
+	}),
+	strictBuiltin(MBREQUALS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBREquals),
+	}),
+	strictBuiltin(MBRINTERSECTS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRIntersects),
+	}),
+	strictBuiltin(MBROVERLAPS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBROverlaps),
+	}),
+	strictBuiltin(MBRTOUCHES, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRTouches),
+	}),
+	strictBuiltin(MBRWITHIN, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, MBRWithin),
+	}),
 
 	// GeoJSON: st_asgeojson, st_geomfromgeojson
-	{
-		functionId: ST_ASGEOJSON,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsVarchar, StAsGeoJSON),
-			scalarOverload(1, []types.T{types.T_geometry, types.T_int64}, returnsVarchar, StAsGeoJSONPrec),
-			scalarOverload(2, []types.T{types.T_geometry32}, returnsVarchar, StAsGeoJSON),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsVarchar, StAsGeoJSONPrec),
-		},
-	},
-	{
-		functionId: ST_GEOMFROMGEOJSON,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			// Single-arg form defaults to SRID 4326 (per MySQL). SRID lives in
-			// the type Width as srid+1, so 4326 -> 4327.
-			{overloadId: 0, args: []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					t := types.T_geometry.ToType()
-					t.Width = 4327
-					return t
-				},
-				eval: StGeomFromGeoJSON},
-			scalarOverload(1, []types.T{types.T_varchar, types.T_int64}, returnsGeometry, StGeomFromGeoJSONWithSRID),
-		},
-	},
+	strictBuiltin(ST_ASGEOJSON, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsVarchar, StAsGeoJSON),
+		scalarOverload(1, []types.T{types.T_geometry, types.T_int64}, returnsVarchar, StAsGeoJSONPrec),
+		scalarOverload(2, []types.T{types.T_geometry32}, returnsVarchar, StAsGeoJSON),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsVarchar, StAsGeoJSONPrec),
+	}),
+	strictBuiltin(ST_GEOMFROMGEOJSON, fixedTypeMatch, []overload{
+		// Single-arg form defaults to SRID 4326 (per MySQL). SRID lives in
+		// the type Width as srid+1, so 4326 -> 4327.
+		{overloadId: 0, args: []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				t := types.T_geometry.ToType()
+				t.Width = 4327
+				return t
+			},
+			eval: StGeomFromGeoJSON},
+		scalarOverload(1, []types.T{types.T_varchar, types.T_int64}, returnsGeometry, StGeomFromGeoJSONWithSRID),
+	}),
 
 	// Constructive ops: st_convexhull, st_simplify, st_collect.
-	{
-		functionId: ST_CONVEXHULL,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StConvexHull},
-			{overloadId: 1, args: []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StConvexHull},
-		},
-	},
-	{
-		functionId: ST_SIMPLIFY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StSimplify},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StSimplify},
-		},
-	},
-	{
-		functionId: ST_COLLECT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StCollect},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StCollect},
-		},
-	},
+	strictBuiltin(ST_CONVEXHULL, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StConvexHull),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StConvexHull),
+	}),
+	strictBuiltin(ST_SIMPLIFY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_float64}, geometryResultType, StSimplify),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_float64}, geometryResultType, StSimplify),
+	}),
+	strictBuiltin(ST_COLLECT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, geometryResultType, StCollect),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, geometryResultType, StCollect),
+	}),
 
 	// Buffer: st_buffer(geom, distance [, segs_per_quarter]).
-	{
-		functionId: ST_BUFFER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StBuffer},
-			{overloadId: 1, args: []types.T{types.T_geometry, types.T_float64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StBufferQS},
-			{overloadId: 2, args: []types.T{types.T_geometry32, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StBuffer},
-			{overloadId: 3, args: []types.T{types.T_geometry32, types.T_float64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StBufferQS},
-		},
-	},
+	strictBuiltin(ST_BUFFER, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_float64}, geometryResultType, StBuffer),
+		scalarOverload(1, []types.T{types.T_geometry, types.T_float64, types.T_int64}, geometryResultType, StBufferQS),
+		scalarOverload(2, []types.T{types.T_geometry32, types.T_float64}, geometryResultType, StBuffer),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_float64, types.T_int64}, geometryResultType, StBufferQS),
+	}),
 
 	// S2 geometry cell functions. A CellId is BIGINT UNSIGNED (uint64).
 	// See docs/design/s2h3_funcs.md.
-	{
-		functionId: S2_CELLID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsUint64, S2CellId),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsUint64, S2CellId),
-		},
-	},
-	{
-		functionId: S2_CELLID_LEVEL,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsInt32, S2CellIdLevel),
-		},
-	},
-	{
-		functionId: S2_CELLID_CENTER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsGeometry, S2CellIdCenter),
-		},
-	},
-	{
-		functionId: S2_CELLID_AREA,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsFloat64, S2CellIdArea),
-		},
-	},
-	{
-		functionId: S2_CELLID_PARENT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64, types.T_int64}, returnsUint64, S2CellIdParent),
-		},
-	},
-	{
-		functionId: S2_CELLID_EDGENEIGHBORS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsJSON, S2CellIdEdgeNeighbors),
-		},
-	},
-	{
-		functionId: S2_CELLID_ALLNEIGHBORS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsJSON, S2CellIdAllNeighbors),
-		},
-	},
-	{
-		functionId: S2_CELLID_ARENEIGHBORS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64, types.T_uint64}, returnsBool, S2CellIdAreNeighbors),
-		},
-	},
+	strictBuiltin(S2_CELLID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsUint64, S2CellId),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsUint64, S2CellId),
+	}),
+	strictBuiltin(S2_CELLID_LEVEL, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsInt32, S2CellIdLevel),
+	}),
+	strictBuiltin(S2_CELLID_CENTER, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsGeometry, S2CellIdCenter),
+	}),
+	strictBuiltin(S2_CELLID_AREA, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsFloat64, S2CellIdArea),
+	}),
+	strictBuiltin(S2_CELLID_PARENT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64, types.T_int64}, returnsUint64, S2CellIdParent),
+	}),
+	strictBuiltin(S2_CELLID_EDGENEIGHBORS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsJSON, S2CellIdEdgeNeighbors),
+	}),
+	strictBuiltin(S2_CELLID_ALLNEIGHBORS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsJSON, S2CellIdAllNeighbors),
+	}),
+	strictBuiltin(S2_CELLID_ARENEIGHBORS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64, types.T_uint64}, returnsBool, S2CellIdAreNeighbors),
+	}),
 
 	// H3 hexagonal index functions. An H3Index is BIGINT UNSIGNED (uint64).
 	// See docs/design/s2h3_funcs.md.
-	{
-		functionId: H3_H3INDEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsUint64, H3H3Index),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsUint64, H3H3Index),
-			scalarOverload(2, []types.T{types.T_geometry, types.T_int64}, returnsUint64, H3H3IndexWithRes),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsUint64, H3H3IndexWithRes),
-		},
-	},
-	{
-		functionId: H3_H3INDEX_RESOLUTION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsInt32, H3H3IndexResolution),
-		},
-	},
-	{
-		functionId: H3_H3INDEX_CENTER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsGeometry, H3H3IndexCenter),
-		},
-	},
-	{
-		functionId: H3_H3INDEX_BOUNDARY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsGeometry, H3H3IndexBoundary),
-		},
-	},
-	{
-		functionId: H3_H3INDEX_PARENT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsUint64, H3H3IndexParent),
-			scalarOverload(1, []types.T{types.T_uint64, types.T_int64}, returnsUint64, H3H3IndexParentAtRes),
-		},
-	},
-	{
-		functionId: H3_H3INDEX_NEIGHBORS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsJSON, H3H3IndexNeighbors),
-		},
-	},
-	{
-		functionId: H3_H3INDEX_ARENEIGHBORS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64, types.T_uint64}, returnsBool, H3H3IndexAreNeighbors),
-		},
-	},
+	strictBuiltin(H3_H3INDEX, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsUint64, H3H3Index),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsUint64, H3H3Index),
+		scalarOverload(2, []types.T{types.T_geometry, types.T_int64}, returnsUint64, H3H3IndexWithRes),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsUint64, H3H3IndexWithRes),
+	}),
+	strictBuiltin(H3_H3INDEX_RESOLUTION, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsInt32, H3H3IndexResolution),
+	}),
+	strictBuiltin(H3_H3INDEX_CENTER, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsGeometry, H3H3IndexCenter),
+	}),
+	strictBuiltin(H3_H3INDEX_BOUNDARY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsGeometry, H3H3IndexBoundary),
+	}),
+	strictBuiltin(H3_H3INDEX_PARENT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsUint64, H3H3IndexParent),
+		scalarOverload(1, []types.T{types.T_uint64, types.T_int64}, returnsUint64, H3H3IndexParentAtRes),
+	}),
+	strictBuiltin(H3_H3INDEX_NEIGHBORS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsJSON, H3H3IndexNeighbors),
+	}),
+	strictBuiltin(H3_H3INDEX_ARENEIGHBORS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64, types.T_uint64}, returnsBool, H3H3IndexAreNeighbors),
+	}),
 
 	// Boolean overlay: st_union, st_intersection, st_difference, st_symdifference.
-	{
-		functionId: ST_UNION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StUnion},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StUnion},
-		},
-	},
-	{
-		functionId: ST_INTERSECTION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StIntersection},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StIntersection},
-		},
-	},
-	{
-		functionId: ST_DIFFERENCE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StDifference},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StDifference},
-		},
-	},
-	{
-		functionId: ST_SYMDIFFERENCE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_geometry},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StSymDifference},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StSymDifference},
-		},
-	},
+	strictBuiltin(ST_UNION, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, geometryResultType, StUnion),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, geometryResultType, StUnion),
+	}),
+	strictBuiltin(ST_INTERSECTION, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, geometryResultType, StIntersection),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, geometryResultType, StIntersection),
+	}),
+	strictBuiltin(ST_DIFFERENCE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, geometryResultType, StDifference),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, geometryResultType, StDifference),
+	}),
+	strictBuiltin(ST_SYMDIFFERENCE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, geometryResultType, StSymDifference),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, geometryResultType, StSymDifference),
+	}),
 
 	// Discrete curve distances: st_frechetdistance, st_hausdorffdistance.
-	{
-		functionId: ST_FRECHETDISTANCE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    spatialDistanceTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StFrechetDistance),
-			scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StFrechetDistance32),
-			scalarOverload(2, []types.T{types.T_geometry, types.T_geometry, types.T_varchar}, returnsFloat64, StFrechetDistanceWithUnit),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar}, returnsFloat32, StFrechetDistanceWithUnit32),
-			scalarOverload(4, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StFrechetDistanceGeodetic),
-			scalarOverload(5, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StFrechetDistanceGeodetic32),
-		},
-	},
-	{
-		functionId: ST_HAUSDORFFDISTANCE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    spatialDistanceTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StHausdorffDistance),
-			scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StHausdorffDistance32),
-			scalarOverload(2, []types.T{types.T_geometry, types.T_geometry, types.T_varchar}, returnsFloat64, StHausdorffDistanceWithUnit),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar}, returnsFloat32, StHausdorffDistanceWithUnit32),
-			scalarOverload(4, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StHausdorffDistanceGeodetic),
-			scalarOverload(5, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StHausdorffDistanceGeodetic32),
-		},
-	},
+	strictBuiltin(ST_FRECHETDISTANCE, spatialDistanceTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StFrechetDistance),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StFrechetDistance32),
+		scalarOverload(2, []types.T{types.T_geometry, types.T_geometry, types.T_varchar}, returnsFloat64, StFrechetDistanceWithUnit),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar}, returnsFloat32, StFrechetDistanceWithUnit32),
+		scalarOverload(4, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StFrechetDistanceGeodetic),
+		scalarOverload(5, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StFrechetDistanceGeodetic32),
+	}),
+	strictBuiltin(ST_HAUSDORFFDISTANCE, spatialDistanceTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StHausdorffDistance),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StHausdorffDistance32),
+		scalarOverload(2, []types.T{types.T_geometry, types.T_geometry, types.T_varchar}, returnsFloat64, StHausdorffDistanceWithUnit),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar}, returnsFloat32, StHausdorffDistanceWithUnit32),
+		scalarOverload(4, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StHausdorffDistanceGeodetic),
+		scalarOverload(5, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StHausdorffDistanceGeodetic32),
+	}),
 
 	// Linear referencing: st_lineinterpolatepoint(s), st_pointatdistance.
-	{
-		functionId: ST_LINEINTERPOLATEPOINT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StLineInterpolatePoint},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StLineInterpolatePoint},
-		},
-	},
-	{
-		functionId: ST_LINEINTERPOLATEPOINTS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StLineInterpolatePoints},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StLineInterpolatePoints},
-		},
-	},
-	{
-		functionId: ST_POINTATDISTANCE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{overloadId: 0, args: []types.T{types.T_geometry, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StPointAtDistance},
-			{overloadId: 1, args: []types.T{types.T_geometry32, types.T_float64},
-				retType: func(parameters []types.Type) types.Type { return geometryResultType(parameters) },
-				eval:    StPointAtDistance},
-		},
-	},
+	strictBuiltin(ST_LINEINTERPOLATEPOINT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_float64}, geometryResultType, StLineInterpolatePoint),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_float64}, geometryResultType, StLineInterpolatePoint),
+	}),
+	strictBuiltin(ST_LINEINTERPOLATEPOINTS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_float64}, geometryResultType, StLineInterpolatePoints),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_float64}, geometryResultType, StLineInterpolatePoints),
+	}),
+	strictBuiltin(ST_POINTATDISTANCE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_float64}, geometryResultType, StPointAtDistance),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_float64}, geometryResultType, StPointAtDistance),
+	}),
 
 	// function `st_geomfromtext`
-	{
-		functionId: ST_GEOMFROMTEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeomFromText,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeomFromText,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeomFromText,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_varchar, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeomFromTextWithSRID,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_char, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeomFromTextWithSRID,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_text, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeomFromTextWithSRID,
-			},
-		},
-	},
+	strictBuiltin(ST_GEOMFROMTEXT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, geometryResultType, StGeomFromText),
+		scalarOverload(1, []types.T{types.T_char}, geometryResultType, StGeomFromText),
+		scalarOverload(2, []types.T{types.T_text}, geometryResultType, StGeomFromText),
+		scalarOverload(3, []types.T{types.T_varchar, types.T_int64}, geometryResultType, StGeomFromTextWithSRID),
+		scalarOverload(4, []types.T{types.T_char, types.T_int64}, geometryResultType, StGeomFromTextWithSRID),
+		scalarOverload(5, []types.T{types.T_text, types.T_int64}, geometryResultType, StGeomFromTextWithSRID),
+	}),
 
 	// function `st_geometrytype`
-	{
-		functionId: ST_GEOMETRYTYPE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsVarchar, StGeometryType),
-			{
-				// GEOMETRY32 reports the same type names; the type code lives
-				// in the WKB header, independent of the float32/float64 width.
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				eval: StGeometryType,
-			},
+	strictBuiltin(ST_GEOMETRYTYPE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsVarchar, StGeometryType),
+		{
+			// GEOMETRY32 reports the same type names; the type code lives
+			// in the WKB header, independent of the float32/float64 width.
+			overloadId: 1,
+			args:       []types.T{types.T_geometry32},
+			retType:    returnsVarchar,
+			eval:       StGeometryType,
 		},
-	},
+	}),
 
 	// function `st_x`
-	{
-		functionId: ST_X,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StX),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StX32),
-		},
-	},
+	strictBuiltin(ST_X, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StX),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StX32),
+	}),
 
 	// function `st_y`
-	{
-		functionId: ST_Y,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StY),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StY32),
-		},
-	},
+	strictBuiltin(ST_Y, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StY),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsFloat32, StY32),
+	}),
 
 	// function `st_numgeometries`
-	{
-		functionId: ST_NUMGEOMETRIES,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StNumGeometries),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StNumGeometries),
-		},
-	},
+	strictBuiltin(ST_NUMGEOMETRIES, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StNumGeometries),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StNumGeometries),
+	}),
 
 	// function `st_geometryn`
-	{
-		functionId: ST_GEOMETRYN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeometryN,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StGeometryN,
-			},
-		},
-	},
+	strictBuiltin(ST_GEOMETRYN, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_int64}, geometryResultType, StGeometryN),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_int64}, geometryResultType, StGeometryN),
+	}),
 
 	// function `st_isempty`
-	{
-		functionId: ST_ISEMPTY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsEmpty),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsEmpty),
-		},
-	},
+	strictBuiltin(ST_ISEMPTY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsEmpty),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsEmpty),
+	}),
 
 	// function `st_distance`
-	{
-		functionId: ST_DISTANCE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    spatialDistanceTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StDistance),
-			scalarOverload(1, []types.T{types.T_geometry, types.T_geometry, types.T_int64}, returnsFloat64, StDistanceWithSRID),
-			scalarOverload(2, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StDistance32),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_geometry32, types.T_int64}, returnsFloat32, StDistanceWithSRID32),
-			scalarOverload(4, []types.T{types.T_geometry, types.T_geometry, types.T_varchar}, returnsFloat64, StDistanceWithUnit),
-			scalarOverload(5, []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar}, returnsFloat32, StDistanceWithUnit32),
-		},
-	},
+	strictBuiltin(ST_DISTANCE, spatialDistanceTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsFloat64, StDistance),
+		scalarOverload(1, []types.T{types.T_geometry, types.T_geometry, types.T_int64}, returnsFloat64, StDistanceWithSRID),
+		scalarOverload(2, []types.T{types.T_geometry32, types.T_geometry32}, returnsFloat32, StDistance32),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_geometry32, types.T_int64}, returnsFloat32, StDistanceWithSRID32),
+		scalarOverload(4, []types.T{types.T_geometry, types.T_geometry, types.T_varchar}, returnsFloat64, StDistanceWithUnit),
+		scalarOverload(5, []types.T{types.T_geometry32, types.T_geometry32, types.T_varchar}, returnsFloat32, StDistanceWithUnit32),
+	}),
 
 	// function `st_srid`
-	{
-		functionId: ST_SRID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsUint32, StSRID),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsUint32, StSRID),
-			scalarOverload(2, []types.T{types.T_geometry, types.T_int64}, geometrySetSRIDResultType, StSRIDWithSRID),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, geometrySetSRIDResultType, StSRIDWithSRID),
-		},
-	},
+	strictBuiltin(ST_SRID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsUint32, StSRID),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsUint32, StSRID),
+		scalarOverload(2, []types.T{types.T_geometry, types.T_int64}, geometrySetSRIDResultType, StSRIDWithSRID),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, geometrySetSRIDResultType, StSRIDWithSRID),
+	}),
 
 	// function `st_length`
-	{
-		functionId: ST_LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StLength),
-			scalarOverload(1, []types.T{types.T_geometry, types.T_int64}, returnsFloat64, StLengthWithSRID),
-			scalarOverload(2, []types.T{types.T_geometry32}, returnsFloat32, StLength32),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsFloat32, StLengthWithSRID32),
-		},
-	},
+	strictBuiltin(ST_LENGTH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StLength),
+		scalarOverload(1, []types.T{types.T_geometry, types.T_int64}, returnsFloat64, StLengthWithSRID),
+		scalarOverload(2, []types.T{types.T_geometry32}, returnsFloat32, StLength32),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsFloat32, StLengthWithSRID32),
+	}),
 
 	// function `st_area`
-	{
-		functionId: ST_AREA,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StArea),
-			scalarOverload(1, []types.T{types.T_geometry, types.T_int64}, returnsFloat64, StAreaWithSRID),
-			scalarOverload(2, []types.T{types.T_geometry32}, returnsFloat32, StArea32),
-			scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsFloat32, StAreaWithSRID32),
-		},
-	},
+	strictBuiltin(ST_AREA, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsFloat64, StArea),
+		scalarOverload(1, []types.T{types.T_geometry, types.T_int64}, returnsFloat64, StAreaWithSRID),
+		scalarOverload(2, []types.T{types.T_geometry32}, returnsFloat32, StArea32),
+		scalarOverload(3, []types.T{types.T_geometry32, types.T_int64}, returnsFloat32, StAreaWithSRID32),
+	}),
 
 	// function `st_contains`
-	{
-		functionId: ST_CONTAINS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StContains),
-		},
-	},
+	strictBuiltin(ST_CONTAINS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StContains),
+	}),
 
 	// function `st_within`
-	{
-		functionId: ST_WITHIN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StWithin),
-		},
-	},
+	strictBuiltin(ST_WITHIN, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StWithin),
+	}),
 
 	// function `st_intersects`
-	{
-		functionId: ST_INTERSECTS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StIntersects),
-		},
-	},
+	strictBuiltin(ST_INTERSECTS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StIntersects),
+	}),
 
 	// function `st_disjoint`
-	{
-		functionId: ST_DISJOINT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StDisjoint),
-		},
-	},
+	strictBuiltin(ST_DISJOINT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StDisjoint),
+	}),
 
 	// function `st_touches`
-	{
-		functionId: ST_TOUCHES,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StTouches),
-		},
-	},
+	strictBuiltin(ST_TOUCHES, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StTouches),
+	}),
 
 	// function `st_crosses`
-	{
-		functionId: ST_CROSSES,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StCrosses),
-		},
-	},
+	strictBuiltin(ST_CROSSES, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StCrosses),
+	}),
 
 	// function `st_overlaps`
-	{
-		functionId: ST_OVERLAPS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StOverlaps),
-		},
-	},
+	strictBuiltin(ST_OVERLAPS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StOverlaps),
+	}),
 
 	// function `st_equals`
-	{
-		functionId: ST_EQUALS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StEquals),
-		},
-	},
+	strictBuiltin(ST_EQUALS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StEquals),
+	}),
 
 	// function `st_covers`
-	{
-		functionId: ST_COVERS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StCovers),
-		},
-	},
+	strictBuiltin(ST_COVERS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StCovers),
+	}),
 
 	// function `st_coveredby`
-	{
-		functionId: ST_COVEREDBY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StCoveredBy),
-		},
-	},
+	strictBuiltin(ST_COVEREDBY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_geometry}, returnsBool, StCoveredBy),
+	}),
 
 	// function `st_startpoint`
-	{
-		functionId: ST_STARTPOINT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StStartPoint,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StStartPoint,
-			},
-		},
-	},
+	strictBuiltin(ST_STARTPOINT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StStartPoint),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StStartPoint),
+	}),
 
 	// function `st_endpoint`
-	{
-		functionId: ST_ENDPOINT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StEndPoint,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StEndPoint,
-			},
-		},
-	},
+	strictBuiltin(ST_ENDPOINT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StEndPoint),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StEndPoint),
+	}),
 
 	// function `st_pointn`
-	{
-		functionId: ST_POINTN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StPointN,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StPointN,
-			},
-		},
-	},
+	strictBuiltin(ST_POINTN, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_int64}, geometryResultType, StPointN),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_int64}, geometryResultType, StPointN),
+	}),
 
 	// function `st_exteriorring`
-	{
-		functionId: ST_EXTERIORRING,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StExteriorRing,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StExteriorRing,
-			},
-		},
-	},
+	strictBuiltin(ST_EXTERIORRING, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StExteriorRing),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StExteriorRing),
+	}),
 
 	// function `st_numinteriorrings`
-	{
-		functionId: ST_NUMINTERIORRINGS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StNumInteriorRings),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StNumInteriorRings),
-		},
-	},
+	strictBuiltin(ST_NUMINTERIORRINGS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StNumInteriorRings),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StNumInteriorRings),
+	}),
 
 	// function `st_interiorringn`
-	{
-		functionId: ST_INTERIORRINGN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StInteriorRingN,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StInteriorRingN,
-			},
-		},
-	},
+	strictBuiltin(ST_INTERIORRINGN, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry, types.T_int64}, geometryResultType, StInteriorRingN),
+		scalarOverload(1, []types.T{types.T_geometry32, types.T_int64}, geometryResultType, StInteriorRingN),
+	}),
 
 	// function `st_numpoints`
-	{
-		functionId: ST_NUMPOINTS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StNumPoints),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StNumPoints),
-		},
-	},
+	strictBuiltin(ST_NUMPOINTS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StNumPoints),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StNumPoints),
+	}),
 
 	// function `st_isclosed`
-	{
-		functionId: ST_ISCLOSED,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsClosed),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsClosed),
-		},
-	},
+	strictBuiltin(ST_ISCLOSED, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsClosed),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsClosed),
+	}),
 
 	// function `st_iscollection`
-	{
-		functionId: ST_ISCOLLECTION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsCollection),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsCollection),
-		},
-	},
+	strictBuiltin(ST_ISCOLLECTION, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsCollection),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsCollection),
+	}),
 
 	// function `st_dimension`
-	{
-		functionId: ST_DIMENSION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StDimension),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StDimension),
-		},
-	},
+	strictBuiltin(ST_DIMENSION, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsInt64, StDimension),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsInt64, StDimension),
+	}),
 
 	// function `st_issimple`
-	{
-		functionId: ST_ISSIMPLE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsSimple),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsSimple),
-		},
-	},
+	strictBuiltin(ST_ISSIMPLE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsSimple),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsSimple),
+	}),
 
 	// function `st_isring`
-	{
-		functionId: ST_ISRING,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsRing),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsRing),
-		},
-	},
+	strictBuiltin(ST_ISRING, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsRing),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsRing),
+	}),
 
 	// function `st_envelope`
-	{
-		functionId: ST_ENVELOPE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StEnvelope,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StEnvelope,
-			},
-		},
-	},
+	strictBuiltin(ST_ENVELOPE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StEnvelope),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StEnvelope),
+	}),
 
 	// function `st_centroid`
-	{
-		functionId: ST_CENTROID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StCentroid,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StCentroid,
-			},
-		},
-	},
+	strictBuiltin(ST_CENTROID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StCentroid),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StCentroid),
+	}),
 
 	// function `st_boundary`
-	{
-		functionId: ST_BOUNDARY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StBoundary,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StBoundary,
-			},
-		},
-	},
+	strictBuiltin(ST_BOUNDARY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StBoundary),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StBoundary),
+	}),
 
 	// function `st_isvalid`
-	{
-		functionId: ST_ISVALID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsValid),
-			scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsValid),
-		},
-	},
+	strictBuiltin(ST_ISVALID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, returnsBool, StIsValid),
+		scalarOverload(1, []types.T{types.T_geometry32}, returnsBool, StIsValid),
+	}),
 
 	// function `st_pointonsurface`
-	{
-		functionId: ST_POINTONSURFACE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_geometry},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StPointOnSurface,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_geometry32},
-				retType: func(parameters []types.Type) types.Type {
-					return geometryResultType(parameters)
-				},
-				eval: StPointOnSurface,
-			},
-		},
-	},
+	strictBuiltin(ST_POINTONSURFACE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_geometry}, geometryResultType, StPointOnSurface),
+		scalarOverload(1, []types.T{types.T_geometry32}, geometryResultType, StPointOnSurface),
+	}),
 
 	// function `soundex`
-	{
-		functionId: SOUNDEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStringConsumerUnaryDomainTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return soundexReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Soundex,
+	strictBuiltin(SOUNDEX, jsonStringConsumerUnaryDomainTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return soundexReturnType(jsonStringConsumerResultParameters(parameters))
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return soundexReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Soundex,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return soundexReturnType(jsonStringConsumerResultParameters(parameters))
-				},
-				eval: Soundex,
-			},
+			eval: Soundex,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return soundexReturnType(jsonStringConsumerResultParameters(parameters))
+			},
+			eval: Soundex,
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return soundexReturnType(jsonStringConsumerResultParameters(parameters))
+			},
+			eval: Soundex,
+		},
+	}),
 
 	// function `sha2`
 	{
@@ -5281,82 +3721,54 @@ var supportedStringBuiltIns = []FuncNew{
 var supportedArrayOperations = []FuncNew{
 
 	// function `summation`
-	{
-		functionId: SUMMATION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					// NOTE summation(vecf32) --> float64
-					return types.T_float64.ToType()
-				},
-				eval: SummationArray[float32],
+	strictBuiltin(SUMMATION, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_array_float32},
+			retType: func(parameters []types.Type) types.Type {
+				// NOTE summation(vecf32) --> float64
+				return types.T_float64.ToType()
 			},
-			scalarOverload(1, []types.T{types.T_array_float64}, returnsFloat64, SummationArray[float64]),
-			scalarOverload(2, []types.T{types.T_array_bf16}, returnsFloat64, SummationNarrowArray[types.BF16]),
-			scalarOverload(3, []types.T{types.T_array_float16}, returnsFloat64, SummationNarrowArray[types.Float16]),
-			scalarOverload(4, []types.T{types.T_array_int8}, returnsFloat64, SummationNarrowArray[int8]),
-			scalarOverload(5, []types.T{types.T_array_uint8}, returnsFloat64, SummationNarrowArray[uint8]),
+			eval: SummationArray[float32],
 		},
-	},
+		scalarOverload(1, []types.T{types.T_array_float64}, returnsFloat64, SummationArray[float64]),
+		scalarOverload(2, []types.T{types.T_array_bf16}, returnsFloat64, SummationNarrowArray[types.BF16]),
+		scalarOverload(3, []types.T{types.T_array_float16}, returnsFloat64, SummationNarrowArray[types.Float16]),
+		scalarOverload(4, []types.T{types.T_array_int8}, returnsFloat64, SummationNarrowArray[int8]),
+		scalarOverload(5, []types.T{types.T_array_uint8}, returnsFloat64, SummationNarrowArray[uint8]),
+	}),
 
 	// function `l1_norm`
-	{
-		functionId: L1_NORM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_array_float32}, returnsFloat64, L1NormArray[float32]),
-			scalarOverload(1, []types.T{types.T_array_float64}, returnsFloat64, L1NormArray[float64]),
-			scalarOverload(2, []types.T{types.T_array_bf16}, returnsFloat64, L1NormNarrowArray[types.BF16]),
-			scalarOverload(3, []types.T{types.T_array_float16}, returnsFloat64, L1NormNarrowArray[types.Float16]),
-			scalarOverload(4, []types.T{types.T_array_int8}, returnsFloat64, L1NormNarrowArray[int8]),
-			scalarOverload(5, []types.T{types.T_array_uint8}, returnsFloat64, L1NormNarrowArray[uint8]),
-		},
-	},
+	strictBuiltin(L1_NORM, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_array_float32}, returnsFloat64, L1NormArray[float32]),
+		scalarOverload(1, []types.T{types.T_array_float64}, returnsFloat64, L1NormArray[float64]),
+		scalarOverload(2, []types.T{types.T_array_bf16}, returnsFloat64, L1NormNarrowArray[types.BF16]),
+		scalarOverload(3, []types.T{types.T_array_float16}, returnsFloat64, L1NormNarrowArray[types.Float16]),
+		scalarOverload(4, []types.T{types.T_array_int8}, returnsFloat64, L1NormNarrowArray[int8]),
+		scalarOverload(5, []types.T{types.T_array_uint8}, returnsFloat64, L1NormNarrowArray[uint8]),
+	}),
 
 	// function `l2_norm`
-	{
-		functionId: L2_NORM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_array_float32}, returnsFloat64, L2NormArray[float32]),
-			scalarOverload(1, []types.T{types.T_array_float64}, returnsFloat64, L2NormArray[float64]),
-			scalarOverload(2, []types.T{types.T_array_bf16}, returnsFloat64, L2NormNarrowArray[types.BF16]),
-			scalarOverload(3, []types.T{types.T_array_float16}, returnsFloat64, L2NormNarrowArray[types.Float16]),
-			scalarOverload(4, []types.T{types.T_array_int8}, returnsFloat64, L2NormNarrowArray[int8]),
-			scalarOverload(5, []types.T{types.T_array_uint8}, returnsFloat64, L2NormNarrowArray[uint8]),
-		},
-	},
+	strictBuiltin(L2_NORM, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_array_float32}, returnsFloat64, L2NormArray[float32]),
+		scalarOverload(1, []types.T{types.T_array_float64}, returnsFloat64, L2NormArray[float64]),
+		scalarOverload(2, []types.T{types.T_array_bf16}, returnsFloat64, L2NormNarrowArray[types.BF16]),
+		scalarOverload(3, []types.T{types.T_array_float16}, returnsFloat64, L2NormNarrowArray[types.Float16]),
+		scalarOverload(4, []types.T{types.T_array_int8}, returnsFloat64, L2NormNarrowArray[int8]),
+		scalarOverload(5, []types.T{types.T_array_uint8}, returnsFloat64, L2NormNarrowArray[uint8]),
+	}),
 
 	// function `vector_dims`
-	{
-		functionId: VECTOR_DIMS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_array_float32}, returnsInt64, VectorDimsArray[float32]),
-			scalarOverload(1, []types.T{types.T_array_float64}, returnsInt64, VectorDimsArray[float64]),
-			scalarOverload(2, []types.T{types.T_array_bf16}, returnsInt64, VectorDimsArray[types.BF16]),
-			scalarOverload(3, []types.T{types.T_array_float16}, returnsInt64, VectorDimsArray[types.Float16]),
-			scalarOverload(4, []types.T{types.T_array_int8}, returnsInt64, VectorDimsArray[int8]),
-			scalarOverload(5, []types.T{types.T_array_uint8}, returnsInt64, VectorDimsArray[uint8]),
-			scalarOverload(6, []types.T{types.T_array_float8}, returnsInt64, VectorDimsVecBlock),
-			scalarOverload(7, []types.T{types.T_array_float4}, returnsInt64, VectorDimsVecBlock),
-		},
-	},
+	strictBuiltin(VECTOR_DIMS, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_array_float32}, returnsInt64, VectorDimsArray[float32]),
+		scalarOverload(1, []types.T{types.T_array_float64}, returnsInt64, VectorDimsArray[float64]),
+		scalarOverload(2, []types.T{types.T_array_bf16}, returnsInt64, VectorDimsArray[types.BF16]),
+		scalarOverload(3, []types.T{types.T_array_float16}, returnsInt64, VectorDimsArray[types.Float16]),
+		scalarOverload(4, []types.T{types.T_array_int8}, returnsInt64, VectorDimsArray[int8]),
+		scalarOverload(5, []types.T{types.T_array_uint8}, returnsInt64, VectorDimsArray[uint8]),
+		scalarOverload(6, []types.T{types.T_array_float8}, returnsInt64, VectorDimsVecBlock),
+		scalarOverload(7, []types.T{types.T_array_float4}, returnsInt64, VectorDimsVecBlock),
+	}),
 
 	// function `inner_product`
 	{
@@ -5366,46 +3778,13 @@ var supportedArrayOperations = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: append([]overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_array_float32, types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: InnerProductArray[float32],
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float64, types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: InnerProductArray[float64],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       InnerProductArrayViaF32[types.BF16],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_float16, types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       InnerProductArrayViaF32[types.Float16],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_int8, types.T_array_int8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       InnerProductArrayViaF32[int8],
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       InnerProductArrayViaF32[uint8],
-			},
+			scalarOverload(0, []types.T{types.T_array_float32, types.T_array_float32}, returnsFloat64, InnerProductArray[float32]),
+			scalarOverload(1, []types.T{types.T_array_float64, types.T_array_float64}, returnsFloat64, InnerProductArray[float64]),
+			scalarOverload(2, []types.T{types.T_array_bf16, types.T_array_bf16}, returnsFloat64, InnerProductArrayViaF32[types.BF16]),
+			scalarOverload(3, []types.T{types.T_array_float16, types.T_array_float16},
+				returnsFloat64, InnerProductArrayViaF32[types.Float16]),
+			scalarOverload(4, []types.T{types.T_array_int8, types.T_array_int8}, returnsFloat64, InnerProductArrayViaF32[int8]),
+			scalarOverload(5, []types.T{types.T_array_uint8, types.T_array_uint8}, returnsFloat64, InnerProductArrayViaF32[uint8]),
 		}, vecBlockBinaryOverloads(6, InnerProductVecBlock)...),
 	},
 
@@ -5417,46 +3796,13 @@ var supportedArrayOperations = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: append([]overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_array_float32, types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: CosineSimilarityArray[float32],
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float64, types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: CosineSimilarityArray[float64],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineSimilarityArrayViaF32[types.BF16],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_float16, types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineSimilarityArrayViaF32[types.Float16],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_int8, types.T_array_int8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineSimilarityArrayViaF32[int8],
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineSimilarityArrayViaF32[uint8],
-			},
+			scalarOverload(0, []types.T{types.T_array_float32, types.T_array_float32}, returnsFloat64, CosineSimilarityArray[float32]),
+			scalarOverload(1, []types.T{types.T_array_float64, types.T_array_float64}, returnsFloat64, CosineSimilarityArray[float64]),
+			scalarOverload(2, []types.T{types.T_array_bf16, types.T_array_bf16}, returnsFloat64, CosineSimilarityArrayViaF32[types.BF16]),
+			scalarOverload(3, []types.T{types.T_array_float16, types.T_array_float16},
+				returnsFloat64, CosineSimilarityArrayViaF32[types.Float16]),
+			scalarOverload(4, []types.T{types.T_array_int8, types.T_array_int8}, returnsFloat64, CosineSimilarityArrayViaF32[int8]),
+			scalarOverload(5, []types.T{types.T_array_uint8, types.T_array_uint8}, returnsFloat64, CosineSimilarityArrayViaF32[uint8]),
 		}, vecBlockBinaryOverloads(6, CosineSimilarityVecBlock)...),
 	},
 
@@ -5468,46 +3814,13 @@ var supportedArrayOperations = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: append([]overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_array_float32, types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: L1DistanceArray[float32],
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float64, types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: L1DistanceArray[float64],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L1DistanceArrayViaF32[types.BF16],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_float16, types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L1DistanceArrayViaF32[types.Float16],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_int8, types.T_array_int8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L1DistanceArrayViaF32[int8],
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L1DistanceArrayViaF32[uint8],
-			},
+			scalarOverload(0, []types.T{types.T_array_float32, types.T_array_float32}, returnsFloat64, L1DistanceArray[float32]),
+			scalarOverload(1, []types.T{types.T_array_float64, types.T_array_float64}, returnsFloat64, L1DistanceArray[float64]),
+			scalarOverload(2, []types.T{types.T_array_bf16, types.T_array_bf16}, returnsFloat64, L1DistanceArrayViaF32[types.BF16]),
+			scalarOverload(3, []types.T{types.T_array_float16, types.T_array_float16},
+				returnsFloat64, L1DistanceArrayViaF32[types.Float16]),
+			scalarOverload(4, []types.T{types.T_array_int8, types.T_array_int8}, returnsFloat64, L1DistanceArrayViaF32[int8]),
+			scalarOverload(5, []types.T{types.T_array_uint8, types.T_array_uint8}, returnsFloat64, L1DistanceArrayViaF32[uint8]),
 		}, vecBlockBinaryOverloads(6, L1DistanceVecBlock)...),
 	},
 
@@ -5519,71 +3832,31 @@ var supportedArrayOperations = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: append([]overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_array_float32, types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: L2DistanceArray[float32],
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float64, types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: L2DistanceArray[float64],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceArrayViaF32[types.BF16],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_float16, types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceArrayViaF32[types.Float16],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_int8, types.T_array_int8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceArrayViaF32[int8],
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceArrayViaF32[uint8],
-			},
+			scalarOverload(0, []types.T{types.T_array_float32, types.T_array_float32}, returnsFloat64, L2DistanceArray[float32]),
+			scalarOverload(1, []types.T{types.T_array_float64, types.T_array_float64}, returnsFloat64, L2DistanceArray[float64]),
+			scalarOverload(2, []types.T{types.T_array_bf16, types.T_array_bf16}, returnsFloat64, L2DistanceArrayViaF32[types.BF16]),
+			scalarOverload(3, []types.T{types.T_array_float16, types.T_array_float16},
+				returnsFloat64, L2DistanceArrayViaF32[types.Float16]),
+			scalarOverload(4, []types.T{types.T_array_int8, types.T_array_int8}, returnsFloat64, L2DistanceArrayViaF32[int8]),
+			scalarOverload(5, []types.T{types.T_array_uint8, types.T_array_uint8}, returnsFloat64, L2DistanceArrayViaF32[uint8]),
 		}, vecBlockBinaryOverloads(6, L2DistanceVecBlock)...),
 	},
 
 	// function `l2_distance_xc`
-	{
-		functionId: L2_DISTANCE_XC,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:    0,
-				args:          []types.T{types.T_array_float32, types.T_array_float32},
-				retType:       returnsFloat64,
-				newCallableOp: newXCallOp(XCALL_L2DISTANCE_F32),
-			},
-			{
-				overloadId:    1,
-				args:          []types.T{types.T_array_float64, types.T_array_float64},
-				retType:       returnsFloat64,
-				newCallableOp: newXCallOp(XCALL_L2DISTANCE_F64),
-			},
+	strictBuiltin(L2_DISTANCE_XC, fixedTypeMatch, []overload{
+		{
+			overloadId:    0,
+			args:          []types.T{types.T_array_float32, types.T_array_float32},
+			retType:       returnsFloat64,
+			newCallableOp: newXCallOp(XCALL_L2DISTANCE_F32),
 		},
-	},
+		{
+			overloadId:    1,
+			args:          []types.T{types.T_array_float64, types.T_array_float64},
+			retType:       returnsFloat64,
+			newCallableOp: newXCallOp(XCALL_L2DISTANCE_F64),
+		},
+	}),
 
 	// function `l2_distance_sq`
 	{
@@ -5593,71 +3866,31 @@ var supportedArrayOperations = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: append([]overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_array_float32, types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: L2DistanceSqArray[float32],
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float64, types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: L2DistanceSqArray[float64],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceSqArrayViaF32[types.BF16],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_float16, types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceSqArrayViaF32[types.Float16],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_int8, types.T_array_int8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceSqArrayViaF32[int8],
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       L2DistanceSqArrayViaF32[uint8],
-			},
+			scalarOverload(0, []types.T{types.T_array_float32, types.T_array_float32}, returnsFloat64, L2DistanceSqArray[float32]),
+			scalarOverload(1, []types.T{types.T_array_float64, types.T_array_float64}, returnsFloat64, L2DistanceSqArray[float64]),
+			scalarOverload(2, []types.T{types.T_array_bf16, types.T_array_bf16}, returnsFloat64, L2DistanceSqArrayViaF32[types.BF16]),
+			scalarOverload(3, []types.T{types.T_array_float16, types.T_array_float16},
+				returnsFloat64, L2DistanceSqArrayViaF32[types.Float16]),
+			scalarOverload(4, []types.T{types.T_array_int8, types.T_array_int8}, returnsFloat64, L2DistanceSqArrayViaF32[int8]),
+			scalarOverload(5, []types.T{types.T_array_uint8, types.T_array_uint8}, returnsFloat64, L2DistanceSqArrayViaF32[uint8]),
 		}, vecBlockBinaryOverloads(6, L2DistanceSqVecBlock)...),
 	},
 
 	// function `l2_distance_sq_xc`
-	{
-		functionId: L2_DISTANCE_SQ_XC,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:    0,
-				args:          []types.T{types.T_array_float32, types.T_array_float32},
-				retType:       returnsFloat64,
-				newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F32),
-			},
-			{
-				overloadId:    1,
-				args:          []types.T{types.T_array_float64, types.T_array_float64},
-				retType:       returnsFloat64,
-				newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F64),
-			},
+	strictBuiltin(L2_DISTANCE_SQ_XC, fixedTypeMatch, []overload{
+		{
+			overloadId:    0,
+			args:          []types.T{types.T_array_float32, types.T_array_float32},
+			retType:       returnsFloat64,
+			newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F32),
 		},
-	},
+		{
+			overloadId:    1,
+			args:          []types.T{types.T_array_float64, types.T_array_float64},
+			retType:       returnsFloat64,
+			newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F64),
+		},
+	}),
 
 	// function `cosine_distance`
 	{
@@ -5667,141 +3900,87 @@ var supportedArrayOperations = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: append([]overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_array_float32, types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: CosineDistanceArray[float32],
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float64, types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				eval: CosineDistanceArray[float64],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_bf16, types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineDistanceArrayViaF32[types.BF16],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_float16, types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineDistanceArrayViaF32[types.Float16],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_int8, types.T_array_int8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineDistanceArrayViaF32[int8],
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_array_uint8, types.T_array_uint8},
-				retType:    func(parameters []types.Type) types.Type { return types.T_float64.ToType() },
-				eval:       CosineDistanceArrayViaF32[uint8],
-			},
+			scalarOverload(0, []types.T{types.T_array_float32, types.T_array_float32}, returnsFloat64, CosineDistanceArray[float32]),
+			scalarOverload(1, []types.T{types.T_array_float64, types.T_array_float64}, returnsFloat64, CosineDistanceArray[float64]),
+			scalarOverload(2, []types.T{types.T_array_bf16, types.T_array_bf16}, returnsFloat64, CosineDistanceArrayViaF32[types.BF16]),
+			scalarOverload(3, []types.T{types.T_array_float16, types.T_array_float16},
+				returnsFloat64, CosineDistanceArrayViaF32[types.Float16]),
+			scalarOverload(4, []types.T{types.T_array_int8, types.T_array_int8}, returnsFloat64, CosineDistanceArrayViaF32[int8]),
+			scalarOverload(5, []types.T{types.T_array_uint8, types.T_array_uint8}, returnsFloat64, CosineDistanceArrayViaF32[uint8]),
 		}, vecBlockBinaryOverloads(6, CosineDistanceVecBlock)...),
 	},
 	// function `vecblock_json`: the exact text of a vecf8/vecf4 value
-	{
-		functionId: VECBLOCK_JSON,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_array_float8}, returnsText, VecBlockJSON),
-			scalarOverload(1, []types.T{types.T_array_float4}, returnsText, VecBlockJSON),
-		},
-	},
+	strictBuiltin(VECBLOCK_JSON, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_array_float8}, returnsText, VecBlockJSON),
+		scalarOverload(1, []types.T{types.T_array_float4}, returnsText, VecBlockJSON),
+	}),
 	// function `vecblock_binary`: the stored cell of a vecf8/vecf4 value
-	{
-		functionId: VECBLOCK_BINARY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_array_float8}, returnsBlob, VecBlockBinary),
-			scalarOverload(1, []types.T{types.T_array_float4}, returnsBlob, VecBlockBinary),
-		},
-	},
+	strictBuiltin(VECBLOCK_BINARY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_array_float8}, returnsBlob, VecBlockBinary),
+		scalarOverload(1, []types.T{types.T_array_float4}, returnsBlob, VecBlockBinary),
+	}),
 
 	// function `normalize_l2`
-	{
-		functionId: NORMALIZE_L2,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: NormalizeL2Array[float32],
+	strictBuiltin(NORMALIZE_L2, fixedTypeMatch, []overload{
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_array_float32},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
 			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: NormalizeL2Array[float64],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				eval:       NormalizeL2Array[types.BF16],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				eval:       NormalizeL2Array[types.Float16],
-			},
-			{
-				// int8/uint8 normalize to a unit vector, which cannot be represented
-				// in an integer type — the result widens to vecf32 (same dimension).
-				overloadId: 5,
-				args:       []types.T{types.T_array_int8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
-				},
-				eval: NormalizeL2Array[int8],
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_array_uint8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
-				},
-				eval: NormalizeL2Array[uint8],
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_array_float8},
-				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				eval:       NormalizeL2VecBlock,
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_array_float4},
-				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				eval:       NormalizeL2VecBlock,
-			},
+			eval: NormalizeL2Array[float32],
 		},
-	},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_array_float64},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
+			},
+			eval: NormalizeL2Array[float64],
+		},
+		{
+			overloadId: 3,
+			args:       []types.T{types.T_array_bf16},
+			retType:    func(parameters []types.Type) types.Type { return parameters[0] },
+			eval:       NormalizeL2Array[types.BF16],
+		},
+		{
+			overloadId: 4,
+			args:       []types.T{types.T_array_float16},
+			retType:    func(parameters []types.Type) types.Type { return parameters[0] },
+			eval:       NormalizeL2Array[types.Float16],
+		},
+		{
+			// int8/uint8 normalize to a unit vector, which cannot be represented
+			// in an integer type — the result widens to vecf32 (same dimension).
+			overloadId: 5,
+			args:       []types.T{types.T_array_int8},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
+			},
+			eval: NormalizeL2Array[int8],
+		},
+		{
+			overloadId: 6,
+			args:       []types.T{types.T_array_uint8},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
+			},
+			eval: NormalizeL2Array[uint8],
+		},
+		{
+			overloadId: 7,
+			args:       []types.T{types.T_array_float8},
+			retType:    func(parameters []types.Type) types.Type { return parameters[0] },
+			eval:       NormalizeL2VecBlock,
+		},
+		{
+			overloadId: 8,
+			args:       []types.T{types.T_array_float4},
+			retType:    func(parameters []types.Type) types.Type { return parameters[0] },
+			eval:       NormalizeL2VecBlock,
+		},
+	}),
 	// function `subvector`
 	{
 		functionId:        SUB_VECTOR,
@@ -5898,277 +4077,135 @@ var supportedArrayOperations = []FuncNew{
 
 var supportedMathBuiltIns = []FuncNew{
 	// function `abs`
-	{
-		functionId: ABS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithTemporalNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_int64}, returnsInt64, AbsInt64),
-			scalarOverload(1, []types.T{types.T_uint64}, returnsUint64, AbsUInt64),
-			scalarOverload(2, []types.T{types.T_float64}, returnsFloat64, AbsFloat64),
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: AbsDecimal64,
+	strictBuiltin(ABS, fixedTypeMatchWithTemporalNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_int64}, returnsInt64, AbsInt64),
+		scalarOverload(1, []types.T{types.T_uint64}, returnsUint64, AbsUInt64),
+		scalarOverload(2, []types.T{types.T_float64}, returnsFloat64, AbsFloat64),
+		{
+			overloadId: 3,
+			args:       []types.T{types.T_decimal64},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
 			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: AbsDecimal128,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: AbsDecimal256,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: AbsArray[float32],
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: AbsArray[float64],
-			},
+			eval: AbsDecimal64,
 		},
-	},
+		{
+			overloadId: 4,
+			args:       []types.T{types.T_decimal128},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
+			},
+			eval: AbsDecimal128,
+		},
+		{
+			overloadId: 5,
+			args:       []types.T{types.T_decimal256},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
+			},
+			eval: AbsDecimal256,
+		},
+		{
+			overloadId: 6,
+			args:       []types.T{types.T_array_float32},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
+			},
+			eval: AbsArray[float32],
+		},
+		{
+			overloadId: 7,
+			args:       []types.T{types.T_array_float64},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
+			},
+			eval: AbsArray[float64],
+		},
+	}),
 	// function `sqrt`
-	{
-		functionId: SQRT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithTemporalNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInSqrt),
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_array_float64, parameters[0].Width, 0)
-				},
-				eval: builtInSqrtArray[float32],
+	strictBuiltin(SQRT, fixedTypeMatchWithTemporalNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInSqrt),
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_array_float32},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_array_float64, parameters[0].Width, 0)
 			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_array_float64, parameters[0].Width, 0)
-				},
-				eval: builtInSqrtArray[float64],
-			},
+			eval: builtInSqrtArray[float32],
 		},
-	},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_array_float64},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_array_float64, parameters[0].Width, 0)
+			},
+			eval: builtInSqrtArray[float64],
+		},
+	}),
 	// function `sign`
-	{
-		functionId: SIGN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithTemporalNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_int64}, returnsInt64, SignInt64),
-			scalarOverload(1, []types.T{types.T_uint64}, returnsInt64, SignUInt64),
-			scalarOverload(2, []types.T{types.T_float64}, returnsInt64, SignFloat64),
-			scalarOverload(3, []types.T{types.T_decimal64}, returnsInt64, SignDecimal64),
-			scalarOverload(4, []types.T{types.T_decimal128}, returnsInt64, SignDecimal128),
-			scalarOverload(5, []types.T{types.T_decimal256}, returnsInt64, SignDecimal256),
-		},
-	},
+	strictBuiltin(SIGN, fixedTypeMatchWithTemporalNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_int64}, returnsInt64, SignInt64),
+		scalarOverload(1, []types.T{types.T_uint64}, returnsInt64, SignUInt64),
+		scalarOverload(2, []types.T{types.T_float64}, returnsInt64, SignFloat64),
+		scalarOverload(3, []types.T{types.T_decimal64}, returnsInt64, SignDecimal64),
+		scalarOverload(4, []types.T{types.T_decimal128}, returnsInt64, SignDecimal128),
+		scalarOverload(5, []types.T{types.T_decimal256}, returnsInt64, SignDecimal256),
+	}),
 	// function `acos`
-	{
-		functionId: ACOS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInACos),
-		},
-	},
+	strictBuiltin(ACOS, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInACos),
+	}),
 
 	// function `asin`
-	{
-		functionId: ASIN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInASin),
-		},
-	},
+	strictBuiltin(ASIN, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInASin),
+	}),
 
 	// function `atan`
-	{
-		functionId: ATAN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
+	strictBuiltin(ATAN, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInATan),
 
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInATan),
-
-			scalarOverload(1, []types.T{types.T_float64, types.T_float64}, returnsFloat64, builtInATan2),
-		},
-	},
+		scalarOverload(1, []types.T{types.T_float64, types.T_float64}, returnsFloat64, builtInATan2),
+	}),
 
 	// function `atan2`
-	{
-		functionId: ATAN2,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64, types.T_float64}, returnsFloat64, builtInATan2),
-		},
-	},
+	strictBuiltin(ATAN2, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64, types.T_float64}, returnsFloat64, builtInATan2),
+	}),
 
 	// function `degrees`
-	{
-		functionId: DEGREES,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInDegrees),
-		},
-	},
+	strictBuiltin(DEGREES, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInDegrees),
+	}),
 
 	// function `radians`
-	{
-		functionId: RADIANS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInRadians),
-		},
-	},
+	strictBuiltin(RADIANS, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInRadians),
+	}),
 
 	// function `bin`
-	{
-		functionId: BIN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    binTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_uint8},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[uint8],
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint16},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[uint16],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_uint32},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[uint32],
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[uint64],
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_int8},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[int8],
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_int16},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[int16],
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_int32},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[int32],
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: Bin[int64],
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: BinFloat[float32],
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: BinFloat[float64],
-			},
-			scalarOverload(10, []types.T{types.T_varchar}, returnsVarchar, BinString),
-			{
-				// BIN keeps a runtime-owned path for prepared parameters and
-				// scalar types whose MySQL numeric representation is not a
-				// fixed-width integer vector (BOOL, DECIMAL, and temporal types).
-				overloadId: 11,
-				args:       []types.T{types.T_any},
-				retType: func(parameters []types.Type) types.Type {
-					return binReturnType(parameters)
-				},
-				eval: BinDynamic,
-			},
+	strictBuiltin(BIN, binTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint8}, binReturnType, Bin[uint8]),
+		scalarOverload(1, []types.T{types.T_uint16}, binReturnType, Bin[uint16]),
+		scalarOverload(2, []types.T{types.T_uint32}, binReturnType, Bin[uint32]),
+		scalarOverload(3, []types.T{types.T_uint64}, binReturnType, Bin[uint64]),
+		scalarOverload(4, []types.T{types.T_int8}, binReturnType, Bin[int8]),
+		scalarOverload(5, []types.T{types.T_int16}, binReturnType, Bin[int16]),
+		scalarOverload(6, []types.T{types.T_int32}, binReturnType, Bin[int32]),
+		scalarOverload(7, []types.T{types.T_int64}, binReturnType, Bin[int64]),
+		scalarOverload(8, []types.T{types.T_float32}, binReturnType, BinFloat[float32]),
+		scalarOverload(9, []types.T{types.T_float64}, binReturnType, BinFloat[float64]),
+		scalarOverload(10, []types.T{types.T_varchar}, returnsVarchar, BinString),
+		{
+			// BIN keeps a runtime-owned path for prepared parameters and
+			// scalar types whose MySQL numeric representation is not a
+			// fixed-width integer vector (BOOL, DECIMAL, and temporal types).
+			overloadId: 11,
+			args:       []types.T{types.T_any},
+			retType:    binReturnType,
+			eval:       BinDynamic,
 		},
-	},
+	}),
 
 	// function `bit_count`
 	{
@@ -6224,10 +4261,8 @@ var supportedMathBuiltIns = []FuncNew{
 				// Values remain deterministic, but conversion diagnostics belong
 				// to every evaluated row, including selected literal branches.
 				rowScopedDiagnostics: true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_uint64.ToType()
-				},
-				eval: BitCountNonBinaryString,
+				retType:              returnsUint64,
+				eval:                 BitCountNonBinaryString,
 			},
 			scalarOverload(14, []types.T{types.T_varbinary}, returnsUint64, BitCountBinaryString),
 			scalarOverload(bitCountTruncatedFloat32Overload, []types.T{types.T_float32}, returnsUint64, bitCountTruncatedFloat[float32]),
@@ -6354,28 +4389,14 @@ var supportedMathBuiltIns = []FuncNew{
 	},
 
 	// function `cos`
-	{
-		functionId: COS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInCos),
-		},
-	},
+	strictBuiltin(COS, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInCos),
+	}),
 
 	// function `cot`
-	{
-		functionId: COT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInCot),
-		},
-	},
+	strictBuiltin(COT, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInCot),
+	}),
 
 	// function `crc32`
 	{
@@ -6399,16 +4420,9 @@ var supportedMathBuiltIns = []FuncNew{
 	},
 
 	// function `exp`
-	{
-		functionId: EXP,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInExp),
-		},
-	},
+	strictBuiltin(EXP, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInExp),
+	}),
 
 	// function `floor`
 	{
@@ -6487,261 +4501,107 @@ var supportedMathBuiltIns = []FuncNew{
 		checkFn:           stringDomainFixedTypeMatch,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return stringHexReturnType(parameters)
-				},
-				eval: HexString,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return stringHexReturnType(parameters)
-				},
-				eval: HexString,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexInt64,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexUint64,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexLegacyFloat32,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexLegacyFloat64,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return arrayHexReturnType(parameters)
-				},
-				eval: HexArray,
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return arrayHexReturnType(parameters)
-				},
-				eval: HexArray,
-			},
-			{
-				overloadId: HexMySQLNumericOverloadStart,
-				args:       []types.T{types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexDecimal64,
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexDecimal128,
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexDecimal256,
-			},
-			{
-				overloadId: HexFloat32Overload,
-				args:       []types.T{types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexFloat32,
-			},
-			{
-				overloadId: HexFloat64Overload,
-				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexFloat64,
-			},
-			{
-				overloadId: HexExplicitFloat32Overload,
-				args:       []types.T{types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexExplicitFloat32,
-			},
-			{
-				overloadId: HexExplicitFloat64Overload,
-				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return numericHexReturnType(parameters)
-				},
-				eval: HexExplicitFloat64,
-			},
+			scalarOverload(0, []types.T{types.T_varchar}, stringHexReturnType, HexString),
+			scalarOverload(1, []types.T{types.T_char}, stringHexReturnType, HexString),
+			scalarOverload(2, []types.T{types.T_int64}, numericHexReturnType, HexInt64),
+			scalarOverload(3, []types.T{types.T_uint64}, numericHexReturnType, HexUint64),
+			scalarOverload(4, []types.T{types.T_float32}, numericHexReturnType, HexLegacyFloat32),
+			scalarOverload(5, []types.T{types.T_float64}, numericHexReturnType, HexLegacyFloat64),
+			scalarOverload(6, []types.T{types.T_array_float32}, arrayHexReturnType, HexArray),
+			scalarOverload(7, []types.T{types.T_array_float64}, arrayHexReturnType, HexArray),
+			scalarOverload(HexMySQLNumericOverloadStart, []types.T{types.T_decimal64}, numericHexReturnType, HexDecimal64),
+			scalarOverload(9, []types.T{types.T_decimal128}, numericHexReturnType, HexDecimal128),
+			scalarOverload(10, []types.T{types.T_decimal256}, numericHexReturnType, HexDecimal256),
+			scalarOverload(HexFloat32Overload, []types.T{types.T_float32}, numericHexReturnType, HexFloat32),
+			scalarOverload(HexFloat64Overload, []types.T{types.T_float64}, numericHexReturnType, HexFloat64),
+			scalarOverload(HexExplicitFloat32Overload, []types.T{types.T_float32}, numericHexReturnType, HexExplicitFloat32),
+			scalarOverload(HexExplicitFloat64Overload, []types.T{types.T_float64}, numericHexReturnType, HexExplicitFloat64),
 		},
 	},
 
 	// function `unhex`
-	{
-		functionId: UNHEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    stringDomainFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return unhexReturnType(parameters)
-				},
-				eval: Unhex,
-			},
-		},
-	},
+	strictBuiltin(UNHEX, stringDomainFixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, unhexReturnType, Unhex),
+	}),
 
 	// function `md5`
-	{
-		functionId: MD5,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStringConsumerUnaryFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return fixedVarcharReturnType(32)
-				},
-				eval: Md5,
+	strictBuiltin(MD5, jsonStringConsumerUnaryFixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return fixedVarcharReturnType(32)
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return fixedVarcharReturnType(32)
-				},
-				eval: Md5,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return fixedVarcharReturnType(32)
-				},
-				eval: Md5,
-			},
+			eval: Md5,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return fixedVarcharReturnType(32)
+			},
+			eval: Md5,
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_blob},
+			retType: func(parameters []types.Type) types.Type {
+				return fixedVarcharReturnType(32)
+			},
+			eval: Md5,
+		},
+	}),
 
 	// function `ln`
-	{
-		functionId: LN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			{
-				overloadId:           0,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_float64},
-				retType:              returnsFloat64,
-				eval:                 builtInLn,
-			},
+	strictBuiltin(LN, fixedTypeMatchWithBoolNumericCast, []overload{
+		{
+			overloadId:           0,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_float64},
+			retType:              returnsFloat64,
+			eval:                 builtInLn,
 		},
-	},
+	}),
 
 	// function `log`
-	{
-		functionId: LOG,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			{
-				overloadId:           0,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_float64},
-				retType:              returnsFloat64,
-				eval:                 builtInLn,
-			},
-			{
-				overloadId:           1,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_float64, types.T_float64},
-				retType:              returnsFloat64,
-				eval:                 builtInLog,
-			},
+	strictBuiltin(LOG, fixedTypeMatchWithBoolNumericCast, []overload{
+		{
+			overloadId:           0,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_float64},
+			retType:              returnsFloat64,
+			eval:                 builtInLn,
 		},
-	},
+		{
+			overloadId:           1,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_float64, types.T_float64},
+			retType:              returnsFloat64,
+			eval:                 builtInLog,
+		},
+	}),
 
 	// function `log2`
-	{
-		functionId: LOG2,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			{
-				overloadId:           0,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_float64},
-				retType:              returnsFloat64,
-				eval:                 builtInLog2,
-			},
+	strictBuiltin(LOG2, fixedTypeMatchWithBoolNumericCast, []overload{
+		{
+			overloadId:           0,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_float64},
+			retType:              returnsFloat64,
+			eval:                 builtInLog2,
 		},
-	},
+	}),
 
 	// function `log10`
-	{
-		functionId: LOG10,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			{
-				overloadId:           0,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_float64},
-				retType:              returnsFloat64,
-				eval:                 builtInLog10,
-			},
+	strictBuiltin(LOG10, fixedTypeMatchWithBoolNumericCast, []overload{
+		{
+			overloadId:           0,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_float64},
+			retType:              returnsFloat64,
+			eval:                 builtInLog10,
 		},
-	},
+	}),
 
 	// function `oct`
 	{
@@ -6942,23 +4802,16 @@ var supportedMathBuiltIns = []FuncNew{
 	},
 
 	// function `rand`, `rand(1)`
-	{
-		functionId: RANDOM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+	strictBuiltin(RANDOM, fixedTypeMatch, []overload{
 
-		Overloads: []overload{
-
-			{
-				overloadId: 0,
-				args:       nil,
-				volatile:   true,
-				retType:    returnsFloat64,
-				eval:       builtInRand,
-			},
+		{
+			overloadId: 0,
+			args:       nil,
+			volatile:   true,
+			retType:    returnsFloat64,
+			eval:       builtInRand,
 		},
-	},
+	}),
 
 	// function `round`
 	{
@@ -7093,95 +4946,44 @@ var supportedMathBuiltIns = []FuncNew{
 	},
 
 	// function `sin`
-	{
-		functionId: SIN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInSin),
-		},
-	},
+	strictBuiltin(SIN, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInSin),
+	}),
 
 	// function `sinh`
-	{
-		functionId: SINH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInSinh),
-		},
-	},
+	strictBuiltin(SINH, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInSinh),
+	}),
 
 	// function `tan`
-	{
-		functionId: TAN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInTan),
-		},
-	},
+	strictBuiltin(TAN, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInTan),
+	}),
 
 	// function `tanh`
-	{
-		functionId: TANH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInTanh),
-		},
-	},
+	strictBuiltin(TANH, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInTanh),
+	}),
 
 	// function `cosh`
-	{
-		functionId: COSH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInCosh),
-		},
-	},
+	strictBuiltin(COSH, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInCosh),
+	}),
 
 	// function `asinh`
-	{
-		functionId: ASINH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInASinh),
-		},
-	},
+	strictBuiltin(ASINH, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInASinh),
+	}),
 
 	// function `acosh`
-	{
-		functionId: ACOSH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInACosh),
-		},
-	},
+	strictBuiltin(ACOSH, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInACosh),
+	}),
 
 	// function `atanh`
-	{
-		functionId: ATANH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatchWithBoolNumericCast,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInATanh),
-		},
-	},
+	strictBuiltin(ATANH, fixedTypeMatchWithBoolNumericCast, []overload{
+		scalarOverload(0, []types.T{types.T_float64}, returnsFloat64, builtInATanh),
+	}),
 }
 
 var supportedDateAndTimeBuiltIns = []FuncNew{
@@ -7217,59 +5019,38 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `convert_tz`
-	{
-		functionId: CONVERT_TZ,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_datetime, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
-				},
-				eval: ConvertTz,
+	strictBuiltin(CONVERT_TZ, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_datetime, types.T_varchar, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
 			},
+			eval: ConvertTz,
 		},
-	},
+	}),
 
 	// function `current_date`, `curdate`
-	{
-		functionId: CURRENT_DATE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            nil,
-				realTimeRelated: true,
-				retType:         returnsDate,
-				eval:            CurrentDate,
-			},
+	strictBuiltin(CURRENT_DATE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            nil,
+			realTimeRelated: true,
+			retType:         returnsDate,
+			eval:            CurrentDate,
 		},
-	},
+	}),
 
 	// function `utc_date`, `utc_date()`
-	{
-		functionId: UTC_DATE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            nil,
-				realTimeRelated: true,
-				retType:         returnsDate,
-				eval:            UtcDate,
-			},
+	strictBuiltin(UTC_DATE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            nil,
+			realTimeRelated: true,
+			retType:         returnsDate,
+			eval:            UtcDate,
 		},
-	},
+	}),
 
 	// function `current_timestamp`, `now`
 	{
@@ -7436,82 +5217,61 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `date_add`
-	{
-		functionId: DATE_ADD,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date, types.T_int64, types.T_int64}, returnsDate, DateAdd),
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_datetime, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				eval: DatetimeAdd,
+	strictBuiltin(DATE_ADD, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date, types.T_int64, types.T_int64}, returnsDate, DateAdd),
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_datetime, types.T_int64, types.T_int64},
+			retType: func(parameters []types.Type) types.Type {
+				return parameters[0]
 			},
-			scalarOverload(2, []types.T{types.T_varchar, types.T_int64, types.T_int64}, returnsVarchar, DateStringAdd),
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_char, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_char.ToType()
-				},
-				eval: DateStringAdd,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_timestamp, types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
-				},
-				eval: TimestampAdd,
-			},
-			scalarOverload(5, []types.T{types.T_time, types.T_int64, types.T_int64}, returnsTime, TimeAdd),
-			scalarOverload(6, []types.T{types.T_text, types.T_int64, types.T_int64}, returnsText, DateStringAdd),
-			scalarOverload(7, []types.T{types.T_int32, types.T_int64, types.T_int64}, returnsInt32, DateIntAdd),
-			// Raw interval parsing is deterministic for its inputs. Keeping these
-			// overloads foldable also lets statement-constant JOIN diagnostics
-			// retain one execution owner; genuinely row-scoped inputs stay dynamic.
-			scalarOverload(8, []types.T{types.T_time, types.T_varchar, types.T_int64}, returnsTime, TimeAddRaw),
-			scalarOverload(9, []types.T{types.T_time, types.T_char, types.T_int64}, returnsTime, TimeAddRaw),
-			scalarOverload(10, []types.T{types.T_time, types.T_text, types.T_int64}, returnsTime, TimeAddRaw),
-			scalarOverload(11, []types.T{types.T_time, types.T_float32, types.T_int64}, returnsTime, TimeAddRaw),
-			scalarOverload(12, []types.T{types.T_time, types.T_float64, types.T_int64}, returnsTime, TimeAddRaw),
-			scalarOverload(13, []types.T{types.T_time, types.T_decimal64, types.T_int64}, returnsTime, TimeAddRaw),
-			scalarOverload(14, []types.T{types.T_time, types.T_decimal128, types.T_int64}, returnsTime, TimeAddRaw),
-			scalarOverload(15, []types.T{types.T_time, types.T_decimal256, types.T_int64}, returnsTime, TimeAddRaw),
+			eval: DatetimeAdd,
 		},
-	},
+		scalarOverload(2, []types.T{types.T_varchar, types.T_int64, types.T_int64}, returnsVarchar, DateStringAdd),
+		{
+			overloadId: 3,
+			args:       []types.T{types.T_char, types.T_int64, types.T_int64},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_char.ToType()
+			},
+			eval: DateStringAdd,
+		},
+		{
+			overloadId: 4,
+			args:       []types.T{types.T_timestamp, types.T_int64, types.T_int64},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
+			},
+			eval: TimestampAdd,
+		},
+		scalarOverload(5, []types.T{types.T_time, types.T_int64, types.T_int64}, returnsTime, TimeAdd),
+		scalarOverload(6, []types.T{types.T_text, types.T_int64, types.T_int64}, returnsText, DateStringAdd),
+		scalarOverload(7, []types.T{types.T_int32, types.T_int64, types.T_int64}, returnsInt32, DateIntAdd),
+		// Raw interval parsing is deterministic for its inputs. Keeping these
+		// overloads foldable also lets statement-constant JOIN diagnostics
+		// retain one execution owner; genuinely row-scoped inputs stay dynamic.
+		scalarOverload(8, []types.T{types.T_time, types.T_varchar, types.T_int64}, returnsTime, TimeAddRaw),
+		scalarOverload(9, []types.T{types.T_time, types.T_char, types.T_int64}, returnsTime, TimeAddRaw),
+		scalarOverload(10, []types.T{types.T_time, types.T_text, types.T_int64}, returnsTime, TimeAddRaw),
+		scalarOverload(11, []types.T{types.T_time, types.T_float32, types.T_int64}, returnsTime, TimeAddRaw),
+		scalarOverload(12, []types.T{types.T_time, types.T_float64, types.T_int64}, returnsTime, TimeAddRaw),
+		scalarOverload(13, []types.T{types.T_time, types.T_decimal64, types.T_int64}, returnsTime, TimeAddRaw),
+		scalarOverload(14, []types.T{types.T_time, types.T_decimal128, types.T_int64}, returnsTime, TimeAddRaw),
+		scalarOverload(15, []types.T{types.T_time, types.T_decimal256, types.T_int64}, returnsTime, TimeAddRaw),
+	}),
 
 	// function `date_format`
-	{
-		functionId: DATE_FORMAT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    incompleteDateFormatTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_datetime, types.T_varchar}, returnsVarchar, DateFormat),
-			scalarOverload(1, []types.T{types.T_datetime, types.T_char}, returnsVarchar, DateFormat),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, DateFormat),
-		},
-	},
+	strictBuiltin(DATE_FORMAT, incompleteDateFormatTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_datetime, types.T_varchar}, returnsVarchar, DateFormat),
+		scalarOverload(1, []types.T{types.T_datetime, types.T_char}, returnsVarchar, DateFormat),
+		scalarOverload(2, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, DateFormat),
+	}),
 
 	// function `time_format`
-	{
-		functionId: TIME_FORMAT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_time, types.T_varchar}, returnsVarchar, TimeFormat),
-			scalarOverload(1, []types.T{types.T_time, types.T_char}, returnsVarchar, TimeFormat),
-		},
-	},
+	strictBuiltin(TIME_FORMAT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_time, types.T_varchar}, returnsVarchar, TimeFormat),
+		scalarOverload(1, []types.T{types.T_time, types.T_char}, returnsVarchar, TimeFormat),
+	}),
 
 	// function `timestampadd`
 	{
@@ -7641,52 +5401,31 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `datediff`
-	{
-		functionId: DATEDIFF,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    incompleteDatediffTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_date, types.T_date},
-				retType:         returnsInt64,
-				eval:            builtInDateDiff,
-			},
-			scalarOverload(1, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, stringDateDiff),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_date}, returnsInt64, stringDateDiff),
-			scalarOverload(3, []types.T{types.T_date, types.T_varchar}, returnsInt64, stringDateDiff),
+	strictBuiltin(DATEDIFF, incompleteDatediffTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_date, types.T_date},
+			retType:         returnsInt64,
+			eval:            builtInDateDiff,
 		},
-	},
+		scalarOverload(1, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, stringDateDiff),
+		scalarOverload(2, []types.T{types.T_varchar, types.T_date}, returnsInt64, stringDateDiff),
+		scalarOverload(3, []types.T{types.T_date, types.T_varchar}, returnsInt64, stringDateDiff),
+	}),
 
 	// function `day`
-	{
-		functionId: DAY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToDay),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToDay),
-			scalarOverload(2, []types.T{types.T_varchar}, returnsUint8, DateStringToDay),
-		},
-	},
+	strictBuiltin(DAY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToDay),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToDay),
+		scalarOverload(2, []types.T{types.T_varchar}, returnsUint8, DateStringToDay),
+	}),
 
 	// function `day_of_year`
-	{
-		functionId: DAYOFYEAR,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsInt32, DayOfYear),
-		},
-	},
+	strictBuiltin(DAYOFYEAR, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsInt32, DayOfYear),
+	}),
 
 	// function `from_unixtime`
 	{
@@ -7708,93 +5447,58 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `hour`
-	{
-		functionId: HOUR,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_timestamp}, returnsUint8, TimestampToHour),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToHour),
-			scalarOverload(2, []types.T{types.T_time}, returnsUint32, TimeToHour),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsUint32, StringToHour),
-			scalarOverload(4, []types.T{types.T_char}, returnsUint32, StringToHour),
-			scalarOverload(5, []types.T{types.T_text}, returnsUint32, StringToHour),
-		},
-	},
+	strictBuiltin(HOUR, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_timestamp}, returnsUint8, TimestampToHour),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToHour),
+		scalarOverload(2, []types.T{types.T_time}, returnsUint32, TimeToHour),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsUint32, StringToHour),
+		scalarOverload(4, []types.T{types.T_char}, returnsUint32, StringToHour),
+		scalarOverload(5, []types.T{types.T_text}, returnsUint32, StringToHour),
+	}),
 
 	// function `minute`
-	{
-		functionId: MINUTE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_timestamp}, returnsUint8, TimestampToMinute),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToMinute),
-			scalarOverload(2, []types.T{types.T_time}, returnsUint8, TimeToMinute),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, StringToMinute),
-			scalarOverload(4, []types.T{types.T_char}, returnsUint8, StringToMinute),
-			scalarOverload(5, []types.T{types.T_text}, returnsUint8, StringToMinute),
-		},
-	},
+	strictBuiltin(MINUTE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_timestamp}, returnsUint8, TimestampToMinute),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToMinute),
+		scalarOverload(2, []types.T{types.T_time}, returnsUint8, TimeToMinute),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, StringToMinute),
+		scalarOverload(4, []types.T{types.T_char}, returnsUint8, StringToMinute),
+		scalarOverload(5, []types.T{types.T_text}, returnsUint8, StringToMinute),
+	}),
 
 	// function `mo_log_date`
-	{
-		functionId: MO_LOG_DATE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar},
-				retType:         returnsDate,
-				eval:            builtInMoLogDate,
-			},
+	strictBuiltin(MO_LOG_DATE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar},
+			retType:         returnsDate,
+			eval:            builtInMoLogDate,
 		},
-	},
+	}),
 
 	// function `purge_log`
-	{
-		functionId: PURGE_LOG,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_date},
-				retType:    returnsVarchar,
-				eval:       builtInPurgeLog,
-			},
+	strictBuiltin(PURGE_LOG, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_date},
+			retType:    returnsVarchar,
+			eval:       builtInPurgeLog,
 		},
-	},
+	}),
 
 	// function `mo_admin_name`
-	{
-		functionId: MO_ADMIN_NAME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_int64},
-				retType:    returnsVarchar,
-				eval:       builtInInternalGetAdminName,
-			},
+	strictBuiltin(MO_ADMIN_NAME, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_int64},
+			retType:    returnsVarchar,
+			eval:       builtInInternalGetAdminName,
 		},
-	},
+	}),
 
 	// function `mo_feature_registry_upsert`
 	{
@@ -7833,408 +5537,311 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `mo_cu`
-	{
-		functionId: MO_CU,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_int64},
-				retType:    returnsFloat64,
-				eval:       buildInMOCU,
-			},
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_int64, types.T_varchar},
-				retType:    returnsFloat64,
-				eval:       buildInMOCU,
-			},
+	strictBuiltin(MO_CU, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_int64},
+			retType:    returnsFloat64,
+			eval:       buildInMOCU,
 		},
-	},
-	{
-		functionId: MO_CU_V1,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_int64},
-				retType:    returnsFloat64,
-				eval:       buildInMOCUv1,
-			},
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_int64, types.T_varchar},
-				retType:    returnsFloat64,
-				eval:       buildInMOCUv1,
-			},
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_int64, types.T_varchar},
+			retType:    returnsFloat64,
+			eval:       buildInMOCU,
 		},
-	},
+	}),
+	strictBuiltin(MO_CU_V1, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_int64},
+			retType:    returnsFloat64,
+			eval:       buildInMOCUv1,
+		},
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_int64, types.T_varchar},
+			retType:    returnsFloat64,
+			eval:       buildInMOCUv1,
+		},
+	}),
 
 	// function `mo_explain_phy`
-	{
-		functionId: MO_EXPLAIN_PHY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsVarchar,
-				eval:            buildInM0ExplainPhy,
-			},
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_text, types.T_varchar},
-				retType:         returnsVarchar,
-				eval:            buildInM0ExplainPhy,
-			},
+	strictBuiltin(MO_EXPLAIN_PHY, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsVarchar,
+			eval:            buildInM0ExplainPhy,
 		},
-	},
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_text, types.T_varchar},
+			retType:         returnsVarchar,
+			eval:            buildInM0ExplainPhy,
+		},
+	}),
 
 	// function `month`
-	{
-		functionId: MONTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToMonth),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToMonth),
-			scalarOverload(2, []types.T{types.T_varchar}, returnsUint8, DateStringToMonth),
-		},
-	},
+	strictBuiltin(MONTH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToMonth),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToMonth),
+		scalarOverload(2, []types.T{types.T_varchar}, returnsUint8, DateStringToMonth),
+	}),
 
 	// function `time_to_sec`
-	{
-		functionId: TIME_TO_SEC,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_time}, returnsInt64, TimeToSec),
-		},
-	},
+	strictBuiltin(TIME_TO_SEC, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_time}, returnsInt64, TimeToSec),
+	}),
 
 	// function `quarter`
-	{
-		functionId: QUARTER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToQuarter),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToQuarter),
-			scalarOverload(2, []types.T{types.T_timestamp}, returnsUint8, TimestampToQuarter),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, DateStringToQuarter),
-		},
-	},
+	strictBuiltin(QUARTER, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToQuarter),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToQuarter),
+		scalarOverload(2, []types.T{types.T_timestamp}, returnsUint8, TimestampToQuarter),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, DateStringToQuarter),
+	}),
 
 	// function `second`
-	{
-		functionId: SECOND,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_timestamp}, returnsUint8, TimestampToSecond),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToSecond),
-			scalarOverload(2, []types.T{types.T_time}, returnsUint8, TimeToSecond),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, StringToSecond),
-			scalarOverload(4, []types.T{types.T_char}, returnsUint8, StringToSecond),
-			scalarOverload(5, []types.T{types.T_text}, returnsUint8, StringToSecond),
-		},
-	},
+	strictBuiltin(SECOND, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_timestamp}, returnsUint8, TimestampToSecond),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToSecond),
+		scalarOverload(2, []types.T{types.T_time}, returnsUint8, TimeToSecond),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, StringToSecond),
+		scalarOverload(4, []types.T{types.T_char}, returnsUint8, StringToSecond),
+		scalarOverload(5, []types.T{types.T_text}, returnsUint8, StringToSecond),
+	}),
 
 	// function `dayname`
-	{
-		functionId: DAYNAME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsVarchar, DateToDayName),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsVarchar, DatetimeToDayName),
-			scalarOverload(2, []types.T{types.T_timestamp}, returnsVarchar, TimestampToDayName),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsVarchar, DateStringToDayName),
-		},
-	},
+	strictBuiltin(DAYNAME, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsVarchar, DateToDayName),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsVarchar, DatetimeToDayName),
+		scalarOverload(2, []types.T{types.T_timestamp}, returnsVarchar, TimestampToDayName),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsVarchar, DateStringToDayName),
+	}),
 
 	// function `monthname`
-	{
-		functionId: MONTHNAME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsVarchar, DateToMonthName),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsVarchar, DatetimeToMonthName),
-			scalarOverload(2, []types.T{types.T_timestamp}, returnsVarchar, TimestampToMonthName),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsVarchar, DateStringToMonthName),
-		},
-	},
+	strictBuiltin(MONTHNAME, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsVarchar, DateToMonthName),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsVarchar, DatetimeToMonthName),
+		scalarOverload(2, []types.T{types.T_timestamp}, returnsVarchar, TimestampToMonthName),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsVarchar, DateStringToMonthName),
+	}),
 
 	// function `dayofmonth`
-	{
-		functionId: DAYOFMONTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToDay),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToDay),
-			scalarOverload(2, []types.T{types.T_timestamp}, returnsUint8, TimestampToDay),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, DateStringToDay),
-		},
-	},
+	strictBuiltin(DAYOFMONTH, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsUint8, DateToDay),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsUint8, DatetimeToDay),
+		scalarOverload(2, []types.T{types.T_timestamp}, returnsUint8, TimestampToDay),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsUint8, DateStringToDay),
+	}),
 
 	// function `microsecond`
-	{
-		functionId: MICROSECOND,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_timestamp}, returnsInt64, TimestampToMicrosecond),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToMicrosecond),
-			scalarOverload(2, []types.T{types.T_time}, returnsInt64, TimeToMicrosecond),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsInt64, StringToMicrosecond),
-			scalarOverload(4, []types.T{types.T_char}, returnsInt64, StringToMicrosecond),
-			scalarOverload(5, []types.T{types.T_text}, returnsInt64, StringToMicrosecond),
-		},
-	},
+	strictBuiltin(MICROSECOND, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_timestamp}, returnsInt64, TimestampToMicrosecond),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToMicrosecond),
+		scalarOverload(2, []types.T{types.T_time}, returnsInt64, TimeToMicrosecond),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsInt64, StringToMicrosecond),
+		scalarOverload(4, []types.T{types.T_char}, returnsInt64, StringToMicrosecond),
+		scalarOverload(5, []types.T{types.T_text}, returnsInt64, StringToMicrosecond),
+	}),
 
 	// function `str_to_date`, `to_date`
-	{
-		functionId: STR_TO_DATE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:           0,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_varchar, types.T_varchar, types.T_datetime},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_datetime, 0, normalizeStrToDateScale(parameters[2].Scale))
-				},
-
-				eval: builtInStrToDatetime,
+	strictBuiltin(STR_TO_DATE, fixedTypeMatch, []overload{
+		{
+			overloadId:           0,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_varchar, types.T_varchar, types.T_datetime},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_datetime, 0, normalizeStrToDateScale(parameters[2].Scale))
 			},
 
-			{
-				overloadId:           1,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_varchar, types.T_varchar, types.T_date},
-				retType:              returnsDate,
-
-				eval: builtInStrToDate,
-			},
-
-			{
-				overloadId:           2,
-				rowScopedDiagnostics: true,
-				args:                 []types.T{types.T_varchar, types.T_varchar, types.T_time},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 0, normalizeStrToDateScale(parameters[2].Scale))
-				},
-
-				eval: builtInStrToTime,
-			},
+			eval: builtInStrToDatetime,
 		},
-	},
+
+		{
+			overloadId:           1,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_varchar, types.T_varchar, types.T_date},
+			retType:              returnsDate,
+
+			eval: builtInStrToDate,
+		},
+
+		{
+			overloadId:           2,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_varchar, types.T_varchar, types.T_time},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 0, normalizeStrToDateScale(parameters[2].Scale))
+			},
+
+			eval: builtInStrToTime,
+		},
+	}),
 
 	// function `time`
-	{
-		functionId: TIME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_time},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(parameters[0].Scale)
-				},
-				eval: TimeToTime,
+	strictBuiltin(TIME, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_time},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(parameters[0].Scale)
 			},
-			scalarOverload(1, []types.T{types.T_date}, returnsTime, DateToTime),
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_datetime},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(parameters[0].Scale)
-				},
-				eval: DatetimeToTime,
-			},
-			scalarOverload(3, []types.T{types.T_int64}, returnsTime, Int64ToTime),
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(min(max(parameters[0].Scale, 0), 6))
-				},
-				eval: Decimal128ToTime,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(6)
-				},
-				eval: DateStringToTime,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(6)
-				},
-				eval: DateStringToTime,
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(6)
-				},
-				eval: DateStringToTime,
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(6)
-				},
-				eval: DateStringToTime,
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_timestamp},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(parameters[0].Scale)
-				},
-				eval: TimestampToTime,
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(min(max(parameters[0].Scale, 0), 6))
-				},
-				eval: Decimal256ToTime,
-			},
+			eval: TimeToTime,
 		},
-	},
+		scalarOverload(1, []types.T{types.T_date}, returnsTime, DateToTime),
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_datetime},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(parameters[0].Scale)
+			},
+			eval: DatetimeToTime,
+		},
+		scalarOverload(3, []types.T{types.T_int64}, returnsTime, Int64ToTime),
+		{
+			overloadId: 4,
+			args:       []types.T{types.T_decimal128},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(min(max(parameters[0].Scale, 0), 6))
+			},
+			eval: Decimal128ToTime,
+		},
+		{
+			overloadId: 5,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(6)
+			},
+			eval: DateStringToTime,
+		},
+		{
+			overloadId: 6,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(6)
+			},
+			eval: DateStringToTime,
+		},
+		{
+			overloadId: 7,
+			args:       []types.T{types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(6)
+			},
+			eval: DateStringToTime,
+		},
+		{
+			overloadId: 8,
+			args:       []types.T{types.T_blob},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(6)
+			},
+			eval: DateStringToTime,
+		},
+		{
+			overloadId: 9,
+			args:       []types.T{types.T_timestamp},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(parameters[0].Scale)
+			},
+			eval: TimestampToTime,
+		},
+		{
+			overloadId: 10,
+			args:       []types.T{types.T_decimal256},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(min(max(parameters[0].Scale, 0), 6))
+			},
+			eval: Decimal256ToTime,
+		},
+	}),
 
 	// function `timediff`
-	{
-		functionId: TIMEDIFF,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_time, types.T_time},
-				retType: func(parameters []types.Type) types.Type {
-					scale := max(parameters[0].Scale, parameters[1].Scale)
-					return types.T_time.ToTypeWithScale(scale)
-				},
-				eval: TimeDiff[types.Time],
+	strictBuiltin(TIMEDIFF, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_time, types.T_time},
+			retType: func(parameters []types.Type) types.Type {
+				scale := max(parameters[0].Scale, parameters[1].Scale)
+				return types.T_time.ToTypeWithScale(scale)
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_datetime, types.T_datetime},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToTypeWithScale(max(parameters[0].Scale, parameters[1].Scale))
-				},
-				eval: TimeDiff[types.Datetime],
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 6, 6)
-				},
-				eval: TimeDiffString,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_char, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 6, 6)
-				},
-				eval: TimeDiffString,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_varchar, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 6, 6)
-				},
-				eval: TimeDiffString,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_char, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 6, 6)
-				},
-				eval: TimeDiffString,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_text, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 6, 6)
-				},
-				eval: TimeDiffString,
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_varchar, types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 6, 6)
-				},
-				eval: TimeDiffString,
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_text, types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_time, 6, 6)
-				},
-				eval: TimeDiffString,
-			},
+			eval: TimeDiff[types.Time],
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_datetime, types.T_datetime},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_time.ToTypeWithScale(max(parameters[0].Scale, parameters[1].Scale))
+			},
+			eval: TimeDiff[types.Datetime],
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 6, 6)
+			},
+			eval: TimeDiffString,
+		},
+		{
+			overloadId: 3,
+			args:       []types.T{types.T_char, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 6, 6)
+			},
+			eval: TimeDiffString,
+		},
+		{
+			overloadId: 4,
+			args:       []types.T{types.T_varchar, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 6, 6)
+			},
+			eval: TimeDiffString,
+		},
+		{
+			overloadId: 5,
+			args:       []types.T{types.T_char, types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 6, 6)
+			},
+			eval: TimeDiffString,
+		},
+		{
+			overloadId: 6,
+			args:       []types.T{types.T_text, types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 6, 6)
+			},
+			eval: TimeDiffString,
+		},
+		{
+			overloadId: 7,
+			args:       []types.T{types.T_varchar, types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 6, 6)
+			},
+			eval: TimeDiffString,
+		},
+		{
+			overloadId: 8,
+			args:       []types.T{types.T_text, types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_time, 6, 6)
+			},
+			eval: TimeDiffString,
+		},
+	}),
 
 	// function `timestamp`
 	{
@@ -8260,40 +5867,26 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `timestampdiff`
-	{
-		functionId: TIMESTAMPDIFF,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_datetime, types.T_datetime}, returnsInt64, TimestampDiff),
-			scalarOverload(1, []types.T{types.T_varchar, types.T_date, types.T_date}, returnsInt64, TimestampDiffDate),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_timestamp, types.T_timestamp}, returnsInt64, TimestampDiffTimestamp),
-			scalarOverload(3, []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, returnsInt64, TimestampDiffString),
-			scalarOverload(4, []types.T{types.T_char, types.T_datetime, types.T_datetime}, returnsInt64, TimestampDiff),
-			scalarOverload(5, []types.T{types.T_char, types.T_date, types.T_date}, returnsInt64, TimestampDiffDate),
-			scalarOverload(6, []types.T{types.T_char, types.T_timestamp, types.T_timestamp}, returnsInt64, TimestampDiffTimestamp),
-			scalarOverload(7, []types.T{types.T_char, types.T_varchar, types.T_varchar}, returnsInt64, TimestampDiffString),
-			scalarOverload(8, []types.T{types.T_varchar, types.T_date, types.T_varchar}, returnsInt64, TimestampDiffDateString),
-			scalarOverload(9, []types.T{types.T_varchar, types.T_varchar, types.T_date}, returnsInt64, TimestampDiffStringDate),
-			scalarOverload(10, []types.T{types.T_varchar, types.T_timestamp, types.T_date}, returnsInt64, TimestampDiffTimestampDate),
-			scalarOverload(11, []types.T{types.T_varchar, types.T_date, types.T_timestamp}, returnsInt64, TimestampDiffDateTimestamp),
-		},
-	},
+	strictBuiltin(TIMESTAMPDIFF, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_datetime, types.T_datetime}, returnsInt64, TimestampDiff),
+		scalarOverload(1, []types.T{types.T_varchar, types.T_date, types.T_date}, returnsInt64, TimestampDiffDate),
+		scalarOverload(2, []types.T{types.T_varchar, types.T_timestamp, types.T_timestamp}, returnsInt64, TimestampDiffTimestamp),
+		scalarOverload(3, []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, returnsInt64, TimestampDiffString),
+		scalarOverload(4, []types.T{types.T_char, types.T_datetime, types.T_datetime}, returnsInt64, TimestampDiff),
+		scalarOverload(5, []types.T{types.T_char, types.T_date, types.T_date}, returnsInt64, TimestampDiffDate),
+		scalarOverload(6, []types.T{types.T_char, types.T_timestamp, types.T_timestamp}, returnsInt64, TimestampDiffTimestamp),
+		scalarOverload(7, []types.T{types.T_char, types.T_varchar, types.T_varchar}, returnsInt64, TimestampDiffString),
+		scalarOverload(8, []types.T{types.T_varchar, types.T_date, types.T_varchar}, returnsInt64, TimestampDiffDateString),
+		scalarOverload(9, []types.T{types.T_varchar, types.T_varchar, types.T_date}, returnsInt64, TimestampDiffStringDate),
+		scalarOverload(10, []types.T{types.T_varchar, types.T_timestamp, types.T_date}, returnsInt64, TimestampDiffTimestampDate),
+		scalarOverload(11, []types.T{types.T_varchar, types.T_date, types.T_timestamp}, returnsInt64, TimestampDiffDateTimestamp),
+	}),
 
 	// function `to_days`
-	{
-		functionId: TO_DAYS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    incompleteToDaysTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_datetime}, returnsInt64, builtInToDays),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, stringToDays),
-		},
-	},
+	strictBuiltin(TO_DAYS, incompleteToDaysTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_datetime}, returnsInt64, builtInToDays),
+		scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, stringToDays),
+	}),
 
 	// function `from_days`
 	{
@@ -8309,141 +5902,120 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `get_format`
-	{
-		functionId: GET_FORMAT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, GetFormat),
-			scalarOverload(1, []types.T{types.T_char, types.T_char}, returnsVarchar, GetFormat),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_char}, returnsVarchar, GetFormat),
-			scalarOverload(3, []types.T{types.T_char, types.T_varchar}, returnsVarchar, GetFormat),
-		},
-	},
+	strictBuiltin(GET_FORMAT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsVarchar, GetFormat),
+		scalarOverload(1, []types.T{types.T_char, types.T_char}, returnsVarchar, GetFormat),
+		scalarOverload(2, []types.T{types.T_varchar, types.T_char}, returnsVarchar, GetFormat),
+		scalarOverload(3, []types.T{types.T_char, types.T_varchar}, returnsVarchar, GetFormat),
+	}),
 
 	// function `to_seconds`
-	{
-		functionId: TO_SECONDS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    incompleteToSecondsTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_datetime}, returnsInt64, builtInToSeconds),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, stringToSeconds),
-		},
-	},
+	strictBuiltin(TO_SECONDS, incompleteToSecondsTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_datetime}, returnsInt64, builtInToSeconds),
+		scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, stringToSeconds),
+	}),
 
 	// function `unix_timestamp`
-	{
-		functionId: UNIX_TIMESTAMP,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    unixTimestampTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{},
-				retType:         returnsInt64,
-				eval:            builtInUnixTimestamp,
-			},
-			{
-				overloadId:      1,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_timestamp},
-				retType: func(parameters []types.Type) types.Type {
-					if len(parameters) > 0 && parameters[0].Scale > 0 {
-						return types.New(types.T_decimal128, 38, 6)
-					}
-					return types.T_int64.ToType()
-				},
-				eval: builtInUnixTimestampLegacy,
-			},
-			{
-				overloadId:      2,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_int64},
-				retType:         returnsInt64,
-				eval:            builtInUnixTimestampVarcharToInt64Legacy,
-			},
-			{
-				overloadId:      3,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_decimal128, 38, 6)
-				},
-				eval: builtInUnixTimestampVarcharToDecimal128Legacy,
-			},
-			{
-				overloadId:      4,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_datetime},
-				retType: func(parameters []types.Type) types.Type {
-					if parameters[0].Scale > 0 {
-						return types.New(types.T_decimal128, 38, 6)
-					}
-					return types.T_int64.ToType()
-				},
-				eval: builtInUnixTimestampDatetimeLegacy,
-			},
-			// IDs 0..4 belong to persisted expressions. New bindings use these
-			// range-corrected overloads without changing old defaults on upgrade.
-			{
-				overloadId:      5,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_timestamp},
-				retType: func(parameters []types.Type) types.Type {
-					if len(parameters) > 0 && parameters[0].Scale > 0 {
-						return types.New(types.T_decimal128, 38, 6)
-					}
-					return types.T_int64.ToType()
-				},
-				eval: builtInUnixTimestamp,
-			},
-			{
-				overloadId:      6,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_int64},
-				retType:         returnsInt64,
-				eval:            builtInUnixTimestampVarcharToInt64,
-			},
-			{
-				overloadId:      7,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_decimal128, 38, 6)
-				},
-				eval: builtInUnixTimestampVarcharToDecimal128,
-			},
-			{
-				overloadId:      8,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_datetime},
-				retType: func(parameters []types.Type) types.Type {
-					if parameters[0].Scale > 0 {
-						return types.New(types.T_decimal128, 38, 6)
-					}
-					return types.T_int64.ToType()
-				},
-				eval: builtInUnixTimestampDatetime,
-			},
+	strictBuiltin(UNIX_TIMESTAMP, unixTimestampTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{},
+			retType:         returnsInt64,
+			eval:            builtInUnixTimestamp,
 		},
-	},
+		{
+			overloadId:      1,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_timestamp},
+			retType: func(parameters []types.Type) types.Type {
+				if len(parameters) > 0 && parameters[0].Scale > 0 {
+					return types.New(types.T_decimal128, 38, 6)
+				}
+				return types.T_int64.ToType()
+			},
+			eval: builtInUnixTimestampLegacy,
+		},
+		{
+			overloadId:      2,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_int64},
+			retType:         returnsInt64,
+			eval:            builtInUnixTimestampVarcharToInt64Legacy,
+		},
+		{
+			overloadId:      3,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_decimal128},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_decimal128, 38, 6)
+			},
+			eval: builtInUnixTimestampVarcharToDecimal128Legacy,
+		},
+		{
+			overloadId:      4,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_datetime},
+			retType: func(parameters []types.Type) types.Type {
+				if parameters[0].Scale > 0 {
+					return types.New(types.T_decimal128, 38, 6)
+				}
+				return types.T_int64.ToType()
+			},
+			eval: builtInUnixTimestampDatetimeLegacy,
+		},
+		// IDs 0..4 belong to persisted expressions. New bindings use these
+		// range-corrected overloads without changing old defaults on upgrade.
+		{
+			overloadId:      5,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_timestamp},
+			retType: func(parameters []types.Type) types.Type {
+				if len(parameters) > 0 && parameters[0].Scale > 0 {
+					return types.New(types.T_decimal128, 38, 6)
+				}
+				return types.T_int64.ToType()
+			},
+			eval: builtInUnixTimestamp,
+		},
+		{
+			overloadId:      6,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_int64},
+			retType:         returnsInt64,
+			eval:            builtInUnixTimestampVarcharToInt64,
+		},
+		{
+			overloadId:      7,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_decimal128},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_decimal128, 38, 6)
+			},
+			eval: builtInUnixTimestampVarcharToDecimal128,
+		},
+		{
+			overloadId:      8,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_datetime},
+			retType: func(parameters []types.Type) types.Type {
+				if parameters[0].Scale > 0 {
+					return types.New(types.T_decimal128, 38, 6)
+				}
+				return types.T_int64.ToType()
+			},
+			eval: builtInUnixTimestampDatetime,
+		},
+	}),
 
 	// function `utc_timestamp`
 	{
@@ -8514,47 +6086,26 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// function `weekofyear`
-	{
-		functionId: WEEKOFYEAR,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsInt64, DateToWeekOfYear),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToWeekOfYear),
-			scalarOverload(2, []types.T{types.T_timestamp}, returnsInt64, TimestampToWeekOfYear),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsInt64, DateStringToWeekOfYear),
-		},
-	},
+	strictBuiltin(WEEKOFYEAR, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsInt64, DateToWeekOfYear),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToWeekOfYear),
+		scalarOverload(2, []types.T{types.T_timestamp}, returnsInt64, TimestampToWeekOfYear),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsInt64, DateStringToWeekOfYear),
+	}),
 
 	// function `weekday`
-	{
-		functionId: WEEKDAY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsInt64, DateToWeekday),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToWeekday),
-		},
-	},
+	strictBuiltin(WEEKDAY, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsInt64, DateToWeekday),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToWeekday),
+	}),
 
 	// function `dayofweek`
-	{
-		functionId: DAYOFWEEK,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    incompleteDayofweekTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_date}, returnsInt64, DateToDayOfWeek),
-			scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToDayOfWeek),
-			scalarOverload(2, []types.T{types.T_timestamp}, returnsInt64, TimestampToDayOfWeek),
-			scalarOverload(3, []types.T{types.T_varchar}, returnsInt64, stringDayOfWeek),
-		},
-	},
+	strictBuiltin(DAYOFWEEK, incompleteDayofweekTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_date}, returnsInt64, DateToDayOfWeek),
+		scalarOverload(1, []types.T{types.T_datetime}, returnsInt64, DatetimeToDayOfWeek),
+		scalarOverload(2, []types.T{types.T_timestamp}, returnsInt64, TimestampToDayOfWeek),
+		scalarOverload(3, []types.T{types.T_varchar}, returnsInt64, stringDayOfWeek),
+	}),
 
 	// function `yearweek`
 	{
@@ -8595,18 +6146,10 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	},
 
 	// XML errors/warnings belong to execution, including literal-only queries.
-	{
-		functionId: EXTRACTVALUE, class: plan.Function_STRICT, layout: STANDARD_FUNCTION,
-		checkFn: xmlFunctionCheck,
-		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar},
-			volatile: true, executionStable: true, retType: xmlFunctionReturnType, eval: ExtractValue}},
-	},
-	{
-		functionId: UPDATEXML, class: plan.Function_STRICT, layout: STANDARD_FUNCTION,
-		checkFn: xmlFunctionCheck,
-		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-			volatile: true, executionStable: true, retType: xmlFunctionReturnType, eval: UpdateXML}},
-	},
+	strictBuiltin(EXTRACTVALUE, xmlFunctionCheck, []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar},
+		volatile: true, executionStable: true, retType: xmlFunctionReturnType, eval: ExtractValue}}),
+	strictBuiltin(UPDATEXML, xmlFunctionCheck, []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+		volatile: true, executionStable: true, retType: xmlFunctionReturnType, eval: UpdateXML}}),
 
 	// function `date_trunc`
 	{
@@ -8718,22 +6261,15 @@ func secToTimeCheck(overloads []overload, inputs []types.Type) checkResult {
 
 var supportedControlBuiltIns = []FuncNew{
 	// function `add_fault_point`
-	{
-		functionId: ADD_FAULT_POINT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64, types.T_varchar},
-				retType:    returnsBool,
-				eval:       AddFaultPoint,
-			},
+	strictBuiltin(ADD_FAULT_POINT, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64, types.T_varchar},
+			retType:    returnsBool,
+			eval:       AddFaultPoint,
 		},
-	},
+	}),
 
 	// function `disable_fault_injection`
 	{
@@ -8760,61 +6296,40 @@ var supportedControlBuiltIns = []FuncNew{
 	},
 
 	// function `fault_inject`
-	{
-		functionId: FAULT_INJECT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            FaultInject,
-			},
+	strictBuiltin(FAULT_INJECT, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            FaultInject,
 		},
-	},
+	}),
 
 	// function `mo_logtail_applied_time`
-	{
-		functionId: MO_LOGTAIL_APPLIED_TIME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            moLogtailAppliedTime,
-			},
+	strictBuiltin(MO_LOGTAIL_APPLIED_TIME, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            moLogtailAppliedTime,
 		},
-	},
+	}),
 
 	// function `mo_ctl`
-	{
-		functionId: MO_CTL,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            MoCtl,
-			},
+	strictBuiltin(MO_CTL, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            MoCtl,
 		},
-	},
+	}),
 
 	// function `mo_enable_memory_usage_detail`
 	{
@@ -8871,149 +6386,107 @@ var supportedControlBuiltIns = []FuncNew{
 	},
 
 	// function `sleep`
-	{
-		functionId: SLEEP,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_uint64},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsUint8,
-				eval:            Sleep[uint64],
-			},
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_float64},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsUint8,
-				eval:            Sleep[float64],
-			},
+	strictBuiltin(SLEEP, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_uint64},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsUint8,
+			eval:            Sleep[uint64],
 		},
-	},
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_float64},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsUint8,
+			eval:            Sleep[float64],
+		},
+	}),
 	// function `get_lock`
-	{
-		functionId: GET_LOCK,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    userLevelLockTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_float64},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            GetLock,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_varchar, types.T_decimal64},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            GetLock,
-			},
-			{
-				overloadId:      2,
-				args:            []types.T{types.T_varchar, types.T_decimal128},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            GetLock,
-			},
-			{
-				overloadId:      3,
-				args:            []types.T{types.T_varchar, types.T_decimal256},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            GetLock,
-			},
+	strictBuiltin(GET_LOCK, userLevelLockTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_float64},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            GetLock,
 		},
-	},
+		{
+			overloadId:      1,
+			args:            []types.T{types.T_varchar, types.T_decimal64},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            GetLock,
+		},
+		{
+			overloadId:      2,
+			args:            []types.T{types.T_varchar, types.T_decimal128},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            GetLock,
+		},
+		{
+			overloadId:      3,
+			args:            []types.T{types.T_varchar, types.T_decimal256},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            GetLock,
+		},
+	}),
 
 	// function `release_lock`
-	{
-		functionId: RELEASE_LOCK,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            ReleaseLock,
-			},
+	strictBuiltin(RELEASE_LOCK, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            ReleaseLock,
 		},
-	},
+	}),
 
 	// function `is_free_lock`
-	{
-		functionId: IS_FREE_LOCK,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            IsFreeLock,
-			},
+	strictBuiltin(IS_FREE_LOCK, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            IsFreeLock,
 		},
-	},
+	}),
 
 	// function `is_used_lock`
-	{
-		functionId: IS_USED_LOCK,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsUint64,
-				eval:            IsUsedLock,
-			},
+	strictBuiltin(IS_USED_LOCK, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsUint64,
+			eval:            IsUsedLock,
 		},
-	},
+	}),
 
 	// function `release_all_locks`
-	{
-		functionId: RELEASE_ALL_LOCKS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            ReleaseAllLocks,
-			},
+	strictBuiltin(RELEASE_ALL_LOCKS, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            ReleaseAllLocks,
 		},
-	},
+	}),
 	// function `trigger_fault_point`
 	{
 		functionId: TRIGGER_FAULT_POINT,
@@ -9095,19 +6568,12 @@ var supportedControlBuiltIns = []FuncNew{
 	},
 
 	// function `LAST_DAY`
-	{
-		functionId: LAST_DAY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    lastDayTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsDate, LastDay),
-			scalarOverload(1, []types.T{types.T_char}, returnsDate, LastDay),
-			scalarOverload(2, []types.T{types.T_date}, returnsDate, LastDay),
-			scalarOverload(3, []types.T{types.T_datetime}, returnsDate, LastDay),
-		},
-	},
+	strictBuiltin(LAST_DAY, lastDayTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsDate, LastDay),
+		scalarOverload(1, []types.T{types.T_char}, returnsDate, LastDay),
+		scalarOverload(2, []types.T{types.T_date}, returnsDate, LastDay),
+		scalarOverload(3, []types.T{types.T_datetime}, returnsDate, LastDay),
+	}),
 
 	// function `MAKEDATE`
 	{
@@ -9215,19 +6681,13 @@ var supportedControlBuiltIns = []FuncNew{
 	},
 
 	// function `sec_to_time`
-	{
-		functionId: SEC_TO_TIME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    secToTimeCheck,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_int64}, secToTimeReturnType, SecToTime),
-			scalarOverload(1, []types.T{types.T_uint64}, secToTimeReturnType, SecToTime),
-			scalarOverload(2, []types.T{types.T_float64}, secToTimeReturnType, SecToTime),
-			scalarOverload(3, []types.T{types.T_varchar}, secToTimeReturnType, SecToTime),
-			scalarOverload(secToTimeTemporalFloatOverload, []types.T{types.T_float64}, secToTimeTemporalReturnType, SecToTime),
-		},
-	},
+	strictBuiltin(SEC_TO_TIME, secToTimeCheck, []overload{
+		scalarOverload(0, []types.T{types.T_int64}, secToTimeReturnType, SecToTime),
+		scalarOverload(1, []types.T{types.T_uint64}, secToTimeReturnType, SecToTime),
+		scalarOverload(2, []types.T{types.T_float64}, secToTimeReturnType, SecToTime),
+		scalarOverload(3, []types.T{types.T_varchar}, secToTimeReturnType, SecToTime),
+		scalarOverload(secToTimeTemporalFloatOverload, []types.T{types.T_float64}, secToTimeTemporalReturnType, SecToTime),
+	}),
 }
 
 func fkIgnoreCheckBuiltin(id int) FuncNew {
@@ -9252,68 +6712,43 @@ func fkIgnoreCheckBuiltin(id int) FuncNew {
 var supportedOthersBuiltIns = []FuncNew{
 	{functionId: TO_CALENDAR_INTERVAL, class: plan.Function_STRICT,
 		layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch, Overloads: calendarIntervalOverloads()},
-	{
-		functionId: TIMESTAMPADD_SECOND_INTERVAL,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, TimestampAddSecondInterval),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt64, TimestampAddSecondInterval),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt64, TimestampAddSecondInterval),
-			scalarOverload(3, []types.T{types.T_float32}, returnsInt64, TimestampAddSecondInterval),
-			scalarOverload(4, []types.T{types.T_float64}, returnsInt64, TimestampAddSecondInterval),
-			scalarOverload(5, []types.T{types.T_decimal64}, returnsInt64, TimestampAddSecondInterval),
-			scalarOverload(6, []types.T{types.T_decimal128}, returnsInt64, TimestampAddSecondInterval),
-			scalarOverload(7, []types.T{types.T_decimal256}, returnsInt64, TimestampAddSecondInterval),
-		},
-	},
-	{
-		functionId: TO_INTERVAL_MICROSECOND,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-			scalarOverload(1, []types.T{types.T_char, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-			scalarOverload(2, []types.T{types.T_text, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-			scalarOverload(3, []types.T{types.T_float32, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-			scalarOverload(4, []types.T{types.T_float64, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-			scalarOverload(5, []types.T{types.T_decimal64, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-			scalarOverload(6, []types.T{types.T_decimal128, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-			scalarOverload(7, []types.T{types.T_decimal256, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
-		},
-	},
+	strictBuiltin(TIMESTAMPADD_SECOND_INTERVAL, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt64, TimestampAddSecondInterval),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt64, TimestampAddSecondInterval),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt64, TimestampAddSecondInterval),
+		scalarOverload(3, []types.T{types.T_float32}, returnsInt64, TimestampAddSecondInterval),
+		scalarOverload(4, []types.T{types.T_float64}, returnsInt64, TimestampAddSecondInterval),
+		scalarOverload(5, []types.T{types.T_decimal64}, returnsInt64, TimestampAddSecondInterval),
+		scalarOverload(6, []types.T{types.T_decimal128}, returnsInt64, TimestampAddSecondInterval),
+		scalarOverload(7, []types.T{types.T_decimal256}, returnsInt64, TimestampAddSecondInterval),
+	}),
+	strictBuiltin(TO_INTERVAL_MICROSECOND, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+		scalarOverload(1, []types.T{types.T_char, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+		scalarOverload(2, []types.T{types.T_text, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+		scalarOverload(3, []types.T{types.T_float32, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+		scalarOverload(4, []types.T{types.T_float64, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+		scalarOverload(5, []types.T{types.T_decimal64, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+		scalarOverload(6, []types.T{types.T_decimal128, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+		scalarOverload(7, []types.T{types.T_decimal256, types.T_int64}, returnsInt64, ToIntervalMicrosecond),
+	}),
 	// Internal helper used by the interval binder for dynamic string values.
-	{
-		functionId: TO_INTERVAL,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_int64}, returnsInt64, ToInterval),
-			scalarOverload(1, []types.T{types.T_char, types.T_int64}, returnsInt64, ToInterval),
-			scalarOverload(2, []types.T{types.T_text, types.T_int64}, returnsInt64, ToInterval),
-		},
-	},
+	strictBuiltin(TO_INTERVAL, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar, types.T_int64}, returnsInt64, ToInterval),
+		scalarOverload(1, []types.T{types.T_char, types.T_int64}, returnsInt64, ToInterval),
+		scalarOverload(2, []types.T{types.T_text, types.T_int64}, returnsInt64, ToInterval),
+	}),
 
 	// function `build_version`
-	{
-		functionId: BUILD_VERSION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            nil,
-				realTimeRelated: true,
-				retType:         returnsTimestamp,
-				eval:            BuildVersion,
-			},
+	strictBuiltin(BUILD_VERSION, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            nil,
+			realTimeRelated: true,
+			retType:         returnsTimestamp,
+			eval:            BuildVersion,
 		},
-	},
+	}),
 
 	// function `charset`
 	{
@@ -9342,185 +6777,73 @@ var supportedOthersBuiltIns = []FuncNew{
 	// IP conversion and classification functions depend only on their operands.
 	// Keep every overload foldable so they can be used in generated columns.
 	// function `inet6_aton`
-	{
-		functionId: INET6_ATON,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return fixedBinaryResultType(16)
-				},
-				eval: Inet6Aton,
+	strictBuiltin(INET6_ATON, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return fixedBinaryResultType(16)
 			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return fixedBinaryResultType(16)
-				},
-				eval: Inet6Aton,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return fixedBinaryResultType(16)
-				},
-				eval: Inet6Aton,
-			},
+			eval: Inet6Aton,
 		},
-	},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_char},
+			retType: func(parameters []types.Type) types.Type {
+				return fixedBinaryResultType(16)
+			},
+			eval: Inet6Aton,
+		},
+		{
+			overloadId: 2,
+			args:       []types.T{types.T_text},
+			retType: func(parameters []types.Type) types.Type {
+				return fixedBinaryResultType(16)
+			},
+			eval: Inet6Aton,
+		},
+	}),
 
 	// function `inet6_ntoa`
-	{
-		functionId: INET6_NTOA,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return inet6NtoaReturnType(parameters)
-				},
-				eval: Inet6Ntoa,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_binary},
-				retType: func(parameters []types.Type) types.Type {
-					return inet6NtoaReturnType(parameters)
-				},
-				eval: Inet6Ntoa,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return inet6NtoaReturnType(parameters)
-				},
-				eval: Inet6Ntoa,
-			},
-		},
-	},
+	strictBuiltin(INET6_NTOA, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varbinary}, inet6NtoaReturnType, Inet6Ntoa),
+		scalarOverload(1, []types.T{types.T_binary}, inet6NtoaReturnType, Inet6Ntoa),
+		scalarOverload(2, []types.T{types.T_blob}, inet6NtoaReturnType, Inet6Ntoa),
+	}),
 
 	// function `inet_aton`
-	{
-		functionId: INET_ATON,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsUint64, InetAton),
-			scalarOverload(1, []types.T{types.T_char}, returnsUint64, InetAton),
-			scalarOverload(2, []types.T{types.T_text}, returnsUint64, InetAton),
-		},
-	},
+	strictBuiltin(INET_ATON, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsUint64, InetAton),
+		scalarOverload(1, []types.T{types.T_char}, returnsUint64, InetAton),
+		scalarOverload(2, []types.T{types.T_text}, returnsUint64, InetAton),
+	}),
 
 	// function `inet_ntoa`
-	{
-		functionId: INET_NTOA,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    inetNtoaTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint32},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_int32},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return inetNtoaReturnType(parameters)
-				},
-				eval: InetNtoa,
-			},
-			scalarOverload(9, []types.T{types.T_any}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(10, []types.T{types.T_bool}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(11, []types.T{types.T_date}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(12, []types.T{types.T_datetime}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(13, []types.T{types.T_timestamp}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(14, []types.T{types.T_time}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(15, []types.T{types.T_json}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(16, []types.T{types.T_char}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(17, []types.T{types.T_varchar}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(18, []types.T{types.T_text}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(19, []types.T{types.T_binary}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(20, []types.T{types.T_varbinary}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(21, []types.T{types.T_blob}, inetNtoaReturnType, InetNtoaDynamic),
-			scalarOverload(22, []types.T{types.T_year}, inetNtoaReturnType, InetNtoaDynamic),
-		},
-	},
+	strictBuiltin(INET_NTOA, inetNtoaTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(1, []types.T{types.T_uint32}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(2, []types.T{types.T_int64}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(3, []types.T{types.T_int32}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(4, []types.T{types.T_float64}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(5, []types.T{types.T_float32}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(6, []types.T{types.T_decimal64}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(7, []types.T{types.T_decimal128}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(8, []types.T{types.T_decimal256}, inetNtoaReturnType, InetNtoa),
+		scalarOverload(9, []types.T{types.T_any}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(10, []types.T{types.T_bool}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(11, []types.T{types.T_date}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(12, []types.T{types.T_datetime}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(13, []types.T{types.T_timestamp}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(14, []types.T{types.T_time}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(15, []types.T{types.T_json}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(16, []types.T{types.T_char}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(17, []types.T{types.T_varchar}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(18, []types.T{types.T_text}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(19, []types.T{types.T_binary}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(20, []types.T{types.T_varbinary}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(21, []types.T{types.T_blob}, inetNtoaReturnType, InetNtoaDynamic),
+		scalarOverload(22, []types.T{types.T_year}, inetNtoaReturnType, InetNtoaDynamic),
+	}),
 
 	// function `interval`
 	{
@@ -9538,231 +6861,126 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `is_ipv4`
-	{
-		functionId: IS_IPV4,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt32, IsIPv4),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt32, IsIPv4),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt32, IsIPv4),
-		},
-	},
+	strictBuiltin(IS_IPV4, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt32, IsIPv4),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt32, IsIPv4),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt32, IsIPv4),
+	}),
 
 	// function `is_ipv6`
-	{
-		functionId: IS_IPV6,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsInt32, IsIPv6),
-			scalarOverload(1, []types.T{types.T_char}, returnsInt32, IsIPv6),
-			scalarOverload(2, []types.T{types.T_text}, returnsInt32, IsIPv6),
-		},
-	},
+	strictBuiltin(IS_IPV6, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsInt32, IsIPv6),
+		scalarOverload(1, []types.T{types.T_char}, returnsInt32, IsIPv6),
+		scalarOverload(2, []types.T{types.T_text}, returnsInt32, IsIPv6),
+	}),
 
 	// function `is_ipv4_compat`
-	{
-		functionId: IS_IPV4_COMPAT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varbinary}, returnsInt32, IsIPv4Compat),
-			scalarOverload(1, []types.T{types.T_binary}, returnsInt32, IsIPv4Compat),
-			scalarOverload(2, []types.T{types.T_blob}, returnsInt32, IsIPv4Compat),
-		},
-	},
+	strictBuiltin(IS_IPV4_COMPAT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varbinary}, returnsInt32, IsIPv4Compat),
+		scalarOverload(1, []types.T{types.T_binary}, returnsInt32, IsIPv4Compat),
+		scalarOverload(2, []types.T{types.T_blob}, returnsInt32, IsIPv4Compat),
+	}),
 
 	// function `is_ipv4_mapped`
-	{
-		functionId: IS_IPV4_MAPPED,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varbinary}, returnsInt32, IsIPv4Mapped),
-			scalarOverload(1, []types.T{types.T_binary}, returnsInt32, IsIPv4Mapped),
-			scalarOverload(2, []types.T{types.T_blob}, returnsInt32, IsIPv4Mapped),
-		},
-	},
+	strictBuiltin(IS_IPV4_MAPPED, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varbinary}, returnsInt32, IsIPv4Mapped),
+		scalarOverload(1, []types.T{types.T_binary}, returnsInt32, IsIPv4Mapped),
+		scalarOverload(2, []types.T{types.T_blob}, returnsInt32, IsIPv4Mapped),
+	}),
 
 	// function `connection_id`
-	{
-		functionId: CONNECTION_ID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				realTimeRelated: true,
-				retType:         returnsUint64,
-				eval:            ConnectionID,
-			},
+	strictBuiltin(CONNECTION_ID, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			realTimeRelated: true,
+			retType:         returnsUint64,
+			eval:            ConnectionID,
 		},
-	},
+	}),
 
 	// function `current_account_id`
-	{
-		functionId: CURRENT_ACCOUNT_ID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsUint32, builtInCurrentAccountID),
-		},
-	},
+	strictBuiltin(CURRENT_ACCOUNT_ID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{}, returnsUint32, builtInCurrentAccountID),
+	}),
 
 	// function `current_account_name`
-	{
-		functionId: CURRENT_ACCOUNT_NAME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsVarchar, builtInCurrentAccountName),
-		},
-	},
+	strictBuiltin(CURRENT_ACCOUNT_NAME, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{}, returnsVarchar, builtInCurrentAccountName),
+	}),
 
 	// function `current_role`
-	{
-		functionId: CURRENT_ROLE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsVarchar, builtInCurrentRole),
-		},
-	},
+	strictBuiltin(CURRENT_ROLE, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{}, returnsVarchar, builtInCurrentRole),
+	}),
 
 	// function `current_role_id`
-	{
-		functionId: CURRENT_ROLE_ID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				realTimeRelated: true,
-				retType:         returnsUint32,
-				eval:            builtInCurrentRoleID,
-			},
+	strictBuiltin(CURRENT_ROLE_ID, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			realTimeRelated: true,
+			retType:         returnsUint32,
+			eval:            builtInCurrentRoleID,
 		},
-	},
+	}),
 
 	// function `current_user_id`
-	{
-		functionId: CURRENT_USER_ID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsUint32, builtInCurrentUserID),
-		},
-	},
+	strictBuiltin(CURRENT_USER_ID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{}, returnsUint32, builtInCurrentUserID),
+	}),
 
 	// function `current_role_name`
-	{
-		functionId: CURRENT_ROLE_NAME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            builtInCurrentRoleName,
-			},
+	strictBuiltin(CURRENT_ROLE_NAME, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            builtInCurrentRoleName,
 		},
-	},
+	}),
 
 	// function `current_user_name`
-	{
-		functionId: CURRENT_USER_NAME,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsVarchar, builtInCurrentUserName),
-		},
-	},
+	strictBuiltin(CURRENT_USER_NAME, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{}, returnsVarchar, builtInCurrentUserName),
+	}),
 
 	// function `Database`, `schema`
-	{
-		functionId: DATABASE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            nil,
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            builtInDatabase,
-			},
+	strictBuiltin(DATABASE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            nil,
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            builtInDatabase,
 		},
-	},
+	}),
 
 	// function `found_rows`
-	{
-		functionId: FOUND_ROWS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsUint64,
-				eval:            FoundRows,
-			},
+	strictBuiltin(FOUND_ROWS, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsUint64,
+			eval:            FoundRows,
 		},
-	},
+	}),
 
 	// function `git_version`
-	{
-		functionId: GIT_VERSION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            nil,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            GitVersion,
-			},
+	strictBuiltin(GIT_VERSION, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            nil,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            GitVersion,
 		},
-	},
+	}),
 
 	// function `hash_value`
 	// XXX may be used for hash bucket splitting
@@ -9834,16 +7052,9 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `icu_version`
-	{
-		functionId: ICULIBVERSION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsVarchar, ICULIBVersion),
-		},
-	},
+	strictBuiltin(ICULIBVERSION, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{}, returnsVarchar, ICULIBVersion),
+	}),
 
 	// function `if`, `iff`
 	{
@@ -9863,22 +7074,15 @@ var supportedOthersBuiltIns = []FuncNew{
 
 	// function `internal_auto_increment`
 	// 'internal_auto_increment' is used to obtain the current auto_increment column value of the table under the specified database
-	{
-		functionId: INTERNAL_AUTO_INCREMENT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType:    returnsUint64,
-				eval:       builtInInternalAutoIncrement,
-			},
+	strictBuiltin(INTERNAL_AUTO_INCREMENT, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    returnsUint64,
+			eval:       builtInInternalAutoIncrement,
 		},
-	},
+	}),
 
 	// function `mo_is_legacy_temporary_table`
 	// Used by catalog metadata predicates while pre-marker temporary rows can
@@ -9935,119 +7139,85 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `mo_index_sub_part`
-	{
-		functionId: MO_INDEX_SUB_PART,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			// Retained prefix length of one index part from
-			// mo_catalog.mo_indexes.algo_params; SQL NULL without a
-			// retained prefix.
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalIndexSubPart,
-			},
+	strictBuiltin(MO_INDEX_SUB_PART, fixedTypeMatch, []overload{
+		// Retained prefix length of one index part from
+		// mo_catalog.mo_indexes.algo_params; SQL NULL without a
+		// retained prefix.
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalIndexSubPart,
 		},
-	},
+	}),
 
 	// function `internal_char_length`
-	{
-		functionId: INTERNAL_CHAR_LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalCharLength,
-			},
-			// Declared ENUM/SET labels derive the label-aware character
-			// metadata of information_schema.COLUMNS.
-			{
-				overloadId:      1,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalCharLength,
-			},
-		},
-	},
-
-	// function `internal_char_size`
-	{
-		functionId: INTERNAL_CHAR_SIZE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalCharSize,
-			},
-			// Declared ENUM/SET labels derive the label-aware octet metadata
-			// of information_schema.COLUMNS.
-			{
-				overloadId:      1,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalCharSize,
-			},
-		},
-	},
-
-	// Protocol 118 metadata consumer for the persistent table-default pair.
-	{
-		functionId: INTERNAL_TABLE_COLLATION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{{
+	strictBuiltin(INTERNAL_CHAR_LENGTH, fixedTypeMatch, []overload{
+		{
 			overloadId:      0,
 			volatile:        true,
 			executionStable: true,
 			args:            []types.T{types.T_varchar},
-			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-			eval:            builtInInternalTableCollation,
-		}},
-	},
+			retType:         returnsInt64,
+			eval:            builtInInternalCharLength,
+		},
+		// Declared ENUM/SET labels derive the label-aware character
+		// metadata of information_schema.COLUMNS.
+		{
+			overloadId:      1,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalCharLength,
+		},
+	}),
+
+	// function `internal_char_size`
+	strictBuiltin(INTERNAL_CHAR_SIZE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalCharSize,
+		},
+		// Declared ENUM/SET labels derive the label-aware octet metadata
+		// of information_schema.COLUMNS.
+		{
+			overloadId:      1,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalCharSize,
+		},
+	}),
+
+	// Protocol 118 metadata consumer for the persistent table-default pair.
+	strictBuiltin(INTERNAL_TABLE_COLLATION, fixedTypeMatch, []overload{{
+		overloadId:      0,
+		volatile:        true,
+		executionStable: true,
+		args:            []types.T{types.T_varchar},
+		retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+		eval:            builtInInternalTableCollation,
+	}}),
 
 	// function `internal_column_character_set`
-	{
-		functionId: INTERNAL_COLUMN_CHARACTER_SET,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalCharacterSet,
-			},
+	strictBuiltin(INTERNAL_COLUMN_CHARACTER_SET, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalCharacterSet,
 		},
-	},
+	}),
 
 	{
 		functionId:  TEMPORAL_DATETIME_BOUND,
@@ -10077,123 +7247,88 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `internal_datetime_scale`
-	{
-		functionId: INTERNAL_DATETIME_SCALE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalDatetimeScale,
-			},
+	strictBuiltin(INTERNAL_DATETIME_SCALE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalDatetimeScale,
 		},
-	},
+	}),
 
 	// function `internal_numeric_precision`
-	{
-		functionId: INTERNAL_NUMERIC_PRECISION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalNumericPrecision,
-			},
-			// Declared ENUM/SET labels suppress SET's bitmap backing-store
-			// numeric identity.
-			{
-				overloadId:      1,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalNumericPrecision,
-			},
+	strictBuiltin(INTERNAL_NUMERIC_PRECISION, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalNumericPrecision,
 		},
-	},
+		// Declared ENUM/SET labels suppress SET's bitmap backing-store
+		// numeric identity.
+		{
+			overloadId:      1,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalNumericPrecision,
+		},
+	}),
 
 	// function `internal_numeric_scale`
-	{
-		functionId: INTERNAL_NUMERIC_SCALE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalNumericScale,
-			},
-			// Declared ENUM/SET labels suppress SET's bitmap backing-store
-			// numeric identity.
-			{
-				overloadId:      1,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsInt64,
-				eval:            builtInInternalNumericScale,
-			},
+	strictBuiltin(INTERNAL_NUMERIC_SCALE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalNumericScale,
 		},
-	},
+		// Declared ENUM/SET labels suppress SET's bitmap backing-store
+		// numeric identity.
+		{
+			overloadId:      1,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsInt64,
+			eval:            builtInInternalNumericScale,
+		},
+	}),
 
 	// function `last_insert_id`
-	{
-		functionId: LAST_INSERT_ID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsUint64,
-				realTimeRelated: true,
-				eval:            LastInsertID,
-			},
+	strictBuiltin(LAST_INSERT_ID, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsUint64,
+			realTimeRelated: true,
+			eval:            LastInsertID,
 		},
-	},
+	}),
 
 	// function `last_kafka_message_id`: the offset of the last message a
 	// completed Kafka external-table scan returned in this session (NULL
 	// before any scan). Feed it back as __mo_read_start_id for exactly-once
 	// chaining. See docs/cn/kafka_exttab.md.
-	{
-		functionId: LAST_KAFKA_MESSAGE_ID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				volatile:        true,
-				retType:         returnsInt64,
-				realTimeRelated: true,
-				eval:            builtInLastKafkaMessageID,
-			},
+	strictBuiltin(LAST_KAFKA_MESSAGE_ID, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			volatile:        true,
+			retType:         returnsInt64,
+			realTimeRelated: true,
+			eval:            builtInLastKafkaMessageID,
 		},
-	},
+	}),
 
 	// function `last_query_id`, `last_uuid`
 	{
@@ -10227,74 +7362,60 @@ var supportedOthersBuiltIns = []FuncNew{
 
 	// function `load_file`
 	// confused function.
-	{
-		functionId: LOAD_FILE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar},
-				retType:    returnsText,
-				eval:       LoadFile,
-			},
-			{
-				overloadId: 1,
-				volatile:   true,
-				args:       []types.T{types.T_char},
-				retType:    returnsText,
-				eval:       LoadFile,
-			},
-			{
-				overloadId: 2,
-				volatile:   true,
-				args:       []types.T{types.T_datalink},
-				retType:    returnsText,
-				eval:       LoadFileDatalink,
-			},
+	strictBuiltin(LOAD_FILE, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar},
+			retType:    returnsText,
+			eval:       LoadFile,
 		},
-	},
+		{
+			overloadId: 1,
+			volatile:   true,
+			args:       []types.T{types.T_char},
+			retType:    returnsText,
+			eval:       LoadFile,
+		},
+		{
+			overloadId: 2,
+			volatile:   true,
+			args:       []types.T{types.T_datalink},
+			retType:    returnsText,
+			eval:       LoadFileDatalink,
+		},
+	}),
 
 	// function `unzip_file`
-	{
-		functionId: UNZIP_FILE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar},
-				retType:    returnsBlob,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: unzipFile(openUnzipFilePath)}
-				},
-			},
-			{
-				overloadId: 1,
-				volatile:   true,
-				args:       []types.T{types.T_char},
-				retType:    returnsBlob,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: unzipFile(openUnzipFilePath)}
-				},
-			},
-			{
-				overloadId: 2,
-				volatile:   true,
-				args:       []types.T{types.T_datalink},
-				retType:    returnsBlob,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: unzipFile(openUnzipFileDatalink)}
-				},
+	strictBuiltin(UNZIP_FILE, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar},
+			retType:    returnsBlob,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: unzipFile(openUnzipFilePath)}
 			},
 		},
-	},
+		{
+			overloadId: 1,
+			volatile:   true,
+			args:       []types.T{types.T_char},
+			retType:    returnsBlob,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: unzipFile(openUnzipFilePath)}
+			},
+		},
+		{
+			overloadId: 2,
+			volatile:   true,
+			args:       []types.T{types.T_datalink},
+			retType:    returnsBlob,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: unzipFile(openUnzipFileDatalink)}
+			},
+		},
+	}),
 
 	{
 		functionId: CHECK_ASYNC_DATALINK_SOURCE,
@@ -10312,69 +7433,55 @@ var supportedOthersBuiltIns = []FuncNew{
 	// Like load_file but returns the datalink's EXTRACTED plain text (PDF/DOCX
 	// parsed via GetPlainText), not the raw bytes — so it yields the same text the
 	// fulltext index build indexes. Used by fulltext2 CDC datalink resolution.
-	{
-		functionId: LOAD_TEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_varchar},
-				retType:    returnsText,
-				eval:       LoadText,
-			},
-			{
-				overloadId: 1,
-				volatile:   true,
-				args:       []types.T{types.T_char},
-				retType:    returnsText,
-				eval:       LoadText,
-			},
-			{
-				overloadId: 2,
-				volatile:   true,
-				args:       []types.T{types.T_datalink},
-				retType:    returnsText,
-				eval:       LoadText,
-			},
+	strictBuiltin(LOAD_TEXT, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_varchar},
+			retType:    returnsText,
+			eval:       LoadText,
 		},
-	},
+		{
+			overloadId: 1,
+			volatile:   true,
+			args:       []types.T{types.T_char},
+			retType:    returnsText,
+			eval:       LoadText,
+		},
+		{
+			overloadId: 2,
+			volatile:   true,
+			args:       []types.T{types.T_datalink},
+			retType:    returnsText,
+			eval:       LoadText,
+		},
+	}),
 
 	// function `save_file`
 	// confused function.
-	{
-		functionId: SAVE_FILE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				args:       []types.T{types.T_datalink, types.T_varchar},
-				retType:    returnsInt64,
-				eval:       WriteFileDatalink,
-			},
-			{
-				overloadId: 1,
-				volatile:   true,
-				args:       []types.T{types.T_datalink, types.T_char},
-				retType:    returnsInt64,
-				eval:       WriteFileDatalink,
-			},
-			{
-				overloadId: 2,
-				volatile:   true,
-				args:       []types.T{types.T_datalink, types.T_text},
-				retType:    returnsInt64,
-				eval:       WriteFileDatalink,
-			},
+	strictBuiltin(SAVE_FILE, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_datalink, types.T_varchar},
+			retType:    returnsInt64,
+			eval:       WriteFileDatalink,
 		},
-	},
+		{
+			overloadId: 1,
+			volatile:   true,
+			args:       []types.T{types.T_datalink, types.T_char},
+			retType:    returnsInt64,
+			eval:       WriteFileDatalink,
+		},
+		{
+			overloadId: 2,
+			volatile:   true,
+			args:       []types.T{types.T_datalink, types.T_text},
+			retType:    returnsInt64,
+			eval:       WriteFileDatalink,
+		},
+	}),
 
 	// function `mo_memory_usage`
 	{
@@ -10447,519 +7554,362 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `mo_show_visible_bin`
-	{
-		functionId: MO_SHOW_VISIBLE_BIN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_uint8},
-				retType:         returnsVarchar,
-				eval:            builtInMoShowVisibleBin,
-			},
+	strictBuiltin(MO_SHOW_VISIBLE_BIN, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_uint8},
+			retType:         returnsVarchar,
+			eval:            builtInMoShowVisibleBin,
 		},
-	},
+	}),
 
 	// function `mo_show_visible_bin_enum`
-	{
-		functionId: MO_SHOW_VISIBLE_BIN_ENUM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsVarchar,
-				eval:            builtInMoShowVisibleBinEnum,
-			},
+	strictBuiltin(MO_SHOW_VISIBLE_BIN_ENUM, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsVarchar,
+			eval:            builtInMoShowVisibleBinEnum,
 		},
-	},
+	}),
 
 	// function `mo_show_col_qunique`
-	{
-		functionId: MO_SHOW_COL_UNIQUE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				volatile:        true,
-				executionStable: true,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				retType:         returnsBool,
-				eval:            builtInMoShowColUnique,
-			},
+	strictBuiltin(MO_SHOW_COL_UNIQUE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			retType:         returnsBool,
+			eval:            builtInMoShowColUnique,
 		},
-	},
+	}),
 
-	{
-		functionId: ENUM_GENERAL_CI_KEY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads:  []overload{scalarOverload(0, []types.T{types.T_varchar}, returnsVarbinary, enumGeneralCIKey)},
-	},
-	{
-		functionId: ENUM_GENERAL_CI_COMPARE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads:  []overload{scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, enumGeneralCICompare)},
-	},
+	strictBuiltin(ENUM_GENERAL_CI_KEY, fixedTypeMatch, []overload{scalarOverload(0, []types.T{types.T_varchar}, returnsVarbinary, enumGeneralCIKey)}),
+	strictBuiltin(ENUM_GENERAL_CI_COMPARE, fixedTypeMatch, []overload{scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, enumGeneralCICompare)}),
 
 	// function `cast_index_to_value`
-	{
-		functionId: CAST_INDEX_TO_VALUE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_enum},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            CastIndexToValue,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            castTaggedEnumIndexToValue,
-			},
+	strictBuiltin(CAST_INDEX_TO_VALUE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_enum},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            CastIndexToValue,
 		},
-	},
+		{
+			overloadId:      1,
+			args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            castTaggedEnumIndexToValue,
+		},
+	}),
 
 	// function `cast_value_to_index`
-	{
-		functionId: CAST_VALUE_TO_INDEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            CastValueToIndex,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castTaggedEnumValueToIndex,
-			},
-			{
-				overloadId:      2,
-				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castCollatedEnumValueToIndex,
-			},
-			{
-				overloadId: 3,
-				args: []types.T{types.T_varchar, types.T_enum, types.T_int64, types.T_int64,
-					types.T_varchar, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castEnumToEnum,
-			},
-			{
-				overloadId:      4,
-				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            validateEnumOrdinal,
-			},
-		},
-	},
-
-	// A released 4.2 expression can carry this exact overload.
-	{
-		functionId: ENUM_DISPLAY_TO_INDEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{{
+	strictBuiltin(CAST_VALUE_TO_INDEX, fixedTypeMatch, []overload{
+		{
 			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            CastValueToIndex,
+		},
+		{
+			overloadId:      1,
 			args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
 			volatile:        true,
 			executionStable: true,
 			realTimeRelated: true,
 			retType:         returnsEnum,
-			eval:            EnumDisplayToIndex,
-		}},
-	},
+			eval:            castTaggedEnumValueToIndex,
+		},
+		{
+			overloadId:      2,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            castCollatedEnumValueToIndex,
+		},
+		{
+			overloadId: 3,
+			args: []types.T{types.T_varchar, types.T_enum, types.T_int64, types.T_int64,
+				types.T_varchar, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            castEnumToEnum,
+		},
+		{
+			overloadId:      4,
+			args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            validateEnumOrdinal,
+		},
+	}),
+
+	// A released 4.2 expression can carry this exact overload.
+	strictBuiltin(ENUM_DISPLAY_TO_INDEX, fixedTypeMatch, []overload{{
+		overloadId:      0,
+		args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+		volatile:        true,
+		executionStable: true,
+		realTimeRelated: true,
+		retType:         returnsEnum,
+		eval:            EnumDisplayToIndex,
+	}}),
 
 	// function `mo_enum_ignore_fill` (plan-internal, no SQL name)
-	{
-		functionId: MO_ENUM_IGNORE_FILL,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_enum, types.T_enum}, returnsEnum, enumIgnoreFill),
-		},
-	},
+	strictBuiltin(MO_ENUM_IGNORE_FILL, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_enum, types.T_enum}, returnsEnum, enumIgnoreFill),
+	}),
 
 	// function `cast_index_value_to_index`
-	{
-		functionId: CAST_INDEX_VALUE_TO_INDEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_uint16},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            CastIndexValueToIndex,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_varchar, types.T_uint16, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castTaggedEnumIndexValueToIndex,
-			},
-			{
-				overloadId:      2,
-				args:            []types.T{types.T_varchar, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castIntegerToEnum[int64],
-			},
-
-			{
-				overloadId:      3,
-				args:            []types.T{types.T_varchar, types.T_uint64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castIntegerToEnum[uint64],
-			},
-			{
-				overloadId:      4,
-				args:            []types.T{types.T_varchar, types.T_int64, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castTaggedIntegerToEnum[int64],
-			},
-			{
-				overloadId:      5,
-				args:            []types.T{types.T_varchar, types.T_uint64, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsEnum,
-				eval:            castTaggedIntegerToEnum[uint64],
-			},
+	strictBuiltin(CAST_INDEX_VALUE_TO_INDEX, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_uint16},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            CastIndexValueToIndex,
 		},
-	},
+		{
+			overloadId:      1,
+			args:            []types.T{types.T_varchar, types.T_uint16, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            castTaggedEnumIndexValueToIndex,
+		},
+		{
+			overloadId:      2,
+			args:            []types.T{types.T_varchar, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            castIntegerToEnum[int64],
+		},
+
+		{
+			overloadId:      3,
+			args:            []types.T{types.T_varchar, types.T_uint64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            castIntegerToEnum[uint64],
+		},
+		{
+			overloadId:      4,
+			args:            []types.T{types.T_varchar, types.T_int64, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            castTaggedIntegerToEnum[int64],
+		},
+		{
+			overloadId:      5,
+			args:            []types.T{types.T_varchar, types.T_uint64, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsEnum,
+			eval:            castTaggedIntegerToEnum[uint64],
+		},
+	}),
 
 	// function `cast_index_to_set_value`
-	{
-		functionId: CAST_INDEX_TO_SET_VALUE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_uint64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            CastSetIndexToValue,
-			},
+	strictBuiltin(CAST_INDEX_TO_SET_VALUE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_uint64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            CastSetIndexToValue,
 		},
-	},
+	}),
 
 	// function `cast_set_value_to_index`
-	{
-		functionId: CAST_SET_VALUE_TO_INDEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsUint64,
-				eval:            CastSetValueToIndex,
-			},
+	strictBuiltin(CAST_SET_VALUE_TO_INDEX, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsUint64,
+			eval:            CastSetValueToIndex,
 		},
-	},
+	}),
 
 	// function `cast_set_index_value_to_index`
-	{
-		functionId: CAST_SET_INDEX_VALUE_TO_INDEX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_uint64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsUint64,
-				eval:            CastSetIndexValueToIndex,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_varchar, types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsUint64,
-				eval:            castIntegerToSet[int64],
-			},
+	strictBuiltin(CAST_SET_INDEX_VALUE_TO_INDEX, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_uint64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsUint64,
+			eval:            CastSetIndexValueToIndex,
 		},
-	},
+		{
+			overloadId:      1,
+			args:            []types.T{types.T_varchar, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsUint64,
+			eval:            castIntegerToSet[int64],
+		},
+	}),
 
 	// function `cast_geometry_to_subtype`
-	{
-		functionId: CAST_GEOMETRY_TO_SUBTYPE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_geometry},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsGeometry,
-				eval:            CastGeometryToSubtype,
-			},
-			{
-				// GEOMETRY32 source (e.g. inserting st_point32(...) into a
-				// point32 subtype column). The eval re-encodes float32 WKB via the
-				// "32:" prefix the binder adds to the subtype metadata.
-				overloadId:      1,
-				args:            []types.T{types.T_varchar, types.T_geometry32},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_geometry32.ToType()
-				},
-				eval: CastGeometryToSubtype,
-			},
+	strictBuiltin(CAST_GEOMETRY_TO_SUBTYPE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_geometry},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsGeometry,
+			eval:            CastGeometryToSubtype,
 		},
-	},
+		{
+			// GEOMETRY32 source (e.g. inserting st_point32(...) into a
+			// point32 subtype column). The eval re-encodes float32 WKB via the
+			// "32:" prefix the binder adds to the subtype metadata.
+			overloadId:      1,
+			args:            []types.T{types.T_varchar, types.T_geometry32},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_geometry32.ToType()
+			},
+			eval: CastGeometryToSubtype,
+		},
+	}),
 
 	// function `cast_json_to_array`
-	{
-		functionId: CAST_JSON_TO_ARRAY,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_json},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsJSON,
-				eval:            CastJsonToArray,
-			},
+	strictBuiltin(CAST_JSON_TO_ARRAY, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_json},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsJSON,
+			eval:            CastJsonToArray,
 		},
-	},
+	}),
 
 	// function `cast_nano_to_timestamp`
-	{
-		functionId: CAST_NANO_TO_TIMESTAMP,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_int64},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            CastNanoToTimestamp,
-			},
+	strictBuiltin(CAST_NANO_TO_TIMESTAMP, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            CastNanoToTimestamp,
 		},
-	},
+	}),
 
 	// function `cast_range_value_unit`
-	{
-		functionId: CAST_RANGE_VALUE_UNIT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint8, types.T_varchar}, returnsInt64, CastRangeValueUnit),
-		},
-	},
+	strictBuiltin(CAST_RANGE_VALUE_UNIT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint8, types.T_varchar}, returnsInt64, CastRangeValueUnit),
+	}),
 
 	// function `mo_table_rows`
-	{
-		functionId: MO_TABLE_ROWS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            MoTableRows,
-			},
+	strictBuiltin(MO_TABLE_ROWS, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            MoTableRows,
 		},
-	},
+	}),
 
 	// function `mo_table_size`
-	{
-		functionId: MO_TABLE_SIZE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            MoTableSize,
-			},
+	strictBuiltin(MO_TABLE_SIZE, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            MoTableSize,
 		},
-	},
+	}),
 
 	// function `mo_table_col_max`
-	{
-		functionId: MO_TABLE_COL_MAX,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            MoTableColMax,
-			},
+	strictBuiltin(MO_TABLE_COL_MAX, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            MoTableColMax,
 		},
-	},
+	}),
 
 	// function `mo_table_col_min`
-	{
-		functionId: MO_TABLE_COL_MIN,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				volatile:        true,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            MoTableColMin,
-			},
+	strictBuiltin(MO_TABLE_COL_MIN, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			volatile:        true,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            MoTableColMin,
 		},
-	},
+	}),
 
 	// function `roles_graphml`
-	{
-		functionId: ROLES_GRAPHML,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsVarchar, RolesGraphml),
-		},
-	},
+	strictBuiltin(ROLES_GRAPHML, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{}, returnsVarchar, RolesGraphml),
+	}),
 
 	// function `row_count`
-	{
-		functionId: ROW_COUNT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				volatile:        true,
-				executionStable: true,
-				realTimeRelated: true,
-				retType:         returnsInt64,
-				eval:            RowCount,
-			},
+	strictBuiltin(ROW_COUNT, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         returnsInt64,
+			eval:            RowCount,
 		},
-	},
+	}),
 
 	// sequence related functions
 	// function `nextval`
@@ -11080,23 +8030,16 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `user`, `system_user`, "current_user", "session_user"
-	{
-		functionId: USER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsVarchar,
-				eval:            User,
-			},
+	strictBuiltin(USER, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsVarchar,
+			eval:            User,
 		},
-	},
+	}),
 
 	// esql_tvf / sql_tvf connection management. Volatile so the connect side
 	// effect runs and is never constant-folded.
@@ -11161,187 +8104,132 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 	// function `uuid_short`
-	{
-		functionId: UUID_SHORT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{{
+	strictBuiltin(UUID_SHORT, fixedTypeMatch, []overload{{
+		overloadId: 0,
+		volatile:   true,
+		retType:    returnsUint64,
+		eval:       builtInUUIDShort,
+	}}),
+	// function `uuid`
+	strictBuiltin(UUID, fixedTypeMatch, []overload{
+		{
 			overloadId: 0,
 			volatile:   true,
-			retType:    returnsUint64,
-			eval:       builtInUUIDShort,
-		}},
-	},
-	// function `uuid`
-	{
-		functionId: UUID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				retType:    returnsUUID,
-				eval:       builtInUUID,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_datetime},
-				retType:    returnsUUID,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: makeBuiltInUUIDBoundary(7)}
-				},
-			},
-			{
-				overloadId: 2,
-				volatile:   true,
-				args:       []types.T{types.T_int64, types.T_int64},
-				retType:    returnsUUID,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: makeBuiltInUUIDShifted(7)}
-				},
+			retType:    returnsUUID,
+			eval:       builtInUUID,
+		},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_datetime},
+			retType:    returnsUUID,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: makeBuiltInUUIDBoundary(7)}
 			},
 		},
-	},
+		{
+			overloadId: 2,
+			volatile:   true,
+			args:       []types.T{types.T_int64, types.T_int64},
+			retType:    returnsUUID,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: makeBuiltInUUIDShifted(7)}
+			},
+		},
+	}),
 
 	// function `uuid_v1`
-	{
-		functionId: UUID_V1,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				retType:    returnsUUID,
-				eval:       builtInUUIDV1,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_datetime},
-				retType:    returnsUUID,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: makeBuiltInUUIDBoundary(1)}
-				},
-			},
-			{
-				overloadId: 2,
-				volatile:   true,
-				args:       []types.T{types.T_int64, types.T_int64},
-				retType:    returnsUUID,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: makeBuiltInUUIDShifted(1)}
-				},
+	strictBuiltin(UUID_V1, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			retType:    returnsUUID,
+			eval:       builtInUUIDV1,
+		},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_datetime},
+			retType:    returnsUUID,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: makeBuiltInUUIDBoundary(1)}
 			},
 		},
-	},
+		{
+			overloadId: 2,
+			volatile:   true,
+			args:       []types.T{types.T_int64, types.T_int64},
+			retType:    returnsUUID,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: makeBuiltInUUIDShifted(1)}
+			},
+		},
+	}),
 
 	// function `uuid_v4`
-	{
-		functionId: UUID_V4,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				retType:    returnsUUID,
-				eval:       builtInUUIDV4,
-			},
+	strictBuiltin(UUID_V4, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			retType:    returnsUUID,
+			eval:       builtInUUIDV4,
 		},
-	},
+	}),
 
 	// function `uuid_v6`
-	{
-		functionId: UUID_V6,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				volatile:   true,
-				retType:    returnsUUID,
-				eval:       builtInUUIDV6,
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_datetime},
-				retType:    returnsUUID,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: makeBuiltInUUIDBoundary(6)}
-				},
-			},
-			{
-				overloadId: 2,
-				volatile:   true,
-				args:       []types.T{types.T_int64, types.T_int64},
-				retType:    returnsUUID,
-				newOp: func() scalarOp {
-					return scalarOp{Eval: makeBuiltInUUIDShifted(6)}
-				},
+	strictBuiltin(UUID_V6, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			volatile:   true,
+			retType:    returnsUUID,
+			eval:       builtInUUIDV6,
+		},
+		{
+			overloadId: 1,
+			args:       []types.T{types.T_datetime},
+			retType:    returnsUUID,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: makeBuiltInUUIDBoundary(6)}
 			},
 		},
-	},
+		{
+			overloadId: 2,
+			volatile:   true,
+			args:       []types.T{types.T_int64, types.T_int64},
+			retType:    returnsUUID,
+			newOp: func() scalarOp {
+				return scalarOp{Eval: makeBuiltInUUIDShifted(6)}
+			},
+		},
+	}),
 
 	// function `uuid_extract_version`
-	{
-		functionId: UUID_EXTRACT_VERSION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_uuid},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int16.ToType()
-				},
-				eval: builtInUUIDExtractVersion,
+	strictBuiltin(UUID_EXTRACT_VERSION, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_uuid},
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_int16.ToType()
 			},
+			eval: builtInUUIDExtractVersion,
 		},
-	},
+	}),
 
 	// function `uuid_extract_timestamp`
-	{
-		functionId: UUID_EXTRACT_TIMESTAMP,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_uuid},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_timestamp, 6, 6)
-				},
-				eval: builtInUUIDExtractTimestamp,
+	strictBuiltin(UUID_EXTRACT_TIMESTAMP, fixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_uuid},
+			retType: func(parameters []types.Type) types.Type {
+				return types.New(types.T_timestamp, 6, 6)
 			},
+			eval: builtInUUIDExtractTimestamp,
 		},
-	},
+	}),
 
 	// function `is_uuid`
-	{
-		functionId: IS_UUID,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsBool, builtInIsUUID),
-			scalarOverload(1, []types.T{types.T_text}, returnsBool, builtInIsUUID),
-		},
-	},
+	strictBuiltin(IS_UUID, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsBool, builtInIsUUID),
+		scalarOverload(1, []types.T{types.T_text}, returnsBool, builtInIsUUID),
+	}),
 
 	// function `uuid_to_bin`
 	{
@@ -11441,22 +8329,15 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `version`
-	{
-		functionId: VERSION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            nil,
-				realTimeRelated: true,
-				retType:         returnsVarchar,
-				eval:            Version,
-			},
+	strictBuiltin(VERSION, fixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            nil,
+			realTimeRelated: true,
+			retType:         returnsVarchar,
+			eval:            Version,
 		},
-	},
+	}),
 
 	// function `assert`
 	{
@@ -11513,9 +8394,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 			{
 				overloadId: 1,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
+				retType:    returnsBool,
 				eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 					sourceValues := vector.GenerateFunctionStrParameter(parameters[1])
@@ -11619,119 +8498,107 @@ var supportedOthersBuiltIns = []FuncNew{
 	fkIgnoreCheckBuiltin(LOAD_FK_IGNORE_CHECK),
 	fkIgnoreCheckBuiltin(FK_IGNORE_CHECK),
 
-	{
-		functionId: STATEMENT_DIGEST_TEXT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStringConsumerUnaryFixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsText,
-				eval:            StatementDigestText,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_text},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsText,
-				eval:            StatementDigestText,
-			},
-			{
-				overloadId:      2,
-				args:            []types.T{types.T_blob},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsText,
-				eval:            StatementDigestText,
-			},
-			{
-				overloadId:      3,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsText,
-				eval:            StatementDigestTextUndisclosed,
-			},
-			{
-				overloadId:      4,
-				args:            []types.T{types.T_text},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsText,
-				eval:            StatementDigestTextUndisclosed,
-			},
-			{
-				overloadId:      5,
-				args:            []types.T{types.T_blob},
-				volatile:        true,
-				executionStable: true,
-				retType:         returnsText,
-				eval:            StatementDigestTextUndisclosed,
-			},
+	strictBuiltin(STATEMENT_DIGEST_TEXT, jsonStringConsumerUnaryFixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsText,
+			eval:            StatementDigestText,
 		},
-	},
+		{
+			overloadId:      1,
+			args:            []types.T{types.T_text},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsText,
+			eval:            StatementDigestText,
+		},
+		{
+			overloadId:      2,
+			args:            []types.T{types.T_blob},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsText,
+			eval:            StatementDigestText,
+		},
+		{
+			overloadId:      3,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsText,
+			eval:            StatementDigestTextUndisclosed,
+		},
+		{
+			overloadId:      4,
+			args:            []types.T{types.T_text},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsText,
+			eval:            StatementDigestTextUndisclosed,
+		},
+		{
+			overloadId:      5,
+			args:            []types.T{types.T_blob},
+			volatile:        true,
+			executionStable: true,
+			retType:         returnsText,
+			eval:            StatementDigestTextUndisclosed,
+		},
+	}),
 
-	{
-		functionId: STATEMENT_DIGEST,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStringConsumerUnaryFixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				eval:            StatementDigest,
-			},
-			{
-				overloadId:      1,
-				args:            []types.T{types.T_text},
-				volatile:        true,
-				executionStable: true,
-				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				eval:            StatementDigest,
-			},
-			{
-				overloadId:      2,
-				args:            []types.T{types.T_blob},
-				volatile:        true,
-				executionStable: true,
-				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				eval:            StatementDigest,
-			},
-			{
-				overloadId:      3,
-				args:            []types.T{types.T_varchar},
-				volatile:        true,
-				executionStable: true,
-				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				eval:            StatementDigestUndisclosed,
-			},
-			{
-				overloadId:      4,
-				args:            []types.T{types.T_text},
-				volatile:        true,
-				executionStable: true,
-				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				eval:            StatementDigestUndisclosed,
-			},
-			{
-				overloadId:      5,
-				args:            []types.T{types.T_blob},
-				volatile:        true,
-				executionStable: true,
-				retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
-				eval:            StatementDigestUndisclosed,
-			},
+	strictBuiltin(STATEMENT_DIGEST, jsonStringConsumerUnaryFixedTypeMatch, []overload{
+		{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+			eval:            StatementDigest,
 		},
-	},
+		{
+			overloadId:      1,
+			args:            []types.T{types.T_text},
+			volatile:        true,
+			executionStable: true,
+			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+			eval:            StatementDigest,
+		},
+		{
+			overloadId:      2,
+			args:            []types.T{types.T_blob},
+			volatile:        true,
+			executionStable: true,
+			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+			eval:            StatementDigest,
+		},
+		{
+			overloadId:      3,
+			args:            []types.T{types.T_varchar},
+			volatile:        true,
+			executionStable: true,
+			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+			eval:            StatementDigestUndisclosed,
+		},
+		{
+			overloadId:      4,
+			args:            []types.T{types.T_text},
+			volatile:        true,
+			executionStable: true,
+			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+			eval:            StatementDigestUndisclosed,
+		},
+		{
+			overloadId:      5,
+			args:            []types.T{types.T_blob},
+			volatile:        true,
+			executionStable: true,
+			retType:         func([]types.Type) types.Type { return types.New(types.T_varchar, 64, 0) },
+			eval:            StatementDigestUndisclosed,
+		},
+	}),
 
 	{
 		functionId: MO_ASSERT_SNAPSHOT_AFTER,
@@ -11760,9 +8627,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			// one warning for every additional input row.
 			volatile:        true,
 			executionStable: true,
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_bool.ToType()
-			},
+			retType:         returnsBool,
 			eval: func(
 				parameters []*vector.Vector,
 				result vector.FunctionResultWrapper,
@@ -11901,9 +8766,7 @@ var supportedOthersBuiltIns = []FuncNew{
 		Overloads: []overload{
 			{
 				overloadId: 0,
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
+				retType:    returnsBool,
 				eval: func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 					leftRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[0])
 					rightRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[1])
@@ -11961,40 +8824,19 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `BITMAP_BIT_POSITION`
-	{
-		functionId: BITMAP_BIT_POSITION,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsUint64, BitmapBitPosition),
-		},
-	},
+	strictBuiltin(BITMAP_BIT_POSITION, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsUint64, BitmapBitPosition),
+	}),
 
 	// function `BITMAP_BUCKET_NUMBER`
-	{
-		functionId: BITMAP_BUCKET_NUMBER,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_uint64}, returnsUint64, BitmapBucketNumber),
-		},
-	},
+	strictBuiltin(BITMAP_BUCKET_NUMBER, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_uint64}, returnsUint64, BitmapBucketNumber),
+	}),
 
 	// function `BITMAP_COUNT`
-	{
-		functionId: BITMAP_COUNT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varbinary}, returnsUint64, BitmapCount),
-		},
-	},
+	strictBuiltin(BITMAP_COUNT, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varbinary}, returnsUint64, BitmapCount),
+	}),
 
 	// function `HLL_CARDINALITY`
 	{
@@ -12015,23 +8857,16 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `SHA1`
-	{
-		functionId: SHA1,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonStringConsumerUnaryFixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return fixedVarcharReturnType(40)
-				},
-				eval: SHA1Func,
+	strictBuiltin(SHA1, jsonStringConsumerUnaryFixedTypeMatch, []overload{
+		{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType: func(parameters []types.Type) types.Type {
+				return fixedVarcharReturnType(40)
 			},
+			eval: SHA1Func,
 		},
-	},
+	}),
 
 	// function 'grouping'
 	{
@@ -12069,16 +8904,9 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	// function `mo_tuple_expr`
-	{
-		functionId: MO_TUPLE_EXPR,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar}, returnsVarchar, MoTupleExpr),
-		},
-	},
+	strictBuiltin(MO_TUPLE_EXPR, fixedTypeMatch, []overload{
+		scalarOverload(0, []types.T{types.T_varchar}, returnsVarchar, MoTupleExpr),
+	}),
 }
 
 func fullTextEvaluator(result types.T) executeLogicOfOverload {

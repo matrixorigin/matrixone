@@ -1532,6 +1532,18 @@ type CallableOp interface {
 	Strict() bool
 }
 
+// strictBuiltin describes standard calls with strict NULL propagation.
+// Functions with additional flags or binding rules use the full declaration.
+func strictBuiltin(id int, check func([]overload, []types.Type) checkResult, slots []overload) FuncNew {
+	return FuncNew{
+		functionId: id,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    check,
+		Overloads:  slots,
+	}
+}
+
 // scalarOverload declares a stateless slot. Keep its persisted ordinal and
 // argument types explicit, even when adjacent slots share an evaluator.
 func scalarOverload(id int, args []types.T, result func([]types.Type) types.Type, eval executeLogicOfOverload) overload {
