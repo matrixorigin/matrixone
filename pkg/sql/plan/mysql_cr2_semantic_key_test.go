@@ -145,3 +145,76 @@ func TestMySQLRoutineCR2SemanticFloatZeroScaleKey(t *testing.T) {
 		require.Equal(t, "cast(v as decimal(10))", semanticAstKey(exprs[0]))
 	})
 }
+
+func TestMySQLRoutineCR3SemanticKeyFraming(t *testing.T) {
+	ctx := t.Context()
+
+	parseExprsWithMode := func(t *testing.T, sql, mode string) []tree.Expr {
+		t.Helper()
+		stmt, err := parsers.ParseOneWithSQLMode(ctx, dialect.MYSQL, sql, 1, mode)
+		require.NoError(t, err, sql)
+		t.Cleanup(func() { stmt.Free() })
+		clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+		out := make([]tree.Expr, len(clause.Exprs))
+		for i, se := range clause.Exprs {
+			out[i] = se.Expr
+		}
+		return out
+	}
+
+	t.Run("zero_scale_cast_never_collides_with_nul_string_literal", func(t *testing.T) {
+		const wantLiteral = "cast(1 as float(8, 0))\x00cast(1 as float(8))"
+		exprs := parseExprsWithMode(t, `select cast(1 as float(8,0)), 'cast(1 as float(8, 0))\0cast(1 as float(8))', '\022\0cast(1 as float(8, 0))\0cast(1 as float(8))'`, "")
+		kCast := semanticAstKey(exprs[0])
+		kLit := semanticAstKey(exprs[1])
+		kLookalike := semanticAstKey(exprs[2])
+
+		require.NotEqual(t, kCast, kLit)
+		require.NotEqual(t, kCast, kLookalike)
+		require.NotEqual(t, kLit, kLookalike)
+		require.Equal(t, "cast(1 as float(8))", semanticAstDisplayName(kCast))
+		require.Equal(t, wantLiteral, semanticAstDisplayName(kLit))
+		require.Equal(t, "\x0022\x00"+wantLiteral, semanticAstDisplayName(kLookalike))
+	})
+
+	t.Run("aggregate_and_window_keys_isolated_from_nul_literals", func(t *testing.T) {
+		const aggLit = "sum(cast(v as float(8, 0)) * 4)\x00sum(cast(v as float(8)) * 4)"
+		const winLit = "sum(cast(v as float(8, 0)) * 4) over (order by id range unbounded preceding)\x00sum(cast(v as float(8)) * 4) over (order by id range unbounded preceding)"
+		exprs := parseExprsWithMode(t,
+			`select sum(cast(v as float(8,0)) * 4), `+
+				`'sum(cast(v as float(8, 0)) * 4)\0sum(cast(v as float(8)) * 4)', `+
+				`sum(cast(v as float(8,0)) * 4) over (order by id), `+
+				`'sum(cast(v as float(8, 0)) * 4) over (order by id range unbounded preceding)\0sum(cast(v as float(8)) * 4) over (order by id range unbounded preceding)' `+
+				`from t`, "")
+
+		kAgg := semanticAstKey(exprs[0])
+		kAggLit := semanticAstKey(exprs[1])
+		kWin := windowExprAstKey(exprs[2])
+		kWinLit := windowExprAstKey(exprs[3])
+
+		require.NotEqual(t, kAgg, kAggLit)
+		require.NotEqual(t, kWin, kWinLit)
+		require.Equal(t, "sum(cast(v as float(8)) * 4)", semanticAstDisplayName(kAgg))
+		require.Equal(t, aggLit, semanticAstDisplayName(kAggLit))
+		require.Equal(t, "sum(cast(v as float(8)) * 4) over (order by id range unbounded preceding)", semanticAstDisplayName(kWin))
+		require.Equal(t, winLit, semanticAstDisplayName(kWinLit))
+	})
+
+	t.Run("no_backslash_escapes_literal_and_raw_nul", func(t *testing.T) {
+		const mode = "NO_BACKSLASH_ESCAPES"
+		exprsEsc := parseExprsWithMode(t, `select cast(1 as float(8,0)), 'cast(1 as float(8, 0))\0cast(1 as float(8))'`, mode)
+		require.NotEqual(t, semanticAstKey(exprsEsc[0]), semanticAstKey(exprsEsc[1]))
+		require.Equal(t, `cast(1 as float(8, 0))\\0cast(1 as float(8))`, semanticAstDisplayName(semanticAstKey(exprsEsc[1])))
+
+		exprsRaw := parseExprsWithMode(t, "select cast(1 as float(8,0)), 'cast(1 as float(8, 0))\x00cast(1 as float(8))'", mode)
+		require.NotEqual(t, semanticAstKey(exprsRaw[0]), semanticAstKey(exprsRaw[1]))
+		require.Equal(t, "cast(1 as float(8, 0))\x00cast(1 as float(8))", semanticAstDisplayName(semanticAstKey(exprsRaw[1])))
+	})
+
+	t.Run("display_name_handles_plain_empty_and_malformed_keys", func(t *testing.T) {
+		require.Equal(t, "", semanticAstDisplayName(""))
+		require.Equal(t, "cast(v as float(8))", semanticAstDisplayName("cast(v as float(8))"))
+		require.Equal(t, "\x00bad", semanticAstDisplayName("\x00bad"))
+		require.Equal(t, "\x0099\x00short", semanticAstDisplayName("\x0099\x00short"))
+	})
+}

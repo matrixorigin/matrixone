@@ -888,7 +888,8 @@ func (b *baseBinder) correlatedGroupByColPos(astName, table, col string) (int32,
 		return pos, true
 	}
 	if table != "" {
-		if pos, ok := b.ctx.groupByAst[table+"."+col]; ok && int(pos) < len(b.ctx.groups) {
+		qualified := table + "." + col
+		if pos, ok := b.ctx.groupByAst[semanticPairKey(qualified, qualified)]; ok && int(pos) < len(b.ctx.groups) {
 			return pos, true
 		}
 	}

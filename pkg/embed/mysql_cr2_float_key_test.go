@@ -128,3 +128,107 @@ func TestMySQLRoutineCR2FloatZeroScaleKeys(t *testing.T) {
 		})
 	})
 }
+
+func TestMySQLRoutineCR3SemanticKeyNULIsolation(t *testing.T) {
+	querySingleBytesAndType := func(t *testing.T, c *sql.Conn, query string) ([]byte, string) {
+		t.Helper()
+		rows, err := c.QueryContext(t.Context(), query)
+		require.NoError(t, err, query)
+		defer rows.Close()
+		colTypes, err := rows.ColumnTypes()
+		require.NoError(t, err, query)
+		require.Len(t, colTypes, 1, query)
+		require.True(t, rows.Next(), query)
+		var raw sql.RawBytes
+		require.NoError(t, rows.Scan(&raw), query)
+		got := append([]byte(nil), raw...)
+		require.False(t, rows.Next(), query)
+		require.NoError(t, rows.Err(), query)
+		require.False(t, rows.NextResultSet(), query)
+		require.NoError(t, rows.Err(), query)
+		return got, colTypes[0].DatabaseTypeName()
+	}
+
+	withRoutineR2(t, func(a, _ *sql.Conn) {
+		const want42 = "cast(1 as float(8, 0))\x00cast(1 as float(8))"
+		const want46 = "\x0022\x00" + want42
+
+		t.Run("exact_astra_repro_direct_and_procedure", func(t *testing.T) {
+			routineR2Exec(t, a, "set session sql_mode = ''")
+
+			q := `select 'cast(1 as float(8, 0))\0cast(1 as float(8))' as s from (select 1 as id) as t group by cast(1 as float(8,0))`
+			got, dbType := querySingleBytesAndType(t, a, q)
+			require.Equal(t, []byte(want42), got)
+			require.Len(t, got, 42)
+			require.NotEqual(t, "FLOAT", dbType)
+			require.NotEqual(t, "DOUBLE", dbType)
+
+			// Same SELECT replayed inside a compound stored procedure.
+			routineR2Exec(t, a, "create procedure p_cr3_key() begin "+q+"; end")
+			gotProc, procType := querySingleBytesAndType(t, a, "call p_cr3_key()")
+			require.Equal(t, []byte(want42), gotProc)
+			require.Len(t, gotProc, 42)
+			require.NotEqual(t, "FLOAT", procType)
+			require.NotEqual(t, "DOUBLE", procType)
+
+			// String matching the length-prefixed internal key format also stays distinct.
+			qLookalike := `select '\022\0cast(1 as float(8, 0))\0cast(1 as float(8))' as s from (select 1 as id) as t group by cast(1 as float(8,0))`
+			gotLookalike, lookType := querySingleBytesAndType(t, a, qLookalike)
+			require.Equal(t, []byte(want46), gotLookalike)
+			require.Len(t, gotLookalike, 46)
+			require.NotEqual(t, "FLOAT", lookType)
+
+			// Controls: omitted-scale FLOAT(8) and NUL-free literal.
+			gotCtrl1, _ := querySingleBytesAndType(t, a, `select 'cast(1 as float(8, 0))\0cast(1 as float(8))' as s from (select 1 as id) as t group by cast(1 as float(8))`)
+			require.Equal(t, []byte(want42), gotCtrl1)
+			gotCtrl2, _ := querySingleBytesAndType(t, a, `select 'cast(1 as float(8, 0))cast(1 as float(8))' as s from (select 1 as id) as t group by cast(1 as float(8,0))`)
+			require.Equal(t, []byte("cast(1 as float(8, 0))cast(1 as float(8))"), gotCtrl2)
+		})
+
+		t.Run("no_backslash_escapes_mode", func(t *testing.T) {
+			routineR2Exec(t, a, "set session sql_mode = 'NO_BACKSLASH_ESCAPES'")
+			defer routineR2Exec(t, a, "set session sql_mode = ''")
+
+			// With NO_BACKSLASH_ESCAPES, \0 is two literal bytes (43 bytes total).
+			gotEsc, escType := querySingleBytesAndType(t, a, `select 'cast(1 as float(8, 0))\0cast(1 as float(8))' as s from (select 1 as id) as t group by cast(1 as float(8,0))`)
+			require.Equal(t, []byte(`cast(1 as float(8, 0))\0cast(1 as float(8))`), gotEsc)
+			require.Len(t, gotEsc, 43)
+			require.NotEqual(t, "FLOAT", escType)
+
+			// Embedded raw NUL byte under NO_BACKSLASH_ESCAPES still stays isolated from GROUP BY key.
+			gotRaw, rawType := querySingleBytesAndType(t, a, "select 'cast(1 as float(8, 0))\x00cast(1 as float(8))' as s from (select 1 as id) as t group by cast(1 as float(8,0))")
+			require.Equal(t, []byte(want42), gotRaw)
+			require.Len(t, gotRaw, 42)
+			require.NotEqual(t, "FLOAT", rawType)
+		})
+
+		t.Run("having_order_by_window_and_aggregate_nul_separation", func(t *testing.T) {
+			routineR2Exec(t, a, "set session sql_mode = ''")
+			routineR2Exec(t, a, "create table t_cr3(id int, v decimal(10,2))")
+			routineR2Exec(t, a, "insert into t_cr3 values (1, 1.75)")
+
+			const wantAgg = "sum(cast(t_cr3.v as float(8, 0)) * 4)\x00sum(cast(t_cr3.v as float(8)) * 4)"
+			const wantWin = "sum(cast(t_cr3.v as float(8, 0)) * 4) over (order by t_cr3.id range unbounded preceding)\x00sum(cast(t_cr3.v as float(8)) * 4) over (order by t_cr3.id range unbounded preceding)"
+			const wantGrp = "cast(t_cr3.v as float(8, 0))\x00cast(t_cr3.v as float(8))"
+
+			routineR2Row(t, a,
+				`select sum(cast(v as float(8,0)) * 4) as z, 'sum(cast(t_cr3.v as float(8, 0)) * 4)\0sum(cast(t_cr3.v as float(8)) * 4)' as s `+
+					`from t_cr3 having sum(cast(v as float(8,0)) * 4) = 8 and 'sum(cast(t_cr3.v as float(8, 0)) * 4)\0sum(cast(t_cr3.v as float(8)) * 4)' != '8'`,
+				"8", wantAgg,
+			)
+
+			routineR2Row(t, a,
+				`select sum(cast(v as float(8,0)) * 4) over (order by id) as w, `+
+					`'sum(cast(t_cr3.v as float(8, 0)) * 4) over (order by t_cr3.id range unbounded preceding)\0sum(cast(t_cr3.v as float(8)) * 4) over (order by t_cr3.id range unbounded preceding)' as s `+
+					`from t_cr3`,
+				"8", wantWin,
+			)
+
+			routineR2Row(t, a,
+				`select cast(v as float(8,0)) * 4 as z, 'cast(t_cr3.v as float(8, 0))\0cast(t_cr3.v as float(8))' as s `+
+					`from t_cr3 group by cast(v as float(8,0)) order by cast(v as float(8,0)), length('cast(t_cr3.v as float(8, 0))\0cast(t_cr3.v as float(8))')`,
+				"8", wantGrp,
+			)
+		})
+	})
+}

@@ -20,6 +20,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -133,15 +134,26 @@ func semanticAstKey(astExpr tree.Expr) string {
 func semanticNodeKey(node tree.NodeFormatter) string {
 	display := tree.String(node, dialect.MYSQL)
 	identity := tree.StringWithOpts(node, dialect.MYSQL, tree.WithParamExprOffset(), tree.WithExplicitFloatZeroScale())
-	if identity == display {
+	return semanticPairKey(identity, display)
+}
+
+func semanticPairKey(identity, display string) string {
+	if identity == display && strings.IndexByte(display, 0) < 0 {
 		return display
 	}
-	return identity + "\x00" + display
+	return "\x00" + strconv.Itoa(len(identity)) + "\x00" + identity + "\x00" + display
 }
 
 func semanticAstDisplayName(key string) string {
-	if separator := strings.LastIndexByte(key, 0); separator >= 0 {
-		return key[separator+1:]
+	if !strings.HasPrefix(key, "\x00") {
+		return key
+	}
+	rest := key[1:]
+	sep := strings.IndexByte(rest, 0)
+	if sep > 0 {
+		if n, err := strconv.Atoi(rest[:sep]); err == nil && n >= 0 && sep+1+n < len(rest) && rest[sep+1+n] == 0 {
+			return rest[sep+1+n+1:]
+		}
 	}
 	return key
 }
