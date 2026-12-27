@@ -17,7 +17,6 @@
 package runtime
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -206,7 +205,7 @@ func validateConnectivity(m int64) error {
 		return moerr.NewInternalErrorNoCtx("invalid M. hnsw.M must be > 0")
 	}
 	if m == 1 {
-		return errors.New("Connectivity must be at least 2, otherwise the index degenerates into ropes")
+		return moerr.NewInvalidHNSWConnectivityNoCtx()
 	}
 	return nil
 }

@@ -144,7 +144,15 @@ func TestHnswParamsFromTree_NegativeM(t *testing.T) {
 
 func TestHnswConnectivityCreate(t *testing.T) {
 	_, err := CatalogHooks{}.ParamsFromTree(&tree.Index{IndexOption: &tree.IndexOption{AlgoParamM: 1}})
-	require.ErrorContains(t, err, "Connectivity must be at least 2")
+	require.EqualError(t, err, "Connectivity must be at least 2, otherwise the index degenerates into ropes")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidHNSWConnectivity))
+	var diagnostic *moerr.Error
+	require.ErrorAs(t, err, &diagnostic)
+	require.Equal(t, moerr.ER_INTERNAL_ERROR, diagnostic.MySQLCode())
+	require.Equal(t, "HY000", diagnostic.SqlState())
+
+	_, err = ParseConnectivity("1")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidHNSWConnectivity))
 }
 
 func TestHnswParamsFromTree_NegativeEfConstruction(t *testing.T) {
