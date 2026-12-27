@@ -135,14 +135,23 @@ def main():
         ap.error('database must be a simple lowercase identifier')
     if args.pilot and args.pilot.exists():
         ap.error('refusing to overwrite an existing pilot plan')
-    if args.output.exists() or (args.pilot and args.output.resolve() == args.pilot.resolve()):
-        ap.error('output must be a new file distinct from the pilot plan')
+    if args.output.exists():
+        ap.error('output must be a new file')
     try:
+        if args.pilot:
+            output, pilot = args.output.resolve(), args.pilot.resolve()
+            # mkdir must traverse each original parent, even one followed by "..".
+            if (output == pilot
+                    or any(p.resolve() == pilot for p in args.output.parents)
+                    or any(p.resolve() == output for p in args.pilot.parents)):
+                ap.error('output and pilot plan must be distinct files and neither can contain the other')
         plan = load_plan(args.plan) if args.plan else {}
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        if args.pilot:
+            args.pilot.parent.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
         ap.error(str(exc))
     report = {'protocol': {'warmups': WARMUPS, 'samples': SAMPLES, 'timeout_s': TIMEOUT, 'shortest_path': args.shortest_path}, 'cohorts': []}
-    args.output.parent.mkdir(parents=True, exist_ok=True)
 
     def save():
         args.output.write_text(json.dumps(report, indent=2, default=str) + '\n')
