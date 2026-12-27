@@ -1,0 +1,215 @@
+drop database if exists window_numeric_frame_bound_domains;
+create database window_numeric_frame_bound_domains;
+use window_numeric_frame_bound_domains;
+create table t(id int primary key, d decimal(6,2), f double, at datetime(6));
+insert into t values
+(1,1.00,1.0,'2026-01-01 00:00:00'),
+(2,2.00,2.0,'2026-01-01 00:00:01'),
+(3,3.00,3.0,'2026-01-01 00:00:02'),
+(4,4.00,4.0,'2026-01-01 00:00:03'),
+(5,5.00,5.0,'2026-01-01 00:00:04');
+select id,sum(id) over(order by id rows 3.14 preceding) from t order by id;
+SQL parser error: Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type
+select id,sum(id) over(order by id rows between current row and 3.4 following) from t order by id;
+SQL parser error: Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type
+select id,sum(id) over(order by id rows null preceding) from t order by id;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 44 near " null preceding) from t order by id;";
+select id,sum(id) over(order by id rows between current row and null following) from t order by id;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 68 near " null following) from t order by id;";
+select id,sum(id) over(order by id rows 0 preceding) from t order by id;
+➤ id[4,32,0]  ¦  sum(id) over (order by id rows 0 preceding)[3,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+5  ¦  5
+select id,sum(id) over(order by id rows 2 preceding) from t order by id;
+➤ id[4,32,0]  ¦  sum(id) over (order by id rows 2 preceding)[3,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  3  𝄀
+3  ¦  6  𝄀
+4  ¦  9  𝄀
+5  ¦  12
+prepare rows_start from 'select id,sum(id) over(order by id rows ? preceding) from t order by id';
+set @x=2.3;
+execute rows_start using @x;
+invalid input: window frame bound must be a non-negative integer
+set @x=null;
+execute rows_start using @x;
+invalid input: window frame bound cannot be NULL
+set @x=-1;
+execute rows_start using @x;
+invalid input: window frame bound must be a non-negative integer
+set @x=0;
+execute rows_start using @x;
+➤ id[4,32,0]  ¦  sum(t.id) over (order by t.id rows ? preceding)[3,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+5  ¦  5
+set @x=2;
+execute rows_start using @x;
+➤ id[4,32,0]  ¦  sum(t.id) over (order by t.id rows ? preceding)[3,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  3  𝄀
+3  ¦  6  𝄀
+4  ¦  9  𝄀
+5  ¦  12
+set @x=2.3;
+execute rows_start using @x;
+invalid input: window frame bound must be a non-negative integer
+set @x=2;
+execute rows_start using @x;
+➤ id[4,32,0]  ¦  sum(t.id) over (order by t.id rows ? preceding)[3,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  3  𝄀
+3  ¦  6  𝄀
+4  ¦  9  𝄀
+5  ¦  12
+deallocate prepare rows_start;
+prepare rows_end from 'select id,sum(id) over(order by id rows between current row and ? following) from t order by id';
+set @x=3.4;
+execute rows_end using @x;
+invalid input: window frame bound must be a non-negative integer
+set @x=null;
+execute rows_end using @x;
+invalid input: window frame bound cannot be NULL
+set @x=-1;
+execute rows_end using @x;
+invalid input: window frame bound must be a non-negative integer
+set @x=2;
+execute rows_end using @x;
+➤ id[4,32,0]  ¦  sum(t.id) over (order by t.id rows between current row and ? following)[3,32,0]  𝄀
+1  ¦  6  𝄀
+2  ¦  9  𝄀
+3  ¦  12  𝄀
+4  ¦  9  𝄀
+5  ¦  5
+set @x=3.4;
+execute rows_end using @x;
+invalid input: window frame bound must be a non-negative integer
+set @x=2;
+execute rows_end using @x;
+➤ id[4,32,0]  ¦  sum(t.id) over (order by t.id rows between current row and ? following)[3,32,0]  𝄀
+1  ¦  6  𝄀
+2  ¦  9  𝄀
+3  ¦  12  𝄀
+4  ¦  9  𝄀
+5  ¦  5
+deallocate prepare rows_end;
+prepare range_int from 'select id,count(*) over(order by id range ? preceding) from t order by id';
+set @x=-0.1;
+execute range_int using @x;
+invalid input: window RANGE frame bound must be a finite non-negative numeric value
+set @x=-0.49;
+execute range_int using @x;
+invalid input: window RANGE frame bound must be a finite non-negative numeric value
+set @x=null;
+execute range_int using @x;
+invalid input: window frame bound cannot be NULL
+set @x=0;
+execute range_int using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.id range ? preceding)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  1  𝄀
+5  ¦  1
+set @x=1;
+execute range_int using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.id range ? preceding)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  2  𝄀
+4  ¦  2  𝄀
+5  ¦  2
+set @x=-0.1;
+execute range_int using @x;
+invalid input: window RANGE frame bound must be a finite non-negative numeric value
+set @x=1;
+execute range_int using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.id range ? preceding)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  2  𝄀
+4  ¦  2  𝄀
+5  ¦  2
+deallocate prepare range_int;
+prepare range_decimal from 'select id,count(*) over(order by d range ? preceding) from t order by id';
+set @x=0.5;
+execute range_decimal using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.d range ? preceding)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  1  𝄀
+5  ¦  1
+set @x=-0.1;
+execute range_decimal using @x;
+invalid input: window RANGE frame bound must be a finite non-negative numeric value
+set @x=1;
+execute range_decimal using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.d range ? preceding)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  2  𝄀
+4  ¦  2  𝄀
+5  ¦  2
+deallocate prepare range_decimal;
+prepare range_double from 'select id,count(*) over(order by f range ? preceding) from t order by id';
+set @x=0.5;
+execute range_double using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.f range ? preceding)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  1  𝄀
+5  ¦  1
+set @x=-0.1;
+execute range_double using @x;
+invalid input: window RANGE frame bound must be a finite non-negative numeric value
+set @x=1;
+execute range_double using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.f range ? preceding)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  2  𝄀
+4  ¦  2  𝄀
+5  ¦  2
+deallocate prepare range_double;
+prepare range_interval from 'select id,count(*) over(order by at range between interval ? second preceding and current row) from t order by id';
+set @x=1.5;
+execute range_interval using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.at range between INTERVAL ? second preceding and current row)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  2  𝄀
+4  ¦  2  𝄀
+5  ¦  2
+set @x=-1;
+execute range_interval using @x;
+SQL parser error: Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type
+set @x=null;
+execute range_interval using @x;
+SQL parser error: Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type
+set @x=1.5;
+execute range_interval using @x;
+➤ id[4,32,0]  ¦  count(*) over (order by t.at range between INTERVAL ? second preceding and current row)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  2  𝄀
+4  ¦  2  𝄀
+5  ¦  2
+deallocate prepare range_interval;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4  𝄀
+5
+select 1;
+➤ 1[-5,64,0]  𝄀
+1
+drop database window_numeric_frame_bound_domains;

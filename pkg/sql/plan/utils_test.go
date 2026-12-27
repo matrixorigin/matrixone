@@ -609,6 +609,91 @@ func TestIsPositivePreparedInteger(t *testing.T) {
 	}
 }
 
+func TestValidatePreparedWindowParamsOriginalDomains(t *testing.T) {
+	build := func(t *testing.T, sql string) *plan.Plan {
+		t.Helper()
+		prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			"prepare window_param from '"+sql+"'")
+		require.NoError(t, err)
+		queryPlan := prepared.GetDcl().GetPrepare().GetPlan()
+		require.NotNil(t, queryPlan)
+		return queryPlan
+	}
+
+	nthPlan := build(t, "select nth_value(n_nationkey, ?) over (order by n_nationkey) from nation")
+	rangePlan := build(t, "select count(*) over (order by n_nationkey range ? preceding) from nation")
+	decimalRangePlan := build(t, "select count(*) over (order by cast(n_nationkey as decimal(10,2)) range ? preceding) from nation")
+	rowsStartPlan := build(t, "select sum(n_nationkey) over (order by n_nationkey rows ? preceding) from nation")
+	rowsEndPlan := build(t, "select sum(n_nationkey) over (order by n_nationkey rows between current row and ? following) from nation")
+	decimalParam := func(value string) ParamValue {
+		return ParamValue{Value: value, SourceType: decimalParamType(value), HasSourceType: true}
+	}
+
+	tests := []struct {
+		name      string
+		plan      *plan.Plan
+		value     any
+		wantErr   bool
+		wrongArgs bool
+	}{
+		{name: "nth integer", plan: nthPlan, value: int64(2)},
+		{name: "nth dynamic null", plan: nthPlan, value: nil},
+		{name: "nth native string integer", plan: nthPlan, value: ParamValue{Value: "2", IsBinaryProtocol: true}},
+		{name: "nth SQL string integer", plan: nthPlan, value: ParamValue{Value: "2"}, wantErr: true, wrongArgs: true},
+		{name: "nth native decimal", plan: nthPlan, value: ParamValue{Value: "2", IsBinaryProtocol: true, SourceType: decimalParamType("2"), HasSourceType: true}, wantErr: true, wrongArgs: true},
+		{name: "nth native string overflow", plan: nthPlan, value: ParamValue{Value: "9223372036854775808", IsBinaryProtocol: true}, wantErr: true, wrongArgs: true},
+		{name: "nth native string zero", plan: nthPlan, value: ParamValue{Value: "0", IsBinaryProtocol: true}, wantErr: true, wrongArgs: true},
+		{name: "nth native string fraction", plan: nthPlan, value: ParamValue{Value: "2.5", IsBinaryProtocol: true}, wantErr: true, wrongArgs: true},
+		{name: "nth zero", plan: nthPlan, value: int64(0), wantErr: true, wrongArgs: true},
+		{name: "nth negative", plan: nthPlan, value: int64(-1), wantErr: true, wrongArgs: true},
+		{name: "nth fraction", plan: nthPlan, value: float64(2.5), wantErr: true, wrongArgs: true},
+		{name: "range negative decimal near zero", plan: rangePlan, value: decimalParam("-0.1"), wantErr: true},
+		{name: "range negative decimal string near zero", plan: rangePlan, value: decimalParam("-0.49"), wantErr: true},
+		{name: "range negative float near zero", plan: rangePlan, value: float64(-0.49), wantErr: true},
+		{name: "range negative integer", plan: rangePlan, value: int64(-1), wantErr: true},
+		{name: "range null", plan: rangePlan, value: nil, wantErr: true},
+		{name: "range zero", plan: rangePlan, value: int64(0)},
+		{name: "range integer", plan: rangePlan, value: int64(1)},
+		{name: "decimal range fraction", plan: decimalRangePlan, value: decimalParam("0.5")},
+		{name: "decimal range zero", plan: decimalRangePlan, value: decimalParam("0.0")},
+		{name: "decimal range negative", plan: decimalRangePlan, value: decimalParam("-0.1"), wantErr: true},
+		{name: "rows start fraction", plan: rowsStartPlan, value: decimalParam("2.3"), wantErr: true},
+		{name: "rows start float", plan: rowsStartPlan, value: float64(2.3), wantErr: true},
+		{name: "rows start null", plan: rowsStartPlan, value: nil, wantErr: true},
+		{name: "rows start negative", plan: rowsStartPlan, value: int64(-1), wantErr: true},
+		{name: "rows start zero", plan: rowsStartPlan, value: int64(0)},
+		{name: "rows start integer", plan: rowsStartPlan, value: int64(2)},
+		{name: "rows slash bytes", plan: rowsStartPlan, value: []byte("2/1"), wantErr: true},
+		{name: "rows slash fraction", plan: rowsStartPlan, value: "1/2", wantErr: true},
+		{name: "rows start slash integer", plan: rowsStartPlan, value: "2/1", wantErr: true},
+		{name: "rows start above uint64", plan: rowsStartPlan, value: decimalParam("18446744073709551616"), wantErr: true},
+		{name: "rows start huge integer", plan: rowsStartPlan, value: decimalParam("1" + strings.Repeat("0", 1000)), wantErr: true},
+		{name: "rows start max uint64", plan: rowsStartPlan, value: decimalParam("18446744073709551615")},
+		{name: "rows start decimal exponent", plan: rowsStartPlan, value: decimalParam("2e0")},
+		{name: "rows end fraction", plan: rowsEndPlan, value: decimalParam("3.4"), wantErr: true},
+		{name: "rows end null", plan: rowsEndPlan, value: nil, wantErr: true},
+		{name: "rows end integer", plan: rowsEndPlan, value: int64(2)},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := ValidatePreparedWindowParams(context.Background(), test.plan, []any{test.value})
+			if !test.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			var moErr *moerr.Error
+			require.ErrorAs(t, err, &moErr)
+			if test.wrongArgs {
+				require.Equal(t, moerr.ER_WRONG_ARGUMENTS, moErr.MySQLCode())
+			} else {
+				require.Equal(t, moerr.ErrInvalidInput, moErr.ErrorCode())
+			}
+		})
+	}
+}
+
 func TestPreparedRuntimeTypeFromString(t *testing.T) {
 	largeInteger := strings.Repeat("9", 80)
 	decimal256Integer := strings.Repeat("9", 65)
