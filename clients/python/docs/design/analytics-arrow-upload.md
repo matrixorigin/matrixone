@@ -16,13 +16,30 @@ Implement `upload_arrow` and `upload_dataframe` using native Arrow IPC LOAD, wit
 
 `upload_arrow(table, data, staging_dir, schema=None, create=True, batch_size=65536, max_staging_bytes=..., server_staging_dir=None)` returns the number of rows after an acknowledged successful transaction. `upload_dataframe` delegates to it.
 
-Accept Arrow Table/RecordBatch/RecordBatchReader, Polars `to_arrow()` producers and pandas frames via `Table.from_pandas(..., preserve_index=False)`. Explicit schemas must match a reader schema or be applied with safe casts. Slice incoming batches to the configured batch size. A pandas/Polars source may already occupy its full input size; the API does not promise a global memory quota.
+Accept Arrow tables, batches, readers, Polars `to_arrow()` producers and pandas
+frames. Explicit schemas must match a supplied reader. Preserve the original
+column types when projecting a frame. Slice batches to the configured row
+limit before applying a requested type. A frame may already occupy its full
+input size.
+
+For pandas object columns, preserve temporal resolution and reject inference
+that changes a date or time. If integer or mixed numeric values do not fit
+the inferred representation, infer their precision together using exact
+decimal values. Missing values remain null. Typed columns retain their
+native Arrow conversion path.
 
 ### Types and precision
 
 Support scalar signed/unsigned integers, floats, boolean, string/binary, Decimal128, date/time/timestamp and decoded dictionaries. Reject nested/list/map/struct, Decimal256, unsupported duration input and untyped all-NULL columns.
 
 Use TEXT/BLOB for variable data. Widen Decimal precision below 19 to 19 for the native Decimal128 bridge. Normalize timestamps to microseconds and aware values to UTC using checked Arrow casts; reject sub-microsecond loss. Validate non-nullable fields before writing. Reject invalid/reserved/duplicate identifiers and quote SQL identifiers safely, including percent-bearing names.
+
+Decode dictionary values before checking nullability and conversions.
+Use the same checked casts as query results, then normalize to the wire
+schema. Check actual integer values against the requested decimal precision
+and scale. A floating-point target requires exact representation of numeric
+text, integers and decimals. A failed cast in any batch fails staging before
+target DDL or LOAD.
 
 ### Shared staging and native LOAD
 
@@ -63,6 +80,8 @@ All supported scalar edge cases round-trip, precision loss fails, late failures 
 | U08 | Fail session restoration or unlink after COMMIT; fail unlink during input error | True committed flag after success; preserve original error during failure | `test_session_restore_failure_reports_committed_write`, `test_staging_unlink_failure_preserves_commit_evidence`, `test_cleanup_failure_does_not_mask_original_reader_error` |
 | U09 | Kill server precommit/postcommit/active native LOAD; kill client precommit | Exact recovered count/sum, no partial data; record and reclaim owned orphan files | `run_chaos.py` (`precommit`, `postcommit`, `active_load`, `client_precommit`) |
 | U10 | Two tenant accounts with identical table names; read-only role | Isolation and authorization remain enforced | `test_arrow_tables_are_account_isolated`, `test_read_only_user_cannot_create_or_append` |
+| U11 | Explicit numeric and temporal types, including errors after the first batch | Check values before writing, reclaim the file and leave both new and existing targets untouched | `test_checked_staging_preserves_values_and_batch_bounds`, `test_checked_upload_fails_before_append_and_releases_staging`, `test_checked_upload_rejects_inexact_batch_before_create` |
+| U12 | pandas object columns with dates, timestamps, integers, decimals and nulls | Preserve resolution and representable values across sync and async appends | `test_checked_staging_rejects_lossy_pandas_time_inference`, `test_checked_staging_projects_pandas_before_casting`, `test_checked_upload_dataframe_validates_values_before_append` |
 
 ## Implementation and validation
 
