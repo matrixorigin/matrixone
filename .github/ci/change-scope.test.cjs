@@ -325,6 +325,12 @@ function workflowJobs(filename) {
 
 const entrypointJobs = () => workflowJobs('entrypoint.yaml');
 
+test('PR size labels use the job token so they do not trigger another CI run', () => {
+  const job = entrypointJobs()['matrixone-utils-ci'];
+  assert.match(job, /^    permissions:\n      pull-requests: write$/m);
+  assert.match(job, /^    secrets:\n      TOKEN_ACTION: \$\{\{ secrets\.GITHUB_TOKEN \}\}$/m);
+});
+
 test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs', () => {
   const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
   const condition = dispatcher.match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
