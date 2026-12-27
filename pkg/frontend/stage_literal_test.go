@@ -20,7 +20,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -79,9 +78,8 @@ func TestStageCredentialFormatBoundary(t *testing.T) {
 func TestAlterStageLaterUpdateFailureRollsBack(t *testing.T) {
 	for _, badInput := range []bool{false, true} {
 		t.Run(fmt.Sprint(badInput), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-			ses := newSes(&privilege{}, ctrl)
+
+			ses := newPrivilegeSession(&privilege{})
 			defer ses.Close()
 			ctx := ses.GetTxnHandler().GetTxnCtx()
 			bh, stub := stubBackgroundExec()

@@ -196,7 +196,7 @@ func authenticatePlanWithTablePrivilegesInDatabase(
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	ses := newSes(determinePrivilegeSetOfStatement(stmt), ctrl)
+	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
 	t.Cleanup(ses.Close)
 	ses.SetDatabaseName(databaseName)
 	sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)

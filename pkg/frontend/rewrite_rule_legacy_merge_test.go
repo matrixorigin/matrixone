@@ -19,7 +19,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -31,7 +30,7 @@ import (
 
 func TestRoleRuleMergeAfterAddingRuleToLegacyTarget(t *testing.T) {
 	ctx := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(0))
-	ses := newSes(&privilege{}, gomock.NewController(t))
+	ses := newPrivilegeSession(&privilege{})
 	t.Cleanup(ses.Close)
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
@@ -114,7 +113,7 @@ func TestLoadRuleCacheLegacyTargetComparison(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newSes(&privilege{}, gomock.NewController(t))
+			ses := newPrivilegeSession(&privilege{})
 			t.Cleanup(ses.Close)
 			ses.sesSysVars.Set("lower_case_table_names", tc.mode)
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
@@ -151,7 +150,7 @@ func TestRewritePolicyRejectsInvalidLegacyRulesForOrdinaryStatements(t *testing.
 		{"earlier role", 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newSes(&privilege{}, gomock.NewController(t))
+			ses := newPrivilegeSession(&privilege{})
 			t.Cleanup(ses.Close)
 			ses.sesSysVars.Set("lower_case_table_names", int64(1))
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})

@@ -91,7 +91,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 				}
 			}
 			ctrl := gomock.NewController(t)
-			ses := newSes(determinePrivilegeSetOfStatement(stmt), ctrl)
+			ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
 			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{Tenant: "test_account", User: "reader", DefaultRole: "reader_role", TenantID: 1, UserID: 1, DefaultRoleID: 2})
 			results := makeSql2ExecResult2(1, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -115,7 +115,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 func TestSelectLockPrivilegeCacheAlternatives(t *testing.T) {
 	for _, grant := range []PrivilegeType{PrivilegeTypeSelect, PrivilegeTypeUpdate, PrivilegeTypeDelete, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership} {
 		t.Run(grant.String(), func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(getDefaultAccount())
 			ses.GetPrivilegeCache().add(objectTypeTable, privilegeLevelDatabaseTable, "app", "t", grant)
@@ -149,7 +149,7 @@ func TestSelectLockViewAlternativesAndErrors(t *testing.T) {
 	// Exercise the real view-grant checker; a SELECT grant cannot satisfy the lock
 	// item, and downstream error identities must survive the new alternatives.
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(getDefaultAccount())
 	ctx := defines.AttachAccountId(context.Background(), 1)
@@ -231,7 +231,7 @@ func TestSelectLockViewPrincipalRoles(t *testing.T) {
 		for _, poisonCache := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{false: "/uncached", true: "/foreign cache hit"}[poisonCache], func(t *testing.T) {
 				ctrl := gomock.NewController(t)
-				ses := newTestSession(t, ctrl)
+				ses := newTestSession(t)
 				t.Cleanup(ses.Close)
 				ses.SetTenantInfo(&TenantInfo{Tenant: "subscriber", TenantID: 7, DefaultRoleID: 50})
 				ctx := defines.AttachAccountId(t.Context(), 7)
@@ -382,7 +382,7 @@ func newSelectLockBatchCatalog(t *testing.T, security string, targets int) *sele
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	f := &selectLockBatchCatalog{
-		ctx: defines.AttachAccountId(t.Context(), 7), ses: newSes(nil, ctrl),
+		ctx: defines.AttachAccountId(t.Context(), 7), ses: newPrivilegeSession(nil),
 		bh: mock_frontend.NewMockBackgroundExec(ctrl), query: &plan.Query{},
 		results: map[selectLockCatalogKey]ExecResult{}, counts: map[selectLockCatalogKey]int{}, fail: map[selectLockCatalogKey]error{},
 	}

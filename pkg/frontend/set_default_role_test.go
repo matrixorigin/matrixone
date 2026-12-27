@@ -41,8 +41,7 @@ func TestSetDefaultRolePrivilegeAndSelfAuthorization(t *testing.T) {
 	require.False(t, priv.canExecInPasswordExpired)
 	require.Len(t, priv.entries, 2)
 
-	ctrl := gomock.NewController(t)
-	ses := newSes(priv, ctrl)
+	ses := newPrivilegeSession(priv)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        "acme",
@@ -437,8 +436,8 @@ type setDefaultRoleTestUser struct {
 
 func newSetDefaultRoleTestSession(t *testing.T, tenant, username string, userID uint32) *Session {
 	t.Helper()
-	ctrl := gomock.NewController(t)
-	ses := newSes(determinePrivilegeSetOfStatement(setDefaultRoleTestStatement("writer", username)), ctrl)
+
+	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(setDefaultRoleTestStatement("writer", username)))
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        tenant,

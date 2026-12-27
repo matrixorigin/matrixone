@@ -22,14 +22,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/subscriptionmetadata"
 	"github.com/stretchr/testify/require"
 )
 
 func TestAuthorizationEpochOwnershipAndEnd(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetTenantInfo(&TenantInfo{TenantID: 5, UserID: 7, DefaultRoleID: 9})
 	parent, cancel := context.WithCancel(context.Background())
@@ -48,7 +47,7 @@ func TestAuthorizationEpochOwnershipAndEnd(t *testing.T) {
 	valueEpoch.end()
 	require.ErrorIs(t, context.Cause(valueCtx), context.Canceled)
 	require.ErrorIs(t, context.Cause(childCancelCtx), context.Canceled)
-	other := newTestSession(t, gomock.NewController(t))
+	other := newTestSession(t)
 	defer other.Close()
 	require.Nil(t, authorizationEpochFor(ctx, other))
 	childCtx, child := beginAuthorizationEpoch(ctx, ses, &ExecCtx{})
@@ -70,7 +69,7 @@ func TestAuthorizationEpochOwnershipAndEnd(t *testing.T) {
 }
 
 func TestAuthorizationEpochEndCompletesOnce(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	parent, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
@@ -175,7 +174,7 @@ func (c *authorizationWaitContext) Done() <-chan struct{} {
 func TestAuthorizationEpochWaitersShareAcquisitionAndCancel(t *testing.T) {
 	for _, terminal := range []string{"publish", "end", "caller cancellation"} {
 		t.Run(terminal, func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			defer ses.Close()
 			ctx, e := beginAuthorizationEpoch(t.Context(), ses, &ExecCtx{})
 			defer e.end()
@@ -227,7 +226,7 @@ func TestAuthorizationEpochWaitersShareAcquisitionAndCancel(t *testing.T) {
 }
 
 func TestAuthorizationBatchParsingKeepsEagerErrorsAndRawContinuations(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := context.Background()
 	for _, sql := range []string{"select id from app.t order by id;", "select ';' as x", "select 1 /* ; */;", "/*! select 1; */"} {

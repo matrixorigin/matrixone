@@ -233,8 +233,7 @@ func TestResolveUdfBindsExactPythonRevisionAndNamespace(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previousNewBackgroundExec := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background
@@ -288,17 +287,16 @@ func TestResolveUdfBindsExactPythonRevisionAndNamespace(t *testing.T) {
 	require.Equal(t, body, resolved.Body)
 	require.False(t, resolved.LegacyPower)
 	require.Equal(t, []types.Type{types.T_int64.ToType()}, resolved.ArgsType)
-	require.Contains(t, background.executedSqls, candidateSQL)
-	require.Contains(t, background.executedSqls, pythonRevisionCatalogSQL(nil, 44))
-	require.Contains(t, background.executedSqls, namespaceSQL)
+	require.Contains(t, background.executedSQLs, candidateSQL)
+	require.Contains(t, background.executedSQLs, pythonRevisionCatalogSQL(nil, 44))
+	require.Contains(t, background.executedSQLs, namespaceSQL)
 }
 
 func TestResolveUdfKeepsLegacySQLRoutineReadableWithoutRevisionCatalog(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previousNewBackgroundExec := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background
@@ -321,15 +319,14 @@ func TestResolveUdfKeepsLegacySQLRoutineReadableWithoutRevisionCatalog(t *testin
 	require.Equal(t, "sql", resolved.Language)
 	require.Zero(t, resolved.Revision, "a legacy SQL definition stays on its existing body while the shared revision table is absent")
 	require.Equal(t, []types.Type{types.T_int64.ToType()}, resolved.ArgsType)
-	require.Contains(t, background.executedSqls, "select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = 52;")
+	require.Contains(t, background.executedSQLs, "select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = 52;")
 }
 
 func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previousNewBackgroundExec := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background

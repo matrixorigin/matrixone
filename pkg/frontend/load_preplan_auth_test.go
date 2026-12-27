@@ -28,7 +28,7 @@ import (
 )
 
 func TestLoadTargetTableNameAndPrePlanStatementDiscovery(t *testing.T) {
-	ses := newSes(nil, nil)
+	ses := newPrivilegeSession(nil)
 	ses.SetDatabaseName("session_db")
 
 	qualified := tree.NewTableName("qualified_target", tree.ObjectNamePrefix{
@@ -107,7 +107,7 @@ func TestAuthenticateLoadBeforePlanGuardPaths(t *testing.T) {
 	_, err := authenticateLoadBeforePlan(ctx, nil, load, "")
 	require.NoError(t, err)
 
-	ses := newSes(nil, nil)
+	ses := newPrivilegeSession(nil)
 	_, err = authenticateLoadBeforePlan(ctx, ses, nil, "")
 	require.NoError(t, err)
 
@@ -223,7 +223,7 @@ func TestBindSessionDatabaseForStatementPreservesBindings(t *testing.T) {
 		{"current default", "active_db", "compiler_db", "active_db"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newSes(nil, nil)
+			ses := newPrivilegeSession(nil)
 			ses.SetDatabaseName(tc.sessionDB)
 			compiler := ses.GetTxnCompileCtx()
 			compiler.SetDatabase(tc.compilerDB)
@@ -287,7 +287,7 @@ func withLoadPrivilegeFixture(
 ) {
 	t.Helper()
 	priv := determinePrivilegeSetOfStatement(stmt)
-	ses := newSes(priv, nil)
+	ses := newPrivilegeSession(priv)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        "preplan_test_account",
 		User:          "preplan_test_user",
@@ -327,7 +327,7 @@ func withLoadPrivilegeFixture(
 }
 
 func TestShowIndexIgnoredTableName(t *testing.T) {
-	ses := newSes(nil, nil)
+	ses := newPrivilegeSession(nil)
 	ses.SetDatabaseName("session_db")
 
 	for _, tc := range []struct {
@@ -427,7 +427,7 @@ func TestMCAPLoadRequiresEveryTargetPrivilege(t *testing.T) {
 
 func TestMCAPLoadIncompleteTargetFailsClosed(t *testing.T) {
 	stmt := &tree.Load{MCAPMappings: []tree.MCAPMapping{{Topic: "/a"}}}
-	ses := newSes(nil, nil)
+	ses := newPrivilegeSession(nil)
 	ses.SetDatabaseName("db")
 	ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(context.Background(), ses, stmt, nil)
 	require.NoError(t, err)

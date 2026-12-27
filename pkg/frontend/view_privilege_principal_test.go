@@ -49,7 +49,7 @@ func TestViewPrivilegePrincipal(t *testing.T) {
 		for _, cached := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{false: "/uncached", true: "/cached"}[cached], func(t *testing.T) {
 				ctrl := gomock.NewController(t)
-				ses := newTestSession(t, ctrl)
+				ses := newTestSession(t)
 				t.Cleanup(ses.Close)
 				ses.SetTenantInfo(&TenantInfo{Tenant: "subscriber", TenantID: 7, DefaultRoleID: 50})
 				ses.SetAccountId(7)

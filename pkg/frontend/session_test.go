@@ -267,7 +267,7 @@ func TestTxnHandler_NewTxn(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 		setPu("", pu)
 		catalog2.SetupDefines("")
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.reqCtx = ctx
 		ec.ses = &Session{}
 		txn := InitTxnHandler("", eng, ctx, nil)
@@ -332,7 +332,7 @@ func TestTxnHandler_CommitTxn(t *testing.T) {
 		pu, err := getParameterUnit("test/system_vars_config.toml", eng, txnClient)
 		convey.So(err, convey.ShouldBeNil)
 		setPu("", pu)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.reqCtx = ctx
 		ec.ses = &Session{}
 		catalog2.SetupDefines("")
@@ -394,7 +394,7 @@ func TestTxnHandler_RollbackTxn(t *testing.T) {
 
 		txn := InitTxnHandler("", eng, ctx, nil)
 		setPu("", pu)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.reqCtx = ctx
 		ec.ses = &Session{}
 		catalog2.SetupDefines("")
@@ -453,7 +453,7 @@ func TestSession_TxnBegin(t *testing.T) {
 		defer ctrl.Finish()
 
 		ses := genSession(ctrl)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses = ses
 		err := ses.GetTxnHandler().Create(ec)
 		convey.So(err, convey.ShouldBeNil)
@@ -683,10 +683,8 @@ func TestSession_ResolveTempIndexTable(t *testing.T) {
 }
 
 func TestSession_updateTimeZone(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(nil)
 	ctx := context.Background()
 
 	// Test offset timezones
@@ -1418,29 +1416,22 @@ func TestSession_Migrate(t *testing.T) {
 }
 
 func Test_connectionid(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	s := newSes(nil, ctrl)
+
+	s := newPrivilegeSession(nil)
 	s.SetConnectionID(10)
 	x := s.GetConnectionID()
 	assert.Equal(t, uint32(10), x)
 }
 
 func TestCheckPasswordExpired(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
@@ -1487,20 +1478,14 @@ func TestCheckPasswordExpired(t *testing.T) {
 }
 
 func Test_CheckLockTimeExpired(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
@@ -1520,20 +1505,14 @@ func Test_CheckLockTimeExpired(t *testing.T) {
 }
 
 func Test_OperatorLock(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
@@ -1556,9 +1535,8 @@ func Test_OperatorLock(t *testing.T) {
 }
 
 func TestReserveConnAndClose(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	rm, _ := NewRoutineManager(context.Background(), "")
 	ses.rm = rm

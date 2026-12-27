@@ -20,14 +20,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
 func TestGlobalSysVarsRefreshDoesNotOverwriteConcurrentSet(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newSes(nil, ctrl)
+
+	ses := newPrivilegeSession(nil)
 	accountID := ses.GetTenantInfo().GetTenantID()
 
 	globalVars := &SystemVariables{

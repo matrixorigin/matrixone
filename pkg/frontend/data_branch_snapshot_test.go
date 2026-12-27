@@ -340,8 +340,8 @@ func TestCompactHistoricalAlterLineageWithBHPropagatesDeleteError(t *testing.T) 
 }
 
 func TestDoDropSnapshotRollsBackCompactionFailure(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	bh := newHistoricalLineageBackgroundExec(

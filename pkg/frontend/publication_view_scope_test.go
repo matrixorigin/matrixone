@@ -1314,8 +1314,7 @@ func TestPublicationSystemRelationAvailableRequiresTargetOwnership(t *testing.T)
 // broken view cannot fail queries of healthy tables in the same
 // subscription.
 func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+
 	tenant := &TenantInfo{
 		Tenant:        "acc1",
 		User:          rootName,
@@ -1324,7 +1323,7 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(nil)
 	ses.tenant = tenant
 
 	subscriberCtx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
@@ -1405,7 +1404,7 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 		require.ErrorContains(t, err, "requires system administrator")
 		require.Empty(t, bh.executedSQLs)
 
-		sys := newSes(nil, ctrl)
+		sys := newPrivilegeSession(nil)
 		sys.tenant = &TenantInfo{Tenant: sysAccountName, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID}
 		bh.sql2result["select account_name from mo_catalog.mo_account where account_id = 1"] = newMrsForPublicationColumns(
 			[]string{"account_name"}, [][]interface{}{{"acc1"}})
@@ -1575,7 +1574,7 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		t.Cleanup(ctrl.Finish)
 		tenant := GetBackgroundTenant()
-		ses := newSes(nil, ctrl)
+		ses := newPrivilegeSession(nil)
 		ses.tenant = tenant
 		bh := newBackgroundExecTest()
 		mockPublicationTargetRows(bh, 1)
@@ -1712,8 +1711,7 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 // legacy publications without a persisted database identity keep the
 // publisher.
 func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+
 	tenant := &TenantInfo{
 		Tenant:        "acc1",
 		User:          rootName,
@@ -1722,7 +1720,7 @@ func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(nil)
 	ses.tenant = tenant
 	ctx := defines.AttachAccount(context.Background(), uint32(1), rootID, moAdminRoleID)
 
@@ -2062,8 +2060,7 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 // resolve a same-named publisher database (a decoy) instead of the persisted
 // source, so the error is returned before any resolution runs.
 func TestCheckSubscriptionValidCommonRejectsUnauthorizedForeignSource(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+
 	tenant := &TenantInfo{
 		Tenant:        "acc1",
 		User:          rootName,
@@ -2072,7 +2069,7 @@ func TestCheckSubscriptionValidCommonRejectsUnauthorizedForeignSource(t *testing
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(nil)
 	ses.tenant = tenant
 	ctx := defines.AttachAccount(context.Background(), uint32(1), rootID, moAdminRoleID)
 
@@ -2150,8 +2147,7 @@ func TestCheckSubscriptionValidCommonRejectsUnauthorizedForeignSource(t *testing
 // could have created before the CREATE-time authorization existed, while the
 // sys-published foreign source stays admitted.
 func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+
 	tenant := &TenantInfo{
 		Tenant:        "acc1",
 		User:          rootName,
@@ -2160,7 +2156,7 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(nil)
 	ses.tenant = tenant
 	subscriberCtx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
@@ -2207,8 +2203,7 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 		// The owner is the only account the publication targets, so it is
 		// also the only subscriber that passes membership; its subscription
 		// must resolve through the physical source it already owns.
-		ownerCtrl := gomock.NewController(t)
-		defer ownerCtrl.Finish()
+
 		ownerTenant := &TenantInfo{
 			Tenant:        "acc3",
 			User:          rootName,
@@ -2217,7 +2212,7 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 			UserID:        rootID,
 			DefaultRoleID: moAdminRoleID,
 		}
-		ownerSes := newSes(nil, ownerCtrl)
+		ownerSes := newPrivilegeSession(nil)
 		ownerSes.tenant = ownerTenant
 		ownerCtx := defines.AttachAccount(context.Background(), 3, rootID, moAdminRoleID)
 		bh := newAdmissionBh(t, 3)
@@ -2311,7 +2306,7 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 			UserID:        rootID,
 			DefaultRoleID: accountAdminRoleID,
 		}
-		ses := newSes(nil, ctrl)
+		ses := newPrivilegeSession(nil)
 		ses.tenant = tenant
 		bh := newBackgroundExecTest()
 		mockPublicationTargetRows(bh, 2)

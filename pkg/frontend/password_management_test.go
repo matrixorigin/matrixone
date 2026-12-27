@@ -20,10 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 
-	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -50,20 +48,13 @@ func TestReverseBytes(t *testing.T) {
 
 func Test_GetUserPassword(t *testing.T) {
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
@@ -77,20 +68,14 @@ func Test_GetUserPassword(t *testing.T) {
 }
 
 func Test_CheckPasswordHistoryRule(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
@@ -107,20 +92,14 @@ func Test_CheckPasswordHistoryRule(t *testing.T) {
 }
 
 func Test_CheckPasswordIntervalRule(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
@@ -137,20 +116,14 @@ func Test_CheckPasswordIntervalRule(t *testing.T) {
 }
 
 func Test_PasswordVerification(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
@@ -288,20 +261,14 @@ func TestPasswordTimeIntervalCheck(t *testing.T) {
 }
 
 func Test_checkPasswordReusePolicy(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
 	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)

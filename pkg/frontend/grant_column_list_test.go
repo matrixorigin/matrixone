@@ -18,7 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -49,10 +48,9 @@ func parseOneGrantOrRevoke(t *testing.T, sql string) tree.Statement {
 
 func newSessionForPrivilegeOwner(t *testing.T, stmt tree.Statement) *Session {
 	t.Helper()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+
 	priv := determinePrivilegeSetOfStatement(stmt)
-	ses := newSes(priv, ctrl)
+	ses := newPrivilegeSession(priv)
 	return ses
 }
 
@@ -148,9 +146,6 @@ func Test_doGrantPrivilegePlainPrivilegeListStillGrants(t *testing.T) {
 
 	ses := newSessionForPrivilegeOwner(t, gp)
 	bh := newBackgroundExecTest()
-	bh.sql2result["begin;"] = nil
-	bh.sql2result["commit;"] = nil
-	bh.sql2result["rollback;"] = nil
 	sql, err := getSqlForRoleIdOfRole(ctx, "r1")
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForRoleIdOfRole([][]interface{}{{int64(5)}})

@@ -93,7 +93,7 @@ func (f *testAmbiguousWriteFileService) Write(ctx context.Context, vector filese
 
 func TestLockTableDumpLoadTargetsUsesRequestContext(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
@@ -248,8 +248,8 @@ func TestOpenLocalTableDump(t *testing.T) {
 }
 
 func TestOpenStageTableDump(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.proc.Base.SessionInfo.Account = sysAccountName
 	ses.proc.Base.SessionInfo.Role = moAdminRoleName
 	defer ses.Close()
@@ -272,8 +272,8 @@ func TestOpenStageTableDump(t *testing.T) {
 }
 
 func TestResolveTableName(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	_, _, err := resolveTableName(ses, nil)
@@ -309,8 +309,7 @@ func TestTableDumpPrivileges(t *testing.T) {
 	require.Equal(t, []string{"tpch"}, dumpPriv.writeDatabaseTargets)
 	require.Empty(t, dumpPriv.entries)
 
-	ctrl := gomock.NewController(t)
-	ses := newSes(dumpPriv, ctrl)
+	ses := newPrivilegeSession(dumpPriv)
 	defer ses.Close()
 	allowed, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(context.Background(), ses, dump)
 	require.NoError(t, err)
@@ -342,8 +341,8 @@ func TestTableDumpPrivileges(t *testing.T) {
 }
 
 func TestExecInFrontendRoutesTableDumpAndLoad(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	for _, stmt := range []tree.Statement{&tree.DumpTable{}, &tree.LoadTable{}} {
 		_, err := execInFrontend(ses, &ExecCtx{reqCtx: context.Background(), stmt: stmt})
@@ -353,7 +352,7 @@ func TestExecInFrontendRoutesTableDumpAndLoad(t *testing.T) {
 
 func TestGetTableDumpRelations(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	eng := mock_frontend.NewMockEngine(ctrl)
 	db := mock_frontend.NewMockDatabase(ctrl)
@@ -393,7 +392,7 @@ func TestGetTableDumpRelations(t *testing.T) {
 
 func TestGetTableDumpRelationsRecoversLegacyTinyTextHashes(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	eng := mock_frontend.NewMockEngine(ctrl)
 	db := mock_frontend.NewMockDatabase(ctrl)
@@ -528,7 +527,7 @@ func TestCollectTableDumpAutoIncrementStateRejectsMissingSlot(t *testing.T) {
 func TestValidateAndApplyTableDumpAutoIncrementRestore(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	ses.proc.Base.TxnOperator = txnOp
@@ -577,7 +576,7 @@ func TestValidateAndApplyTableDumpAutoIncrementRestore(t *testing.T) {
 func TestApplyTableDumpAutoIncrementRestoreReportsCleanupOnSetOffsetFailure(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	ses.proc.Base.TxnOperator = txnOp
@@ -661,7 +660,7 @@ func TestValidateTableDumpAutoIncrementRestore(t *testing.T) {
 
 func TestGetTableForDumpErrors(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	_, _, _, err := getTableForDump(context.Background(), ses, nil)
 	require.Error(t, err)
@@ -707,7 +706,7 @@ func TestGetTableForDumpErrors(t *testing.T) {
 
 func TestGetTableDumpRelationsRejectsDuplicateMapping(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	eng := mock_frontend.NewMockEngine(ctrl)
 	db := mock_frontend.NewMockDatabase(ctrl)
@@ -788,7 +787,7 @@ func TestSubmitTableDumpObjectsRejectsInvalidMetadata(t *testing.T) {
 
 func TestHandleLoadTable(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.proc.Base.SessionInfo.Account = sysAccountName
 	ses.proc.Base.SessionInfo.Role = moAdminRoleName
 	defer ses.Close()
@@ -868,7 +867,7 @@ func TestHandleLoadTable(t *testing.T) {
 
 func TestHandleLoadTableRejectsMissingAutoIncrementState(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.proc.Base.SessionInfo.Account = sysAccountName
 	ses.proc.Base.SessionInfo.Role = moAdminRoleName
 	defer ses.Close()
@@ -950,7 +949,7 @@ func TestHandleLoadTableRejectsMissingAutoIncrementState(t *testing.T) {
 
 func TestHandleDumpTable(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.proc.Base.SessionInfo.Account = sysAccountName
 	ses.proc.Base.SessionInfo.Role = moAdminRoleName
 	defer ses.Close()
@@ -1029,7 +1028,7 @@ func TestHandleDumpTable(t *testing.T) {
 func TestDumpLoadLegacyTinyTextUpgrade(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.proc.Base.SessionInfo.Account = sysAccountName
 	ses.proc.Base.SessionInfo.Role = moAdminRoleName
 	defer ses.Close()
@@ -1162,7 +1161,7 @@ func TestHandleDumpTableRejectsUnsupportedSchemas(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.proc.Base.SessionInfo.Account = sysAccountName
 			ses.proc.Base.SessionInfo.Role = moAdminRoleName
 			defer ses.Close()
@@ -1188,7 +1187,7 @@ func TestHandleDumpAndLoadTableRejectsSchemaEvolvedBeforeSideEffects(t *testing.
 	for _, metadataOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dump_metadata_only=%v", metadataOnly), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.proc.Base.SessionInfo.Account = sysAccountName
 			ses.proc.Base.SessionInfo.Role = moAdminRoleName
 			defer ses.Close()
@@ -1216,7 +1215,7 @@ func TestHandleDumpAndLoadTableRejectsSchemaEvolvedBeforeSideEffects(t *testing.
 
 	t.Run("load_into_existing_evolved_table", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.SetDatabaseName("tpch")
 		eng := mock_frontend.NewMockEngine(ctrl)
@@ -1252,7 +1251,7 @@ func TestHandleLoadTableRejectsNonObjectBackedRelations(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.SetDatabaseName("tpch")
 			eng := mock_frontend.NewMockEngine(ctrl)
@@ -1287,7 +1286,7 @@ func TestHandleLoadTableRejectsInvalidFixture(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.SetDatabaseName("tpch")
 			eng := mock_frontend.NewMockEngine(ctrl)
@@ -3365,8 +3364,8 @@ func TestTableDumpRelationSchemaMatches(t *testing.T) {
 
 func TestTableDumpRequiresServerFileAuthority(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "denied")
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.proc.Base.SessionInfo.Account = "tenant"
 	ses.proc.Base.SessionInfo.Role = "accountadmin"
@@ -3454,7 +3453,7 @@ func TestTableDumpRejectsResolvedInternalIndex(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.SetFromRealUser(true)
 			ses.SetTenantInfo(&TenantInfo{Tenant: "tenant", User: "admin", DefaultRole: "accountadmin"})

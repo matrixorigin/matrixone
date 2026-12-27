@@ -18,7 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -97,8 +96,8 @@ func TestBuildPlanWithPrepareModeReusesJSONMergeWarningLifecycle(t *testing.T) {
 
 func TestJSONMergeWarningProductionEntrySurvivesCompileRetry(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
@@ -107,7 +106,7 @@ func TestJSONMergeWarningProductionEntrySurvivesCompileRetry(t *testing.T) {
 	defer stmt.Free()
 
 	input := &UserInput{sql: "select json_merge('[1]', '[2]')"}
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.proc = ses.GetProc()
 	execCtx.input = input
@@ -128,14 +127,14 @@ func TestJSONMergeWarningProductionEntrySurvivesCompileRetry(t *testing.T) {
 
 func TestCTASPrivilegePlanningDoesNotReplayJSONMergeWarning(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
 		"create table warning_t as select json_merge('[1]', '[2]') as doc", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.proc = ses.GetProc()
 	execCtx.stmt = stmt

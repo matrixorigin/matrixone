@@ -48,7 +48,7 @@ func TestShowPublicationsAccountResolution(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newSes(nil, ctrl)
+			ses := newPrivilegeSession(nil)
 			t.Cleanup(ses.Close)
 			ctx := defines.AttachAccount(t.Context(), sysAccountID, rootID, moAdminRoleID)
 			const timestamp = "2026-01-01 00:00:00"

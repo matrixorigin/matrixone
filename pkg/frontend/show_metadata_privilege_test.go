@@ -97,7 +97,7 @@ func setShowMetadataTestProtocol(t *testing.T, version int64) {
 func TestAuthenticateShowTablesLegacyProtocol(t *testing.T) {
 	setShowMetadataTestProtocol(t, defines.MORPCVersion40)
 	ctrl := gomock.NewController(t)
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(nil)
 	t.Cleanup(ses.Close)
 	// No executor methods may be called: object-level fallback is disabled
 	// before acquiring a catalog transaction on the compatibility path.
@@ -146,7 +146,7 @@ func TestAuthenticateShowMetadataFailsClosed(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			ctrl := gomock.NewController(t)
-			ses := newSes(nil, ctrl)
+			ses := newPrivilegeSession(nil)
 			t.Cleanup(ses.Close)
 			localSQL, subSQL := showMetadataVisibilitySQL(stmt, "", currentProtocolVersion(ses.GetProc()))
 			typeSQL := showSubscriptionBaseTableSQL("db", "t")

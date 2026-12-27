@@ -26,7 +26,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
@@ -536,8 +535,6 @@ func TestConcurrentRuleCacheAccess(t *testing.T) {
 }
 
 func TestCaptureRewritePolicyReloadsAfterInFlightInvalidation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] =
@@ -558,7 +555,7 @@ func TestCaptureRewritePolicyReloadsAfterInFlightInvalidation(t *testing.T) {
 	stub := gostub.StubFunc(&NewBackgroundExec, barrier)
 	defer stub.Reset()
 
-	ses := newSes(&privilege{}, ctrl)
+	ses := newPrivilegeSession(&privilege{})
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -640,13 +637,11 @@ func TestRuleCacheDoubleCheckLocking(t *testing.T) {
 }
 
 func TestLoadRuleCacheIncludesSecondaryRoles(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	ses := newSes(&privilege{}, ctrl)
+	ses := newPrivilegeSession(&privilege{})
 	tenant := &TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -698,13 +693,11 @@ func TestLoadRuleCacheIncludesSecondaryRoles(t *testing.T) {
 }
 
 func TestRewritePolicyReturnsParseErrorForConflictingRules(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	ses := newSes(&privilege{}, ctrl)
+	ses := newPrivilegeSession(&privilege{})
 	tenant := &TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -733,10 +726,10 @@ func TestRewritePolicyReturnsParseErrorForConflictingRules(t *testing.T) {
 func TestCaptureRewritePolicyValidatesExistingPreparedHandlesOnReload(t *testing.T) {
 	for _, mandatory := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mandatory=%v", mandatory), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
+
 			bh, bhStub := stubBackgroundExec()
 			defer bhStub.Reset()
-			ses := newSes(&privilege{}, ctrl)
+			ses := newPrivilegeSession(&privilege{})
 			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant: sysAccountName, TenantID: sysAccountID, UserID: 42, DefaultRoleID: 10,
@@ -766,13 +759,11 @@ func TestCaptureRewritePolicyValidatesExistingPreparedHandlesOnReload(t *testing
 }
 
 func TestRewriteSQLPropagatesRuleCacheLoadError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	ses := newSes(&privilege{}, ctrl)
+	ses := newPrivilegeSession(&privilege{})
 	tenant := &TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -797,7 +788,7 @@ func TestRewriteSQLPropagatesRuleCacheLoadError(t *testing.T) {
 }
 
 func TestRewriteSQLStatementInputPreservesSource(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := context.Background()
 	role := &rewritePolicySnapshot{enabled: true, lowerCaseTableNames: 1,
@@ -856,8 +847,8 @@ func TestRewriteSQLMaterializesPolicyPerStatement(t *testing.T) {
 	ctx := context.Background()
 	newSession := func(t *testing.T, roleRule, sessionRule string) *Session {
 		t.Helper()
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		ses.rewriteEnabled.Store(true)
 		if sessionRule != "" {
 			require.NoError(t, ses.SetSessionSysVar(ctx, "remap_rewrites",
@@ -909,7 +900,7 @@ func TestRewriteSQLMaterializesPolicyPerStatement(t *testing.T) {
 		input.genHash()
 		got, err := rewriteSQLStatementInput(ctx, ses, input)
 		require.NoError(t, err)
-		ec := newTestExecCtx(ctx, gomock.NewController(t))
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses, ec.input = ses, got
 		cws, err := GetComputationWrapper(ec, "db", "dump", nil, ses.GetProc(), ses)
 		require.NoError(t, err)
@@ -1068,8 +1059,8 @@ func TestRewriteSQLMaterializesPolicyPerStatement(t *testing.T) {
 
 func TestRewritePolicyKeepsRoleRulesWhenRemapHintIsDisabled(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.rewriteEnabled.Store(false)
 	ses.ruleCache = map[string]string{
 		"db.t": "select * from db.t where role_keep = 1",
@@ -1117,8 +1108,8 @@ func TestRewriteSQLFromMaterializedPolicyHonorsDisabledRemapHint(t *testing.T) {
 
 func TestRewritePolicySnapshotUsesCurrentSQLModeAndFrozenEnablement(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.rewriteEnabled.Store(true)
 	ses.ruleCache = map[string]string{}
 	require.NoError(t, ses.SetSessionSysVar(ctx, "remap_rewrites", `{"remapdb":{"src":"dst"}}`))
@@ -1148,8 +1139,8 @@ func TestRewritePolicySnapshotUsesCurrentSQLModeAndFrozenEnablement(t *testing.T
 
 func TestDisabledRewritePolicySnapshotCapturesGeneration(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.rewriteEnabled.Store(false)
 	ses.ruleCache = map[string]string{}
 	ses.bumpRewritePolicyGeneration()
@@ -1182,8 +1173,8 @@ func TestRewriteSQLFromMaterializedPolicy(t *testing.T) {
 
 func TestRewriteSQLRemapUsesCanonicalInlinePrecedence(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	ses.rewriteEnabled.Store(true)
 	ses.ruleCache = map[string]string{}
@@ -1202,8 +1193,8 @@ func TestRewriteSQLRemapUsesCanonicalInlinePrecedence(t *testing.T) {
 
 func TestRewriteSQLUsesCanonicalKeysAcrossLayers(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	ses.rewriteEnabled.Store(true)
 	ses.ruleCache = map[string]string{
@@ -1255,8 +1246,8 @@ func TestValidateRemapRewritesUsesIdentifierComparisonMode(t *testing.T) {
 
 func TestRewriteSQLValidatesEquivalentLosersBeforeNormalization(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	ses.rewriteEnabled.Store(true)
 	ses.ruleCache = map[string]string{}
@@ -1345,8 +1336,8 @@ func TestSelectedRewriteWinnerValidatedForNonConsumerStatements(t *testing.T) {
 
 func TestDefaultDatabaseUsesCanonicalRemapPolicy(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	tcc := ses.GetTxnCompileCtx()
 	tcc.SetDatabase("SrcUse27190")
@@ -1413,14 +1404,12 @@ func TestValidateRewriteRuleSQL(t *testing.T) {
 }
 
 func TestHandleAlterRoleAddRuleRejectsInvalidRuleSQLBeforeWriting(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ctx := context.Background()
-	ses := newSes(&privilege{}, ctrl)
+	ses := newPrivilegeSession(&privilege{})
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 
 	roleSQL, err := getSqlForRoleIdOfRole(ctx, "role10")
@@ -1725,8 +1714,8 @@ func TestRewriteHintPayloadRoundTripSpecialCharacters(t *testing.T) {
 
 func TestRewriteHintPerStatement(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.rewriteEnabled.Store(true)
 	role := "select * from db.t /* role */ where id = 1"
@@ -1843,14 +1832,12 @@ func TestFormatRewriteHintChains(t *testing.T) {
 }
 
 func TestHandleAlterRoleAddRuleWritesValidRuleAndInvalidatesCache(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(0))
-	ses := newSes(&privilege{}, ctrl)
+	ses := newPrivilegeSession(&privilege{})
 	ses.ruleCache = map[string]string{"db1.t1": "select old_a from db1.t1"}
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 
@@ -1899,8 +1886,6 @@ func TestHandleAlterRoleAddRuleWritesValidRuleAndInvalidatesCache(t *testing.T) 
 func TestHandleAlterRoleRuleCommitFailuresPreserveCache(t *testing.T) {
 	for _, action := range []string{"add", "drop", "insert failure"} {
 		t.Run(action, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
 			bh := newBackgroundExecTest()
 			writeErr := fmt.Errorf("%s rule write failed", action)
@@ -1914,7 +1899,7 @@ func TestHandleAlterRoleRuleCommitFailuresPreserveCache(t *testing.T) {
 			defer bhStub.Reset()
 
 			ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(0))
-			ses := newSes(&privilege{}, ctrl)
+			ses := newPrivilegeSession(&privilege{})
 			originalCache := map[string]string{"db1.t1": "select old_a from db1.t1"}
 			ses.ruleCache = originalCache
 			execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
@@ -1970,7 +1955,7 @@ func TestHandleAlterRoleDropRuleMatchesTargetInSessionCaseMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			ses := newSes(&privilege{}, gomock.NewController(t))
+			ses := newPrivilegeSession(&privilege{})
 			ses.sesSysVars.Set("lower_case_table_names", tc.lower)
 			bh, stub := stubBackgroundExec()
 			defer stub.Reset()
@@ -2002,14 +1987,12 @@ func TestHandleAlterRoleDropRuleMatchesTargetInSessionCaseMode(t *testing.T) {
 }
 
 func TestHandleAlterRoleAddRuleRejectsNonSelectRuleSQLBeforeWriting(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
 	ctx := context.Background()
-	ses := newSes(&privilege{}, ctrl)
+	ses := newPrivilegeSession(&privilege{})
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 
 	roleSQL, err := getSqlForRoleIdOfRole(ctx, "role10")
