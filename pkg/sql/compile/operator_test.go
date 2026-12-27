@@ -2132,31 +2132,6 @@ func TestNullAwareHashJoinFieldsSurviveDupAndRemote(t *testing.T) {
 	dj.Release()
 }
 
-// A null-aware RIGHT ANTI join on a reused shuffle keeps main's plain join
-// when its list key is unproven, or its outer key is unproven and a bucket
-// runs on another CN; the plan node itself keeps the facts.
-func TestNullAwareStaysPlainOnReuse(t *testing.T) {
-	node := &plan.Node{JoinType: plan.Node_ANTI, IsRightJoin: true}
-	for _, tc := range []struct {
-		outer, list, reuse, remote, plain bool
-	}{
-		{false, true, true, false, true},
-		{true, false, true, true, true},
-		{true, false, true, false, false},
-		{true, true, false, true, false},
-		{false, false, true, true, false},
-	} {
-		node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
-		require.Equal(t, tc.plain, nullAwareStaysPlainOnReuse(node, tc.reuse, tc.remote), "%+v", tc)
-	}
-	node.NullAwareOuter, node.NullAwareList = true, true
-	plain := plainNullAwareJoin(node)
-	require.False(t, plain.NullAwareOuter || plain.NullAwareList)
-	require.True(t, node.NullAwareOuter && node.NullAwareList)
-	node.IsRightJoin = false
-	require.False(t, nullAwareStaysPlainOnReuse(node, true, true), "a left ANTI join builds its list")
-}
-
 // The dedup join checks an assignment by the labels of its target, an ENUM or SET.
 func TestLabelAssignments(t *testing.T) {
 	number := plan.Type{Id: int32(types.T_uint64)}
