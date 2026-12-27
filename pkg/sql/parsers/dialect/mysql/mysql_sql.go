@@ -1649,7 +1649,8 @@ func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
 	}
 	normalized := strings.ToLower(name)
 	switch normalized {
-	case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8_bin":
+	case "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8_bin",
+		"utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
 		switch operand := expr.(type) {
 		case *tree.UnresolvedName:
 			operand.ExplicitCollation = normalized
@@ -1665,8 +1666,6 @@ func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
 			group.ExplicitCollation = normalized
 			return group
 		}
-	case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
-		// These collations have a separate path for character literals.
 	default:
 		return operandExpr
 	}

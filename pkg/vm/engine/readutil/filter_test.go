@@ -4230,6 +4230,46 @@ func TestCompileFilterExpr_Between(t *testing.T) {
 	require.Equal(t, function.BETWEEN, basePKFilter.Op)
 }
 
+func TestRangeFiltersRequireColumnSubject(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_varchar)}
+	table := &plan.TableDef{
+		Name2ColIndex: map[string]int32{"k": 0},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"k"}, PkeyColName: "k"},
+		Cols:          []*plan.ColDef{{Name: "k", Primary: true, Typ: typ}},
+	}
+	m := mpool.MustNew(t.Name())
+	col := MakeColExprForTest(0, types.T_varchar, "k")
+	folded := func(typ plan.Type, data []byte) *plan.Expr {
+		return &plan.Expr{Typ: typ, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: data}}}
+	}
+	lo, hi := folded(typ, []byte("a")), folded(typ, []byte("z"))
+	flag := folded(plan.Type{Id: int32(types.T_uint8)}, []byte{0})
+	for _, op := range []string{"between", "prefix_between", "in_range", "prefix_in_range"} {
+		for _, tc := range []struct {
+			args  []*plan.Expr
+			valid bool
+		}{
+			{[]*plan.Expr{col, lo, hi}, true},
+			{[]*plan.Expr{lo, col, hi}, false},
+			{[]*plan.Expr{hi, lo, col}, false},
+			{[]*plan.Expr{col, col, hi}, false},
+			{[]*plan.Expr{col, lo, col}, false},
+		} {
+			args := tc.args
+			if op == "in_range" || op == "prefix_in_range" {
+				args = append(args, flag)
+			}
+			expr := MakeFunctionExprForTest(op, args)
+			pk, err := ConstructBasePKFilter(expr, table, m)
+			require.NoError(t, err)
+			require.Equal(t, tc.valid, pk.Valid, op)
+			_, _, _, block, _, compiled, _ := CompileFilterExpr(expr, table, nil)
+			require.Equal(t, tc.valid, compiled, op)
+			require.Equal(t, tc.valid, block != nil, op)
+		}
+	}
+}
+
 func TestCompileFilterExpr_InRange(t *testing.T) {
 	tableDef := &plan.TableDef{
 		Name:          "test_tbl",
