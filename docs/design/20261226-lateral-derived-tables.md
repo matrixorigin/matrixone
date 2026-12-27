@@ -1,10 +1,10 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 7, 2026-12-27.
+Issues #25376 and #23099. Revision 8, 2026-12-27.
 Status: Approved by gemini_brain (Supervisor) on 2026-12-27 for 4.2-dev PR delivery.
 
 The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464,
-ca4d1010df, c91d50b79d, 12ee42ae75 and 98727e603c. The
+ca4d1010df, c91d50b79d, 12ee42ae75, 98727e603c and 19881fb9b5. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -184,9 +184,17 @@ left join lateral (
   as an identifier without disturbing table-reference or `ON` state.
 * In top-level DML `ON` clauses, distinguish a real `RETURNING` clause from an
   operand identifier via the grammar's operand-expecting predecessor set
-  (`joinOnExpectsOperand`, including `COLLATE binary` vs unary `BINARY`),
-  eliminating lookahead confusion between `LEFT(...)`/`RIGHT(...)` calls in
-  `RETURNING` lists and `LEFT`/`RIGHT JOIN`.
+  (`joinOnExpectsOperand`, including `COLLATE binary` and `::BINARY` typecast
+  suffixes vs unary `BINARY`), eliminating lookahead confusion between
+  `LEFT(...)`/`RIGHT(...)` calls in `RETURNING` lists and `LEFT`/`RIGHT JOIN`.
+
+## Revision 8 decisions
+
+* Exclude `TYPECAST BINARY` (`::BINARY`) alongside `COLLATE BINARY` in
+  `joinOnExpectsOperand` so completed `::BINARY` cast suffixes in DML `ON`
+  clauses transition cleanly into `RETURNING`, and gate `MERGE INTO`
+  `lateralAllowReturning` activation to statement/post-CTE starts so
+  `SELECT merge INTO @v` stays out of DML `RETURNING` mode.
 
 ## Cost and limits
 

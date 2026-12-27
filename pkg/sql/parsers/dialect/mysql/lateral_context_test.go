@@ -82,12 +82,19 @@ func TestLateralContextExpressions(t *testing.T) {
 		"delete p from p join q on p.k = q.k returning right('abc', 1), lateral((select 7))",
 		"delete p from p join q on p.k = returning returning left('abc', 1), lateral((select 7))",
 		"delete p from p join q on p.v = q.v collate binary returning left('abc', 1), lateral((select 7))",
+		"delete p from p join q on p.v = q.v collate binary returning 1, lateral((select 7))",
+		"delete p from p join q on p.v = q.v::binary returning 1, lateral((select 7))",
+		"delete p from p join q on p.v = q.v::binary returning left('abc', 1), lateral((select 7))",
+		"insert into r select p.k from p join q on p.v::binary = q.v::binary returning 1, lateral(values(k))",
+		"insert into r select p.k from p join q on p.v::binary = q.v::binary returning left('abc', 1), lateral(values(k))",
+		"insert into r select p.k from p join q on p.v::binary = q.v::binary returning right('abc', 1), lateral(values(k))",
 		"insert into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"replace into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"update t set k = 1 from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"update t set k = 1 returning 1, lateral((select 7))",
 		"merge into t using s on t.k = s.k when matched then delete returning 1, lateral((select 7))",
 		"merge into t using s on t.k = s.k when matched then delete returning left('abc', 1), lateral((select 7))",
+		"with c as (select 1 as k) merge into t using s on t.k = s.k when matched then delete returning left('abc', 1), lateral((select 7))",
 		"with c as (select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x) delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 	} {
 		t.Run(sql, func(t *testing.T) {
@@ -239,6 +246,7 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 		"select x.z from p join q on q.k = returning left join lateral (select 7 as z) x on true",
 		"select replace(p.s, 'a', 'b'), x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
 		"select insert(p.s, 1, 1, 'b'), x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
+		"select merge into @v from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := ParseOne(t.Context(), sql, 1)
@@ -477,5 +485,29 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 				require.True(t, hasLat, "expected Lateral derived table in %s", sql)
 			})
 		}
+	})
+
+	t.Run("typecast_binary_returning_ast_func", func(t *testing.T) {
+		const delSQL = "delete p from p join q on p.v = q.v::binary returning 1, lateral((select 7))"
+		delStmt, err := ParseOne(t.Context(), delSQL, 1)
+		require.NoError(t, err, delSQL)
+		defer delStmt.Free()
+		del, ok := delStmt.(*tree.Delete)
+		require.True(t, ok)
+		require.Len(t, del.Returning, 2)
+		fn, ok := del.Returning[1].Expr.(*tree.FuncExpr)
+		require.True(t, ok)
+		require.Equal(t, "lateral", fn.FuncName.Compare())
+
+		const insSQL = "insert into r select p.k from p join q on p.v::binary = q.v::binary returning 1, lateral(values(k))"
+		insStmt, err := ParseOne(t.Context(), insSQL, 1)
+		require.NoError(t, err, insSQL)
+		defer insStmt.Free()
+		ins, ok := insStmt.(*tree.Insert)
+		require.True(t, ok)
+		require.Len(t, ins.Returning, 2)
+		insFn, ok := ins.Returning[1].Expr.(*tree.FuncExpr)
+		require.True(t, ok)
+		require.Equal(t, "lateral", insFn.FuncName.Compare())
 	})
 }

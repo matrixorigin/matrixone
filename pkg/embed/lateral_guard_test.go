@@ -74,6 +74,12 @@ func TestLateralGuardMySQL(t *testing.T) {
 		exec("insert into pret_s values(1,'a!!%')")
 		exec("create table qret(k int primary key, s varchar(20))")
 		exec("insert into qret values(1,'a!b')")
+		exec("create table pbin(k int primary key, v varchar(20))")
+		exec("insert into pbin values(1,'a')")
+		exec("create table qbin(k int primary key, v varchar(20))")
+		exec("insert into qbin values(1,'a')")
+		exec("create table rbin(k int primary key)")
+		exec("create table rbin2(k int primary key)")
 		exec("create table returning(k int primary key)")
 		exec("insert into returning values(1)")
 		exec("create function lateral(x int) returns int language sql as '$1'")
@@ -160,6 +166,8 @@ func TestLateralGuardMySQL(t *testing.T) {
 			{"on_between_returning_arith_join_lateral", "select x.z from pret_n join qret on qret.k between returning + 0 and 2 join lateral (select pret_n.k as z) x on true", []string{"1"}},
 			{"on_like_returning_escape_comma_lateral", "select x.z from pret_s join qret on qret.s like returning escape '!', lateral (select 7 as z) x", []string{"7"}},
 			{"on_returning_left_join_lateral", "select x.z from pret_n join qret on qret.k = returning left join lateral (select 7 as z) x on true", []string{"7"}},
+			{"insert_select_on_typecast_binary_returning_values", "insert into rbin select pbin.k from pbin join qbin on pbin.v::binary = qbin.v::binary returning 1, lateral(values(k))", []string{"1,1"}},
+			{"insert_select_on_typecast_binary_returning_left_values", "insert into rbin2 select pbin.k from pbin join qbin on pbin.v::binary = qbin.v::binary returning left('abc', 1), lateral(values(k))", []string{"a,1"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := query(t, tc.sql)

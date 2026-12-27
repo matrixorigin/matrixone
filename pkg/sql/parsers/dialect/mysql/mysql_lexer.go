@@ -551,7 +551,7 @@ func (l *Lexer) advanceLateralContext(typ int) {
 				l.lateralAllowReturning = true
 			}
 		case MERGE:
-			if l.nextTokenIs(INTO) {
+			if (l.lastToken == 0 || l.lastToken == ';' || l.lastToken == ')') && l.nextTokenIs(INTO) {
 				l.lateralAllowReturning = true
 			}
 		}
@@ -636,7 +636,7 @@ func (l *Lexer) joinOnExpectsOperand() bool {
 		LIKE, ILIKE, REGEXP, ESCAPE, COLLATE, INTERVAL, OVER:
 		return true
 	case BINARY:
-		return l.previousToken != COLLATE
+		return l.previousToken != COLLATE && l.previousToken != TYPECAST
 	default:
 		return false
 	}
