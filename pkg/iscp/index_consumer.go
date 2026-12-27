@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/changebatch"
 )
 
 /* IndexConsumer */
@@ -677,8 +678,8 @@ func (c *IndexConsumer) sinkSnapshot(ctx context.Context, errch chan error, upse
 	var err error
 
 	for _, bat := range upsertBatch.Batches {
-		for i := 0; i < batchRowCount(bat); i++ {
-			if err = extractRowFromEveryVector(ctx, bat, i, c.rowdata); err != nil {
+		for i := range batchRowCount(bat) {
+			if err = changebatch.ReadRow(ctx, bat, i, c.rowdata, nil); err != nil {
 				return err
 			}
 
