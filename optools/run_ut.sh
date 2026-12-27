@@ -173,8 +173,8 @@ HEAVY_RACE_PARALLEL=${HEAVY_RACE_PARALLEL:-}
 # test process and its package resources. The default stays serial on the
 # constrained CI runner; stronger runners can opt into two independent shards.
 PLAN_RACE_PARALLEL=${PLAN_RACE_PARALLEL:-"1"}
-# Use one generation per requested process instead of repeated serial startup
-# and inventory filtering. An explicit shard count can still bound generations.
+# Target one generation per process. Rotation separates the two binaries
+# and may need more generations to keep individual test filters executable.
 PLAN_RACE_SHARDS=${PLAN_RACE_SHARDS:-"${PLAN_RACE_PARALLEL}"}
 # Only the audited independent plan subtests opt into this process-local
 # parallelism. Keep the cap at three: plan shards still share the heavy-wave
@@ -2097,6 +2097,67 @@ function run_vet(){
 
 }
 
+# Assign each compiled root to one binary before constructing any -test.run
+# arguments. In particular a large rotation must never cross exec as one
+# package-wide -test.skip or -test.run argument.
+function partition_plan_test_inventory(){
+    local -a dirs=("${plan_package_dir}") dir_roots=()
+    local -a shard_patterns=() shard_counts=() shard_costs=() shard_unknown=()
+    local -a roots=("" "") counts=(0 0)
+    local all=1 rows kind name binary groups i pattern max_bytes test_count
+    if [[ "${UT_RACE_SCOPE}" == rotate && -x "${plan_norace_binary}" ]] && classify_race_roots; then
+        all=0
+    fi
+    # Pass the selection on stdin. Source-only roots (e.g. other build tags)
+    # do not create jobs, and a failed classifier keeps the full race scope.
+    local selected=${dir_roots[0]:-}
+    rows=$(LC_ALL=C awk -v all="${all}" '
+        FILENAME == "-" { selected[$0] = 1; next }
+        /^(Test|Fuzz|Example)/ { print (all || ($0 in selected) ? 1 : 0) "\t" $0 }
+    ' - "${test_list}" <<< "${selected//|/$'\n'}") || return 2
+    [[ -n "${rows}" ]] || return 2
+    while IFS=$'\t' read -r kind name; do
+        roots[kind]+="${name}"$'\n'
+        counts[kind]=$((counts[kind] + 1))
+    done <<< "${rows}"
+    plan_count=$((counts[0] + counts[1]))
+
+    local LC_ALL=C
+    for kind in 1 0; do
+        (( counts[kind] > 0 )) || continue
+        binary=${plan_test_binary}
+        if (( kind == 0 )); then binary=${plan_norace_binary}; fi
+        # Share the original shard budget proportionally, rounding each
+        # nonempty class up so a small rotation still costs one race job.
+        groups=$(( (counts[kind] * PLAN_RACE_SHARDS + plan_count - 1) / plan_count ))
+        while true; do
+            partition_race_test_inventory /dev/stdin "${groups}" roundrobin <<< "${roots[kind]}" || return 2
+            if (( groups == 1 && counts[kind] == plan_count )); then
+                shard_patterns[0]='^(Test|Fuzz|Example)'
+            fi
+            # Linux limits each argument to 32 pages including its terminator.
+            # Check the encoded bytes, leaving room for the flag itself.
+            max_bytes=0
+            for pattern in "${shard_patterns[@]}"; do
+                if (( ${#pattern} > max_bytes )); then max_bytes=${#pattern}; fi
+            done
+            if (( max_bytes <= 120 * 1024 )); then break; fi
+            if (( groups == 64 || groups >= counts[kind] )); then
+                logger "ERR" "plan test filter exceeds the argument limit"
+                return 2
+            fi
+            groups=$((groups * 2))
+            if (( groups > 64 )); then groups=64; fi
+        done
+        for i in "${!shard_patterns[@]}"; do
+            (( shard_counts[i] > 0 )) || continue
+            plan_patterns+=("${shard_patterns[i]}")
+            plan_counts+=("${shard_counts[i]}")
+            plan_binaries+=("${binary}")
+        done
+    done
+}
+
 function run_plan_race_shards(){
     local plan_package=$1
     local test_list="${G_WKSP}/${G_TS}-plan-race-tests.out"
@@ -2112,7 +2173,7 @@ function run_plan_race_shards(){
     local shard_status=0
     local shard_exit_status=0
     local shard=0
-    local test_count=0
+    local plan_count=0
     local plan_child_pid=""
     local previous_term_trap=""
     local report_staging=""
@@ -2121,14 +2182,13 @@ function run_plan_race_shards(){
     local pid=""
     local scheduler_progress=0
     local plan_term_grace_ticks=20
-    local -a shard_patterns
-    local -a shard_counts
+    local -a plan_patterns=() plan_counts=()
     local -a shard_pids=()
     local -a shard_reports=()
-    local -a shard_binaries=() shard_skips=()
+    local -a plan_binaries=()
     local plan_norace_binary
     plan_norace_binary=$(plan_norace_test_binary_path)
-    local plan_shards=${PLAN_RACE_SHARDS} race_roots="" race_root_count=0 rotation_output="" root_dir="" root=""
+    local plan_shards
 
     if ! [[ "${PLAN_RACE_SHARDS}" =~ ^[1-9][0-9]*$ ]] ||
         (( PLAN_RACE_SHARDS > 64 )); then
@@ -2279,69 +2339,23 @@ function run_plan_race_shards(){
         return "${list_status}"
     fi
 
-    if ! partition_race_test_inventory "${test_list}" "${PLAN_RACE_SHARDS}" roundrobin; then
-        logger "ERR" "Invalid or empty test inventory for ${plan_package}"
+    if ! partition_plan_test_inventory; then
+        logger "ERR" "Cannot partition test inventory for ${plan_package}"
         checkpoint_ut_event "finish" "plan" "${plan_package}" "2" "phase=discover"
         restore_ut_term_trap "${previous_term_trap}"
         return 2
     fi
-    if (( PLAN_RACE_SHARDS == 1 )); then
-        # This inventory is the complete package, including fuzz seeds and
-        # examples. No root filter is needed; listing every name can exceed
-        # the OS argument limit on a large package even with one process.
-        shard_patterns[0]='^(Test|Fuzz|Example)'
-    fi
-    for (( shard = 0; shard < PLAN_RACE_SHARDS; shard++ )); do
-        shard_binaries[shard]=${plan_test_binary}
-        shard_skips[shard]=""
-    done
-    # Rotation: every shard runs without -race and skips this run's bucket,
-    # which one more shard runs from the race binary. Any doubt keeps every
-    # root under -race.
-    if [[ "${UT_RACE_SCOPE}" == rotate && -x "${plan_norace_binary}" ]]; then
-        if rotation_output=$(list_racy_test_roots "${plan_package_dir}"); then
-            while IFS=$'\t' read -r root_dir root; do
-                [[ -n "${root_dir}${root}" ]] || continue
-                if [[ "${root_dir}" != "${plan_package_dir}" ]] || ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
-                    logger "WRN" "unexpected racyroots output '${root_dir} ${root}'; run every plan root under -race"
-                    race_roots=""
-                    race_root_count=-1
-                    break
-                fi
-                race_roots+="${race_roots:+|}${root}"
-                race_root_count=$(( race_root_count + 1 ))
-            done <<< "${rotation_output}"
-        else
-            logger "WRN" "cannot select the rotation bucket; run every plan root under -race"
-            race_root_count=-1
-        fi
-        if (( race_root_count >= 0 )); then
-            for (( shard = 0; shard < PLAN_RACE_SHARDS; shard++ )); do
-                shard_binaries[shard]=${plan_norace_binary}
-                [[ -z "${race_roots}" ]] || shard_skips[shard]="^(${race_roots})\$"
-            done
-            if (( race_root_count > 0 )); then
-                shard_patterns[plan_shards]="^(${race_roots})\$"
-                shard_counts[plan_shards]=${race_root_count}
-                shard_binaries[plan_shards]=${plan_test_binary}
-                shard_skips[plan_shards]=""
-                plan_shards=$(( plan_shards + 1 ))
-            fi
-            logger "INF" "Run ${race_root_count} rotated roots of ${plan_package} under -race in one shard; the other shards run without -race"
-        fi
-    fi
-    logger "INF" "Run ${test_count} tests in ${plan_package} across ${plan_shards} fresh race-detector processes with process parallelism ${PLAN_RACE_PARALLEL} and test parallelism ${PLAN_TEST_PARALLEL}"
+    plan_shards=${#plan_patterns[@]}
+    logger "INF" "Run ${plan_count} tests in ${plan_package} across ${plan_shards} processes with process parallelism ${PLAN_RACE_PARALLEL} and test parallelism ${PLAN_TEST_PARALLEL}"
+    # append_ut_report recovers partial reports in lexical order.
+    local suffix_width=${#plan_shards}
+    if (( suffix_width < 2 )); then suffix_width=2; fi
     for (( shard = 0; shard < plan_shards; shard++ )); do
-        if (( shard_counts[shard] == 0 )); then
-            continue
-        fi
-        # append_ut_report recovers unmarked shard files through a lexical
-        # glob. Keep the suffix fixed-width so shard 10 follows shard 09.
-        shard_reports[shard]="${PLAN_RACE_REPORT}.$(printf '%02d' "${shard}")"
+        shard_reports[shard]="${PLAN_RACE_REPORT}.$(printf '%0*d' "${suffix_width}" "${shard}")"
         : > "${shard_reports[shard]}"
     done
 
-    # Run fresh test-binary processes with a hard two-process ceiling. Each
+    # Run fresh test binaries up to the configured process ceiling. Each
     # process writes an independent report, so a failed shard cannot leave a
     # partially interleaved JSON stream or hide another shard's status.
     set -m
@@ -2349,29 +2363,25 @@ function run_plan_race_shards(){
         while (( next_shard < plan_shards && active_count < PLAN_RACE_PARALLEL )); do
             shard=${next_shard}
             next_shard=$(( next_shard + 1 ))
-            if (( shard_counts[shard] == 0 )); then
-                continue
-            fi
-            logger "INF" "Run ${plan_package} race shard $(( shard + 1 ))/${plan_shards} (${shard_counts[shard]} tests)"
-            mark_ut_stage "plan" "${plan_package} shard $(( shard + 1 ))/${plan_shards}" start "" "tests=${shard_counts[shard]}"
+            logger "INF" "Run ${plan_package} race shard $(( shard + 1 ))/${plan_shards} (${plan_counts[shard]} tests)"
+            mark_ut_stage "plan" "${plan_package} shard $(( shard + 1 ))/${plan_shards}" start "" "tests=${plan_counts[shard]}"
             term_pending=0
             trap 'term_pending=1' TERM
             (
                 cd "${plan_package_dir}" || exit 2
                 LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
                     go tool test2json -t -p "${plan_package_import}" \
-                    "${shard_binaries[shard]}" -test.short=true -test.v=test2json \
+                    "${plan_binaries[shard]}" -test.short=true -test.v=test2json \
                     -test.paniconexit0=true -test.count=1 \
                     -test.parallel="${PLAN_TEST_PARALLEL}" \
                     -test.timeout="${UT_TIMEOUT}m" \
-                    -test.run="${shard_patterns[shard]}" \
-                    ${shard_skips[shard]:+-test.skip="${shard_skips[shard]}"}
+                    -test.run="${plan_patterns[shard]}"
             ) > "${shard_reports[shard]}" 2>> "${UT_STDERR}" &
             shard_pids[shard]=$!
             restore_ut_term_trap "${plan_term_trap}"
             if (( term_pending != 0 )); then cancel_plan_shards; fi
             active_count=$(( active_count + 1 ))
-            checkpoint_ut_event "pid-start" "plan" "${plan_package} shard $(( shard + 1 ))/${plan_shards}" "" "child_pid=${shard_pids[shard]} tests=${shard_counts[shard]}"
+            checkpoint_ut_event "pid-start" "plan" "${plan_package} shard $(( shard + 1 ))/${plan_shards}" "" "child_pid=${shard_pids[shard]} tests=${plan_counts[shard]}"
         done
 
         if (( active_count == 0 )); then
@@ -2420,9 +2430,6 @@ function run_plan_race_shards(){
         return 1
     fi
     for (( shard = 0; shard < plan_shards; shard++ )); do
-        if (( shard_counts[shard] == 0 )); then
-            continue
-        fi
         if ! copy_ut_report_chunk "${shard_reports[shard]}" >> "${report_staging}"; then
             logger "ERR" "failed to assemble plan race shard ${shard} report"
             rm -f "${report_staging}"
