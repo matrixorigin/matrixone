@@ -11259,9 +11259,11 @@ func bindFuncExprImplByPlanExpr(
 					// 重建公共字符串类型不能重置原有排序身份；字符集与版本必须一起传递。
 					commonType = types.MergeStringCollationMetadata(commonType, []types.Type{argsType[0], argsType[2]})
 					adjustControlFlowVarcharMetadata(args, argsType, []int{0, 2}, &commonType)
-					// An unknown result bound (for example JSON -> TEXT) cannot
-					// be bounded by only the other argument's declared capacity.
-					unbounded := commonType.Width == 0
+					// An ordinary TEXT result has width zero even for bounded
+					// character inputs. Derive their capacity from the inputs
+					// below. Other conversions (e.g. JSON) may be unbounded.
+					bothText := isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[2].Typ.Id)
+					unbounded := commonType.Width == 0 && !bothText
 					for _, idx := range []int{0, 2} {
 						if argsType[idx].Oid == types.T_blob {
 							// 提升家族时也要保留 BLOB 的二进制类型身份。
