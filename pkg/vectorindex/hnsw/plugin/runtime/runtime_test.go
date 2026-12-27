@@ -142,6 +142,11 @@ func TestHnswParamsFromTree_NegativeM(t *testing.T) {
 	require.Contains(t, err.Error(), "M")
 }
 
+func TestHnswConnectivityCreate(t *testing.T) {
+	_, err := CatalogHooks{}.ParamsFromTree(&tree.Index{IndexOption: &tree.IndexOption{AlgoParamM: 1}})
+	require.ErrorContains(t, err, "Connectivity must be at least 2")
+}
+
 func TestHnswParamsFromTree_NegativeEfConstruction(t *testing.T) {
 	idx := &tree.Index{IndexOption: &tree.IndexOption{HnswEfConstruction: -1}}
 	_, err := CatalogHooks{}.ParamsFromTree(idx)
@@ -228,9 +233,4 @@ func TestHnswParamsFromTree_OpTypeControls(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestHnswConnectivityCreate(t *testing.T) {
-	_, err := CatalogHooks{}.ParamsFromTree(&tree.Index{IndexOption: &tree.IndexOption{AlgoParamM: 1}})
-	require.ErrorContains(t, err, "Connectivity must be at least 2")
 }
