@@ -121,3 +121,18 @@ func byKeys(membership docfilter.CMembership, conf usearch.IndexConfig) bool {
 		return false
 	}
 }
+
+// GetVector reads a candidate without narrowing float64 to float32.
+// SearchWithMembership already checked the native dimension for this query.
+// Check the cached configuration here to avoid a native call per candidate.
+func GetVector[T float32 | float64](index *usearch.Index, key usearch.Key, dst []T) error {
+	if index == nil || index.GetHandle() == nil {
+		return moerr.NewInternalErrorNoCtx("usearch index is nil")
+	}
+	if len(dst) == 0 || uint(len(dst)) != index.GetConfig().Dimensions {
+		return moerr.NewInternalErrorNoCtx("usearch dimension not match")
+	}
+	err := xcall.UsearchGet(unsafe.Pointer(index.GetHandle()), key, dst)
+	runtime.KeepAlive(index)
+	return err
+}

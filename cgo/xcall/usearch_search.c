@@ -307,3 +307,15 @@ static size_t exact_search_by_keys(
     }
     return s.size;
 }
+
+XC_EXPORT const char *XCUsearch_Get(usearch_index_t index, usearch_key_t key, void *dst, uint64_t width) {
+    usearch_scalar_kind_t kind;
+    if (width == sizeof(double)) kind = usearch_scalar_f64_k;
+    else if (width == sizeof(float)) kind = usearch_scalar_f32_k;
+    else return "unsupported usearch scalar width";
+
+    usearch_error_t error = NULL;
+    size_t found = usearch_get(index, key, 1, dst, kind, &error);
+    if (error) return error;
+    return found == 1 ? NULL : "usearch candidate vector not found";
+}

@@ -89,3 +89,11 @@ func TestReady(t *testing.T) {
 	}()
 	require.ErrorContains(t, Ready(), "xcall sdk not loaded: no such file")
 }
+
+func TestUsearchGetWithoutTheSymbol(t *testing.T) {
+	withFuncs(t, func(f *sdkFuncs) { f.usearchGet = 0 }, func() {
+		require.ErrorContains(t, Ready(), "has no XCUsearch_Get")
+		var s UsearchSearch
+		require.ErrorContains(t, UsearchGet(Ptr(&s).p, 1, make([]float32, 1)), "has no XCUsearch_Get")
+	})
+}

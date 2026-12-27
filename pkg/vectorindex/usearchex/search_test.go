@@ -542,7 +542,11 @@ func TestGetVector(t *testing.T) {
 	out := make([]float64, len(v))
 	require.NoError(t, GetVector(idx, 7, out))
 	require.Equal(t, v, out)
-	require.Error(t, GetVector(idx, 7, out[:1]))
-	require.Error(t, GetVector(idx, 8, out))
+	narrow := make([]float32, len(v))
+	require.NoError(t, GetVector(idx, 7, narrow))
+	require.Equal(t, []float32{1, -2}, narrow)
+	require.ErrorContains(t, GetVector(idx, 7, out[:0]), "dimension")
+	require.ErrorContains(t, GetVector(idx, 7, out[:1]), "dimension")
+	require.ErrorContains(t, GetVector(idx, 8, out), "not found")
 	require.Error(t, GetVector(nil, 7, out))
 }

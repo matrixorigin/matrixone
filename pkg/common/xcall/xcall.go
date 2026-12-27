@@ -362,6 +362,7 @@ type sdkFuncs struct {
 	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
 	// without it.
 	usearchSearch uintptr
+	usearchGet    uintptr
 	runtimes      uint64
 	// funcs holds the XCall_* functions resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new function.
@@ -489,6 +490,9 @@ func Load(path string) (err error) {
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
 	}
+	if p, err := purego.Dlsym(h, "XCUsearch_Get"); err == nil {
+		f.usearchGet = p
+	}
 	ok = true
 	sdk.err = nil
 	sdk.loaded.Store(f)
@@ -528,7 +532,7 @@ func Loaded() bool {
 }
 
 // Ready reports why a server cannot run on the SDK as loaded: it is not
-// loaded, or it lacks the usearch filtered search that HNSW queries need.
+// loaded, or it lacks a usearch operation that HNSW queries need.
 // mo-service checks it after LoadAtStartup and refuses to start on an error.
 func Ready() error {
 	f := sdk.loaded.Load()
@@ -539,6 +543,9 @@ func Ready() error {
 	}
 	if f.usearchSearch == 0 {
 		return errNoUsearchSearch()
+	}
+	if f.usearchGet == 0 {
+		return errNoUsearchGet()
 	}
 	return nil
 }
@@ -869,6 +876,42 @@ func errNoUsearchSearch() error {
 	return moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch")
 }
 
+func usearchSDK() (*sdkFuncs, error) {
+	f := sdk.loaded.Load()
+	if f == nil {
+		LoadAtStartup(Config{})
+		if f = sdk.loaded.Load(); f == nil {
+			sdk.mu.Lock()
+			defer sdk.mu.Unlock()
+			return nil, notLoaded()
+		}
+	}
+	return f, nil
+}
+
+func errNoUsearchGet() error {
+	return moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_Get")
+}
+
+// UsearchGet reads one vector. The caller must validate the destination
+// dimension against the index before calling the SDK.
+func UsearchGet[T float32 | float64](index unsafe.Pointer, key uint64, dst []T) error {
+	if index == nil || len(dst) == 0 {
+		return moerr.NewInternalErrorNoCtx("xcall: usearch get needs an index and a destination")
+	}
+	f, err := usearchSDK()
+	if err != nil {
+		return err
+	}
+	if f.usearchGet == 0 {
+		return errNoUsearchGet()
+	}
+	if msg := callC(f.usearchGet, Arg{p: index}, Int(key), Ptr(&dst[0]), Int(unsafe.Sizeof(dst[0]))); msg != 0 {
+		return moerr.NewInternalErrorNoCtx(goString(msg))
+	}
+	return nil
+}
+
 // UsearchFilteredSearch runs s in the SDK: usearch searches s.Index for the
 // len(keys) nearest keys to query, and tests every candidate against the
 // membership in C. It returns how many keys it found; keys and distances
@@ -880,14 +923,9 @@ func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64
 	if len(keys) == 0 || len(keys) != len(distances) {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: usearch search needs result slots")
 	}
-	f := sdk.loaded.Load()
-	if f == nil {
-		LoadAtStartup(Config{})
-		if f = sdk.loaded.Load(); f == nil {
-			sdk.mu.Lock()
-			defer sdk.mu.Unlock()
-			return 0, notLoaded()
-		}
+	f, err := usearchSDK()
+	if err != nil {
+		return 0, err
 	}
 	if f.usearchSearch == 0 {
 		return 0, errNoUsearchSearch()
