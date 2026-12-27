@@ -307,6 +307,9 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
   usual batch memory size. Close streams before exiting a file relation.
   Checked result casts reject fractional-to-integer conversion, inexact float
   narrowing, sub-unit timestamp loss and timestamp-to-date information loss.
+  For SQL `DECIMAL`, omit `schema` to keep exact decimal values. An explicit
+  `float32` or `float64` accepts only exactly representable values. For example,
+  `0.125` succeeds and `0.1` raises `ValueError` before the batch is returned.
 - Queries enable strict SQL mode and use UTC for protocol timestamps. Normal
   stream exhaustion restores both session settings and returns the connection;
   early close or conversion failure discards it instead of draining unread rows.

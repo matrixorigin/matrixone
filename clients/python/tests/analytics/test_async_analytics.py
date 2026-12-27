@@ -8,13 +8,16 @@ from decimal import Decimal
 
 import pytest
 import pytest_asyncio
+import test_adversarial
 from sqlalchemy.ext.asyncio import create_async_engine
-from test_adversarial import hard_client, trial  # noqa: F401
 
 from matrixone import AsyncClient
 from matrixone.exceptions import QueryError
 
 pa = pytest.importorskip('pyarrow', minversion='18.0.0')
+
+hard_client = test_adversarial.hard_client
+trial = test_adversarial.trial
 
 
 @pytest_asyncio.fixture
@@ -50,6 +53,22 @@ async def test_async_stream_exact_types_empty_result_and_early_close(trial, asyn
     assert (await async_client.execute_driver('SELECT %s', ("literal ? :name 100% O'Reilly",))).scalar() == (
         "literal ? :name 100% O'Reilly"
     )
+
+
+@pytest.mark.asyncio
+async def test_inexact_decimal_closes_async_stream_after_exact_batch(async_client):
+    sql = (
+        "SELECT CAST(v AS DECIMAL(30,11)) AS amount FROM "
+        "(SELECT 1 AS id, '0.125' AS v UNION ALL SELECT 2, '0.1') AS t ORDER BY id"
+    )
+    schema = pa.schema([('amount', pa.float64())])
+    async with async_client.analytics.query(sql, schema=schema, batch_size=1) as stream:
+        assert (await stream.__anext__()).column(0).to_pylist() == [0.125]
+        with pytest.raises(ValueError, match='result column amount'):
+            await stream.__anext__()
+        assert async_client._engine.pool.checkedout() == 0
+    async with async_client.analytics.query(sql) as stream:
+        assert (await stream.to_arrow())['amount'].to_pylist() == [Decimal('0.125'), Decimal('0.1')]
 
 
 @pytest.mark.asyncio
@@ -189,8 +208,8 @@ async def test_upload_probe_pool_wait_cancellation_preserves_stream_owner(trial,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fault', ['read', 'load', 'commit'])
 async def test_async_deadline_network_stall_preserves_outcome_and_pool_reuse(trial, fault):
-    from sqlalchemy import event
     from mysql_fault_proxy import FaultProxy
+    from sqlalchemy import event
 
     port = trial.client._engine.url.port
     table = trial.table()
@@ -247,9 +266,6 @@ async def test_async_deadline_network_stall_preserves_outcome_and_pool_reuse(tri
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', ['arrow', 'file'])
 async def test_async_cross_cn_upload_and_file_relation_visibility(trial, source):
-    import os
-    from decimal import Decimal
-
     port = os.environ.get('MO_SECOND_CN_PORT')
     if not port:
         pytest.skip('second CN required for the cross-CN qualification')

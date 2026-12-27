@@ -8,20 +8,17 @@ cleanup cannot turn a partially committed failure into a passing assertion.
 """
 
 import csv
-import io
 import math
 import os
 import random
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import event
 
 from matrixone import Client
-from matrixone.exceptions import QueryError
 from matrixone.analytics import _identifier
 
 pa = pytest.importorskip("pyarrow", minversion="18.0.0")
@@ -328,6 +325,8 @@ def test_result_conversion_failure_releases_connection(trial):
         ("SELECT CAST(1.5 AS DOUBLE) AS n", pa.int64()),
         ("SELECT CAST(0.1 AS DOUBLE) AS n", pa.float32()),
         ("SELECT CAST(9007199254740993 AS BIGINT) AS n", pa.float64()),
+        ("SELECT CAST(9007199254740993 AS DECIMAL(30,0)) AS n", pa.float64()),
+        ("SELECT CAST(16777217 AS DECIMAL(10,0)) AS n", pa.float32()),
         ("SELECT CAST('2026-10-13 01:02:03.000001' AS DATETIME(6)) AS n", pa.timestamp("ms")),
         ("SELECT CAST('2026-10-13 01:02:03' AS DATETIME(6)) AS n", pa.date32()),
     ],
@@ -356,7 +355,7 @@ def test_small_pool_exhaustion_recovers(trial):
     from sqlalchemy.exc import TimeoutError
 
     try:
-        with c.analytics.query("SELECT 1 AS n") as held:
+        with c.analytics.query("SELECT 1 AS n"):
             with pytest.raises(TimeoutError):
                 c.analytics.query("SELECT 2 AS n")
         with c.analytics.query("SELECT 3 AS n") as result:

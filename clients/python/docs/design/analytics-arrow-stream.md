@@ -26,6 +26,12 @@ Build a batch in its protocol-derived types, then apply any explicit schema with
 
 Reject boolean values outside 0/1; boolean-to-integer conversion remains lossless.
 
+For an explicit float32 or float64 result, verify that the driver's decimal
+value equals the exact value of its binary64 conversion. A cast back to the
+source decimal scale could hide rounding. Apply the existing float narrowing
+check for float32. Both stream APIs reject the first inexact batch and release
+the connection. Earlier batches remain valid. Inferred DECIMAL results stay decimal.
+
 ### Timeouts and bounds
 
 `network_timeout` is a positive finite read/write inactivity timeout, defaulting to `Client.query_timeout`; it is not a whole-query deadline. Restore overridden socket timeouts on normal exhaustion. The synchronous Client must pass its existing connect/read/write timeout options to PyMySQL.
@@ -49,8 +55,8 @@ Preserve declared/protocol scalar types and NULLs, reject requested lossy conver
 | S07 | Consume 1,000,000 rows with 256-byte payload under +128 MiB address-space cap | Exact count/checksum; successful streamed read while buffered control hits memory/error deadline | `run_soak.py` constrained-memory workers |
 | S08 | Kill server after first streamed batch, then restart | Interrupted read error, released connection, complete persistent source data after restart | `run_chaos.py` (`streaming`) |
 | S09 | SQLAlchemy 1.4.54/2.1.4 and PyArrow 18.0/18.1/21 | Compatibility matrix passes without skips | Full `tests/analytics` matrix |
-
 | S10 | Two-second TIME to seconds/milliseconds/microseconds/nanoseconds; default Parquet `time32(ms)`; fractional narrowing | Correct units and NULLs; lossy narrowing closes the stream and allows pool reuse | `test_time_units.py` offline and native cases |
+| S11 | DECIMAL to float32 and float64, including large scales, integer boundaries and a later inexact batch | Preserve exact values and NULLs, reject rounding and allow pool reuse | `test_decimal_result_rejects_inexact_float`, `test_decimal_result_preserves_exact_float_regardless_of_scale`, `test_explicit_result_schema_cannot_silently_truncate`, `test_inexact_decimal_closes_async_stream_after_exact_batch` |
 
 ## Implementation and validation
 

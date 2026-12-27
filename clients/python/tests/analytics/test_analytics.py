@@ -35,6 +35,7 @@ pq = pytest.importorskip("pyarrow.parquet")
 @pytest.mark.parametrize("explicit", [False, True])
 def test_planning_schema_is_validation_baseline(tmp_path, format, explicit):
     from pyarrow import csv
+
     from matrixone import analytics
 
     path = tmp_path / ("data." + format)
@@ -191,6 +192,39 @@ def test_wide_median_decimal_protocol_to_arrow(length, expected):
     assert schema.field("median").type == expected
     batch = _rows_to_batch([(Decimal("1.5"),)], schema, schema)
     assert batch.column(0).to_pylist() == [Decimal("1.5")]
+
+
+@pytest.mark.parametrize(
+    "source_type,target_type,value",
+    [
+        (pa.decimal128(10, 0), pa.float32(), "16777217"),
+        (pa.decimal128(30, 0), pa.float64(), "9007199254740993"),
+        (pa.decimal128(10, 1), pa.float64(), "-0.1"),
+        (pa.decimal256(40, 0), pa.float32(), "1E+39"),
+    ],
+)
+def test_decimal_result_rejects_inexact_float(source_type, target_type, value):
+    source = pa.schema([("amount", source_type)])
+    target = pa.schema([("amount", target_type)])
+    with pytest.raises(ValueError, match="result column amount"):
+        _rows_to_batch([(None,), (Decimal("1"),), (Decimal(value),)], source, target)
+
+
+@pytest.mark.parametrize(
+    "source_type,target_type,boundary",
+    [
+        (pa.decimal128(30, 13), pa.float32(), 2**24),
+        (pa.decimal128(30, 11), pa.float64(), 2**53),
+        (pa.decimal256(76, 50), pa.float32(), 2**24),
+    ],
+)
+def test_decimal_result_preserves_exact_float_regardless_of_scale(source_type, target_type, boundary):
+    source = pa.schema([("amount", source_type)])
+    target = pa.schema([("amount", target_type)])
+    rows = [(Decimal("-0.125"),), (None,), (Decimal(boundary),)]
+    batch = _rows_to_batch(rows, source, target)
+    assert batch.schema == target
+    assert batch.column(0).to_pylist() == [-0.125, None, float(boundary)]
 
 
 def test_wide_median_arrow_query(analytics):
@@ -619,8 +653,8 @@ def test_s3_compatible_external_query(analytics, tmp_path):
     s3 = boto3.client(
         "s3", endpoint_url=endpoint, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1"
     )
-    from contextlib import ExitStack
     import uuid
+    from contextlib import ExitStack
 
     bucket = "mo-analytics-" + uuid.uuid4().hex
     stage = "analytics_s3_" + uuid.uuid4().hex

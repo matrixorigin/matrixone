@@ -18,13 +18,14 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+from ._sql_literals import sql_identifier
 from ._telemetry import observe, phase, pool_wait
 from .exceptions import MatrixOneError, annotate_execution_error
-from ._sql_literals import sql_identifier
 
 
 class AnalyticsCleanupError(MatrixOneError):
@@ -53,8 +54,8 @@ class AnalyticsCommitRejectedError(MatrixOneError):
 def _commit_was_rejected(error):
     # Only this structured server rejection has a proven rollback contract.
     # A transport error, invalidated connection or arbitrary errno is unknown.
-    from sqlalchemy.exc import IntegrityError
     from pymysql.err import IntegrityError as DriverIntegrityError
+    from sqlalchemy.exc import IntegrityError
 
     return (
         isinstance(error, IntegrityError)
@@ -429,6 +430,21 @@ def _server_file_source(path):
     return scan_path, uri + "?offset=0&size=1"
 
 
+def _exact_decimal_floats(values, column):
+    # Arrow's decimal cast can round even 0.125 at some source scales.
+    # Compare the exact binary value, since rounding back to the SQL scale
+    # would hide losses such as 0.1. Reuse the detached column's scratch list.
+    for i, value in enumerate(values):
+        if value is None:
+            continue
+        number = float(value)
+        if Decimal.from_float(number) != value:
+            raise ValueError("Lossy decimal-to-float conversion in result column %s" % column)
+        values[i] = number
+    pa = _arrow()
+    return pa.array(values, type=pa.float64())
+
+
 def _rows_to_batch(rows, source_schema, schema):
     """Convert detached rows; this helper never owns a driver or connection."""
     with phase('conversion'):
@@ -459,6 +475,10 @@ def _rows_to_batch(rows, source_schema, schema):
                         raise ValueError("Invalid boolean protocol value in column %s" % f.name)
                     values = [None if v is None else bool(v) for v in values]
                 source = pa.array(values, type=source_type, safe=True)
+                if pa.types.is_decimal(source_type) and f.type in (pa.float32(), pa.float64()):
+                    # Validate the protocol precision/scale first, then share
+                    # the float narrowing check below for float32 targets.
+                    source = _exact_decimal_floats(values, f.name)
                 array = source.cast(f.type, safe=True)
                 if pa.types.is_timestamp(source.type) and pa.types.is_date(f.type):
                     if not array.cast(source.type, safe=True).equals(source):
@@ -878,6 +898,7 @@ def _plan_files(
     _validate_schema(merged)
     checks = []
     for path, (_, _, expected) in zip(files, schemas):
+
         def check(path=path, expected=expected):
             actual = _infer_schema(path, format, delimiter, filesystem, header, column_names)
             if not actual.equals(expected, check_metadata=False):
