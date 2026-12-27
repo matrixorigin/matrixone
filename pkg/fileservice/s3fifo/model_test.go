@@ -333,8 +333,10 @@ func TestMatchesModel(t *testing.T) {
 				// resident set after each mutation without locking for every absent key.
 				residents := 0
 				for shard := range c.index {
-					for key, entry := range c.index[shard].index {
-						if entry == nil || m.objects[key] == nil || c.indexOf(c.opts.Hash(key)) != &c.index[shard] {
+					ix := &c.index[shard]
+					for key, entry := range ix.residents {
+						hash := c.opts.Hash(key)
+						if entry == nil || m.objects[key] == nil || c.indexOf(hash) != ix || ix.lookup(hash, key) != entry {
 							t.Fatalf("capacity %d, op %d: unexpected key %d in shard %d", capacity, i, key, shard)
 						}
 						residents++

@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -1077,40 +1078,53 @@ func TestPreparedDecimalRuntimeDomainsCanonicalMaterialization(t *testing.T) {
 	require.Equal(t, int32(0), expr.GetLit().GetSrc().GetP().Pos)
 }
 
+// AllocsPerRun counts allocations across the process. Scanning a MiB of
+// digits leaves time for background work from earlier tests to affect the
+// result, even with GOMAXPROCS=1. Re-run just the current top-level test in
+// a fresh process for the allocation check. Keep the value checks in both.
+func checkDecimalAllocations(t *testing.T, maxAllocs float64, f func()) {
+	t.Helper()
+	const child = "MO_DECIMAL_ALLOCATION_TEST"
+	if os.Getenv(child) == t.Name() {
+		require.LessOrEqual(t, testing.AllocsPerRun(10, f), maxAllocs)
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), child+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "isolated allocation check for %s: %s", t.Name(), out)
+}
+
 func TestPreparedDecimalRuntimeDomainsTrailingZerosHaveBoundedMaterialization(t *testing.T) {
 	const trailingZeroCount = 1 << 20
 	value := "1" + strings.Repeat("0", trailingZeroCount) + "e-" + strconv.Itoa(trailingZeroCount)
-	assertDomains := func() {
-		normalized, visible, canonical, ok := PreparedDecimalRuntimeDomains(value)
-		require.True(t, ok)
-		require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
-		require.Equal(t, normalized, visible)
-		require.Equal(t, "1", canonical)
-	}
-	assertDomains()
-	require.LessOrEqual(t, testing.AllocsPerRun(10, func() {
+	normalized, visible, canonical, ok := PreparedDecimalRuntimeDomains(value)
+	require.True(t, ok)
+	require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
+	require.Equal(t, normalized, visible)
+	require.Equal(t, "1", canonical)
+	checkDecimalAllocations(t, 1, func() {
 		_, _, canonical, ok := PreparedDecimalRuntimeDomains(value)
 		if !ok || canonical != "1" {
 			panic("large exact DECIMAL lexeme rejected")
 		}
-	}), float64(1))
+	})
 }
 
 func TestPreparedDecimalRuntimeTypesLargeLexemeHasBoundedAllocations(t *testing.T) {
 	value := strings.Repeat("0", 1<<20) + "1.0"
-	assertDomains := func() {
-		normalized, visible, ok := PreparedDecimalRuntimeTypes(value)
-		require.True(t, ok)
-		require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
-		require.Equal(t, types.New(types.T_decimal64, 2, 1), visible)
-	}
-	assertDomains()
-	require.Zero(t, testing.AllocsPerRun(10, func() {
+	normalized, visible, ok := PreparedDecimalRuntimeTypes(value)
+	require.True(t, ok)
+	require.Equal(t, types.New(types.T_decimal64, 1, 0), normalized)
+	require.Equal(t, types.New(types.T_decimal64, 2, 1), visible)
+	checkDecimalAllocations(t, 0, func() {
 		_, _, ok := PreparedDecimalRuntimeTypes(value)
 		if !ok {
 			panic("large valid DECIMAL lexeme rejected")
 		}
-	}))
+	})
 }
 
 func BenchmarkPreparedDecimalRuntimeTypesLargeLexeme(b *testing.B) {
