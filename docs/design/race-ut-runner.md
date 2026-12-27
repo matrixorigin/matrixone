@@ -269,7 +269,14 @@ only the bucket races.
 | --- | --- | --- |
 | light, HNSW, resource-heavy, serial cluster owners | package | a second `go test` over the other packages (`go_test_race_rotated`) |
 | engine, plan (prebuilt binary, sharded) | root | shards run a binary built without `-race` and skip the bucket; one more job/shard runs the bucket from the race binary |
-| embedded-cluster pool, issues included | root | every pooled job runs the binary built without `-race` and skips the bucket; one more job per package runs it |
+| embedded-cluster pool, issues included | root | ordinary batches skip the selected roots and the race binary runs them in one or more jobs |
+
+The embedded pool keeps a small rotation in one race job. For packages
+already split by the runner, larger selections use cost-balanced jobs up to
+the original batch count. The largest original batch gives the target cost.
+The embed package keeps its five groups for shared and private clusters.
+Whole-package fallbacks and unusable profiles keep one race job. The worker
+limit and set of roots selected by racyroots stay the same.
 
 Packages rotate whole where `go test` runs them, so each is still compiled
 once. Engine and plan rotate per root because each is too large to be one
