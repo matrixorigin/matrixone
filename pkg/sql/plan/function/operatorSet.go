@@ -64,7 +64,7 @@ func mixedStringNumericToVarchar(source []types.Type) (types.Type, bool) {
 	return types.Type{}, false
 }
 
-// mixedConditionalStringType resolves IF/CASE value branches before the
+// mixedConditionalStringType resolves IF, CASE and COALESCE branches before the
 // overload cost search can cast a text fallback to a temporal type.
 func mixedConditionalStringType(source []types.Type) (types.Type, bool) {
 	if result, ok := mixedStringNumericToVarchar(source); ok {

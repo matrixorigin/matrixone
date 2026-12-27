@@ -2873,6 +2873,8 @@ func TestConditionalTemporalTextBoundaries(t *testing.T) {
 		{"empty literal", "case", []types.Type{b, types.New(types.T_char, 0, 0), d}, types.T_varchar},
 		{"wide text", "if", []types.Type{b, txt, types.T_time.ToType()}, types.T_text},
 		{"untyped null", "case", []types.Type{b, d, b, types.T_any.ToType(), txt}, types.T_text},
+		{"coalesce temporal first", "coalesce", []types.Type{d, txt}, types.T_text},
+		{"coalesce text first", "coalesce", []types.Type{txt, types.T_any.ToType(), types.T_timestamp.ToType()}, types.T_text},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resolved := mustResolveFunction(t, t.Context(), tc.fn, tc.inputs)

@@ -105,8 +105,15 @@ func TestConditionalStringDomain(t *testing.T) {
 			requireNoWarnings(t, ctx, conn)
 			require.Equal(t, "1", queryRowsAsText(t, ctx, conn, "select count(*) from dates where ifnull(d, '') = ''"))
 			requireNoWarnings(t, ctx, conn)
-			testutils.RequireExec(t, ctx, conn, "create table copied as select ifnull(d,s) as val, if(tm is null,s,tm) as picked from dates where id=1")
-			require.Equal(t, "66560,66560", queryRowsAsText(t, ctx, conn, "select length(val), length(picked) from copied"))
+			testutils.RequireExec(t, ctx, conn, `create table copied as
+				select ifnull(d,s) as val, if(tm is null,s,tm) as picked, coalesce(dt,s) as fallback
+				from dates where id=1`)
+			require.Equal(t, "66560,66560,66560", queryRowsAsText(t, ctx, conn, "select length(val), length(picked), length(fallback) from copied"))
+
+			testutils.RequireExec(t, ctx, conn, "insert into dates(id) values (3)")
+			testutils.RequireExec(t, ctx, conn, "delete from dates where coalesce(d,s) is null")
+			requireNoWarnings(t, ctx, conn)
+			require.Equal(t, "1;2", queryRowsAsText(t, ctx, conn, "select id from dates order by id"))
 		})
 	})
 }
