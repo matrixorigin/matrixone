@@ -1055,12 +1055,10 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 				lockArg.MarkForShare(i)
 			}
 			if target.RequireExactRows {
-				lockArg.RequireExactRows(target.TableId)
+				lockArg.MarkExactRows(i)
 			}
-		}
-		for _, target := range t.Targets {
 			if target.LockTable {
-				lockArg.LockTableWithMode(target.TableId, target.Mode, target.ChangeDef)
+				lockArg.MarkTableLock(i, target.ChangeDef)
 			}
 		}
 		op = lockArg
