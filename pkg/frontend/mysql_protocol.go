@@ -377,11 +377,15 @@ func (mp *MysqlProtocolImpl) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet
 	mrs := MysqlResultSet{}
 	//Warning: Don't change ResultColumns in this.
 	//Reference the shared ResultColumns of the session among multi-thread.
-	sesMrs := execCtx.ses.GetMysqlResultSet()
-	mrs.Columns = sesMrs.Columns
+	if execCtx.cursor != nil {
+		mrs.Columns = execCtx.cursor.columns
+	} else {
+		mrs.Columns = execCtx.ses.GetMysqlResultSet().Columns
+	}
 
 	ses := execCtx.ses.(*Session)
-	isShowTableStatus := ses.GetShowStmtType() == ShowTableStatus
+	// FETCH bypasses query setup, so the session may still describe a previous SHOW.
+	isShowTableStatus := execCtx.cursor == nil && ses.GetShowStmtType() == ShowTableStatus
 
 	//group row - allocate space for rows in the batch
 	//Note: mrs.Data is primarily used for show table status (which only uses mrs.Data[0]),
@@ -770,6 +774,12 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	numParams := len(paramTypes)
 	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(mp.GetSession()))
 	numColumns := len(columns)
+	if len(stmt.ColDefData) != numColumns && showMetaColumns(stmt.PrepareStmt) != nil {
+		stmt.ColDefData, err = mp.prepareShowMeta(ctx, mp.GetSession(), stmt.PrepareStmt)
+		if err != nil {
+			return err
+		}
+	}
 
 	var data []byte
 	// status ok
@@ -916,11 +926,13 @@ func (mp *MysqlProtocolImpl) ParseExecuteData(ctx context.Context, proc *process
 		return moerr.NewInternalError(ctx, "malform packet")
 
 	}
-	if flag != 0 {
-		// TODO only support CURSOR_TYPE_NO_CURSOR flag now
+	if flag != 0 && flag != 1 {
 		return moerr.NewInvalidInputf(ctx, "unsupported Prepare flag '%v'", flag)
 	}
 
+	if len(data)-pos < 4 {
+		return moerr.NewInvalidInput(ctx, "truncated COM_STMT_EXECUTE iteration count")
+	}
 	// skip iteration-count, always 1
 	pos += 4
 
@@ -2609,6 +2621,7 @@ func (mp *MysqlProtocolImpl) appendResultSetBinaryRow(mrs *MysqlResultSet, rowId
 
 		// Binary/varbinary will be sent out as varchar type.
 		case defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_STRING,
+			defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB,
 			defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_GEOMETRY:
 			if value, err := mrs.GetValue(mp.ctx, rowIdx, i); err != nil {
 				return err
@@ -2870,6 +2883,7 @@ func (mp *MysqlProtocolImpl) appendResultSetTextRow(mrs *MysqlResultSet, r uint6
 			}
 		// Binary/varbinary will be sent out as varchar type.
 		case defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_STRING,
+			defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB,
 			defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_GEOMETRY:
 			if value, err2 := mrs.GetValue(mp.ctx, r, i); err2 != nil {
 				return err2
@@ -3693,7 +3707,7 @@ func (mp *MysqlProtocolImpl) writeResultSetRow2(
 	var err error = nil
 
 	// XXX now we known COM_QUERY will use textRow, COM_STMT_EXECUTE use binaryRow
-	useBinaryRow := cmd == COM_STMT_EXECUTE
+	useBinaryRow := cmd == COM_STMT_EXECUTE || cmd == COM_STMT_FETCH
 
 	writeRows := func() error {
 		//make rows into the batch

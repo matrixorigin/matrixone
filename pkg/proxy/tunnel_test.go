@@ -1404,6 +1404,42 @@ func makePrepareOKPacket(columns, params uint16) []byte {
 	return msg
 }
 
+func TestTunnelCursorResponseBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deprecated bool
+		end        func(uint16) []byte
+	}{
+		{"legacy", false, makeLegacyEOFPacket},
+		{"deprecated", true, makeDeprecatedEOFPacket},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tun := &tunnel{clientDeprecatesEOF: tc.deprecated}
+			execute := []byte{10, 0, 0, 0, byte(frontend.COM_STMT_EXECUTE), 7, 0, 0, 0, 1, 1, 0, 0, 0}
+			require.True(t, tun.trackClientRequest(execute))
+			tun.trackServerResponse([]byte{1, 0, 0, 1, 1})
+			tun.trackServerResponse(makeSimplePacket("column definition"))
+			require.True(t, tun.hasInFlightClientRequest())
+			tun.trackServerResponse(tc.end(frontend.SERVER_STATUS_CURSOR_EXISTS))
+			require.False(t, tun.hasInFlightClientRequest())
+			fetch := []byte{9, 0, 0, 0, byte(frontend.COM_STMT_FETCH), 7, 0, 0, 0, 1, 0, 0, 0}
+			for _, status := range []uint16{frontend.SERVER_STATUS_CURSOR_EXISTS, frontend.SERVER_STATUS_LAST_ROW_SENT} {
+				require.True(t, tun.trackClientRequest(fetch))
+				// A binary row for one INT column can also parse as a generic OK packet.
+				row := []byte{6, 0, 0, 1, 0, 0, 1, 0, 0, 0}
+				reply := tun.trackServerResponse(row)
+				require.True(t, reply.preserveTxnStatus)
+				require.True(t, tun.hasInFlightClientRequest())
+				tun.trackServerResponse(tc.end(status))
+				require.False(t, tun.hasInFlightClientRequest())
+			}
+			require.True(t, tun.trackClientRequest([]byte{1, 0, 0, 0, byte(frontend.COM_PING)}))
+			tun.trackServerResponse(makeOKPacket(8))
+			require.False(t, tun.hasInFlightClientRequest())
+		})
+	}
+}
+
 func TestTunnelRequestBoundaryTracker(t *testing.T) {
 	t.Run("invalid and response-free packets", func(t *testing.T) {
 		var nilTunnel *tunnel

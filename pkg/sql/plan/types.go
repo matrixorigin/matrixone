@@ -307,6 +307,8 @@ type QueryBuilder struct {
 	odkuValidationParams map[int32]*plan.Expr
 	// Generated PK, UNIQUE and old-row lookups for a single VALUES row.
 	singleRowODKUProbes map[int32]bool
+	// Only these MARK consumers reduce UNKNOWN to false before MATCH SIMPLE.
+	nullableInsertFKMarks map[int32]bool
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
@@ -386,7 +388,7 @@ type QueryBuilder struct {
 	// write policy. Legacy DML also starts with a Query_SELECT plan.
 	collectSelectWarnings bool
 
-	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
+	deleteStreams map[uint64]deleteStream
 
 	// spill memory for aggregate function
 	aggSpillMem int64
@@ -417,6 +419,8 @@ type QueryBuilder struct {
 	// for plain INSERT/LOAD where no old rows exist.
 	irregularMaintSourceStep int32
 	irregularMaintDeleteStep int32
+	// Applies only to new entries. The same source can carry delete-only rows.
+	irregularMaintInsertFilter *plan.Expr
 	// The tagged original-PK reference survives pruning until the source SINK
 	// resolves it to its child's physical output position. SINK's own projection
 	// is metadata; the compiler dispatches the child batch unchanged.
@@ -424,6 +428,7 @@ type QueryBuilder struct {
 	irregularMaintDeletePkPos int32
 	irregularMaintDeletePkTyp plan.Type
 	irregularMaintIndexes     []*plan.IndexDef
+	fkWriters                 []dmlPlanCtx
 	irregularMaintTableDef    *plan.TableDef
 	irregularMaintObjRef      *plan.ObjectRef
 	irregularMaintSkipInsert  bool

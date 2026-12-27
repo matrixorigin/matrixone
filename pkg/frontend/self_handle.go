@@ -227,6 +227,10 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err != nil {
 			return
 		}
+	case *tree.ShowCreateProcedure:
+		return stats, showCreateProcedure(execCtx.reqCtx, ses, st)
+	case *tree.ShowCreateUserStmt:
+		return stats, showCreateUser(execCtx.reqCtx, ses, st)
 	case *tree.ShowVariables:
 		ses.EnterFPrint(FPShowVariables)
 		defer ses.ExitFPrint(FPShowVariables)
@@ -599,11 +603,13 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		defer ses.ExitFPrint(FPSetTransaction)
 		err = setTransactionCharacteristics(ses, execCtx, st)
 	case *tree.LockTableStmt:
-		ses.hasLockedTables.Store(true)
-	case *tree.UnLockTableStmt:
-		if ses.hasLockedTables.Swap(false) {
-			execCtx.txnOpt.byCommit = true
+		execCtx.txnOpt.pendingLocks, err = acquireExplicitTableLocks(ses, execCtx, st)
+		if err != nil {
+			return
 		}
+	case *tree.UnLockTableStmt:
+		// Commit data first. Only then may a blocked writer resume.
+		execCtx.txnOpt.byCommit = ses.tableLocks.Load() != nil
 	case *tree.BackupStart:
 		ses.EnterFPrint(FPBackupStart)
 		defer ses.ExitFPrint(FPBackupStart)

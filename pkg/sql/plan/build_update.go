@@ -533,7 +533,37 @@ func generatedUpdateExpr(builder *QueryBuilder, col *ColDef, input []*Expr, rowP
 	return substituteColRefsInExpr(value, lookup, 0)
 }
 
-func appendForeignKeyGeneratedUpdate(
+func updateRowPositions(table *TableDef, updates map[string]int) []int {
+	rowPositions := make([]int, len(table.Cols))
+	for i, col := range table.Cols {
+		rowPositions[i] = i
+		if pos, assigned := updates[col.Name]; assigned {
+			rowPositions[i] = pos
+		}
+	}
+	return rowPositions
+}
+
+// Both assignment validation and projection use the same dependency closure.
+// An empty, non-nil slice records that no generated column is affected.
+func (up *dmlPlanCtx) prepareFKGeneratedColumns() error {
+	if up.fkGenerated != nil {
+		return nil
+	}
+	generated, err := affectedGeneratedColumns(up.tableDef, slices.Collect(maps.Keys(up.updateColPosMap)))
+	if err != nil {
+		return err
+	}
+	if generated == nil {
+		generated = []int{}
+	}
+	up.fkGenerated = generated
+	return nil
+}
+
+// A cascade and a generated expression can change different parts of one
+// key. Check that key once, after materializing the complete new row.
+func appendForeignKeyUpdate(
 	builder *QueryBuilder, bindCtx *BindContext, last int32, rowTag int32, update *dmlPlanCtx,
 ) (int32, int32, error) {
 	table := update.tableDef
@@ -549,29 +579,21 @@ func appendForeignKeyGeneratedUpdate(
 			return last, rowTag, err
 		}
 	}
-	if !hasGenerated {
-		return last, rowTag, nil
-	}
-
-	names := make([]string, 0, len(update.updateColPosMap))
-	for name := range update.updateColPosMap {
-		names = append(names, name)
-	}
-	generated, err := affectedGeneratedColumns(table, names)
-	if err != nil || len(generated) == 0 {
-		return last, rowTag, err
-	}
-	rowPositions := make([]int, len(table.Cols))
-	for i, col := range table.Cols {
-		rowPositions[i] = i
-		if pos, assigned := update.updateColPosMap[col.Name]; assigned {
-			rowPositions[i] = pos
+	if hasGenerated {
+		if err := update.prepareFKGeneratedColumns(); err != nil {
+			return -1, rowTag, err
 		}
 	}
+	var err error
+	generated := update.fkGenerated
+	if len(generated) == 0 && len(update.fkRechecks) == 0 {
+		return last, rowTag, nil
+	}
+	rowPositions := updateRowPositions(table, update.updateColPosMap)
 	for _, i := range generated {
 		col := table.Cols[i]
-		changesPK := table.Pkey != nil && slices.Contains(table.Pkey.Names, col.Name)
-		if reason := unsupportedGeneratedKeyChange(update, col, changesPK); reason != "" {
+		changesPK := slices.Contains(table.Pkey.GetNames(), col.Name)
+		if reason := unsupportedGeneratedKeyChange(builder, table, col, changesPK); reason != "" {
 			// After this assertion, later columns and the writer can use the
 			// existing value. Keep the key out of the index update assignments.
 			last, err = appendUnchangedGeneratedKeyCheck(builder, bindCtx, last, rowTag, col, i, rowPositions, reason)
@@ -590,10 +612,12 @@ func appendForeignKeyGeneratedUpdate(
 	}
 	var checked, restricted []*plan.ForeignKeyDef
 	for _, fk := range table.Fkeys {
-		if updatedGeneratedFKColumn(table, fk, generated, rowPositions) == "" {
+		if !slices.Contains(update.fkRechecks, fk) && !slices.ContainsFunc(generated, func(i int) bool {
+			return rowPositions[i] != i && slices.Contains(fk.Cols, table.Cols[i].ColId)
+		}) {
 			continue
 		}
-		stable, err := generatedFKParentIsStable(builder, bindCtx, update.fkActionRoot, fk.ForeignTbl)
+		stable, err := update.canLookupParentKey(builder, bindCtx, fk)
 		if err != nil {
 			return -1, rowTag, err
 		}
@@ -604,9 +628,7 @@ func appendForeignKeyGeneratedUpdate(
 		}
 	}
 	if len(restricted) > 0 {
-		restrictedTable := *table
-		restrictedTable.Fkeys = restricted
-		last, err = appendGeneratedOutgoingFKChecks(builder, bindCtx, last, rowTag, &restrictedTable, generated, rowPositions)
+		last, err = appendRestrictedFKChecks(builder, bindCtx, last, rowTag, table, restricted, rowPositions)
 		if err != nil {
 			return -1, rowTag, err
 		}
@@ -616,26 +638,30 @@ func appendForeignKeyGeneratedUpdate(
 	}
 	checkedTable := *table
 	checkedTable.Fkeys = checked
-	return appendGeneratedOutgoingFKLookup(builder, bindCtx, last, rowTag, &checkedTable, rowPositions)
+	return appendOutgoingFKLookup(builder, bindCtx, last, rowTag, &checkedTable, rowPositions)
 }
 
-func updatedGeneratedFKColumn(table *TableDef, fk *plan.ForeignKeyDef, generated, rowPositions []int) string {
-	for _, i := range generated {
-		col := table.Cols[i]
-		if rowPositions[i] != i && slices.Contains(fk.Cols, col.ColId) {
-			return col.Name
-		}
+// The shared action graph is complete before rewrites are bound. A parent
+// may be rewritten without changing the referenced key. Only deletions and
+// assignments to a key component (including generated ones) invalidate it.
+func (up *dmlPlanCtx) canLookupParentKey(builder *QueryBuilder, bindCtx *BindContext, fk *plan.ForeignKeyDef) (bool, error) {
+	root, parent := up.fkActionRoot, fk.ForeignTbl
+	if root == 0 || parent == 0 || parent == root {
+		return false, nil
 	}
-	return ""
+	if up.deleteActions == nil {
+		return fkParentIsStable(builder, bindCtx, root, parent)
+	}
+	if _, deleted := builder.deleteStreams[parent]; deleted {
+		return false, nil
+	}
+	return !up.deleteActions[parent].rewritesKey(fk.ForeignCols), nil
 }
 
 // An outgoing parent can be checked against the current snapshot only when
 // this statement cannot change it. Actions flow from the sole explicit target
 // to its FK descendants, so walk upstream from the prospective parent.
-func generatedFKParentIsStable(builder *QueryBuilder, bindCtx *BindContext, root, parent uint64) (bool, error) {
-	if root == 0 || parent == 0 {
-		return false, nil
-	}
+func fkParentIsStable(builder *QueryBuilder, bindCtx *BindContext, root, parent uint64) (bool, error) {
 	pending := []uint64{parent}
 	seen := make(map[uint64]struct{})
 	for len(pending) > 0 {
@@ -666,50 +692,28 @@ func generatedFKParentIsStable(builder *QueryBuilder, bindCtx *BindContext, root
 
 // If a parent may change in this statement, the snapshot alone cannot prove a
 // new reference. Retain the existing unchanged/NULL rule for those parents.
-func appendGeneratedOutgoingFKChecks(
+func appendRestrictedFKChecks(
 	builder *QueryBuilder, bindCtx *BindContext, last int32, rowTag int32,
-	table *TableDef, generated, rowPositions []int,
+	table *TableDef, restricted []*plan.ForeignKeyDef, rowPositions []int,
 ) (int32, error) {
-	var projection []*Expr
-	assertions := make([]*Expr, 0, len(table.Fkeys))
+	projection := getProjectionByLastNodeWithTag(builder, last, rowTag)
+	assertions := make([]*Expr, 0, len(restricted))
 	ctx := builder.GetContext()
-	for _, fk := range table.Fkeys {
-		generatedName := updatedGeneratedFKColumn(table, fk, generated, rowPositions)
-		if generatedName == "" {
-			continue
-		}
-		if projection == nil {
-			projection = getProjectionByLastNodeWithTag(builder, last, rowTag)
-		}
-		nullableParts := make([]*Expr, 0, len(fk.Cols)+1)
-		for i, col := range table.Cols {
-			if !slices.Contains(fk.Cols, col.ColId) {
-				continue
-			}
-			final := projection[rowPositions[i]]
-			isNull, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*Expr{DeepCopyExpr(final)})
-			if err != nil {
-				return -1, err
-			}
-			nullableParts = append(nullableParts, isNull)
-		}
-		unchanged, err := generatedOutgoingFKUnchanged(ctx, table, fk, projection, rowPositions)
+	for _, fk := range restricted {
+		unchanged, err := outgoingFKUnchanged(ctx, table, fk, projection, rowPositions)
 		if err != nil {
 			return -1, err
 		}
-		allowed, err := combinePlanDisjunction(ctx, append(nullableParts, unchanged))
+		allowed, err := nullableOrUnchangedFK(ctx, table, fk, projection, rowPositions, unchanged)
 		if err != nil {
 			return -1, err
 		}
 		assert, err := bindForeignKeyUpdateAssertion(ctx, allowed,
-			fmt.Sprintf("foreign key action changing generated column '%s' constrained by another foreign key", generatedName))
+			fmt.Sprintf("foreign key action changing reference '%s' to a potentially modified parent key", fk.Name))
 		if err != nil {
 			return -1, err
 		}
 		assertions = append(assertions, assert)
-	}
-	if len(assertions) == 0 {
-		return last, nil
 	}
 	if rowTag != 0 {
 		projection = nil // column remapping builds the executable projection
@@ -717,7 +721,23 @@ func appendGeneratedOutgoingFKChecks(
 	return builder.appendRowBoundFilter(bindCtx, last, assertions, projection), nil
 }
 
-func generatedOutgoingFKUnchanged(ctx context.Context, table *TableDef, fk *plan.ForeignKeyDef, projection []*Expr, rowPositions []int) (*Expr, error) {
+func nullableOrUnchangedFK(ctx context.Context, table *TableDef, fk *plan.ForeignKeyDef, projection []*Expr, rowPositions []int, unchanged *Expr) (*Expr, error) {
+	nullableParts := make([]*Expr, 0, len(fk.Cols)+1)
+	for i, col := range table.Cols {
+		if !slices.Contains(fk.Cols, col.ColId) {
+			continue
+		}
+		final := projection[rowPositions[i]]
+		isNull, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*Expr{DeepCopyExpr(final)})
+		if err != nil {
+			return nil, err
+		}
+		nullableParts = append(nullableParts, isNull)
+	}
+	return combinePlanDisjunction(ctx, append(nullableParts, unchanged))
+}
+
+func outgoingFKUnchanged(ctx context.Context, table *TableDef, fk *plan.ForeignKeyDef, projection []*Expr, rowPositions []int) (*Expr, error) {
 	parts := make([]*Expr, 0, len(fk.Cols))
 	for i, col := range table.Cols {
 		if rowPositions[i] == i || !slices.Contains(fk.Cols, col.ColId) {
@@ -738,7 +758,7 @@ func generatedOutgoingFKUnchanged(ctx context.Context, table *TableDef, fk *plan
 // Use the ordinary child FK key locks and MATCH SIMPLE lookup on the final
 // row. Legacy DELETE/UPDATE build actions after column remapping, so isolate
 // their new tagged lookup behind a sink and remap only that subtree.
-func appendGeneratedOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext, last, rowTag int32,
+func appendOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext, last, rowTag int32,
 	table *TableDef, rowPositions []int) (int32, int32, error) {
 	positional := builder.sinkColRef != nil
 	lookupTag := builder.genNewBindTag()
@@ -753,16 +773,16 @@ func appendGeneratedOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext
 	}
 	firstLookupStep := len(builder.qry.Steps)
 	projection := getProjectionByLastNodeWithTag(builder, last, lookupTag)
-	last, oks, err := builder.appendModernChildFkMarkOks(bindCtx, table, last, lookupTag, func(name string) int32 {
+	last, oks, err := builder.appendChildFKChecks(bindCtx, table, last, lookupTag, func(name string) int32 {
 		return int32(rowPositions[table.Name2ColIndex[name]])
-	})
+	}, fkCheckCascade, projection)
 	if err != nil {
 		return -1, rowTag, err
 	}
 	ctx := builder.GetContext()
 	assertions := make([]*Expr, len(oks))
 	for i, ok := range oks {
-		unchanged, err := generatedOutgoingFKUnchanged(ctx, table, table.Fkeys[i], projection, rowPositions)
+		unchanged, err := outgoingFKUnchanged(ctx, table, table.Fkeys[i], projection, rowPositions)
 		if err != nil {
 			return -1, rowTag, err
 		}
@@ -770,11 +790,7 @@ func appendGeneratedOutgoingFKLookup(builder *QueryBuilder, bindCtx *BindContext
 		if err != nil {
 			return -1, rowTag, err
 		}
-		assertions[i], err = BindFuncExprImplByPlanExpr(ctx, "assert", []*Expr{
-			allowed,
-			makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails"),
-			makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
-		})
+		assertions[i], err = builder.assertParentExists(allowed)
 		if err != nil {
 			return -1, rowTag, err
 		}
@@ -848,11 +864,10 @@ func appendUnchangedGeneratedKeyCheck(
 	return builder.appendRowBoundFilter(bindCtx, last, []*Expr{assert}, projection), nil
 }
 
-func unsupportedGeneratedKeyChange(update *dmlPlanCtx, col *ColDef, changesPK bool) string {
-	table := update.tableDef
-	if update.preserveUpdateSourceProjection {
-		// REPLACE builds this plan before remapping. The index writer
-		// expects the caller to have already remapped the input.
+func unsupportedGeneratedKeyChange(builder *QueryBuilder, table *TableDef, col *ColDef, changesPK bool) string {
+	// REPLACE is bound as INSERT. Its generated-key restriction
+	// is independent of how the shared DELETE input is projected.
+	if builder.qry.StmtType == plan.Query_INSERT {
 		for _, index := range table.Indexes {
 			if index.TableExist && slices.ContainsFunc(index.Parts, func(part string) bool {
 				return catalog.ResolveAlias(part) == col.Name

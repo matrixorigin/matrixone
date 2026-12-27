@@ -193,11 +193,13 @@ type FeTxnOption struct {
 	//or error types that need to roll back the whole txn.
 	byRollback bool
 	// Published after the temporary evaluation workspace succeeds.
+	pendingLocks     *explicitTableLocks
 	nextAccessMode   tree.AccessModeType
 	nextTxnIsolation tree.IsolationLevelType
 }
 
 func (opt *FeTxnOption) Close() {
+	opt.pendingLocks = nil
 	opt.byBegin = false
 	opt.startsTxn = false
 	opt.statementRollbackReady = false
@@ -368,7 +370,7 @@ func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inherited *t
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
-	execCtx.txnOpt.startsTxn = execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe()
+	execCtx.txnOpt.startsTxn = execCtx.txnOpt.byBegin || isLockTableStatement(stmt) || !th.inActiveTxnUnsafe()
 	if execCtx.txnOpt.startsTxn {
 		//commit existed txn anyway
 		readOnly, sessionWorkspace, isolation := th.startingCharacteristics(execCtx, stmt)
@@ -449,6 +451,16 @@ func (th *TxnHandler) createUnsafe(execCtx *ExecCtx, snapshot *txnSnapshotMode) 
 			incTransactionErrorsCounter(tenant, tenantId, metric.SQLTypeBegin)
 		}
 	}()
+	// A new LOCK TABLES or START TRANSACTION ends the previous lock
+	// set only after the preceding data transaction has finished.
+	switch execCtx.stmt.(type) {
+	case *tree.LockTableStmt, *tree.BeginTransaction:
+		if ses, ok := execCtx.ses.(*Session); ok {
+			if err = ses.releaseTableLocks(execCtx.reqCtx); err != nil {
+				return err
+			}
+		}
+	}
 	err = th.createTxnOpUnsafe(execCtx, snapshot)
 	if err != nil {
 		return err
@@ -621,6 +633,21 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx, snapshot *txnSnapshotM
 		opts = append(opts, txnclient.WithReadOnlySnapshot(backSes.readSnapshot))
 	}
 
+	// Only a session with explicit table locks can borrow its owner's
+	// bindings. An UNLOCK must remain possible even if the owner was lost.
+	var held *explicitTableLocks
+	if ses, ok := execCtx.ses.(*Session); ok {
+		if _, unlock := execCtx.stmt.(*tree.UnLockTableStmt); !unlock {
+			held = ses.tableLocks.Load()
+		}
+	}
+	if held != nil {
+		if err := held.owner.CheckLockTableBinds(execCtx.reqCtx); err != nil {
+			return err
+		}
+		opts = append(opts, txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic), txnclient.WithTxnSkipLock(held.ids, held.modes))
+	}
+
 	// TxnClient.New uses this context for admission and snapshot acquisition.
 	// The workspace and terminal operations still use the long-lived txnCtx.
 	admissionCtx := th.txnCtx
@@ -653,6 +680,15 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx, snapshot *txnSnapshotM
 	}
 	if th.txnOp == nil {
 		return moerr.NewInternalError(execCtx.reqCtx, "NewTxnOperator: txnClient new a null txn")
+	}
+	if held != nil {
+		// The TN must validate the original lock bindings at every data
+		// commit even though its lock operators do not re-lock these tables.
+		for _, binding := range held.bindings {
+			if err := th.txnOp.AddLockTable(binding); err != nil {
+				return err
+			}
+		}
 	}
 	return err
 }

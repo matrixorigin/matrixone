@@ -1376,6 +1376,8 @@ message PreInsertCtx {
   Expr cluster_by_expr = 6;
   bool is_old_update = 7;
   bool is_new_update = 8;
+  // Check the assigned image before conflict resolution can discard it.
+  bool validate_partition = 9;
 }
 
 // RuntimeFilterKeyEncoding records the versioned producer-side closure
@@ -1918,6 +1920,7 @@ message AlterTable {
       AlterTableAlterAutoUpdate alter_auto_update = 13;
       AlterTableAutoIncrement alter_auto_increment = 14;
       string disable_check = 15;
+      AlterTableName rename_index = 16;
     }
   }
   string database = 1;
@@ -2200,6 +2203,11 @@ message UpdateUniqueCtx {
   repeated UpdateUniqueKey keys = 3 [(gogoproto.nullable) = false];
   repeated UpdateUniqueValue values = 4 [(gogoproto.nullable) = false];
   repeated UpdateUniqueCheck checks = 5 [(gogoproto.nullable) = false];
+  // REPLACE keeps only the final owner of every incoming key.
+  bool keep_last = 6;
+  // Nonzero for an outer join whose matched columns start at this offset.
+  // A repeated match clears those columns without discarding the input.
+  int32 match_start = 7;
 }
 
 message UpdateCountCtx {

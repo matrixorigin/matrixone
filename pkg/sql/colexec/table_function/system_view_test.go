@@ -577,6 +577,8 @@ func (m *mockHKClient) UpdateNonVotingLocality(ctx context.Context, locality pb.
 	return nil
 }
 
+func (*mockHKClient) UpdateGCReader(context.Context, pb.GCReaderUpdate) error { return nil }
+
 func (m *mockHKClient) SendCNHeartbeat(ctx context.Context, hb pb.CNStoreHeartbeat) (pb.CommandBatch, error) {
 	return pb.CommandBatch{}, nil
 }

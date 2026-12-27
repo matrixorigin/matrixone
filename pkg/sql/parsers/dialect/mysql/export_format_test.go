@@ -237,3 +237,24 @@ func TestExportFormatInvalidCases(t *testing.T) {
 		})
 	}
 }
+
+func TestOptionalExportEnclosure(t *testing.T) {
+	const prefix = "select 1 into outfile 'x' fields "
+	for _, tc := range []struct {
+		fields, separator string
+		header            bool
+	}{
+		{"optionally enclosed by '|'", "\t", false},
+		{"terminated by ',' optionally enclosed by '|' header 'true'", ",", true},
+	} {
+		stmt, err := ParseOne(context.Background(), prefix+tc.fields, 1)
+		require.NoError(t, err)
+		ep := stmt.(*tree.Select).Ep
+		require.True(t, ep.Fields.Optionally)
+		require.Equal(t, tc.separator, ep.Fields.Terminated.Value)
+		require.Equal(t, byte('|'), ep.Fields.EnclosedBy.Value)
+		require.Equal(t, tc.header, ep.Header)
+	}
+	_, err := ParseOne(context.Background(), prefix+"optionally enclosed by 'xx'", 1)
+	require.Error(t, err)
+}

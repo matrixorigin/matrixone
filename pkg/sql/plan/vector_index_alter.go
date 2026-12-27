@@ -16,12 +16,9 @@ package plan
 
 import (
 	"encoding/json"
-	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -48,10 +45,8 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 		return nil, nil
 	}
 
-	type includeUpdate struct {
-		algoParams string
-	}
-	updatedByIndexName := make(map[string]includeUpdate)
+	// COPY creates fresh catalog rows. INPLACE publishes the surviving
+	// physical members after REINDEX and AUTO_UPDATE finish merging options.
 	for _, indexDef := range tableDef.Indexes {
 		if indexDef == nil || !strings.EqualFold(indexDef.IndexAlgo, algo) {
 			continue
@@ -80,33 +75,17 @@ func renameIncludedColumnsForAlgo(tableDef *planpb.TableDef, algo, oldColName, n
 			return nil, err
 		}
 		params[catalog.IncludedColumns] = encodedIncludeColumns
-		algoParams, err := catalog.IndexParamsMapToJsonString(params)
+		vars, err := catalog.IndexParamsSessionVars(indexDef.IndexAlgoParams)
+		if err != nil {
+			return nil, err
+		}
+		algoParams, err := catalog.IndexParamsMapToJsonStringWithSessionVars(params, vars)
 		if err != nil {
 			return nil, err
 		}
 		indexDef.IndexAlgoParams = algoParams
-		update := includeUpdate{algoParams: algoParams}
-		updatedByIndexName[indexDef.IndexName] = update
 	}
-
-	if len(updatedByIndexName) == 0 {
-		return nil, nil
-	}
-
-	indexNames := make([]string, 0, len(updatedByIndexName))
-	for indexName := range updatedByIndexName {
-		indexNames = append(indexNames, indexName)
-	}
-	sort.Strings(indexNames)
-
-	sqls := make([]string, 0, len(indexNames))
-	for _, indexName := range indexNames {
-		update := updatedByIndexName[indexName]
-		sqls = append(sqls, fmt.Sprintf(
-			"update `mo_catalog`.`mo_indexes` set algo_params = '%s' where table_id = %d and name = '%s' ; ",
-			sqlquote.EscapeString(update.algoParams), tableDef.TblId, sqlquote.EscapeString(indexName)))
-	}
-	return sqls, nil
+	return nil, nil
 }
 
 func marshalRenamedIncludeColumns(existing string, cols []string) (string, error) {

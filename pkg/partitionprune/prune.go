@@ -39,6 +39,12 @@ func Prune(proc *process.Process, bat *batch.Batch, metadata partition.Partition
 // PruneProjected accepts absolute batch slots in PartitionColumnPositions
 // order. A nil projection denotes a full row in table order.
 func PruneProjected(proc *process.Process, bat *batch.Batch, metadata partition.PartitionMetadata, slots []int) (partitionservice.PruneResult, error) {
+	return PruneImage(proc, bat, metadata, slots, nil)
+}
+
+// PruneImage routes only rows with a non-NULL identity for this action.
+// Partition keys themselves may be nullable and cannot serve as presence bits.
+func PruneImage(proc *process.Process, bat *batch.Batch, metadata partition.PartitionMetadata, slots []int, identity *vector.Vector) (partitionservice.PruneResult, error) {
 	var mapping map[int32]int
 	if slots != nil && len(metadata.Partitions) > 0 {
 		positions := p.PartitionColumnPositions(metadata.Partitions[0].Expr)
@@ -55,24 +61,68 @@ func PruneProjected(proc *process.Process, bat *batch.Batch, metadata partition.
 	}
 
 	bats := make([]*batch.Batch, 0, len(metadata.Partitions))
-	actual := 0
-	for _, pt := range metadata.Partitions {
-		res, err := prunePartitionByExpr(proc, bat, pt, mapping)
-		if err != nil {
-			for _, b := range bats {
-				b.Clean(proc.Mp())
-			}
-			return partitionservice.PruneResult{}, err
+	err := route(proc, bat, metadata.Partitions, mapping, identity, func(rows []int64) error {
+		if len(rows) == 0 {
+			// Keep partition ordinals aligned without allocating empty vectors.
+			bats = append(bats, batch.EmptyBatch)
+			return nil
 		}
-		bats = append(bats, res)
-		actual += res.RowCount()
+		part, err := copyRows(proc, bat, rows)
+		if err == nil {
+			bats = append(bats, part)
+		}
+		return err
+	})
+	if err != nil {
+		for _, b := range bats {
+			b.Clean(proc.Mp())
+		}
+		return partitionservice.PruneResult{}, err
 	}
-	result := partitionservice.NewPruneResult(bats, metadata.Partitions, proc.Mp())
-	if bat.RowCount() != actual {
-		result.Close()
-		return partitionservice.PruneResult{}, moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list")
+	return partitionservice.NewPruneResult(bats, metadata.Partitions, proc.Mp()), nil
+}
+
+// Validate checks every assigned input before conflict resolution without
+// materializing a second copy of the rows.
+func Validate(proc *process.Process, bat *batch.Batch, partitions []partition.Partition) error {
+	return route(proc, bat, partitions, nil, nil, nil)
+}
+
+func route(
+	proc *process.Process, bat *batch.Batch, partitions []partition.Partition,
+	mapping map[int32]int, identity *vector.Vector, emit func([]int64) error,
+) error {
+	if identity != nil && identity.AllNull() {
+		return nil
 	}
-	return result, nil
+	// Check coverage per row. A double match must not hide a missing one.
+	seen := make([]bool, bat.RowCount())
+	rows := vector.GetSels()
+	defer func() { vector.PutSels(rows) }()
+	for _, pt := range partitions {
+		var err error
+		rows, err = partitionRows(proc, bat, pt, mapping, identity, rows[:0])
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if seen[row] {
+				return moerr.NewInvalidInput(proc.Ctx, "Table has multiple partitions for value from column_list")
+			}
+			seen[row] = true
+		}
+		if emit != nil {
+			if err := emit(rows); err != nil {
+				return err
+			}
+		}
+	}
+	for row, found := range seen {
+		if !found && (identity == nil || !identity.IsNull(uint64(row))) {
+			return moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list")
+		}
+	}
+	return nil
 }
 
 // PrunePartitionByExpr returns the rows matching one partition.
@@ -81,7 +131,12 @@ func PrunePartitionByExpr(proc *process.Process, bat *batch.Batch, pt partition.
 	if partitionIndex >= 0 {
 		mapping = map[int32]int{mustGetColPosition(pt.Expr): int(partitionIndex)}
 	}
-	return prunePartitionByExpr(proc, bat, pt, mapping)
+	rows, err := partitionRows(proc, bat, pt, mapping, nil, vector.GetSels())
+	defer vector.PutSels(rows)
+	if err != nil {
+		return nil, err
+	}
+	return copyRows(proc, bat, rows)
 }
 
 // A projected slot already includes any row ID. Only the full-row layout
@@ -116,7 +171,10 @@ func bindPartitionSlots(expr *plan.Expr, mapping map[int32]int, width int) error
 	return nil
 }
 
-func prunePartitionByExpr(proc *process.Process, bat *batch.Batch, pt partition.Partition, mapping map[int32]int) (*batch.Batch, error) {
+func partitionRows(
+	proc *process.Process, bat *batch.Batch, pt partition.Partition,
+	mapping map[int32]int, identity *vector.Vector, rows []int64,
+) ([]int64, error) {
 	expr := pt.Expr
 	if mapping != nil {
 		expr = p.DeepCopyExpr(expr)
@@ -124,53 +182,40 @@ func prunePartitionByExpr(proc *process.Process, bat *batch.Batch, pt partition.
 		expr = pt.ExprWithRowID
 	}
 	if expr == nil || bat.VectorCount() == 0 {
-		return nil, moerr.NewInternalError(proc.Ctx, "missing partition expression or input")
+		return rows, moerr.NewInternalError(proc.Ctx, "missing partition expression or input")
 	}
 	if err := bindPartitionSlots(expr, mapping, bat.VectorCount()); err != nil {
-		return nil, err
+		return rows, err
 	}
 
-	// Create an expression executor to evaluate the partition expression
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
+	vec, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{bat})
 	if err != nil {
-		return nil, err
+		return rows, err
 	}
-	defer executor.Free()
+	defer free()
 
-	// Evaluate the expression against the input batch
-	vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
-	if err != nil {
-		return nil, err
+	chosen := vector.GenerateFunctionFixedTypeParameter[bool](vec)
+	for i := range bat.RowCount() {
+		if match, null := chosen.GetValue(uint64(i)); match && !null && (identity == nil || !identity.IsNull(uint64(i))) {
+			rows = append(rows, int64(i))
+		}
 	}
+	return rows, nil
+}
 
-	// Get the boolean results indicating which rows match the partition criteria
-	chosen := vector.MustFixedColNoTypeCheck[bool](vec)
-
+func copyRows(proc *process.Process, bat *batch.Batch, rows []int64) (*batch.Batch, error) {
 	res := batch.NewWithSize(bat.VectorCount())
 	// Lock windows can leave unreferenced slots empty.
 	for i, v := range bat.Vecs {
-		if v != nil {
-			res.Vecs[i] = vector.NewVec(*v.GetType())
+		if v == nil {
+			continue
+		}
+		res.Vecs[i] = vector.NewVec(*v.GetType())
+		if err := res.Vecs[i].Union(v, rows, proc.Mp()); err != nil {
+			res.Clean(proc.Mp())
+			return nil, err
 		}
 	}
-	rows := 0
-	for i, c := range chosen {
-		if c {
-			rows++
-			for j, v := range res.Vecs {
-				if v == nil {
-					continue
-				}
-				err = v.UnionOne(bat.Vecs[j], int64(i), proc.Mp())
-				if err != nil {
-					res.Clean(proc.Mp())
-					return nil, err
-				}
-			}
-		}
-	}
-
-	// Set the row count of the result batch
-	res.SetRowCount(rows)
+	res.SetRowCount(len(rows))
 	return res, nil
 }
