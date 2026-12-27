@@ -225,16 +225,10 @@ func TestProtoP305ResultColumnOriginAndMultipleKey(t *testing.T) {
 	require.Equal(t, uint32(types.CharsetUTF8MB4Bin), framedCols[0].Typ.Charset)
 
 	// Explicit cast_index_to_set_value on a non-SET column must not inherit source origin or key flags
-	nonSetExpr := &pb.Expr{
-		Typ: pb.Type{Id: int32(types.T_varchar)},
-		Expr: &pb.Expr_F{F: &pb.Function{
-			Func: &pb.ObjectRef{ObjName: moSetCastIndexToValueFun},
-			Args: []*pb.Expr{
-				{Typ: pb.Type{Id: int32(types.T_varchar)}, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_Sval{Sval: "a,b"}}}},
-				{Typ: pb.Type{Id: int32(types.T_uint64), NotNullable: true}, Expr: &pb.Expr_Col{Col: &pb.ColRef{ColPos: 0, Name: "id"}}},
-			},
-		}},
-	}
+	nonSetExpr := pb.NewFunctionExpr(pb.Type{Id: int32(types.T_varchar)}, &pb.ObjectRef{ObjName: moSetCastIndexToValueFun}, []*pb.Expr{
+		{Typ: pb.Type{Id: int32(types.T_varchar)}, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_Sval{Sval: "a,b"}}}},
+		{Typ: pb.Type{Id: int32(types.T_uint64), NotNullable: true}, Expr: &pb.Expr_Col{Col: &pb.ColRef{ColPos: 0, Name: "id"}}},
+	})
 	require.Nil(t, resultColumnDirectColRef(nonSetExpr))
 }
 

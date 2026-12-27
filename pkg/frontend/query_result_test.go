@@ -92,14 +92,7 @@ func TestRetryDiscardOutputRetainsSaverOnCleanupFailure(t *testing.T) {
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 
-			ses.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			ses.SetTenantInfo(GetBackgroundTenant())
 
 			proc := testutil.NewProcess(t)
 			pu := getPu("")
@@ -223,14 +216,7 @@ func newTestSession(t *testing.T, ctrl *gomock.Controller) *Session {
 	//new session
 	ses := NewSession(context.TODO(), "", proto, testPool)
 	catalog.SetupDefines("")
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
@@ -740,14 +726,7 @@ func Test_checkPrivilege(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		uuids := []string{
@@ -832,14 +811,7 @@ func TestCursorRetryAbortAttemptPreservesPlanForPublication(t *testing.T) {
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 
-			ses.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			ses.SetTenantInfo(GetBackgroundTenant())
 
 			proc := testutil.NewProcess(t)
 			proc.Base.FileService = getPu("").FileService
@@ -968,14 +940,7 @@ func TestRetryDiscardOutputAbortsPerformSavedResult(t *testing.T) {
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 
-			ses.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			ses.SetTenantInfo(GetBackgroundTenant())
 
 			proc := testutil.NewProcess(t)
 			proc.Base.FileService = getPu("").FileService

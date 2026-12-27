@@ -200,16 +200,7 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 	prefixLengths map[string]int,
 ) (*plan.Expr, error) {
 	colName := catalog.ResolveAlias(part)
-	expr := &plan.Expr{
-		Typ: colType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: inputTag,
-				ColPos: colPos,
-				Name:   colName,
-			},
-		},
-	}
+	expr := plan.NewColExpr(colType, inputTag, colPos, colName)
 
 	length := indexPartPrefixLength(part, prefixLengths)
 	if length <= 0 {
@@ -295,10 +286,7 @@ func (builder *QueryBuilder) makeDMLIndexPartColExpr(
 		return builder.makeIndexPartExpr(inputTag, colPos, part, colType, prefixLengths)
 	}
 	colName := catalog.ResolveAlias(part)
-	inputExpr := &plan.Expr{
-		Typ:  colType,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: inputTag, ColPos: colPos, Name: colName}},
-	}
+	inputExpr := plan.NewColExpr(colType, inputTag, colPos, colName)
 	return builder.makeDMLIndexPartExpr(inputExpr, colType, part, prefixLengths, idxDef)
 }
 
@@ -332,10 +320,7 @@ func (builder *QueryBuilder) makeInsertSecondaryIndexPartExpr(
 	if !ok {
 		return nil, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", partName)
 	}
-	inputExpr := &plan.Expr{
-		Typ:  selectNode.ProjectList[colPos].Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: colPos, Name: partName}},
-	}
+	inputExpr := plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectTag, colPos, partName)
 	return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, part, prefixLengths, idxDef)
 }
 
@@ -699,10 +684,7 @@ func (builder *QueryBuilder) appendODKUActionNotNullAssertions(
 		// schema is NOT NULL. Do not let expression folding use the destination
 		// declaration to prove the assertion unnecessary.
 		colType.NotNullable = false
-		colExpr := &plan.Expr{
-			Typ:  colType,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: colIdx}},
-		}
+		colExpr := GetColExpr(colType, selectTag, colIdx)
 		assertion, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(), "_not_null_assert", []*plan.Expr{
 				colExpr,
@@ -936,15 +918,9 @@ func (builder *QueryBuilder) appendOnDupIrregularMaintSource(
 				"ON DUPLICATE KEY UPDATE cannot locate the physical-change marker for irregular index maintenance")
 		}
 		changedID := builder.appendNode(&plan.Node{
-			NodeType: plan.Node_FILTER,
-			Children: []int32{changedScanID},
-			FilterList: []*plan.Expr{{
-				Typ: changedScan.ProjectList[physicalChangedPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: finalProjTag,
-					ColPos: physicalChangedPos,
-				}},
-			}},
+			NodeType:   plan.Node_FILTER,
+			Children:   []int32{changedScanID},
+			FilterList: []*plan.Expr{GetColExpr(changedScan.ProjectList[physicalChangedPos].Typ, finalProjTag, physicalChangedPos)},
 		}, bindCtx)
 		changedSinkID := appendSinkNodeWithTag(builder, bindCtx, changedID, finalProjTag)
 		maintStep = builder.appendStep(changedSinkID)
@@ -961,13 +937,7 @@ func (builder *QueryBuilder) appendOnDupIrregularMaintSource(
 			return 0, moerr.NewInternalError(builder.GetContext(),
 				"ON DUPLICATE KEY UPDATE cannot locate the old-row marker for irregular index maintenance")
 		}
-		oldRowMarker := &plan.Expr{
-			Typ: newRowsScan.ProjectList[newRowMarkerPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: finalProjTag,
-				ColPos: newRowMarkerPos,
-			}},
-		}
+		oldRowMarker := GetColExpr(newRowsScan.ProjectList[newRowMarkerPos].Typ, finalProjTag, newRowMarkerPos)
 		isNewRow, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(), "isnull", []*plan.Expr{oldRowMarker})
 		if err != nil {
@@ -995,25 +965,13 @@ func (builder *QueryBuilder) appendOnDupIrregularMaintSource(
 			return 0, moerr.NewInternalError(builder.GetContext(),
 				"ON DUPLICATE KEY UPDATE cannot locate an irregular index value-change marker")
 		}
-		oldRowMarker := &plan.Expr{
-			Typ: changedRowsScan.ProjectList[newRowMarkerPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: finalProjTag,
-				ColPos: newRowMarkerPos,
-			}},
-		}
+		oldRowMarker := GetColExpr(changedRowsScan.ProjectList[newRowMarkerPos].Typ, finalProjTag, newRowMarkerPos)
 		isNewRow, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(), "isnull", []*plan.Expr{oldRowMarker})
 		if err != nil {
 			return 0, err
 		}
-		valueChanged := &plan.Expr{
-			Typ: changedRowsScan.ProjectList[markerPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: finalProjTag,
-				ColPos: markerPos,
-			}},
-		}
+		valueChanged := GetColExpr(changedRowsScan.ProjectList[markerPos].Typ, finalProjTag, markerPos)
 		eligible, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(), "or", []*plan.Expr{isNewRow, valueChanged})
 		if err != nil {
@@ -1312,10 +1270,7 @@ func (builder *QueryBuilder) deletePkColExpr(relPos, sourceStep int32) *plan.Exp
 			}
 		}
 	}
-	return &plan.Expr{
-		Typ:  builder.irregularMaintDeletePkTyp,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: relPos, ColPos: deletePkPos}},
-	}
+	return GetColExpr(builder.irregularMaintDeletePkTyp, relPos, deletePkPos)
 }
 
 // appendIrregularDeleteRuntimeFilter limits the hidden-table scan of a
@@ -1405,10 +1360,7 @@ func (builder *QueryBuilder) buildIrregularHiddenDeleteByPk(bindCtx *BindContext
 			continue
 		}
 		for _, slot := range slots {
-			scanProj[slot] = &plan.Expr{
-				Typ:  col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(len(scanCols)), Name: col.Name}},
-			}
+			scanProj[slot] = plan.NewColExpr(col.Typ, 0, int32(len(scanCols)), col.Name)
 		}
 		scanCols = append(scanCols, col)
 	}
@@ -1494,10 +1446,7 @@ func (builder *QueryBuilder) buildIrregularFulltextDeleteByPk(bindCtx *BindConte
 		default:
 			continue
 		}
-		scanProj[slot] = &plan.Expr{
-			Typ:  col.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(len(scanCols)), Name: col.Name}},
-		}
+		scanProj[slot] = plan.NewColExpr(col.Typ, 0, int32(len(scanCols)), col.Name)
 		scanCols = append(scanCols, col)
 	}
 	scanTableDef := CloneTableDefForPlan(indexTableDef, false)
@@ -1575,10 +1524,7 @@ func (builder *QueryBuilder) buildIrregularMasterDeleteByPk(bindCtx *BindContext
 		default:
 			continue
 		}
-		scanProj[slot] = &plan.Expr{
-			Typ:  col.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(len(scanCols)), Name: col.Name}},
-		}
+		scanProj[slot] = plan.NewColExpr(col.Typ, 0, int32(len(scanCols)), col.Name)
 		scanCols = append(scanCols, col)
 	}
 	scanTableDef := CloneTableDefForPlan(indexTableDef, false)
@@ -1809,12 +1755,8 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			BindingTags:  []int32{probeTag},
 			ScanSnapshot: bindCtx.snapshot,
 		}, bindCtx)
-		inputPK := &plan.Expr{Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: selectTag, ColPos: incomingPkPos,
-		}}}
-		existingPK := &plan.Expr{Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: probeTag, ColPos: pkColIdx,
-		}}}
+		inputPK := GetColExpr(pkTyp, selectTag, incomingPkPos)
+		existingPK := GetColExpr(pkTyp, probeTag, pkColIdx)
 		var err error
 		inputPK, err = bindPrimaryKeyIdentityExpr(builder, inputPK, pkTyp)
 		if err != nil {
@@ -1840,9 +1782,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			builder.singleRowOnDupProbes[lastNodeID] = true
 		}
 		keyExprs = append(keyExprs, inputPK)
-		targetExprs = append(targetExprs, &plan.Expr{
-			Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: probeTag, ColPos: pkColIdx}},
-		})
+		targetExprs = append(targetExprs, GetColExpr(pkTyp, probeTag, pkColIdx))
 	}
 
 	// candi: each usable unique index. LEFT JOIN the index table on its index
@@ -1914,10 +1854,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			}
 		} else {
 			incomingValPos := colName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName]
-			incomingValExpr = &plan.Expr{
-				Typ:  incomingProjectList[incomingValPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: incomingValPos}},
-			}
+			incomingValExpr = GetColExpr(incomingProjectList[incomingValPos].Typ, selectTag, incomingValPos)
 		}
 
 		joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
@@ -1934,10 +1871,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			builder.singleRowOnDupProbes[lastNodeID] = true
 		}
 		keyExprs = append(keyExprs, DeepCopyExpr(incomingValExpr))
-		targetExprs = append(targetExprs, &plan.Expr{
-			Typ:  priColTyp,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: idxTag, ColPos: priColPos}},
-		})
+		targetExprs = append(targetExprs, GetColExpr(priColTyp, idxTag, priColPos))
 	}
 
 	if len(keyExprs) == 0 || len(keyExprs) != len(targetExprs) {
@@ -1948,10 +1882,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	projectTag := builder.genNewBindTag()
 	projectList := make([]*plan.Expr, 0, len(incomingProjectList)+2*len(keyExprs))
 	for i, expr := range incomingProjectList {
-		projectList = append(projectList, &plan.Expr{
-			Typ:  expr.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}},
-		})
+		projectList = append(projectList, GetColExpr(expr.Typ, selectTag, int32(i)))
 	}
 	keyColumns := make([]int32, len(keyExprs))
 	targetColumns := make([]int32, len(targetExprs))
@@ -1994,14 +1925,10 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	outputTag := builder.genNewBindTag()
 	outputProject := make([]*plan.Expr, 0, len(incomingProjectList)+1)
 	for i, expr := range incomingProjectList {
-		outputProject = append(outputProject, &plan.Expr{
-			Typ: expr.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: int32(i)}},
-		})
+		outputProject = append(outputProject, GetColExpr(expr.Typ, projectTag, int32(i)))
 	}
 	targetPkPos := int32(len(outputProject))
-	outputProject = append(outputProject, &plan.Expr{
-		Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: projectTag, ColPos: incomingPkPos}},
-	})
+	outputProject = append(outputProject, GetColExpr(pkTyp, projectTag, incomingPkPos))
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PRE_INSERT_UK,
 		Children:    []int32{lastNodeID},
@@ -2427,9 +2354,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				if pos >= 0 && int(pos) < len(inputTypes) {
 					childTyp = inputTypes[pos]
 				}
-				childExpr := &plan.Expr{Typ: childTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: selectTag, ColPos: int32(pos),
-				}}}
+				childExpr := GetColExpr(childTyp, selectTag, int32(pos))
 				var parentCol *plan.ColDef
 				for _, col := range parentTableDef.Cols {
 					if col.ColId == fk.ForeignCols[i] {
@@ -3090,12 +3015,8 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 		pkName := tableDef.Pkey.PkeyColName
 		pkPos := tableDef.Name2ColIndex[pkName]
 		inputPkPos := colName2Idx[tableDef.Name+"."+pkName]
-		inputPK := &plan.Expr{Typ: tableDef.Cols[pkPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: selectTag, ColPos: inputPkPos,
-		}}}
-		existingPK := &plan.Expr{Typ: tableDef.Cols[pkPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: scanTag, ColPos: pkPos,
-		}}}
+		inputPK := GetColExpr(tableDef.Cols[pkPos].Typ, selectTag, inputPkPos)
+		existingPK := GetColExpr(tableDef.Cols[pkPos].Typ, scanTag, pkPos)
 		var err error
 		inputPK, err = bindPrimaryKeyIdentityExpr(builder, inputPK, inputPK.Typ)
 		if err != nil {
@@ -3151,9 +3072,7 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 		}, bindCtx)
 		lookupColName := indexLookupColumnName(idxDef)
 		lookupPos := idxTableDefs[i].Name2ColIndex[lookupColName]
-		existingKey := &plan.Expr{Typ: idxTableDefs[i].Cols[lookupPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: idxTag, ColPos: lookupPos,
-		}}}
+		existingKey := GetColExpr(idxTableDefs[i].Cols[lookupPos].Typ, idxTag, lookupPos)
 		idxKeyName := idxDef.IndexTableName + "." + catalog.IndexTableIndexColName
 		inputKey := DeepCopyExpr(appendedUniqueProjs[idxKeyName])
 		keyExprs = append(keyExprs, DeepCopyExpr(inputKey))
@@ -3205,15 +3124,10 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 		if autoIncrementReorder {
 			outputRemapping[[2]int32{selectTag, int32(i)}] = [2]int32{selectTag, int32(len(projectList))}
 		}
-		projectList = append(projectList, &plan.Expr{Typ: expr.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: selectTag, ColPos: int32(i),
-		}}})
+		projectList = append(projectList, GetColExpr(expr.Typ, selectTag, int32(i)))
 	}
 	if autoIncrementReorder {
-		projectList = append(projectList, &plan.Expr{
-			Typ:  selectNode.ProjectList[markerSelectPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: markerSelectPos}},
-		})
+		projectList = append(projectList, GetColExpr(selectNode.ProjectList[markerSelectPos].Typ, selectTag, markerSelectPos))
 	}
 
 	var insertAdmitted *plan.ColRef
@@ -3251,9 +3165,7 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 	outputProject := make([]*plan.Expr, outputWidth)
 	for i := 0; i < outputWidth; i++ {
 		expr := projectList[i]
-		outputProject[i] = &plan.Expr{Typ: expr.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: projectTag, ColPos: int32(i),
-		}}}
+		outputProject[i] = GetColExpr(expr.Typ, projectTag, int32(i))
 	}
 	arbiterNode := &plan.Node{
 		NodeType:    plan.Node_PRE_INSERT_UK,
@@ -3659,13 +3571,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				if isSelfAssignment || isDirectODKUPKIdentityValue(astExpr) {
 					if _, unproven := unprovenPrimaryKeyCols[colDef.Name]; !unproven {
 						if !isSelfAssignment {
-							oldPrimaryKey := &plan.Expr{
-								Typ: colDef.Typ,
-								Expr: &plan.Expr_Col{Col: &plan.ColRef{
-									RelPos: scanTag,
-									ColPos: int32(colIdx),
-								}},
-							}
+							oldPrimaryKey := GetColExpr(colDef.Typ, scanTag, int32(colIdx))
 							updateExpr, err = buildODKUPKIdentityGuard(builder, oldPrimaryKey, updateExpr)
 							if err != nil {
 								return 0, err
@@ -4135,27 +4041,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	createIfExpr := func(colSpecificExpr *plan.Expr) *plan.Expr {
 		scanPkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
 		scanPkTyp := tableDef.Cols[scanPkPos].Typ
-		scanPkColExpr := &plan.Expr{
-			Typ: scanPkTyp,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: scanTag,
-					ColPos: scanPkPos,
-				},
-			},
-		}
+		scanPkColExpr := GetColExpr(scanPkTyp, scanTag, scanPkPos)
 
 		isNullExpr, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{scanPkColExpr})
 
 		// Create NULL constant
-		nullExpr := &plan.Expr{
-			Typ: colSpecificExpr.Typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: true,
-				},
-			},
-		}
+		nullExpr := plan.NewLiteralExpr(colSpecificExpr.Typ, &plan.Literal{Isnull: true})
 
 		ifExpr, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{isNullExpr, colSpecificExpr, nullExpr})
 		return ifExpr
@@ -4176,15 +4067,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		pkPos := colName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
 
 		// __mo_index_pri_col projection for primary key
-		idxPrimaryColExpr := &plan.Expr{
-			Typ: selectNode.ProjectList[pkPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectTag,
-					ColPos: pkPos,
-				},
-			},
-		}
+		idxPrimaryColExpr := GetColExpr(selectNode.ProjectList[pkPos].Typ, selectTag, pkPos)
 		appendedUniqueProjs[idxPriColName] = idxPrimaryColExpr
 
 		// __mo_index_idx_col projection for index columns
@@ -4349,14 +4232,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					partPos := tableDef.Name2ColIndex[partName]
 					partTyp := tableDef.Cols[partPos].Typ
 					eqExpr, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-						{
-							Typ:  partTyp,
-							Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: partPos}},
-						},
-						{
-							Typ:  partTyp,
-							Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: colName2Idx[tableDef.Name+"."+partName]}},
-						},
+						GetColExpr(partTyp, scanTag, partPos),
+						GetColExpr(partTyp, selectTag, colName2Idx[tableDef.Name+"."+partName]),
 					})
 					if joinCond == nil {
 						joinCond = eqExpr
@@ -4375,14 +4252,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				if useTargetPk {
 					rightPkPos = targetPkPos
 				}
-				leftPK := &plan.Expr{
-					Typ:  pkTyp,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: pkPos}},
-				}
-				rightPK := &plan.Expr{
-					Typ:  pkTyp,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: rightPkPos}},
-				}
+				leftPK := GetColExpr(pkTyp, scanTag, pkPos)
+				rightPK := GetColExpr(pkTyp, selectTag, rightPkPos)
 				leftPK, err = bindPrimaryKeyIdentityExpr(builder, leftPK, pkTyp)
 				if err != nil {
 					return 0, err
@@ -4536,14 +4407,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			if loadSourceStep >= 0 {
 				pkPos := colName2Idx[tableDef.Name+"."+pkName]
 				validationID := builder.appendNode(&plan.Node{
-					NodeType: plan.Node_PROJECT,
-					Children: []int32{lastNodeID},
-					ProjectList: []*plan.Expr{{
-						Typ: selectNode.ProjectList[pkPos].Typ,
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{
-							RelPos: selectTag, ColPos: pkPos,
-						}},
-					}},
+					NodeType:    plan.Node_PROJECT,
+					Children:    []int32{lastNodeID},
+					ProjectList: []*plan.Expr{GetColExpr(selectNode.ProjectList[pkPos].Typ, selectTag, pkPos)},
 					BindingTags: []int32{builder.genNewBindTag()},
 				}, bindCtx)
 				// A normal DML step drains the exact check to EOF. All steps must
@@ -4576,9 +4442,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					// typed assert -> ErrFKNoReferencedRow2 -> mysql errno 1452
 					fkErrTypeExpr := makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert)
 					for i, ok := range oks {
-						eligible := &plan.Expr{Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true}, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-							RelPos: selectTag, ColPos: odkuActionFkEligibilityInputPos[i],
-						}}}
+						eligible := GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, selectTag, odkuActionFkEligibilityInputPos[i])
 						ok, err = guardConstraintByEligibility(builder.GetContext(), ok, eligible)
 						if err != nil {
 							return 0, err
@@ -4595,12 +4459,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					}, bindCtx)
 				}
 				lastNodeID = builder.appendNode(&plan.Node{
-					NodeType: plan.Node_FILTER,
-					Children: []int32{lastNodeID},
-					FilterList: []*plan.Expr{{
-						Typ:  plan.Type{Id: int32(types.T_bool), NotNullable: true},
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: actionFinalInputPos}},
-					}},
+					NodeType:        plan.Node_FILTER,
+					Children:        []int32{lastNodeID},
+					FilterList:      []*plan.Expr{GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, selectTag, actionFinalInputPos)},
 					FilterIsBarrier: true,
 				}, bindCtx)
 				odkuActionValidationApplied = true
@@ -4622,14 +4483,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				selectNode = builder.qry.Nodes[lastNodeID]
 			}
 			lastNodeID = builder.appendNode(&plan.Node{
-				NodeType: plan.Node_FILTER,
-				Children: []int32{lastNodeID},
-				FilterList: []*plan.Expr{{
-					Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: selectTag, ColPos: actionFinalInputPos,
-					}},
-				}},
+				NodeType:        plan.Node_FILTER,
+				Children:        []int32{lastNodeID},
+				FilterList:      []*plan.Expr{GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, selectTag, actionFinalInputPos)},
 				FilterIsBarrier: true,
 			}, bindCtx)
 		}
@@ -4712,15 +4568,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			idxPkPos := idxTableDefs[i].Name2ColIndex[lookupColName]
 			pkTyp := idxTableDefs[i].Cols[idxPkPos].Typ
 
-			leftExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxTag,
-						ColPos: idxPkPos,
-					},
-				},
-			}
+			leftExpr := GetColExpr(pkTyp, idxTag, idxPkPos)
 
 			rightExpr := DeepCopyExpr(appendedUniqueProjs[idxTableDefs[i].Name+"."+catalog.IndexTableIndexColName])
 
@@ -4831,15 +4679,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 
 		// input batch columns
 		for i, expr := range selectNode.ProjectList {
-			newProjList = append(newProjList, &plan.Expr{
-				Typ: expr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: selectTag,
-						ColPos: int32(i),
-					},
-				},
-			})
+			newProjList = append(newProjList, GetColExpr(expr.Typ, selectTag, int32(i)))
 		}
 
 		// append row_id column for delete rows in main table if having 'on duplicate key update' clause
@@ -4849,15 +4689,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			rowIDIdx := tableDef.Name2ColIndex[catalog.Row_ID]
 			rowIDCol := tableDef.Cols[rowIDIdx]
 
-			newProjList = append(newProjList, &plan.Expr{
-				Typ: rowIDCol.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: scanTag,
-						ColPos: rowIDIdx,
-					},
-				},
-			})
+			newProjList = append(newProjList, GetColExpr(rowIDCol.Typ, scanTag, rowIDIdx))
 		}
 
 		// Keep one boolean per value-aware logical index, not the old indexed
@@ -4876,20 +4708,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					return 0, moerr.NewInternalErrorf(builder.GetContext(),
 						"ON DUPLICATE KEY UPDATE cannot locate final irregular index column %s", columnName)
 				}
-				oldCol := &plan.Expr{
-					Typ: tableDef.Cols[oldColPos].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: scanTag,
-						ColPos: oldColPos,
-					}},
-				}
-				newCol := &plan.Expr{
-					Typ: tableDef.Cols[oldColPos].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: selectTag,
-						ColPos: newColPos,
-					}},
-				}
+				oldCol := GetColExpr(tableDef.Cols[oldColPos].Typ, scanTag, oldColPos)
+				newCol := GetColExpr(tableDef.Cols[oldColPos].Typ, selectTag, newColPos)
 				equal, bindErr := bindStoredValueEquality(
 					builder.GetContext(), oldCol, newCol)
 				if bindErr != nil {
@@ -5040,15 +4860,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				if isSpatialIndexDef(idxDef) {
 					oldPkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
 					delColName2Idx[idxTableName+"."+catalog.IndexTablePrimaryColName] = [2]int32{finalProjTag, int32(len(newProjList))}
-					newProjList = append(newProjList, &plan.Expr{
-						Typ: selectNode.ProjectList[oldPkPos].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: scanTag,
-								ColPos: int32(oldPkPos),
-							},
-						},
-					})
+					newProjList = append(newProjList, GetColExpr(selectNode.ProjectList[oldPkPos].Typ, scanTag, int32(oldPkPos)))
 				}
 			} else if onDupAction != plan.Node_UPDATE {
 				if err := projForAppendAllInputRows(); err != nil {
@@ -5056,15 +4868,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				}
 			} else {
 				// the secondary index columns are not updated, so we need to append the brand new rows into the index table without deleting any rows.
-				idxPrimaryColExpr := &plan.Expr{
-					Typ: selectNode.ProjectList[pkPos].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: selectTag,
-							ColPos: pkPos,
-						},
-					},
-				}
+				idxPrimaryColExpr := GetColExpr(selectNode.ProjectList[pkPos].Typ, selectTag, pkPos)
 				idxPrimaryColExpr = createIfExpr(idxPrimaryColExpr)
 				colName2Idx[idxTableName+"."+catalog.IndexTablePrimaryColName] = int32(len(newProjList))
 				newProjList = append(newProjList, idxPrimaryColExpr)
@@ -5110,12 +4914,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			// typed assert -> ErrFKNoReferencedRow2 -> mysql errno 1452
 			fkErrTypeExpr := makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert)
 			for i, ok := range oks {
-				eligible := &plan.Expr{
-					Typ: newProjList[odkuFkEligibilityInputPos[i]].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: finalProjTag, ColPos: odkuFkEligibilityInputPos[i],
-					}},
-				}
+				eligible := GetColExpr(newProjList[odkuFkEligibilityInputPos[i]].Typ, finalProjTag, odkuFkEligibilityInputPos[i])
 				ok, err = guardConstraintByEligibility(builder.GetContext(), ok, eligible)
 				if err != nil {
 					return 0, err
@@ -5198,29 +4997,13 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			idxPkPos := idxTableDefs[i].Name2ColIndex[lookupColName]
 			pkTyp := idxTableDefs[i].Cols[idxPkPos].Typ
 
-			leftExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxTag,
-						ColPos: idxPkPos,
-					},
-				},
-			}
+			leftExpr := GetColExpr(pkTyp, idxTag, idxPkPos)
 
 			idxTableName := idxDef.IndexTableName
 			delColName2Idx[idxTableName+"."+catalog.Row_ID] = [2]int32{idxTag, idxTableDefs[i].Name2ColIndex[catalog.Row_ID]}
 			delPkIdx := delColName2Idx[idxTableName+"."+lookupColName]
 
-			rightExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: delPkIdx[0],
-						ColPos: delPkIdx[1],
-					},
-				},
-			}
+			rightExpr := GetColExpr(pkTyp, delPkIdx[0], delPkIdx[1])
 
 			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 				leftExpr,
@@ -6006,15 +5789,7 @@ func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext
 	insertColToExpr := make(map[string]*plan.Expr)
 	for i, column := range insertColumns {
 		colIdx := tableDef.Name2ColIndex[column]
-		projExpr := &plan.Expr{
-			Typ: lastNode.ProjectList[i].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectTag,
-					ColPos: int32(i),
-				},
-			},
-		}
+		projExpr := GetColExpr(lastNode.ProjectList[i].Typ, selectTag, int32(i))
 		col := tableDef.Cols[colIdx]
 		if typedValues && types.T(col.Typ.Id).IsDecimal() && !isAttributedDecimalPlanType(col.Typ) &&
 			makeTypeByPlan2Expr(projExpr).Eq(makeTypeByPlan2Type(col.Typ)) {
@@ -6534,15 +6309,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 	for i, col := range tableDef.Cols {
 		if oldExpr, exists := insertColToExpr[col.Name]; exists {
 			colIdxToProjPos[int32(i)] = int32(len(projList1))
-			projList2 = append(projList2, &plan.Expr{
-				Typ: oldExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: projTag1,
-						ColPos: int32(len(projList1)),
-					},
-				},
-			})
+			projList2 = append(projList2, GetColExpr(oldExpr.Typ, projTag1, int32(len(projList1))))
 			projList1 = append(projList1, oldExpr)
 			columnExprs[int32(i)] = oldExpr
 			if exprHasLocalColumnRef(oldExpr) {
@@ -6554,27 +6321,11 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 			continue
 		} else if col.Name == catalog.CPrimaryKeyColName {
 			compPkeyExpr = makeCompPkeyExpr(tableDef, tableDef.Name2ColIndex)
-			projList2 = append(projList2, &plan.Expr{
-				Typ: compPkeyExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: preInsertTag,
-						ColPos: 0,
-					},
-				},
-			})
+			projList2 = append(projList2, GetColExpr(compPkeyExpr.Typ, preInsertTag, 0))
 			colName2Idx[tableDef.Name+"."+col.Name] = int32(len(projList2) - 1)
 		} else if hasCompClusterBy && col.Name == tableDef.ClusterBy.Name {
 			clusterByExpr = makeClusterByExpr(tableDef, tableDef.Name2ColIndex)
-			projList2 = append(projList2, &plan.Expr{
-				Typ: clusterByExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: preInsertTag,
-						ColPos: 0,
-					},
-				},
-			})
+			projList2 = append(projList2, GetColExpr(clusterByExpr.Typ, preInsertTag, 0))
 			colName2Idx[tableDef.Name+"."+col.Name] = int32(len(projList2) - 1)
 		} else if col.GeneratedCol != nil {
 			// MatrixOne currently materializes both STORED and VIRTUAL generated columns on write.
@@ -6613,15 +6364,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 			}
 
 			colIdxToProjPos[int32(i)] = int32(len(projList1))
-			projList2 = append(projList2, &plan.Expr{
-				Typ: defExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: projTag1,
-						ColPos: int32(len(projList1)),
-					},
-				},
-			})
+			projList2 = append(projList2, GetColExpr(defExpr.Typ, projTag1, int32(len(projList1))))
 			projList1 = append(projList1, defExpr)
 			columnExprs[int32(i)] = defExpr
 			if exprHasLocalColumnRef(defExpr) {
@@ -6660,15 +6403,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 		proj1Pos := genColIdxToProj1Pos[i]
 		columnExprs[int32(i)] = genExpr
 		colIdxToProjPos[int32(i)] = int32(proj1Pos)
-		projList2[genColIdxToProj2Pos[i]] = &plan.Expr{
-			Typ: genExpr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: projTag1,
-					ColPos: int32(proj1Pos),
-				},
-			},
-		}
+		projList2[genColIdxToProj2Pos[i]] = GetColExpr(genExpr.Typ, projTag1, int32(proj1Pos))
 	}
 
 	for _, i := range generatedColIdxs {
@@ -6822,21 +6557,9 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 		trackAutoIncrementGenerated = true
 	}
 	if trackAutoIncrementGenerated {
-		projList2 = append(projList2, &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: preInsertTag,
-				ColPos: markerPhysicalPos,
-			}},
-		})
+		projList2 = append(projList2, GetColExpr(plan.Type{Id: int32(types.T_bool)}, preInsertTag, markerPhysicalPos))
 		if trackODKUResult {
-			projList2 = append(projList2, &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_uint64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: preInsertTag,
-					ColPos: markerPhysicalPos + 1,
-				}},
-			})
+			projList2 = append(projList2, GetColExpr(plan.Type{Id: int32(types.T_uint64)}, preInsertTag, markerPhysicalPos+1))
 		}
 	}
 
@@ -7255,15 +6978,7 @@ func (builder *QueryBuilder) buildValueScan(
 			Name:  colName,
 			Typ:   col.Typ,
 		}
-		expr := &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(i),
-				},
-			},
-		}
+		expr := GetColExpr(col.Typ, lastTag, int32(i))
 		projectList[i] = expr
 	}
 
@@ -7345,13 +7060,7 @@ func (builder *QueryBuilder) buildValueScan(
 				Name:  fmt.Sprintf("column_%d", len(valueScanTableDef.Cols)),
 				Typ:   col.Typ,
 			})
-			projectList = append(projectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: lastTag,
-					ColPos: int32(len(projectList)),
-				}},
-			})
+			projectList = append(projectList, GetColExpr(col.Typ, lastTag, int32(len(projectList))))
 		}
 		if err := expandDefaultExprsInValueScan(
 			builder.GetContext(), tableDef, effectiveColNames, rowsetData,
@@ -7578,10 +7287,7 @@ func (builder *QueryBuilder) buildValueScanWithSubqueries(
 		projectTag := builder.genNewBindTag()
 		projectList := make([]*plan.Expr, projectWidth)
 		for colIdx := range projectList {
-			projectList[colIdx] = &plan.Expr{
-				Typ:  valueScanTableDef.Cols[colIdx].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: lastTag, ColPos: int32(colIdx)}},
-			}
+			projectList[colIdx] = GetColExpr(valueScanTableDef.Cols[colIdx].Typ, lastTag, int32(colIdx))
 		}
 		rowCtx.projectTag = projectTag
 		rowCtx.headings = make([]string, projectWidth)
@@ -7614,12 +7320,9 @@ func (builder *QueryBuilder) buildValueScanWithSubqueries(
 		projectList := make([]*plan.Expr, projectWidth)
 		unionTag := builder.genNewBindTag()
 		for colIdx := range projectList {
-			projectList[colIdx] = &plan.Expr{
-				Typ: setOperationOutputType(plan.Node_UNION_ALL,
-					builder.qry.Nodes[lastNodeID].ProjectList[colIdx].Typ,
-					rightNode.ProjectList[colIdx].Typ),
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: lastTag, ColPos: int32(colIdx)}},
-			}
+			projectList[colIdx] = GetColExpr(setOperationOutputType(plan.Node_UNION_ALL,
+				builder.qry.Nodes[lastNodeID].ProjectList[colIdx].Typ,
+				rightNode.ProjectList[colIdx].Typ), lastTag, int32(colIdx))
 		}
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_UNION_ALL,
@@ -7640,10 +7343,7 @@ func (builder *QueryBuilder) buildValueScanWithSubqueries(
 		} else {
 			unionCtx.headings[colIdx] = plan.ValuesWarningOrdinalColumn
 		}
-		unionCtx.projects[colIdx] = &plan.Expr{
-			Typ:  builder.qry.Nodes[lastNodeID].ProjectList[colIdx].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: lastTag, ColPos: int32(colIdx)}},
-		}
+		unionCtx.projects[colIdx] = GetColExpr(builder.qry.Nodes[lastNodeID].ProjectList[colIdx].Typ, lastTag, int32(colIdx))
 	}
 
 	// UNION ALL may execute branches concurrently. Sort by the carried ordinal
@@ -7653,10 +7353,7 @@ func (builder *QueryBuilder) buildValueScanWithSubqueries(
 		NodeType: plan.Node_SORT,
 		Children: []int32{lastNodeID},
 		OrderBy: []*plan.OrderBySpec{{
-			Expr: &plan.Expr{
-				Typ:  builder.qry.Nodes[lastNodeID].ProjectList[ordinalPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: lastTag, ColPos: int32(ordinalPos)}},
-			},
+			Expr: GetColExpr(builder.qry.Nodes[lastNodeID].ProjectList[ordinalPos].Typ, lastTag, int32(ordinalPos)),
 			Flag: plan.OrderBySpec_ASC | plan.OrderBySpec_INTERNAL,
 		}},
 		SpillMem: builder.sortSpillMem,
@@ -7665,10 +7362,7 @@ func (builder *QueryBuilder) buildValueScanWithSubqueries(
 	outputTag := builder.genNewBindTag()
 	outputList := make([]*plan.Expr, len(colNames))
 	for colIdx := range outputList {
-		outputList[colIdx] = &plan.Expr{
-			Typ:  builder.qry.Nodes[lastNodeID].ProjectList[colIdx].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: lastTag, ColPos: int32(colIdx)}},
-		}
+		outputList[colIdx] = GetColExpr(builder.qry.Nodes[lastNodeID].ProjectList[colIdx].Typ, lastTag, int32(colIdx))
 	}
 	outputCtx := NewBindContext(builder, bindCtx)
 	outputCtx.projectTag = outputTag

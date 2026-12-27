@@ -32,9 +32,7 @@ func TestLeastGreatestCollationCharTieAndNull(t *testing.T) {
 		fn, err := GetFunctionById(t.Context(), EncodeOverloadID(id, LeastGreatestCollationOverload))
 		require.NoError(t, err)
 		result := NewFunctionTestResult(typ, false, []string{"a ", "", ""}, []bool{false, true, true})
-		fc := NewFunctionTestCase(proc, inputs, result, fn.newOp())
-		ok, info := fc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn.testEval(t), result, inputs...)
 	}
 }
 

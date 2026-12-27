@@ -38,22 +38,13 @@ func TestFormatUnknownLocaleWarning(t *testing.T) {
 
 	// String-domain path: unknown 'zz_ZZ' and NULL locale both fall back to
 	// en_US with a warning; supported de_DE formats without one.
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"1234567.89", "1234567.89", "1234567.89"}, []bool{false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"2", "2", "2"}, []bool{false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"zz_ZZ", "", "de_DE"}, []bool{false, true, false}),
-		},
+	checkFunction(t, proc, FormatWith3Args,
 		NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"1,234,567.89", "1,234,567.89", "1.234.567,89"}, []bool{false, false, false}),
-		FormatWith3Args,
+			[]string{"1,234,567.89", "1,234,567.89", "1.234.567,89"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"1234567.89", "1234567.89", "1234567.89"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2", "2", "2"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"zz_ZZ", "", "de_DE"}, []bool{false, true, false}),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 	require.Len(t, warnings.warnings, 2)
 	require.Equal(t, uint16(moerr.ER_UNKNOWN_LOCALE), warnings.warnings[0].code)
 	require.Equal(t, "Unknown locale: 'zz_ZZ'", warnings.warnings[0].msg)
@@ -68,22 +59,12 @@ func TestFormatUnknownLocaleWarningNumeric(t *testing.T) {
 	warnings := &numericWarningSession{}
 	proc.WarningSink = warnings
 
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(),
-				[]int64{1234567, 1234567}, []bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"2", "2"}, []bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"zz_ZZ", ""}, []bool{false, true}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"1,234,567.00", "1,234,567.00"}, []bool{false, false}),
-		FormatWith3Args,
+	checkFunction(t, proc, FormatWith3Args,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"1,234,567.00", "1,234,567.00"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1234567, 1234567}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2", "2"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"zz_ZZ", ""}, []bool{false, true}),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 	require.Len(t, warnings.warnings, 2)
 	require.Equal(t, uint16(moerr.ER_UNKNOWN_LOCALE), warnings.warnings[0].code)
 	require.Equal(t, "Unknown locale: 'zz_ZZ'", warnings.warnings[0].msg)
@@ -99,18 +80,10 @@ func TestLnInvalidArgWarning(t *testing.T) {
 	warnings := &numericWarningSession{}
 	proc.WarningSink = warnings
 
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{0, -3, 1}, []bool{false, false, false}),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false,
-			[]float64{0, 0, 0}, []bool{true, true, false}),
-		builtInLn,
+	checkFunction(t, proc, builtInLn,
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 0}, []bool{true, true, false}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0, -3, 1}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 	require.Len(t, warnings.warnings, 2)
 	require.Equal(t, uint16(moerr.ER_INVALID_ARGUMENT_FOR_LOGARITHM), warnings.warnings[0].code)
 	require.Equal(t, "Invalid argument for logarithm", warnings.warnings[0].msg)
@@ -125,20 +98,11 @@ func TestLogInvalidArgWarning(t *testing.T) {
 
 	// LOG(base, x) is invalid for base 1, base <= 0, or x <= 0; each such
 	// row gets exactly one warning and stays NULL.
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{1, 0, 2, 2}, []bool{false, false, false, false}),
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{100, 100, 0, 8}, []bool{false, false, false, false}),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false,
-			[]float64{0, 0, 0, 3}, []bool{true, true, true, false}),
-		builtInLog,
+	checkFunction(t, proc, builtInLog,
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 0, 3}, []bool{true, true, true, false}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1, 0, 2, 2}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{100, 100, 0, 8}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 	require.Len(t, warnings.warnings, 3)
 	for _, w := range warnings.warnings {
 		require.Equal(t, uint16(moerr.ER_INVALID_ARGUMENT_FOR_LOGARITHM), w.code)
@@ -151,32 +115,16 @@ func TestLog2Log10InvalidArgWarning(t *testing.T) {
 	warnings := &numericWarningSession{}
 	proc.WarningSink = warnings
 
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{0, -3, 2}, []bool{false, false, false}),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false,
-			[]float64{0, 0, 1}, []bool{true, true, false}),
-		builtInLog2,
+	checkFunction(t, proc, builtInLog2,
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 1}, []bool{true, true, false}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0, -3, 2}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 	require.Len(t, warnings.warnings, 2)
 
-	caseData2 := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{0, -3, 10}, []bool{false, false, false}),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false,
-			[]float64{0, 0, 1}, []bool{true, true, false}),
-		builtInLog10,
+	checkFunction(t, proc, builtInLog10,
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 1}, []bool{true, true, false}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0, -3, 10}, nil),
 	)
-	succeed2, info2 := caseData2.RunAndFree()
-	require.True(t, succeed2, info2)
 	require.Len(t, warnings.warnings, 4)
 	for _, w := range warnings.warnings {
 		require.Equal(t, uint16(moerr.ER_INVALID_ARGUMENT_FOR_LOGARITHM), w.code)
@@ -193,22 +141,12 @@ func TestStrToDateWarnings(t *testing.T) {
 	proc.WarningSink = warnings
 
 	validDate := types.DateFromCalendar(2024, 1, 2)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"2024-02-30", "2024-01-02xyz", "zz", "2024-01-02"},
-				[]bool{false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"%Y-%m-%d", "%Y-%m-%d", "%Y-%m-%d", "%Y-%m-%d"},
-				[]bool{false, false, false, false}),
-		},
+	checkFunction(t, proc, builtInStrToDate,
 		NewFunctionTestResult(types.T_date.ToType(), false,
 			[]types.Date{0, validDate, 0, validDate}, []bool{true, false, true, false}),
-		builtInStrToDate,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-02-30", "2024-01-02xyz", "zz", "2024-01-02"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"%Y-%m-%d", "%Y-%m-%d", "%Y-%m-%d", "%Y-%m-%d"}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 	require.Len(t, warnings.warnings, 3)
 	require.Equal(t, uint16(moerr.ER_WRONG_VALUE_FOR_TYPE), warnings.warnings[0].code)
 	require.Equal(t, "Incorrect datetime value: '2024-02-30' for function str_to_date", warnings.warnings[0].msg)
@@ -224,22 +162,14 @@ func TestStrToDatetimeWarnings(t *testing.T) {
 	proc.WarningSink = warnings
 
 	validDt := types.DatetimeFromClock(2024, 1, 2, 10, 30, 45, 0)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"2024-02-30 10:30:45", "2024-01-02 10:30:45xyz", "2024-01-02 10:30:45"},
-				[]bool{false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:%i:%s"},
-				[]bool{false, false, false}),
-		},
+	checkFunction(t, proc, builtInStrToDatetime,
 		NewFunctionTestResult(types.T_datetime.ToType(), false,
 			[]types.Datetime{0, validDt, validDt}, []bool{true, false, false}),
-		builtInStrToDatetime,
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"2024-02-30 10:30:45", "2024-01-02 10:30:45xyz", "2024-01-02 10:30:45"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:%i:%s"}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 	require.Len(t, warnings.warnings, 2)
 	require.Equal(t, uint16(moerr.ER_WRONG_VALUE_FOR_TYPE), warnings.warnings[0].code)
 	require.Equal(t, "Incorrect datetime value: '2024-02-30 10:30:45' for function str_to_date", warnings.warnings[0].msg)
@@ -497,9 +427,7 @@ func TestTemporalTextWarnings(t *testing.T) {
 				} else {
 					result = NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{0, 0, types.DateFromCalendar(2024, 2, 29), 0}, []bool{true, true, false, true})
 				}
-				test := NewFunctionTestCase(proc, inputs, result, tc.fn)
-				ok, info := test.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, tc.fn, result, inputs...)
 				require.Len(t, sink.warnings, 2)
 				for i, value := range []string{"", "2024-02-30"} {
 					require.Equal(t, uint16(moerr.ER_TRUNCATED_WRONG_VALUE), sink.warnings[i].code)

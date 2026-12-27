@@ -39,15 +39,7 @@ func (builder *QueryBuilder) wrapBareColRefsInAnyValue(expr *plan.Expr, ctx *Bin
 		newExpr, _ := BindFuncExprImplByPlanExpr(builder.compCtx.GetContext(), "any_value", []*plan.Expr{expr})
 		colPos := len(ctx.aggregates)
 		ctx.aggregates = append(ctx.aggregates, newExpr)
-		return &plan.Expr{
-			Typ: ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: ctx.aggregateTag,
-					ColPos: int32(colPos),
-				},
-			},
-		}
+		return GetColExpr(ctx.aggregates[colPos].Typ, ctx.aggregateTag, int32(colPos))
 
 	case *plan.Expr_F:
 		for i, arg := range exprImpl.F.Args {

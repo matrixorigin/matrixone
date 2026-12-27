@@ -3788,18 +3788,11 @@ func TestCoveringMatcherDoesNotApplyBackfillCapacity(t *testing.T) {
 				Selectivity: selectivity,
 			},
 			FilterList: []*planpb.Expr{
-				{
-					Expr: &planpb.Expr_F{
-						F: &planpb.Function{
-							Func: &ObjectRef{ObjName: "between"},
-							Args: []*planpb.Expr{
-								GetColExpr(planpb.Type{Id: int32(types.T_int32)}, bindTag, kColPos),
-								MakePlan2Int32ConstExprWithType(100),
-								MakePlan2Int32ConstExprWithType(200),
-							},
-						},
-					},
-				},
+				planpb.NewFunctionExpr(planpb.Type{}, &ObjectRef{ObjName: "between"}, []*planpb.Expr{
+					GetColExpr(planpb.Type{Id: int32(types.T_int32)}, bindTag, kColPos),
+					MakePlan2Int32ConstExprWithType(100),
+					MakePlan2Int32ConstExprWithType(200),
+				}),
 			},
 		}
 	}
@@ -7059,14 +7052,7 @@ func TestFindMatchFullTextIndexRequiresScanBindingAndConstantMode(t *testing.T) 
 	require.NotNil(t, matched)
 
 	crossTableExpr := makeFullTextMatchExpr("hello", 0, ftDef, ftTag, []int32{2})
-	crossTableExpr.GetF().Args = append(crossTableExpr.GetF().Args, &planpb.Expr{
-		Typ: ftDef.Cols[3].Typ,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: baseTag,
-			ColPos: 3,
-			Name:   "body",
-		}},
-	})
+	crossTableExpr.GetF().Args = append(crossTableExpr.GetF().Args, planpb.NewColExpr(ftDef.Cols[3].Typ, baseTag, 3, "body"))
 	require.Nil(t, builder.findMatchFullTextIndex(crossTableExpr.GetF(), scan))
 
 	dynamicPatternExpr := makeFullTextMatchExpr("hello", 0, ftDef, ftTag, []int32{2, 3})
@@ -7243,24 +7229,11 @@ func makeFullTextMatchExpr(pattern string, mode int64, tableDef *planpb.TableDef
 	for _, pos := range colPositions {
 		args = append(args, ftjColExpr(tableDef, tag, pos))
 	}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "fulltext_match"},
-			Args: args,
-		}},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "fulltext_match"}, args)
 }
 
 func ftjColExpr(tableDef *planpb.TableDef, tag, pos int32) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: tableDef.Cols[pos].Typ,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: tag,
-			ColPos: pos,
-			Name:   tableDef.Cols[pos].Name,
-		}},
-	}
+	return planpb.NewColExpr(tableDef.Cols[pos].Typ, tag, pos, tableDef.Cols[pos].Name)
 }
 
 func ftjMakeEqExpr(t *testing.T, left, right *planpb.Expr) *planpb.Expr {
@@ -7313,14 +7286,10 @@ func makeTestRegularIndexPrefixEqWithSerialFunc(t *testing.T, numArgs int, seria
 	t.Helper()
 	args := make([]*planpb.Expr, 0, numArgs)
 	for i := 0; i < numArgs; i++ {
-		args = append(args, &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_int32)},
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{
-					Value: &planpb.Literal_I32Val{I32Val: int32(i + 1)},
-				},
-			},
-		})
+		args = append(args, planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_int32)},
+			&planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: int32(i + 1)}},
+		))
 	}
 	serialExpr, err := BindFuncExprImplByPlanExpr(context.Background(), serialFunc, args)
 	require.NoError(t, err)
@@ -7339,14 +7308,7 @@ func makeTestRegularIndexPKLessThan(t *testing.T, value int64) *planpb.Expr {
 func makeTestRegularIndexPKRange(t *testing.T, op string, tag, colPos int32, value int64, constFirst bool) *planpb.Expr {
 	t.Helper()
 	colExpr := GetColExpr(planpb.Type{Id: int32(types.T_int64)}, tag, colPos)
-	valueExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{
-				Value: &planpb.Literal_I64Val{I64Val: value},
-			},
-		},
-	}
+	valueExpr := planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_int64)}, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}})
 	args := []*planpb.Expr{colExpr, valueExpr}
 	if constFirst {
 		args[0], args[1] = args[1], args[0]
@@ -7452,14 +7414,7 @@ func makeTestRegularIndexProjectBuilder(
 				Flag: sortFlag,
 			},
 		},
-		Limit: &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_uint64)},
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{
-					Value: &planpb.Literal_U64Val{U64Val: 20},
-				},
-			},
-		},
+		Limit: planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_uint64)}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 20}}),
 	}
 
 	projNode := &planpb.Node{
@@ -7522,14 +7477,7 @@ func makeTestRegularIndexMessageBuilder(
 				Flag: sortFlag,
 			},
 		},
-		Limit: &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_uint64)},
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{
-					Value: &planpb.Literal_U64Val{U64Val: 20},
-				},
-			},
-		},
+		Limit: planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_uint64)}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 20}}),
 	}
 
 	projNode := &planpb.Node{
@@ -8079,10 +8027,8 @@ func TestHandleMessageFromTopToScanPreservesShuffleOnRejectedPath(t *testing.T) 
 		NodeType: planpb.Node_SORT,
 		NodeId:   3,
 		Children: []int32{2},
-		OrderBy: []*planpb.OrderBySpec{{Expr: &planpb.Expr{
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rightTag, ColPos: 0}},
-		}}},
-		Limit: makePlan2Uint64ConstExprWithType(1),
+		OrderBy:  []*planpb.OrderBySpec{{Expr: GetColExpr(planpb.Type{}, rightTag, 0)}},
+		Limit:    makePlan2Uint64ConstExprWithType(1),
 	}
 	builder.qry.Nodes = []*planpb.Node{left, right, join, sort}
 
@@ -8113,10 +8059,8 @@ func TestHandleMessageFromTopToScanDisablesShuffleOnAcceptedPath(t *testing.T) {
 		NodeType: planpb.Node_SORT,
 		NodeId:   3,
 		Children: []int32{2},
-		OrderBy: []*planpb.OrderBySpec{{Expr: &planpb.Expr{
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: leftTag, ColPos: 0}},
-		}}},
-		Limit: makePlan2Uint64ConstExprWithType(1),
+		OrderBy:  []*planpb.OrderBySpec{{Expr: GetColExpr(planpb.Type{}, leftTag, 0)}},
+		Limit:    makePlan2Uint64ConstExprWithType(1),
 	}
 	builder.qry.Nodes = []*planpb.Node{left, right, join, sort}
 
@@ -8230,20 +8174,16 @@ func TestHandleMessageFromTopToScanPushesCompositePrimaryKeyOrderedLimit(t *test
 	// A column-independent function is a runtime constant to the SQL executor,
 	// but it is not necessarily compiled into the storage PK filter. It must not
 	// let the reader truncate before the upper-layer residual is evaluated.
-	runtimeBound := &planpb.Expr{
-		Typ: pkType,
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "concat"},
-			Args: []*planpb.Expr{makePlan2StringConstExprWithType("cursor", true)},
-		}},
-	}
-	runtimeFilter := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: ">"},
-			Args: []*planpb.Expr{DeepCopyExpr(pkExpr), runtimeBound},
-		}},
-	}
+	runtimeBound := planpb.NewFunctionExpr(
+		pkType,
+		&planpb.ObjectRef{ObjName: "concat"},
+		[]*planpb.Expr{makePlan2StringConstExprWithType("cursor", true)},
+	)
+	runtimeFilter := planpb.NewFunctionExpr(
+		planpb.Type{Id: int32(types.T_bool)},
+		&planpb.ObjectRef{ObjName: ">"},
+		[]*planpb.Expr{DeepCopyExpr(pkExpr), runtimeBound},
+	)
 	rejectBuilder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
 	rejectScanNode := &planpb.Node{
 		NodeType:    planpb.Node_TABLE_SCAN,
@@ -8495,12 +8435,10 @@ func TestRewriteRegularIndexCursorRangeFilter(t *testing.T) {
 	scanNode.TableDef.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: 64}
 	stringCursor, err := BindFuncExprImplByPlanExpr(context.Background(), "<", []*planpb.Expr{
 		GetColExpr(scanNode.TableDef.Cols[1].Typ, 100, 1),
-		{
-			Typ: planpb.Type{Id: int32(types.T_varchar), Width: 11},
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "id_00004900"}},
-			},
-		},
+		planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_varchar), Width: 11},
+			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "id_00004900"}},
+		),
 	})
 	require.NoError(t, err)
 	scanNode.FilterList = []*planpb.Expr{makeTestRegularIndexPrefixEq(t, 2), stringCursor}
@@ -8560,12 +8498,10 @@ func TestHandleMessageFromTopToScanSkipsOrderedLimitForOffsetOrRank(t *testing.T
 		{
 			name: "offset",
 			setup: func(sortNode *planpb.Node) {
-				sortNode.Offset = &planpb.Expr{
-					Typ: planpb.Type{Id: int32(types.T_uint64)},
-					Expr: &planpb.Expr_Lit{
-						Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3}},
-					},
-				}
+				sortNode.Offset = planpb.NewLiteralExpr(
+					planpb.Type{Id: int32(types.T_uint64)},
+					&planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3}},
+				)
 			},
 		},
 		{
@@ -8604,12 +8540,10 @@ func TestApplyIndicesForProjectSkipsOrderedLimitForOffsetOrRank(t *testing.T) {
 		{
 			name: "offset",
 			setup: func(sortNode *planpb.Node) {
-				sortNode.Offset = &planpb.Expr{
-					Typ: planpb.Type{Id: int32(types.T_uint64)},
-					Expr: &planpb.Expr_Lit{
-						Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3}},
-					},
-				}
+				sortNode.Offset = planpb.NewLiteralExpr(
+					planpb.Type{Id: int32(types.T_uint64)},
+					&planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3}},
+				)
 			},
 		},
 		{
@@ -8727,12 +8661,7 @@ func TestRangeBackfillSkipsNonEqualityOnDeclaredPrefix(t *testing.T) {
 		}
 	}
 	makeOr := func(args ...*planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "or"},
-				Args: args,
-			}},
-		}
+		return planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "or"}, args)
 	}
 	makeInRange := func() *planpb.Expr {
 		expr := makeStringBetweenFilterExpr(bindTag, 1, "abcX", "abdA")
@@ -9829,13 +9758,7 @@ func TestIndexFilterNeedsDecodedNullResidual(t *testing.T) {
 		return filter
 	}
 	makeOr := func(args ...*planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "or"},
-				Args: args,
-			}},
-		}
+		return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "or"}, args)
 	}
 
 	tests := []struct {
@@ -10244,10 +10167,7 @@ func TestIndexOnlyResidualLeadingFilterPositionsRecognizesNestedPrefixRange(t *t
 	prefixRange := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
 		Func: &planpb.ObjectRef{ObjName: "prefix_in_range"},
 	}}}
-	lookupFilter := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: "or"},
-		Args: []*planpb.Expr{prefixRange},
-	}}}
+	lookupFilter := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "or"}, []*planpb.Expr{prefixRange})
 
 	require.Equal(t, []int32{0}, indexOnlyResidualLeadingFilterPositions(
 		idxDef, tableDef, []*planpb.Expr{filter}, []int32{0}, lookupFilter,
@@ -10819,18 +10739,12 @@ func TestIndexRangeSerializationNormalizesDecimalBounds(t *testing.T) {
 	t.Run("in range", func(t *testing.T) {
 		lower := makeDecimalRangeFilterExpr(t, bindTag, 1, ">", "10.250000", columnType, higherScaleType)
 		upper := makeDecimalRangeFilterExpr(t, bindTag, 1, "<", "15.750000", columnType, higherScaleType)
-		filter := &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "in_range"},
-				Args: []*planpb.Expr{
-					DeepCopyExpr(lower.GetF().Args[0]),
-					DeepCopyExpr(lower.GetF().Args[1]),
-					DeepCopyExpr(upper.GetF().Args[1]),
-					MakePlan2Uint8ConstExprWithType(3),
-				},
-			}},
-		}
+		filter := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "in_range"}, []*planpb.Expr{
+			DeepCopyExpr(lower.GetF().Args[0]),
+			DeepCopyExpr(lower.GetF().Args[1]),
+			DeepCopyExpr(upper.GetF().Args[1]),
+			MakePlan2Uint8ConstExprWithType(3),
+		})
 
 		expr, err := builder.replaceNonEqualCondition(idxDef, filter, 42, idxTableDef)
 		require.NoError(t, err)
@@ -11097,33 +11011,10 @@ func registerMockIndexTable(t *testing.T, builder *QueryBuilder, indexTableName 
 
 func makeStringEqFilterExpr(relPos, colPos int32, val string) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "="},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Lit{
-							Lit: &planpb.Literal{
-								Value: &planpb.Literal_Sval{Sval: val},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: val}}),
+	})
 }
 
 func setIndexFilterArgumentType(expr *planpb.Expr, typ planpb.Type) {
@@ -11160,154 +11051,66 @@ func setExprTypeRecursive(expr *planpb.Expr, typ planpb.Type) {
 
 func makeParamEqFilterExpr(relPos, colPos, paramPos int32) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_int32)}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "="},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_P{
-							P: &planpb.ParamRef{Pos: paramPos},
-						},
-					},
-				},
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{
+			Typ: typ,
+			Expr: &planpb.Expr_P{
+				P: &planpb.ParamRef{Pos: paramPos},
 			},
 		},
-	}
+	})
 }
 
 func makeNullEqFilterExpr(relPos, colPos int32) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_int32)}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "="},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Lit{
-							Lit: &planpb.Literal{Isnull: true},
-						},
-					},
-				},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		planpb.NewLiteralExpr(typ, &planpb.Literal{Isnull: true}),
+	})
 }
 
 func makeStringInFilterExpr(relPos, colPos int32, vals ...string) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 	list := make([]*planpb.Expr, 0, len(vals))
 	for _, val := range vals {
-		list = append(list, &planpb.Expr{
-			Typ: typ,
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{
-					Value: &planpb.Literal_Sval{Sval: val},
-				},
-			},
-		})
+		list = append(list, planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: val}}))
 	}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "in"},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_List{
-							List: &planpb.ExprList{List: list},
-						},
-					},
-				},
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "in"}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{
+			Typ: typ,
+			Expr: &planpb.Expr_List{
+				List: &planpb.ExprList{List: list},
 			},
 		},
-	}
+	})
 }
 
 func makeIntInFilterExprWithNull(relPos, colPos int32) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_int32)}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "in"},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_List{
-							List: &planpb.ExprList{List: []*planpb.Expr{
-								{
-									Typ: typ,
-									Expr: &planpb.Expr_Lit{
-										Lit: &planpb.Literal{
-											Value: &planpb.Literal_I32Val{I32Val: 1},
-										},
-									},
-								},
-								{
-									Typ: typ,
-									Expr: &planpb.Expr_Lit{
-										Lit: &planpb.Literal{Isnull: true},
-									},
-								},
-							}},
-						},
-					},
-				},
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "in"}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{
+			Typ: typ,
+			Expr: &planpb.Expr_List{
+				List: &planpb.ExprList{List: []*planpb.Expr{
+					planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 1}}),
+					planpb.NewLiteralExpr(typ, &planpb.Literal{Isnull: true}),
+				}},
 			},
 		},
-	}
+	})
 }
 
 func makeIntInFilterExpr(relPos, colPos int32, vals ...int32) *planpb.Expr {
 	expr := makeIntInFilterExprWithNull(relPos, colPos)
 	list := expr.GetF().Args[1].GetList().List[:0]
 	for _, val := range vals {
-		list = append(list, &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_int32)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: val}}},
-		})
+		list = append(
+			list,
+			planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_int32)}, &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: val}}),
+		)
 	}
 	expr.GetF().Args[1].GetList().List = list
 	return expr
@@ -11315,54 +11118,24 @@ func makeIntInFilterExpr(relPos, colPos int32, vals ...int32) *planpb.Expr {
 
 func makeIntBetweenFilterExpr(relPos, colPos, lower, upper int32) *planpb.Expr {
 	expr := makeParamBetweenFilterExpr(relPos, colPos, 0, 1)
-	expr.GetF().Args[1] = &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: lower}}},
-	}
-	expr.GetF().Args[2] = &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: upper}}},
-	}
+	expr.GetF().Args[1] = planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_int32)},
+		&planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: lower}},
+	)
+	expr.GetF().Args[2] = planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_int32)},
+		&planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: upper}},
+	)
 	return expr
 }
 
 func makeStringBetweenFilterExpr(relPos, colPos int32, lower, upper string) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "between"},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Lit{
-							Lit: &planpb.Literal{
-								Value: &planpb.Literal_Sval{Sval: lower},
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Lit{
-							Lit: &planpb.Literal{
-								Value: &planpb.Literal_Sval{Sval: upper},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "between"}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: lower}}),
+		planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: upper}}),
+	})
 }
 
 func makeStringInRangeFilterExpr(relPos, colPos int32, lower, upper string, flag uint8) *planpb.Expr {
@@ -11374,48 +11147,24 @@ func makeStringInRangeFilterExpr(relPos, colPos int32, lower, upper string, flag
 
 func makeIntInRangeFilterExpr(relPos, colPos int32, lower, upper int64, flag uint8) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_int64)}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "in_range"},
-				Args: []*planpb.Expr{
-					GetColExpr(typ, relPos, colPos),
-					{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: lower}}}},
-					{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: upper}}}},
-					MakePlan2Uint8ConstExprWithType(flag),
-				},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "in_range"}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: lower}}}},
+		{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: upper}}}},
+		MakePlan2Uint8ConstExprWithType(flag),
+	})
 }
 
 func makeStringRangeFilterExpr(relPos, colPos int32, op, value string) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: op},
-				Args: []*planpb.Expr{
-					GetColExpr(typ, relPos, colPos),
-					{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: value}}}},
-				},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: op}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: value}}}},
+	})
 }
 
 func makeOrFilterExpr(args ...*planpb.Expr) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "or"},
-				Args: args,
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "or"}, args)
 }
 
 func wrappedSerialFuncName(t *testing.T, expr *planpb.Expr) string {
@@ -11448,92 +11197,47 @@ func makeParamInFilterExpr(relPos, colPos int32, n int) *planpb.Expr {
 			},
 		})
 	}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "in"},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_List{
-							List: &planpb.ExprList{List: list},
-						},
-					},
-				},
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "in"}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{
+			Typ: typ,
+			Expr: &planpb.Expr_List{
+				List: &planpb.ExprList{List: list},
 			},
 		},
-	}
+	})
 }
 
 func makeParamBetweenFilterExpr(relPos, colPos, lowerParamPos, upperParamPos int32) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_int32)}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "between"},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{
-								RelPos: relPos,
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_P{
-							P: &planpb.ParamRef{Pos: lowerParamPos},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_P{
-							P: &planpb.ParamRef{Pos: upperParamPos},
-						},
-					},
-				},
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "between"}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{
+			Typ: typ,
+			Expr: &planpb.Expr_P{
+				P: &planpb.ParamRef{Pos: lowerParamPos},
 			},
 		},
-	}
+		{
+			Typ: typ,
+			Expr: &planpb.Expr_P{
+				P: &planpb.ParamRef{Pos: upperParamPos},
+			},
+		},
+	})
 }
 
 func makeParamRangeFilterExpr(relPos, colPos int32, op string, paramPos int32) *planpb.Expr {
 	typ := planpb.Type{Id: int32(types.T_int32)}
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: op},
-				Args: []*planpb.Expr{
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{RelPos: relPos, ColPos: colPos},
-						},
-					},
-					{
-						Typ: typ,
-						Expr: &planpb.Expr_P{
-							P: &planpb.ParamRef{Pos: paramPos},
-						},
-					},
-				},
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: op}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{
+			Typ: typ,
+			Expr: &planpb.Expr_P{
+				P: &planpb.ParamRef{Pos: paramPos},
 			},
 		},
-	}
+	})
 }
 
 func makeRangeFilterExpr(relPos, colPos int32, op string, val int64) *planpb.Expr {
@@ -11549,41 +11253,20 @@ func makeDecimalRangeFilterExpr(
 	t.Helper()
 	decimal, err := types.ParseDecimal64(val, boundType.Width, boundType.Scale)
 	require.NoError(t, err)
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: op},
-				Args: []*planpb.Expr{
-					{
-						Typ: columnType,
-						Expr: &planpb.Expr_Col{
-							Col: &planpb.ColRef{RelPos: relPos, ColPos: colPos},
-						},
-					},
-					{
-						Typ: boundType,
-						Expr: &planpb.Expr_Lit{
-							Lit: &planpb.Literal{
-								Value: &planpb.Literal_Decimal64Val{
-									Decimal64Val: &planpb.Decimal64{A: int64(decimal)},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: op}, []*planpb.Expr{
+		GetColExpr(columnType, relPos, colPos),
+		planpb.NewLiteralExpr(
+			boundType,
+			&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: int64(decimal)}}},
+		),
+	})
 }
 
 func makeTypedInt64RangeFilterExpr(relPos, colPos int32, op string, val int64, typ planpb.Type) *planpb.Expr {
-	return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: op}, Args: []*planpb.Expr{
-			GetColExpr(typ, relPos, colPos),
-			{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: val}}}},
-		},
-	}}}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: op}, []*planpb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: val}}}},
+	})
 }
 
 func requireSerializedRangeBoundType(t *testing.T, expr *planpb.Expr, want planpb.Type, wantCast bool) {
@@ -11605,79 +11288,32 @@ func requireSerializedRangeBoundType(t *testing.T, expr *planpb.Expr, want planp
 }
 
 func makeSpatialConstGeometryExpr() *planpb.Expr {
-	return &planpb.Expr{
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "st_geomfromtext"},
-				Args: []*planpb.Expr{
-					{
-						Expr: &planpb.Expr_Lit{
-							Lit: &planpb.Literal{
-								Value: &planpb.Literal_Sval{Sval: "POINT(1 1)"},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "st_geomfromtext"}, []*planpb.Expr{
+		planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "POINT(1 1)"}}),
+	})
 }
 
 func makeSpatialColExpr(colPos int32) *planpb.Expr {
-	return &planpb.Expr{
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: colPos,
-			},
-		},
-	}
+	return GetColExpr(planpb.Type{}, 0, colPos)
 }
 
 func makeSpatialDistanceExpr(left, right *planpb.Expr) *planpb.Expr {
-	return &planpb.Expr{
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "st_distance"},
-				Args: []*planpb.Expr{left, right},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "st_distance"}, []*planpb.Expr{left, right})
 }
 
 func makeComparisonExpr(op string, left, right *planpb.Expr) *planpb.Expr {
-	return &planpb.Expr{
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: op},
-				Args: []*planpb.Expr{left, right},
-			},
-		},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: op}, []*planpb.Expr{left, right})
 }
 
 func makeInt64LiteralExpr(v int64) *planpb.Expr {
-	return &planpb.Expr{
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{
-				Value: &planpb.Literal_I64Val{I64Val: v},
-			},
-		},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}})
 }
 
 func TestCheckSpatialIndexFilterPredicate(t *testing.T) {
-	filter := &planpb.Expr{
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "st_intersects"},
-				Args: []*planpb.Expr{
-					makeSpatialColExpr(1),
-					makeSpatialConstGeometryExpr(),
-				},
-			},
-		},
-	}
+	filter := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "st_intersects"}, []*planpb.Expr{
+		makeSpatialColExpr(1),
+		makeSpatialConstGeometryExpr(),
+	})
 
 	col := checkSpatialIndexFilter(filter)
 	require.NotNil(t, col)

@@ -549,27 +549,15 @@ func makeMarkJoinTestMixedSideCondition(t *testing.T) *plan.Expr {
 	equal, err := function.GetFunctionByName(context.Background(), "=", []types.Type{typ, typ})
 	require.NoError(t, err)
 
-	mixedOperand := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: plus.GetEncodedOverloadID(), ObjName: "+"},
-			Args: []*plan.Expr{
-				makeMarkJoinTestColumn(1, 1, true),
-				makeMarkJoinTestColumn(0, 1, true),
-			},
-		}},
-	}
+	mixedOperand := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, &plan.ObjectRef{Obj: plus.GetEncodedOverloadID(), ObjName: "+"}, []*plan.Expr{
+		makeMarkJoinTestColumn(1, 1, true),
+		makeMarkJoinTestColumn(0, 1, true),
+	})
 
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="},
-			Args: []*plan.Expr{
-				mixedOperand,
-				makeMarkJoinTestColumn(0, 2, true),
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, &plan.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="}, []*plan.Expr{
+		mixedOperand,
+		makeMarkJoinTestColumn(0, 2, true),
+	})
 }
 
 func TestConstructBroadcastHashBuildForMark(t *testing.T) {
@@ -622,36 +610,15 @@ func makeMarkJoinTestCondition(t *testing.T, name string, colPos int32, notNulla
 		args[i] = makeMarkJoinTestColumn(int32(i), colPos, notNullable)
 	}
 
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: notNullable,
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     overload.GetEncodedOverloadID(),
-					ObjName: name,
-				},
-				Args: args,
-			},
-		},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool), NotNullable: notNullable},
+		&plan.ObjectRef{Obj: overload.GetEncodedOverloadID(), ObjName: name},
+		args,
+	)
 }
 
 func makeMarkJoinTestColumn(relPos, colPos int32, notNullable bool) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: notNullable,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: notNullable}, relPos, colPos, "")
 }
 
 func TestJoinKeysRejectMixedOperandAndRetainResidual(t *testing.T) {

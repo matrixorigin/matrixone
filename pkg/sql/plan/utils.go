@@ -1639,14 +1639,7 @@ func rejectsNull(filter *plan.Expr, proc *process.Process) bool {
 func replaceColRefWithNull(expr *plan.Expr) *plan.Expr {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		expr = &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: true,
-				},
-			},
-		}
+		expr = plan.NewLiteralExpr(expr.Typ, &plan.Literal{Isnull: true})
 
 	case *plan.Expr_F:
 		for i, arg := range exprImpl.F.Args {
@@ -4138,17 +4131,7 @@ func IsFalseExpr(e *Expr) bool {
 	return false
 }
 func MakeFalseExpr() *Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value:  &plan.Literal_Bval{Bval: false},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Isnull: false, Value: &plan.Literal_Bval{Bval: false}})
 }
 
 func MakeRuntimeFilter(tag int32, matchPrefix bool, upperlimit int32, expr *Expr, notOnPk bool) *plan.RuntimeFilterSpec {
@@ -4177,30 +4160,13 @@ func MakeIntervalExpr(num int64, str string) *Expr {
 }
 
 func GetColExpr(typ Type, relpos int32, colpos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relpos,
-				ColPos: colpos,
-			},
-		},
-	}
+	return plan.NewColExpr(typ, relpos, colpos, "")
 }
 
 func MakeSerialExtractExpr(ctx context.Context, fromExpr *Expr, origType Type, serialIdx int64) (*Expr, error) {
 	return BindFuncExprImplByPlanExpr(ctx, "serial_extract", []*plan.Expr{
 		fromExpr,
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_int64),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: serialIdx},
-				},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: serialIdx}}),
 		{
 			Typ: origType,
 			Expr: &plan.Expr_T{
@@ -4271,11 +4237,7 @@ func FillValuesOfParamsInExpr(ctx context.Context, expr *Expr, paramVals []any) 
 			paramType = makePlan2Type(&stringDomainType)
 		}
 		if val == nil {
-			params[i] = &plan.Expr{
-				Typ: paramType,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Isnull: true, Value: &plan.Literal_Sval{Sval: ""}}},
-			}
+			params[i] = plan.NewLiteralExpr(paramType, &plan.Literal{Isnull: true, Value: &plan.Literal_Sval{Sval: ""}})
 		} else if hasRuntimeType || hasSourceType && sourceType.Oid != 0 && sourceType.Oid != types.T_any {
 			// Bind the slot's own source type, matching what
 			// preparedExecutionBindingsInto and bindPreparedSource installed,
@@ -4303,11 +4265,7 @@ func FillValuesOfParamsInExpr(ctx context.Context, expr *Expr, paramVals []any) 
 			default:
 				spelling = fmt.Sprintf("%v", v)
 			}
-			params[i] = &plan.Expr{
-				Typ: paramType,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					IsBin: isBin, Value: &plan.Literal_Sval{Sval: spelling}}},
-			}
+			params[i] = plan.NewLiteralExpr(paramType, &plan.Literal{IsBin: isBin, Value: &plan.Literal_Sval{Sval: spelling}})
 		}
 		setPreparedRuntimeStringDomain(params[i], runtimeStringDomain)
 	}
@@ -7026,13 +6984,10 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			return castText()
 		}
 		paramType.Width, paramType.Scale = width, scale
-		return &Expr{
-			Typ: paramType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				IsBin: isBin,
-				Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(value)}},
-			}},
-		}, nil
+		return plan.NewLiteralExpr(paramType, &plan.Literal{
+			IsBin: isBin,
+			Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(value)}},
+		}), nil
 	case types.T_decimal128:
 		width, scale := runtimeType.Width, runtimeType.Scale
 		if width <= 0 || scale < 0 || scale > width {
@@ -7045,15 +7000,12 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			return castText()
 		}
 		paramType.Width, paramType.Scale = width, scale
-		return &Expr{
-			Typ: paramType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				IsBin: isBin,
-				Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{
-					A: int64(value.B0_63), B: int64(value.B64_127),
-				}},
+		return plan.NewLiteralExpr(paramType, &plan.Literal{
+			IsBin: isBin,
+			Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{
+				A: int64(value.B0_63), B: int64(value.B64_127),
 			}},
-		}, nil
+		}), nil
 	case types.T_decimal256:
 		// The plan literal protocol has no Decimal256 oneof.  Keep the
 		// conversion explicit so execution still materializes a Decimal256
@@ -8371,14 +8323,7 @@ func appendPreparedSetOperationBranchProjection(
 		if sourceCol := source.GetCol(); sourceCol != nil {
 			name = sourceCol.Name
 		}
-		expr := &plan.Expr{
-			Typ: source.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: int32(colPos),
-				Name:   name,
-			}},
-		}
+		expr := plan.NewColExpr(source.Typ, 0, int32(colPos), name)
 		if colPos < len(eligibleColumns) && eligibleColumns[colPos] &&
 			colPos < len(targetTypes) && colPos < len(targetValid) && targetValid[colPos] {
 			sourceType := makeTypeByPlan2Expr(source)

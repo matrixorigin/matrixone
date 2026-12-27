@@ -48,8 +48,7 @@ func starlarkOutputTestInterpreter(t *testing.T, ses *Session, declaration strin
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "create procedure p("+declaration+") language 'starlark' $$pass$$", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	back := &backgroundExecTest{}
-	back.init()
+	back := newBackgroundExecTest()
 	interp := &Interpreter{ctx: ctx, ses: ses, bh: back, argsAttr: make(map[string]tree.InOutArgType), argsMap: make(map[string]tree.Expr), argsType: make(map[string]plan.Type), outParamMap: make(map[string]interface{})}
 	for _, arg := range stmt.(*tree.CreateProcedure).Args {
 		decl := arg.(*tree.ProcedureArgDecl)

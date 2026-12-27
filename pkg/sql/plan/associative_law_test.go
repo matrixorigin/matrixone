@@ -186,10 +186,10 @@ func TestOuterJoinPreservedSideAssociativity(t *testing.T) {
 
 	t.Run("keeps local limit boundary", func(t *testing.T) {
 		builder := newOuterJoinAssociativityBuilder(t, true, false)
-		builder.qry.Nodes[3].Limit = &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_uint64)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}}},
-		}
+		builder.qry.Nodes[3].Limit = planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_uint64)},
+			&planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}},
+		)
 
 		root, changed := builder.applyOuterJoinPreservedSideRule(4)
 
@@ -278,10 +278,10 @@ func TestOuterJoinNullableSideAssociativity(t *testing.T) {
 	t.Run("keeps local limit boundary", func(t *testing.T) {
 		builder := newOuterJoinAssociativityBuilder(t, false, false)
 		builder.qry.Nodes[4].OnList = []*planpb.Expr{associativityEqExpr(2, 3)}
-		builder.qry.Nodes[3].Limit = &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_uint64)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}}},
-		}
+		builder.qry.Nodes[3].Limit = planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_uint64)},
+			&planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}},
+		)
 
 		root, changed := builder.applyOuterJoinNullableSideRule(4)
 

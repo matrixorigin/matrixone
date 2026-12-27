@@ -51,12 +51,7 @@ func makeTestCases(t *testing.T) []fillTestCase {
 			proc: testutil.NewProcess(t),
 			arg: &Fill{
 				FillType: mode,
-				FillVal: []*plan.Expr{{
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-						Value: &plan.Literal_I64Val{I64Val: 1},
-					}},
-					Typ: plan.Type{Id: int32(types.T_int64)},
-				}},
+				FillVal:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}})},
 			},
 		})
 	}
@@ -1183,20 +1178,12 @@ func TestResetColRefRecursesIntoFunctionArgs(t *testing.T) {
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{RelPos: 3, ColPos: 4},
-						},
-					},
+					plan.NewColExpr(plan.Type{}, 3, 4, ""),
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
 								Args: []*plan.Expr{
-									{
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{RelPos: 5, ColPos: 6},
-										},
-									},
+									plan.NewColExpr(plan.Type{}, 5, 6, ""),
 								},
 							},
 						},

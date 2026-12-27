@@ -265,16 +265,7 @@ func newTestCase(t testing.TB, ts []types.Type, fs []*plan.OrderBySpec) orderTes
 }
 
 func newExpression(pos int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-		Typ: plan.Type{
-			Id: int32(types.T_int64),
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, pos, "")
 }
 
 // create a new block based on the type information

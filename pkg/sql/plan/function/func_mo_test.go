@@ -34,22 +34,17 @@ func TestBranchCatalogTablesUseCallerAccount(t *testing.T) {
 
 func TestCastIndexToValueDisplaysEnumErrorMemberAsEmptyString(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,"}, nil),
-			NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{0, 1, 3}, nil),
-		},
+	checkFunction(t, proc, CastIndexToValue,
 		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "a", ""}, nil),
-		CastIndexToValue,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,"}, nil),
+		NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{0, 1, 3}, nil),
 	)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestEnumDisplayToIndexReleasedDomains(t *testing.T) {
 	registered, err := GetFunctionById(t.Context(), EncodeOverloadID(568, 0))
 	require.NoError(t, err)
-	eval := registered.newOp()
+	eval := registered.testEval(t)
 	varchar := types.T_varchar.ToType()
 	int64Type := types.T_int64.ToType()
 	enumType := types.T_enum.ToType()
@@ -62,9 +57,7 @@ func TestEnumDisplayToIndexReleasedDomains(t *testing.T) {
 			NewFunctionTestInput(int64Type, []int64{1, 1, 1, 1, 0, 0, 1, 1}, nil),
 		}
 		want := NewFunctionTestResult(enumType, false, []types.Enum{1, 2, 3, 4, 2, 0, 1, 0}, nulls)
-		check := NewFunctionTestCase(testutil.NewProcess(t), inputs, want, eval)
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, testutil.NewProcess(t), eval, want, inputs...)
 	})
 	t.Run("constant domain retains the first exact ordinal", func(t *testing.T) {
 		const rows = 64
@@ -91,7 +84,7 @@ func TestEnumDisplayToIndexReleasedDomains(t *testing.T) {
 		}
 		assignment, err := GetFunctionById(t.Context(), EncodeOverloadID(306, 1))
 		require.NoError(t, err)
-		check = NewFunctionTestCase(testutil.NewProcess(t), inputs, NewFunctionTestResult(enumType, false, expected, nil), assignment.newOp())
+		check = NewFunctionTestCase(testutil.NewProcess(t), inputs, NewFunctionTestResult(enumType, false, expected, nil), assignment.testEval(t))
 		ok, info = check.RunAndFree()
 		require.True(t, ok, info)
 	})
@@ -110,9 +103,7 @@ func TestEnumDisplayToIndexReleasedDomains(t *testing.T) {
 				NewFunctionTestInput(varchar, []string{tc.value}, nil),
 				NewFunctionTestInput(int64Type, []int64{tc.tag}, nil),
 			}
-			check := NewFunctionTestCase(testutil.NewProcess(t), inputs, NewFunctionTestResult(enumType, true, nil, nil), eval)
-			ok, info := check.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, testutil.NewProcess(t), eval, wantFunctionError(enumType), inputs...)
 		})
 	}
 }
@@ -127,9 +118,7 @@ func TestTaggedEnumOverloads(t *testing.T) {
 		f, err := GetFunctionById(t.Context(), EncodeOverloadID(fid, 1))
 		require.NoError(t, err)
 		inputs := []FunctionTestInput{NewFunctionTestInput(varchar, domains, nil), value, tags}
-		check := NewFunctionTestCase(proc, inputs, want, f.newOp())
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, f.testEval(t), want, inputs...)
 	}
 
 	const framed = "2#3:a,b1:c"
@@ -190,9 +179,7 @@ func TestTaggedEnumBatchDomains(t *testing.T) {
 		}, NewFunctionTestResult(enum, false, []types.Enum{0, 0, 0}, []bool{false, true, false})},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc, c.inputs, c.result, c.fn)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, c.fn, c.result, c.inputs...)
 		})
 	}
 	// An empty batch must not decode a malformed constant descriptor.
@@ -207,38 +194,27 @@ func TestTaggedEnumBatchDomains(t *testing.T) {
 func TestCastGeometryToSubtype(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	testCases := []tcTemp{
-		{
-			info: "point fits point column",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT"}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(1 2)"}, []bool{false}),
-		},
-		{
-			info: "generic geometry column accepts point",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"GEOMETRY"}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(1 2)"}, []bool{false}),
-		},
-		{
-			info: "null payload propagates",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT"}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, []bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry.ToType(), false, []string{""}, []bool{true}),
-		},
+	testCases := []scalarCase{
+		namedCase("point fits point column",
+			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(1 2)"}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT"}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, nil),
+		),
+		namedCase("generic geometry column accepts point",
+			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(1 2)"}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"GEOMETRY"}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, nil),
+		),
+		namedCase("null payload propagates",
+			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{""}, []bool{true}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT"}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, []bool{true}),
+		),
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.info, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, CastGeometryToSubtype)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, CastGeometryToSubtype, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -262,9 +238,7 @@ func TestCastValueToIndexConstDefinition(t *testing.T) {
 	}
 	expect := NewFunctionTestResult(types.T_enum.ToType(), false, expected, nil)
 
-	tcc := NewFunctionTestCase(proc, inputs, expect, CastValueToIndex)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, CastValueToIndex, expect, inputs...)
 }
 
 func TestInsertIgnoreAdjustsMySQLSpecialTypeValues(t *testing.T) {
@@ -275,9 +249,7 @@ func TestInsertIgnoreAdjustsMySQLSpecialTypeValues(t *testing.T) {
 	run := func(name string, inputs []FunctionTestInput, expect FunctionTestResult, fn func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(ignoreProc, inputs, expect, fn)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, ignoreProc, fn, expect, inputs...)
 		})
 	}
 
@@ -375,54 +347,37 @@ func TestCastJsonToArray(t *testing.T) {
 	jsonTexts := []string{`["red","blue",null]`, `[[1,2],[3,null]]`, `[127]`, `[-8388608,8388607]`, `[0,16777215]`}
 	encoded := makeJSONEncodedFromText(t, jsonTexts, nil)
 
-	testCases := []tcTemp{
-		{
-			info: "varchar array accepts string elements",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(varchar(20))"}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), encoded[:1], []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, encoded[:1], []bool{false}),
-		},
-		{
-			info: "nested integer array accepts nested arrays",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(array(int))"}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), encoded[1:2], []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, encoded[1:2], []bool{false}),
-		},
-		{
-			info: "integer alias array accepts matching elements",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(int1)"}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), encoded[2:3], []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, encoded[2:3], []bool{false}),
-		},
-		{
-			info: "signed mediumint array accepts inclusive boundaries",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(mediumint)"}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), encoded[3:4], []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, encoded[3:4], []bool{false}),
-		},
-		{
-			info: "unsigned mediumint array accepts inclusive boundaries",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(mediumint unsigned)"}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), encoded[4:5], []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, encoded[4:5], []bool{false}),
-		},
+	testCases := []scalarCase{
+		namedCase("varchar array accepts string elements",
+			NewFunctionTestResult(types.T_json.ToType(), false, encoded[:1], nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(varchar(20))"}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), encoded[:1], nil),
+		),
+		namedCase("nested integer array accepts nested arrays",
+			NewFunctionTestResult(types.T_json.ToType(), false, encoded[1:2], nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(array(int))"}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), encoded[1:2], nil),
+		),
+		namedCase("integer alias array accepts matching elements",
+			NewFunctionTestResult(types.T_json.ToType(), false, encoded[2:3], nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(int1)"}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), encoded[2:3], nil),
+		),
+		namedCase("signed mediumint array accepts inclusive boundaries",
+			NewFunctionTestResult(types.T_json.ToType(), false, encoded[3:4], nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(mediumint)"}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), encoded[3:4], nil),
+		),
+		namedCase("unsigned mediumint array accepts inclusive boundaries",
+			NewFunctionTestResult(types.T_json.ToType(), false, encoded[4:5], nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(mediumint unsigned)"}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), encoded[4:5], nil),
+		),
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.info, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, CastJsonToArray)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, CastJsonToArray, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -514,9 +469,7 @@ func TestEmptyDomainVectorConversions(t *testing.T) {
 	defer proc.Free()
 	run := func(inputs []FunctionTestInput, expected FunctionTestResult, fn func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc, inputs, expected, fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn, expected, inputs...)
 	}
 	run(enumAssignmentTestInputs(NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"1#0:"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "1", ""}, []bool{false, false, true})), NewFunctionTestResult(types.T_enum.ToType(), false, []types.Enum{1, 1, 0}, []bool{false, false, true}), castCollatedEnumValueToIndex)
 	run([]FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"1#0:"}, nil), NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{0, 1, 0}, []bool{false, false, true}), NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1}, nil)}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "", ""}, []bool{false, false, true}), castTaggedEnumIndexToValue)
@@ -561,7 +514,7 @@ func BenchmarkTaggedEnumBatch(b *testing.B) {
 				require.NoError(b, err)
 				c := NewFunctionTestCase(testutil.NewProcess(b), []FunctionTestInput{
 					domain.input(text, payloads, nil), kernel.value, domain.input(types.T_int64.ToType(), tags, nil),
-				}, NewFunctionTestResult(kernel.result, false, nil, nil), fn.newOp())
+				}, NewFunctionTestResult(kernel.result, false, nil, nil), fn.testEval(b))
 				defer c.Free()
 				b.ReportAllocs()
 				for b.Loop() {

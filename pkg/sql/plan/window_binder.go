@@ -1341,10 +1341,7 @@ func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, 
 // domain and the fixed negative distance that routes a rejected bound
 // into the executor's established non-negative validation.
 func makeYearFrameGuardLiteral(v int64) *plan.Expr {
-	return &plan.Expr{
-		Typ:  types.T_int64.ToType().PlanType(),
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
-	}
+	return plan.NewLiteralExpr(types.T_int64.ToType().PlanType(), &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}})
 }
 
 // makeYearFrameConstValue binds one numeric YEAR frame bound through the
@@ -1859,15 +1856,7 @@ func (b *baseBinder) bindPreparedWindowFrameBound(expr tree.Expr, typ *plan.Type
 }
 
 func buildWindowColRefExpr(ctx *BindContext, typ plan.Type, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: ctx.windowTag,
-				ColPos: colPos,
-			},
-		},
-	}
+	return GetColExpr(typ, ctx.windowTag, colPos)
 }
 
 // admitWindowIntervalBindSource is the shared pre-evaluation admission

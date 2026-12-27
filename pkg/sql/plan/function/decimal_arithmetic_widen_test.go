@@ -271,15 +271,11 @@ func TestDecimal256MultiplyPreservesWideSignedOperand(t *testing.T) {
 				},
 			} {
 				t.Run(input.name, func(t *testing.T) {
-					testCase := NewFunctionTestCase(proc,
-						[]FunctionTestInput{
-							NewFunctionTestInput(leftType, []types.Decimal256{left, left}, nil),
-							input.right,
-						},
+					checkFunction(t, proc, multiFn,
 						NewFunctionTestResult(resultType, false, []types.Decimal256{expected, expected}, nil),
-						multiFn)
-					succeeded, info := testCase.RunAndFree()
-					require.True(t, succeeded, info)
+						NewFunctionTestInput(leftType, []types.Decimal256{left, left}, nil),
+						input.right,
+					)
 				})
 			}
 		})

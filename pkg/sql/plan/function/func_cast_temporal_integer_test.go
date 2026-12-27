@@ -87,9 +87,7 @@ func TestTemporalCastIntegerRejectsInvalidShape(t *testing.T) {
 		{NewFunctionTestInput(types.T_varchar.ToType(), []string{"x"}, nil), NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)},
 		{NewFunctionTestInput(types.T_time.ToType(), []types.Time{0}, nil), NewFunctionTestInput(types.T_int32.ToType(), []int32{}, nil)},
 	} {
-		test := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(inputs[1].typ, true, nil, nil), NewTemporalCastInteger)
-		ok, info := test.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, NewTemporalCastInteger, wantFunctionError(inputs[1].typ), inputs...)
 	}
 }
 
@@ -140,9 +138,11 @@ func TestExplicitTemporalIntegerCast(t *testing.T) {
 						}
 						empty, expected = []uint64{}, values
 					}
-					test := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(target.ToType(), empty, nil)}, NewFunctionTestResult(target.ToType(), false, expected, nil), NewExplicitCast)
-					ok, info := test.RunAndFree()
-					require.True(t, ok, info)
+					checkFunction(t, proc, NewExplicitCast,
+						NewFunctionTestResult(target.ToType(), false, expected, nil),
+						tc.input,
+						NewFunctionTestInput(target.ToType(), empty, nil),
+					)
 				})
 			}
 		})
@@ -229,16 +229,20 @@ func TestTemporalIntegerCastRoleIsolation(t *testing.T) {
 				if target == types.T_uint64 {
 					empty, want = []uint64{}, []uint64{uint64(tc.ordinary)}
 				}
-				test := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(target.ToType(), empty, nil)}, NewFunctionTestResult(target.ToType(), false, want, nil), op.fn)
-				ok, info := test.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, op.fn,
+					NewFunctionTestResult(target.ToType(), false, want, nil),
+					tc.input,
+					NewFunctionTestInput(target.ToType(), empty, nil),
+				)
 			}
 		}
 	}
 	decimalType := types.New(types.T_decimal128, 20, 6)
 	want, err := types.ParseDecimal128("20240229235959.500000", 20, 6)
 	require.NoError(t, err)
-	test := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt}, nil), NewFunctionTestInput(decimalType, []types.Decimal128{}, nil)}, NewFunctionTestResult(decimalType, false, []types.Decimal128{want}, nil), NewExplicitCast)
-	ok, info := test.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, NewExplicitCast,
+		NewFunctionTestResult(decimalType, false, []types.Decimal128{want}, nil),
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt}, nil),
+		NewFunctionTestInput(decimalType, []types.Decimal128{}, nil),
+	)
 }

@@ -47,11 +47,10 @@ func TestCosineSimilarityIsConstnessIndependent(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, tc.input,
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{want}, []bool{false}),
-				CosineSimilarityArray[float32])
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, CosineSimilarityArray[float32],
+				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{want}, nil),
+				tc.input...,
+			)
 		})
 	}
 
@@ -120,11 +119,10 @@ func TestL2DistanceBatchRejectsSquaredOverflowLikeScalar(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, tc.input,
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{5}, []bool{false}),
-				L2DistanceArray[float32])
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, L2DistanceArray[float32],
+				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{5}, nil),
+				tc.input...,
+			)
 		})
 	}
 }

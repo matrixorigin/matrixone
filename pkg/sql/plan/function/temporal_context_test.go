@@ -127,9 +127,11 @@ func TestTemporalContextCasts(t *testing.T) {
 					empty, want = []float64{}, tc.floats
 				}
 				nulls := []bool{false, false, false, true}
-				fc := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(target.ToType(), empty, nil)}, NewFunctionTestResult(target.ToType(), false, want, nulls), NewCast)
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, NewCast,
+					NewFunctionTestResult(target.ToType(), false, want, nulls),
+					tc.input,
+					NewFunctionTestInput(target.ToType(), empty, nil),
+				)
 			})
 		}
 	}

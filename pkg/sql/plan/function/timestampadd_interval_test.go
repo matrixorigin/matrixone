@@ -59,20 +59,26 @@ func TestTimestampAddSecondSourceVectors(t *testing.T) {
 		NewFunctionTestInput(types.T_float64.ToType(), []float64{-1.9999999, 0}, []bool{false, true}),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"-1.9999999", ""}, []bool{false, true}),
 	} {
-		tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-1999999, 0}, []bool{false, true}), TimestampAddSecondInterval)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, TimestampAddSecondInterval,
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-1999999, 0}, []bool{false, true}),
+			input,
+		)
 	}
-	tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_float64.ToType(), []float64{1.000001, math.Inf(1), math.NaN(), math.MaxFloat64, 1e30}, []bool{false, false, false, false, true})}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1000001, 0, 0, math.MinInt64, 0}, []bool{false, true, true, false, true}), TimestampAddSecondInterval)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, TimestampAddSecondInterval,
+		NewFunctionTestResult(types.T_int64.ToType(), false,
+			[]int64{1000001, 0, 0, math.MinInt64, 0}, []bool{false, true, true, false, true}),
+		NewFunctionTestInput(types.T_float64.ToType(),
+			[]float64{1.000001, math.Inf(1), math.NaN(), math.MaxFloat64, 1e30}, []bool{false, false, false, false, true}),
+	)
 }
 
 func TestTimestampAddSecondPromotedFloat(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_float32.ToType(), []float32{1677721.625, -1677721.625, 1.000001, -1.000001}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1677721625000, -1677721625000, 1000000, -1000000}, nil), TimestampAddSecondInterval)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, TimestampAddSecondInterval,
+		NewFunctionTestResult(types.T_int64.ToType(), false,
+			[]int64{1677721625000, -1677721625000, 1000000, -1000000}, nil),
+		NewFunctionTestInput(types.T_float32.ToType(), []float32{1677721.625, -1677721.625, 1.000001, -1.000001}, nil),
+	)
 }
 
 func TestTimestampAddSecondDecimalCoefficients(t *testing.T) {
@@ -126,9 +132,10 @@ func TestTimestampAddSecondDecimalCoefficients(t *testing.T) {
 				if oid == types.T_decimal256 {
 					width = 76
 				}
-				tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.New(oid, width, scale), values, nil)}, NewFunctionTestResult(types.T_int64.ToType(), false, wanted, nil), TimestampAddSecondInterval)
-				ok, info := tc.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, TimestampAddSecondInterval,
+					NewFunctionTestResult(types.T_int64.ToType(), false, wanted, nil),
+					NewFunctionTestInput(types.New(oid, width, scale), values, nil),
+				)
 			})
 		}
 	}

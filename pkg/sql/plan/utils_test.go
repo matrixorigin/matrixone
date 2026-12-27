@@ -161,10 +161,7 @@ func TestSplitPlanConjunctionKeepsSharedVolatileMemoRoot(t *testing.T) {
 		return &plan.Expr{AuxId: id, Expr: &plan.Expr_Lit{Lit: &plan.Literal{}}}
 	}
 	fn := func(name string, args ...*plan.Expr) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name},
-			Args: args,
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: name}, args)
 	}
 
 	shared := fn("and",
@@ -206,13 +203,11 @@ func TestPreparedJSONComparisonParamPositionsIncludesMemberOfLeftParam(t *testin
 		Typ:  plan.Type{Id: int32(types.T_text)},
 		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 7}},
 	}
-	memberOf := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: function.JsonMemberOfFunctionName},
-			Args: []*plan.Expr{param, right},
-		}},
-	}
+	memberOf := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_int64)},
+		&plan.ObjectRef{ObjName: function.JsonMemberOfFunctionName},
+		[]*plan.Expr{param, right},
+	)
 	preparePlan := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
 		Nodes: []*plan.Node{{ProjectList: []*plan.Expr{memberOf}}},
 	}}}
@@ -313,24 +308,15 @@ func TestHasTrailingZeros(t *testing.T) {
 			require.NoError(t, err)
 
 			// Create constant expression
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{
-								A: int64(dec.B0_63),
-								B: int64(dec.B64_127),
-							},
-						},
+			constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale}, &plan.Literal{
+				Isnull: false,
+				Value: &plan.Literal_Decimal128Val{
+					Decimal128Val: &plan.Decimal128{
+						A: int64(dec.B0_63),
+						B: int64(dec.B64_127),
 					},
 				},
-			}
+			})
 
 			constType := types.Type{
 				Oid:   types.T_decimal128,
@@ -358,36 +344,20 @@ func TestHasTrailingZerosDoesNotUnwrapNonCastFunction(t *testing.T) {
 		Width: 38,
 		Scale: 9,
 	}
-	litExpr := &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(types.T_decimal128),
-			Width: 38,
-			Scale: 9,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Decimal128Val{
-					Decimal128Val: &plan.Decimal128{
-						A: int64(dec.B0_63),
-						B: int64(dec.B64_127),
-					},
-				},
+	litExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 9}, &plan.Literal{
+		Value: &plan.Literal_Decimal128Val{
+			Decimal128Val: &plan.Decimal128{
+				A: int64(dec.B0_63),
+				B: int64(dec.B64_127),
 			},
 		},
-	}
-	dynamicExpr := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 9},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-	}
-	nonCastExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 9},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "+"},
-				Args: []*plan.Expr{litExpr, dynamicExpr},
-			},
-		},
-	}
+	})
+	dynamicExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 9}, 0, 0)
+	nonCastExpr := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 9},
+		&plan.ObjectRef{ObjName: "+"},
+		[]*plan.Expr{litExpr, dynamicExpr},
+	)
 
 	require.False(t, hasTrailingZeros(nonCastExpr, constType, 2),
 		"only cast(literal) may expose an inner literal; a literal-first operator is still row-dependent")
@@ -460,11 +430,7 @@ func TestNormalizePrepareParamRefsVisitsSubqueryRoots(t *testing.T) {
 
 func TestFillValuesOfParamsInPlanDoesNotMutatePreparedPlan(t *testing.T) {
 	source := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 1}}}
-	binaryLiteral := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-		Value: &plan.Literal_Sval{Sval: "AB\x00\x00"},
-		IsBin: true,
-		Src:   source,
-	}}}
+	binaryLiteral := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "AB\x00\x00"}, IsBin: true, Src: source})
 	queryPlan := &plan.Plan{
 		Plan: &plan.Plan_Query{Query: &plan.Query{
 			Steps: []int32{0},
@@ -508,14 +474,9 @@ func TestPreparedWindowArgumentParamPosition(t *testing.T) {
 		return &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: pos}}}
 	}
 	function := func(name string, args ...*plan.Expr) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name},
-			Args: args,
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: name}, args)
 	}
-	literal := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-		Value: &plan.Literal_I64Val{I64Val: 1},
-	}}}
+	literal := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}})
 
 	tests := []struct {
 		name    string
@@ -1341,10 +1302,7 @@ func TestCheckNoNeedCastAcceptsSameTypeConstantCastOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, checkNoNeedCast(context.Background(), target, target, literalCast))
 
-	columnCast, err := appendCastBeforeExpr(ctx, &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-	}, makePlan2Type(&target))
+	columnCast, err := appendCastBeforeExpr(ctx, GetColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0), makePlan2Type(&target))
 	require.NoError(t, err)
 	require.False(t, checkNoNeedCast(context.Background(), target, target, columnCast))
 
@@ -1362,10 +1320,7 @@ func TestCheckNoNeedCastAcceptsSameTypeConstantCastOnly(t *testing.T) {
 		makePlan2Type(&uuidType),
 	)
 	require.NoError(t, err)
-	uuidColumn := &plan.Expr{
-		Typ:  makePlan2Type(&uuidType),
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}},
-	}
+	uuidColumn := GetColExpr(makePlan2Type(&uuidType), 0, 1)
 	_, err = BindFuncExprImplByPlanExpr(ctx, "in", []*plan.Expr{uuidColumn, {
 		Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{uuidCast, secondUUIDCast}}},
 	}})
@@ -1909,24 +1864,15 @@ func TestCheckNoNeedCastWithTrailingZeros(t *testing.T) {
 			require.NoError(t, err)
 
 			// Create constant expression
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{
-								A: int64(dec.B0_63),
-								B: int64(dec.B64_127),
-							},
-						},
+			constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale}, &plan.Literal{
+				Isnull: false,
+				Value: &plan.Literal_Decimal128Val{
+					Decimal128Val: &plan.Decimal128{
+						A: int64(dec.B0_63),
+						B: int64(dec.B64_127),
 					},
 				},
-			}
+			})
 
 			constType := types.Type{
 				Oid:   types.T_decimal128,
@@ -1959,20 +1905,10 @@ func TestCheckNoNeedCastWithTrailingZeros(t *testing.T) {
 // plan instead of erroring at execution time.
 func TestCheckNoNeedCastIntIntoDecimalDomain(t *testing.T) {
 	intLiteral := func(v int64) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}},
-			},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}})
 	}
 	uintLiteral := func(v uint64) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_uint64)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: v}},
-			},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: v}})
 	}
 	column := func(width, scale int32) types.Type {
 		return types.Type{Oid: types.T_decimal64, Width: width, Scale: scale}
@@ -2038,43 +1974,22 @@ func TestBindFuncExprWithTrailingZeros(t *testing.T) {
 			t.Logf("Test: %s", tt.description)
 
 			// Create column expression
-			colExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.colScale,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			}
+			colExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.colScale}, 0, 0)
 
 			// Parse the constant value
 			dec, _, err := types.Parse128(tt.constValue)
 			require.NoError(t, err)
 
 			// Create constant expression
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{
-								A: int64(dec.B0_63),
-								B: int64(dec.B64_127),
-							},
-						},
+			constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale}, &plan.Literal{
+				Isnull: false,
+				Value: &plan.Literal_Decimal128Val{
+					Decimal128Val: &plan.Decimal128{
+						A: int64(dec.B0_63),
+						B: int64(dec.B64_127),
 					},
 				},
-			}
+			})
 
 			// Call BindFuncExprImplByPlanExpr
 			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})
@@ -2201,24 +2116,15 @@ func TestDecimal128HasTrailingZeros(t *testing.T) {
 			require.Equal(t, tt.expectTrailing, result, tt.description)
 
 			// Also test through hasTrailingZeros wrapper
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{
-								A: int64(dec.B0_63),
-								B: int64(dec.B64_127),
-							},
-						},
+			constExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale}, &plan.Literal{
+				Isnull: false,
+				Value: &plan.Literal_Decimal128Val{
+					Decimal128Val: &plan.Decimal128{
+						A: int64(dec.B0_63),
+						B: int64(dec.B64_127),
 					},
 				},
-			}
+			})
 
 			constType := types.Type{
 				Oid:   types.T_decimal128,
@@ -2281,13 +2187,10 @@ func TestDecimal256StringHasTrailingZerosWithoutNarrowing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			constType := types.New(types.T_decimal256, tc.width, tc.constScale)
-			constExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_decimal256), Width: tc.width, Scale: tc.constScale},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Isnull: false,
-					Value:  &plan.Literal_Sval{Sval: tc.value},
-				}},
-			}
+			constExpr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_decimal256), Width: tc.width, Scale: tc.constScale},
+				&plan.Literal{Isnull: false, Value: &plan.Literal_Sval{Sval: tc.value}},
+			)
 
 			require.Equal(t, tc.wantTrailing,
 				hasTrailingZeros(constExpr, constType, tc.columnScale))

@@ -117,9 +117,7 @@ func TestNarrowArrayReductionsAndSubvector(t *testing.T) {
 			registered, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 			require.NoError(t, err)
 			execute, _, _, _ := registered.GetExecuteMethod()
-			fc := NewFunctionTestCase(proc, c.inputs, c.expected, execute)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, execute, c.expected, c.inputs...)
 		})
 	}
 }
