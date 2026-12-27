@@ -279,7 +279,8 @@ jobs:
     name: ${{ needs.preflight.result != 'skipped' && github.event.action != 'labeled' && (needs.preflight.outputs.admission != '' || github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id) && 'CI Required' || 'CI verification' }}
     permissions: *read-admission
     outputs:
-      verified_attempt: ${{ steps.verify.outputs.attempt }}
+      # Only this gate decides which jobs are required, including after a BVT rebuild.
+      verified_attempt: ${{ job.status == 'success' && steps.verify.outcome == 'success' && github.run_attempt || '' }}
     if: ${{ always() && github.base_ref != '3.0-dev' && needs.preflight.result != 'skipped' && (needs.preflight.outputs.admission != '' || (github.event.action != 'labeled' && (github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id))) }}
     needs: [preflight, docs-check, python-sdk, matrixone-ci, matrixone-ut-coverage, matrixone-compose-ci, matrixone-standalone-ci, matrixone-coverage-merge]
     runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
@@ -324,7 +325,6 @@ jobs:
               if (await admit({ github, context }) !== approved) throw Error('CI admission changed');
             }
             await core.summary.addRaw(message).write();
-            core.setOutput('attempt', process.env.GITHUB_RUN_ATTEMPT);
 
   # ============ 3.0-dev 分支使用 @release/3.0-dev ============
   matrixone-ci-30:

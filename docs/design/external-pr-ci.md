@@ -163,11 +163,14 @@ They run on GitHub-hosted runners and check out only the trusted helpers.
 
 After verifying the receipt, create an in-progress `CI Required` check
 for the approved SHA, run and attempt. Start the shared tests only with
-that attempt's check ID. Their gate verifies the required suite and live
-admission before returning the verified attempt. The publisher requires
-that matching output, a successful call and current authorization. It
-checks the original app, ID, name, SHA, run and attempt before updating
-the check. A failed suite or revoked grant fails the owned check. A lost
+that attempt's check ID. The same gate decides the required result on
+both paths. Only a successful gate and verification step return the
+attempt. A failed size label or shared build can leave the overall call
+red even when all required jobs pass, including BVT rebuilt from source.
+The publisher rejects cancelled or skipped calls and requires the exact
+verified attempt and current authorization. It checks the original app,
+ID, name, SHA, run and attempt before updating the check. A failed
+required job or revoked grant fails the owned check. A lost
 response or interrupted publisher can leave a pending check. Use a full
 rerun while approval remains valid, or authorize the current head again.
 Never mark a pending check successful manually.

@@ -21,6 +21,7 @@ const path = require('node:path');
 const { tmpdir } = require('node:os');
 const { runInNewContext } = require('node:vm');
 const { controller, admit, publish } = require('./external-ci.cjs');
+const { verifyResults } = require('./change-scope.cjs');
 const { proveSync } = require('./sync-proof.cjs');
 
 const base = 'a'.repeat(40), head = 'b'.repeat(40), after = 'c'.repeat(40);
@@ -1453,13 +1454,14 @@ test('ordinary labels reserve no runner and a partial retry cannot start the sha
     ['', '', false, false], ['200', '1', false, true], ['201', '2', true, true],
   ]) {
     const scope = { needs: { start: { outputs: { check_id, attempt } } },
-      github: { run_attempt: '2' }, always: () => true };
+      github: { run_attempt: '2' }, cancelled: () => false };
     assert.equal(runInNewContext(start, scope), tests);
     assert.equal(runInNewContext(finish, scope), publisher);
+    assert.equal(runInNewContext(finish, { ...scope, cancelled: () => true }), false);
   }
   assert.match(yaml, /VERIFIED_ATTEMPT: \$\{\{ needs\.tests\.outputs\.verified_attempt \}\}/);
   assert.match(yaml, /CHECK_ID: \$\{\{ needs\.start\.outputs\.check_id \}\}/);
-  assert.match(yaml, /RESULT: \$\{\{ needs\.tests\.result \}\}/);
+  assert.match(yaml, /CALL_RESULT: \$\{\{ needs\.tests\.result \}\}/);
   assert.match(yaml, /ref: \$\{\{ github\.workflow_sha \}\}/);
   assert.doesNotMatch(yaml, /ref: .*head|download-artifact|checks: write-all/);
 });
@@ -1471,7 +1473,7 @@ async function approvedRun() {
   const updates = [];
   const env = { ...f.options.env, GITHUB_ACTOR_ID: String(bot.id),
     GITHUB_WORKFLOW_REF: 'pilot/test/.github/workflows/approved-pr-ci.yml@refs/heads/main',
-    PHASE: 'start', RESULT: 'success', VERIFIED_ATTEMPT: '1' };
+    PHASE: 'start', CALL_RESULT: 'success', VERIFIED_ATTEMPT: '1' };
   const context = { ...f.context, eventName: 'pull_request_target', runId: 90, payload: {
     repository: f.pr.base.repo, action: 'labeled', pull_request: structuredClone(f.pr),
     sender: bot, label: { name: 'ci:run-approved' },
@@ -1514,6 +1516,54 @@ test('only an admitted external run creates a pending check and finishes its own
   assert.deepEqual(f.updates.map(u => [u.check_run_id, u.conclusion]), [[200, 'success'], [201, 'success']]);
 });
 
+test('approval follows the native gate when a reusable workflow reports failure', async () => {
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  const gate = entry.split('\n  ci-required:')[1].split('\n  matrixone-ci-30:')[0];
+  const output = gate.match(/^      verified_attempt: \$\{\{ (.*) \}\}$/m)[1];
+  const attempt = (status, outcome) => runInNewContext(output, {
+    job: { status }, steps: { verify: { outcome } }, github: { run_attempt: '1' },
+  });
+  assert.match(entry, /value: \$\{\{ jobs\.ci-required\.outputs\.verified_attempt \}\}/);
+  const pass = { result: 'success' };
+  const jobs = {
+    preflight: { ...pass, outputs: { pr_valid: 'true', sdk_required: 'false',
+      compose_group: '0', launch_group: '1', generation: '90-1' } },
+    'docs-check': pass, 'matrixone-ci': pass, 'matrixone-coverage-merge': pass,
+    'matrixone-ut-coverage': { ...pass, outputs: { coverage_ready: 'true' } },
+    'matrixone-compose-ci': pass, 'matrixone-standalone-ci': pass,
+  };
+  for (const [scope, failed, required] of [
+    ['bvt', 'matrixone-shared-build', false],
+    ['full', 'matrixone-shared-build', false],
+    ['docs', 'matrixone-utils-ci', false],
+    ['ut', 'matrixone-ci', true],
+    ['sdk', 'python-sdk', true],
+    ['bvt', 'matrixone-compose-ci', true],
+    ['full', 'matrixone-coverage-merge', true],
+    ['docs', 'docs-check', true],
+  ]) {
+    const needs = { ...jobs, [failed]: { result: 'failure' } };
+    needs.preflight.outputs.sdk_required = String(scope === 'sdk');
+    let result = 'success';
+    try {
+      verifyResults(scope, needs);
+    } catch (error) {
+      assert.equal(error.message, failed + ': failure');
+      result = 'failure';
+    }
+    assert.equal(result, required ? 'failure' : 'success', failed);
+    const f = await approvedRun();
+    await f.start();
+    f.env.CALL_RESULT = 'failure';
+    f.env.VERIFIED_ATTEMPT = attempt(result, result);
+    if (required) await assert.rejects(f.finish());
+    else await f.finish();
+    assert.equal(f.checks[0].conclusion, result, failed);
+  }
+  for (const [job, step] of [['success', 'skipped'], ['success', 'failure'], ['failure', 'success'], ['cancelled', 'success']])
+    assert.equal(attempt(job, step), '');
+});
+
 test('ordinary labels, missing receipts, wrong sources and unselected runs create no required check', async () => {
   for (const change of [
     f => { f.context.payload.label.name = 'kind/bug'; },
@@ -1532,7 +1582,8 @@ test('ordinary labels, missing receipts, wrong sources and unselected runs creat
 
 test('an unverified result or a revoked grant closes the admitted check as failed', async () => {
   for (const change of [
-    f => { f.env.RESULT = 'cancelled'; }, f => { f.env.RESULT = 'skipped'; }, f => { f.env.RESULT = 'failure'; },
+    f => { f.env.CALL_RESULT = 'cancelled'; }, f => { f.env.CALL_RESULT = 'skipped'; },
+    f => { delete f.env.CALL_RESULT; }, f => { f.env.CALL_RESULT = 'failure'; f.env.VERIFIED_ATTEMPT = '2'; },
     f => { delete f.env.VERIFIED_ATTEMPT; }, f => { f.env.VERIFIED_ATTEMPT = '2'; },
     f => { f.access.permission = 'read'; }, f => { f.pr.head.sha = after; },
     f => { f.comment.lastEditedAt = created; }, f => { f.receipts.clear(); },

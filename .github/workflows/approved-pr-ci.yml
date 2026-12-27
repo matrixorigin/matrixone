@@ -65,7 +65,7 @@ jobs:
   result:
     name: Publish approved result
     needs: [start, tests]
-    if: always() && needs.start.outputs.check_id != ''
+    if: needs.start.outputs.check_id != '' && !cancelled()
     permissions: *publish
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -73,5 +73,5 @@ jobs:
       PHASE: finish
       CHECK_ID: ${{ needs.start.outputs.check_id }}
       VERIFIED_ATTEMPT: ${{ needs.tests.outputs.verified_attempt }}
-      RESULT: ${{ needs.tests.result }}
+      CALL_RESULT: ${{ needs.tests.result }}
     steps: *publisher

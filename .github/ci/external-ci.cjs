@@ -528,7 +528,9 @@ async function publish({ github, context, core, env = process.env, wait = sleep,
   // ownership is proven, failed tests and revoked grants close it as failed.
   let conclusion = 'failure';
   try {
-    if (env.RESULT !== 'success' || env.VERIFIED_ATTEMPT !== attempt)
+    // The call includes optional jobs such as size labels. Only the shared
+    // gate can attest this attempt, and only a completed call may publish it.
+    if (env.VERIFIED_ATTEMPT !== attempt || !['success', 'failure'].includes(env.CALL_RESULT))
       throw Error('The approved revision did not pass CI on this attempt');
     await verify();
     conclusion = 'success';
