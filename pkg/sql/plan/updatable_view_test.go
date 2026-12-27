@@ -4788,3 +4788,355 @@ func TestUpdatableViewR11dSPLocalAndUnicodeColumnBoundaries(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "swapped s vs long-s duplicate stars must fail ErrBadView: %v", err)
 	})
 }
+
+func TestUpdatableViewR11eOrderValuesAndODKURowAliasBoundaries(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk bool, nullable bool, def *plan.Default) *plan.ColDef {
+		if def == nil {
+			def = &plan.Default{NullAbility: nullable}
+		}
+		return &plan.ColDef{
+			Name:       name,
+			OriginName: name,
+			Typ:        plan.Type{Id: int32(types.T_int32), Width: 32, NotNullable: !nullable},
+			Primary:    pk,
+			Default:    def,
+		}
+	}
+	def42 := &plan.Default{
+		NullAbility:  true,
+		Expr:         makePlan2Int32ConstExprWithType(42),
+		OriginString: "42",
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Typ:    plan.Type{Id: int32(types.T_Rowid), Width: 24, NotNullable: true},
+		Hidden: true,
+	}
+	registerObj := func(name string, tblID uint64, td *plan.TableDef) {
+		td.DbName = db
+		ref := &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(tblID)}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+	registerTable := func(name string, tblID uint64, cols []*plan.ColDef) {
+		n2i := make(map[string]int32, len(cols))
+		for i, c := range cols {
+			c.ColId = uint64(i)
+			n2i[c.Name] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         tblID,
+			Name:          name,
+			DbName:        db,
+			TableType:     catalog.SystemOrdinaryRel,
+			Cols:          cols,
+			Name2ColIndex: n2i,
+			Pkey:          &plan.PrimaryKeyDef{Names: []string{cols[0].Name}, PkeyColName: cols[0].Name},
+		}
+		registerObj(name, tblID, td)
+	}
+	registerStarView := func(name, ddl string, tblID uint64, cols []string, starCols []string) {
+		vdMap := map[string]any{"Stmt": ddl, "DefaultDatabase": db}
+		if starCols != nil {
+			vdMap["star_source_cols"] = starCols
+		}
+		viewJSON, err := json.Marshal(vdMap)
+		require.NoError(t, err)
+		colDefs := make([]*plan.ColDef, len(cols))
+		n2i := make(map[string]int32, len(cols))
+		for i, c := range cols {
+			colDefs[i] = intCol(c, false, true, nil)
+			colDefs[i].ColId = uint64(i)
+			n2i[c] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         tblID,
+			Name:          name,
+			DbName:        db,
+			TableType:     catalog.SystemViewRel,
+			ViewSql:       &plan.ViewDef{View: string(viewJSON)},
+			Cols:          colDefs,
+			Name2ColIndex: n2i,
+		}
+		registerObj(name, tblID, td)
+	}
+	collectVarRefNames := func(q *plan.Query) []string {
+		var names []string
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil {
+				return
+			}
+			if v := e.GetV(); v != nil {
+				names = append(names, v.Name)
+			}
+			if fn := e.GetF(); fn != nil {
+				for _, a := range fn.Args {
+					walk(a)
+				}
+			}
+			if list := e.GetList(); list != nil {
+				for _, item := range list.List {
+					walk(item)
+				}
+			}
+		}
+		for _, n := range q.Nodes {
+			if n == nil {
+				continue
+			}
+			for _, e := range n.ProjectList {
+				walk(e)
+			}
+			for _, e := range n.FilterList {
+				walk(e)
+			}
+			for _, e := range n.OnList {
+				walk(e)
+			}
+			for _, ob := range n.OrderBy {
+				if ob != nil {
+					walk(ob.Expr)
+				}
+			}
+			if n.RowsetData != nil {
+				for _, col := range n.RowsetData.Cols {
+					for _, row := range col.Data {
+						walk(row.Expr)
+					}
+				}
+			}
+			if actions := n.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+				for _, e := range actions.UpdateExprs {
+					walk(e)
+				}
+				for _, e := range actions.InsertChecks {
+					walk(e)
+				}
+				for _, e := range actions.UpdateChecks {
+					walk(e)
+				}
+			}
+		}
+		return names
+	}
+
+	registerTable("r11e_t", 998001, []*plan.ColDef{
+		intCol("id", true, false, &plan.Default{
+			NullAbility:  false,
+			Expr:         makePlan2Int32ConstExprWithType(1),
+			OriginString: "1",
+		}),
+		intCol("x", false, true, def42),
+		rowIDCol,
+	})
+	registerStarView("r11e_v", "create view r11e_v (cid, cx) as select * from r11e_t", 998101, []string{"cid", "cx"}, []string{"id", "x"})
+
+	findFirstSortOrderVarNames := func(q *plan.Query) (firstKeyVars []string, foundSort bool) {
+		if q == nil {
+			return nil, false
+		}
+		var collectFromExpr func(e *plan.Expr, out *[]string)
+		collectFromExpr = func(e *plan.Expr, out *[]string) {
+			if e == nil {
+				return
+			}
+			if v := e.GetV(); v != nil {
+				*out = append(*out, v.Name)
+			}
+			if f := e.GetF(); f != nil {
+				for _, arg := range f.Args {
+					collectFromExpr(arg, out)
+				}
+			}
+		}
+		var resolveProj func(n *plan.Node, tag, pos int32, depth int) *plan.Expr
+		resolveProj = func(n *plan.Node, tag, pos int32, depth int) *plan.Expr {
+			if n == nil || depth > 8 {
+				return nil
+			}
+			if depth > 0 {
+				for _, t := range n.BindingTags {
+					if t == tag && int(pos) < len(n.ProjectList) {
+						return n.ProjectList[pos]
+					}
+				}
+				if len(n.BindingTags) == 0 && tag == 0 && n.NodeType == plan.Node_PROJECT && int(pos) < len(n.ProjectList) {
+					return n.ProjectList[pos]
+				}
+			}
+			for _, cid := range n.Children {
+				if int(cid) >= 0 && int(cid) < len(q.Nodes) {
+					if res := resolveProj(q.Nodes[cid], tag, pos, depth+1); res != nil {
+						return res
+					}
+				}
+			}
+			return nil
+		}
+		for _, n := range q.Nodes {
+			if n != nil && n.NodeType == plan.Node_SORT && len(n.OrderBy) > 0 {
+				e := n.OrderBy[0].Expr
+				if col := e.GetCol(); col != nil {
+					if resolved := resolveProj(n, col.RelPos, col.ColPos, 0); resolved != nil {
+						e = resolved
+					}
+				}
+				collectFromExpr(e, &firstKeyVars)
+				return firstKeyVars, true
+			}
+		}
+		return nil, false
+	}
+
+	t.Run("D1 ORDER BY SP local precedence over hidden physical DML projection", func(t *testing.T) {
+		savedCtx := ctx.GetContext()
+		defer ctx.SetContext(savedCtx)
+
+		scopesX := []map[string]interface{}{{"x": int64(99)}}
+		ctx.SetContext(context.WithValue(context.WithValue(savedCtx, defines.InSp{}, true), defines.VarScopeKey{}, &scopesX))
+
+		for _, sql := range []string{
+			"delete from r11e_v order by x, r11e_v.cid limit 1",
+			"delete from r11e_v order by (x), r11e_v.cid limit 1",
+			"update r11e_v set cx = 0 order by x, r11e_v.cid limit 1",
+		} {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			vars, foundSort := findFirstSortOrderVarNames(p.GetQuery())
+			require.True(t, foundSort, "expected SORT node for %s", sql)
+			require.Contains(t, vars, "x", "first ORDER BY key must bind SP local x, not hidden physical r11e_t.x, in %s", sql)
+		}
+
+		// Non-colliding control SP parameter p must also bind VarRef("p") on first ORDER BY key.
+		scopesP := []map[string]interface{}{{"p": int64(99)}}
+		ctx.SetContext(context.WithValue(context.WithValue(savedCtx, defines.InSp{}, true), defines.VarScopeKey{}, &scopesP))
+		pCtrl, err := buildMockPlanForSQL(t, ctx, "delete from r11e_v order by p, r11e_v.cid limit 1", false)
+		require.NoError(t, err)
+		varsP, foundSort := findFirstSortOrderVarNames(pCtrl.GetQuery())
+		require.True(t, foundSort)
+		require.Contains(t, varsP, "p")
+	})
+
+	t.Run("D2 INSERT and REPLACE VALUES keep column identity and never capture SP local", func(t *testing.T) {
+		savedCtx := ctx.GetContext()
+		defer ctx.SetContext(savedCtx)
+
+		// Without SP, qualified/bare view columns in VALUES are rejected.
+		for _, sql := range []string{
+			"insert into r11e_v (cid, cx) values (3, r11e_v.cx)",
+			"insert into r11e_v (cid, cx) values (3, cx)",
+			"replace into r11e_v (cid, cx) values (1, r11e_v.cx)",
+			"replace into r11e_v (cid, cx) values (1, cx)",
+			"replace into r11e_v set cid = 1, cx = r11e_v.cx",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.Error(t, err, "must reject column ref in VALUES/REPLACE SET without SP: %s", sql)
+		}
+
+		// With SP local x=777 (matching hidden physical base column name x), v.cx and bare cx
+		// must STILL be rejected instead of degenerating to bare x and capturing 777.
+		scopesX := []map[string]interface{}{{"x": int64(777)}}
+		ctx.SetContext(context.WithValue(context.WithValue(savedCtx, defines.InSp{}, true), defines.VarScopeKey{}, &scopesX))
+		for _, sql := range []string{
+			"insert into r11e_v (cid, cx) values (3, r11e_v.cx)",
+			"insert into r11e_v (cid, cx) values (3, cx)",
+			"replace into r11e_v (cid, cx) values (1, r11e_v.cx)",
+			"replace into r11e_v (cid, cx) values (1, cx)",
+			"replace into r11e_v set cid = 1, cx = r11e_v.cx",
+		} {
+			_, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.Error(t, err, "must NOT capture SP local x in %s", sql)
+		}
+
+		// Bare SP local x still binds VarRef("x"); DEFAULT(cx), DEFAULT(v.cx), and REPLACE SET bare cx
+		// resolve column default without capturing SP local x.
+		pSpX, err := buildMockPlanForSQL(t, ctx, "insert into r11e_v (cid, cx) values (3, x)", false)
+		require.NoError(t, err)
+		require.Contains(t, collectVarRefNames(pSpX.GetQuery()), "x")
+
+		for _, sql := range []string{
+			"insert into r11e_v (cid, cx) values (3, default(cx))",
+			"insert into r11e_v (cid, cx) values (3, default(r11e_v.cx))",
+			"replace into r11e_v set cid = 1, cx = cx + 1",
+		} {
+			pDef, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			require.NotContains(t, collectVarRefNames(pDef.GetQuery()), "x", "must NOT capture SP local x in %s", sql)
+		}
+	})
+
+	t.Run("D3 ODKU row alias logical namespace ambiguity and explicit aliases", func(t *testing.T) {
+		savedCtx := ctx.GetContext()
+		defer ctx.SetContext(savedCtx)
+
+		errCases := []struct {
+			name string
+			sql  string
+			want string
+		}{
+			{"D3a explicit target bare cx ambiguous", "insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = cx + n.cx", "ambiguous column reference"},
+			{"D3a implicit target bare cx ambiguous", "insert into r11e_v values (1, 100) as n on duplicate key update cx = cx + n.cx", "ambiguous column reference"},
+			{"D3a explicit col alias collides with view col", "insert into r11e_v (cid, cx) values (1, 100) as n(k, cx) on duplicate key update cx = cx", "ambiguous column reference"},
+			{"D3a partial list bare cid ambiguous", "insert into r11e_v (cid) values (1) as n on duplicate key update cx = cid", "ambiguous column reference"},
+			{"D3b row alias collides with logical view name", "insert into r11e_v (cid, cx) values (1, 100) as r11e_v on duplicate key update cx = r11e_v.cx", "not unique table/alias"},
+			{"D3b row alias collides without ODKU", "insert into r11e_v (cid, cx) values (1, 100) as r11e_v", "not unique table/alias"},
+			{"omitted incoming col rejected", "insert into r11e_v (cid) values (1) as n on duplicate key update cx = n.cx + 1", "unknown row alias column"},
+			{"unknown explicit alias col rejected", "insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = n.cx", "unknown row alias column"},
+			{"hidden base col through row alias rejected", "insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = n.x", "unknown row alias column"},
+			{"3-part row alias rejected", "insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = " + db + ".n.cx", "unknown row alias column"},
+			{"row alias col count mismatch", "insert into r11e_v (cid, cx) values (1, 100) as n(k) on duplicate key update cx = k", "insert column alias count does not match"},
+			{"duplicate row alias col", "insert into r11e_v (cid, cx) values (1, 100) as n(k, k) on duplicate key update cx = k", "Duplicate column name"},
+			{"VALUES rejects explicit row alias col", "insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = values(z)", "Unknown column"},
+			{"DEFAULT rejects row alias qualifier", "insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = default(n.cx)", "Unknown column"},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildMockPlanForSQL(t, ctx, tc.sql, false)
+				require.ErrorContains(t, err, tc.want, tc.sql)
+			})
+		}
+
+		okCases := []string{
+			"insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = r11e_v.cx + n.cx",
+			"insert into r11e_v (cid, cx) values (1, 100) as r11e_t on duplicate key update cx = r11e_v.cx + r11e_t.cx",
+			"insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = z",
+			"insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = cx + z",
+			"insert into r11e_v (cid, cx) values (1, 100) as n(k, x) on duplicate key update cx = x",
+			"insert into r11e_v (cid) values (1) as n on duplicate key update cx = cx + 1",
+			"insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = values(cx) + default(cx)",
+			"insert into r11e_v values () as n(k, z) on duplicate key update cx = z",
+		}
+		for _, sql := range okCases {
+			_, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+		}
+
+		// With SP local x=777, bare cx (old) and bare z (incoming) must NOT capture physical SP local x.
+		scopesX := []map[string]interface{}{{"x": int64(777)}}
+		ctx.SetContext(context.WithValue(context.WithValue(savedCtx, defines.InSp{}, true), defines.VarScopeKey{}, &scopesX))
+		pNoX, err := buildMockPlanForSQL(t, ctx, "insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = cx + z", false)
+		require.NoError(t, err)
+		require.NotContains(t, collectVarRefNames(pNoX.GetQuery()), "x")
+
+		// With SP local z=555, bare z binds SP local z while qualified n.z binds incoming column.
+		scopesZ := []map[string]interface{}{{"z": int64(555)}}
+		ctx.SetContext(context.WithValue(context.WithValue(savedCtx, defines.InSp{}, true), defines.VarScopeKey{}, &scopesZ))
+		pBareZ, err := buildMockPlanForSQL(t, ctx, "insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = z", false)
+		require.NoError(t, err)
+		require.Contains(t, collectVarRefNames(pBareZ.GetQuery()), "z")
+		pQualZ, err := buildMockPlanForSQL(t, ctx, "insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = n.z", false)
+		require.NoError(t, err)
+		require.NotContains(t, collectVarRefNames(pQualZ.GetQuery()), "z")
+	})
+}

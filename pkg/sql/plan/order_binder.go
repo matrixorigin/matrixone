@@ -524,7 +524,7 @@ func (b *OrderBinder) usesSubqueryAlias(expr tree.Expr) bool {
 		if _, sub := node.(*tree.Subquery); sub {
 			return false
 		}
-		if name, ok := node.(*tree.UnresolvedName); ok && name.NumParts == 1 {
+		if name, ok := node.(*tree.UnresolvedName); ok && name.NumParts == 1 && !name.Star && (name.ViewBaseRow || !procedureLocalName(b.GetContext(), name.ColName())) {
 			if item := b.ctx.aliasMap[name.ColName()]; item != nil && b.builder.hasDeferredSetSubquery(b.ctx.projects[item.idx]) {
 				found = true
 			}
@@ -538,7 +538,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 	// Parentheses do not change name resolution. Only a bare integer
 	// denotes a positional ORDER BY below.
 	rootExpr := unwrapParenExpr(astExpr)
-	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 {
+	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 && !colRef.Star && (colRef.ViewBaseRow || !procedureLocalName(b.GetContext(), colRef.ColName())) {
 		if frequency, ok := b.ctx.aliasFrequency[colRef.ColName()]; ok && frequency > 1 {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
 		}

@@ -2554,5 +2554,179 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			exec(t, "insert into r11d_u2 values (2, 22)")
 			require.Equal(t, [][2]int{{1, 19}, {2, 22}}, queryPairs(t, "select id, x from r11d_u order by id"))
 		})
+
+		t.Run("r11e_order_values_and_odku_row_alias_boundaries", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			queryPairs := func(tb testing.TB, q string) [][2]int {
+				tb.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(tb, err, q)
+				defer rows.Close()
+				var out [][2]int
+				for rows.Next() {
+					var a, b int
+					require.NoError(tb, rows.Scan(&a, &b), q)
+					out = append(out, [2]int{a, b})
+				}
+				require.NoError(tb, rows.Err(), q)
+				return out
+			}
+			resetFixture := func(tb testing.TB) {
+				tb.Helper()
+				exec(tb, "delete from r11e_t")
+				exec(tb, "insert into r11e_t values (1, 20), (2, 10)")
+			}
+
+			exec(t, "create table r11e_t (id int primary key, x int default 42)")
+			exec(t, "create view r11e_v (cid, cx) as select * from r11e_t")
+
+			// D1: ORDER BY x, v.cid LIMIT 1 inside SP with IN x / DECLARE x must sort by constant SP local x (deleting/updating id=1),
+			// NOT by hidden physical column t.x (which would pick id=2 because 10 < 20).
+			resetFixture(t)
+			exec(t, "create procedure r11e_del_one(in x int) 'begin delete from r11e_v order by x, r11e_v.cid limit 1; end'")
+			exec(t, "call r11e_del_one(99)")
+			require.Equal(t, [][2]int{{2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			resetFixture(t)
+			exec(t, "create procedure r11e_del_decl() 'begin declare x int default 99; delete from r11e_v order by x, r11e_v.cid limit 1; end'")
+			exec(t, "call r11e_del_decl()")
+			require.Equal(t, [][2]int{{2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			resetFixture(t)
+			exec(t, "create procedure r11e_del_paren(in x int) 'begin delete from r11e_v order by (x), r11e_v.cid limit 1; end'")
+			exec(t, "call r11e_del_paren(99)")
+			require.Equal(t, [][2]int{{2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			resetFixture(t)
+			exec(t, "create procedure r11e_del_ctrl(in p int) 'begin delete from r11e_v order by p, r11e_v.cid limit 1; end'")
+			exec(t, "call r11e_del_ctrl(99)")
+			require.Equal(t, [][2]int{{2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			resetFixture(t)
+			exec(t, "create procedure r11e_upd_one(in x int) 'begin update r11e_v set cx = 0 order by x, r11e_v.cid limit 1; end'")
+			exec(t, "call r11e_upd_one(99)")
+			require.Equal(t, [][2]int{{1, 0}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			resetFixture(t)
+			exec(t, "create procedure r11e_upd_decl() 'begin declare x int default 99; update r11e_v set cx = 0 order by x, r11e_v.cid limit 1; end'")
+			exec(t, "call r11e_upd_decl()")
+			require.Equal(t, [][2]int{{1, 0}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// D2: Qualified or bare view column refs in INSERT / REPLACE VALUES must fail cleanly
+			// and leave base table untouched, NEVER degenerating to bare x captured by SP local x=777.
+			resetFixture(t)
+			for _, badSQL := range []string{
+				"insert into r11e_v (cid, cx) values (3, r11e_v.cx)",
+				"insert into r11e_v (cid, cx) values (3, cx)",
+				"replace into r11e_v (cid, cx) values (1, r11e_v.cx)",
+				"replace into r11e_v (cid, cx) values (1, cx)",
+				"replace into r11e_v set cid = 1, cx = r11e_v.cx",
+			} {
+				require.Error(t, execErr(badSQL), badSQL)
+				require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"), badSQL)
+			}
+
+			exec(t, "create procedure r11e_put_qual(in x int) 'begin insert into r11e_v (cid, cx) values (3, r11e_v.cx); end'")
+			require.Error(t, execErr("call r11e_put_qual(777)"))
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_put_bare_cx(in x int) 'begin insert into r11e_v (cid, cx) values (3, cx); end'")
+			require.Error(t, execErr("call r11e_put_bare_cx(777)"))
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_rep_qual(in x int) 'begin replace into r11e_v (cid, cx) values (1, r11e_v.cx); end'")
+			require.Error(t, execErr("call r11e_rep_qual(777)"))
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_rep_bare_cx(in x int) 'begin replace into r11e_v (cid, cx) values (1, cx); end'")
+			require.Error(t, execErr("call r11e_rep_bare_cx(777)"))
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_put_decl() 'begin declare x int default 777; insert into r11e_v (cid, cx) values (3, r11e_v.cx); end'")
+			require.Error(t, execErr("call r11e_put_decl()"))
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_rep_decl() 'begin declare x int default 777; replace into r11e_v (cid, cx) values (1, r11e_v.cx); end'")
+			require.Error(t, execErr("call r11e_rep_decl()"))
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_rep_set_qual(in x int) 'begin replace into r11e_v set cid = 1, cx = r11e_v.cx; end'")
+			require.Error(t, execErr("call r11e_rep_set_qual(777)"))
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// Valid SP local x, DEFAULT(cx) inside SP, and direct REPLACE ... SET bare cx (= DEFAULT(x)) still work cleanly.
+			exec(t, "create procedure r11e_put_sp_x(in x int) 'begin insert into r11e_v (cid, cx) values (3, x); end'")
+			exec(t, "call r11e_put_sp_x(777)")
+			exec(t, "create procedure r11e_put_def(in x int) 'begin insert into r11e_v (cid, cx) values (4, default(cx)); end'")
+			exec(t, "call r11e_put_def(777)")
+			exec(t, "create procedure r11e_rep_def(in x int) 'begin replace into r11e_v (cid, cx) values (1, default(cx) + 1); end'")
+			exec(t, "call r11e_rep_def(777)")
+			require.Equal(t, [][2]int{{1, 43}, {2, 10}, {3, 777}, {4, 42}}, queryPairs(t, "select id, x from r11e_t order by id"))
+			exec(t, "replace into r11e_v set cid = 1, cx = cx + 2")
+			require.Equal(t, [][2]int{{1, 44}, {2, 10}, {3, 777}, {4, 42}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// D3: ODKU logical view namespace & row-alias ambiguity (matching direct base-table rules).
+			resetFixture(t)
+			// Direct base-table control: bare x is ambiguous with implicit row alias n.
+			require.ErrorContains(t, execErr("insert into r11e_t (id, x) values (1, 100) as n on duplicate key update x = x + n.x"), "ambiguous column reference")
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// D3a: View bare cx with implicit row alias n MUST fail as ambiguous and leave (1, 20) untouched.
+			require.ErrorContains(t, execErr("insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = cx + n.cx"), "ambiguous column reference")
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+			require.ErrorContains(t, execErr("insert into r11e_v values (1, 100) as n on duplicate key update cx = cx + n.cx"), "ambiguous column reference")
+			require.Equal(t, [][2]int{{1, 20}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// Qualified old + new succeeds: 20 + 100 = 120.
+			exec(t, "insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = r11e_v.cx + n.cx")
+			require.Equal(t, [][2]int{{1, 120}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// D3b: Row alias colliding with logical view target name MUST reject and leave table untouched.
+			require.ErrorContains(t, execErr("insert into r11e_v (cid, cx) values (1, 999) as r11e_v on duplicate key update cx = r11e_v.cx"), "not unique table/alias")
+			require.Equal(t, [][2]int{{1, 120}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// Row alias matching hidden base table name (r11e_t != r11e_v) succeeds: 120 + 5 = 125.
+			exec(t, "insert into r11e_v (cid, cx) values (1, 5) as r11e_t on duplicate key update cx = r11e_v.cx + r11e_t.cx")
+			require.Equal(t, [][2]int{{1, 125}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// D3c: Explicit row column aliases n(k, z) — bare z binds incoming (100), bare cx binds old (100+50=150),
+			// and alias named after hidden base column x binds incoming (33) without colliding with hidden t.x.
+			resetFixture(t)
+			exec(t, "insert into r11e_v (cid, cx) values (1, 100) as n(k, z) on duplicate key update cx = z")
+			require.Equal(t, [][2]int{{1, 100}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+			exec(t, "insert into r11e_v (cid, cx) values (1, 50) as n(k, z) on duplicate key update cx = cx + z")
+			require.Equal(t, [][2]int{{1, 150}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+			exec(t, "insert into r11e_v (cid, cx) values (1, 33) as n(k, x) on duplicate key update cx = x")
+			require.Equal(t, [][2]int{{1, 33}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// Partial target column list: omitted cx is unambiguous old-row ref; n.cx rejected; cid ambiguous.
+			exec(t, "insert into r11e_v (cid) values (1) as n on duplicate key update cx = cx + 1")
+			require.Equal(t, [][2]int{{1, 34}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+			require.ErrorContains(t, execErr("insert into r11e_v (cid) values (1) as n on duplicate key update cx = n.cx + 1"), "unknown row alias column")
+			require.ErrorContains(t, execErr("insert into r11e_v (cid) values (1) as n on duplicate key update cx = cid"), "ambiguous column reference")
+			require.Equal(t, [][2]int{{1, 34}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// VALUES(cx) and DEFAULT(cx) remain unambiguous column refs even with row alias n.
+			exec(t, "insert into r11e_v (cid, cx) values (1, 100) as n on duplicate key update cx = values(cx) + default(cx)")
+			require.Equal(t, [][2]int{{1, 142}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			// ODKU with row aliases inside SP: physical base col SP local x=777 does NOT capture cx or z,
+			// while bare SP local x binds 777, bare SP local z wins over incoming z, and n.z binds incoming.
+			exec(t, "create procedure r11e_odku_sp_x(in x int) 'begin insert into r11e_v (cid, cx) values (1, 10) as n(k, z) on duplicate key update cx = cx + z; end'")
+			exec(t, "call r11e_odku_sp_x(777)")
+			require.Equal(t, [][2]int{{1, 152}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_odku_sp_x_used(in x int) 'begin insert into r11e_v (cid, cx) values (1, 10) as n(k, z) on duplicate key update cx = cx + z + x; end'")
+			exec(t, "call r11e_odku_sp_x_used(777)")
+			require.Equal(t, [][2]int{{1, 939}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_odku_sp_z(in z int) 'begin insert into r11e_v (cid, cx) values (1, 88) as n(k, z) on duplicate key update cx = z; end'")
+			exec(t, "call r11e_odku_sp_z(555)")
+			require.Equal(t, [][2]int{{1, 555}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+
+			exec(t, "create procedure r11e_odku_sp_nz(in z int) 'begin insert into r11e_v (cid, cx) values (1, 88) as n(k, z) on duplicate key update cx = n.z; end'")
+			exec(t, "call r11e_odku_sp_nz(555)")
+			require.Equal(t, [][2]int{{1, 88}, {2, 10}}, queryPairs(t, "select id, x from r11e_t order by id"))
+		})
 	})
 }

@@ -2330,28 +2330,30 @@ type shadowedTableScope struct {
 }
 
 type viewExprRewriter struct {
-	ctx                    CompilerContext
-	snapshot               *Snapshot
-	defaultDBForSubs       string
-	viewTargets            map[string]*viewTargetScope
-	otherTables            map[string]*nonViewTableScope
-	joinScope              *logicalJoinSubtree
-	singleTarget           *viewTargetScope
-	targetAliasOut         string
-	keepViewBaseRow        bool
-	rowAlias               string // for INSERT ... AS row_alias ODKU
-	rowAliasCols           map[string]struct{}
-	allowValuesFunc        bool
-	targetBindingMode      viewBindingMode
-	collectModeOnly        bool
-	collectedModeReq       *exprModeRequirement
-	inSubquery             bool
-	strictTargetQualifier  bool // true for INSERT VALUES / ODKU where lowered target is unaliased base table
-	allowProcedureLocals   bool // true for caller DML expressions so bare SP locals/params keep binder precedence
-	shadowedTables         map[string]shadowedTableScope
-	subqueryCols           map[string]bool
-	cteSchemas             map[string]subquerySourceSchema
-	hasUnknownSubqueryCols bool
+	ctx                     CompilerContext
+	snapshot                *Snapshot
+	defaultDBForSubs        string
+	viewTargets             map[string]*viewTargetScope
+	otherTables             map[string]*nonViewTableScope
+	joinScope               *logicalJoinSubtree
+	singleTarget            *viewTargetScope
+	targetAliasOut          string
+	keepViewBaseRow         bool
+	rowAliasOrig            string            // user-written row alias for INSERT ... AS row_alias ODKU
+	rowAliasOut             string            // lowered row alias (renamed if colliding with base table name)
+	rowAliasColMap          map[string]string // lower(incoming alias col) -> lowered incoming col name for OndupUpdateBinder
+	allowValuesFunc         bool
+	replaceSetBareAsDefault bool // true for REPLACE ... SET where bare RHS logical column means DEFAULT(col)
+	targetBindingMode       viewBindingMode
+	collectModeOnly         bool
+	collectedModeReq        *exprModeRequirement
+	inSubquery              bool
+	strictTargetQualifier   bool // true for INSERT VALUES / ODKU where lowered target is unaliased base table
+	allowProcedureLocals    bool // true for caller DML expressions so bare SP locals/params keep binder precedence
+	shadowedTables          map[string]shadowedTableScope
+	subqueryCols            map[string]bool
+	cteSchemas              map[string]subquerySourceSchema
+	hasUnknownSubqueryCols  bool
 }
 
 func rewriteExprWithSingleSourceMap(
@@ -2844,17 +2846,13 @@ func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName, allowSP b
 		dbPart := u.DbName()
 
 		// Handle INSERT ... AS row_alias ON DUPLICATE KEY UPDATE row_alias.view_col.
-		if !rw.inSubquery && rw.rowAlias != "" && tblKey == rw.rowAlias && dbPart == "" {
-			if len(rw.rowAliasCols) > 0 {
-				return u, nil
+		// Row aliases are only valid in ordinary ODKU RHS expressions (not VALUES()/DEFAULT()).
+		if allowSP && !rw.inSubquery && rw.rowAliasOrig != "" && sqlcompat.EqualFold(u.TblName(), rw.rowAliasOrig) {
+			mapped, exists := rw.rowAliasColMap[colLower]
+			if u.NumParts != 2 || !exists {
+				return nil, moerr.NewInvalidInputf(rw.ctx.GetContext(), "unknown row alias column '%s'", u.ColNameOrigin())
 			}
-			if rw.singleTarget != nil {
-				m, ok := rw.singleTarget.colMap[colLower]
-				if !ok || m.baseCol == "" {
-					return nil, moerr.NewBadFieldError(rw.ctx.GetContext(), u.TblNameOrigin()+"."+u.ColNameOrigin(), "field list")
-				}
-				return tree.NewUnresolvedName(tree.NewCStr(u.TblNameOrigin(), 1), tree.NewCStr(m.baseCol, 1)), nil
-			}
+			return tree.NewUnresolvedName(tree.NewCStr(rw.rowAliasOut, 1), tree.NewCStr(mapped, 1)), nil
 		}
 
 		if rw.inSubquery && rw.isTableShadowed(tblKey, dbPart) {
@@ -2874,9 +2872,10 @@ func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName, allowSP b
 			outAlias := rw.targetAliasOut
 			if outAlias == "" && (len(rw.viewTargets) > 1 || rw.singleTarget == nil) {
 				outAlias = target.aliasOrigin
-			} else if outAlias == "" && !rw.inSubquery && rw.allowValuesFunc && target.baseName != "" {
-				// Qualify lowered ODKU base-column references with the base table
-				// name so caller SP locals or row aliases cannot shadow them.
+			} else if outAlias == "" && !rw.inSubquery && rw.strictTargetQualifier && target.baseName != "" {
+				// Qualify lowered INSERT/REPLACE VALUES and ODKU base-column references
+				// with the base table name so caller SP locals or row aliases cannot
+				// capture column refs while preserving subquery correlation checks.
 				outAlias = target.baseName
 			}
 			return rw.substituteMapping(m, outAlias)
@@ -2999,17 +2998,40 @@ func (rw *viewExprRewriter) rewriteColRefInner(u *tree.UnresolvedName, allowSP b
 		}
 	}
 
+	var mappedIncoming string
+	inRowAlias := false
+	if allowSP && !rw.inSubquery && rw.rowAliasOrig != "" {
+		mappedIncoming, inRowAlias = rw.rowAliasColMap[colLower]
+	}
+
 	if viewMatches+otherMatches > 1 {
 		return nil, moerr.NewInternalErrorf(rw.ctx.GetContext(), "Column '%v' in field list is ambiguous", u.ColNameOrigin())
+	}
+	if viewMatches == 1 && inRowAlias {
+		return nil, moerr.NewInvalidInputf(rw.ctx.GetContext(), "ambiguous column reference '%s'", u.ColNameOrigin())
+	}
+	if viewMatches == 0 && otherMatches == 0 && inRowAlias {
+		return tree.NewUnresolvedName(tree.NewCStr(rw.rowAliasOut, 1), tree.NewCStr(mappedIncoming, 1)), nil
 	}
 	if viewMatches == 1 {
 		if rw.inSubquery && rw.hasUnknownSubqueryCols {
 			return nil, moerr.NewUnsupportedDML(rw.ctx.GetContext(), "correlated subquery with unresolved derived table columns in updatable view")
 		}
+		if rw.replaceSetBareAsDefault && !rw.inSubquery && allowSP && matchedTarget.baseName != "" && matchedMapping.baseCol != "" {
+			if err := rw.recordModeReq(matchedMapping.modeReq); err != nil {
+				return nil, err
+			}
+			return &tree.FuncExpr{
+				Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("default")),
+				Exprs: tree.Exprs{
+					tree.NewUnresolvedName(tree.NewCStr(matchedTarget.baseName, 1), tree.NewCStr(matchedMapping.baseCol, 1)),
+				},
+			}, nil
+		}
 		outAlias := rw.targetAliasOut
 		if outAlias == "" && (len(rw.viewTargets) > 1 || len(rw.otherTables) > 0) {
 			outAlias = matchedTarget.aliasOrigin
-		} else if outAlias == "" && !rw.inSubquery && rw.allowValuesFunc && matchedTarget.baseName != "" {
+		} else if outAlias == "" && !rw.inSubquery && rw.strictTargetQualifier && matchedTarget.baseName != "" {
 			outAlias = matchedTarget.baseName
 		}
 		return rw.substituteMapping(matchedMapping, outAlias)
@@ -3085,10 +3107,27 @@ func remapViewInsertColumns(
 	rv *resolvedUpdatableView,
 	rows *tree.Select,
 	cols tree.IdentifierList,
+	expandAllDefaults bool,
 ) (tree.IdentifierList, error) {
 	if len(cols) == 0 {
 		if isAllDefaultInsertValues(rows, cols) {
-			return cols, nil
+			if !expandAllDefaults {
+				return cols, nil
+			}
+			// Materialize VALUES () into explicit DEFAULT slots matching the
+			// view's logical column list so RowAlias resolution never exposes
+			// hidden base columns and initInsertReplaceStmt accepts astCols != nil.
+			if vc, ok := rows.Select.(*tree.ValuesClause); ok && vc != nil {
+				for r := range vc.Rows {
+					if len(vc.Rows[r]) == 0 {
+						defaults := make(tree.Exprs, len(rv.cols))
+						for i := range defaults {
+							defaults[i] = &tree.DefaultVal{}
+						}
+						vc.Rows[r] = defaults
+					}
+				}
+			}
 		}
 		mapped := make(tree.IdentifierList, len(rv.cols))
 		for i, col := range rv.cols {
@@ -3113,6 +3152,7 @@ func rewriteInsertValuesClause(
 	tblName string,
 	rv *resolvedUpdatableView,
 	snapshot *Snapshot,
+	isReplaceSet bool,
 ) error {
 	if rows == nil {
 		return nil
@@ -3133,13 +3173,14 @@ func rewriteInsertValuesClause(
 		hiddenBaseCols: makeHiddenBaseColsSet(rv),
 	}
 	rw := &viewExprRewriter{
-		ctx:                   ctx,
-		snapshot:              snapshot,
-		viewTargets:           map[string]*viewTargetScope{targetScope.alias: targetScope},
-		singleTarget:          targetScope,
-		targetAliasOut:        "",
-		strictTargetQualifier: true,
-		allowProcedureLocals:  true,
+		ctx:                     ctx,
+		snapshot:                snapshot,
+		viewTargets:             map[string]*viewTargetScope{targetScope.alias: targetScope},
+		singleTarget:            targetScope,
+		targetAliasOut:          "",
+		replaceSetBareAsDefault: isReplaceSet,
+		strictTargetQualifier:   true,
+		allowProcedureLocals:    true,
 	}
 	for r := range vc.Rows {
 		for c := range vc.Rows[r] {
@@ -3189,13 +3230,62 @@ func rewriteInsertForUpdatableView(
 	}
 
 	rewritten := cloneTreeNode(stmt)
+	origViewCols := rewritten.Columns
+	if len(origViewCols) == 0 {
+		origViewCols = make(tree.IdentifierList, len(rv.cols))
+		for i, col := range rv.cols {
+			origViewCols[i] = tree.Identifier(col.viewCol)
+		}
+	}
 	rewritten.Table = makeRewrittenBaseTableName(rv)
-	rewritten.Columns, err = remapViewInsertColumns(ctx, rv, rewritten.Rows, rewritten.Columns)
+	rewritten.Columns, err = remapViewInsertColumns(ctx, rv, rewritten.Rows, rewritten.Columns, rewritten.RowAlias != nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = rewriteInsertValuesClause(ctx, rewritten.Rows, tblName, rv, snapshot); err != nil {
+	if err = rewriteInsertValuesClause(ctx, rewritten.Rows, tblName, rv, snapshot, false); err != nil {
 		return nil, nil, err
+	}
+
+	// Validate and map INSERT ... AS row_alias in the logical view namespace
+	// before lowering to OndupUpdateBinder (matching resolveInsertAlias rules).
+	var (
+		rowAliasOrig   string
+		rowAliasOut    string
+		rowAliasColMap map[string]string
+	)
+	if rewritten.RowAlias != nil {
+		rowAliasOrig = string(rewritten.RowAlias.Alias)
+		if sqlcompat.EqualFold(rowAliasOrig, tblName) {
+			return nil, nil, moerr.NewInvalidInputf(ctx.GetContext(), "not unique table/alias: '%s'", rowAliasOrig)
+		}
+		incomingNames := rewritten.RowAlias.Cols
+		explicitRowAliasCols := len(incomingNames) > 0
+		if !explicitRowAliasCols {
+			incomingNames = origViewCols
+		}
+		if len(incomingNames) != len(origViewCols) {
+			return nil, nil, moerr.NewInvalidInput(ctx.GetContext(), "insert column alias count does not match the target list")
+		}
+		rowAliasColMap = make(map[string]string, len(incomingNames))
+		for i, name := range incomingNames {
+			key := sqlcompat.ToLower(string(name))
+			if _, dup := rowAliasColMap[key]; dup {
+				return nil, nil, moerr.NewErrDupFieldName(ctx.GetContext(), name)
+			}
+			if explicitRowAliasCols {
+				rowAliasColMap[key] = string(name)
+			} else {
+				rowAliasColMap[key] = string(rewritten.Columns[i])
+			}
+		}
+		rowAliasOut = rowAliasOrig
+		if sqlcompat.EqualFold(rowAliasOut, rv.baseName) {
+			rowAliasOut = "__mo_view_row_alias"
+			for sqlcompat.EqualFold(rowAliasOut, rv.baseName) {
+				rowAliasOut += "_"
+			}
+			rewritten.RowAlias.Alias = tree.Identifier(rowAliasOut)
+		}
 	}
 
 	// Rewrite ON DUPLICATE KEY UPDATE assignments (preserving [nil] sentinel for INSERT IGNORE).
@@ -3217,18 +3307,12 @@ func rewriteInsertForUpdatableView(
 			viewTargets:           map[string]*viewTargetScope{targetScope.alias: targetScope},
 			singleTarget:          targetScope,
 			targetAliasOut:        "",
+			rowAliasOrig:          rowAliasOrig,
+			rowAliasOut:           rowAliasOut,
+			rowAliasColMap:        rowAliasColMap,
 			allowValuesFunc:       true,
 			strictTargetQualifier: true,
 			allowProcedureLocals:  true,
-		}
-		if rewritten.RowAlias != nil {
-			rw.rowAlias = viewLookupKey(string(rewritten.RowAlias.Alias), lower)
-			if len(rewritten.RowAlias.Cols) > 0 {
-				rw.rowAliasCols = make(map[string]struct{}, len(rewritten.RowAlias.Cols))
-				for _, c := range rewritten.RowAlias.Cols {
-					rw.rowAliasCols[sqlcompat.ToLower(string(c))] = struct{}{}
-				}
-			}
 		}
 		seenBase := make(map[string]string, len(rewritten.OnDuplicateUpdate))
 		for _, ue := range rewritten.OnDuplicateUpdate {
@@ -3306,11 +3390,11 @@ func rewriteReplaceForUpdatableView(
 
 	rewritten := cloneTreeNode(stmt)
 	rewritten.Table = makeRewrittenBaseTableName(rv)
-	rewritten.Columns, err = remapViewInsertColumns(ctx, rv, rewritten.Rows, rewritten.Columns)
+	rewritten.Columns, err = remapViewInsertColumns(ctx, rv, rewritten.Rows, rewritten.Columns, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = rewriteInsertValuesClause(ctx, rewritten.Rows, tblName, rv, snapshot); err != nil {
+	if err = rewriteInsertValuesClause(ctx, rewritten.Rows, tblName, rv, snapshot, rewritten.IsSetFormat); err != nil {
 		return nil, nil, err
 	}
 
