@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -223,11 +224,58 @@ type SchemaEvolutionCDCRow struct {
 	Filters  string
 }
 
+// PublicationCatalogLayout describes a *known* mo_pubs schema. Zero is
+// deliberately not the layout of a legacy catalog.
+type PublicationCatalogLayout uint8
+
+const (
+	PublicationCatalogLegacy PublicationCatalogLayout = iota + 1
+	PublicationCatalogScope
+	PublicationCatalogQuery
+)
+
+// ResolvePublicationCatalogLayout also handles the frontend's pre-transaction
+// compatibility probe, which reads the two columns through mo_columns.
+func ResolvePublicationCatalogLayout(ctx context.Context, scope, definition bool) (PublicationCatalogLayout, error) {
+	switch {
+	case definition && !scope:
+		return 0, moerr.NewInternalError(ctx, "mo_pubs.query_definition requires scope_kind")
+	case definition:
+		return PublicationCatalogQuery, nil
+	case scope:
+		return PublicationCatalogScope, nil
+	default:
+		return PublicationCatalogLegacy, nil
+	}
+}
+
+// ReadPublicationCatalogLayout uses the caller's transaction, including a
+// historical snapshot selected by publication replay.
+func ReadPublicationCatalogLayout(ctx context.Context, eng engine.Engine, op client.TxnOperator) (PublicationCatalogLayout, error) {
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	db, err := eng.Database(sysCtx, catalog.MO_CATALOG, op)
+	if err != nil {
+		return 0, err
+	}
+	rel, err := db.Relation(sysCtx, catalog.MO_PUBS, nil)
+	if err != nil {
+		return 0, err
+	}
+	cols := rel.GetTableDef(sysCtx).GetCols()
+	if len(cols) == 0 {
+		return 0, moerr.NewInternalError(ctx, "missing mo_pubs table definition")
+	}
+	return ResolvePublicationCatalogLayout(ctx,
+		plan2.FindColumn(cols, "scope_kind") != nil,
+		plan2.FindColumn(cols, "query_definition") != nil,
+	)
+}
+
 // SchemaEvolutionCatalogReader abstracts the non-locking catalog reads executed
 // inside the caller's transaction so both compile and frontend share one exact
 // Invariant I1 implementation.
 type SchemaEvolutionCatalogReader interface {
-	QueryMoPubsColumns(ctx context.Context) (hasScopeKind, hasQueryDef bool, err error)
+	QueryMoPubsColumns(ctx context.Context) (PublicationCatalogLayout, error)
 	QueryMoPubs(ctx context.Context, sql string) ([]SchemaEvolutionPubRow, error)
 	QueryMoTablesViews(ctx context.Context, sql string) ([]string, error)
 	QueryMoTablesOrdinary(ctx context.Context, sql string) ([]SchemaEvolutionTableRow, error)
@@ -412,13 +460,21 @@ func BuildListedViewsPointQuerySQL(dbID uint64, members []string, lowerCaseTable
 	)
 }
 
-func buildMoPubsCoverageSQL(hasScopeKind, hasQueryDef bool, accountID uint32, dbID uint64) string {
+func checkedPublicationLayout(ctx context.Context, reader SchemaEvolutionCatalogReader) (PublicationCatalogLayout, error) {
+	layout, err := reader.QueryMoPubsColumns(ctx)
+	if err == nil && (layout < PublicationCatalogLegacy || layout > PublicationCatalogQuery) {
+		return 0, moerr.NewInternalError(ctx, "unknown mo_pubs layout")
+	}
+	return layout, err
+}
+
+func buildMoPubsCoverageSQL(layout PublicationCatalogLayout, accountID uint32, dbID uint64) string {
 	scopeExpr := "0"
-	if hasScopeKind {
+	if layout != PublicationCatalogLegacy {
 		scopeExpr = "scope_kind"
 	}
 	queryDefExpr := "''"
-	if hasQueryDef {
+	if layout == PublicationCatalogQuery {
 		queryDefExpr = "coalesce(query_definition, '')"
 	}
 	return fmt.Sprintf(
@@ -428,8 +484,8 @@ func buildMoPubsCoverageSQL(hasScopeKind, hasQueryDef bool, accountID uint32, db
 	)
 }
 
-func buildMoPubsDatabaseExplicitSQL(hasScopeKind bool, dbID uint64) string {
-	if hasScopeKind {
+func buildMoPubsDatabaseExplicitSQL(layout PublicationCatalogLayout, dbID uint64) string {
+	if layout != PublicationCatalogLegacy {
 		return fmt.Sprintf(
 			"select pub_name, database_name, coalesce(table_list, ''), scope_kind, '' from mo_catalog.mo_pubs "+
 				"where database_id = %d and scope_kind = %d and table_list <> '*' and table_list <> ''",
@@ -441,6 +497,58 @@ func buildMoPubsDatabaseExplicitSQL(hasScopeKind bool, dbID uint64) string {
 			"where database_id = %d and table_list <> '*' and table_list <> ''",
 		dbID,
 	)
+}
+
+// sourceCoverage is scratch space for one ordered, read-only post-barrier
+// pass. Retain at most one database and one account. Returning to a previous
+// group reads it again rather than retaining every catalog in a large restore.
+type sourceCoverage struct {
+	op         client.TxnOperator
+	snapshot   timestamp.Timestamp
+	layout     PublicationCatalogLayout
+	accountID  uint32
+	databaseID uint64
+	pubs       []SchemaEvolutionPubRow
+	defs       map[int]queryCoverage
+	cdcRead    bool
+	tasks      []SchemaEvolutionCDCRow
+	patterns   []cdc.PatternTuples
+}
+
+// CheckDeferredSchemaEvolutionTables checks targets in their original order
+// after the caller has acquired A-X and advanced the transaction snapshot.
+// No state is attached to the transaction or to the deferred batch.
+func CheckDeferredSchemaEvolutionTables(
+	ctx context.Context,
+	reader SchemaEvolutionCatalogReader,
+	op client.TxnOperator,
+	targets []SchemaEvolutionTarget,
+	lowerCaseTableNames int64,
+) error {
+	var rows sourceCoverage
+	if len(targets) == 1 {
+		op = nil // No need to retain decoded definitions or check snapshots.
+	}
+	for _, target := range targets {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if op == nil {
+			rows = sourceCoverage{}
+		} else if current := op.SnapshotTS(); rows.op == nil || !current.Equal(rows.snapshot) {
+			rows = sourceCoverage{op: op, snapshot: current}
+		}
+		covered, reason, err := rows.check(ctx, reader, target, lowerCaseTableNames)
+		if err != nil {
+			return err
+		}
+		if covered {
+			return moerr.NewNotSupportedf(ctx,
+				"cannot restore or clone schema-evolved table into %s.%s: %s",
+				target.Database, target.Table, reason)
+		}
+	}
+	return nil
 }
 
 // CheckSchemaEvolutionSourceCovered is the authoritative post-A + post-barrier
@@ -462,42 +570,108 @@ func CheckSchemaEvolutionSourceCovered(
 	target SchemaEvolutionTarget,
 	lowerCaseTableNames int64,
 ) (bool, string, error) {
+	var rows sourceCoverage
+	return rows.check(ctx, reader, target, lowerCaseTableNames)
+}
+
+func (rows *sourceCoverage) check(
+	ctx context.Context,
+	reader SchemaEvolutionCatalogReader,
+	target SchemaEvolutionTarget,
+	lowerCaseTableNames int64,
+) (bool, string, error) {
 	if target.DatabaseID == 0 {
 		return false, "", moerr.NewInternalErrorf(ctx, "schema evolution coverage check requires non-zero database id for %s.%s", target.Database, target.Table)
 	}
 
-	hasScopeKind, hasQueryDef, err := reader.QueryMoPubsColumns(ctx)
-	if err != nil {
-		return false, "", err
+	if rows.layout == 0 {
+		layout, err := checkedPublicationLayout(ctx, reader)
+		if err != nil {
+			return false, "", err
+		}
+		rows.layout = layout
+	}
+	if rows.accountID != target.AccountID {
+		*rows = sourceCoverage{op: rows.op, snapshot: rows.snapshot, layout: rows.layout, accountID: target.AccountID}
+	}
+	newDatabase := rows.databaseID != target.DatabaseID
+	if newDatabase {
+		pubs, err := reader.QueryMoPubs(ctx, buildMoPubsCoverageSQL(rows.layout, target.AccountID, target.DatabaseID))
+		if err != nil {
+			return false, "", err
+		}
+		rows.databaseID, rows.pubs, rows.defs = target.DatabaseID, pubs, nil
 	}
 
-	pubs, err := reader.QueryMoPubs(ctx, buildMoPubsCoverageSQL(hasScopeKind, hasQueryDef, target.AccountID, target.DatabaseID))
-	if err != nil {
-		return false, "", err
+	if covered, reason, err := rows.checkPublications(ctx, reader, target, lowerCaseTableNames, newDatabase); covered || err != nil {
+		return covered, reason, err
 	}
+	// A read for another database may have advanced the snapshot during
+	// this target. Do not reuse tasks from the previous database in that case.
+	if newDatabase && rows.cdcRead && !rows.op.SnapshotTS().Equal(rows.snapshot) {
+		rows.tasks, rows.patterns, rows.cdcRead = nil, nil, false
+	}
+	return rows.checkCDC(ctx, reader, target)
+}
 
+// queryCoverage holds only the identity needed by admission. In particular,
+// a batch does not retain decoded SQL, result columns or restore metadata.
+type queryCoverage struct {
+	mode    int64
+	sources []pubsub.QueryPublicationSource
+}
+
+func (rows *sourceCoverage) querySources(i int) (queryCoverage, error) {
+	if cached, ok := rows.defs[i]; ok {
+		return cached, nil
+	}
+	def, err := pubsub.DecodeQueryPublication(rows.pubs[i].QueryDefinition)
+	if err != nil {
+		return queryCoverage{}, err
+	}
+	entry := queryCoverage{mode: def.LowerCaseTableNames}
+	if !def.Unavailable {
+		entry.sources = def.Sources
+	}
+	if rows.op != nil {
+		// DecodeQueryPublication gave us an owned slice.
+		for i := range entry.sources {
+			entry.sources[i].Columns = nil
+			entry.sources[i].RestoreOrigin = nil
+		}
+		if rows.defs == nil {
+			rows.defs = make(map[int]queryCoverage)
+		}
+		rows.defs[i] = entry
+	}
+	return entry, nil
+}
+
+func (rows *sourceCoverage) checkPublications(
+	ctx context.Context,
+	reader SchemaEvolutionCatalogReader,
+	target SchemaEvolutionTarget,
+	lowerCaseTableNames int64,
+	newDatabase bool,
+) (bool, string, error) {
 	// Collect unique explicit members for the O(|listed members|) view point check.
 	explicitMembers := make([]string, 0)
 	memberPub := make(map[string]string)
-	seenMemberKey := make(map[string]struct{})
 
-	for _, pub := range pubs {
+	for i, pub := range rows.pubs {
 		if pub.DatabaseName == pubsub.TableAll {
 			return true, fmt.Sprintf("publication '%s' covers all databases", pub.PubName), nil
 		}
 		isQueryPub := pub.ScopeKind == pubsub.PublicationScopeQuery || (pub.TableList == "" && pub.QueryDefinition != "")
 		if isQueryPub {
-			def, decodeErr := pubsub.DecodeQueryPublication(pub.QueryDefinition)
-			if decodeErr != nil {
+			query, err := rows.querySources(i)
+			if err != nil {
 				return true, fmt.Sprintf("query publication '%s' definition cannot be decoded", pub.PubName), nil
 			}
-			if def.Unavailable {
-				continue
-			}
-			for _, source := range def.Sources {
+			for _, source := range query.sources {
 				if (target.LogicalID != 0 && source.LogicalID == target.LogicalID) ||
 					(target.PhysicalID != 0 && source.PhysicalID == target.PhysicalID) ||
-					SchemaEvolutionNameMatches(source.Name, target.Table, def.LowerCaseTableNames) {
+					SchemaEvolutionNameMatches(source.Name, target.Table, query.mode) {
 					return true, fmt.Sprintf("query publication '%s' covers table %s.%s", pub.PubName, target.Database, target.Table), nil
 				}
 			}
@@ -513,12 +687,17 @@ func CheckSchemaEvolutionSourceCovered(
 			if SchemaEvolutionNameMatches(member, target.Table, lowerCaseTableNames) {
 				return true, fmt.Sprintf("publication '%s' lists table %s.%s", pub.PubName, target.Database, target.Table), nil
 			}
+			// Only the first target that passes direct membership needs
+			// the point query. The list and comparison mode are unchanged
+			// for subsequent targets in this database and snapshot.
+			if !newDatabase {
+				continue
+			}
 			key := member
 			if lowerCaseTableNames != 0 {
 				key = tree.NewCStr(member, lowerCaseTableNames).Compare()
 			}
-			if _, ok := seenMemberKey[key]; !ok {
-				seenMemberKey[key] = struct{}{}
+			if _, ok := memberPub[key]; !ok {
 				explicitMembers = append(explicitMembers, member)
 				memberPub[key] = pub.PubName
 			}
@@ -542,18 +721,38 @@ func CheckSchemaEvolutionSourceCovered(
 		}
 	}
 
-	cdcSQL := fmt.Sprintf(
-		"select task_name, tables, coalesce(filters, '') from mo_catalog.mo_cdc_task where account_id = %d",
-		target.AccountID,
-	)
-	cdcRows, err := reader.QueryMoCDCTasks(ctx, cdcSQL)
-	if err != nil {
-		return false, "", err
+	return false, "", nil
+}
+
+func (rows *sourceCoverage) checkCDC(
+	ctx context.Context,
+	reader SchemaEvolutionCatalogReader,
+	target SchemaEvolutionTarget,
+) (bool, string, error) {
+	// Preserve first failure: neither fetch nor decode tasks before the
+	// publication and listed-view checks have passed for this target.
+	if !rows.cdcRead {
+		sql := fmt.Sprintf(
+			"select task_name, tables, coalesce(filters, '') from mo_catalog.mo_cdc_task where account_id = %d",
+			target.AccountID,
+		)
+		tasks, err := reader.QueryMoCDCTasks(ctx, sql)
+		if err != nil {
+			return false, "", err
+		}
+		rows.tasks, rows.cdcRead = tasks, true
 	}
-	for _, row := range cdcRows {
+	for i, row := range rows.tasks {
 		var pts cdc.PatternTuples
-		if err := cdc.JsonDecode(row.Tables, &pts); err != nil {
-			return false, "", moerr.NewInternalErrorf(ctx, "failed to decode CDC task '%s' source patterns: %v", row.TaskName, err)
+		if i < len(rows.patterns) {
+			pts = rows.patterns[i]
+		} else {
+			if err := cdc.JsonDecode(row.Tables, &pts); err != nil {
+				return false, "", moerr.NewInternalErrorf(ctx, "failed to decode CDC task '%s' source patterns: %v", row.TaskName, err)
+			}
+			if rows.op != nil {
+				rows.patterns = append(rows.patterns, pts)
+			}
 		}
 		covered, err := pts.CoversSource(target.Database, target.Table, row.Filters)
 		if err != nil {
@@ -574,11 +773,11 @@ func explicitPubListsMember(
 	memberName string,
 	lowerCaseTableNames int64,
 ) (bool, string, error) {
-	hasScopeKind, _, err := reader.QueryMoPubsColumns(ctx)
+	layout, err := checkedPublicationLayout(ctx, reader)
 	if err != nil {
 		return false, "", err
 	}
-	pubs, err := reader.QueryMoPubs(ctx, buildMoPubsDatabaseExplicitSQL(hasScopeKind, dbID))
+	pubs, err := reader.QueryMoPubs(ctx, buildMoPubsDatabaseExplicitSQL(layout, dbID))
 	if err != nil {
 		return false, "", err
 	}
@@ -685,18 +884,8 @@ type compileSchemaEvolutionCatalogReader struct {
 	c *Compile
 }
 
-func (r compileSchemaEvolutionCatalogReader) QueryMoPubsColumns(ctx context.Context) (bool, bool, error) {
-	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	db, err := r.c.e.Database(sysCtx, catalog.MO_CATALOG, r.c.proc.GetTxnOperator())
-	if err != nil {
-		return false, false, err
-	}
-	rel, err := db.Relation(sysCtx, catalog.MO_PUBS, nil)
-	if err != nil {
-		return false, false, err
-	}
-	cols := rel.GetTableDef(sysCtx).GetCols()
-	return plan2.FindColumn(cols, "scope_kind") != nil, plan2.FindColumn(cols, "query_definition") != nil, nil
+func (r compileSchemaEvolutionCatalogReader) QueryMoPubsColumns(ctx context.Context) (PublicationCatalogLayout, error) {
+	return ReadPublicationCatalogLayout(ctx, r.c.e, r.c.proc.GetTxnOperator())
 }
 
 func (r compileSchemaEvolutionCatalogReader) QueryMoPubs(ctx context.Context, sql string) ([]SchemaEvolutionPubRow, error) {

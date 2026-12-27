@@ -96,6 +96,10 @@ type container struct {
 	// run, are created with and operated through it.
 	bufMP *mpool.MPool
 	rbat  *batch.Batch
+	// forwardedRbat keeps the final producer-owned run alive across the EOF
+	// call for a consumer that forwards it unchanged. Order remains its sole
+	// cleanup owner and releases it on Reset/Free as usual.
+	forwardedRbat bool
 
 	desc      []bool // ds[i] == true: the attrs[i] are in descending order
 	nullsLast []bool
@@ -203,7 +207,16 @@ func (order *Order) Reset(proc *process.Process, pipelineFailed bool, err error)
 		ctr.rbat.Clean(ctr.runMP())
 		ctr.rbat = nil
 	}
+	ctr.forwardedRbat = false
 	ctr.state = vm.Build
+	if len(ctr.sortExprExecutor) == 0 {
+		// Terminal EOF releases the expression executors. Force the next Prepare
+		// to rebuild their matching sort metadata instead of retaining semantic
+		// types with no vectors or executors.
+		ctr.desc = nil
+		ctr.nullsLast = nil
+		ctr.sortTypes = nil
+	}
 	if ctr.allocationAccount != nil {
 		// Account-owned backing cannot cross a statement-attempt generation.
 		ctr.releaseAttempt()
@@ -569,4 +582,5 @@ func (order *Order) cleanBatch(proc *process.Process) {
 		ctr.rbat.Clean(ctr.runMP())
 		ctr.rbat = nil
 	}
+	ctr.forwardedRbat = false
 }
