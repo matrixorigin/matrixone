@@ -131,6 +131,30 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 						return gate.queue != nil && gate.workers == 0 && len(gate.pending) == 0
 					}, 3*time.Second, time.Millisecond)
 				}
+				// The owner's lock RPC may reply while the representative is still
+				// busy. A skipped TryLock leaves no worker to drain. Wait for an
+				// allocator reply for this probe before checking the grant.
+				var proof *recoveryProofClient
+				if tc.proxy {
+					proof = &recoveryProofClient{Client: owner.remote.client}
+					owner.remote.client = proof
+					defer func() { owner.remote.client = proof.Client }()
+				}
+				probeAndDrain := func(probe func()) {
+					t.Helper()
+					if proof == nil {
+						probe()
+					} else {
+						proof.replied.Store(false)
+						deadline := time.Now().Add(3 * time.Second)
+						for !proof.replied.Load() {
+							require.True(t, time.Now().Before(deadline), "no recovery reply for the proxy")
+							probe()
+							time.Sleep(time.Millisecond)
+						}
+					}
+					waitForRecovery()
+				}
 				if tc.live {
 					require.True(t, a.KeepLockTableBind(source.serviceID))
 					lt := owner.tableGroups.get(0, table).(*localLockTable)
@@ -139,21 +163,11 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					h.mu.remoteLockBinds[key] = time.Now().Add(-2 * owner.cfg.RemoteLockTimeout.Duration)
 					h.mu.Unlock()
 					h.validTxn = func(pb.WaitTxn) (bool, error) { return false, nil }
-					// The lock RPC can reply before the owner releases the txn mutex.
-					// A busy representative skips this probe, so retry until the
-					// allocator is contacted, then drain before checking the grant.
-					proof := &recoveryProofClient{Client: owner.remote.client}
-					owner.remote.client = proof
-					defer func() { owner.remote.client = proof.Client }()
 					txn := pb.WaitTxn{TxnID: leader, CreatedOn: source.serviceID}
-					deadline := time.Now().Add(3 * time.Second)
-					for !proof.replied.Load() {
-						require.True(t, time.Now().Before(deadline), "no recovery reply for the live proxy")
+					probeAndDrain(func() {
 						require.True(t, h.remoteOrphanFence(txn, nil, 0).IsEmpty(),
 							"service timeout cannot use the representative as the proxy cohort")
-						time.Sleep(time.Millisecond)
-					}
-					waitForRecovery()
+					})
 					require.NoError(t, owner.unlockRemoteOrphan(ctx, leader, timestamp.Timestamp{PhysicalTime: 1}))
 					waitForRecovery()
 					owner.events.checkOrphan(checkOrphan{lt: lt, key: row})
@@ -180,8 +194,9 @@ func TestRetirementRespectsAllSharers(t *testing.T) {
 					}
 					h.mu.Unlock()
 					require.Equal(t, !expired, h.hasRemoteLockBind(source.serviceID, lt.bind, owner.cfg.RemoteLockTimeout.Duration))
-					owner.events.checkOrphan(checkOrphan{lt: lt, key: row})
-					waitForRecovery()
+					probeAndDrain(func() {
+						owner.events.checkOrphan(checkOrphan{lt: lt, key: row})
+					})
 				}
 				if tc.otherTable != 0 {
 					require.True(t, moerr.IsMoErrCode(contender("other-before", tc.otherGroup, tc.otherTable), moerr.ErrLockConflict))
