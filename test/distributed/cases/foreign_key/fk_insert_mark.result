@@ -1,0 +1,48 @@
+drop database if exists fk_insert_mark;
+create database fk_insert_mark;
+use fk_insert_mark;
+create table p(k int, seq int, primary key(k,seq));
+insert into p select result,1 from generate_series(1,8192) g;
+insert into p select result,2 from generate_series(1,8192) g;
+create table c(id int primary key, ref int, foreign key(ref) references p(k));
+begin;
+insert into c select k,if(k<=6144,null,k) from p where seq=1;
+select count(*) as n,count(ref) as matched,sum(ref<>id) as wrong_key from c;
+n    matched    wrong_key
+8192    2048    0
+rollback;
+select count(*) as n from c;
+n
+0
+create table u(id int primary key,k int unique);
+insert into u select k,if(k=1,null,k) from p where seq=1;
+create table cu(id int primary key,ref int,foreign key(ref) references u(k));
+insert into cu select id,if(id=1,null,id) from u;
+select count(*) as n,count(ref) as matched,sum(ref<>id) as wrong_key from cu;
+n    matched    wrong_key
+8192    8191    0
+insert into cu select id+8192,if(id=8192,1,if(id=1,null,id)) from u;
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) as n,max(id) as last_id from cu;
+n    last_id
+8192    8192
+insert ignore into cu select id+8192,if(id=8192,1,if(id=1,null,id)) from u;
+select count(*) as n,count(ref) as matched,max(id) as last_id from cu;
+n    matched    last_id
+16383    16381    16383
+create table e(id int primary key);
+create table ce(id int primary key,ref int,foreign key(ref) references e(id));
+insert into ce values(1,null);
+insert into ce values(2,null),(3,1);
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) as n,count(ref) as matched from ce;
+n    matched
+1    0
+create table cc(id int primary key,a int,b int,foreign key(a,b) references p(k,seq));
+insert into cc values(1,null,3),(2,99999,null),(3,1,2),(4,null,null);
+insert into cc values(5,1,1),(6,2,3),(7,99999,null);
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) as n,count(a) as na,count(b) as nb from cc;
+n    na    nb
+4    2    2
+drop database fk_insert_mark;

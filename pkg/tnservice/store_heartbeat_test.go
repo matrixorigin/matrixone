@@ -67,6 +67,8 @@ func (client *testHAClient) CheckLogServiceHealth(ctx context.Context) error {
 	panic("implement me")
 }
 
+func (*testHAClient) UpdateGCReader(context.Context, pb.GCReaderUpdate) error { return nil }
+
 func (client *testHAClient) SendTNHeartbeat(ctx context.Context, hb pb.TNStoreHeartbeat) (pb.CommandBatch, error) {
 	client.lastHeartbeat = hb
 	return pb.CommandBatch{}, context.DeadlineExceeded

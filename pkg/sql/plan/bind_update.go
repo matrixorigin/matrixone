@@ -451,7 +451,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			if colPos, ok := newColName2Idx[alias+"."+col.Name]; ok {
 				updateExpr := selectNode.ProjectList[colPos]
 				if isDefaultValExpr(updateExpr) { // set col = default
-					updateExpr, err = getDefaultExpr(builder.GetContext(), col)
+					updateExpr, err = updateDefault(builder.GetContext(), col, stmt.Ignore)
 					if err != nil {
 						return 0, err
 					}
@@ -1687,7 +1687,7 @@ func classifyIrregularIndexesForUpdate(
 	return inline, false, nil
 }
 
-func primaryKeyUpdated(tableDef *plan.TableDef, updateCols map[string]tree.Expr) bool {
+func primaryKeyUpdated[T any](tableDef *plan.TableDef, updateCols map[string]T) bool {
 	if tableDef == nil || tableDef.Pkey == nil || len(updateCols) == 0 {
 		return false
 	}

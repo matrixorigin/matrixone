@@ -209,6 +209,20 @@ func (mr *MockTxnClientMockRecorder) Close() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockTxnClient)(nil).Close))
 }
 
+// FenceRemoteSnapshots mocks base method.
+func (m *MockTxnClient) FenceRemoteSnapshots(through timestamp.Timestamp) timestamp.Timestamp {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FenceRemoteSnapshots", through)
+	ret0, _ := ret[0].(timestamp.Timestamp)
+	return ret0
+}
+
+// FenceRemoteSnapshots indicates an expected call of FenceRemoteSnapshots.
+func (mr *MockTxnClientMockRecorder) FenceRemoteSnapshots(through interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FenceRemoteSnapshots", reflect.TypeOf((*MockTxnClient)(nil).FenceRemoteSnapshots), through)
+}
+
 // GetLatestCommitTS mocks base method.
 func (m *MockTxnClient) GetLatestCommitTS() timestamp.Timestamp {
 	m.ctrl.T.Helper()
@@ -310,12 +324,13 @@ func (mr *MockTxnClientMockRecorder) New(ctx, commitTS interface{}, options ...i
 }
 
 // NewWithSnapshot mocks base method.
-func (m *MockTxnClient) NewWithSnapshot(ctx context.Context, snapshot txn.CNTxnSnapshot) (client.TxnOperator, error) {
+func (m *MockTxnClient) NewWithSnapshot(ctx context.Context, snapshot txn.CNTxnSnapshot) (client.TxnOperator, func(), error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "NewWithSnapshot", ctx, snapshot)
 	ret0, _ := ret[0].(client.TxnOperator)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret1, _ := ret[1].(func())
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
 }
 
 // NewWithSnapshot indicates an expected call of NewWithSnapshot.

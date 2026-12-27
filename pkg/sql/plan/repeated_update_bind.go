@@ -236,10 +236,7 @@ func appendExpandedUpdateRole(
 		NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{sourceStep},
 		BindingTags: []int32{scanTag}, ProjectList: getProjectionByLastNode(builder, sourceID),
 	}, bindCtx)
-	if builder.positionalSinkScans == nil {
-		builder.positionalSinkScans = make(map[int32]struct{})
-	}
-	builder.positionalSinkScans[scan] = struct{}{}
+	builder.registerPositionalSinkScan(scan)
 	roleColumn := GetColExpr(source[len(source)-2].Typ, scanTag, int32(len(source)-2))
 	filter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{
 		roleColumn, makePlan2Int32ConstExprWithType(ordinal),

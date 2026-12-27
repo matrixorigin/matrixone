@@ -871,7 +871,9 @@ const (
 	// Slots 666..668 remain unassigned for pending 4.2-dev work.
 	JSON_SEARCH           = 669
 	MO_DATABASE_COLLATION = 670
-	FUNCTION_END_NUMBER   = 671
+	// Planner-only scale calculation for mixed-scale decimal division.
+	DECIMAL_DIV_SCALE   = 671
+	FUNCTION_END_NUMBER = 672
 )
 
 // functionIdRegister is what function we have registered already.

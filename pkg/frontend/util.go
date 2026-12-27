@@ -1156,9 +1156,12 @@ func RewriteError(err error, username string) (uint16, string, string) {
 	if isPositionedParseError(err) {
 		return moerr.ER_PARSE_ERROR, "42000", err.Error()
 	}
-	var parseMoErr *moerr.Error
-	if errors.As(err, &parseMoErr) && parseMoErr.ErrorCode() == moerr.ErrParseError {
-		return parseMoErr.MySQLCode(), parseMoErr.SqlState(), err.Error()
+	// A quoted object name (for example, 'suspended') is not a login error.
+	var diagnostic *moerr.Error
+	if errors.As(err, &diagnostic) && (diagnostic.ErrorCode() == moerr.ErrParseError ||
+		diagnostic.MySQLCode() == moerr.ER_CANNOT_USER || diagnostic.MySQLCode() == moerr.ER_SP_DOES_NOT_EXIST ||
+		diagnostic.MySQLCode() == moerr.ER_DBACCESS_DENIED_ERROR) {
+		return diagnostic.MySQLCode(), diagnostic.SqlState(), err.Error()
 	}
 
 	errMsg := strings.ToLower(err.Error())

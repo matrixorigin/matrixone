@@ -195,7 +195,7 @@ func TestLockOpTargetHelpers(t *testing.T) {
 
 	expr := plan2.MakePlan2Int32ConstExprWithType(1)
 	op.AddLockTarget(11, &plan.ObjectRef{SchemaName: "db", ObjName: "t1"}, 0, types.T_int32.ToType(), -1, -1, expr, false)
-	op.AddLockTarget(22, &plan.ObjectRef{SchemaName: "db", ObjName: "t2"}, 1, types.T_int64.ToType(), -1, -1, nil, true)
+	op.AddLockTargetWithMode(22, &plan.ObjectRef{SchemaName: "db", ObjName: "t2"}, lock.LockMode_Shared, 1, types.T_int64.ToType(), -1, -1, nil, true)
 
 	require.Equal(t, []*plan.Expr{expr}, op.GetLockRowsExpressions())
 
@@ -225,12 +225,12 @@ func TestLockOpTargetHelpers(t *testing.T) {
 	require.Equal(t, uint64(11), pipelineTargets[0].TableId)
 	require.Equal(t, uint64(22), pipelineTargets[1].TableId)
 
-	op.LockTable(11, true)
+	op.MarkTableLock(0, true)
 	require.True(t, op.targets[0].lockTable)
 	require.True(t, op.targets[0].changeDef)
 	require.Equal(t, lock.LockMode_Exclusive, op.targets[0].mode)
 
-	op.LockTableWithMode(22, lock.LockMode_Shared, false)
+	op.MarkTableLock(1, false)
 	require.True(t, op.targets[1].lockTable)
 	require.False(t, op.targets[1].changeDef)
 	require.Equal(t, lock.LockMode_Shared, op.targets[1].mode)
@@ -1555,7 +1555,7 @@ func TestCallLockOpLocksTableAtEOFWhenNoRowsProduced(t *testing.T) {
 			}
 			arg.AddLockTargetWithMode(
 				tableID, nil, lock.LockMode_Shared, 0, pkType, -1, -1, nil, true)
-			arg.LockTableWithMode(tableID, lock.LockMode_Shared, false)
+			arg.MarkTableLock(0, false)
 			resetChildren(arg, nil)
 			defer arg.Free(proc, false, nil)
 
