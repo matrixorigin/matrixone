@@ -636,6 +636,10 @@ func (thc *testHAKeeperClient) Close() error {
 	return nil
 }
 
+func (*testHAKeeperClient) UpdateGCReader(context.Context, logservicepb.GCReaderUpdate) error {
+	return nil
+}
+
 func (thc *testHAKeeperClient) SendTNHeartbeat(ctx context.Context, hb logservicepb.TNStoreHeartbeat) (logservicepb.CommandBatch, error) {
 	atomic.AddUint64(&thc.atomic.count, 1)
 	thc.mu.RLock()
