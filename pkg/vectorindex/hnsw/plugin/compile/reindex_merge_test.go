@@ -41,3 +41,15 @@ func TestValidateReindexParams_MaxBadRecords(t *testing.T) {
 	require.Equal(t, "100", got[catalog.IndexAlgoParamMaxBadRecords])
 	require.Equal(t, "0", old[catalog.IndexAlgoParamMaxBadRecords])
 }
+
+func TestHnswConnectivityReindex(t *testing.T) {
+	old := map[string]string{catalog.HnswM: "1"}
+	for _, params := range []map[string]string{nil, {catalog.HnswM: "1"}} {
+		_, err := Hooks{}.ValidateReindexParams(old, compileplugin.ReindexParamUpdate{Params: params})
+		require.ErrorContains(t, err, "Connectivity must be at least 2")
+	}
+	fixed, err := Hooks{}.ValidateReindexParams(old, compileplugin.ReindexParamUpdate{Params: map[string]string{catalog.HnswM: "2"}})
+	require.NoError(t, err)
+	require.Equal(t, "2", fixed[catalog.HnswM])
+	require.Equal(t, "1", old[catalog.HnswM])
+}

@@ -205,13 +205,21 @@ func (Hooks) ValidateReindexParams(old map[string]string, alter compileplugin.Re
 	if err := compileplugin.RejectMerge(alter, "hnsw"); err != nil {
 		return nil, err
 	}
-	return compileplugin.MergeReindexParams(old, alter, "hnsw",
+	params, err := compileplugin.MergeReindexParams(old, alter, "hnsw",
 		catalog.HnswM,
 		catalog.HnswEfConstruction,
 		catalog.HnswEfSearch,
 		catalog.IndexAlgoParamMaxIndexCapacity,
 		catalog.IndexAlgoParamMaxBadRecords,
 	)
+	if err != nil {
+		return nil, err
+	}
+	// Check the merged value so REINDEX M=2 can repair an existing M=1.
+	if _, err := hnswruntime.ParseConnectivity(params[catalog.HnswM]); err != nil {
+		return nil, err
+	}
+	return params, nil
 }
 
 // HandleDropIndex evicts models immediately but retains the snapshot

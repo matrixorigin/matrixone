@@ -183,13 +183,40 @@ func (CatalogHooks) SyncDescriptor() catalogplugin.SyncDescriptor {
 // each model from the host memory budget.
 const DefaultMaxIndexCapacity = int64(0)
 
+// ParseConnectivity also checks persisted settings. Older versions could
+// register an invalid M without ever constructing a graph on an empty table.
+func ParseConnectivity(raw string) (uint, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	m, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if err := validateConnectivity(m); err != nil {
+		return 0, err
+	}
+	return uint(m), nil
+}
+
+func validateConnectivity(m int64) error {
+	// Zero selects the USearch default. Preserve the native error for M=1.
+	if m < 0 {
+		return moerr.NewInternalErrorNoCtx("invalid M. hnsw.M must be > 0")
+	}
+	if m == 1 {
+		return moerr.NewInvalidHNSWConnectivityNoCtx()
+	}
+	return nil
+}
+
 // ParamsFromTree is lifted verbatim from catalog.indexParamsToMap's
 // INDEX_TYPE_HNSW case (pkg/catalog/secondary_index_utils.go:341-375).
 func (CatalogHooks) ParamsFromTree(idx *tree.Index) (map[string]string, error) {
 	res := make(map[string]string)
 
-	if idx.IndexOption.AlgoParamM < 0 {
-		return nil, moerr.NewInternalErrorNoCtx("invalid M. hnsw.M must be > 0")
+	if err := validateConnectivity(idx.IndexOption.AlgoParamM); err != nil {
+		return nil, err
 	}
 	if idx.IndexOption.HnswEfConstruction < 0 {
 		return nil, moerr.NewInternalErrorNoCtx("invalid ef_construction. hnsw.ef_construction must be > 0")
