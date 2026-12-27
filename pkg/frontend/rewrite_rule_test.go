@@ -555,7 +555,7 @@ func TestCaptureRewritePolicyReloadsAfterInFlightInvalidation(t *testing.T) {
 	stub := gostub.StubFunc(&NewBackgroundExec, barrier)
 	defer stub.Reset()
 
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -641,7 +641,7 @@ func TestLoadRuleCacheIncludesSecondaryRoles(t *testing.T) {
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	tenant := &TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -697,7 +697,7 @@ func TestRewritePolicyReturnsParseErrorForConflictingRules(t *testing.T) {
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	tenant := &TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -729,7 +729,7 @@ func TestCaptureRewritePolicyValidatesExistingPreparedHandlesOnReload(t *testing
 
 			bh, bhStub := stubBackgroundExec()
 			defer bhStub.Reset()
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant: sysAccountName, TenantID: sysAccountID, UserID: 42, DefaultRoleID: 10,
@@ -763,7 +763,7 @@ func TestRewriteSQLPropagatesRuleCacheLoadError(t *testing.T) {
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	tenant := &TenantInfo{
 		Tenant:        sysAccountName,
 		User:          "test_rule_user",
@@ -1409,7 +1409,7 @@ func TestHandleAlterRoleAddRuleRejectsInvalidRuleSQLBeforeWriting(t *testing.T) 
 	defer bhStub.Reset()
 
 	ctx := context.Background()
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 
 	roleSQL, err := getSqlForRoleIdOfRole(ctx, "role10")
@@ -1837,7 +1837,7 @@ func TestHandleAlterRoleAddRuleWritesValidRuleAndInvalidatesCache(t *testing.T) 
 	defer bhStub.Reset()
 
 	ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(0))
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	ses.ruleCache = map[string]string{"db1.t1": "select old_a from db1.t1"}
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 
@@ -1899,7 +1899,7 @@ func TestHandleAlterRoleRuleCommitFailuresPreserveCache(t *testing.T) {
 			defer bhStub.Reset()
 
 			ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(0))
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			originalCache := map[string]string{"db1.t1": "select old_a from db1.t1"}
 			ses.ruleCache = originalCache
 			execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
@@ -1955,7 +1955,7 @@ func TestHandleAlterRoleDropRuleMatchesTargetInSessionCaseMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.sesSysVars.Set("lower_case_table_names", tc.lower)
 			bh, stub := stubBackgroundExec()
 			defer stub.Reset()
@@ -1992,7 +1992,7 @@ func TestHandleAlterRoleAddRuleRejectsNonSelectRuleSQLBeforeWriting(t *testing.T
 	defer bhStub.Reset()
 
 	ctx := context.Background()
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 
 	roleSQL, err := getSqlForRoleIdOfRole(ctx, "role10")

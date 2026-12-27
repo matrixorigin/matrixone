@@ -23,7 +23,7 @@ import (
 )
 
 func TestMysqlProtocolSQLModeStatus(t *testing.T) {
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	defer ses.Close()
 	wire := &prepareResponseCaptureConn{}
 	ioSession, err := NewIOSession(wire, getPu(""), "")

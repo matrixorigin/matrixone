@@ -26,7 +26,7 @@ import (
 
 func TestGlobalSysVarsRefreshDoesNotOverwriteConcurrentSet(t *testing.T) {
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	accountID := ses.GetTenantInfo().GetTenantID()
 
 	globalVars := &SystemVariables{

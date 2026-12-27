@@ -165,7 +165,7 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 func TestRejectSubscriptionBranchWriteDestinationCoversC5(t *testing.T) {
 	ctx := context.Background()
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	defer ses.Close()
 
 	t.Run("subscription destination is rejected", func(t *testing.T) {
@@ -217,7 +217,7 @@ func TestRejectSubscriptionBranchWriteDestinationCoversC5(t *testing.T) {
 func TestBranchPrivilegeClassificationReportsVisibilityCause(t *testing.T) {
 	ctx := context.Background()
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	defer ses.Close()
 
 	bh := newBackgroundExecTest()
@@ -470,7 +470,7 @@ func TestBuildBranchOperandThreadsTheOperandTransaction(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	defer ses.Close()
 
 	var gotTxn TxnOperator
@@ -533,7 +533,7 @@ func TestBranchClassificationUsesPinnedTransactionView(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	defer ses.Close()
 
 	liveTxn := mock_frontend.NewMockTxnOperator(ctrl)

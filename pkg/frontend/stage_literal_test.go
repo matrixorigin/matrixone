@@ -79,7 +79,7 @@ func TestAlterStageLaterUpdateFailureRollsBack(t *testing.T) {
 	for _, badInput := range []bool{false, true} {
 		t.Run(fmt.Sprint(badInput), func(t *testing.T) {
 
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			defer ses.Close()
 			ctx := ses.GetTxnHandler().GetTxnCtx()
 			bh, stub := stubBackgroundExec()

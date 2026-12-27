@@ -27,7 +27,7 @@ func TestGetVariables(t *testing.T) {
 
 	ctx := context.Background()
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	defer ses.Close()
 
 	tempExecCtx := ExecCtx{

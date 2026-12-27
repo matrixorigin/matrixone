@@ -684,7 +684,7 @@ func TestSession_ResolveTempIndexTable(t *testing.T) {
 
 func TestSession_updateTimeZone(t *testing.T) {
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ctx := context.Background()
 
 	// Test offset timezones
@@ -1417,7 +1417,7 @@ func TestSession_Migrate(t *testing.T) {
 
 func Test_connectionid(t *testing.T) {
 
-	s := newPrivilegeSession(nil)
+	s := newPrivilegeSession(t, nil)
 	s.SetConnectionID(10)
 	x := s.GetConnectionID()
 	assert.Equal(t, uint32(10), x)

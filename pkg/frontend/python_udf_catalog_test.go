@@ -1713,7 +1713,7 @@ func TestPythonDropSignatureUsesExactDescriptor(t *testing.T) {
 
 	// Exercise the catalog projection wiring, not only the descriptor helper.
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ctx := ses.GetTxnHandler().GetTxnCtx()
 	bh, stub := stubBackgroundExec()
 	defer stub.Reset()

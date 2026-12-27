@@ -30,7 +30,7 @@ import (
 
 func TestRoleRuleMergeAfterAddingRuleToLegacyTarget(t *testing.T) {
 	ctx := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(0))
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	t.Cleanup(ses.Close)
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
@@ -113,7 +113,7 @@ func TestLoadRuleCacheLegacyTargetComparison(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			t.Cleanup(ses.Close)
 			ses.sesSysVars.Set("lower_case_table_names", tc.mode)
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
@@ -150,7 +150,7 @@ func TestRewritePolicyRejectsInvalidLegacyRulesForOrdinaryStatements(t *testing.
 		{"earlier role", 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			t.Cleanup(ses.Close)
 			ses.sesSysVars.Set("lower_case_table_names", int64(1))
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})

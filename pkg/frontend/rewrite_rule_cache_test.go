@@ -92,7 +92,7 @@ func TestPreparedRefreshFailureReleasesProtocolResources(t *testing.T) {
 func TestPreparedFreshnessAdmissionRequestScope(t *testing.T) {
 	for _, change := range []string{"stable", "text capture", "next request", "different session", "principal", "generation", "revision", "canceled", "failure retry", "ended request"} {
 		t.Run(change, func(t *testing.T) {
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 			ses.ruleCache = map[string]string{}
 			seedRewriteRuleCacheProofForTest(ses)
@@ -179,7 +179,7 @@ func TestPreparedFreshnessAdmissionRequestScope(t *testing.T) {
 }
 
 func TestPreparedFreshnessRequestEndsDuringRefresh(t *testing.T) {
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 	ses.ruleCache = map[string]string{}
 	seedRewriteRuleCacheProofForTest(ses)
@@ -266,7 +266,7 @@ func TestRewriteRuleCacheFreshness(t *testing.T) {
 			for _, scenario := range []string{"stable", "unrelated catalog change", "changed rules", "changed competing source", "table name mode", "single legacy key mode", "default database", "unknown proof", "proof error", "proof and read error", "proof canceled", "proof deadline", "pre-read stamp", "account change", "role change", "secondary roles"} {
 				t.Run(scenario, func(t *testing.T) {
 					ctx := context.Background()
-					ses := newPrivilegeSession(&privilege{})
+					ses := newPrivilegeSession(t, &privilege{})
 					ses.SetTenantInfo(&TenantInfo{TenantID: 7, UserID: 42, DefaultRoleID: 10})
 					bh := newBackgroundExecTest()
 					bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)
@@ -465,7 +465,7 @@ func TestPreparedRoleRuleParserModeChange(t *testing.T) {
 		{"same bytes with different meaning", `select id from db.t where name = 'A\nB'`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 			seedRewriteRuleCacheProofForTest(ses)
@@ -498,7 +498,7 @@ func TestPreparedRoleRuleParserModeChange(t *testing.T) {
 func TestLoadRuleCacheTransactionFailures(t *testing.T) {
 	for _, failing := range []string{"begin;", getSqlForInheritedRoleIDsForRuleCache(10), getSqlForRoleRulesOfRoleIDs([]int64{10}), "commit;"} {
 		t.Run(failing, func(t *testing.T) {
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 			bh := newBackgroundExecTest()
 			bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)

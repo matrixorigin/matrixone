@@ -256,7 +256,7 @@ func TestAuthenticateUserNameReuseKeepsCredentialIdentity(t *testing.T) {
 	for _, branch := range []string{"locked", "deleted", "bad password", "success"} {
 		t.Run(branch, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newPrivilegeSession(determinePrivilegeSetOfStatement(renameStatement("alice", "bob")))
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(renameStatement("alice", "bob")))
 			t.Cleanup(ses.Close)
 			ses.rt = &Routine{}
 			ses.rt.protocol.Store(&holder[MysqlRrWr]{value: ses.GetResponser().(*MysqlResp).mysqlRrWr})

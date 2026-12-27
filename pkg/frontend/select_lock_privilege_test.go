@@ -91,7 +91,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 				}
 			}
 			ctrl := gomock.NewController(t)
-			ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(&TenantInfo{Tenant: "test_account", User: "reader", DefaultRole: "reader_role", TenantID: 1, UserID: 1, DefaultRoleID: 2})
 			results := makeSql2ExecResult2(1, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -103,7 +103,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 				addTablePrivilegeResultsForRole(t, results, 2, "tpch", table, grants)
 			}
 			results[getSqlForInheritedRoleIdOfRoleId(2)] = newMrsForInheritedRoleIdOfRoleId(nil)
-			stub := gostub.StubFunc(&NewBackgroundExec, newBh(ctrl, results))
+			stub := gostub.StubFunc(&NewBackgroundExec, newPrivilegeExec(ctrl, results))
 			defer stub.Reset()
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, p)
 			require.NoError(t, err)
@@ -184,7 +184,7 @@ func TestSelectLockViewAlternativesAndErrors(t *testing.T) {
 				results[sql] = newMrsForWithGrantOptionPrivilege(rows)
 			}
 		}
-		allowed, err := verifyViewPrivilegeForRole(ctx, newBh(ctrl, results), ses, nil, 3, PrivilegeTypeSelect, "app", "v", false, true)
+		allowed, err := verifyViewPrivilegeForRole(ctx, newPrivilegeExec(ctrl, results), ses, nil, 3, PrivilegeTypeSelect, "app", "v", false, true)
 		require.NoError(t, err)
 		require.Equal(t, grant != PrivilegeTypeSelect, allowed)
 	}
@@ -382,7 +382,7 @@ func newSelectLockBatchCatalog(t *testing.T, security string, targets int) *sele
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	f := &selectLockBatchCatalog{
-		ctx: defines.AttachAccountId(t.Context(), 7), ses: newPrivilegeSession(nil),
+		ctx: defines.AttachAccountId(t.Context(), 7), ses: newPrivilegeSession(t, nil),
 		bh: mock_frontend.NewMockBackgroundExec(ctrl), query: &plan.Query{},
 		results: map[selectLockCatalogKey]ExecResult{}, counts: map[selectLockCatalogKey]int{}, fail: map[selectLockCatalogKey]error{},
 	}

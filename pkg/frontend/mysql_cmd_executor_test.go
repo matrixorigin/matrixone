@@ -2478,7 +2478,7 @@ func TestExecCtxStatementGenerationPreparedDatabase(t *testing.T) {
 func TestEffectiveStatementForTxn(t *testing.T) {
 
 	ctx := context.Background()
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.SetDatabaseName("execute_db")
 	ses.AddTempTable("execute_db", "t", "__mo_temp_t")
 	require.NoError(t, ses.SetPrepareStmt(ctx, "drop_stmt", &PrepareStmt{
@@ -4076,7 +4076,7 @@ func Test_handleShowVariables(t *testing.T) {
 func TestShowGlobalVariablesRefreshesGlobalSysVarCache(t *testing.T) {
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.SetMysqlResultSet(&MysqlResultSet{})
 	ses.gSysVars.Set("long_query_time", float64(10))
 	require.NoError(t, ses.SetSessionSysVar(ctx, "interactive_timeout", int64(30100)))
@@ -4120,7 +4120,7 @@ func TestShowGlobalVariablesRefreshesGlobalSysVarCache(t *testing.T) {
 func TestShowGlobalVariablesReturnsRefreshError(t *testing.T) {
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.SetMysqlResultSet(&MysqlResultSet{})
 
 	bh := newBackgroundExecTest()
@@ -7542,7 +7542,6 @@ func TestPreparedCursorSessionBudgetCoversMultipleCursors(t *testing.T) {
 func Test_CMD_FIELD_LIST(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	convey.Convey("cmd field list", t, func() {
-
 		sid := ""
 		runtime.RunTest(
 			sid,
@@ -13295,7 +13294,6 @@ func (fp *testMysqlWriterWithError) ParseSendLongData(ctx context.Context, proc 
 func Test_parseStmtSendLongData(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("parseStmtSendLongData", t, func() {
-
 		// A packet without a statement id cannot be associated with a deferred error.
 		convey.Convey("data length less than 4 bytes", func() {
 			ses := newTestSession(t)
@@ -14050,7 +14048,7 @@ func TestTemporalCacheCancelledAfterDependencyCheckKeepsGeneration(t *testing.T)
 func TestShowVariablesWherePreparedMarker(t *testing.T) {
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = ses.proc
 
@@ -14253,7 +14251,7 @@ func TestShowVariablesWherePreparedMarker(t *testing.T) {
 func TestShowLikeEscapedWildcards(t *testing.T) {
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = ses.proc
 	originalMode, err := ses.GetSessionSysVar("sql_mode")
@@ -14313,7 +14311,7 @@ func TestShowLikeEscapedWildcards(t *testing.T) {
 func TestShowWhereConditionIsPredicate(t *testing.T) {
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = ses.proc
 

@@ -41,7 +41,7 @@ func TestSetDefaultRolePrivilegeAndSelfAuthorization(t *testing.T) {
 	require.False(t, priv.canExecInPasswordExpired)
 	require.Len(t, priv.entries, 2)
 
-	ses := newPrivilegeSession(priv)
+	ses := newPrivilegeSession(t, priv)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        "acme",
@@ -437,7 +437,7 @@ type setDefaultRoleTestUser struct {
 func newSetDefaultRoleTestSession(t *testing.T, tenant, username string, userID uint32) *Session {
 	t.Helper()
 
-	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(setDefaultRoleTestStatement("writer", username)))
+	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(setDefaultRoleTestStatement("writer", username)))
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        tenant,

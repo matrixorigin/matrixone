@@ -1323,7 +1323,7 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = tenant
 
 	subscriberCtx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
@@ -1404,7 +1404,7 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 		require.ErrorContains(t, err, "requires system administrator")
 		require.Empty(t, bh.executedSQLs)
 
-		sys := newPrivilegeSession(nil)
+		sys := newPrivilegeSession(t, nil)
 		sys.tenant = &TenantInfo{Tenant: sysAccountName, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID}
 		bh.sql2result["select account_name from mo_catalog.mo_account where account_id = 1"] = newMrsForPublicationColumns(
 			[]string{"account_name"}, [][]interface{}{{"acc1"}})
@@ -1574,7 +1574,7 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		t.Cleanup(ctrl.Finish)
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 		bh := newBackgroundExecTest()
 		mockPublicationTargetRows(bh, 1)
@@ -1720,7 +1720,7 @@ func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = tenant
 	ctx := defines.AttachAccount(context.Background(), uint32(1), rootID, moAdminRoleID)
 
@@ -2069,7 +2069,7 @@ func TestCheckSubscriptionValidCommonRejectsUnauthorizedForeignSource(t *testing
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = tenant
 	ctx := defines.AttachAccount(context.Background(), uint32(1), rootID, moAdminRoleID)
 
@@ -2156,7 +2156,7 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 		UserID:        rootID,
 		DefaultRoleID: moAdminRoleID,
 	}
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = tenant
 	subscriberCtx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
@@ -2212,7 +2212,7 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 			UserID:        rootID,
 			DefaultRoleID: moAdminRoleID,
 		}
-		ownerSes := newPrivilegeSession(nil)
+		ownerSes := newPrivilegeSession(t, nil)
 		ownerSes.tenant = ownerTenant
 		ownerCtx := defines.AttachAccount(context.Background(), 3, rootID, moAdminRoleID)
 		bh := newAdmissionBh(t, 3)
@@ -2306,7 +2306,7 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 			UserID:        rootID,
 			DefaultRoleID: accountAdminRoleID,
 		}
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 		bh := newBackgroundExecTest()
 		mockPublicationTargetRows(bh, 2)

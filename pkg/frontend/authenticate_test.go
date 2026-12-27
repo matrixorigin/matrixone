@@ -430,7 +430,7 @@ func Test_checkTenantExistsOrNot(t *testing.T) {
 
 		tenant := GetBackgroundTenant()
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 		originalAcquire := acquireAccountLifecycleSharedGates
 		acquireAccountLifecycleSharedGates = func(
@@ -745,7 +745,7 @@ func Test_initFunction(t *testing.T) {
 
 func TestSQLUdfCatalogPowerBody(t *testing.T) {
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	t.Cleanup(ses.Close)
 	bh, stub := stubBackgroundExec()
 	defer stub.Reset()
@@ -847,7 +847,7 @@ func TestHandleGrantPrivilegeForcesPessimisticRC(t *testing.T) {
 		forcedPessimisticRC = len(opts) == 1 && opts[0] != nil && opts[0].forcePessimisticRC
 		return bh
 	}
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	stmt := &tree.GrantPrivilege{
 		ObjType: tree.OBJECT_TYPE_ACCOUNT,
 		Level:   &tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR},
@@ -859,10 +859,8 @@ func TestHandleGrantPrivilegeForcesPessimisticRC(t *testing.T) {
 }
 
 func Test_initUser(t *testing.T) {
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	defer ses.Close()
-	bh, stub := stubBackgroundExec()
-	defer stub.Reset()
 	ctx := t.Context()
 	tenant := ses.GetTenantInfo()
 	accountSQL := fmt.Sprintf("select admin_name from mo_catalog.mo_account where account_id = %d for update;", tenant.GetTenantID())
@@ -878,15 +876,22 @@ func Test_initUser(t *testing.T) {
 		MiscOpt: &tree.UserMiscOptionAccountUnlock{},
 	}
 
-	bh.sql2result[accountSQL] = renameRows()
-	require.ErrorContains(t, InitUser(ctx, ses, tenant, stmt), "account no longer exists")
-	require.Equal(t, []string{"begin;", accountSQL, "rollback;"}, bh.executedSQLs)
+	t.Run("account deleted", func(t *testing.T) {
+		bh, stub := stubBackgroundExec()
+		defer stub.Reset()
+		bh.sql2result[accountSQL] = newMrsForRestoreStringRows([]string{"admin_name"}, nil)
+		require.ErrorContains(t, InitUser(ctx, ses, tenant, stmt), "account no longer exists")
+		require.Equal(t, []string{"begin;", accountSQL, "rollback;"}, bh.executedSQLs)
 
-	bh.executedSQLs = nil
-	bh.sql2result[accountSQL] = renameRows([]interface{}{"root"})
-	bh.sql2result[roleSQL] = newMrsForRoleIdOfRole(nil)
-	require.ErrorContains(t, InitUser(ctx, ses, tenant, stmt), "there is no role test_role")
-	require.Equal(t, []string{"begin;", accountSQL, roleSQL, "rollback;"}, bh.executedSQLs)
+	})
+	t.Run("missing role", func(t *testing.T) {
+		bh, stub := stubBackgroundExec()
+		defer stub.Reset()
+		bh.sql2result[accountSQL] = newMrsForRestoreStringRows([]string{"admin_name"}, [][]interface{}{{"root"}})
+		bh.sql2result[roleSQL] = newMrsForRoleIdOfRole(nil)
+		require.ErrorContains(t, InitUser(ctx, ses, tenant, stmt), "there is no role test_role")
+		require.Equal(t, []string{"begin;", accountSQL, roleSQL, "rollback;"}, bh.executedSQLs)
+	})
 }
 
 func Test_initRole(t *testing.T) {
@@ -923,7 +928,7 @@ func Test_initRole(t *testing.T) {
 				{UserName: "r2"},
 			},
 		}
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		defer ses.Close()
 
 		err := InitRole(ctx, ses, tenant, cr)
@@ -1010,12 +1015,9 @@ func Test_determinePrivilege(t *testing.T) {
 
 func Test_determineCreateAccount(t *testing.T) {
 	convey.Convey("create/drop/alter account succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -1029,10 +1031,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
 			nil, nil)
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -1040,12 +1039,9 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("sys account all can create account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        sysAccountName,
 			User:          "mocadmin",
@@ -1067,10 +1063,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1078,12 +1071,9 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("sys account all can alter account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.AlterAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        sysAccountName,
 			User:          "mocadmin",
@@ -1105,10 +1095,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1116,12 +1103,9 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("non sys account all cannot create account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        "acc1",
 			User:          "admin",
@@ -1139,10 +1123,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                     newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1150,12 +1131,9 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("non sys account all cannot alter account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.AlterAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        "acc1",
 			User:          "admin",
@@ -1173,10 +1151,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                    newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1184,12 +1159,9 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("non sys account all cannot drop account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.DropAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        "acc1",
 			User:          "admin",
@@ -1207,10 +1179,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                   newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1218,12 +1187,9 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("sys account all can drop account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.DropAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        sysAccountName,
 			User:          "mocadmin",
@@ -1245,10 +1211,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1256,14 +1219,11 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("sys account all can upgrade account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.UpgradeStatement{
 			Target: &tree.Target{AccountName: "acc1"},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        sysAccountName,
 			User:          "mocadmin",
@@ -1285,10 +1245,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1296,12 +1253,11 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("sys account all cannot upgrade all accounts", t, func() {
-
 		stmt := &tree.UpgradeStatement{
 			Target: &tree.Target{IsALLAccount: true},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        sysAccountName,
 			User:          "mocadmin",
@@ -1317,14 +1273,11 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("non sys account all cannot upgrade account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.UpgradeStatement{
 			Target: &tree.Target{AccountName: "acc1"},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        "acc1",
 			User:          "admin",
@@ -1342,10 +1295,7 @@ func Test_determineCreateAccount(t *testing.T) {
 			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                      newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
 		}
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -1353,12 +1303,9 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 
 	convey.Convey("create/drop/alter account fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateAccount{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -1376,562 +1323,80 @@ func Test_determineCreateAccount(t *testing.T) {
 			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
 			roleIdsInMoRoleGrant, rowsOfMoRoleGrant)
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(ok, convey.ShouldBeFalse)
 	})
+}
+
+// Check the SQL privilege itself, independently of its position in the
+// planner's alternatives. An inherited grant is reachable only via role 0.
+func checkAccountPrivileges(t *testing.T, stmt tree.Statement, want PrivilegeType) {
+	t.Helper()
+	priv := determinePrivilegeSetOfStatement(stmt)
+	ids := make([]PrivilegeType, len(priv.entries))
+	for i, entry := range priv.entries {
+		ids[i] = entry.privilegeId
+	}
+	require.ElementsMatch(t, []PrivilegeType{want, PrivilegeTypeAccountAll}, ids)
+	for _, tc := range []struct {
+		name    string
+		role    int
+		grant   PrivilegeType
+		allowed bool
+	}{
+		{"direct", 0, want, true},
+		{"account all", 0, PrivilegeTypeAccountAll, true},
+		{"inherited", 1, want, true},
+		{"two hops", 2, want, true},
+		{"no grant on path", 2, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := newPrivilegeSession(t, priv)
+			defer ses.Close()
+			results := make(map[string]ExecResult)
+			makeRowsOfMoUserGrant(results, 0, [][]interface{}{{0, false}})
+			for role := 0; role <= tc.role; role++ {
+				makeRowsOfMoRolePrivs(results, []int{role}, priv.entries, nil)
+				if role < tc.role {
+					makeRowsOfMoRoleGrant(results, []int{role}, [][]interface{}{{role + 1, true}})
+				} else if tc.allowed {
+					makeRowsOfMoRolePrivs(results, []int{role}, []privilegeEntry{privilegeEntriesMap[tc.grant]}, [][]interface{}{{role, true}})
+				} else {
+					makeRowsOfMoRoleGrant(results, []int{role}, nil)
+				}
+			}
+			defer stubPrivilegeExec(t, results).Reset()
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
+			require.NoError(t, err)
+			require.Equal(t, tc.allowed, ok)
+		})
+	}
 }
 
 func Test_determineCreateUser(t *testing.T) {
-	convey.Convey("create user succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//without privilege create user, all
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{
-			{0, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create user succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege create user
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create user fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.CreateUser{}, PrivilegeTypeCreateUser)
 }
 
 func Test_determineDropUser(t *testing.T) {
-	convey.Convey("drop/alter user succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege drop user
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter user succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop user, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege drop user
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter user fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop user, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop user, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop user, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.DropUser{}, PrivilegeTypeDropUser)
 }
 
 func Test_determineCreateRole(t *testing.T) {
-	convey.Convey("create role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege create role
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create role succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege create role
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create role fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.CreateRole{}, PrivilegeTypeCreateRole)
 }
 
 func Test_determineDropRole(t *testing.T) {
-	convey.Convey("drop/alter role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege drop role
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter role succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege drop role
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter role fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.DropRole{}, PrivilegeTypeDropRole)
 }
 
 func Test_determineGrantRole(t *testing.T) {
 	convey.Convey("grant role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.GrantRole{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -1952,10 +1417,7 @@ func Test_determineGrantRole(t *testing.T) {
 			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
 			nil, nil, nil, nil)
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -1963,12 +1425,9 @@ func Test_determineGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.GrantRole{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -1999,10 +1458,7 @@ func Test_determineGrantRole(t *testing.T) {
 		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant,
 			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
 			roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -2010,9 +1466,6 @@ func Test_determineGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role succ 3 (mo_role_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		roleNames := []string{
 			"r1",
 			"r2",
@@ -2027,7 +1480,7 @@ func Test_determineGrantRole(t *testing.T) {
 			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
 		}
 		priv := determinePrivilegeSetOfStatement(g)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -2101,10 +1554,7 @@ func Test_determineGrantRole(t *testing.T) {
 		}
 		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g)
 		convey.So(err, convey.ShouldBeNil)
@@ -2112,9 +1562,6 @@ func Test_determineGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role succ 4 (mo_user_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		roleNames := []string{
 			"r1",
 			"r2",
@@ -2129,7 +1576,7 @@ func Test_determineGrantRole(t *testing.T) {
 			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
 		}
 		priv := determinePrivilegeSetOfStatement(g)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -2203,10 +1650,7 @@ func Test_determineGrantRole(t *testing.T) {
 		}
 		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g)
 		convey.So(err, convey.ShouldBeNil)
@@ -2214,9 +1658,6 @@ func Test_determineGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role fail 1 (mo_user_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		roleNames := []string{
 			"r1",
 			"r2",
@@ -2231,7 +1672,7 @@ func Test_determineGrantRole(t *testing.T) {
 			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
 		}
 		priv := determinePrivilegeSetOfStatement(g)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -2302,10 +1743,7 @@ func Test_determineGrantRole(t *testing.T) {
 		}
 		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g)
 		convey.So(err, convey.ShouldBeNil)
@@ -2313,9 +1751,6 @@ func Test_determineGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role fail 2 (mo_role_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		roleNames := []string{
 			"r1",
 			"r2",
@@ -2330,7 +1765,7 @@ func Test_determineGrantRole(t *testing.T) {
 			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
 		}
 		priv := determinePrivilegeSetOfStatement(g)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -2402,10 +1837,7 @@ func Test_determineGrantRole(t *testing.T) {
 		}
 		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g)
 		convey.So(err, convey.ShouldBeNil)
@@ -2414,139 +1846,7 @@ func Test_determineGrantRole(t *testing.T) {
 }
 
 func Test_determineRevokeRole(t *testing.T) {
-	convey.Convey("revoke role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.RevokeRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege manage grants
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("revoke role succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.RevokeRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege manage grants, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege manage grants
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("revoke role fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.RevokeRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.RevokeRole{}, PrivilegeTypeManageGrants)
 }
 
 func Test_determineGrantPrivilege(t *testing.T) {
@@ -2568,7 +1868,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] AdminRole succ", t, func() {
-
 		stmts := []*tree.GrantPrivilege{
 			{
 				Privileges: []*tree.Privilege{
@@ -2584,7 +1883,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.SetDatabaseName("db")
 
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
@@ -2594,7 +1893,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -2657,7 +1955,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.tenant = nonAdminTenant()
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
@@ -2760,7 +2058,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -2823,7 +2120,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.tenant = nonAdminTenant()
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
@@ -2946,7 +2243,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] global star star covers database star", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -2962,7 +2258,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		bh.init()
 		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
@@ -2990,7 +2286,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] database star covers same database table", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3007,7 +2302,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3043,7 +2338,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] database star does not cover global star star", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3058,7 +2352,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3086,7 +2380,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] table grant option does not cover global star star", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3101,7 +2394,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3129,7 +2422,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] other database star does not cover database star", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3145,7 +2437,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		bh.init()
 		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
@@ -3177,7 +2469,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] other database star does not cover database table", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3194,7 +2485,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3234,7 +2525,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] database star covers same database view", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3251,7 +2541,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3299,7 +2589,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] database scoped view grant succeeds on legacy table record only", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3316,7 +2605,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3364,7 +2653,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] legacy table database star does not cover view grant", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3381,7 +2669,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3429,7 +2717,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] legacy table global star star does not cover view grant", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3444,7 +2731,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3469,7 +2756,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] same database view ownership covers view grant", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3486,7 +2772,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3532,7 +2818,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] other view grant option does not cover view grant", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3549,7 +2834,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3607,7 +2892,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] missing table is allowed by global grant option", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3624,7 +2908,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3659,7 +2943,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] missing table is not authorized by an unrelated same-type grant", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3676,7 +2959,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3718,7 +3001,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] global view star star covers database view", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3735,7 +3017,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3783,7 +3065,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Database] same database grant option covers create table", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3799,7 +3080,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3830,7 +3111,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Database] other database grant option does not cover create table", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3846,7 +3126,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3887,7 +3167,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Database] global star star grant option covers database star", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3902,7 +3181,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.tenant = nonAdminTenant()
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
@@ -3930,7 +3209,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Database] inherited role grant option covers database star", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -3945,7 +3223,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		internRoleID := int64(1001)
 		devRoleID := int64(1002)
 		testRoleID := int64(1003)
@@ -3988,7 +3266,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Table] inherited role grant option covers database table", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -4005,7 +3282,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		internRoleID := int64(1001)
 		devRoleID := int64(1002)
 		testRoleID := int64(1003)
@@ -4059,7 +3336,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: View] inherited role grant option covers database view", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -4076,7 +3352,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		internRoleID := int64(1001)
 		devRoleID := int64(1002)
 		testRoleID := int64(1003)
@@ -4142,7 +3418,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Account] inherited role grant option does not cover account star", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -4157,7 +3432,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		internRoleID := int64(1001)
 		devRoleID := int64(1002)
 		ses.tenant = &TenantInfo{
@@ -4190,7 +3465,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Database] succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -4230,7 +3504,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		var privType PrivilegeType
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.tenant = nonAdminTenant()
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
@@ -4261,7 +3535,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Database] fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -4300,7 +3573,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.tenant = nonAdminTenant()
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
@@ -4342,7 +3615,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Account] succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -4361,7 +3633,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.tenant = nonAdminTenant()
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
@@ -4392,7 +3664,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("grant privilege [ObjectType: Account] fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -4411,7 +3682,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.tenant = nonAdminTenant()
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
@@ -4455,7 +3726,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 func Test_determineRevokePrivilege(t *testing.T) {
 	convey.Convey("revoke privilege [ObjectType: Table] AdminRole succ", t, func() {
-
 		// var stmts []*tree.RevokePrivilege
 
 		// XXX FIXME: Go compiler is correct -- this test is busted.
@@ -4470,7 +3740,6 @@ func Test_determineRevokePrivilege(t *testing.T) {
 		// }
 	})
 	convey.Convey("revoke privilege [ObjectType: Table] not AdminRole fail", t, func() {
-
 		// var stmts []*tree.RevokePrivilege
 
 		// XXX FIXME: Go compiler is correct -- this test is busted.
@@ -4496,10 +3765,9 @@ func Test_determineRevokePrivilege(t *testing.T) {
 
 func TestBackUpStatementPrivilege(t *testing.T) {
 	convey.Convey("backup success", t, func() {
-
 		stmt := &tree.BackupStart{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
@@ -4515,10 +3783,9 @@ func TestBackUpStatementPrivilege(t *testing.T) {
 	})
 
 	convey.Convey("backup fail", t, func() {
-
 		stmt := &tree.BackupStart{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		tenant := &TenantInfo{
 			Tenant:        "test_account",
 			User:          "test_user",
@@ -4536,147 +3803,14 @@ func TestBackUpStatementPrivilege(t *testing.T) {
 }
 
 func Test_determineCreateDatabase(t *testing.T) {
-	convey.Convey("create database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//without privilege create database, all
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{
-			{0, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege create database
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.CreateDatabase{}, PrivilegeTypeCreateDatabase)
 }
 
 func TestCreateDatabaseOwnerRoleFollowsActiveInheritedRoleRoot(t *testing.T) {
 	convey.Convey("create database owner role follows active inherited role root", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateDatabase{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.GetTenantInfo().SetDefaultRoleID(5)
 
 		rowsOfMoUserGrant := [][]interface{}{
@@ -4715,9 +3849,7 @@ func TestCreateDatabaseOwnerRoleFollowsActiveInheritedRoleRoot(t *testing.T) {
 			}
 		}
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -4727,422 +3859,22 @@ func TestCreateDatabaseOwnerRoleFollowsActiveInheritedRoleRoot(t *testing.T) {
 }
 
 func Test_determineDropDatabase(t *testing.T) {
-	convey.Convey("drop/alter database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege drop database
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop database, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege drop database
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop database, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop database, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop database, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.DropDatabase{}, PrivilegeTypeDropDatabase)
 }
 
 func Test_determineShowDatabase(t *testing.T) {
-	convey.Convey("show database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.ShowDatabases{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege show databases
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("show database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.ShowDatabases{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege show databases
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("show database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.ShowDatabases{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.ShowDatabases{}, PrivilegeTypeShowDatabases)
 }
 
 func Test_determineUseDatabase(t *testing.T) {
-	convey.Convey("use database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.Use{
-			Name: tree.NewCStr("db", 1),
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege show databases
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("use database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.Use{
-			Name: tree.NewCStr("db", 1),
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege show databases
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("use database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.Use{
-			Name: tree.NewCStr("db", 1),
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkAccountPrivileges(t, &tree.Use{Name: tree.NewCStr("db", 1)}, PrivilegeTypeConnect)
 }
 
 func Test_determineCreateTable(t *testing.T) {
 	convey.Convey("create table succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -5185,10 +3917,7 @@ func Test_determineCreateTable(t *testing.T) {
 		sql := getSqlForInheritedRoleIdOfRoleId(0)
 		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -5196,12 +3925,9 @@ func Test_determineCreateTable(t *testing.T) {
 	})
 
 	convey.Convey("create table succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -5259,10 +3985,7 @@ func Test_determineCreateTable(t *testing.T) {
 		sql = getSqlForInheritedRoleIdOfRoleId(1)
 		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -5270,12 +3993,9 @@ func Test_determineCreateTable(t *testing.T) {
 	})
 
 	convey.Convey("create table fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -5338,10 +4058,7 @@ func Test_determineCreateTable(t *testing.T) {
 		sql = getSqlForInheritedRoleIdOfRoleId(2)
 		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -5351,12 +4068,9 @@ func Test_determineCreateTable(t *testing.T) {
 
 func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 	convey.Convey("create table owner role follows secondary role privilege", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.GetTenantInfo().SetDefaultRoleID(5)
 		ses.GetTenantInfo().SetUseSecondaryRole(true)
 
@@ -5396,9 +4110,7 @@ func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 		sql2result[getSqlForInheritedRoleIdOfRoleId(5)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 		sql2result[getSqlForInheritedRoleIdOfRoleId(7)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -5407,12 +4119,9 @@ func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 	})
 
 	convey.Convey("create table owner role prefers primary role privilege", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.GetTenantInfo().SetDefaultRoleID(5)
 		ses.GetTenantInfo().SetUseSecondaryRole(true)
 
@@ -5452,9 +4161,7 @@ func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 		sql2result[getSqlForInheritedRoleIdOfRoleId(5)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 		sql2result[getSqlForInheritedRoleIdOfRoleId(7)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -5463,12 +4170,9 @@ func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 	})
 
 	convey.Convey("create table owner role follows active inherited role root", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.CreateTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.GetTenantInfo().SetDefaultRoleID(5)
 
 		rowsOfMoUserGrant := [][]interface{}{
@@ -5509,9 +4213,7 @@ func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 			}
 		}
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -5522,12 +4224,9 @@ func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 
 func Test_determineDropTable(t *testing.T) {
 	convey.Convey("drop/alter table succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.DropTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -5571,9 +4270,7 @@ func Test_determineDropTable(t *testing.T) {
 		sql := getSqlForInheritedRoleIdOfRoleId(0)
 		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -5581,12 +4278,9 @@ func Test_determineDropTable(t *testing.T) {
 	})
 
 	convey.Convey("drop/alter table succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.DropTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -5644,10 +4338,7 @@ func Test_determineDropTable(t *testing.T) {
 		sql = getSqlForInheritedRoleIdOfRoleId(1)
 		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -5655,12 +4346,9 @@ func Test_determineDropTable(t *testing.T) {
 	})
 
 	convey.Convey("drop/alter table fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.DropTable{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -5723,10 +4411,7 @@ func Test_determineDropTable(t *testing.T) {
 		sql = getSqlForInheritedRoleIdOfRoleId(2)
 		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil)
 		convey.So(err, convey.ShouldBeNil)
@@ -6149,11 +4834,9 @@ func TestAuthenticateMongoDBExternalScanSelectPrivilege(t *testing.T) {
 			if tc.reservedPrefix {
 				objectName = catalog.IndexTableNamePrefix + objectName
 			}
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
 			stmt := &tree.Select{}
-			ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant:        "test_account",
 				User:          "mongodb_reader",
@@ -6174,9 +4857,7 @@ func TestAuthenticateMongoDBExternalScanSelectPrivilege(t *testing.T) {
 			}
 			sql2result[getSqlForInheritedRoleIdOfRoleId(roleID)] = newMrsForInheritedRoleIdOfRoleId(nil)
 
-			bh := newBh(ctrl, sql2result)
-			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-			defer bhStub.Reset()
+			defer stubPrivilegeExec(t, sql2result).Reset()
 
 			p := &plan2.Plan{Plan: &plan2.Plan_Query{Query: &plan.Query{
 				StmtType: plan.Query_SELECT,
@@ -6312,12 +4993,9 @@ func Test_determineDML(t *testing.T) {
 	}
 
 	convey.Convey("select/update/delete/insert succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		for _, a := range args {
 			priv := determinePrivilegeSetOfStatement(a.stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 
 			rowsOfMoUserGrant := [][]interface{}{
 				{0, false},
@@ -6384,9 +5062,7 @@ func Test_determineDML(t *testing.T) {
 			sql := getSqlForInheritedRoleIdOfRoleId(0)
 			sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-			bh := newBh(ctrl, sql2result)
-			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-			defer bhStub.Reset()
+			defer stubPrivilegeExec(t, sql2result).Reset()
 
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ses.GetTxnHandler().GetTxnCtx(), ses, a.stmt, a.p)
 			convey.So(err, convey.ShouldBeNil)
@@ -6396,12 +5072,9 @@ func Test_determineDML(t *testing.T) {
 	})
 
 	convey.Convey("select/update/delete/insert succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		for _, a := range args {
 			priv := determinePrivilegeSetOfStatement(a.stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 
 			rowsOfMoUserGrant := [][]interface{}{
 				{0, false},
@@ -6487,10 +5160,7 @@ func Test_determineDML(t *testing.T) {
 			sql = getSqlForInheritedRoleIdOfRoleId(1)
 			sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-			bh := newBh(ctrl, sql2result)
-
-			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-			defer bhStub.Reset()
+			defer stubPrivilegeExec(t, sql2result).Reset()
 
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ses.GetTxnHandler().GetTxnCtx(), ses, a.stmt, a.p)
 			convey.So(err, convey.ShouldBeNil)
@@ -6499,12 +5169,9 @@ func Test_determineDML(t *testing.T) {
 	})
 
 	convey.Convey("select/update/delete/insert fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		for _, a := range args {
 			priv := determinePrivilegeSetOfStatement(a.stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 
 			rowsOfMoUserGrant := [][]interface{}{
 				{0, false},
@@ -6583,10 +5250,7 @@ func Test_determineDML(t *testing.T) {
 			sql = getSqlForInheritedRoleIdOfRoleId(2)
 			sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-			bh := newBh(ctrl, sql2result)
-
-			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-			defer bhStub.Reset()
+			defer stubPrivilegeExec(t, sql2result).Reset()
 
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ses.GetTxnHandler().GetTxnCtx(), ses, a.stmt, a.p)
 			convey.So(err, convey.ShouldBeNil)
@@ -6602,12 +5266,9 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 	)
 
 	convey.Convey("replace with real primary key requires delete privilege", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.Replace{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)
 		addTablePrivilegeResultsForRole(t, sql2result, 0, dbName, tableName, map[PrivilegeType]bool{
@@ -6617,9 +5278,7 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 		})
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(
 			ses.GetTxnHandler().GetTxnCtx(),
@@ -6632,12 +5291,9 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 	})
 
 	convey.Convey("replace on fake pk table without unique indexes remains insert only", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.Replace{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)
 		addTablePrivilegeResultsForRole(t, sql2result, 0, dbName, tableName, map[PrivilegeType]bool{
@@ -6647,9 +5303,7 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 		})
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(
 			ses.GetTxnHandler().GetTxnCtx(),
@@ -6662,12 +5316,9 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 	})
 
 	convey.Convey("replace on fake pk table with unique index requires delete privilege", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.Replace{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)
 		addTablePrivilegeResultsForRole(t, sql2result, 0, dbName, tableName, map[PrivilegeType]bool{
@@ -6677,9 +5328,7 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 		})
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(
 			ses.GetTxnHandler().GetTxnCtx(),
@@ -6692,12 +5341,9 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 	})
 
 	convey.Convey("replace on fake pk nullable unique null remains insert only", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		stmt := &tree.Replace{}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)
 		addTablePrivilegeResultsForRole(t, sql2result, 0, dbName, tableName, map[PrivilegeType]bool{
@@ -6707,9 +5353,7 @@ func TestReplacePrivilegeRequiresDeleteForConflictingTargets(t *testing.T) {
 		})
 		sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(
 			ses.GetTxnHandler().GetTxnCtx(),
@@ -6783,7 +5427,7 @@ func TestNamedWindowValidationDependencyRequiresSelectPrivilege(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
+	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        "test_account",
 		User:          "named_window_reader",
@@ -6801,7 +5445,7 @@ func TestNamedWindowValidationDependencyRequiresSelectPrivilege(t *testing.T) {
 		PrivilegeTypeSelect: false,
 	})
 	sql2result[getSqlForInheritedRoleIdOfRoleId(roleID)] = newMrsForInheritedRoleIdOfRoleId(nil)
-	bhStub := gostub.StubFunc(&NewBackgroundExec, newBh(ctrl, sql2result))
+	bhStub := gostub.StubFunc(&NewBackgroundExec, newPrivilegeExec(ctrl, sql2result))
 	defer bhStub.Reset()
 
 	ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(
@@ -6952,13 +5596,13 @@ func TestNamedWindowValidationSpecialScansRequireSelectPrivilege(t *testing.T) {
 
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
-			ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 			ses.SetTenantInfo(&TenantInfo{Tenant: "test_account", User: "named_window_reader", DefaultRole: "named_window_reader_role", TenantID: 1, UserID: userID, DefaultRoleID: roleID})
 			sql2result := makeSql2ExecResult2(userID, nil, nil, nil, nil, nil, nil, nil, nil)
 			addTablePrivilegeResultsForRole(t, sql2result, roleID, "tpch", nation, map[PrivilegeType]bool{PrivilegeTypeSelect: true})
 			addTablePrivilegeResultsForRole(t, sql2result, roleID, tc.database, tc.table, map[PrivilegeType]bool{PrivilegeTypeSelect: tc.grantScan})
 			sql2result[getSqlForInheritedRoleIdOfRoleId(roleID)] = newMrsForInheritedRoleIdOfRoleId(nil)
-			bhStub := gostub.StubFunc(&NewBackgroundExec, newBh(ctrl, sql2result))
+			bhStub := gostub.StubFunc(&NewBackgroundExec, newPrivilegeExec(ctrl, sql2result))
 			defer bhStub.Reset()
 
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, queryPlan)
@@ -7363,7 +6007,6 @@ func addViewPrivilegeResultsForRole(
 
 func Test_doGrantRole(t *testing.T) {
 	convey.Convey("grant role to role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7380,7 +6023,7 @@ func Test_doGrantRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -7423,7 +6066,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to user succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7440,7 +6082,7 @@ func Test_doGrantRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -7494,7 +6136,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to role+user succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7511,7 +6152,7 @@ func Test_doGrantRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -7591,7 +6232,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to role+user 2 (insert) succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7608,7 +6248,7 @@ func Test_doGrantRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -7691,7 +6331,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to role+user 3 (update) succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7709,7 +6348,7 @@ func Test_doGrantRole(t *testing.T) {
 			GrantOption: true,
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -7797,7 +6436,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to role fail direct loop", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7810,7 +6448,7 @@ func Test_doGrantRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -7853,7 +6491,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to role+user fail indirect loop", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7871,7 +6508,7 @@ func Test_doGrantRole(t *testing.T) {
 			GrantOption: true,
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -7960,7 +6597,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to role fail no role", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -7977,7 +6613,7 @@ func Test_doGrantRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for _, role := range stmt.Roles {
@@ -8018,7 +6654,6 @@ func Test_doGrantRole(t *testing.T) {
 	})
 
 	convey.Convey("grant role to user fail no user", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8035,7 +6670,7 @@ func Test_doGrantRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -8086,7 +6721,6 @@ func Test_doGrantRole(t *testing.T) {
 
 func Test_doRevokeRole(t *testing.T) {
 	convey.Convey("revoke role from role succ", t, func() {
-
 		bh := newBackgroundExecTest()
 
 		var forcedPessimisticRC bool
@@ -8113,7 +6747,7 @@ func Test_doRevokeRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -8150,7 +6784,6 @@ func Test_doRevokeRole(t *testing.T) {
 	})
 
 	convey.Convey("revoke role from role succ (if exists = true, miss role before FROM)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8168,7 +6801,7 @@ func Test_doRevokeRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		var mrs *MysqlResultSet
@@ -8205,7 +6838,6 @@ func Test_doRevokeRole(t *testing.T) {
 	})
 
 	convey.Convey("revoke role from role fail (if exists = false,miss role before FROM)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8222,7 +6854,7 @@ func Test_doRevokeRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		var mrs *MysqlResultSet
@@ -8264,7 +6896,6 @@ func Test_doRevokeRole(t *testing.T) {
 	})
 
 	convey.Convey("revoke role from user fail (if exists = false,miss role after FROM)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8281,7 +6912,7 @@ func Test_doRevokeRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		var mrs *MysqlResultSet
@@ -8327,7 +6958,6 @@ func Test_doRevokeRole(t *testing.T) {
 	})
 
 	convey.Convey("revoke role from user succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8344,7 +6974,7 @@ func Test_doRevokeRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -8396,7 +7026,6 @@ func Test_doGrantPrivilege(t *testing.T) {
 	}
 
 	convey.Convey("grant account, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8411,7 +7040,7 @@ func Test_doGrantPrivilege(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -8436,7 +7065,6 @@ func Test_doGrantPrivilege(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 	})
 	convey.Convey("grant database, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8495,7 +7123,7 @@ func Test_doGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 
 			//init from roles
 			for i, role := range stmt.Roles {
@@ -8543,7 +7171,6 @@ func Test_doGrantPrivilege(t *testing.T) {
 		}
 	})
 	convey.Convey("grant table, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8620,7 +7247,7 @@ func Test_doGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.SetDatabaseName("d")
 
 			//init from roles
@@ -8685,7 +7312,6 @@ func Test_doGrantPrivilege(t *testing.T) {
 		}
 	})
 	convey.Convey("grant view, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -8762,7 +7388,7 @@ func Test_doGrantPrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.SetDatabaseName("d")
 
 			//init from roles
@@ -8838,7 +7464,7 @@ func newMrsForLockedGrantRelation(id int64, kind, extra string) *MysqlResultSet 
 
 func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.SetDatabaseName("d")
 	ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(sysAccountID))
 
@@ -9191,7 +7817,6 @@ func Test_doRevokePrivilege(t *testing.T) {
 		}
 	}
 	convey.Convey("revoke account, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -9206,7 +7831,7 @@ func Test_doRevokePrivilege(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -9231,7 +7856,6 @@ func Test_doRevokePrivilege(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 	})
 	convey.Convey("revoke database, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -9290,7 +7914,7 @@ func Test_doRevokePrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 
 			//init from roles
 			for i, role := range stmt.Roles {
@@ -9337,7 +7961,6 @@ func Test_doRevokePrivilege(t *testing.T) {
 		}
 	})
 	convey.Convey("revoke table, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -9414,7 +8037,7 @@ func Test_doRevokePrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.SetDatabaseName("d")
 
 			//init from roles
@@ -9472,7 +8095,6 @@ func Test_doRevokePrivilege(t *testing.T) {
 		}
 	})
 	convey.Convey("revoke view, role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -9549,7 +8171,7 @@ func Test_doRevokePrivilege(t *testing.T) {
 
 		for _, stmt := range stmts {
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.SetDatabaseName("d")
 
 			//init from roles
@@ -9607,7 +8229,6 @@ func Test_doRevokePrivilege(t *testing.T) {
 		}
 	})
 	convey.Convey("revoke on relation deletes both spellings and ALL clears every privilege row (issue #32444 challenge)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -9732,7 +8353,7 @@ func Test_doRevokePrivilege(t *testing.T) {
 				},
 			}
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.SetDatabaseName("d")
 
 			for i, role := range stmt.Roles {
@@ -9815,7 +8436,6 @@ func Test_doRevokePrivilege(t *testing.T) {
 
 func Test_doDropFunctionWithDB(t *testing.T) {
 	convey.Convey("drop function with db", t, func() {
-
 		pu := newTestParameterUnit()
 
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -9879,7 +8499,7 @@ func Test_doDropFunctionIfExists(t *testing.T) {
 	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ctx := ses.GetTxnHandler().GetTxnCtx()
 	checkDBSQL, err := getSqlForCheckDatabaseByAccount(ctx, "db")
 	require.NoError(t, err)
@@ -9929,7 +8549,7 @@ func Test_doDropFunctionIfExistsWithDifferentOverload(t *testing.T) {
 			bh, bhStub := stubBackgroundExec()
 			defer bhStub.Reset()
 
-			ses := newPrivilegeSession(nil)
+			ses := newPrivilegeSession(t, nil)
 			ctx := ses.GetTxnHandler().GetTxnCtx()
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, test.sql, 1)
 			require.NoError(t, err)
@@ -9989,7 +8609,6 @@ func TestDeleteUserDefinedFunctionRevisionsIfPresent(t *testing.T) {
 
 func Test_doDropRole(t *testing.T) {
 	convey.Convey("drop role succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -10001,7 +8620,7 @@ func Test_doDropRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.ruleCache = map[string]string{"db1.t1": "select a from db1.t1"}
 
 		//init from roles
@@ -10029,7 +8648,6 @@ func Test_doDropRole(t *testing.T) {
 		require.Nil(t, ses.ruleCache)
 	})
 	convey.Convey("drop role succ (if exists)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -10042,7 +8660,7 @@ func Test_doDropRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -10070,7 +8688,6 @@ func Test_doDropRole(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 	})
 	convey.Convey("drop role fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -10083,7 +8700,7 @@ func Test_doDropRole(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -10127,7 +8744,7 @@ func TestDropRoleInvalidatesOnlyCommittedChanges(t *testing.T) {
 
 			bh, stub := stubBackgroundExec()
 			defer stub.Reset()
-			ses := newPrivilegeSession(&privilege{})
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.ruleCache = map[string]string{"db.t": "select * from db.t"}
 			stmt := &PrepareStmt{Name: "old", rewritePolicyCaptured: true, rewritePolicyEnabled: true}
 			ses.prepareStmts = map[string]*PrepareStmt{"old": stmt}
@@ -10160,7 +8777,6 @@ func TestDropRoleInvalidatesOnlyCommittedChanges(t *testing.T) {
 
 func Test_doDropUser(t *testing.T) {
 	convey.Convey("drop user succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -10172,7 +8788,7 @@ func Test_doDropUser(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
@@ -10199,7 +8815,6 @@ func Test_doDropUser(t *testing.T) {
 	})
 
 	convey.Convey("drop user succ (if exists)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -10212,7 +8827,7 @@ func Test_doDropUser(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -10245,7 +8860,6 @@ func Test_doDropUser(t *testing.T) {
 	})
 
 	convey.Convey("drop user fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -10258,7 +8872,7 @@ func Test_doDropUser(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -10294,18 +8908,16 @@ func Test_doDropUser(t *testing.T) {
 
 func Test_doInterpretCall(t *testing.T) {
 	convey.Convey("call procedure without database fails", t, func() {
-
 		call := &tree.CallStmt{
 			Name: tree.NewProcedureName("test_without_database", tree.ObjectNamePrefix{}),
 		}
-		ses := newPrivilegeSession(determinePrivilegeSetOfStatement(call))
+		ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(call))
 
 		_, err := doInterpretCall(context.Background(), ses, call, false, 0, new(int64))
 		convey.So(err, convey.ShouldNotBeNil)
 	})
 
 	convey.Convey("call precedure (not exist)fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 		call := &tree.CallStmt{
@@ -10313,7 +8925,7 @@ func Test_doInterpretCall(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(call)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		proc := testutil.NewProcess(t)
 		proc.Base.FileService = getPu(ses.GetService()).FileService
 		proc.Base.SessionInfo = process.SessionInfo{Account: sysAccountName}
@@ -10336,7 +8948,6 @@ func Test_doInterpretCall(t *testing.T) {
 	})
 
 	convey.Convey("call precedure (not support)fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 		call := &tree.CallStmt{
@@ -10344,7 +8955,7 @@ func Test_doInterpretCall(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(call)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		proc := testutil.NewProcess(t)
 		proc.Base.FileService = getPu(ses.GetService()).FileService
 		proc.Base.SessionInfo = process.SessionInfo{Account: sysAccountName}
@@ -10377,7 +8988,6 @@ func Test_doInterpretCall(t *testing.T) {
 	})
 
 	convey.Convey("call precedure (not support)fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 		call := &tree.CallStmt{
@@ -10385,7 +8995,7 @@ func Test_doInterpretCall(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(call)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		proc := testutil.NewProcess(t)
 		proc.Base.FileService = getPu(ses.GetService()).FileService
 		proc.Base.SessionInfo = process.SessionInfo{Account: sysAccountName}
@@ -10497,7 +9107,7 @@ func TestInitProcedurePersistsCreationSQLMode(t *testing.T) {
 		Lang: "sql",
 		Body: "begin select 'a'||'b' as c; end",
 	}
-	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(cp))
+	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(cp))
 	ses.SetDatabaseName("test_procedure")
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), "sql_mode", "PIPES_AS_CONCAT"))
 
@@ -10528,7 +9138,7 @@ func TestInitProcedurePersistsDefaultBoolSumAvgSQLMode(t *testing.T) {
 		Lang: "sql",
 		Body: "begin select 1; end",
 	}
-	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(cp))
+	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(cp))
 	ses.SetDatabaseName("test_procedure")
 	bh.sql2result[getSqlForCheckProcedureExistence(string(cp.Name.Name.ObjectName), ses.GetDatabaseName())] =
 		newMrsForPasswordOfUser([][]interface{}{})
@@ -10564,7 +9174,7 @@ func TestInitProcedurePersistsDeclaredArgumentType(t *testing.T) {
 	cp, ok := stmt.(*tree.CreateProcedure)
 	require.True(t, ok)
 
-	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(cp))
+	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(cp))
 	ses.SetDatabaseName("test_procedure")
 	bh.sql2result[getSqlForCheckProcedureExistence(string(cp.Name.Name.ObjectName), ses.GetDatabaseName())] =
 		newMrsForPasswordOfUser([][]interface{}{})
@@ -10631,7 +9241,6 @@ func TestUpsertStoredProcedureReplaceAndDuplicateHandling(t *testing.T) {
 
 func Test_initProcedure(t *testing.T) {
 	convey.Convey("init precedure fail", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 
@@ -10644,14 +9253,13 @@ func Test_initProcedure(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(cp)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		err := InitProcedure(ses.GetTxnHandler().GetConnCtx(), ses, ses.GetTenantInfo(), cp)
 		convey.So(err, convey.ShouldNotBeNil)
 	})
 
 	convey.Convey("init precedure succ", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 
@@ -10664,7 +9272,7 @@ func Test_initProcedure(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(cp)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetDatabaseName("test_procedure")
 
 		sql := getSqlForCheckProcedureExistence(string(cp.Name.Name.ObjectName), ses.GetDatabaseName())
@@ -10678,7 +9286,7 @@ func Test_initProcedure(t *testing.T) {
 
 func TestDoSwitchRoleIgnoresSecondaryRole(t *testing.T) {
 
-	ses := newPrivilegeSession(&privilege{})
+	ses := newPrivilegeSession(t, &privilege{})
 	tenant := &TenantInfo{
 		Tenant:        "test_account",
 		User:          "test_user",
@@ -10706,14 +9314,13 @@ func TestDoSwitchRoleIgnoresSecondaryRole(t *testing.T) {
 
 func TestDoSwitchRolePrimaryRoleInvalidatesRuleCache(t *testing.T) {
 	convey.Convey("set role switches current role and invalidates rule cache", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
 
-		ses := newPrivilegeSession(&privilege{})
+		ses := newPrivilegeSession(t, &privilege{})
 		tenant := &TenantInfo{
 			Tenant:        "test_account",
 			User:          "test_user",
@@ -10770,14 +9377,13 @@ func TestDoSwitchRolePrimaryRoleInvalidatesRuleCache(t *testing.T) {
 
 func TestGetSessionSysVar(t *testing.T) {
 	convey.Convey("get session system variable succ", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 
 		value, err := ses.GetSessionSysVar("port")
 		convey.So(err, convey.ShouldBeNil)
@@ -10800,13 +9406,12 @@ func TestGetSessionSysVar(t *testing.T) {
 // regression that ate "ivf_threads_build" as nil.
 func TestGetSessionSysVar_MapMissFallsBackToDefault(t *testing.T) {
 	convey.Convey("session sysvar map miss falls back to gSysVarsDefs default", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 
 		// Force the map-miss scenario: empty per-session map. The
 		// var IS registered in gSysVarsDefs (default int64(0)) but
@@ -10825,15 +9430,14 @@ func TestGetSessionSysVar_MapMissFallsBackToDefault(t *testing.T) {
 
 func TestSetSessionSysVar(t *testing.T) {
 	convey.Convey("set session system variable succ", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
 
-		ses0 := newPrivilegeSession(nil)
-		ses1 := newPrivilegeSession(nil)
+		ses0 := newPrivilegeSession(t, nil)
+		ses1 := newPrivilegeSession(t, nil)
 
 		// set ScopeGlobal var, err
 		err := ses0.SetSessionSysVar(context.TODO(), "port", 6002)
@@ -10858,7 +9462,7 @@ func TestSetSessionSysVar(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(value, convey.ShouldEqual, 1)
 		// do not affect new session
-		ses2 := newPrivilegeSession(nil)
+		ses2 := newPrivilegeSession(t, nil)
 		value, err = ses2.GetSessionSysVar("autocommit")
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(value, convey.ShouldEqual, 1)
@@ -10870,14 +9474,13 @@ func TestSetSessionSysVar(t *testing.T) {
 
 func TestGetGlobalSysVar(t *testing.T) {
 	convey.Convey("get global system variable succ", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 
 		value, err := ses.GetGlobalSysVar("port")
 		convey.So(err, convey.ShouldBeNil)
@@ -10892,7 +9495,6 @@ func TestGetGlobalSysVar(t *testing.T) {
 
 func TestSetGlobalSysVar(t *testing.T) {
 	convey.Convey("set global system variable succ", t, func() {
-
 		bh := newBackgroundExecTest()
 		seedAccountUser(bh, 0, "root")
 
@@ -10905,8 +9507,8 @@ func TestSetGlobalSysVar(t *testing.T) {
 		sql = getSqlForInsertSysVarWithAccount(sysAccountID, "sys", "autocommit", "0")
 		bh.sql2result[sql] = nil
 
-		ses0 := newPrivilegeSession(nil)
-		ses1 := newPrivilegeSession(nil)
+		ses0 := newPrivilegeSession(t, nil)
+		ses1 := newPrivilegeSession(t, nil)
 
 		// set ScopeSession var, err
 		err := ses0.SetGlobalSysVar(context.TODO(), "rand_seed1", 1)
@@ -10947,7 +9549,7 @@ func TestSetGlobalSysVar(t *testing.T) {
 		convey.So(value, convey.ShouldEqual, 0)
 
 		// new session, both GetSession/GlobalSysVar equal 0
-		ses2 := newPrivilegeSession(nil)
+		ses2 := newPrivilegeSession(t, nil)
 		ses2.sesSysVars.mp["autocommit"] = 0
 		ses2.gSysVars.mp["autocommit"] = 0
 		value, err = ses2.GetSessionSysVar("autocommit")
@@ -11047,7 +9649,6 @@ func Test_doAlterUser(t *testing.T) {
 		return au
 	}
 	convey.Convey("alter user lock success", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11058,7 +9659,7 @@ func Test_doAlterUser(t *testing.T) {
 			MiscOpt: tree.NewUserMiscOptionAccountLock(),
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11098,7 +9699,6 @@ func Test_doAlterUser(t *testing.T) {
 	})
 
 	convey.Convey("alter user success", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11108,7 +9708,7 @@ func Test_doAlterUser(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11150,7 +9750,6 @@ func Test_doAlterUser(t *testing.T) {
 	})
 
 	convey.Convey("alter user fail for alter multi user", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11162,7 +9761,7 @@ func Test_doAlterUser(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11196,7 +9795,6 @@ func Test_doAlterUser(t *testing.T) {
 	})
 
 	convey.Convey("alter user fail for privilege", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11206,7 +9804,7 @@ func Test_doAlterUser(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11257,7 +9855,6 @@ func Test_doAlterAccount(t *testing.T) {
 	}
 
 	convey.Convey("alter account (auth_option) succ", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11273,7 +9870,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11300,7 +9897,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) failed (wrong identifiedBy)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11316,7 +9912,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11343,7 +9939,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) failed (no account)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11359,7 +9954,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11381,7 +9976,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) succ (no account, if exists)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11398,7 +9992,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11421,7 +10015,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) failed (has account,if exists, no user)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11438,7 +10031,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11465,7 +10058,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) failed (no option)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11474,7 +10066,7 @@ func Test_doAlterAccount(t *testing.T) {
 			Name:     boxExprStr("acc"),
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11496,7 +10088,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) failed (two options)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11517,7 +10108,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11538,7 +10129,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) succ Comments", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11550,7 +10140,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11575,7 +10165,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (auth_option) succ Status", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11587,7 +10176,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11612,7 +10201,6 @@ func Test_doAlterAccount(t *testing.T) {
 	})
 
 	convey.Convey("alter account (status_option) fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11624,7 +10212,7 @@ func Test_doAlterAccount(t *testing.T) {
 			},
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11681,7 +10269,6 @@ func newMrsForShowDatabases(rows [][]interface{}) *MysqlResultSet {
 
 func Test_doDropAccount(t *testing.T) {
 	convey.Convey("drop account", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11689,7 +10276,7 @@ func Test_doDropAccount(t *testing.T) {
 			Name: boxExprStr("acc"),
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11736,7 +10323,6 @@ func Test_doDropAccount(t *testing.T) {
 		convey.So(bh.dropDatabaseIgnoresForeignKeys, convey.ShouldBeTrue)
 	})
 	convey.Convey("drop account (if exists)", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11745,7 +10331,7 @@ func Test_doDropAccount(t *testing.T) {
 			Name:     boxExprStr("acc"),
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11773,7 +10359,6 @@ func Test_doDropAccount(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 	})
 	convey.Convey("drop account fail", t, func() {
-
 		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
@@ -11781,7 +10366,7 @@ func Test_doDropAccount(t *testing.T) {
 			Name: boxExprStr("acc"),
 		}
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		pu := newTestParameterUnit()
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11832,7 +10417,7 @@ func TestDoDropAccountSQLTaskCleanupFailureRollsBack(t *testing.T) {
 	bh.sql2result["rollback;"] = nil
 
 	stmt := &tree.DropAccount{Name: boxExprStr("task_cleanup_failure")}
-	ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
+	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 	pu := newTestParameterUnit()
 	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
 	ctx = defines.AttachAccountId(ctx, 0)
@@ -11873,14 +10458,13 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 	convey.Convey("doDropAccount with inTransaction parameter", t, func() {
 		// Test case 1: inTransaction=false (default behavior - creates new transaction)
 		convey.Convey("inTransaction=false should create new transaction", func() {
-
 			bh := newBackgroundExecTest()
 
 			stmt := &tree.DropAccount{
 				Name: boxExprStr("test_acc"),
 			}
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 
 			pu := newTestParameterUnit()
 			ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -11943,14 +10527,13 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 
 		// Test case 2: inTransaction=true (restore scenario - uses existing transaction)
 		convey.Convey("inTransaction=true should not create new transaction", func() {
-
 			bh := newBackgroundExecTest()
 
 			stmt := &tree.DropAccount{
 				Name: boxExprStr("test_acc"),
 			}
 			priv := determinePrivilegeSetOfStatement(stmt)
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 
 			pu := newTestParameterUnit()
 			ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -12012,7 +10595,6 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 		})
 
 		convey.Convey("standalone lifecycle admission failure rolls back before account lock", func() {
-
 			bh := newBackgroundExecTest()
 			gateSQL := databranchutils.LineageOwnerLifecycleLockSQL()
 			wantErr := errors.New("lifecycle gate failed")
@@ -12021,7 +10603,7 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 			bh.sql2err[gateSQL] = wantErr
 
 			stmt := &tree.DropAccount{Name: boxExprStr("test_acc")}
-			ses := newPrivilegeSession(determinePrivilegeSetOfStatement(stmt))
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 			pu := newTestParameterUnit()
 			ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
 			ctx = defines.AttachAccountId(ctx, 0)
@@ -12040,7 +10622,7 @@ func Test_doDropAccount_AccountOwnedMetadataCleanupError(t *testing.T) {
 
 	stmt := &tree.DropAccount{Name: boxExprStr("acc")}
 	priv := determinePrivilegeSetOfStatement(stmt)
-	ses := newPrivilegeSession(priv)
+	ses := newPrivilegeSession(t, priv)
 
 	pu := newTestParameterUnit()
 	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
@@ -12139,7 +10721,8 @@ func TestRevokeRoleLists(t *testing.T) {
 	}
 }
 
-func newPrivilegeSession(priv *privilege) *Session {
+func newPrivilegeSession(t testing.TB, priv *privilege) *Session {
+	t.Helper()
 	pu := newTestParameterUnit()
 	setPu("", pu)
 	setSessionAlloc("", NewLeakCheckAllocator())
@@ -12148,9 +10731,7 @@ func newPrivilegeSession(priv *privilege) *Session {
 	ctx = defines.AttachAccountId(ctx, 0)
 
 	ioses, err := NewIOSession(&testConn{}, pu, "")
-	if err != nil {
-		panic(err)
-	}
+	require.NoError(t, err)
 	proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
 
 	ses := NewSession(ctx, "", proto, nil)
@@ -12162,9 +10743,11 @@ func newPrivilegeSession(priv *privilege) *Session {
 	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
 	defer stubs.Reset()
 
-	_ = ses.InitSystemVariables(ctx, nil)
+	require.NoError(t, ses.InitSystemVariables(ctx, nil))
 
-	rm, _ := NewRoutineManager(ctx, "")
+	rm, err := NewRoutineManager(ctx, "")
+	require.NoError(t, err)
+	t.Cleanup(rm.cancelCtx)
 	rm.baseService = new(MockBaseService)
 	ses.rm = rm
 
@@ -12204,7 +10787,12 @@ func (s *MockBaseService) UpgradeTenant(ctx context.Context, tenantName string, 
 	panic("implement me")
 }
 
-func newBh(ctrl *gomock.Controller, sql2result map[string]ExecResult) BackgroundExec {
+func stubPrivilegeExec(t *testing.T, results map[string]ExecResult) *gostub.Stubs {
+	t.Helper()
+	return gostub.StubFunc(&NewBackgroundExec, newPrivilegeExec(gomock.NewController(t), results))
+}
+
+func newPrivilegeExec(ctrl *gomock.Controller, sql2result map[string]ExecResult) BackgroundExec {
 	var currentSql string
 	bh := mock_frontend.NewMockBackgroundExec(ctrl)
 	bh.EXPECT().ClearExecResultSet().AnyTimes()
@@ -12308,7 +10896,7 @@ func TestInheritViewMetadataRevalidation(t *testing.T) {
 
 func TestInitGeneralTenantLocksSharedSnapshotBeforeAccountName(t *testing.T) {
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	originalAcquire := acquireAccountLifecycleSharedGates
 	acquireAccountLifecycleSharedGates = func(
 		context.Context, *Session, BackgroundExec, ...accountLifecycleGate,
@@ -13582,7 +12170,6 @@ func TestGetUserPart(t *testing.T) {
 
 func TestCheckRoleWhetherTableOwner(t *testing.T) {
 	convey.Convey("checkRoleWhetherTableOwner success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -13609,7 +12196,6 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherTableOwner success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -13651,7 +12237,6 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherTableOwner fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -13681,7 +12266,6 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 
 func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 	convey.Convey("checkRoleWhetherDatabaseOwner success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -13709,7 +12293,6 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherDatabaseOwner success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -13751,7 +12334,6 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherDatabaseOwner fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -14391,7 +12973,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("unresolved object falls back to broader scope and honors global grant option", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14436,7 +13018,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("unresolved object is not satisfied by unrelated same-type grant", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14484,7 +13066,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("unresolved object with missing database checks only the global scope", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14524,7 +13106,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("object resolution exec error is returned without fallback", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14554,7 +13136,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("view primary path error is returned before legacy lookup", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14587,7 +13169,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("view legacy path propagates legacy query error", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14636,7 +13218,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("database star object scoped WGO error is returned", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14668,7 +13250,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("global scoped WGO error is returned", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14704,7 +13286,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("missing database id returns exact and global role set", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14744,7 +13326,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 	t.Run("database scoped WGO query error is returned", func(t *testing.T) {
 
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.SetDatabaseName("db")
 
 		bh := newBackgroundExecTest()
@@ -14803,7 +13385,6 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 func TestDoAlterDatabaseConfig(t *testing.T) {
 	convey.Convey("doAlterDatabaseConfig success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -14841,7 +13422,6 @@ func TestDoAlterDatabaseConfig(t *testing.T) {
 	})
 
 	convey.Convey("doAlterDatabaseConfig fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -14881,7 +13461,6 @@ func TestDoAlterDatabaseConfig(t *testing.T) {
 
 func TestDoAlterAccountConfig(t *testing.T) {
 	convey.Convey("doAlterAccountConfig success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -14920,7 +13499,6 @@ func TestDoAlterAccountConfig(t *testing.T) {
 
 func TestInsertRecordToMoMysqlCompatibilityMode(t *testing.T) {
 	convey.Convey("insertRecordToMoMysqlCompatibilityMode success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -14953,7 +13531,6 @@ func TestInsertRecordToMoMysqlCompatibilityMode(t *testing.T) {
 
 func TestDeleteRecordToMoMysqlCompatbilityMode(t *testing.T) {
 	convey.Convey("insertRecordToMoMysqlCompatibilityMode success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -14986,7 +13563,6 @@ func TestDeleteRecordToMoMysqlCompatbilityMode(t *testing.T) {
 
 func TestGetVersionCompatibility(t *testing.T) {
 	convey.Convey("getVersionCompatibility success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15015,7 +13591,6 @@ func TestGetVersionCompatibility(t *testing.T) {
 
 func TestCheckStageExistOrNot(t *testing.T) {
 	convey.Convey("checkStageExistOrNot success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15043,7 +13618,6 @@ func TestCheckStageExistOrNot(t *testing.T) {
 	})
 
 	convey.Convey("checkStageExistOrNot success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15102,7 +13676,6 @@ func TestFormatCredentials(t *testing.T) {
 
 func TestDoDropStage(t *testing.T) {
 	convey.Convey("doDropStage success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15138,7 +13711,6 @@ func TestDoDropStage(t *testing.T) {
 	})
 
 	convey.Convey("doDropStage success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15174,7 +13746,6 @@ func TestDoDropStage(t *testing.T) {
 	})
 
 	convey.Convey("doDropStage fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15208,7 +13779,6 @@ func TestDoDropStage(t *testing.T) {
 	})
 
 	convey.Convey("doDropStage fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15253,7 +13823,6 @@ func TestDoDropStage(t *testing.T) {
 
 func TestDoCreateStage(t *testing.T) {
 	convey.Convey("doCreateStage success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15293,7 +13862,6 @@ func TestDoCreateStage(t *testing.T) {
 	})
 
 	convey.Convey("doCreateStage fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15335,7 +13903,6 @@ func TestDoCreateStage(t *testing.T) {
 	})
 
 	convey.Convey("doCreateStage success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15375,7 +13942,6 @@ func TestDoCreateStage(t *testing.T) {
 	})
 
 	convey.Convey("doCreateStage success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15419,7 +13985,6 @@ func TestDoCreateStage(t *testing.T) {
 	})
 
 	convey.Convey("doCreateStage fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15468,7 +14033,6 @@ func TestDoCreateStage(t *testing.T) {
 
 func TestDoAlterStage(t *testing.T) {
 	convey.Convey("doAlterStage combined options success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15516,7 +14080,6 @@ func TestDoAlterStage(t *testing.T) {
 	})
 
 	convey.Convey("doAlterStage success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15561,7 +14124,6 @@ func TestDoAlterStage(t *testing.T) {
 	})
 
 	convey.Convey("doAlterStage success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15604,7 +14166,6 @@ func TestDoAlterStage(t *testing.T) {
 	})
 
 	convey.Convey("doAlterStage fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15647,7 +14208,6 @@ func TestDoAlterStage(t *testing.T) {
 	})
 
 	convey.Convey("doAlterStage IF EXISTS missing combined options is a no-op", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15691,7 +14251,6 @@ func TestDoAlterStage(t *testing.T) {
 	})
 
 	convey.Convey("doAlterStage fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15817,7 +14376,6 @@ func TestParseLabel(t *testing.T) {
 
 func TestUpload(t *testing.T) {
 	convey.Convey("call upload func", t, func() {
-
 		proc := testutil.NewProc(t)
 		tConn := &testConn{}
 		defer tConn.Close()
@@ -15874,7 +14432,6 @@ func TestUpload(t *testing.T) {
 
 func TestCheckSnapshotExistOrNot(t *testing.T) {
 	convey.Convey("checkSnapshotExistOrNot success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15903,7 +14460,6 @@ func TestCheckSnapshotExistOrNot(t *testing.T) {
 	})
 
 	convey.Convey("checkSnapshotExistOrNot success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -15970,7 +14526,6 @@ func TestShouldInvalidateTimestampSnapshotBindings(t *testing.T) {
 
 func TestDoDropSnapshot(t *testing.T) {
 	convey.Convey("doDropSnapshot success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16012,7 +14567,6 @@ func TestDoDropSnapshot(t *testing.T) {
 	})
 
 	convey.Convey("doDropSnapshot success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16053,7 +14607,6 @@ func TestDoDropSnapshot(t *testing.T) {
 	})
 
 	convey.Convey("doDropSnapshot fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16083,7 +14636,6 @@ func TestDoDropSnapshot(t *testing.T) {
 	})
 
 	convey.Convey("doDropSnapshot fail", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16501,7 +15053,6 @@ func TestDoCreateSnapshot(t *testing.T) {
 
 func TestCheckTimeStampValid(t *testing.T) {
 	convey.Convey("checkTimeStampValid success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16523,7 +15074,6 @@ func TestCheckTimeStampValid(t *testing.T) {
 	})
 
 	convey.Convey("checkTimeStampValid success", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16552,7 +15102,6 @@ func Test_getSqlForCheckDupPitrFormat(t *testing.T) {
 
 func Test_checkPitrDup(t *testing.T) {
 	convey.Convey("checkPitrDup false", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16578,7 +15127,6 @@ func Test_checkPitrDup(t *testing.T) {
 	})
 
 	convey.Convey("checkPitrDup true", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16607,7 +15155,6 @@ func Test_checkPitrDup(t *testing.T) {
 
 func Test_determineUserHasPrivilegeSet(t *testing.T) {
 	convey.Convey("determineUserHasPrivilegeSet error test", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16623,7 +15170,6 @@ func Test_determineUserHasPrivilegeSet(t *testing.T) {
 	})
 
 	convey.Convey("determineUserHasPrivilegeSet error test", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16643,7 +15189,6 @@ func Test_determineUserHasPrivilegeSet(t *testing.T) {
 	})
 
 	convey.Convey("determineUserHasPrivilegeSet error test", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16663,7 +15208,6 @@ func Test_determineUserHasPrivilegeSet(t *testing.T) {
 	})
 
 	convey.Convey("determineUserHasPrivilegeSet error test", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16688,7 +15232,6 @@ func Test_determineUserCanGrantRolesToOthers(t *testing.T) {
 	//gotRet, gotStats, err := determineUserCanGrantRolesToOthers(tt.args.ctx, tt.args.ses, tt.args.fromRoles)
 
 	convey.Convey("determineUserCanGrantRolesToOthers error test", t, func() {
-
 		ses := newTestSession(t)
 		defer ses.Close()
 
@@ -16715,7 +15258,6 @@ func Test_determineUserCanGrantRolesToOthers(t *testing.T) {
 
 func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 	convey.Convey("Test authenticateUserCanExecuteStatementWithObjectTypeNone", t, func() {
-
 		stmt := &tree.RevokePrivilege{
 			Privileges: []*tree.Privilege{
 				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
@@ -16728,7 +15270,7 @@ func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetDatabaseName("db")
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
@@ -16737,11 +15279,10 @@ func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 	})
 
 	convey.Convey("Test authenticateUserCanExecuteStatementWithObjectTypeNone", t, func() {
-
 		stmt := &tree.ShowAccounts{}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetDatabaseName("db")
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
@@ -16751,11 +15292,10 @@ func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 	})
 
 	convey.Convey("Test authenticateUserCanExecuteStatementWithObjectTypeNone", t, func() {
-
 		stmt := &tree.ShowAccountUpgrade{}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetDatabaseName("db")
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -16763,11 +15303,10 @@ func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 	})
 
 	convey.Convey("Test authenticateUserCanExecuteStatementWithObjectTypeNone", t, func() {
-
 		stmt := &tree.ShowLogserviceReplicas{}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetDatabaseName("db")
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -16775,11 +15314,10 @@ func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 	})
 
 	convey.Convey("Test authenticateUserCanExecuteStatementWithObjectTypeNone", t, func() {
-
 		stmt := &tree.UpgradeStatement{}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetDatabaseName("db")
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -16787,7 +15325,6 @@ func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 	})
 
 	convey.Convey("Test authenticateUserCanExecuteStatementWithObjectTypeNone", t, func() {
-
 		stmt := &tree.DropCDC{
 			Option: &tree.AllOrNotCDC{
 				TaskName: "task1",
@@ -16795,7 +15332,7 @@ func Test_authenticateUserCanExecuteStatementWithObjectTypeNone(t *testing.T) {
 		}
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 		ses.SetDatabaseName("db")
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
@@ -16845,10 +15382,7 @@ func Test_authenticateShowRulesRequiresAlterRole(t *testing.T) {
 	priv := determinePrivilegeSetOfStatement(stmt)
 
 	convey.Convey("ordinary role without alter role cannot show rules", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -16862,9 +15396,7 @@ func Test_authenticateShowRulesRequiresAlterRole(t *testing.T) {
 			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
 			roleIdsInMoRoleGrant, rowsOfMoRoleGrant)
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(
 			ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
@@ -16873,10 +15405,7 @@ func Test_authenticateShowRulesRequiresAlterRole(t *testing.T) {
 	})
 
 	convey.Convey("role with alter role can show rules", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newPrivilegeSession(priv)
+		ses := newPrivilegeSession(t, priv)
 
 		rowsOfMoUserGrant := [][]interface{}{
 			{0, false},
@@ -16898,9 +15427,7 @@ func Test_authenticateShowRulesRequiresAlterRole(t *testing.T) {
 		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs,
 			priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
 
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		defer stubPrivilegeExec(t, sql2result).Reset()
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(
 			ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
@@ -17346,7 +15873,7 @@ func TestFlushPrivilegesAuthorization(t *testing.T) {
 	} {
 		t.Run(tc.tenant+"/"+tc.role, func(t *testing.T) {
 
-			ses := newPrivilegeSession(priv)
+			ses := newPrivilegeSession(t, priv)
 			ses.SetTenantInfo(&TenantInfo{Tenant: tc.tenant, DefaultRole: tc.role})
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(context.Background(), ses, stmt)
 			require.NoError(t, err)

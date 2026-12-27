@@ -859,7 +859,7 @@ func Test_doAlterPublication(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -976,7 +976,7 @@ func Test_doAlterPublication2(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1113,7 +1113,7 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			t.Cleanup(memberLockStub.Reset)
 
 			tenant := GetBackgroundTenant()
-			ses := newPrivilegeSession(nil)
+			ses := newPrivilegeSession(t, nil)
 			ses.tenant = tenant
 
 			pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1382,7 +1382,7 @@ func TestShowPublicationsEmptyResultMetadata(t *testing.T) {
 	setPu("", pu)
 	ctx := context.WithValue(t.Context(), config.ParameterUnitKey, pu)
 	ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = &TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID}
 
 	bh := mock_frontend.NewMockBackgroundExec(ctrl)
@@ -1418,7 +1418,7 @@ func Test_doShowSubscriptions(t *testing.T) {
 		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
 		// ses
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 		// ss
 		stmts, err := mysql.Parse(ctx, "show subscriptions all", 1)
@@ -1683,7 +1683,7 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1726,7 +1726,7 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1767,7 +1767,7 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1810,7 +1810,7 @@ func Test_doResumeCcprSubscription(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1853,7 +1853,7 @@ func Test_doResumeCcprSubscription(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1896,7 +1896,7 @@ func Test_doPauseCcprSubscription(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1939,7 +1939,7 @@ func Test_doPauseCcprSubscription(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2068,7 +2068,7 @@ func Test_doShowCcprSubscriptions(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2345,7 +2345,7 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 				UserID:        rootID,
 				DefaultRoleID: moAdminRoleID,
 			}
-			ses := newPrivilegeSession(nil)
+			ses := newPrivilegeSession(t, nil)
 			ses.tenant = tenant
 
 			pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2582,7 +2582,7 @@ func Test_doCreateSubscription_NotAdmin(t *testing.T) {
 			UserID:        1,
 			DefaultRoleID: 1,
 		}
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2611,7 +2611,7 @@ func Test_doCreateSubscription_InvalidUri(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2643,7 +2643,7 @@ func Test_doCreateSubscription_TableLevelMissingDbName(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 		ses.SetDatabaseName("") // No current database
 
@@ -2694,7 +2694,7 @@ func Test_doCreateSubscription_TableLevelMissingTableName(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2744,7 +2744,7 @@ func Test_doCreateSubscription_NoDataKey(t *testing.T) {
 		defer ctrl.Finish()
 
 		tenant := GetBackgroundTenant()
-		ses := newPrivilegeSession(nil)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3134,7 +3134,7 @@ func Test_getSubscriptionMeta_ErrorPropagation(t *testing.T) {
 	mockTxn := mock_frontend.NewMockTxnOperator(ctrl)
 	mockBh := mock_frontend.NewMockBackgroundExec(ctrl)
 
-	ses := newPrivilegeSession(nil)
+	ses := newPrivilegeSession(t, nil)
 
 	// Override StorageEngine after newSes (which sets its own pu with nil engine)
 	pu := getPu(ses.GetService())
