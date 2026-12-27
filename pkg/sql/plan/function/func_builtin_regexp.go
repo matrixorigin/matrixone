@@ -1166,6 +1166,10 @@ func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, ma
 // classes), quotes, (?#...) comments, and (?x) free-spacing # line comments,
 // while bounding every append to bodyLimit.
 func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes int, clusters *regexpClusterPattern) (string, error) {
+	return rewriteRegexp2PatternWithCaptureOrder(pat, wideMultiline, bodyLimit, maxBytes, clusters, true)
+}
+
+func rewriteRegexp2PatternWithCaptureOrder(pat string, wideMultiline bool, bodyLimit, maxBytes int, clusters *regexpClusterPattern, sqlCaptureOrder bool) (string, error) {
 	var b strings.Builder
 	b.Grow(min(len(pat), bodyLimit))
 	type mode struct{ multiline, freeSpacing, explicitCapture bool }
@@ -1244,6 +1248,11 @@ func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes i
 					// slot for each ordinary capture after the first named
 					// one so both pattern and replacement references agree.
 					switch {
+					case !sqlCaptureOrder:
+					case strings.HasPrefix(pat[i:], "(?("):
+						// Conditional groups use regexp2 numbering. Leave the
+						// condition header and all capture slots as written.
+						return rewriteRegexp2PatternWithCaptureOrder(pat, wideMultiline, bodyLimit, maxBytes, clusters, false)
 					case strings.HasPrefix(pat[i:], "(?<="), strings.HasPrefix(pat[i:], "(?<!"):
 						// Neither lookbehind assertion introduces a capture.
 					case strings.HasPrefix(pat[i:], "(?<"), strings.HasPrefix(pat[i:], "(?'"),
@@ -1484,6 +1493,33 @@ func regexp2InlineOptions(pat string, start int, curM, curX bool) (next int, mul
 	return 0, curM, curX, false, false
 }
 
+// regexp2NamedGroupEnd recognizes simple named capture headers. Numeric
+// slots and balancing groups are left to the original regexp2 parser.
+func regexp2NamedGroupEnd(pat string, start int) int {
+	nameStart, close := start+3, byte('>')
+	switch {
+	case strings.HasPrefix(pat[start:], "(?<"):
+	case strings.HasPrefix(pat[start:], "(?P<"):
+		nameStart++
+	case strings.HasPrefix(pat[start:], "(?'"):
+		close = '\''
+	default:
+		return 0
+	}
+	if nameStart >= len(pat) || !isRegexpWordByte(pat[nameStart]) ||
+		(pat[nameStart] >= '0' && pat[nameStart] <= '9') {
+		return 0
+	}
+	i := nameStart + 1
+	for i < len(pat) && isRegexpWordByte(pat[i]) {
+		i++
+	}
+	if i < len(pat) && pat[i] == close {
+		return i + 1
+	}
+	return 0
+}
+
 func mayContainRegexpPossessive(pat string) bool {
 	for i := 1; i < len(pat); i++ {
 		if pat[i] == '+' && strings.IndexByte("+*?}", pat[i-1]) >= 0 {
@@ -1642,7 +1678,10 @@ func rewriteRegexp2Possessive(pat string, bodyLimit, maxBytes int) (string, bool
 				case strings.HasPrefix(pat[i:], "(?<=") || strings.HasPrefix(pat[i:], "(?<!"):
 					groupAtom, end = -1, i+4
 				default:
-					return pat, false, nil
+					end = regexp2NamedGroupEnd(pat, i)
+					if end == 0 {
+						return pat, false, nil
+					}
 				}
 			}
 			groups = append(groups, group{groupAtom, freeSpacing})

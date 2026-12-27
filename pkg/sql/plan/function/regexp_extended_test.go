@@ -143,3 +143,22 @@ func TestRegexpExtendedMixedCaptureOrder(t *testing.T) {
 	_, _, err := rs.compilePredicateMatcherWithLimit(pat, "i", len(pat)+4)
 	require.ErrorContains(t, err, "maximum supported size")
 }
+
+func TestRegexpExtendedConditionalCaptureCompatibility(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct {
+		pattern, subject string
+		want             bool
+	}{
+		{`(?=(?<cap>a))a(?(1)a|b)`, "aa", true},
+		{`(?=(?<cap>a))a(?(cap)a|b)`, "aa", true},
+		{`(?=(?<cap>a))a(b)?(?(1)X|Y)`, "aY", true},
+		{`(?=(?<cap>a))a(b)?(?(1)X|Y)`, "abX", true},
+		{`(?=.)^(?<cap>a)?(?(cap)b|c)$`, "c", true},
+		{`(?=.)^(?<cap>a)?(?(cap)b|c)$`, "ac", false},
+	} {
+		got, err := rs.matchPredicate(tc.pattern, tc.subject, false)
+		require.NoError(t, err, tc.pattern)
+		require.Equal(t, tc.want, got, tc.pattern)
+	}
+}
