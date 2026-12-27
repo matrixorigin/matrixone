@@ -80,6 +80,7 @@ func TestLateralGuardMySQL(t *testing.T) {
 		exec("insert into qbin values(1,'a')")
 		exec("create table rbin(k int primary key)")
 		exec("create table rbin2(k int primary key)")
+		exec("create table rbin3(k int primary key)")
 		exec("create table returning(k int primary key)")
 		exec("insert into returning values(1)")
 		exec("create function lateral(x int) returns int language sql as '$1'")
@@ -168,6 +169,7 @@ func TestLateralGuardMySQL(t *testing.T) {
 			{"on_returning_left_join_lateral", "select x.z from pret_n join qret on qret.k = returning left join lateral (select 7 as z) x on true", []string{"7"}},
 			{"insert_select_on_typecast_binary_returning_values", "insert into rbin select pbin.k from pbin join qbin on pbin.v::binary = qbin.v::binary returning 1, lateral(values(k))", []string{"1,1"}},
 			{"insert_select_on_typecast_binary_returning_left_values", "insert into rbin2 select pbin.k from pbin join qbin on pbin.v::binary = qbin.v::binary returning left('abc', 1), lateral(values(k))", []string{"a,1"}},
+			{"insert_select_case_expr_returning_values", "insert into rbin3 select case when pbin.k = 1 then pbin.k else 2 end from pbin join qbin on pbin.k = qbin.k returning 1, lateral(values(k))", []string{"1,1"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := query(t, tc.sql)
@@ -211,6 +213,27 @@ func TestLateralGuardMySQL(t *testing.T) {
 		t.Run("procedure_if_merge_insert_cols_returning_udf", func(t *testing.T) {
 			exec("create procedure r8_guard() 'begin if 0 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7)); end if; select 7; end'")
 			got, err := query(t, "call r8_guard()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
+		t.Run("procedure_elseif_data_branch_pick_merge_else_lateral", func(t *testing.T) {
+			exec("create procedure r9_guard() 'begin if 1 then select 7; elseif 0 then data branch pick merge into dst keys (1) else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end'")
+			got, err := query(t, "call r9_guard()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
+		t.Run("procedure_elseif_real_merge_else_lateral", func(t *testing.T) {
+			exec("create procedure r9_merge_else() 'begin if 1 then select 7; elseif 0 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end'")
+			got, err := query(t, "call r9_merge_else()")
+			require.NoError(t, err)
+			require.Equal(t, []string{"7"}, got)
+		})
+
+		t.Run("procedure_if_cte_merge_returning_udf", func(t *testing.T) {
+			exec("create procedure r9_cte() 'begin if 0 then with c as (merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7))) select 1; end if; select 7; end'")
+			got, err := query(t, "call r9_cte()")
 			require.NoError(t, err)
 			require.Equal(t, []string{"7"}, got)
 		})

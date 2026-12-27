@@ -1,10 +1,11 @@
 # LATERAL derived tables on 4.2
 
-Issues #25376 and #23099. Revision 9, 2026-12-27.
+Issues #25376 and #23099. Revision 10, 2026-12-27.
 Status: Approved by gemini_brain (Supervisor) on 2026-12-27 for 4.2-dev PR delivery.
 
 The revision addresses the independent reviews of 1f8f0296d2, 437cfdd464,
-ca4d1010df, c91d50b79d, 12ee42ae75, 98727e603c, 19881fb9b5 and 753d809541. The
+ca4d1010df, c91d50b79d, 12ee42ae75, 98727e603c, 19881fb9b5, 753d809541 and
+3f61a4ef34. The
 feature crosses the stored SQL and planner contracts. Keep the existing
 execution model and reject inputs whose evaluation cannot be preserved.
 No catalog, protocol or persistent identifier changes are needed.
@@ -203,6 +204,21 @@ left join lateral (
   even with `WHEN NOT MATCHED THEN INSERT (col) VALUES (...)`, while
   `SELECT (1) merge INTO @v` (already rewritten to `INTO_USER_VARIABLE`) and
   `INTO OUTFILE` never enable DML `RETURNING` mode.
+
+## Revision 10 decisions
+
+* Unify the lexer's LATERAL clause, statement-start, `CASE`-expression depth,
+  and DML `RETURNING` eligibility into a single per-parenthesis frame state
+  (`lateralFrameState` / `lateralStack`). Statement-start tracking ensures
+  `MERGE INTO` only arms `allowReturning` at genuine statement/post-CTE entries
+  (never mid-statement in `DATA BRANCH PICK merge INTO` or `LOAD DATA ... merge
+  INTO TABLE`); compound branch keywords (`ELSE`/`ELSEIF`/`WHEN`/`END`/`UNTIL`)
+  reset the current frame at `caseExprDepth == 0` even without a trailing
+  semicolon while preserving `CASE ... END` expressions and `MERGE ... WHEN
+  [NOT] MATCHED THEN`; and per-frame isolation lets CTE-nested DML statements
+  (`WITH c AS (MERGE/INSERT/REPLACE/DELETE/UPDATE ... RETURNING ...)`) arm
+  `RETURNING` cleanly inside their own parenthesis frame without leaking into
+  surrounding or nested `SELECT` queries.
 
 ## Cost and limits
 

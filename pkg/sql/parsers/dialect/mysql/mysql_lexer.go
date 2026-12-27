@@ -217,9 +217,8 @@ type Lexer struct {
 	cteBindings           []cteEffectBinding
 	calcFoundRowsCount    int
 	pendingSelectLockMod  selectLockModifier
-	lateralClause         lateralClauseState
-	lateralClauseStack    []lateralClauseState
-	lateralAllowReturning bool
+	lateralFrame          lateralFrameState
+	lateralStack          []lateralFrameState
 }
 
 type lateralClauseState uint8
@@ -231,6 +230,24 @@ const (
 	lateralClauseUpdateMod
 	lateralClauseFuncFrom
 )
+
+type lateralStmtState uint8
+
+const (
+	lateralStmtStart lateralStmtState = iota
+	lateralStmtBody
+	lateralStmtWith
+	lateralStmtMergePending
+	lateralStmtWhileCond
+)
+
+type lateralFrameState struct {
+	clause         lateralClauseState
+	stmtState      lateralStmtState
+	caseExprDepth  int
+	allowReturning bool
+	inMerge        bool
+}
 
 type selectLockModifier uint8
 
@@ -295,9 +312,8 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
 	l.pendingSelectLockMod = selectLockModNone
-	l.lateralClause = lateralClauseExpr
-	l.lateralClauseStack = l.lateralClauseStack[:0]
-	l.lateralAllowReturning = false
+	l.lateralFrame = lateralFrameState{}
+	l.lateralStack = l.lateralStack[:0]
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -450,17 +466,17 @@ func (l *Lexer) Lex(lval *yySymType) int {
 func (l *Lexer) lateralTablePos() bool {
 	switch l.lastToken {
 	case FROM:
-		return l.lateralClause != lateralClauseFuncFrom
+		return l.lateralFrame.clause != lateralClauseFuncFrom
 	case USING:
 		return true
 	case JOIN, STRAIGHT_JOIN, APPLY:
-		return l.lateralClause == lateralClauseTableRef && l.previousToken != FOR
+		return l.lateralFrame.clause == lateralClauseTableRef && l.previousToken != FOR
 	case UPDATE, LOW_PRIORITY, HIGH_PRIORITY, DELAYED, IGNORE:
-		return l.lateralClause == lateralClauseUpdateMod
+		return l.lateralFrame.clause == lateralClauseUpdateMod
 	case ',', '(':
-		return l.lateralClause == lateralClauseTableRef
+		return l.lateralFrame.clause == lateralClauseTableRef
 	case ID:
-		return l.previousToken == '{' && l.lateralClause == lateralClauseTableRef // { OJ table_reference }
+		return l.previousToken == '{' && l.lateralFrame.clause == lateralClauseTableRef // { OJ table_reference }
 	default:
 		return false
 	}
@@ -492,131 +508,227 @@ func (l *Lexer) nextTokenIs(want int) bool {
 	return next == want
 }
 
-// advanceLateralContext tracks table-reference clauses vs expression clauses
-// across nested parentheses so ',' and '(' admit LATERAL only inside a
-// table-reference clause, function FROM stays sticky within its paren level,
-// index-hint FOR ORDER/GROUP BY preserves FROM, non-reserved RETURNING resets
-// only for top-level DML clauses after a completed operand/table, VALUES(col)
-// preserves JoinOn, and UPDATE modifiers work.
+func (l *Lexer) resetLateralFrame(stmtState lateralStmtState) {
+	l.lateralFrame = lateralFrameState{
+		clause:    lateralClauseExpr,
+		stmtState: stmtState,
+	}
+}
+
+// advanceLateralContext maintains a per-parenthesis frame state tracking
+// table-reference vs expression clauses, statement boundaries (including
+// semicolon-free compound branches), SQL CASE expression nesting, and
+// RETURNING-capable DML eligibility so LATERAL and non-reserved RETURNING
+// stay accurate across nested subqueries, CTE DML statements, and compound blocks.
 func (l *Lexer) advanceLateralContext(typ int) {
+	f := &l.lateralFrame
 	switch typ {
 	case ';', 0:
-		l.lateralClause = lateralClauseExpr
-		l.lateralClauseStack = l.lateralClauseStack[:0]
-		l.lateralAllowReturning = false
+		l.resetLateralFrame(lateralStmtStart)
+		l.lateralStack = l.lateralStack[:0]
 		return
 	case '(':
-		next := lateralClauseExpr
+		nextClause := lateralClauseExpr
 		if l.lateralTablePos() {
-			next = lateralClauseTableRef
+			nextClause = lateralClauseTableRef
 		} else {
 			switch l.lastToken {
 			case SUBSTRING, SUBSTR, MID, TRIM, EXTRACT:
-				next = lateralClauseFuncFrom
+				nextClause = lateralClauseFuncFrom
 			}
 		}
-		outer := l.lateralClause
-		if outer == lateralClauseUpdateMod {
-			outer = lateralClauseTableRef
+		outer := *f
+		if outer.clause == lateralClauseUpdateMod {
+			outer.clause = lateralClauseTableRef
 		}
-		l.lateralClauseStack = append(l.lateralClauseStack, outer)
-		l.lateralClause = next
+		if outer.stmtState == lateralStmtStart || outer.stmtState == lateralStmtMergePending {
+			outer.stmtState = lateralStmtBody
+		}
+		l.lateralStack = append(l.lateralStack, outer)
+		*f = lateralFrameState{
+			clause:    nextClause,
+			stmtState: lateralStmtStart,
+		}
 		return
 	case ')':
-		if n := len(l.lateralClauseStack); n > 0 {
-			l.lateralClause = l.lateralClauseStack[n-1]
-			l.lateralClauseStack = l.lateralClauseStack[:n-1]
+		if n := len(l.lateralStack); n > 0 {
+			*f = l.lateralStack[n-1]
+			l.lateralStack = l.lateralStack[:n-1]
 		}
 		return
 	}
-	if l.lateralClause == lateralClauseFuncFrom {
+	if f.clause == lateralClauseFuncFrom {
 		return
 	}
-	if len(l.lateralClauseStack) == 0 {
-		switch typ {
-		case DELETE:
-			if l.lastToken != ON {
-				l.lateralAllowReturning = true
-			}
-		case UPDATE:
-			if l.lastToken != FOR && l.lastToken != KEY && l.lastToken != ON {
-				l.lateralAllowReturning = true
-			}
-		case INSERT:
-			if !l.nextTokenIs('(') {
-				l.lateralAllowReturning = true
-			}
-		case REPLACE:
-			if l.lastToken != OR && !l.nextTokenIs('(') {
-				l.lateralAllowReturning = true
-			}
-		case INTO:
-			if l.lastToken == MERGE && !l.nextTokenIs(OUTFILE) {
-				l.lateralAllowReturning = true
-			}
-		}
-	}
+
 	switch typ {
-	case FROM, USING:
-		l.lateralClause = lateralClauseTableRef
-	case JOIN, STRAIGHT_JOIN, APPLY:
-		if l.lateralClause != lateralClauseExpr {
-			l.lateralClause = lateralClauseTableRef
+	case SPBEGIN, ':':
+		if f.caseExprDepth == 0 {
+			l.resetLateralFrame(lateralStmtStart)
+			return
+		}
+	case LOOP:
+		if f.caseExprDepth == 0 && l.lastToken != END {
+			l.resetLateralFrame(lateralStmtStart)
+			return
+		}
+	case REPEAT:
+		if f.caseExprDepth == 0 && l.lastToken != END && !l.nextTokenIs('(') {
+			l.resetLateralFrame(lateralStmtStart)
+			return
+		}
+	case WHILE:
+		if f.caseExprDepth == 0 && l.lastToken != END {
+			l.resetLateralFrame(lateralStmtWhileCond)
+			return
+		}
+	case DO:
+		if f.caseExprDepth == 0 {
+			if f.stmtState == lateralStmtWhileCond {
+				l.resetLateralFrame(lateralStmtStart)
+				return
+			}
+			if f.stmtState == lateralStmtStart {
+				f.stmtState = lateralStmtBody
+			}
+		}
+	case ELSE:
+		if f.caseExprDepth == 0 {
+			l.resetLateralFrame(lateralStmtStart)
+			return
+		}
+	case ELSEIF, UNTIL, END:
+		if f.caseExprDepth > 0 {
+			if typ == END {
+				f.caseExprDepth--
+			}
+		} else {
+			l.resetLateralFrame(lateralStmtBody)
+			return
+		}
+	case CASE:
+		if l.lastToken != END {
+			if f.stmtState == lateralStmtStart {
+				f.stmtState = lateralStmtBody
+			} else {
+				f.caseExprDepth++
+			}
+		}
+	case WHEN:
+		if f.caseExprDepth == 0 && !f.inMerge {
+			l.resetLateralFrame(lateralStmtBody)
+			return
+		}
+	case THEN:
+		if f.caseExprDepth == 0 && !f.inMerge {
+			l.resetLateralFrame(lateralStmtStart)
+			return
+		}
+	case WITH:
+		if f.stmtState == lateralStmtStart {
+			f.stmtState = lateralStmtWith
+		}
+	case MERGE:
+		if f.stmtState == lateralStmtStart || (f.stmtState == lateralStmtWith && l.lastToken == ')') {
+			f.stmtState = lateralStmtMergePending
+		}
+	case INTO:
+		if f.stmtState == lateralStmtMergePending && l.lastToken == MERGE && !l.nextTokenIs(OUTFILE) {
+			f.allowReturning = true
+			f.inMerge = true
+			f.stmtState = lateralStmtBody
+		}
+	case DELETE:
+		if l.lastToken != ON {
+			f.allowReturning = true
+			f.stmtState = lateralStmtBody
 		}
 	case UPDATE:
 		if l.lastToken != FOR && l.lastToken != KEY && l.lastToken != ON {
-			l.lateralClause = lateralClauseUpdateMod
+			f.allowReturning = true
+			f.stmtState = lateralStmtBody
+		}
+	case INSERT:
+		if !l.nextTokenIs('(') {
+			f.allowReturning = true
+			f.stmtState = lateralStmtBody
+		}
+	case REPLACE:
+		if l.lastToken != OR && !l.nextTokenIs('(') {
+			f.allowReturning = true
+			f.stmtState = lateralStmtBody
+		}
+	default:
+		if f.stmtState == lateralStmtStart || f.stmtState == lateralStmtMergePending {
+			f.stmtState = lateralStmtBody
+		} else if f.stmtState == lateralStmtWith && l.lastToken == ')' && typ != ',' && typ != AS {
+			f.stmtState = lateralStmtBody
+		}
+	}
+
+	switch typ {
+	case FROM, USING:
+		f.clause = lateralClauseTableRef
+	case JOIN, STRAIGHT_JOIN, APPLY:
+		if f.clause != lateralClauseExpr {
+			f.clause = lateralClauseTableRef
+		}
+	case UPDATE:
+		if l.lastToken != FOR && l.lastToken != KEY && l.lastToken != ON {
+			f.clause = lateralClauseUpdateMod
 		} else if l.lastToken == KEY {
-			l.lateralClause = lateralClauseExpr
+			f.clause = lateralClauseExpr
 		}
 	case LOW_PRIORITY, HIGH_PRIORITY, DELAYED, IGNORE:
 	case ON:
-		if l.lateralClause != lateralClauseExpr {
-			l.lateralClause = lateralClauseJoinOn
+		if f.clause != lateralClauseExpr {
+			f.clause = lateralClauseJoinOn
 		}
 	case ',':
-		if l.lateralClause == lateralClauseJoinOn {
-			l.lateralClause = lateralClauseTableRef
+		if f.clause == lateralClauseJoinOn {
+			f.clause = lateralClauseTableRef
 		}
 	case ORDER, GROUP:
 		if l.lastToken != FOR {
-			l.lateralClause = lateralClauseExpr
+			f.clause = lateralClauseExpr
 		}
 	case VALUES:
-		if l.lateralClause == lateralClauseJoinOn && l.nextTokenIs('(') {
+		if f.clause == lateralClauseJoinOn && l.nextTokenIs('(') {
 			return
 		}
-		l.lateralClause = lateralClauseExpr
+		f.clause = lateralClauseExpr
 	case RETURNING:
 		l.advanceReturningContext()
 	case SELECT, WITH, WHERE, HAVING, LIMIT, SET, INTO, INTO_USER_VARIABLE,
 		WINDOW, UNION, INTERSECT, EXCEPT, MINUS:
-		l.lateralClause = lateralClauseExpr
+		f.clause = lateralClauseExpr
 	default:
-		if l.lateralClause == lateralClauseUpdateMod {
-			l.lateralClause = lateralClauseTableRef
+		if f.clause == lateralClauseUpdateMod {
+			f.clause = lateralClauseTableRef
 		}
 	}
 }
 
-// advanceReturningContext distinguishes a top-level DML RETURNING clause from
-// the non-reserved identifier `returning` used as a table name, alias, or ON operand.
+// advanceReturningContext distinguishes a DML RETURNING clause in the current
+// paren frame from the non-reserved identifier `returning` used as a table
+// name, alias, or ON operand.
 func (l *Lexer) advanceReturningContext() {
-	if l.lateralClause == lateralClauseUpdateMod {
-		l.lateralClause = lateralClauseTableRef
+	f := &l.lateralFrame
+	if f.clause == lateralClauseUpdateMod {
+		f.clause = lateralClauseTableRef
 		return
 	}
-	if len(l.lateralClauseStack) > 0 || !l.lateralAllowReturning {
+	if !f.allowReturning {
 		return
 	}
-	switch l.lateralClause {
+	switch f.clause {
 	case lateralClauseTableRef:
 		if !l.lateralTablePos() && l.lastToken != '.' && l.lastToken != AS && l.lastToken != '=' {
-			l.lateralClause = lateralClauseExpr
+			f.clause = lateralClauseExpr
 		}
 	case lateralClauseJoinOn:
 		if !l.joinOnExpectsOperand() {
-			l.lateralClause = lateralClauseExpr
+			f.clause = lateralClauseExpr
 		}
 	}
 }

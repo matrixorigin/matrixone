@@ -71,6 +71,7 @@ func TestLateralContextExpressions(t *testing.T) {
 		"select * from p order by 1, lateral((select 7))",
 		"select * from p group by 1, lateral((select 7))",
 		"select 1 into @a from p",
+		"do lateral((select 7))",
 		"select substring(returning from lateral((select 2))) from p",
 		"create view vl_sub_ret as select substring(returning from lateral((select 2))) as s from p",
 		"select trim(leading returning from lateral((select 'abc'))) from p",
@@ -90,6 +91,10 @@ func TestLateralContextExpressions(t *testing.T) {
 		"insert into r select p.k from p join q on p.v::binary = q.v::binary returning right('abc', 1), lateral(values(k))",
 		"insert into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"insert r(k) select p.k from p join q on p.k = q.k returning 1, lateral(values(k))",
+		"insert into r select case when p.k = 1 then 1 else 2 end from p join q on p.k = q.k returning 1, lateral(values(k))",
+		"insert into r select repeat('a', 3), p.do from p join q on p.do = q.k returning 1, lateral(values(k))",
+		"delete p from p join q on case returning when 1 then true else false end, lateral (select 7) x returning 1, lateral((select 7))",
+		"delete p from p join q on p.k = (select x.z from p {timestamp = 1 + returning}, lateral (select 7 as z) x) returning 1, lateral((select 7))",
 		"replace into r select p.k from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"update t set k = 1 from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 		"update t set k = 1 returning 1, lateral((select 7))",
@@ -98,6 +103,12 @@ func TestLateralContextExpressions(t *testing.T) {
 		"merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7))",
 		"with c as (select 1 as k) merge into t using s on t.k = s.k when matched then delete returning left('abc', 1), lateral((select 7))",
 		"with c as (select 1 as k) merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning left('abc', 1), lateral((select 7))",
+		"with c(a) as (select 1) merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7))",
+		"with c as (merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7))) select 1",
+		"with c as (insert into t select p.k from p join q on p.k = q.k returning 1, lateral((select 7))) select 1",
+		"with c as (replace into t select p.k from p join q on p.k = q.k returning 1, lateral((select 7))) select 1",
+		"with c as (delete p from p join q on p.k = q.k returning 1, lateral((select 7))) select 1",
+		"with c as (update t set k = 1 from p join q on p.k = q.k returning 1, lateral((select 7))) select 1",
 		"with c as (select x.z from p join q on case returning when 1 then true else false end, lateral (select 7 as z) x) delete p from p join q on p.k = q.k returning left('abc', 1), lateral((select 7))",
 	} {
 		t.Run(sql, func(t *testing.T) {
@@ -638,6 +649,168 @@ func TestLateralContextUpdateAndTables(t *testing.T) {
 				}
 			}
 			require.True(t, hasLat, "expected Lateral derived table after MERGE in compound block")
+		})
+
+		t.Run("semicolon_free_branch_resets_before_select_lateral", func(t *testing.T) {
+			checkElseLateral := func(t *testing.T, stmts []tree.Statement) int {
+				t.Helper()
+				count := 0
+				for _, st := range stmts {
+					sel, ok := st.(*tree.Select)
+					if !ok {
+						continue
+					}
+					sc, ok := sel.Select.(*tree.SelectClause)
+					if !ok || sc.From == nil {
+						continue
+					}
+					for _, tbl := range sc.From.Tables {
+						if tableExprHasLateral(tbl) {
+							count++
+							break
+						}
+					}
+				}
+				return count
+			}
+
+			for _, tc := range []struct {
+				name string
+				sql  string
+			}{
+				{
+					name: "data_branch_pick_merge_into_no_semi",
+					sql:  "begin if 1 then select 7; elseif 0 then data branch pick merge into dst keys (1) else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end",
+				},
+				{
+					name: "load_data_stageoption_merge_into_no_semi",
+					sql:  "begin if 1 then select 7; elseif 0 then load data url stageoption merge into table t else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end",
+				},
+				{
+					name: "data_branch_merge_db_merge_into_no_semi",
+					sql:  "begin if 1 then select 7; elseif 0 then data branch merge db.merge into dst else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end",
+				},
+				{
+					name: "real_merge_insert_cols_no_semi",
+					sql:  "begin if 1 then select 7; elseif 0 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end",
+				},
+				{
+					name: "real_delete_join_no_semi",
+					sql:  "begin if 1 then select 7; elseif 0 then delete p from p join q on p.k = q.k else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end",
+				},
+				{
+					name: "nested_if_end_if_no_semi_else",
+					sql:  "begin if 1 then if 0 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) end if else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end",
+				},
+				{
+					name: "repeat_merge_no_semi_else",
+					sql:  "begin if 1 then repeat merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) until 1 end repeat else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x; end if; end",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					stmt, err := ParseOne(t.Context(), tc.sql, 1)
+					require.NoError(t, err, tc.sql)
+					defer stmt.Free()
+					cs, ok := stmt.(*tree.CompoundStmt)
+					require.True(t, ok)
+					ifStmt, ok := cs.Stmts[0].(*tree.IfStmt)
+					require.True(t, ok)
+					require.Equal(t, 1, checkElseLateral(t, ifStmt.Else))
+				})
+			}
+
+			t.Run("case_stmt_delete_then_when_and_else_no_semi", func(t *testing.T) {
+				const sql = "begin case 1 when 1 then delete p from p join q on p.k = q.k when 2 then select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x end case; end"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				cs := stmt.(*tree.CompoundStmt)
+				caseStmt, ok := cs.Stmts[0].(*tree.CaseStmt)
+				require.True(t, ok)
+				require.Len(t, caseStmt.Whens, 2)
+				require.Equal(t, 1, checkElseLateral(t, caseStmt.Whens[1].Body))
+				require.Equal(t, 1, checkElseLateral(t, caseStmt.Else))
+			})
+
+			t.Run("case_stmt_merge_then_else_no_semi", func(t *testing.T) {
+				const sql = "begin case 1 when 1 then merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) else select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x end case; end"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				cs := stmt.(*tree.CompoundStmt)
+				caseStmt, ok := cs.Stmts[0].(*tree.CaseStmt)
+				require.True(t, ok)
+				require.Len(t, caseStmt.Whens, 1)
+				require.Equal(t, 1, checkElseLateral(t, caseStmt.Else))
+			})
+
+			t.Run("repeat_merge_no_semi_until_subquery_lateral", func(t *testing.T) {
+				const sql = "begin repeat merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) until (select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x) end repeat; end"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				cs := stmt.(*tree.CompoundStmt)
+				rep, ok := cs.Stmts[0].(*tree.RepeatStmt)
+				require.True(t, ok)
+				sub, ok := rep.Cond.(*tree.Subquery)
+				require.True(t, ok)
+				ps, ok := sub.Select.(*tree.ParenSelect)
+				require.True(t, ok)
+				sc := ps.Select.Select.(*tree.SelectClause)
+				hasLat := false
+				for _, tbl := range sc.From.Tables {
+					if tableExprHasLateral(tbl) {
+						hasLat = true
+						break
+					}
+				}
+				require.True(t, hasLat)
+			})
+		})
+
+		t.Run("cte_nested_dml_returning_and_outer_lateral", func(t *testing.T) {
+			t.Run("procedure_if_with_cte_merge_returning", func(t *testing.T) {
+				const sql = "begin if 0 then with c as (merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7))) select 1; end if; select 7; end"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				cs := stmt.(*tree.CompoundStmt)
+				ifStmt := cs.Stmts[0].(*tree.IfStmt)
+				sel := ifStmt.Body[0].(*tree.Select)
+				require.NotNil(t, sel.With)
+				require.Equal(t, 1, checkMergeReturningFunc(t, []tree.Statement{sel.With.CTEs[0].Stmt}))
+			})
+
+			t.Run("nested_cte_merge_returning_then_outer_lateral", func(t *testing.T) {
+				const sql = "with a as (with b as (merge into t using s on t.k = s.k when not matched then insert (k) values (s.k) returning 1, lateral((select 7))) select 1) select 1 from p {timestamp = 1 + returning}, lateral (select 7 as z) x"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				sel := stmt.(*tree.Select)
+				innerSel := sel.With.CTEs[0].Stmt.(*tree.Select)
+				require.Equal(t, 1, checkMergeReturningFunc(t, []tree.Statement{innerSel.With.CTEs[0].Stmt}))
+				sc := sel.Select.(*tree.SelectClause)
+				hasLat := false
+				for _, tbl := range sc.From.Tables {
+					if tableExprHasLateral(tbl) {
+						hasLat = true
+						break
+					}
+				}
+				require.True(t, hasLat)
+			})
+
+			t.Run("dml_on_subquery_lateral_and_returning_udf", func(t *testing.T) {
+				const sql = "delete p from p join q on p.k = (select x.z from p {timestamp = 1 + returning}, lateral (select 7 as z) x) returning 1, lateral((select 7))"
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err, sql)
+				defer stmt.Free()
+				del := stmt.(*tree.Delete)
+				require.Len(t, del.Returning, 2)
+				fn, ok := del.Returning[1].Expr.(*tree.FuncExpr)
+				require.True(t, ok)
+				require.Equal(t, "lateral", fn.FuncName.Compare())
+			})
 		})
 	})
 }
