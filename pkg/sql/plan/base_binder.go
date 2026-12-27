@@ -2833,6 +2833,17 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				if ctx == nil || ctx.isCorrelated {
 					return nil, moerr.NewNYI(b.GetContext(), "correlated row subquery comparison")
 				}
+				// Ordered comparisons expand each non-final component into
+				// both an ordering and an equality test. The right operands
+				// are projected columns, but the left expressions would run twice.
+				if op != "=" && op != "<>" {
+					items := left.GetList().List
+					for _, item := range items[:len(items)-1] {
+						if scalarResultMayChangeWhenRepeated(item) {
+							return nil, moerr.NewNotSupported(b.GetContext(), "volatile row comparison prefix")
+						}
+					}
+				}
 				return b.bindQuantifiedComparison(left, right, plan.SubqueryRef_SCALAR, op)
 			}
 		}

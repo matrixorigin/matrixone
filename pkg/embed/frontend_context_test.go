@@ -1722,6 +1722,28 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 			require.Equal(t, tc.want, got, tc.query)
 			require.NoError(t, prepared.Close())
 		}
+		_, err = conn.ExecContext(ctx, "create sequence seq_24500 start with 1")
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select nextval('seq_24500')").Scan(&id))
+		require.Equal(t, 1, id)
+		const volatilePrefix = "select (nextval('seq_24500'),2)<(select 2,3)"
+		err = conn.QueryRowContext(ctx, volatilePrefix).Scan(&id)
+		require.ErrorContains(t, err, "volatile row comparison prefix")
+		_, err = conn.PrepareContext(ctx, volatilePrefix)
+		require.ErrorContains(t, err, "volatile row comparison prefix")
+		require.NoError(t, conn.QueryRowContext(ctx, "select currval('seq_24500')").Scan(&id))
+		require.Equal(t, 1, id)
+		for _, q := range []string{
+			"select (1,nextval('seq_24500'))<(select 1,9)",
+			"select (nextval('seq_24500'),2)=(select 3,2)",
+			"select (1,2)<(select 1,3)",
+		} {
+			var match bool
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&match), q)
+			require.True(t, match, q)
+		}
+		require.NoError(t, conn.QueryRowContext(ctx, "select currval('seq_24500')").Scan(&id))
+		require.Equal(t, 3, id)
 		for q, code := range map[string]uint16{
 			"select (1,'a')=(select id from t limit 1)": 1241,
 			"select (1,'a')=(select id,v from t)":       1242,
