@@ -1379,6 +1379,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		clear(node.ProjectList[width:])
 		node.ProjectList = node.ProjectList[:width]
 
+		if !pruneOutput && int(nodeID) < len(builder.ctxByNode) {
+			if err := builder.ctxByNode[nodeID].bindSetGroupKeys(builder.GetContext(), node); err != nil {
+				return nil, err
+			}
+		}
+
 		// Only a surviving UNION can authorize local duplicate suppression.
 		// Its children now have their final probe orientation and projections.
 		if node.NodeType == plan.Node_UNION && slices.Contains(builder.distinctPageUnions, nodeID) && builder.canUseDistinctPageProbe() {
@@ -3908,6 +3914,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				},
 			}
 			builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
+		}
+		// Keep the resolved identity on intermediate set outputs too. A
+		// repeated UNION may also become a DISTINCT on this projection.
+		for _, idx := range unicodeOutputs {
+			ctx.rememberUnicodeCI(projectList[idx], true)
 		}
 		return projectList
 	}
@@ -9954,7 +9965,7 @@ func (builder *QueryBuilder) appendAggNode(
 				return
 			}
 		}
-		key, _, keyErr := PhysicalEqualityKey(builder.GetContext(), equality)
+		key, _, keyErr := ctx.groupEqualityKey(builder.GetContext(), equality)
 		if keyErr != nil {
 			err = keyErr
 			return

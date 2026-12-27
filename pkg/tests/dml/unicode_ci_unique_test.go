@@ -15,6 +15,7 @@
 package dml
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
@@ -65,6 +66,8 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 					checkEquality("mixed", "lower(u)", "lower(g) collate utf8mb4_bin", 2)
 					_, err := db.ExecContext(ctx, "select id from mixed where lower(u) collate utf8mb4_unicode_ci = lower(g) collate utf8mb4_general_ci")
 					require.ErrorContains(t, err, "Illegal mix of collations")
+
+					checkUnicodeCIGrouping(t, db)
 
 					// CTAS must preserve the original strings when materializing an unindexed column.
 					exec("create table copied as select n,customer from p")
@@ -167,4 +170,53 @@ func TestUnicodeCIUniquePredicates(t *testing.T) {
 			})
 		}
 	})
+}
+
+func checkUnicodeCIGrouping(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := t.Context()
+	// Unicode groups Maß with Mass, general_ci groups it with Mas.
+	// Losing either representative before IN changes which rows match.
+	for _, sub := range []string{
+		"select u from mixed",
+		"select u from mixed group by u",
+		"select lower(u) from mixed group by lower(u)",
+		"select distinct u from mixed",
+		"select u from mixed where id=1 union select u from mixed where id=2",
+		"select u from mixed union select u from mixed",
+	} {
+		require.Equal(t, []int{41, 42}, queryIntColumn(t, ctx, db, "select id from t where customer in ("+sub+") order by id"), sub)
+		require.Equal(t, []int{43}, queryIntColumn(t, ctx, db, "select id from t where customer not in ("+sub+")"), sub)
+	}
+	require.Equal(t, [][]string{{"Maß"}, {"Mas"}},
+		queryStringRows(t, ctx, db, "select u from mixed group by u order by min(id)"))
+	require.Equal(t, []int{2}, queryIntColumn(t, ctx, db, "select count(*) from mixed group by u collate utf8mb4_general_ci"))
+	require.Equal(t, []int{2}, queryIntColumn(t, ctx, db, "select count(distinct u) from mixed"))
+
+	// Merging equal Unicode values must work too. NULL remains a
+	// group but does not contribute to COUNT(DISTINCT).
+	execSQLDB(t, ctx, db, "insert into mixed values (3,'Mass','MAß'),(4,null,null)")
+	require.Equal(t, [][]string{{"1", "2"}, {"2", "1"}, {"4", "1"}},
+		queryStringRows(t, ctx, db, "select min(id),count(*) from mixed group by u order by min(id)"))
+	require.Equal(t, [][]string{{"1", "1"}, {"2", "2"}, {"4", "1"}},
+		queryStringRows(t, ctx, db, "select min(id),count(*) from mixed group by g order by min(id)"))
+	require.Equal(t, []int{1}, queryIntColumn(t, ctx, db, "select count(distinct u) from mixed where id<>2"))
+
+	// The same key governs set membership. A second output column
+	// must still distinguish rows with the same Unicode key.
+	for _, tc := range []struct {
+		body string
+		rows int
+	}{
+		{"select u from mixed where id=1 intersect select u from mixed where id=2", 0},
+		{"select u from mixed where id=1 except select u from mixed where id=2", 1},
+		{"select u from mixed where id=1 intersect select u from mixed where id=3", 1},
+		{"select u from mixed where id=1 union select u from mixed where id=3", 1},
+		{"select u from mixed where id=1 union all select u from mixed where id=3", 2},
+		{"select g from mixed where id=2 union select g from mixed where id=3", 1},
+		{"select id,u from mixed where id=1 union select id,u from mixed where id=3", 2},
+	} {
+		q := "select count(*) from (" + tc.body + ") as members"
+		require.Equal(t, []int{tc.rows}, queryIntColumn(t, ctx, db, q), q)
+	}
 }

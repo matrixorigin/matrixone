@@ -1072,9 +1072,13 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 // distinctGroupKeys supplies both DISTINCT aggregation and consumers of its
 // physical equality. Raw ENUM shadows refer to the same logical group.
 func (builder *QueryBuilder) distinctGroupKeys(project *plan.Node) ([]*Expr, []int32, error) {
+	var ctx *BindContext
+	if project.NodeId >= 0 && int(project.NodeId) < len(builder.ctxByNode) {
+		ctx = builder.ctxByNode[project.NodeId]
+	}
 	var physical []*plan.Expr
 	for i, expr := range project.ProjectList {
-		key, ok, err := PhysicalEqualityKey(builder.GetContext(), expr)
+		key, ok, err := ctx.groupEqualityKey(builder.GetContext(), expr)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1085,23 +1089,20 @@ func (builder *QueryBuilder) distinctGroupKeys(project *plan.Node) ([]*Expr, []i
 			physical[i] = key
 		}
 	}
-	if project.NodeId >= 0 && int(project.NodeId) < len(builder.ctxByNode) {
-		if ctx := builder.ctxByNode[project.NodeId]; ctx != nil &&
-			len(project.BindingTags) == 1 && project.BindingTags[0] == ctx.projectTag {
-			// Raw positions belong to the original projection, not to later
-			// result projections that may share its binding context.
-			for visible, raw := range ctx.mysqlSpecialRawProjectPositions {
-				if visible >= 0 && raw >= 0 && int(visible) < len(project.ProjectList) && int(raw) < len(project.ProjectList) {
-					// Membership compares the original SET values. Two distinct
-					// bitmaps can have the same display (the empty member).
-					if ctx.memberConsumer == quantifiedMember && isSetPlanType(&project.ProjectList[raw].Typ) {
-						continue
-					}
-					if physical == nil {
-						physical = slices.Clone(project.ProjectList)
-					}
-					physical[raw] = physical[visible]
+	if ctx != nil && len(project.BindingTags) == 1 && project.BindingTags[0] == ctx.projectTag {
+		// Raw positions belong to the original projection, not to later
+		// result projections that may share its binding context.
+		for visible, raw := range ctx.mysqlSpecialRawProjectPositions {
+			if visible >= 0 && raw >= 0 && int(visible) < len(project.ProjectList) && int(raw) < len(project.ProjectList) {
+				// Membership compares the original SET values. Two distinct
+				// bitmaps can have the same display (the empty member).
+				if ctx.memberConsumer == quantifiedMember && isSetPlanType(&project.ProjectList[raw].Typ) {
+					continue
 				}
+				if physical == nil {
+					physical = slices.Clone(project.ProjectList)
+				}
+				physical[raw] = physical[visible]
 			}
 		}
 	}
