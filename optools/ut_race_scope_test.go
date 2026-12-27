@@ -318,11 +318,10 @@ esac
 	}
 }
 
-func TestEmbedRaceJobsKeepFixtureGroupsAndCoverage(t *testing.T) {
+func TestPooledRaceJobsKeepFixtureGroupsAndCoverage(t *testing.T) {
 	t.Parallel()
 	script := `source ./run_ut.sh UT
 function logger() { :; }
-package=github.com/matrixorigin/matrixone/pkg/embed
 binary="$CASE_DIR/embed.test"
 touch "$binary" "$CASE_DIR/embed.norace.test"
 chmod +x "$binary" "$CASE_DIR/embed.norace.test"
@@ -332,7 +331,11 @@ classified=(TestSingle1 TestSingle2 TestDual TestA TestB TestC TestUnknown)
 function list_racy_test_roots() {
     printf 'embed\t%s\n' "${classified[@]}"
 }
-for mode in split missing invalid sparse whole; do
+for mode in split missing invalid sparse whole large small fallback; do
+    package=github.com/matrixorigin/matrixone/pkg/embed
+    case "$mode" in
+        large|small|fallback) package=github.com/matrixorigin/matrixone/pkg/tests/issues ;;
+    esac
     printf '%s\tTestSingle1\t5000\tsingle-cn\n%s\tTestSingle2\t5000\tsingle-cn\n%s\tTestDual\t10000\tdual-cn\n' "$package" "$package" "$package" > "$UT_RACE_COST_PROFILE"
     if [[ "$mode" != sparse ]]; then
         for name in TestA TestB TestC; do printf '%s\t%s\t10000\n' "$package" "$name" >> "$UT_RACE_COST_PROFILE"; done
@@ -347,11 +350,15 @@ for mode in split missing invalid sparse whole; do
     case "$mode" in
         missing) rm "$UT_RACE_COST_PROFILE" ;;
         invalid) printf '%s\tTestA\tbad\n' "$package" >> "$UT_RACE_COST_PROFILE" ;;
-        whole) race_patterns[0]='.*'; race_patterns[1]='^$' ;;
+        small) race_costs=(70000 70000) ;;
+        whole|fallback) race_patterns[0]='.*'; race_patterns[1]='^$' ;;
     esac
     split_pooled_jobs_by_race_need || exit 90
     expected=3
-    [[ "$mode" != split ]] || expected=7
+    case "$mode" in
+        split) expected=7 ;;
+        large) expected=4 ;;
+    esac
     [[ ${#race_patterns[@]} == "$expected" ]] || { echo "$mode $expected ${race_patterns[*]}"; exit 91; }
     for root in "${classified[@]}" TestOther; do
         hits=0
@@ -375,7 +382,7 @@ for mode in split missing invalid sparse whole; do
 done
 `
 	if out, err := scheduleHarness(t, script); err != nil {
-		t.Fatalf("embed race jobs: %v\n%s", err, out)
+		t.Fatalf("pooled race jobs: %v\n%s", err, out)
 	}
 }
 
