@@ -200,13 +200,11 @@ func CompareDecimal128(x Decimal128, y Decimal128) int {
 }
 
 func CompareDecimal64WithScale(x, y Decimal64, scale1, scale2 int32) int {
-	return compareWithScale(x, y, scale1, scale2, func(v Decimal64, d uint64) (Decimal64, uint64) {
-		return v / Decimal64(d), uint64(v) % d
-	})
+	return compareWithScale(x, y, scale1, scale2, DecimalScaleDiff.Compare64)
 }
 
 func CompareDecimal128WithScale(x, y Decimal128, scale1, scale2 int32) int {
-	return compareWithScale(x, y, scale1, scale2, div128ByUint64)
+	return compareWithScale(x, y, scale1, scale2, DecimalScaleDiff.Compare128)
 }
 
 func CompareDecimal256(x Decimal256, y Decimal256) int {
@@ -214,49 +212,85 @@ func CompareDecimal256(x Decimal256, y Decimal256) int {
 }
 
 func CompareDecimal256WithScale(x, y Decimal256, scale1, scale2 int32) int {
-	return compareWithScale(x, y, scale1, scale2, div256ByUint64)
+	return compareWithScale(x, y, scale1, scale2, DecimalScaleDiff.Compare256)
+}
+
+func compareWithScale[T interface {
+	Decimal
+	Compare(T) int
+}](x, y T, sx, sy int32, compare func(DecimalScaleDiff, T, T) int) int {
+	if sx == sy {
+		return x.Compare(y)
+	}
+	diff := NewDecimalScaleDiff(sx, sy)
+	if sx > sy {
+		return -compare(diff, y, x)
+	}
+	return compare(diff, x, y)
+}
+
+// DecimalScaleDiff precomputes the divisors for a pair of decimal scales.
+// Its comparison methods take the coarser operand first.
+type DecimalScaleDiff struct {
+	divisor uint64
+	words   int64
+}
+
+func NewDecimalScaleDiff(a, b int32) DecimalScaleDiff {
+	const digits = int64(len(Pow10) - 1)
+	delta := int64(max(a, b)) - int64(min(a, b))
+	// Leave the first 1..19 digits in divisor, including exact multiples of 19.
+	words := (delta - 1) / digits
+	return DecimalScaleDiff{divisor: Pow10[delta-words*digits], words: words}
+}
+
+func (diff DecimalScaleDiff) Compare64(coarse, fine Decimal64) int {
+	return compareFiner(coarse, fine, diff, func(v Decimal64, d uint64) (Decimal64, uint64) {
+		return v / Decimal64(d), uint64(v) % d
+	})
+}
+
+func (diff DecimalScaleDiff) Compare128(coarse, fine Decimal128) int {
+	return compareFiner(coarse, fine, diff, div128ByUint64)
+}
+
+func (diff DecimalScaleDiff) Compare256(coarse, fine Decimal256) int {
+	return compareFiner(coarse, fine, diff, div256ByUint64)
 }
 
 // Reduce the finer magnitude to the coarser scale. An exact quotient
 // decides the order except at a tie, where any discarded digit matters.
 // Multiplying the coarser coefficient instead could overflow on every row.
-func compareWithScale[T interface {
+func compareFiner[T interface {
 	Decimal
 	Sign() bool
 	Minus() T
 	Compare(T) int
-}](x, y T, sx, sy int32, divide func(T, uint64) (T, uint64)) int {
-	if sx == sy {
-		return x.Compare(y)
-	}
-	direction := 1
-	if sx > sy {
-		x, y, sx, sy = y, x, sy, sx
-		direction = -1
-	}
+}](x, y T, diff DecimalScaleDiff, divide func(T, uint64) (T, uint64)) int {
 	negative := y.Sign()
 	if negative {
 		y = y.Minus()
 	}
+	y, remainder := divide(y, diff.divisor)
 	var zero T
-	var remainder uint64
-	for delta := int64(sy) - int64(sx); delta > 0 && y != zero; {
-		step := min(delta, int64(len(Pow10)-1))
+	for range diff.words {
+		if y == zero {
+			break
+		}
 		var r uint64
-		y, r = divide(y, Pow10[step])
+		y, r = divide(y, Pow10[len(Pow10)-1])
 		remainder |= r
-		delta -= step
 	}
 	if negative {
 		y = y.Minus()
 	}
 	if remainder != 0 && x == y {
 		if negative {
-			return direction
+			return 1
 		}
-		return -direction
+		return -1
 	}
-	return direction * x.Compare(y)
+	return x.Compare(y)
 }
 
 func (x Decimal64) Lt(y Decimal64) bool {

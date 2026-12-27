@@ -168,6 +168,13 @@ func TestCompareRawDecimalScale(t *testing.T) {
 		}
 	}
 
+	// At whole 19-digit boundaries no partial word remains.
+	for scale := int32(19); scale <= 57; scale += 19 {
+		fine, err := ParseDecimal256("1", 65, scale)
+		require.NoError(t, err)
+		require.Zero(t, CompareDecimal256WithScale(Decimal256{B0_63: 1}, fine, 0, scale))
+	}
+
 	// values that overflow at the other scale
 	big := Decimal256{0, 0, 0, 1 << 62}
 	one := Decimal256{1, 0, 0, 0}

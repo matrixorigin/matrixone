@@ -1025,11 +1025,11 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 func compareDecimals(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, match func(int) bool) error {
 	switch parameters[0].GetType().Oid {
 	case types.T_decimal64:
-		return compareDecimalValues(parameters, result, proc, length, types.CompareDecimal64WithScale, match)
+		return compareDecimalValues(parameters, result, proc, length, types.DecimalScaleDiff.Compare64, match)
 	case types.T_decimal128:
-		return compareDecimalValues(parameters, result, proc, length, types.CompareDecimal128WithScale, match)
+		return compareDecimalValues(parameters, result, proc, length, types.DecimalScaleDiff.Compare128, match)
 	case types.T_decimal256:
-		return compareDecimalValues(parameters, result, proc, length, types.CompareDecimal256WithScale, match)
+		return compareDecimalValues(parameters, result, proc, length, types.DecimalScaleDiff.Compare256, match)
 	}
 	panic("unreachable decimal type")
 }
@@ -1043,14 +1043,18 @@ type comparableDecimal[T any] interface {
 }
 
 func compareDecimalValues[T comparableDecimal[T]](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
-	compare func(T, T, int32, int32) int, match func(int) bool) error {
+	compare func(types.DecimalScaleDiff, T, T) int, match func(int) bool) error {
 	left, right := parameters[0], parameters[1]
 	sx, sy := left.GetType().Scale, right.GetType().Scale
 	if sx == sy {
 		return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool { return match(x.Compare(y)) })
 	}
+	diff := types.NewDecimalScaleDiff(sx, sy)
 	if length == 0 || left.IsConstNull() || right.IsConstNull() || left.IsConst() == right.IsConst() {
-		return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool { return match(compare(x, y, sx, sy)) })
+		if sx > sy {
+			return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool { return match(-compare(diff, y, x)) })
+		}
+		return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool { return match(compare(diff, x, y)) })
 	}
 
 	// Project a constant once onto the column's scale. Rounding can only
@@ -1074,11 +1078,12 @@ func compareDecimalValues[T comparableDecimal[T]](parameters []*vector.Vector, r
 		return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(_, _ T) bool { return v })
 	}
 	below, above := match(-direction), match(direction)
-	equal := match(direction * compare(boundary, k, sc, sk))
-	return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool {
-		if direction < 0 {
-			x = y
-		}
+	tie := 0
+	if sc < sk {
+		tie = compare(diff, boundary, k)
+	}
+	equal := match(direction * tie)
+	return opBinaryFixedFixedToFixed([]*vector.Vector{column, constant}, result, proc, length, func(x, _ T) bool {
 		if x == boundary {
 			return equal
 		}
