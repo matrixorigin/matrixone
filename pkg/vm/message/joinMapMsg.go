@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
 var _ Message = new(JoinMapMsg)
@@ -326,8 +327,8 @@ type SpillBuildPayload struct {
 }
 
 // Close releases payload ownership that has not been transferred to a
-// SpillEngine. It is safe on a partially populated payload and clears every
-// handle so repeated cleanup is harmless.
+// SpillEngine. It is safe on a partially populated payload and retains only
+// files whose removal still needs to be retried.
 func (p *SpillBuildPayload) Close() error {
 	if p == nil {
 		return nil
@@ -335,22 +336,28 @@ func (p *SpillBuildPayload) Close() error {
 	p.KeyFilter.Free()
 	p.KeyFilter = nil
 	var firstErr error
+	pending := false
 	for i, file := range p.Files {
-		if file != nil {
-			if err := file.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		retry, err := file.CloseAndReportPending()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if retry {
+			pending = true
+		} else {
 			p.Files[i] = nil
 		}
 	}
-	p.Files = nil
+	if !pending {
+		p.Files = nil
+	}
 	p.BudgetRef = nil
 	return firstErr
 }
 
 // SpillFile binds one spill payload to the accounting ownership that made the
 // file admissible. Ownership is transferred by moving the SpillFile pointer;
-// Close is the only terminal operation and is idempotent.
+// Close retires the descriptor once and can retry a failed unlink.
 //
 // Queued partitions retain a local path and disk ownership but no descriptor.
 // Open acquires the descriptor only when the
@@ -358,16 +365,15 @@ func (p *SpillBuildPayload) Close() error {
 // message -> process import cycle while still keeping physical cleanup with the
 // move-only payload.
 type SpillFile struct {
-	mu          sync.Mutex
-	fd          *os.File
-	open        func(context.Context) (*os.File, error)
-	remove      func() error
-	rows        int64
-	bytes       uint64
-	release     func()
-	removeOnce  sync.Once
-	removeErr   error
-	releaseOnce sync.Once
+	mu       sync.Mutex
+	fd       *os.File
+	open     func(context.Context) (*os.File, error)
+	remove   func() error
+	rows     int64
+	bytes    uint64
+	release  func()
+	closeMu  sync.Mutex
+	closeErr error
 }
 
 // NewReopenableSpillFile creates a dormant spill payload. open must return the
@@ -486,32 +492,52 @@ func validateSpillFileDescriptor(fd *os.File, rows int64, bytes uint64) error {
 	return nil
 }
 
-func (f *SpillFile) Close() error {
-	if f == nil {
-		return nil
+// RemoveSpillFile retries a failed unlink once. Callers retain
+// the name and disk reservation on failure so a later teardown can retry.
+func RemoveSpillFile(remove func() error) error {
+	var err error
+	for range 2 {
+		err = remove()
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 	}
+	return err
+}
+
+func (f *SpillFile) Close() error {
+	_, err := f.CloseAndReportPending()
+	return err
+}
+
+// CloseAndReportPending closes the descriptor and attempts removal. The caller
+// must keep the file if removal remains pending; no read state survives Close.
+func (f *SpillFile) CloseAndReportPending() (bool, error) {
+	if f == nil {
+		return false, nil
+	}
+	f.closeMu.Lock()
+	defer f.closeMu.Unlock()
 	f.mu.Lock()
 	fd := f.fd
 	f.fd = nil
 	f.open = nil
 	f.mu.Unlock()
-	var err error
 	if fd != nil {
-		err = fd.Close()
+		f.closeErr = fd.Close()
 	}
-	f.removeOnce.Do(func() {
-		if f.remove != nil {
-			f.removeErr = f.remove()
-			f.remove = nil
+	if f.remove != nil {
+		if err := RemoveSpillFile(f.remove); err != nil {
+			logutil.Errorf("remove handed-off spill file: %v; retaining disk charge", err)
+			return true, errors.Join(f.closeErr, err)
 		}
-	})
-	f.releaseOnce.Do(func() {
-		if f.release != nil {
-			f.release()
-			f.release = nil
-		}
-	})
-	return errors.Join(err, f.removeErr)
+		f.remove = nil
+	}
+	if f.release != nil {
+		f.release()
+		f.release = nil
+	}
+	return false, f.closeErr
 }
 
 func NewJoinMap(sels GroupSels, ihm *hashmap.IntHashMap, shm *hashmap.StrHashMap, delRows *bitmap.Bitmap, batches []*batch.Batch, m *mpool.MPool) *JoinMap {
@@ -817,6 +843,11 @@ func (jm *JoinMap) IsDeleted(row uint64) bool {
 }
 
 func (jm *JoinMap) FreeMemory() {
+	jm.freeMemoryWithPending()
+}
+
+// Return only failed removals so a draining board need not retain the map.
+func (jm *JoinMap) freeMemoryWithPending() []*SpillFile {
 	defer jm.memoryReleaseOnce.Do(func() {
 		if jm.memoryRelease != nil {
 			jm.memoryRelease()
@@ -863,6 +894,7 @@ func (jm *JoinMap) FreeMemory() {
 	mpool.FreeSlice(jm.mpool, jm.batchRowEnds)
 	jm.batchRowEnds = nil
 	jm.valid = false
+	return payload.Files
 }
 
 // TryLend lets a caller that holds no reference read the published map's
@@ -935,10 +967,14 @@ func (t JoinMapMsg) NeedBlock() bool {
 }
 
 func (t JoinMapMsg) Destroy() {
-	jm := t.Result.JoinMap()
-	if jm != nil {
-		jm.FreeMemory()
+	t.destroyWithPending()
+}
+
+func (t JoinMapMsg) destroyWithPending() []*SpillFile {
+	if jm := t.Result.JoinMap(); jm != nil {
+		return jm.freeMemoryWithPending()
 	}
+	return nil
 }
 
 func (t JoinMapMsg) GetMsgTag() int32 {
@@ -1053,7 +1089,7 @@ func resolveJoinMapCancellation(ctx context.Context, err error, preserveDeadline
 
 // SendJoinMapResult publishes one terminal dependency value without waiting
 // for consumer acknowledgement. True means the MessageBoard accepted the
-// value's ownership (or was already closed and destroyed it); false leaves
+// value's ownership. A closed board rejects the message and leaves
 // ownership with the caller.
 func SendJoinMapResult(result JoinMapResult, tag int32, isShuffle bool, shuffleIdx int32, mb *MessageBoard) bool {
 	if !result.Finalized() || mb == nil || mb.rwMutex == nil {
@@ -1065,8 +1101,7 @@ func SendJoinMapResult(result JoinMapResult, tag int32, isShuffle bool, shuffleI
 		Tag:        tag,
 		Result:     result,
 	}
-	SendMessage(msg, mb)
-	return true
+	return trySendMessage(msg, mb)
 }
 
 // FinalizeJoinMapBuildError publishes a typed BuildError terminal value.

@@ -8,13 +8,16 @@ from decimal import Decimal
 
 import pytest
 import pytest_asyncio
+import test_adversarial
 from sqlalchemy.ext.asyncio import create_async_engine
-from test_adversarial import hard_client, trial  # noqa: F401
 
 from matrixone import AsyncClient
 from matrixone.exceptions import QueryError
 
 pa = pytest.importorskip('pyarrow', minversion='18.0.0')
+
+hard_client = test_adversarial.hard_client
+trial = test_adversarial.trial
 
 
 @pytest_asyncio.fixture
@@ -50,6 +53,25 @@ async def test_async_stream_exact_types_empty_result_and_early_close(trial, asyn
     assert (await async_client.execute_driver('SELECT %s', ("literal ? :name 100% O'Reilly",))).scalar() == (
         "literal ? :name 100% O'Reilly"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'dtype', [pa.float64(), pa.opaque(pa.float64(), 'amount', 'mo'), pa.dictionary(pa.int16(), pa.float64())]
+)
+async def test_inexact_decimal_closes_async_stream_after_exact_batch(async_client, dtype):
+    sql = (
+        "SELECT CAST(v AS DECIMAL(30,11)) AS amount FROM "
+        "(SELECT 1 AS id, '0.125' AS v UNION ALL SELECT 2, '0.1') AS t ORDER BY id"
+    )
+    schema = pa.schema([('amount', dtype)])
+    async with async_client.analytics.query(sql, schema=schema, batch_size=1) as stream:
+        assert (await stream.__anext__()).column(0).to_pylist() == [0.125]
+        with pytest.raises(ValueError, match='result column amount'):
+            await stream.__anext__()
+        assert async_client._engine.pool.checkedout() == 0
+    async with async_client.analytics.query(sql) as stream:
+        assert (await stream.to_arrow())['amount'].to_pylist() == [Decimal('0.125'), Decimal('0.1')]
 
 
 @pytest.mark.asyncio
@@ -98,6 +120,47 @@ async def test_pool_wait_cancellation_preserves_borrowed_owner(async_client):
         await held.close()
     async with async_client.analytics.query('SELECT 42 AS n') as stream:
         assert (await stream.to_arrow())['n'].to_pylist() == [42]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_checked_upload_dataframe_validates_values_before_append(trial, async_client, asynchronous):
+    pd = pytest.importorskip('pandas')
+    table = trial.table()
+    schema = pa.schema([('amount', pa.decimal128(8, 2)), ('ts', pa.timestamp('ns'))])
+    exact = pd.Timestamp('2026-01-02 11:23:02.123456')
+
+    async def upload(amounts, times, create=False):
+        data = pd.DataFrame({'amount': amounts, 'ts': times}, dtype=object)
+        manager = async_client.analytics if asynchronous else trial.analytics
+        result = manager.upload_dataframe(table, data, trial.directory, schema=schema, batch_size=1, create=create)
+        return await result if asynchronous else result
+
+    assert await upload([1, None, 999999], [exact, None, exact], create=True) == 3
+    for amount, ts in [(1000000, exact), (2, exact + pd.Timedelta(1, unit='ns'))]:
+        with pytest.raises(ValueError) as caught:
+            await upload([2, amount], [exact, ts])
+        assert caught.value.phase == 'staging' and caught.value.committed is False
+        assert not list(trial.directory.glob('mo_py_arrow_*'))
+    rows = trial.query('SELECT * FROM ' + table + ' ORDER BY amount IS NULL, amount')
+    assert rows.to_pydict() == {
+        'amount': [Decimal('1.00'), Decimal('999999.00'), None],
+        'ts': [exact, exact, None],
+    }
+
+
+@pytest.mark.asyncio
+async def test_checked_upload_rejects_inexact_batch_before_create(trial, async_client):
+    table = trial.table()
+    schema = pa.schema([('amount', pa.float32())])
+    data = pa.record_batch({'amount': [Decimal('1'), Decimal('16777217')]})
+    with pytest.raises(ValueError, match='input column amount') as caught:
+        await async_client.analytics.upload_arrow(table, data, trial.directory, schema=schema, batch_size=1)
+    assert caught.value.phase == 'staging' and caught.value.committed is False
+    assert not trial.exists(table)
+    assert not list(trial.directory.glob('mo_py_arrow_*'))
+    assert await async_client.analytics.upload_arrow(table, data.slice(0, 1), trial.directory, schema=schema) == 1
+    assert trial.rows(table)['amount'].to_pylist() == [1.0]
 
 
 @pytest.mark.asyncio
@@ -189,8 +252,8 @@ async def test_upload_probe_pool_wait_cancellation_preserves_stream_owner(trial,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fault', ['read', 'load', 'commit'])
 async def test_async_deadline_network_stall_preserves_outcome_and_pool_reuse(trial, fault):
-    from sqlalchemy import event
     from mysql_fault_proxy import FaultProxy
+    from sqlalchemy import event
 
     port = trial.client._engine.url.port
     table = trial.table()
@@ -247,9 +310,6 @@ async def test_async_deadline_network_stall_preserves_outcome_and_pool_reuse(tri
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', ['arrow', 'file'])
 async def test_async_cross_cn_upload_and_file_relation_visibility(trial, source):
-    import os
-    from decimal import Decimal
-
     port = os.environ.get('MO_SECOND_CN_PORT')
     if not port:
         pytest.skip('second CN required for the cross-CN qualification')
