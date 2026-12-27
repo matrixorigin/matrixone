@@ -554,6 +554,7 @@ const (
 	derivedMember                         // the output becomes a table in another query block
 	scalarMember
 	quantifiedMember
+	unionAllMember // a branch that can receive an outer filter
 )
 
 type BindContext struct {
@@ -788,15 +789,24 @@ type divisionContext struct {
 
 type divisionDisplay struct {
 	typ Type
-	// Only IF and CASE expose the selected arm's own scale to a string
-	// consumer. Keep their bound operands before common-type coercion.
-	arms []*Expr
+	// Preserve operands before coercion for scale-sensitive consumers.
+	// Only IF and CASE also render each arm at its own display scale.
+	inputs     []*Expr
+	renderArms bool
+	selectedScale
 }
 
-// A derived binding shares the projection's sparse type map. Slot numbers
-// are stable even when flattening rewrites a subquery into a column.
+// Retain a scale expression only while different rows can need different
+// precision. Once every branch reaches the vector scale, discard it.
+type selectedScale struct {
+	digits  *Expr
+	minimum int32
+}
+
+// Keep display and working precision together across query blocks.
+// Positions survive flattening, unlike the original expression pointers.
 type projectedQuotients struct {
-	display    map[int32]Type
+	columns    map[int32]divisionDisplay
 	filterOnly bool
 }
 
@@ -823,6 +833,7 @@ type boundColumn struct {
 
 type DefaultBinder struct {
 	baseBinder
+	defaultTable     *plan.TableDef // target of DEFAULT(column) in VALUES
 	typ              Type
 	cols             []string
 	storedEnumDomain *storedEnumDomain
@@ -862,6 +873,7 @@ type TableBinder struct {
 
 type WhereBinder struct {
 	baseBinder
+	condition tree.Expr
 }
 
 type GroupBinder struct {

@@ -349,7 +349,7 @@ func rewriteUpdateQueryLastNode(builder *QueryBuilder, planCtxs []*dmlPlanCtx, l
 				pos := idx + offset
 				posExpr := lastNode.ProjectList[pos]
 				if isDefaultValExpr(posExpr) { // set col = default
-					lastNode.ProjectList[pos], err = getDefaultExpr(builder.GetContext(), col)
+					lastNode.ProjectList[pos], err = updateDefault(builder.GetContext(), col, isIgnore)
 					if err != nil {
 						return err
 					}
