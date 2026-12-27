@@ -5226,3 +5226,356 @@ func TestUpdatableViewR11eOrderValuesAndODKURowAliasBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdatableViewR11fODKUUnicodeCIAndMultiRowAllDefaultValues(t *testing.T) {
+	baseCtx := NewMockCompilerContext(true)
+	ctx := &crossDBMockContext{
+		MockCompilerContext: baseCtx,
+		byDBTables:          make(map[string]*plan.TableDef),
+		byDBObjects:         make(map[string]*plan.ObjectRef),
+	}
+	db := ctx.DefaultDatabase()
+
+	intCol := func(name string, pk, nullable, autoIncr bool, def *plan.Default) *plan.ColDef {
+		if def == nil {
+			def = &plan.Default{NullAbility: nullable}
+		}
+		return &plan.ColDef{
+			Name:       name,
+			OriginName: name,
+			Typ:        plan.Type{Id: int32(types.T_int32), Width: 32, NotNullable: !nullable, AutoIncr: autoIncr},
+			Primary:    pk,
+			Default:    def,
+		}
+	}
+	def42 := &plan.Default{
+		NullAbility:  true,
+		Expr:         makePlan2Int32ConstExprWithType(42),
+		OriginString: "42",
+	}
+	def99 := &plan.Default{
+		NullAbility:  true,
+		Expr:         makePlan2Int32ConstExprWithType(99),
+		OriginString: "99",
+	}
+	rowIDCol := &plan.ColDef{
+		Name:   catalog.Row_ID,
+		Typ:    plan.Type{Id: int32(types.T_Rowid), Width: 24, NotNullable: true},
+		Hidden: true,
+	}
+	registerObj := func(name string, tblID uint64, td *plan.TableDef) {
+		td.DbName = db
+		ref := &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(tblID)}
+		ctx.byDBTables[strings.ToLower(db)+"."+strings.ToLower(name)] = td
+		ctx.byDBObjects[strings.ToLower(db)+"."+strings.ToLower(name)] = ref
+		baseCtx.tables[name] = td
+		baseCtx.objects[name] = ref
+	}
+	registerTable := func(name string, tblID uint64, createSQL string, cols []*plan.ColDef) {
+		n2i := make(map[string]int32, len(cols))
+		for i, c := range cols {
+			c.ColId = uint64(i)
+			n2i[c.Name] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         tblID,
+			Name:          name,
+			DbName:        db,
+			TableType:     catalog.SystemOrdinaryRel,
+			Createsql:     createSQL,
+			Cols:          cols,
+			Name2ColIndex: n2i,
+			Pkey:          &plan.PrimaryKeyDef{Names: []string{cols[0].Name}, PkeyColName: cols[0].Name},
+		}
+		registerObj(name, tblID, td)
+	}
+	registerView := func(name, ddl string, tblID uint64, colDefs []*plan.ColDef, starCols []string) {
+		vdMap := map[string]any{"Stmt": ddl, "DefaultDatabase": db}
+		if starCols != nil {
+			vdMap["star_source_cols"] = starCols
+		}
+		viewJSON, err := json.Marshal(vdMap)
+		require.NoError(t, err)
+		n2i := make(map[string]int32, len(colDefs))
+		for i, c := range colDefs {
+			c.ColId = uint64(i)
+			n2i[c.Name] = int32(i)
+		}
+		td := &plan.TableDef{
+			TblId:         tblID,
+			Name:          name,
+			DbName:        db,
+			TableType:     catalog.SystemViewRel,
+			ViewSql:       &plan.ViewDef{View: string(viewJSON)},
+			Cols:          colDefs,
+			Name2ColIndex: n2i,
+		}
+		registerObj(name, tblID, td)
+	}
+
+	t.Run("E1_ODKU_unicode_ci_and_explicit_collate_provenance", func(t *testing.T) {
+		uciCol := func(name string, pk bool) *plan.ColDef {
+			return &plan.ColDef{
+				Name:       name,
+				OriginName: name,
+				Primary:    pk,
+				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 20, NotNullable: pk, EnumEncoding: types.EnumCollationGeneralCI},
+				Default:    &plan.Default{NullAbility: !pk},
+			}
+		}
+		registerTable(
+			"r11f_u",
+			999001,
+			"create table r11f_u (id int primary key, s varchar(20) collate utf8mb4_unicode_ci, hit int)",
+			[]*plan.ColDef{
+				intCol("id", true, false, false, nil),
+				uciCol("s", false),
+				intCol("hit", false, true, false, nil),
+				rowIDCol,
+			},
+		)
+		registerView(
+			"r11f_vu",
+			"create view r11f_vu (k, txt, h) as select id, s, hit from r11f_u where s = 'ss' with check option",
+			999101,
+			[]*plan.ColDef{
+				intCol("k", false, true, false, nil),
+				uciCol("txt", false),
+				intCol("h", false, true, false, nil),
+			},
+			nil,
+		)
+		registerView(
+			"r11f_vu_base",
+			"create view r11f_vu_base (k, txt, h) as select id, s, hit from r11f_u where s = 'ss'",
+			999102,
+			[]*plan.ColDef{
+				intCol("k", false, true, false, nil),
+				uciCol("txt", false),
+				intCol("h", false, true, false, nil),
+			},
+			nil,
+		)
+		registerView(
+			"r11f_vu_loc",
+			"create view r11f_vu_loc as select * from r11f_vu_base where h >= 0 with local check option",
+			999103,
+			[]*plan.ColDef{
+				intCol("k", false, true, false, nil),
+				uciCol("txt", false),
+				intCol("h", false, true, false, nil),
+			},
+			[]string{"k", "txt", "h"},
+		)
+		registerView(
+			"r11f_vu_casc",
+			"create view r11f_vu_casc as select * from r11f_vu_base where h >= 0 with cascaded check option",
+			999104,
+			[]*plan.ColDef{
+				intCol("k", false, true, false, nil),
+				uciCol("txt", false),
+				intCol("h", false, true, false, nil),
+			},
+			[]string{"k", "txt", "h"},
+		)
+		// Legacy raw primary key text column must retain legacy raw-key policy (no unicode_ci rewrite).
+		registerTable(
+			"r11f_raw_pk",
+			999002,
+			"create table r11f_raw_pk (k varchar(20) collate utf8mb4_unicode_ci primary key, hit int)",
+			[]*plan.ColDef{
+				uciCol("k", true),
+				intCol("hit", false, true, false, nil),
+				rowIDCol,
+			},
+		)
+
+		inspectODKUUpdateExprs := func(q *plan.Query) (hasUnicode, hasGeneral, hasRaw224 bool) {
+			var walk func(e *plan.Expr)
+			walk = func(e *plan.Expr) {
+				if e == nil {
+					return
+				}
+				if e.Typ.EnumEncoding == unicodeCILiteralCollation {
+					hasRaw224 = true
+				}
+				if f := e.GetF(); f != nil {
+					if f.Func != nil {
+						switch f.Func.ObjName {
+						case "_unicode_ci_key", "_unicode_ci_compare":
+							hasUnicode = true
+						case "_enum_general_ci_key":
+							hasGeneral = true
+						}
+					}
+					for _, arg := range f.Args {
+						walk(arg)
+					}
+				}
+				if l := e.GetList(); l != nil {
+					for _, item := range l.List {
+						walk(item)
+					}
+				}
+			}
+			for _, n := range q.GetNodes() {
+				if n == nil {
+					continue
+				}
+				if actions := n.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+					for _, e := range actions.UpdateExprs {
+						walk(e)
+					}
+				}
+			}
+			return
+		}
+
+		unicodeODKUCases := []string{
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(n.z = 'ss', 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) on duplicate key update h = if(values(txt) = 'ss', 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ss', 7) on duplicate key update h = if(r11f_vu.txt = 'ss', 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as r11f_u(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z in ('ss', 'zz'), 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z between 'sr' and 'st', 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z > 'sr' and z < 'st', 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_unicode_ci, 1, 0)",
+			"insert into r11f_vu_loc (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)",
+			"insert into r11f_vu_casc (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)",
+		}
+		for _, sql := range unicodeODKUCases {
+			p, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+			hasUnicode, _, hasRaw224 := inspectODKUUpdateExprs(p.GetQuery())
+			require.True(t, hasUnicode, "ODKU RHS update expression must use unicode_ci comparison in %s", sql)
+			require.False(t, hasRaw224, "ODKU RHS must never leak logical ID 224 into physical column EnumEncoding in %s", sql)
+		}
+
+		// Explicit general_ci override on a unicode_ci column must win over column's implicit unicode_ci.
+		pGen, err := buildMockPlanForSQL(t, ctx, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z collate utf8mb4_general_ci = 'ss', 1, 0)", false)
+		require.NoError(t, err)
+		hasUnicode, hasGeneral, hasRaw224 := inspectODKUUpdateExprs(pGen.GetQuery())
+		require.False(t, hasUnicode, "explicit general_ci override must not use unicode_ci")
+		require.True(t, hasGeneral, "explicit general_ci override must use general_ci")
+		require.False(t, hasRaw224)
+
+		// Explicit mismatched COLLATE across incoming alias, qualified alias, old column, and VALUES() must fail with 1267.
+		conflictCases := []string{
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_general_ci, 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(n.z collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_bin, 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) on duplicate key update h = if(r11f_vu.txt collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_general_ci, 1, 0)",
+			"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) on duplicate key update h = if(values(txt) collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_general_ci, 1, 0)",
+		}
+		for _, sql := range conflictCases {
+			_, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.Error(t, err, "expected illegal mix of collations (1267) in %s", sql)
+			require.Contains(t, strings.ToLower(err.Error()), "illegal mix of collations", sql)
+		}
+
+		// Legacy raw primary key column must retain raw-key policy (no unicode_ci rewrite in ODKU RHS).
+		pRaw, err := buildMockPlanForSQL(t, ctx, "insert into r11f_raw_pk (k, hit) values ('ss', 1) as n(a, b) on duplicate key update hit = if(a = 'ss', 1, 0)", false)
+		require.NoError(t, err)
+		hasUnicode, _, hasRaw224 = inspectODKUUpdateExprs(pRaw.GetQuery())
+		require.False(t, hasUnicode, "legacy raw text primary key must retain legacy raw-key policy in ODKU")
+		require.False(t, hasRaw224)
+	})
+
+	t.Run("E2_multirow_all_default_values_and_negative_controls", func(t *testing.T) {
+		registerTable(
+			"r11f_d",
+			999003,
+			"create table r11f_d (id int auto_increment primary key, x int default 42)",
+			[]*plan.ColDef{
+				intCol("id", true, false, true, nil),
+				intCol("x", false, true, false, def42),
+				rowIDCol,
+			},
+		)
+		registerView(
+			"r11f_vd",
+			"create view r11f_vd (cid, cx) as select * from r11f_d",
+			999105,
+			[]*plan.ColDef{
+				intCol("cid", false, true, false, nil),
+				intCol("cx", false, true, false, nil),
+			},
+			[]string{"id", "x"},
+		)
+		registerTable(
+			"r11f_dh",
+			999004,
+			"create table r11f_dh (id int auto_increment primary key, x int default 42, extra int default 99)",
+			[]*plan.ColDef{
+				intCol("id", true, false, true, nil),
+				intCol("x", false, true, false, def42),
+				intCol("extra", false, true, false, def99),
+				rowIDCol,
+			},
+		)
+		registerView(
+			"r11f_vdh",
+			"create view r11f_vdh (cid, cx) as select id, x from r11f_dh",
+			999106,
+			[]*plan.ColDef{
+				intCol("cid", false, true, false, nil),
+				intCol("cx", false, true, false, nil),
+			},
+			nil,
+		)
+		genCol := intCol("g", false, true, false, nil)
+		genCol.GeneratedCol = &plan.GeneratedCol{
+			Expr:     makePlan2Int32ConstExprWithType(43),
+			IsStored: true,
+		}
+		registerTable(
+			"r11f_dg",
+			999005,
+			"create table r11f_dg (id int auto_increment primary key, x int default 42, g int as (x + 1) stored)",
+			[]*plan.ColDef{
+				intCol("id", true, false, true, nil),
+				intCol("x", false, true, false, def42),
+				genCol,
+				rowIDCol,
+			},
+		)
+		registerView(
+			"r11f_vdg",
+			"create view r11f_vdg (cid, cx, cg) as select id, x, g from r11f_dg",
+			999107,
+			[]*plan.ColDef{
+				intCol("cid", false, true, false, nil),
+				intCol("cx", false, true, false, nil),
+				intCol("cg", false, true, false, nil),
+			},
+			nil,
+		)
+
+		okCases := []string{
+			"insert into r11f_vd values (), ()",
+			"replace into r11f_vd values (), ()",
+			"insert into r11f_vd values (), () as n(k, z) on duplicate key update cx = z",
+			"insert into r11f_vdh values (), ()",
+			"insert into r11f_vdh values (), () as n(k, z) on duplicate key update cx = z",
+			"insert into r11f_vdg values (), ()",
+			"insert into r11f_vdg values (), () as n(k, z, w) on duplicate key update cx = w",
+		}
+		for _, sql := range okCases {
+			_, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.NoError(t, err, sql)
+		}
+
+		badCases := []string{
+			"insert into r11f_vd values (), (1, 2)",
+			"insert into r11f_vd values (1, 2), ()",
+			"insert into r11f_vd (cid) values ()",
+			"insert into r11f_vd (cid) values (), ()",
+			"insert into r11f_vd values (), () as n(k) on duplicate key update cx = k",
+			"insert into r11f_vdh values (), () as n on duplicate key update cx = n.extra",
+		}
+		for _, sql := range badCases {
+			_, err := buildMockPlanForSQL(t, ctx, sql, false)
+			require.Error(t, err, "must reject invalid empty-tuple shape: %s", sql)
+		}
+	})
+}

@@ -3099,7 +3099,15 @@ func isAllDefaultInsertValues(rows *tree.Select, cols tree.IdentifierList) bool 
 		return false
 	}
 	vc, ok := rows.Select.(*tree.ValuesClause)
-	return ok && len(vc.Rows) == 1 && len(vc.Rows[0]) == 0
+	if !ok || vc == nil || len(vc.Rows) == 0 {
+		return false
+	}
+	for _, row := range vc.Rows {
+		if len(row) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func remapViewInsertColumns(

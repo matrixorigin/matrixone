@@ -26,10 +26,16 @@ import (
 
 // use for on duplicate key update clause:  eg: insert into t1 values(1,1),(2,2) on duplicate key update a = a + abs(b), b = values(b)-2
 func NewOndupUpdateBinder(sysCtx context.Context, builder *QueryBuilder, ctx *BindContext, scanTag, selectTag int32, tableDef *plan.TableDef) *OndupUpdateBinder {
+	boundDef := tableDef
+	var unicodeCI []bool
+	if tableDef != nil {
+		boundDef, unicodeCI = bindTableTextColumns(sysCtx, tableDef)
+	}
 	b := &OndupUpdateBinder{
 		scanTag:   scanTag,
 		selectTag: selectTag,
-		tableDef:  tableDef,
+		tableDef:  boundDef,
+		unicodeCI: unicodeCI,
 	}
 	b.sysCtx = sysCtx
 	b.builder = builder
@@ -37,6 +43,71 @@ func NewOndupUpdateBinder(sysCtx context.Context, builder *QueryBuilder, ctx *Bi
 	b.impl = b
 
 	return b
+}
+
+// registerTagBindings attaches logical column text-collation metadata to both
+// scanTag (old row) and selectTag (incoming row) while ODKU RHS expressions are
+// bound so cloned ColRefs (such as BETWEEN/IN operands) preserve utf8mb4_unicode_ci
+// provenance without ever writing logical ID 224 into physical column types.
+func (b *OndupUpdateBinder) registerTagBindings() func() {
+	if b.ctx == nil || b.tableDef == nil || len(b.unicodeCI) == 0 {
+		return func() {}
+	}
+	if b.ctx.bindingByTag == nil {
+		b.ctx.bindingByTag = make(map[int32]*Binding, 2)
+	}
+	cols := make([]string, len(b.tableDef.Cols))
+	colIsHidden := make([]bool, len(b.tableDef.Cols))
+	colTypes := make([]*plan.Type, len(b.tableDef.Cols))
+	defaults := make([]*plan.Default, len(b.tableDef.Cols))
+	for i, col := range b.tableDef.Cols {
+		cols[i] = sqlcompat.ToLower(col.Name)
+		colIsHidden[i] = col.Hidden
+		t := col.Typ
+		colTypes[i] = &t
+		defaults[i] = col.Default
+	}
+	makeTagBinding := func(tag int32) *Binding {
+		bd := NewBinding(tag, -1, b.tableDef.DbName, b.tableDef.Name, b.tableDef.TblId, cols, colIsHidden, colTypes, false, defaults)
+		bd.colSourceTable = b.tableDef
+		bd.unicodeCI = b.unicodeCI
+		return bd
+	}
+	prevScan, prevSelect := b.ctx.bindingByTag[b.scanTag], b.ctx.bindingByTag[b.selectTag]
+	b.ctx.bindingByTag[b.scanTag] = makeTagBinding(b.scanTag)
+	b.ctx.bindingByTag[b.selectTag] = makeTagBinding(b.selectTag)
+	return func() {
+		for _, item := range []struct {
+			tag  int32
+			prev *Binding
+		}{{b.scanTag, prevScan}, {b.selectTag, prevSelect}} {
+			if item.prev != nil {
+				b.ctx.bindingByTag[item.tag] = item.prev
+			} else {
+				delete(b.ctx.bindingByTag, item.tag)
+			}
+		}
+	}
+}
+
+func (b *OndupUpdateBinder) bindTableColumn(tag, idx int32, colName, explicitCollation string) (*plan.Expr, error) {
+	expr := &plan.Expr{
+		Typ: b.tableDef.Cols[idx].Typ,
+		Expr: &plan.Expr_Col{
+			Col: &plan.ColRef{
+				RelPos: tag,
+				ColPos: idx,
+				Name:   colName,
+			},
+		},
+	}
+	if b.ctx != nil {
+		if idx >= 0 && int(idx) < len(b.unicodeCI) && b.unicodeCI[idx] {
+			b.ctx.rememberUnicodeCI(expr, true)
+		}
+		b.ctx.applyExplicitTextCollation(expr, explicitCollation)
+	}
+	return b.bindColumnValue(expr)
 }
 
 func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
@@ -62,16 +133,7 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", col.ColNameOrigin())
 			}
 
-			return b.bindColumnValue(&plan.Expr{
-				Typ: b.tableDef.Cols[idx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.selectTag,
-						ColPos: int32(idx),
-						Name:   colName,
-					},
-				},
-			})
+			return b.bindTableColumn(b.selectTag, idx, colName, col.ExplicitCollation)
 		}
 	}
 
@@ -200,16 +262,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", astExpr.ColNameOrigin())
 	}
 
-	return b.bindColumnValue(&plan.Expr{
-		Typ: b.tableDef.Cols[idx].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: tag,
-				ColPos: int32(idx),
-				Name:   colName,
-			},
-		},
-	})
+	return b.bindTableColumn(tag, idx, colName, astExpr.ExplicitCollation)
 }
 
 func (b *OndupUpdateBinder) bindColumnValue(expr *plan.Expr) (*plan.Expr, error) {

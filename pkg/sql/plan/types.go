@@ -871,6 +871,7 @@ type OndupUpdateBinder struct {
 	scanTag   int32
 	selectTag int32
 	tableDef  *plan.TableDef
+	unicodeCI []bool
 }
 
 type TableBinder struct {

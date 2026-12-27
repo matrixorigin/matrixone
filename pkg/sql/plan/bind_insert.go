@@ -1879,6 +1879,7 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 	assignments tree.UpdateExprs,
 ) (map[string]*plan.Expr, []string, []*plan.Expr, error) {
 	binder := NewOndupUpdateBinder(builder.GetContext(), builder, bindCtx, scanTag, selectTag, tableDef)
+	defer binder.registerTagBindings()()
 	updates := make(map[string]*plan.Expr, len(assignments))
 	names := make([]string, 0, len(assignments))
 	exprs := make([]*plan.Expr, 0, len(assignments))

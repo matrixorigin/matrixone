@@ -2760,5 +2760,249 @@ func TestUpdatableViewsAndCheckOption(t *testing.T) {
 			exec(t, "delete from r11e_uci_v")
 			require.Equal(t, [][2]int{{3, 0}}, queryPairs(t, "select id, hit from r11e_uci_t order by id"))
 		})
+
+		t.Run("r11f_e1_odku_unicode_ci_collate", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			type uRow struct {
+				id  int
+				s   string
+				hit int
+			}
+			queryURows := func(tb testing.TB, q string) []uRow {
+				tb.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(tb, err, q)
+				defer rows.Close()
+				var out []uRow
+				for rows.Next() {
+					var r uRow
+					require.NoError(tb, rows.Scan(&r.id, &r.s, &r.hit), q)
+					out = append(out, r)
+				}
+				require.NoError(tb, rows.Err(), q)
+				return out
+			}
+
+			// E1: ODKU RHS expressions must preserve logical utf8mb4_unicode_ci and explicit COLLATE provenance
+			// across incoming row aliases (z, n.z), VALUES(txt), old column (vu.txt), base-name row alias,
+			// nested LOCAL/CASCADED CHECK OPTION views, =, IN, BETWEEN, and explicit 1267 conflict checks.
+			exec(t, "create table r11f_u (id int primary key, s varchar(20) collate utf8mb4_unicode_ci, hit int)")
+			exec(t, "create view r11f_vu (k, txt, h) as select id, s, hit from r11f_u where s = 'ss' with check option")
+			exec(t, "create view r11f_vu_base (k, txt, h) as select id, s, hit from r11f_u where s = 'ss'")
+			exec(t, "create view r11f_vu_loc as select * from r11f_vu_base where h >= 0 with local check option")
+			exec(t, "create view r11f_vu_casc as select * from r11f_vu_base where h >= 0 with cascaded check option")
+
+			resetU := func(tb testing.TB, s string, hit int) {
+				tb.Helper()
+				exec(tb, "delete from r11f_u")
+				exec(tb, fmt.Sprintf("insert into r11f_u values (1, '%s', %d)", s, hit))
+			}
+
+			// Exact E1 repro: bare incoming alias z = 'ss' with incoming 'ß' -> (1, 'ss', 1).
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			// Qualified incoming alias n.z = 'ss'.
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(n.z = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			// VALUES(txt) = 'ss'.
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) on duplicate key update h = if(values(txt) = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			// Old-row column r11f_vu.txt = 'ss' when old row stores 'ß'.
+			resetU(t, "ß", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ss', 7) on duplicate key update h = if(r11f_vu.txt = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ß", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			// Row alias colliding with hidden base table name (AS r11f_u(a, z, b)).
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as r11f_u(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			// IN and BETWEEN / NOT BETWEEN operators on incoming alias z.
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z in ('ss', 'zz'), 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z between 'sr' and 'st', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z not between 'sr' and 'st', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 0}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z > 'sr' and z < 'st', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			// Explicit matching COLLATE succeeds; explicit general_ci override beats column unicode_ci ('ß' != 'ss' -> 0).
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_unicode_ci, 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z collate utf8mb4_general_ci = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 0}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			// Explicit mismatched COLLATE must fail with MySQL 1267 (HY000) and leave (1, 'ss', 9) untouched.
+			resetU(t, "ss", 9)
+			for _, badSQL := range []string{
+				"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_general_ci, 1, 0)",
+				"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) on duplicate key update h = if(r11f_vu.txt collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_general_ci, 1, 0)",
+				"insert into r11f_vu (k, txt, h) values (1, 'ß', 7) on duplicate key update h = if(values(txt) collate utf8mb4_unicode_ci = 'ss' collate utf8mb4_general_ci, 1, 0)",
+			} {
+				requireMySQLErr(t, execErr(badSQL), 1267, "HY000")
+				require.Equal(t, []uRow{{1, "ss", 9}}, queryURows(t, "select id, s, hit from r11f_u order by id"), badSQL)
+			}
+
+			// Nested LOCAL and CASCADED CHECK OPTION views: unicode_ci ODKU works and invalid 's' fails 1369 on CASCADED.
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu_loc (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+
+			resetU(t, "ss", 9)
+			exec(t, "insert into r11f_vu_casc (k, txt, h) values (1, 'ß', 7) as n(a, z, b) on duplicate key update h = if(z = 'ss', 1, 0)")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+			requireMySQLErr(t, execErr("insert into r11f_vu_casc (k, txt, h) values (1, 's', 7) as n(a, z, b) on duplicate key update h = 2"), 1369, "HY000")
+			require.Equal(t, []uRow{{1, "ss", 1}}, queryURows(t, "select id, s, hit from r11f_u order by id"))
+		})
+
+		t.Run("r11f_e2_multirow_all_default_values", func(t *testing.T) {
+			exec(t, "use uv_db1")
+			queryPairs := func(tb testing.TB, q string) [][2]int {
+				tb.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(tb, err, q)
+				defer rows.Close()
+				var out [][2]int
+				for rows.Next() {
+					var a, b int
+					require.NoError(tb, rows.Scan(&a, &b), q)
+					out = append(out, [2]int{a, b})
+				}
+				require.NoError(tb, rows.Err(), q)
+				return out
+			}
+			queryTriples := func(tb testing.TB, q string) [][3]int {
+				tb.Helper()
+				rows, err := db.QueryContext(ctx, q)
+				require.NoError(tb, err, q)
+				defer rows.Close()
+				var out [][3]int
+				for rows.Next() {
+					var a, b, c int
+					require.NoError(tb, rows.Scan(&a, &b, &c), q)
+					out = append(out, [3]int{a, b, c})
+				}
+				require.NoError(tb, rows.Err(), q)
+				return out
+			}
+
+			// E2: Multi-row all-empty VALUES (), () across INSERT, REPLACE, ODKU RowAlias,
+			// omitted hidden base columns, generated columns, explicit defaults, and negative controls.
+			exec(t, "create table r11f_d (id int auto_increment primary key, x int default 42)")
+			exec(t, "create view r11f_vd (cid, cx) as select * from r11f_d")
+
+			// Base table control.
+			exec(t, "insert into r11f_d values (), () as n(k, z) on duplicate key update x = z")
+			baseRows := queryPairs(t, "select id, x from r11f_d order by id")
+			require.Len(t, baseRows, 2)
+			require.Greater(t, baseRows[1][0], baseRows[0][0])
+			require.Equal(t, 42, baseRows[0][1])
+			require.Equal(t, 42, baseRows[1][1])
+
+			// Single-row VALUES () AS n(k, z) control on view.
+			exec(t, "delete from r11f_d")
+			exec(t, "insert into r11f_vd values () as n(k, z) on duplicate key update cx = z")
+			singleOdkuRows := queryPairs(t, "select id, x from r11f_d order by id")
+			require.Len(t, singleOdkuRows, 1)
+			require.Equal(t, 42, singleOdkuRows[0][1])
+
+			// Exact E2 repro: multi-row VALUES (), () AS n(k, z) ON DUPLICATE KEY UPDATE cx = z on view.
+			exec(t, "delete from r11f_d")
+			exec(t, "insert into r11f_vd values (), () as n(k, z) on duplicate key update cx = z")
+			viewOdkuRows := queryPairs(t, "select id, x from r11f_d order by id")
+			require.Len(t, viewOdkuRows, 2)
+			require.Greater(t, viewOdkuRows[1][0], viewOdkuRows[0][0])
+			require.Equal(t, 42, viewOdkuRows[0][1])
+			require.Equal(t, 42, viewOdkuRows[1][1])
+
+			// Plain INSERT and REPLACE multi-row VALUES (), ().
+			exec(t, "delete from r11f_d")
+			exec(t, "insert into r11f_vd values (), ()")
+			insRows := queryPairs(t, "select id, x from r11f_d order by id")
+			require.Len(t, insRows, 2)
+			require.Greater(t, insRows[1][0], insRows[0][0])
+			require.Equal(t, 42, insRows[0][1])
+			require.Equal(t, 42, insRows[1][1])
+
+			exec(t, "delete from r11f_d")
+			exec(t, "replace into r11f_vd values (), ()")
+			repRows := queryPairs(t, "select id, x from r11f_d order by id")
+			require.Len(t, repRows, 2)
+			require.Greater(t, repRows[1][0], repRows[0][0])
+			require.Equal(t, 42, repRows[0][1])
+			require.Equal(t, 42, repRows[1][1])
+
+			// Explicit PK default colliding across two empty tuples exercises ODKU RHS z: 42 + 42 = 84.
+			exec(t, "create table r11f_du (id int primary key default 1, x int default 42)")
+			exec(t, "create view r11f_vdu (cid, cx) as select * from r11f_du")
+			exec(t, "insert into r11f_vdu values (), () as n(k, z) on duplicate key update cx = r11f_vdu.cx + z")
+			require.Equal(t, [][2]int{{1, 84}}, queryPairs(t, "select id, x from r11f_du order by id"))
+
+			// View omitting hidden base column with default (extra = 99).
+			exec(t, "create table r11f_dh (id int auto_increment primary key, x int default 42, extra int default 99)")
+			exec(t, "create view r11f_vdh (cid, cx) as select id, x from r11f_dh")
+			exec(t, "insert into r11f_vdh values (), ()")
+			dh1 := queryTriples(t, "select id, x, extra from r11f_dh order by id")
+			require.Len(t, dh1, 2)
+			require.Equal(t, [2]int{42, 99}, [2]int{dh1[0][1], dh1[0][2]})
+			require.Equal(t, [2]int{42, 99}, [2]int{dh1[1][1], dh1[1][2]})
+			exec(t, "delete from r11f_dh")
+			exec(t, "insert into r11f_vdh values (), () as n(k, z) on duplicate key update cx = z")
+			dh2 := queryTriples(t, "select id, x, extra from r11f_dh order by id")
+			require.Len(t, dh2, 2)
+			require.Equal(t, [2]int{42, 99}, [2]int{dh2[0][1], dh2[0][2]})
+			require.Equal(t, [2]int{42, 99}, [2]int{dh2[1][1], dh2[1][2]})
+
+			// View exposing stored generated column (g = x + 1 = 43).
+			exec(t, "create table r11f_dg (id int auto_increment primary key, x int default 42, g int as (x + 1) stored)")
+			exec(t, "create view r11f_vdg (cid, cx, cg) as select id, x, g from r11f_dg")
+			exec(t, "insert into r11f_vdg values (), ()")
+			dg1 := queryTriples(t, "select id, x, g from r11f_dg order by id")
+			require.Len(t, dg1, 2)
+			require.Equal(t, [2]int{42, 43}, [2]int{dg1[0][1], dg1[0][2]})
+			require.Equal(t, [2]int{42, 43}, [2]int{dg1[1][1], dg1[1][2]})
+			exec(t, "delete from r11f_dg")
+			exec(t, "insert into r11f_vdg values (), () as n(k, z, w) on duplicate key update cx = w")
+			dg2 := queryTriples(t, "select id, x, g from r11f_dg order by id")
+			require.Len(t, dg2, 2)
+			require.Equal(t, [2]int{42, 43}, [2]int{dg2[0][1], dg2[0][2]})
+			require.Equal(t, [2]int{42, 43}, [2]int{dg2[1][1], dg2[1][2]})
+
+			// Negative controls: mixed empty/non-empty rows, explicit column list with empty tuples,
+			// and WITH CHECK OPTION violation on all-default multi-row insert MUST reject with 0 mutation.
+			exec(t, "create view r11f_vd_chk (cid, cx) as select id, x from r11f_d where x > 50 with check option")
+			exec(t, "delete from r11f_d")
+			requireMySQLErr(t, execErr("insert into r11f_vd_chk values (), ()"), 1369, "HY000")
+			require.Empty(t, queryPairs(t, "select id, x from r11f_d order by id"))
+			requireMySQLErr(t, execErr("insert into r11f_vd_chk values (), () as n(k, z) on duplicate key update cx = 100"), 1369, "HY000")
+			require.Empty(t, queryPairs(t, "select id, x from r11f_d order by id"))
+
+			for _, badSQL := range []string{
+				"insert into r11f_vd values (), (1, 2)",
+				"insert into r11f_vd values (1, 2), ()",
+				"insert into r11f_vd (cid) values ()",
+				"insert into r11f_vd (cid) values (), ()",
+			} {
+				require.Error(t, execErr(badSQL), badSQL)
+				require.Empty(t, queryPairs(t, "select id, x from r11f_d order by id"), badSQL)
+			}
+		})
 	})
 }
