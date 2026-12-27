@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,11 +34,9 @@ func TestIssue26341CancelAndRetryFulltextUpdate(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		db.SetMaxOpenConns(4)
 
@@ -48,11 +47,11 @@ func TestIssue26341CancelAndRetryFulltextUpdate(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists `"+database+"`")
 		}()
-		execSQLRequire(t, ctx, db, "set experimental_fulltext_index = 1")
-		execSQLRequire(t, ctx, db, "create database `"+database+"`")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set experimental_fulltext_index = 1")
+		testutils.RequireExec(t, ctx, db, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, db,
 			"create table `"+database+"`.`docs` (id bigint primary key, body text, fulltext ft_body(body))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into `"+database+"`.`docs` values (1, 'canceloldtoken')")
 
 		var tableID uint64
@@ -64,11 +63,9 @@ func TestIssue26341CancelAndRetryFulltextUpdate(t *testing.T) {
 			"select index_table_name from mo_catalog.mo_indexes where table_id = ? and name = 'ft_body' limit 1", tableID).
 			Scan(&indexTable))
 
-		blocker, err := db.Conn(ctx)
-		require.NoError(t, err)
+		blocker := testutils.RequireConn(t, ctx, db)
 		defer blocker.Close()
-		contender, err := db.Conn(ctx)
-		require.NoError(t, err)
+		contender := testutils.RequireConn(t, ctx, db)
 		defer contender.Close()
 		var contenderID uint64
 		require.NoError(t, contender.QueryRowContext(ctx, "select connection_id()").Scan(&contenderID))
@@ -111,8 +108,7 @@ func TestIssue26341CancelAndRetryFulltextUpdate(t *testing.T) {
 			return found
 		}, 30*time.Second, 10*time.Millisecond, "UPDATE did not enter the row-lock wait queue")
 
-		_, err = db.ExecContext(ctx, fmt.Sprintf("kill query %d", contenderID))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("kill query %d", contenderID))
 		select {
 		case updateErr := <-updateDone:
 			require.Error(t, updateErr)
@@ -141,9 +137,7 @@ func TestIssue26341CancelAndRetryFulltextUpdate(t *testing.T) {
 		// have left no hidden rows, and the successful retry must maintain one copy.
 		retryCtx, cancelRetry := context.WithTimeout(ctx, 30*time.Second)
 		defer cancelRetry()
-		_, err = db.ExecContext(retryCtx,
-			"update `"+database+"`.`docs` set body = 'retrytoken' where id = 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, retryCtx, db, "update `"+database+"`.`docs` set body = 'retrytoken' where id = 1")
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select body from `"+database+"`.`docs` where id = 1").Scan(&body))
 		require.Equal(t, "retrytoken", body)

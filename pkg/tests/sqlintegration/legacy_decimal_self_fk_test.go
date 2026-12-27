@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -57,18 +58,15 @@ func TestReleaseProducedLegacyDecimalSelfFK(t *testing.T) {
 	require.Equal(t, sourceID, fk.ForeignTbl)
 
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?readTimeout=45s", cn.GetServiceConfig().CN.Frontend.Port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), 90*time.Second)
 		defer cancel()
 		mustExec := func(statement string) {
 			t.Helper()
-			_, err := db.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		readRows := func(conn *sql.DB) []string {
 			t.Helper()
@@ -146,8 +144,7 @@ func TestReleaseProducedLegacyDecimalSelfFK(t *testing.T) {
 		var mysqlErr *mysql.MySQLError
 		require.ErrorAs(t, err, &mysqlErr)
 		require.EqualValues(t, 1452, mysqlErr.Number)
-		other, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		other := testutils.OpenMySQL(t, dsn)
 		defer other.Close()
 		require.Equal(t, []string{"1.25/NULL", "2.50/1.250", "3.75/1.250"}, readRows(other))
 	})

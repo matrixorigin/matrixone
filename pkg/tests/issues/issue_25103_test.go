@@ -36,22 +36,20 @@ func TestIssue25103InformationSchemaMetadata(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 
 		dbName := testutils.GetDatabaseName(t)
 		schemaName := strings.ToLower(dbName)
-		execSQLRequire(t, ctx, db, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+dbName+"`")
 		defer execSQLMaybe(t, ctx, db, "drop database if exists `"+dbName+"`")
 
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.parent (id int primary key)")
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.child ("+
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.parent (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.child ("+
 			"id bigint unsigned primary key, pid int, "+
 			"c_dec decimal(20, 6), c_char char(8), c_varchar varchar(32), "+
 			"c_smallint smallint, c_smallint_unsigned smallint unsigned, "+
@@ -62,7 +60,7 @@ func TestIssue25103InformationSchemaMetadata(t *testing.T) {
 			"constraint fk_parent foreign key (pid) references `"+dbName+"`.parent(id))")
 		// Scientific literals and their function results use the ordinary
 		// FLOAT/DOUBLE type shape (width 0, scale 0), not FLOAT(M,D).
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.derived_float as "+
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.derived_float as "+
 			"select abs(1e0) as expression_double from `"+dbName+"`.child limit 0")
 
 		var derivedScale sql.NullInt64

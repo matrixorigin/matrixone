@@ -16,8 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -31,14 +29,11 @@ func TestCurrentDatabaseAutoIncrementIgnoresUnrelatedDrop(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists ai_meta_a", "drop database if exists ai_meta_b")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		a, err := db.Conn(ctx)
-		require.NoError(t, err)
+		a := testutils.RequireConn(t, ctx, db)
 		defer a.Close()
 		exec := func(q string) {
 			t.Helper()
@@ -84,8 +79,7 @@ func TestCurrentDatabaseAutoIncrementIgnoresUnrelatedDrop(t *testing.T) {
 		exec("begin")
 		// Pin A's catalog snapshot before B drops its table and allocator.
 		value("select count(*) from t", 0)
-		_, err = db.ExecContext(ctx, "drop table ai_meta_b.t")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "drop table ai_meta_b.t")
 		value(metadata, 10)
 		value("select m.auto_increment from information_schema.tables m join information_schema.columns c "+
 			"on m.table_schema=c.table_schema and m.table_name=c.table_name "+

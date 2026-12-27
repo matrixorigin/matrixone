@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,14 +37,11 @@ func TestIssue27055DatabaseCloneReadsExplicitTransactionSource(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const (
@@ -74,8 +71,7 @@ func TestIssue27055DatabaseCloneReadsExplicitTransactionSource(t *testing.T) {
 		}()
 
 		exec := func(statement string) {
-			_, execErr := conn.ExecContext(ctx, statement)
-			require.NoError(t, execErr, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		items := func(database, table string) []issue27055Item {
 			rows, queryErr := conn.QueryContext(ctx,

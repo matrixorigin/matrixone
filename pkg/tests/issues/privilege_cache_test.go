@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -39,18 +40,15 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 		defer cancel()
 		open := func(t *testing.T, index int, user string) *sql.Conn {
 			t.Helper()
-			cn, err := c.GetCNService(index)
-			require.NoError(t, err)
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, index)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			t.Cleanup(func() { require.NoError(t, conn.Close()) })
 			return conn
 		}
 		admin := open(t, 0, "dump")
-		mustExec(t, ctx, admin, "create account auth_cache admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, admin, "create account auth_cache admin_name 'admin' identified by '111'")
 		// Register before opening tenant sessions: LIFO cleanup must close their
 		// connections and pools before dropping the account, but keep admin alive.
 		t.Cleanup(func() {
@@ -59,7 +57,7 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 			// neither tenant deletion latency nor a 30-second limit is an oracle.
 			cleanup, stop := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer stop()
-			mustExec(t, cleanup, admin, "drop account auth_cache")
+			testutils.RequireExec(t, cleanup, admin, "drop account auth_cache")
 			var accounts int
 			require.NoError(t, admin.QueryRowContext(cleanup,
 				"select count(*) from mo_catalog.mo_account where account_name='auth_cache'").Scan(&accounts))
@@ -72,7 +70,7 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 		catalogChange := func(t *testing.T, opCtx context.Context, actor *sql.Conn, stmts ...string) {
 			t.Helper()
 			for _, stmt := range stmts {
-				mustExec(t, opCtx, actor, stmt)
+				testutils.RequireExec(t, opCtx, actor, stmt)
 			}
 			waitForAuthCatalogReplay(t, opCtx, c)
 		}
@@ -88,11 +86,11 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 		allReadersExec := func(stmt string) {
 			t.Helper()
 			for _, reader := range readers {
-				mustExec(t, ctx, reader, stmt)
+				testutils.RequireExec(t, ctx, reader, stmt)
 			}
 		}
 		allReadersExec("set enable_privilege_cache=on")
-		mustExec(t, ctx, readers[1], "prepare cached_read from 'select id from app.t where id=1'")
+		testutils.RequireExec(t, ctx, readers[1], "prepare cached_read from 'select id from app.t where id=1'")
 		prepared, err := readers[2].PrepareContext(ctx, "select id from app.t where id=?")
 		require.NoError(t, err)
 		defer prepared.Close()
@@ -157,8 +155,7 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 			}
 			return contents
 		}
-		cn, err := c.GetCNService(1)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 1)
 		eng := cn.RawService().(cnservice.Service).GetEngine().(*disttae.Engine)
 		var account uint32
 		require.NoError(t, admin.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='auth_cache'").Scan(&account))
@@ -166,7 +163,7 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, version != (disttae.PrivilegeCacheVersion{}))
 		beforeDataWrite := catalogContents()
-		mustExec(t, ctx, owner, "insert into app.t values (2)")
+		testutils.RequireExec(t, ctx, owner, "insert into app.t values (2)")
 		var dataRows int
 		require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from app.t").Scan(&dataRows))
 		require.Equal(t, 2, dataRows)
@@ -227,16 +224,16 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 			} {
 				if !t.Run(query, func(t *testing.T) {
 					conn := open(t, 1, "auth_cache#learner#reader")
-					mustExec(t, ctx, conn, "set enable_privilege_cache=on")
+					testutils.RequireExec(t, ctx, conn, "set enable_privilege_cache=on")
 					var binary *sql.Stmt
 					switch query {
 					case "explain analyze force execute nested_read", "execute nested_explain":
-						mustExec(t, ctx, conn, "prepare nested_read from 'select id from app.t'")
+						testutils.RequireExec(t, ctx, conn, "prepare nested_read from 'select id from app.t'")
 						if query == "execute nested_explain" {
-							mustExec(t, ctx, conn, "prepare nested_explain from 'explain analyze force execute nested_read'")
+							testutils.RequireExec(t, ctx, conn, "prepare nested_explain from 'explain analyze force execute nested_read'")
 						}
 					case "execute nested_set":
-						mustExec(t, ctx, conn, "prepare nested_set from 'set @nested_value=(select id from app.t)'")
+						testutils.RequireExec(t, ctx, conn, "prepare nested_set from 'set @nested_value=(select id from app.t)'")
 					case "binary set":
 						var err error
 						binary, err = conn.PrepareContext(ctx, "set @nested_value=(select id from app.t)") //nolint:sqlclosecheck // closed by the deferred Close below; the run closure captures binary, which defeats the analyzer's tracking
@@ -251,7 +248,7 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 						return consume(conn, query)
 					}
 					require.NoError(t, run())
-					mustExec(t, ctx, conn, "set @nested_value=-1")
+					testutils.RequireExec(t, ctx, conn, "set @nested_value=-1")
 					// REVOKE can commit even if its visibility fence fails.
 					defer func() {
 						cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
@@ -298,7 +295,7 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 			for _, user := range []string{"learner#reader", "admin#accountadmin"} {
 				for _, query := range []string{"set clear_privilege_cache=on", "set enable_privilege_cache=off", "show warnings", "set clear_privilege_cache=1", "set @constant=1+1"} {
 					conn := open(t, 1, "auth_cache#"+user)
-					mustExec(t, ctx, conn, "set enable_privilege_cache=on")
+					testutils.RequireExec(t, ctx, conn, "set enable_privilege_cache=on")
 					require.NoError(t, consume(conn, "select id from app.t"))
 					controls = append(controls, control{query, conn})
 				}

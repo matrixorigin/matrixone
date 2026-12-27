@@ -43,19 +43,16 @@ func TestAutoIDCachePublicLifecycle(t *testing.T) {
 			admin      *sql.DB
 		)
 		for i := range cnServices {
-			cn, err := c.GetCNService(i)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, i)
 			service, ok := cn.RawService().(cnservice.Service)
 			require.Truef(t, ok, "CN%d must expose its transaction service", i)
 			cnServices[i] = service
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenCN(t, cn)
 			defer db.Close()
 			if i == 0 {
 				admin = db
 			}
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 			conns = append(conns, conn)
 		}

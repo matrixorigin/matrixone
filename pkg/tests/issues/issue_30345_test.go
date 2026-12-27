@@ -27,6 +27,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/require"
 )
@@ -42,33 +43,28 @@ func TestIssue30345LoadIgnoreCheckConstraints(t *testing.T) {
 			ctx, cancel = context.WithTimeout(t.Context(), 2*time.Minute)
 		}
 		open := func(index int) (*sql.DB, client.TxnTimestampAware) {
-			cn, err := c.GetCNService(index)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, index)
 			service, ok := cn.RawService().(cnservice.Service)
 			require.True(t, ok)
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenCN(t, cn)
 			return db, service.GetTxnClient()
 		}
 		db, writer := open(0)
 		defer db.Close()
 		peer, reader := open(1)
 		defer peer.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		const database = "issue30345_load_check"
 		exec(t, "create database "+database)
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
-			_, err := conn.ExecContext(cleanup, "drop database "+database)
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanup, conn, "drop database "+database)
 		}()
 		csv := filepath.Join(t.TempDir(), "checks.csv")
 		require.NoError(t, os.WriteFile(csv, []byte("1,k_bad,1,-1\n2,k_ok,1,5\n3,k_tail,1,8\n4,k_null,1,\\N\n"), 0o600))
@@ -267,8 +263,7 @@ func TestIssue30345LoadIgnoreCheckConstraints(t *testing.T) {
 func testLoadIgnoreForeignKeyAdmission(t *testing.T, ctx context.Context, conn *sql.Conn, peer *sql.DB, writer, reader client.TxnTimestampAware, database string) {
 	exec := func(t *testing.T, query string) {
 		t.Helper()
-		_, err := conn.ExecContext(ctx, query)
-		require.NoError(t, err, query)
+		testutils.RequireExec(t, ctx, conn, query)
 	}
 	syncPeer := func(t *testing.T) {
 		t.Helper()

@@ -37,6 +37,7 @@ import (
 
 	mysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,11 +46,9 @@ func TestIssue31816HexBitLiteralDecimalValue(t *testing.T) {
 		rootCtx, cancelRoot := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancelRoot()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		// Ownership: the owned database is dropped by a deferred bounded
 		// DROP registered in this scope right at acquisition, BEFORE the
 		// deferred db.Close (LIFO), and its error path is visible so early
@@ -63,14 +62,12 @@ func TestIssue31816HexBitLiteralDecimalValue(t *testing.T) {
 			}
 		}()
 
-		conn, err := db.Conn(rootCtx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, rootCtx, db)
 		defer conn.Close()
 
 		mustExec := func(stmt string) {
 			t.Helper()
-			_, err := conn.ExecContext(rootCtx, stmt)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rootCtx, conn, stmt)
 		}
 		requireValue := func(name, query, want string) string {
 			t.Helper()
@@ -125,8 +122,7 @@ func TestIssue31816HexBitLiteralDecimalValue(t *testing.T) {
 		}
 		setMode := func(mode string) {
 			t.Helper()
-			_, merr := conn.ExecContext(rootCtx, "set session sql_mode='"+mode+"'")
-			require.NoError(t, merr)
+			testutils.RequireExec(t, rootCtx, conn, "set session sql_mode='"+mode+"'")
 		}
 
 		mustExec("create database issue_31816_radix")
@@ -233,23 +229,17 @@ func TestIssue31816HexBitLiteralDecimalValue(t *testing.T) {
 		mustExec("insert into issue_31816_radix.store (id) values (1)")
 		mustExec("insert into issue_31816_radix.gen (id) values (1)")
 
-		reconn, err := db.Conn(rootCtx)
-		require.NoError(t, err)
+		reconn := testutils.RequireConn(t, rootCtx, db)
 		defer reconn.Close()
-		mustExecOn(t, rootCtx, reconn, "insert into issue_31816_radix.store (id) values (2)")
+		testutils.RequireExec(t, rootCtx, reconn, "insert into issue_31816_radix.store (id) values (2)")
 		requireValueOn(t, rootCtx, reconn, "reconnect_default_apply",
 			"select d from issue_31816_radix.store where id = 2", "0.0051")
-		mustExecOn(t, rootCtx, reconn, "insert into issue_31816_radix.gen (id) values (2)")
+		testutils.RequireExec(t, rootCtx, reconn, "insert into issue_31816_radix.gen (id) values (2)")
 		requireValueOn(t, rootCtx, reconn, "reconnect_generated_apply",
 			"select g from issue_31816_radix.gen where id = 2", "0.0051")
 		requireValue("stored_default_first_conn", "select d from issue_31816_radix.store where id = 1", "0.0051")
 		requireValue("generated_first_conn", "select g from issue_31816_radix.gen where id = 1", "0.0051")
 	})
-}
-func mustExecOn(t *testing.T, ctx context.Context, conn *sql.Conn, stmt string) {
-	t.Helper()
-	_, err := conn.ExecContext(ctx, stmt)
-	require.NoError(t, err)
 }
 func requireValueOn(t *testing.T, ctx context.Context, conn *sql.Conn, name, query, want string) {
 	t.Helper()

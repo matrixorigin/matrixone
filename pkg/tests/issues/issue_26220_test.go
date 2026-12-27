@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,26 +31,24 @@ func TestIssue26220ViewExplicitColumnList(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
-		execSQLRequire(t, ctx, db, "set role moadmin")
+		testutils.RequireExec(t, ctx, db, "set role moadmin")
 
 		const dbName = "issue_26220"
-		execSQLRequire(t, ctx, db, "drop database if exists "+dbName)
-		execSQLRequire(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+dbName)
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			execSQLRequire(t, cleanupCtx, db, "drop database if exists "+dbName)
+			testutils.RequireExec(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
-		execSQLRequire(t, ctx, db, "create table "+dbName+".base_t (id int primary key, code varchar(20))")
-		execSQLRequire(t, ctx, db, "insert into "+dbName+".base_t values (1, 'one')")
+		testutils.RequireExec(t, ctx, db, "create table "+dbName+".base_t (id int primary key, code varchar(20))")
+		testutils.RequireExec(t, ctx, db, "insert into "+dbName+".base_t values (1, 'one')")
 
-		execSQLRequire(t, ctx, db, "create view "+dbName+".v_alias (view_id, view_code) as select id, code from "+dbName+".base_t")
+		testutils.RequireExec(t, ctx, db, "create view "+dbName+".v_alias (view_id, view_code) as select id, code from "+dbName+".base_t")
 		var id int
 		var code string
 		require.NoError(t, db.QueryRowContext(ctx,
@@ -78,9 +76,9 @@ func TestIssue26220ViewExplicitColumnList(t *testing.T) {
 			"create view "+dbName+".v_too_many (one_name, two_name, three_name) as select id, code from "+dbName+".base_t")
 		require.Error(t, err)
 
-		execSQLRequire(t, ctx, db, "use "+dbName)
-		execSQLRequire(t, ctx, db, "create view "+dbName+".v_alter as select id, code from "+dbName+".base_t")
-		execSQLRequire(t, ctx, db, "alter view v_alter (alter_id, alter_code) as select id, code from "+dbName+".base_t")
+		testutils.RequireExec(t, ctx, db, "use "+dbName)
+		testutils.RequireExec(t, ctx, db, "create view "+dbName+".v_alter as select id, code from "+dbName+".base_t")
+		testutils.RequireExec(t, ctx, db, "alter view v_alter (alter_id, alter_code) as select id, code from "+dbName+".base_t")
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select alter_id, alter_code from "+dbName+".v_alter").Scan(&id, &code))
 		require.Equal(t, 1, id)

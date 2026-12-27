@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -40,22 +39,18 @@ func TestLocalDomainSharedFilterTakesOver(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		// The hints are session variables: keep one connection.
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const (
 			schema   = "local_domain_takeover"
 			factRows = 400000
 		)
-		_, err = conn.ExecContext(ctx, "drop database if exists "+schema)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "drop database if exists "+schema)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		for _, statement := range []string{
 			"create database " + schema,
@@ -87,15 +82,13 @@ func TestLocalDomainSharedFilterTakesOver(t *testing.T) {
 			// can legitimately push the domain past the 10% pass limit.
 			"analyze table shared(k,tag) fullscan",
 		} {
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 
 		const query = "select fact.k, count(*), sum(fact.v) from fact join build on fact.k=build.k " +
 			"join shared on fact.k=shared.k where shared.tag=1 group by fact.k order by fact.k"
 		result := func(hints string) []string {
-			_, err := conn.ExecContext(ctx, "set session optimizer_hints='"+hints+"'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set session optimizer_hints='"+hints+"'")
 			rows, err := conn.QueryContext(ctx, query)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, rows.Close()) }()

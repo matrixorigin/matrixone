@@ -38,8 +38,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists hidden_access_snapshot", "drop user if exists index_show_reader", "drop role if exists index_show_role", "drop user if exists hidden_access_user", "drop user if exists hidden_access_connect_user", "drop role if exists hidden_access_role", "drop role if exists hidden_access_connect_role", "drop database if exists hidden_metadata_clone", "drop database if exists hidden_cross_dst", "drop database if exists hidden_access_db")
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		cleanups := make([]func(), 0, 4)
@@ -49,11 +48,9 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 			}
 		}()
 		open := func(login string) *sql.Conn {
-			db, e := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", login, port))
-			require.NoError(t, e)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", login, port))
 			cleanups = append(cleanups, func() { require.NoError(t, db.Close()) })
-			conn, e := db.Conn(ctx)
-			require.NoError(t, e)
+			conn := testutils.RequireConn(t, ctx, db)
 			cleanups = append(cleanups, func() { require.NoError(t, conn.Close()) })
 			return conn
 		}
@@ -94,7 +91,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 		const vec = `cast('{"g":1,"s":[1],"v":[1,2]}' as vecf8(2))`
 		var vecJSON string
 		var vecBytes int
-		err = user.QueryRowContext(ctx, "select vecblock_json("+vec+"), length(vecblock_binary("+vec+")) from information_schema.tables where table_schema='hidden_access_db' and table_name='t'").Scan(&vecJSON, &vecBytes)
+		err := user.QueryRowContext(ctx, "select vecblock_json("+vec+"), length(vecblock_binary("+vec+")) from information_schema.tables where table_schema='hidden_access_db' and table_name='t'").Scan(&vecJSON, &vecBytes)
 		require.NoError(t, err)
 		require.JSONEq(t, `{"g":1,"s":[1],"v":[1,2]}`, vecJSON)
 		require.Positive(t, vecBytes)
@@ -301,8 +298,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 			require.NoError(t, user.QueryRowContext(ctx, "select id from hidden_access_db.t force index(iy) where y=10").Scan(&id))
 			require.Equal(t, 1, id)
 		}
-		stmt, e := user.PrepareContext(ctx, "select id from hidden_access_db.t force index(iu) where u=?")
-		require.NoError(t, e)
+		stmt := testutils.RequirePrepare(t, ctx, user, "select id from hidden_access_db.t force index(iu) where u=?")
 		defer stmt.Close()
 		var id int
 		require.NoError(t, stmt.QueryRowContext(ctx, 100).Scan(&id))
@@ -319,16 +315,14 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 		}
 		exec(admin, "prepare cached_hidden_admin from 'select count(*) from "+physical+"'")
 		defer func() {
-			_, err := admin.ExecContext(ctx, "deallocate prepare cached_hidden_admin")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, admin, "deallocate prepare cached_hidden_admin")
 		}()
-		privilegedStmt, e := admin.PrepareContext(ctx, "select count(*) from "+physical)
-		require.NoError(t, e)
+		privilegedStmt := testutils.RequirePrepare(t, ctx, admin, "select count(*) from "+physical)
 		defer privilegedStmt.Close()
 		var privilegedCount int
 		require.NoError(t, privilegedStmt.QueryRowContext(ctx).Scan(&privilegedCount))
 		require.Equal(t, 2, privilegedCount)
-		_, e = admin.ExecContext(ctx, "set role hidden_access_missing_role")
+		_, e := admin.ExecContext(ctx, "set role hidden_access_missing_role")
 		require.Error(t, e)
 		require.Equal(t, 2, count(admin, physical))
 		exec(admin, "set role public")
@@ -361,8 +355,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 			defer func() {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
-				_, err := admin.ExecContext(cleanupCtx, "alter table "+renamed+" rename to `"+child+"`")
-				require.NoError(t, err)
+				testutils.RequireExec(t, cleanupCtx, admin, "alter table "+renamed+" rename to `"+child+"`")
 			}()
 			require.Equal(t, physicalRows, count(admin, renamed))
 			// The diagnostic rename leaves docs' stored index name stale.
@@ -495,8 +488,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 							require.Equal(t, 1, count(user, renamed))
 						}
 						if binary {
-							stmt, err := user.PrepareContext(ctx, query)
-							require.NoError(t, err)
+							stmt := testutils.RequirePrepare(t, ctx, user, query)
 							defer func() { require.NoError(t, stmt.Close()) }()
 							check(func() error { _, err := stmt.ExecContext(ctx); return err })
 							return
@@ -581,8 +573,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 					query := "select * from hnsw_create('{\"op_type\":\"vector_l2_ops\"}',cast(? as varchar)) f"
 					var execute func(string) error
 					if binary {
-						stmt, err := user.PrepareContext(ctx, query)
-						require.NoError(t, err)
+						stmt := testutils.RequirePrepare(t, ctx, user, query)
 						defer func() { require.NoError(t, stmt.Close()) }()
 						execute = func(value string) error { _, err := stmt.ExecContext(ctx, value); return err }
 					} else {
@@ -717,11 +708,9 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 		func() {
 			exec(admin, "create account hidden_access_tenant admin_name 'admin' identified by '111'")
 			defer exec(admin, "drop account hidden_access_tenant")
-			db, err := sql.Open("mysql", fmt.Sprintf("hidden_access_tenant#admin:111@tcp(127.0.0.1:%d)/", port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("hidden_access_tenant#admin:111@tcp(127.0.0.1:%d)/", port))
 			defer db.Close()
-			tenant, err := db.Conn(ctx)
-			require.NoError(t, err)
+			tenant := testutils.RequireConn(t, ctx, db)
 			defer tenant.Close()
 			exec(tenant, "create database tenant_data")
 			exec(tenant, "create table tenant_data.base(id int primary key,y int,key iy(y))")
@@ -781,8 +770,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 											require.Equal(t, 2, count(tenant, "hidden_cross_dst.cross_shadow"))
 										}
 										if binary {
-											stmt, err := reader.PrepareContext(ctx, q)
-											require.NoError(t, err, q)
+											stmt := testutils.RequirePrepare(t, ctx, reader, q)
 											defer func() { require.NoError(t, stmt.Close()) }()
 											verify(func() error { _, err := stmt.ExecContext(ctx); return err })
 											return
@@ -801,8 +789,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 						query := commands("revoked_clone", hints[0])[0]
 						var execute func() error
 						if binary {
-							stmt, err := reader.PrepareContext(ctx, query)
-							require.NoError(t, err)
+							stmt := testutils.RequirePrepare(t, ctx, reader, query)
 							defer func() { require.NoError(t, stmt.Close()) }()
 							execute = func() error { _, err := stmt.ExecContext(ctx); return err }
 						} else {
@@ -834,8 +821,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 						exec(tenant, "set foreign_key_checks=1")
 						query := commands("fk_parent", hints[0])[0]
 						if binary {
-							stmt, err := reader.PrepareContext(ctx, query)
-							require.NoError(t, err)
+							stmt := testutils.RequirePrepare(t, ctx, reader, query)
 							defer func() { require.NoError(t, stmt.Close()) }()
 							_, err = stmt.ExecContext(ctx)
 							require.NoError(t, err)
@@ -866,8 +852,7 @@ func TestHiddenIndexUserAccess(t *testing.T) {
 					result.Close()
 				}
 				preparedQuery := commands("blocked_clone", hints[0])[0]
-				preparedBlocked, err := reader.PrepareContext(ctx, preparedQuery)
-				require.NoError(t, err)
+				preparedBlocked := testutils.RequirePrepare(t, ctx, reader, preparedQuery)
 				defer func() { require.NoError(t, preparedBlocked.Close()) }()
 				exec(reader, "prepare prepared_blocked from '"+strings.ReplaceAll(preparedQuery, "'", "''")+"'")
 				defer exec(reader, "deallocate prepare prepared_blocked")

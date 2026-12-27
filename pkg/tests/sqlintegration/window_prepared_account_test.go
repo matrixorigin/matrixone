@@ -16,13 +16,13 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,27 +30,22 @@ func TestPreparedWindowReleasesInheritedAccounts(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		const database = "window_prepared_account"
-		_, err = db.ExecContext(ctx, "create database "+database)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		for _, statement := range []string{
 			"use " + database,
 			"create table t(id int primary key, g int, v int)",
 			"insert into t values(1,1,10),(2,1,20),(3,1,30)",
 		} {
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		for _, partition := range []string{"", "partition by x.g "} {
 			query := "select x.id, sum(y.v) over (" + partition + "order by x.id rows unbounded preceding) from t x join t y on y.id=x.id where x.id>=? order by x.id"
@@ -59,8 +54,7 @@ func TestPreparedWindowReleasesInheritedAccounts(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []string{"1:10", "2:30", "3:60"}, readWindowNullRows(t, rows))
 			func() {
-				stmt, err := conn.PrepareContext(ctx, query)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, query)
 				defer func() { require.NoError(t, stmt.Close()) }()
 				for _, trial := range []struct {
 					min  int
@@ -81,8 +75,7 @@ func TestPreparedWindowReleasesInheritedAccounts(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t").Scan(&count))
 		require.Equal(t, 3, count)
 		// A separate pool has no idle connection: Ping must perform new authentication.
-		next, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		next := testutils.OpenMySQL(t, dsn)
 		defer next.Close()
 		require.NoError(t, next.PingContext(ctx))
 		require.NoError(t, next.QueryRowContext(ctx, "select count(*) from "+database+".t").Scan(&count))

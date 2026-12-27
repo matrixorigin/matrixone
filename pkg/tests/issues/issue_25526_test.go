@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -40,22 +39,19 @@ func TestIssue25526And27935PreparedUpdateJoinBinaryProtocol(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*180)
 			defer cancel()
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 
 			port := cn1.GetServiceConfig().CN.Frontend.Port
 			dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
-			db, err := sql.Open("mysql", dsn)
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, dsn)
 			defer db.Close()
 
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 
 			dbName := testutils.GetDatabaseName(t)
-			mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
-			mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 			defer func() {
 				// Best effort: after a hang the session may be wedged, so use a
 				// fresh short context and tolerate failure.
@@ -64,8 +60,8 @@ func TestIssue25526And27935PreparedUpdateJoinBinaryProtocol(t *testing.T) {
 				_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 			}()
 
-			mustExec(t, ctx, conn, "create table parent(pid int primary key, code varchar(16) unique)")
-			mustExec(t, ctx, conn, `create table acct(
+			testutils.RequireExec(t, ctx, conn, "create table parent(pid int primary key, code varchar(16) unique)")
+			testutils.RequireExec(t, ctx, conn, `create table acct(
 				tenant int not null,
 				acct_id int not null,
 				status varchar(16),
@@ -75,12 +71,10 @@ func TestIssue25526And27935PreparedUpdateJoinBinaryProtocol(t *testing.T) {
 				key idx_status_amount(status, amount),
 				key idx_parent_status(parent_id, status),
 				constraint fk_acct_parent foreign key(parent_id) references parent(pid))`)
-			mustExec(t, ctx, conn, "insert into parent values (1,'p1'),(2,'p2')")
-			mustExec(t, ctx, conn, "insert into acct values (1,101,'open',10.50,1),(2,201,'open',30.75,2)")
+			testutils.RequireExec(t, ctx, conn, "insert into parent values (1,'p1'),(2,'p2')")
+			testutils.RequireExec(t, ctx, conn, "insert into acct values (1,101,'open',10.50,1),(2,201,'open',30.75,2)")
 
-			stmt, err := conn.PrepareContext(ctx,
-				"update acct a join parent p on a.parent_id=p.pid set a.amount=a.amount+?, a.status=? where p.code=? and a.status=?")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "update acct a join parent p on a.parent_id=p.pid set a.amount=a.amount+?, a.status=? where p.code=? and a.status=?")
 			defer stmt.Close()
 
 			for _, args := range [][]any{
@@ -108,15 +102,13 @@ func TestIssue25526And27935PreparedUpdateJoinBinaryProtocol(t *testing.T) {
 			require.NoError(t, rows.Err())
 			require.Equal(t, []string{"closed:13.83", "closed:35.19"}, got)
 
-			mustExec(t, ctx, conn, "create table temporal_dst(id int primary key, tm time(6))")
-			mustExec(t, ctx, conn, "create table temporal_src(k int primary key)")
-			mustExec(t, ctx, conn, "insert into temporal_dst values(1, '00:00:01')")
-			mustExec(t, ctx, conn, "insert into temporal_src values(10)")
-			mustExec(t, ctx, conn, "set session sql_mode='STRICT_TRANS_TABLES'")
+			testutils.RequireExec(t, ctx, conn, "create table temporal_dst(id int primary key, tm time(6))")
+			testutils.RequireExec(t, ctx, conn, "create table temporal_src(k int primary key)")
+			testutils.RequireExec(t, ctx, conn, "insert into temporal_dst values(1, '00:00:01')")
+			testutils.RequireExec(t, ctx, conn, "insert into temporal_src values(10)")
+			testutils.RequireExec(t, ctx, conn, "set session sql_mode='STRICT_TRANS_TABLES'")
 
-			temporalStmt, err := conn.PrepareContext(ctx,
-				"update temporal_dst d join temporal_src s on s.k=? set d.tm=? where d.id=?")
-			require.NoError(t, err)
+			temporalStmt := testutils.RequirePrepare(t, ctx, conn, "update temporal_dst d join temporal_src s on s.k=? set d.tm=? where d.id=?")
 			defer temporalStmt.Close()
 
 			executeTemporalUpdate := func(value string) {
