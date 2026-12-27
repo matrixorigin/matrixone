@@ -406,9 +406,8 @@ type bgSchemaEvolutionCatalogReader struct {
 	bh BackgroundExec
 }
 
-func (r bgSchemaEvolutionCatalogReader) QueryMoPubsColumns(ctx context.Context) (bool, bool, error) {
-	scope, definition := publicationCatalogColumns(ctx, r.bh, 0)
-	return scope == "scope_kind", definition == "query_definition", nil
+func (r bgSchemaEvolutionCatalogReader) QueryMoPubsColumns(ctx context.Context) (compile.PublicationCatalogLayout, error) {
+	return publicationCatalogLayout(ctx, r.bh, 0)
 }
 
 func (r bgSchemaEvolutionCatalogReader) QueryMoPubs(ctx context.Context, sql string) ([]compile.SchemaEvolutionPubRow, error) {
@@ -597,18 +596,23 @@ func flushSchemaEvolutionDeferredBatch(
 		return err
 	}
 
-	for _, target := range tables {
-		covered, reason, err := compile.CheckSchemaEvolutionSourceCovered(ctx, reader, target, lowerCaseTableNames)
-		if err != nil {
-			return err
+	op := backgroundExecTxnOperator(bh)
+	tableReader := reader
+	if back, native := bh.(*backExec); native {
+		if op == nil {
+			return moerr.NewInternalError(ctx, "missing schema evolution admission transaction")
 		}
-		if covered {
-			return moerr.NewNotSupportedf(
-				ctx,
-				"cannot restore or clone schema-evolved table into %s.%s: %s",
-				target.Database, target.Table, reason,
-			)
+		if len(tables) > 1 {
+			// Borrow the frontier established by the admission SQL. Running
+			// each lookup as another top-level RC statement on bh would
+			// advance the snapshot and invalidate the previous catalog reads.
+			shared := back.backSes.GetShareTxnBackgroundExec(ctx, false)
+			defer shared.Close()
+			tableReader.bh = shared
 		}
+	}
+	if err := compile.CheckDeferredSchemaEvolutionTables(ctx, tableReader, op, tables, lowerCaseTableNames); err != nil {
+		return err
 	}
 	for _, view := range views {
 		if err := compile.CheckDeferredViewSchemaEvolutionPostBarrier(ctx, reader, view, lowerCaseTableNames, batch); err != nil {
