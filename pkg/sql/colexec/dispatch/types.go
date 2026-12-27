@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/spoolcleanup"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -221,19 +222,14 @@ func (dispatch *Dispatch) AdoptCleanupState(from *Dispatch) {
 
 // Publish once per sender/receiver. Queue delivery is only an optimization;
 // the edge owns durable completion and the first fatal cause.
-func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*process.WaitRegister, signal process.PipelineSignal) (allEnded, allPublished bool) {
-	allEnded = true
-	allPublished = true
+func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*process.WaitRegister, signal process.PipelineSignal) spoolcleanup.Delivery {
+	var delivery spoolcleanup.Delivery
 	for i, reg := range localRegs {
 		effective, ok := reg.PublishTerminal(signal)
+		delivery.Record(effective, ok)
 		if ok {
-			if effective.EventType != process.EventEnd {
-				allEnded = false
-			}
 			continue
 		}
-		allEnded = false
-		allPublished = false
 		chLen, chCap := process.WaitRegisterChannelState(reg)
 		process.WarnPipelineCleanupf(
 			proc,
@@ -245,7 +241,7 @@ func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*proce
 			chCap,
 			signal.TerminalErr())
 	}
-	return allEnded, allPublished
+	return delivery
 }
 
 func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err error) {
@@ -273,55 +269,27 @@ func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err 
 		}
 	}
 
-	allEnded, allPublished := publishTerminalSignalsToLocalRegs(proc, dispatch.LocalRegs, terminalSignal)
+	delivery := publishTerminalSignalsToLocalRegs(proc, dispatch.LocalRegs, terminalSignal)
 	if dispatch.ctr != nil && dispatch.ctr.sp != nil {
-		sp := dispatch.ctr.sp
-
-		if terminalSignal.EventType == process.EventEnd && allEnded {
-			dispatch.cleanupSpool = sp
-		} else if dispatch.PreserveQueuedPrefixOnError &&
-			terminalSignal.EventType == process.EventError &&
-			allPublished &&
-			(proc == nil || proc.GetQueryContextError() == nil) {
-			dispatch.cleanupSpool = sp
-		} else {
-			abortErr := terminalErr
-			if !allEnded {
-				// The common resolver prefers a substantive recorded cause over
-				// synthetic delivery fallout on an earlier receiver.
-				effectiveErr := process.ResolvePipelineSpoolAbortError(dispatch.LocalRegs...)
-				if abortErr == nil || effectiveErr != process.ErrPipelineEndSignalDeliveryFailed {
-					abortErr = effectiveErr
-				}
-			}
-			sp.Abort(abortErr)
-			if dispatch.allocationAccount != nil {
-				dispatch.cleanupSpool = sp
-			} else {
-				dispatch.cleanupSpool = nil
-			}
-		}
+		dispatch.cleanupSpool = dispatch.spoolPolicy().Finish(
+			dispatch.ctr.sp, proc, terminalSignal, delivery, dispatch.LocalRegs...)
 		dispatch.ctr.sp = nil
 	}
 	dispatch.ctr = nil
 }
 
-// Release the cache as soon as the sender is done. A recursive sender can
-// still have pending slots behind a terminal signal. Retain the same spool
-// until every receiver has joined, just as for allocation-account draining.
-func (dispatch *Dispatch) CleanupDeferredSpool() {
-	if dispatch.cleanupSpool == nil {
-		return
+func (dispatch *Dispatch) spoolPolicy() spoolcleanup.Policy {
+	return spoolcleanup.Policy{
+		PreservePrefix: dispatch.PreserveQueuedPrefixOnError,
+		Accounted:      dispatch.allocationAccount != nil,
 	}
-	dispatch.cleanupSpool.ReleaseCache()
-	if dispatch.allocationAccount != nil || dispatch.PreserveQueuedPrefixOnError {
-		return
-	}
-	dispatch.cleanupSpool = nil
 }
 
-// FinalizeDeferredSpool releases any retained spool batches after all
-// pipeline goroutines have quiesced.
+func (dispatch *Dispatch) CleanupDeferredSpool() {
+	dispatch.cleanupSpool = dispatch.spoolPolicy().ReleaseCache(dispatch.cleanupSpool)
+}
+
+// FinalizeDeferredSpool runs only after all consumers have quiesced.
 func (dispatch *Dispatch) FinalizeDeferredSpool() {
 	if dispatch.cleanupSpool != nil {
 		dispatch.cleanupSpool.FinalizeAfterConsumersQuiesced()
