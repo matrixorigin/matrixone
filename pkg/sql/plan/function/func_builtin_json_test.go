@@ -71,86 +71,86 @@ func TestJsonLengthOperator(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	// json_length with object: {"a":1,"b":2} → 2
-	checkNamedFunction(t, proc, jsonLength, "json_length with object: {\"a\":1,\"b\":2} -> 2",
+	checkNamedFunction(t, proc, JsonLength, "json_length with object: {\"a\":1,\"b\":2} -> 2",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1,"b":2}`}, nil),
 	)
 
 	// json_length with empty object: {} → 0
-	checkNamedFunction(t, proc, jsonLength, "json_length with empty object: {} -> 0",
+	checkNamedFunction(t, proc, JsonLength, "json_length with empty object: {} -> 0",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{}`}, nil),
 	)
 
 	// json_length with array: [1,2,3] → 3
-	checkNamedFunction(t, proc, jsonLength, "json_length with array: [1,2,3] -> 3",
+	checkNamedFunction(t, proc, JsonLength, "json_length with array: [1,2,3] -> 3",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`[1,2,3]`}, nil),
 	)
 
 	// json_length with empty array: [] → 0
-	checkNamedFunction(t, proc, jsonLength, "json_length with empty array: [] -> 0",
+	checkNamedFunction(t, proc, JsonLength, "json_length with empty array: [] -> 0",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`[]`}, nil),
 	)
 
 	// json_length with scalar string: "hello" → 1
-	checkNamedFunction(t, proc, jsonLength, "json_length with scalar string: \"hello\" -> 1",
+	checkNamedFunction(t, proc, JsonLength, "json_length with scalar string: \"hello\" -> 1",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`"hello"`}, nil),
 	)
 
 	// json_length with scalar number: 42 → 1
-	checkNamedFunction(t, proc, jsonLength, "json_length with scalar number: 42 -> 1",
+	checkNamedFunction(t, proc, JsonLength, "json_length with scalar number: 42 -> 1",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`42`}, nil),
 	)
 
 	// json_length with boolean true: true → 1
-	checkNamedFunction(t, proc, jsonLength, "json_length with boolean true: true -> 1",
+	checkNamedFunction(t, proc, JsonLength, "json_length with boolean true: true -> 1",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`true`}, nil),
 	)
 
 	// json_length with boolean false: false → 1
-	checkNamedFunction(t, proc, jsonLength, "json_length with boolean false: false -> 1",
+	checkNamedFunction(t, proc, JsonLength, "json_length with boolean false: false -> 1",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`false`}, nil),
 	)
 
 	// json_length with JSON null: null → 1 (#30781: literal null is a scalar)
-	checkNamedFunction(t, proc, jsonLength, "json_length with JSON null: null -> 1",
+	checkNamedFunction(t, proc, JsonLength, "json_length with JSON null: null -> 1",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`null`}, nil),
 	)
 
 	// json_length with SQL NULL → NULL
-	checkNamedFunction(t, proc, jsonLength, "json_length with SQL NULL -> NULL",
+	checkNamedFunction(t, proc, JsonLength, "json_length with SQL NULL -> NULL",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
 	)
 
 	// json_length with path extraction: {"a":{"b":[1,2,3]}}, $.a.b → 3
-	checkNamedFunction(t, proc, jsonLength, "json_length with path extraction: {\"a\":{\"b\":[1,2,3]}}, $.a.b -> 3",
+	checkNamedFunction(t, proc, JsonLength, "json_length with path extraction: {\"a\":{\"b\":[1,2,3]}}, $.a.b -> 3",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":{"b":[1,2,3]}}`}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.a.b`}, nil),
 	)
 
 	// json_length with path not found: {"a":1}, $.x → NULL
-	checkNamedFunction(t, proc, jsonLength, "json_length with path not found: {\"a\":1}, $.x -> NULL",
+	checkNamedFunction(t, proc, JsonLength, "json_length with path not found: {\"a\":1}, $.x -> NULL",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.x`}, nil),
 	)
 
 	// json_length with invalid JSON string → error
-	checkNamedFunction(t, proc, jsonLength, "json_length with invalid JSON string -> error",
+	checkNamedFunction(t, proc, JsonLength, "json_length with invalid JSON string -> error",
 		wantFunctionError(types.T_int64.ToType()),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`not-json`}, nil),
 	)
 	// json_length with wildcard path: {"a":{"x":1,"y":2}}, $.a.* → 2
-	checkNamedFunction(t, proc, jsonLength, "json_length with wildcard path: {\"a\":{\"x\":1,\"y\":2}}, $.a.* -> 2",
+	checkNamedFunction(t, proc, JsonLength, "json_length with wildcard path: {\"a\":{\"x\":1,\"y\":2}}, $.a.* -> 2",
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":{"x":1,"y":2}}`}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.a.*`}, nil),

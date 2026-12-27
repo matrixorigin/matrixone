@@ -59,35 +59,42 @@ func resultMPool(result vector.FunctionResultWrapper, proc *process.Process) *mp
 	return proc.Mp()
 }
 
+func registerFunction(fn FuncNew) {
+	if allSupportedFunctions[fn.functionId].Overloads != nil {
+		panic(fmt.Sprintf("duplicate SQL function ID %d", fn.functionId))
+	}
+	allSupportedFunctions[fn.functionId] = fn
+}
+
 // register all supported functions.
 func initAllSupportedFunctions() {
 	for _, fn := range supportedOperators {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedStringBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedDateAndTimeBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedMathBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedArrayOperations {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedControlBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedOthersBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 
 	for _, fn := range supportedWindowInNewFramework {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedAggInNewFramework {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 }
 

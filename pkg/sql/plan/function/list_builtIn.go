@@ -1255,21 +1255,6 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	// function `json_length`
-	{
-		functionId: JSON_LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_json}, returnsInt64, JsonLength),
-			scalarOverload(1, []types.T{types.T_varchar}, returnsInt64, JsonLength),
-			scalarOverload(2, []types.T{types.T_json, types.T_varchar}, returnsInt64, JsonLength),
-			scalarOverload(3, []types.T{types.T_varchar, types.T_varchar}, returnsInt64, JsonLength),
-		},
-	},
-
 	// function `json_storage_size`
 	{
 		functionId: JSON_STORAGE_SIZE,
@@ -2273,7 +2258,7 @@ var supportedStringBuiltIns = []FuncNew{
 		layout:     STANDARD_FUNCTION,
 		checkFn:    jsonLengthCheckFn,
 		Overloads: []overload{
-			scalarOverload(0, []types.T{}, returnsInt64, jsonLength),
+			scalarOverload(0, []types.T{}, returnsInt64, JsonLength),
 		},
 	},
 
