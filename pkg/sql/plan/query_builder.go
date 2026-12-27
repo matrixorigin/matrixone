@@ -4478,7 +4478,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if builder.qry.Nodes[lastNodeID].NodeType != plan.Node_PROJECT {
 		for i := 0; i < resultLen; i++ {
 			ctx.results = append(ctx.results, &plan.Expr{
-				Typ: ctx.projects[i].Typ,
+				Typ: *projectedColumnType(ctx.projects[i]),
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
 						RelPos: resultSourceTag,
@@ -10626,7 +10626,9 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
 			pos = raw
 		}
-		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
+		// The transparent result slot after ORDER BY or DISTINCT must
+		// retain the original expression's collation precedence.
+		ref := GetColExpr(*projectedColumnType(ctx.projects[pos]), sourceTag, pos)
 		// HAVING read the shared, unrounded slot. Apply its visible type in
 		// the existing result projection without re-evaluating the alias.
 		if display, ok := ctx.quotients.columns[pos]; ok && !ctx.division.working {

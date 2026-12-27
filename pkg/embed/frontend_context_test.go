@@ -1734,14 +1734,24 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 			col  string
 			want bool
 		}{{"ci", true}, {"u", true}, {"b", false}} {
-			q := fmt.Sprintf("select (id,%[1]s)=(1,'alice'), (id,%[1]s)=(select 1,'alice'), (id,%[1]s)<(select 1,'alice') from names_24500", tc.col)
+			q := fmt.Sprintf(`select (id,%[1]s)=(1,'alice'),
+ (id,%[1]s)=(select 1,'alice'),
+ (id,%[1]s)<(select 1,'alice'),
+ (id,%[1]s)=(select 1,'alice' order by 1 limit 1),
+ (id,%[1]s)=(select distinct 1,'alice'),
+ (id,%[1]s)=(select 1,'alice' collate utf8mb4_bin order by 1),
+ (id,%[1]s)=(select distinct 1,'alice' collate utf8mb4_general_ci) from names_24500`, tc.col)
 			check := func(row *sql.Row) {
 				t.Helper()
-				var direct, projected, less bool
-				require.NoError(t, row.Scan(&direct, &projected, &less), q)
+				var direct, projected, less, ordered, distinct, explicitBin, explicitCI bool
+				require.NoError(t, row.Scan(&direct, &projected, &less, &ordered, &distinct, &explicitBin, &explicitCI), q)
 				require.Equal(t, tc.want, direct, q)
 				require.Equal(t, direct, projected, q)
 				require.Equal(t, !tc.want, less, q)
+				require.Equal(t, direct, ordered, q)
+				require.Equal(t, direct, distinct, q)
+				require.False(t, explicitBin, q)
+				require.True(t, explicitCI, q)
 			}
 			check(conn.QueryRowContext(ctx, q))
 			func() {
