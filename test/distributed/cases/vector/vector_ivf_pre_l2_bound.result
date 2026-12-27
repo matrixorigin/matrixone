@@ -143,4 +143,19 @@ select id from history_docs where file_id=7 and l2_distance(v,'[0,0]')<=2 order 
 id
 2
 drop snapshot ivf_pre_l2_history_snap;
+drop index idx_v on covered_docs;
+create index idx_v using ivfflat on covered_docs(v) lists=1 op_type 'vector_l2_ops' include(file_id);
+explain analyze select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7
+and l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) <= 1.41421355
+order by d limit 4 by rank with option 'mode=pre';
+-- @regex("Limit: 2097151", true)
+-- @regex("Index Table Scan.*covered_docs[.]idx_file", true)
+-- @regex("Table Function on ivf_search", true)
+➤ ap query plan on one cn(2 core)[12,-1,0]
+select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7
+and l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) <= 1.41421355
+order by d limit 4 by rank with option 'mode=pre';
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135381698608
 drop database ivf_pre_l2_bound;

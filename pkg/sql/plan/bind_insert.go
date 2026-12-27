@@ -1720,7 +1720,23 @@ func (builder *QueryBuilder) appendChildFKMatch(
 			return node, ok, err
 		}
 	}
-	return builder.insertMarkJoin(child, parent, predicates, nil, false, ctx)
+	// Keep the loop predicate until the optimizer has costed the locked
+	// input. A MARK with one exact key can return UNKNOWN (including for
+	// an absent key when some parent key is NULL). Only TRUE is a witness.
+	// The separate per-component isnull tests still own MATCH SIMPLE.
+	canHash := mode == fkCheckInput && builder.qry.StmtType == plan.Query_INSERT &&
+		len(predicates) == 1 && !predicates[0].Typ.NotNullable && exactFKColumnEqualities(predicates)
+	id, mark, err := builder.insertMarkJoin(child, parent, predicates, nil, false, ctx)
+	if err != nil || !canHash {
+		return id, mark, err
+	}
+	if builder.nullableInsertFKMarks == nil {
+		builder.nullableInsertFKMarks = make(map[int32]bool)
+	}
+	builder.nullableInsertFKMarks[id] = true
+	mark.Typ.NotNullable = false
+	ok, err := builder.applyExistenceGates(mark, nil, false)
+	return id, ok, err
 }
 
 func (builder *QueryBuilder) assertParentExists(ok *Expr) (*Expr, error) {
@@ -1858,7 +1874,7 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 			return nil, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "invalid ON DUPLICATE KEY UPDATE assignment")
 		}
 		if bindCtx != nil && bindCtx.insertAlias != nil {
-			if err := binder.checkTargetQualifier(assignment.Names[0]); err != nil {
+			if err := checkTargetQualifier(builder.GetContext(), tableDef, assignment.Names[0]); err != nil {
 				return nil, nil, nil, err
 			}
 		}
@@ -1880,7 +1896,7 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 			if col.Typ.AutoIncr {
 				return nil, nil, nil, moerr.NewUnsupportedDML(builder.GetContext(), "auto_increment default value")
 			}
-			expr, err = builder.insertColumnDefault(col)
+			expr, err = updateDefault(builder.GetContext(), col, builder.isInsertIgnore)
 		} else {
 			expr, err = binder.BindAssignmentExpr(assignment.Expr, col.Typ)
 		}
@@ -3857,7 +3873,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 			projList2 = append(projList2, nil)
 			colName2Idx[tableDef.Name+"."+col.Name] = int32(len(projList2) - 1)
 		} else {
-			defExpr, err := builder.insertColumnDefault(col)
+			defExpr, err := assignmentDefault(builder.GetContext(), col, builder.isInsertIgnore)
 			if err != nil {
 				return 0, nil, nil, err
 			}
@@ -4056,7 +4072,7 @@ func (builder *QueryBuilder) buildValueScan(
 		colTyp := makeTypeByPlan2Type(col.Typ)
 		var defExpr *plan.Expr
 		if isAllDefault {
-			defExpr, err := builder.insertColumnDefault(col)
+			defExpr, err := assignmentDefault(builder.GetContext(), col, builder.isInsertIgnore)
 			if err != nil {
 				return 0, err
 			}
@@ -4077,7 +4093,9 @@ func (builder *QueryBuilder) buildValueScan(
 				if colRefAsDefault {
 					return &NewReplaceValueBinder(builder.GetContext(), builder, nil, typ, tableDef).baseBinder
 				}
-				return &NewDefaultBinder(builder.GetContext(), builder, nil, typ, nil).baseBinder
+				values := NewDefaultBinder(builder.GetContext(), builder, nil, typ, nil)
+				values.defaultTable = tableDef
+				return &values.baseBinder
 			}
 			binder, funcBinder := newBinder(col.Typ), newBinder(Type{})
 			numeric := isNumericAssignmentTarget(col.Typ)
@@ -4116,7 +4134,7 @@ func (builder *QueryBuilder) buildValueScan(
 				}
 
 				if _, ok := r[i].(*tree.DefaultVal); ok {
-					defExpr, err = builder.insertColumnDefault(col)
+					defExpr, err = assignmentDefault(builder.GetContext(), col, builder.isInsertIgnore)
 					if err != nil {
 						return 0, err
 					}
@@ -4201,25 +4219,6 @@ func (builder *QueryBuilder) buildValueScan(
 	}, bindCtx)
 
 	return nodeID, nil
-}
-
-// DROP DEFAULT removes the implicit default without prohibiting explicit NULL.
-func (builder *QueryBuilder) insertColumnDefault(col *plan.ColDef) (*Expr, error) {
-	if col.Default.GetDefaultDropped() && !builder.isInsertIgnore && !col.Typ.AutoIncr {
-		builder.hasUntrackedSessionDependency = true
-		mode, err := builder.compCtx.ResolveVariable("sql_mode", true, false)
-		if err != nil {
-			return nil, err
-		}
-		if s, ok := mode.(string); ok {
-			for _, flag := range strings.Split(s, ",") {
-				if strings.EqualFold(flag, "STRICT_TRANS_TABLES") || strings.EqualFold(flag, "STRICT_ALL_TABLES") {
-					return nil, moerr.WithMySQLDiagnostic(moerr.NewInvalidInputf(builder.GetContext(), "Field '%s' doesn't have a default value", col.Name), moerr.ER_NO_DEFAULT_FOR_FIELD, "HY000")
-				}
-			}
-		}
-	}
-	return getDefaultExpr(builder.GetContext(), col)
 }
 
 // Number incoming rows before snapshot probes, which can reorder the source.

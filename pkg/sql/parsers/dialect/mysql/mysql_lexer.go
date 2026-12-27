@@ -34,6 +34,12 @@ type MySQLParser struct {
 	// parser  yyParserImpl
 }
 
+// JSONTablePolicyWarnings returns warning counts indexed by statement position
+// from the last successful parse.
+func (p *MySQLParser) JSONTablePolicyWarnings() map[int]uint64 {
+	return p.lexer.jsonTablePolicyWarnings
+}
+
 func integralToUint64(v any) uint64 {
 	switch value := v.(type) {
 	case int64:
@@ -134,13 +140,25 @@ func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode stri
 // ParseWithSQLModeAndParamCount also returns the number of parameter markers
 // assigned by the parser. Callers preparing SQL require exactly one statement.
 func ParseWithSQLModeAndParamCount(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, int, error) {
+	stmts, diagnostics, err := ParseWithSQLModeAndDiagnostics(ctx, sql, lower, sqlMode)
+	return stmts, diagnostics.ParamCount, err
+}
+
+type ParseDiagnostics struct {
+	ParamCount              int
+	JSONTablePolicyWarnings map[int]uint64
+}
+
+// ParseWithSQLModeAndDiagnostics returns diagnostics from this parse. Counts
+// are published only after the complete statement batch parses successfully.
+func ParseWithSQLModeAndDiagnostics(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, ParseDiagnostics, error) {
 	lexer := NewLexerWithSQLMode(dialect.MYSQL, sql, lower, ParseSQLModeFlags(sqlMode))
 	defer PutScanner(lexer.scanner)
 	if yyParse(lexer) != 0 {
 		for _, s := range lexer.stmts {
 			s.Free()
 		}
-		return nil, 0, lexer.scanner.LastError
+		return nil, ParseDiagnostics{}, lexer.scanner.LastError
 	}
 	if len(lexer.stmts) == 0 {
 		/**
@@ -152,9 +170,12 @@ func ParseWithSQLModeAndParamCount(ctx context.Context, sql string, lower int64,
 		but, the mysql server responds ok to the client.
 		so, we return an EmptyStmt that does nothing beside responding ok.
 		*/
-		return []tree.Statement{&tree.EmptyStmt{}}, 0, nil
+		return []tree.Statement{&tree.EmptyStmt{}}, ParseDiagnostics{}, nil
 	}
-	return lexer.stmts, lexer.paramIndex, nil
+	return lexer.stmts, ParseDiagnostics{
+		ParamCount:              lexer.paramIndex,
+		JSONTablePolicyWarnings: lexer.jsonTablePolicyWarnings,
+	}, nil
 }
 
 func ParseOne(ctx context.Context, sql string, lower int64) (tree.Statement, error) {
@@ -195,30 +216,31 @@ type cteEffectBinding struct {
 }
 
 type Lexer struct {
-	selectAssignment      string
-	scanner               *Scanner
-	stmts                 []tree.Statement
-	paramIndex            int
-	statementParamStart   int
-	lower                 int64
-	lastToken             int
-	previousToken         int
-	changeColState        uint8
-	inAlterTable          bool
-	parenDepth            int
-	alterCheckName        tree.Identifier
-	topLevelSemicolonEnds []int
-	sqlMode               SQLModeFlags
-	parseFirst            bool
-	stopLexing            bool
-	statementEnd          int
-	effects               []selectEffectAt
-	cteEffects            map[string]selectEffects
-	cteBindings           []cteEffectBinding
-	calcFoundRowsCount    int
-	pendingSelectLockMod  selectLockModifier
-	lateralFrame          lateralFrameState
-	lateralStack          []lateralFrameState
+	selectAssignment        string
+	scanner                 *Scanner
+	stmts                   []tree.Statement
+	paramIndex              int
+	statementParamStart     int
+	lower                   int64
+	lastToken               int
+	previousToken           int
+	changeColState          uint8
+	inAlterTable            bool
+	parenDepth              int
+	alterCheckName          tree.Identifier
+	topLevelSemicolonEnds   []int
+	sqlMode                 SQLModeFlags
+	parseFirst              bool
+	stopLexing              bool
+	statementEnd            int
+	effects                 []selectEffectAt
+	cteEffects              map[string]selectEffects
+	cteBindings             []cteEffectBinding
+	calcFoundRowsCount      int
+	pendingSelectLockMod    selectLockModifier
+	jsonTablePolicyWarnings map[int]uint64
+	lateralFrame            lateralFrameState
+	lateralStack            []lateralFrameState
 }
 
 type lateralClauseState uint8
@@ -301,6 +323,7 @@ func NewLexerWithSQLMode(dialectType dialect.DialectType, sql string, lower int6
 func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.scanner = s
 	l.stmts = nil
+	l.jsonTablePolicyWarnings = nil
 	l.paramIndex = 0
 	l.statementParamStart = 0
 	l.lower = lower
@@ -351,13 +374,6 @@ func (l *Lexer) Lex(lval *yySymType) int {
 			*l.scanner = ahead
 			l.lastToken = ASSIGNMENT
 			return l.Lex(lval)
-		}
-	}
-	if typ == DEFAULT && (l.lastToken == SELECT || l.lastToken == ',' || l.lastToken == '(') {
-		ahead := *l.scanner
-		if next, _ := ahead.Scan(); next == '(' {
-			typ = ID
-			str = "default"
 		}
 	}
 
@@ -1121,6 +1137,13 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) bool {
 		l.stopLexing = true
 	}
 	return true
+}
+
+func (l *Lexer) recordJSONTablePolicyWarning() {
+	if l.jsonTablePolicyWarnings == nil {
+		l.jsonTablePolicyWarnings = make(map[int]uint64)
+	}
+	l.jsonTablePolicyWarnings[len(l.stmts)]++
 }
 
 func (l *Lexer) AppendTopLevelSemicolon(end int) {

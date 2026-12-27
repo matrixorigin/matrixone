@@ -682,12 +682,12 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 				pat := functionUtil.QuickBytesToStr(v2)
 				otherNull := null1 || null3 || null4
 				if matchTypes != nil {
-					reg, err := op.regMap.compileRegexpSubstrPattern(pat, pureMatchType)
+					reg, ext, err := op.regMap.compileRegexpForSubject(pat, pureMatchType, functionUtil.QuickBytesToStr(v1), regexp2MaxPatternBytes)
 					if err != nil {
 						return err
 					}
 					if !otherNull {
-						match, res, err := regularSubstrWithCompiled(reg, functionUtil.QuickBytesToStr(v1), pos, ocur)
+						match, res, err := regularSubstrWithCompiled(reg, ext, functionUtil.QuickBytesToStr(v1), pos, ocur)
 						if err != nil {
 							return err
 						}
@@ -1037,7 +1037,7 @@ func (rs *regexpSet) matchPredicate(pat, str string, ci bool) (bool, error) {
 }
 
 func (rs *regexpSet) matchPredicateWithMatchType(pat, str, pureMatchType string) (bool, error) {
-	reg, ext, err := rs.compilePredicateMatcher(pat, pureMatchType)
+	reg, ext, err := rs.compileRegexpForSubject(pat, pureMatchType, str, regexp2MaxPatternBytes)
 	if err != nil {
 		return false, err
 	}
@@ -1059,6 +1059,12 @@ func (rs *regexpSet) compilePredicateMatcher(pat, pureMatchType string) (*regexp
 }
 
 func (rs *regexpSet) compilePredicateMatcherWithLimit(pat, pureMatchType string, maxBytes int) (*regexp.Regexp, *regexp2.Regexp, error) {
+	return rs.compileRegexpForSubject(pat, pureMatchType, "", maxBytes)
+}
+
+// Most patterns can be cached by source and flags alone. A grapheme escape
+// depends on the subject's cluster boundaries and must not enter that cache.
+func (rs *regexpSet) compileRegexpForSubject(pat, pureMatchType, subject string, maxBytes int) (*regexp.Regexp, *regexp2.Regexp, error) {
 	if err := validateRegexpRawPattern(pat); err != nil {
 		return nil, nil, err
 	}
@@ -1072,12 +1078,18 @@ func (rs *regexpSet) compilePredicateMatcherWithLimit(pat, pureMatchType string,
 	if err == nil {
 		return reg, nil, nil
 	}
-	if !extendedPredicateSyntax(pat) {
+	extended := extendedPredicateSyntax(pat)
+	hasX := strings.Contains(pat, `\X`)
+	if !extended && !mayContainRegexpPossessive(pat) && !hasX {
 		return nil, nil, err
 	}
-	r2Pat, limitErr := buildRegexp2Pattern(pat, pureMatchType, lineMode, maxBytes)
+	clusters := regexpClusterPattern{subject: subject}
+	r2Pat, possessive, limitErr := buildRegexp2Pattern(pat, pureMatchType, lineMode, maxBytes, &clusters)
 	if limitErr != nil {
 		return nil, nil, limitErr
+	}
+	if !extended && !possessive && clusters.pattern == "" {
+		return nil, nil, err
 	}
 	// Clone both key and compiled source so neither can alias a reusable zero-copy vector buffer.
 	ownedKey := strings.Clone(rule)
@@ -1087,6 +1099,9 @@ func (rs *regexpSet) compilePredicateMatcherWithLimit(pat, pureMatchType string,
 		return nil, nil, err
 	}
 	re.MatchTimeout = 100 * time.Millisecond
+	if clusters.pattern != "" {
+		return nil, re, nil
+	}
 	if rs.extended == nil || len(rs.extended) >= mapSizeForRegexp {
 		rs.extended = make(map[regexpCacheKey]*regexp2.Regexp)
 	}
@@ -1111,9 +1126,9 @@ func regexp2PatternTooLargeErr(maxBytes int) error {
 
 // buildRegexp2Pattern enforces the #30646 raw and generated pattern admission
 // bound before allocating an expanded fallback pattern.
-func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, maxBytes int) (string, error) {
+func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, maxBytes int, clusters *regexpClusterPattern) (string, bool, error) {
 	if len(pat) > maxBytes {
-		return "", regexp2PatternTooLargeErr(maxBytes)
+		return "", false, regexp2PatternTooLargeErr(maxBytes)
 	}
 	flags := strings.ReplaceAll(pureMatchType, "u", "")
 	prefix := ""
@@ -1127,19 +1142,22 @@ func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, ma
 	}
 	bodyLimit := maxBytes - len(prefix) - len(guard)
 	if bodyLimit < 0 {
-		return "", regexp2PatternTooLargeErr(maxBytes)
+		return "", false, regexp2PatternTooLargeErr(maxBytes)
 	}
-	body := pat
-	if wideMultiline || strings.Contains(pat, `\Q`) {
-		var err error
-		body, err = rewriteRegexp2Pattern(pat, wideMultiline, bodyLimit, maxBytes)
+	body, possessive, err := rewriteRegexp2Possessive(pat, bodyLimit, maxBytes)
+	if err != nil {
+		return "", false, err
+	}
+	if wideMultiline || strings.Contains(body, `\Q`) || strings.Contains(body, `\X`) ||
+		strings.Contains(body, "(?<") || strings.Contains(body, "(?'") || strings.Contains(body, "(?P<") {
+		body, err = rewriteRegexp2Pattern(body, wideMultiline, bodyLimit, maxBytes, clusters)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 	} else if len(body) > bodyLimit {
-		return "", regexp2PatternTooLargeErr(maxBytes)
+		return "", false, regexp2PatternTooLargeErr(maxBytes)
 	}
-	return prefix + guard + body, nil
+	return prefix + guard + body, possessive, nil
 }
 
 // rewriteRegexp2Pattern translates \Q...\E quotes (not supported natively by
@@ -1147,10 +1165,16 @@ func buildRegexp2Pattern(pat, pureMatchType string, lineMode regexp.LineMode, ma
 // ^ and $ anchors outside character classes (including nested POSIX/subtraction
 // classes), quotes, (?#...) comments, and (?x) free-spacing # line comments,
 // while bounding every append to bodyLimit.
-func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes int) (string, error) {
+func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes int, clusters *regexpClusterPattern) (string, error) {
+	return rewriteRegexp2PatternWithCaptureOrder(pat, wideMultiline, bodyLimit, maxBytes, clusters, true)
+}
+
+func rewriteRegexp2PatternWithCaptureOrder(pat string, wideMultiline bool, bodyLimit, maxBytes int, clusters *regexpClusterPattern, sqlCaptureOrder bool) (string, error) {
 	var b strings.Builder
 	b.Grow(min(len(pat), bodyLimit))
-	type mode struct{ multiline, freeSpacing bool }
+	type mode struct{ multiline, freeSpacing, explicitCapture bool }
+	captures := 0
+	seenNamed := false
 	current := mode{multiline: wideMultiline}
 	var scopes []mode
 	for i := 0; i < len(pat); {
@@ -1191,6 +1215,13 @@ func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes i
 					i = nextIdx
 					continue
 				}
+				if i+1 < len(pat) && pat[i+1] == 'X' {
+					var err error
+					replacement, err = clusters.expand(maxBytes)
+					if err != nil {
+						return "", err
+					}
+				}
 				end = i + regexp2EscapeTokenLen(pat, i, false)
 			case '[':
 				end = regexp2CharClassEnd(pat, i)
@@ -1199,10 +1230,41 @@ func rewriteRegexp2Pattern(pat string, wideMultiline bool, bodyLimit, maxBytes i
 					if scoped {
 						scopes = append(scopes, current)
 					}
-					current = mode{multiline: nextM, freeSpacing: nextX}
+					current.multiline, current.freeSpacing = nextM, nextX
+					neg := false
+					for _, option := range pat[i+2 : next-1] {
+						switch option {
+						case '-', '+':
+							neg = option == '-'
+						case 'n', 'N':
+							current.explicitCapture = !neg
+						}
+					}
 					end = next
 				} else {
 					scopes = append(scopes, current)
+					// ICU numbers all captures in opening-parenthesis order.
+					// regexp2 assigns unnamed groups first. Reserve the SQL
+					// slot for each ordinary capture after the first named
+					// one so both pattern and replacement references agree.
+					switch {
+					case !sqlCaptureOrder:
+					case strings.HasPrefix(pat[i:], "(?("):
+						// Conditional groups use regexp2 numbering. Leave the
+						// condition header and all capture slots as written.
+						return rewriteRegexp2PatternWithCaptureOrder(pat, wideMultiline, bodyLimit, maxBytes, clusters, false)
+					case strings.HasPrefix(pat[i:], "(?<="), strings.HasPrefix(pat[i:], "(?<!"):
+						// Neither lookbehind assertion introduces a capture.
+					case strings.HasPrefix(pat[i:], "(?<"), strings.HasPrefix(pat[i:], "(?'"),
+						strings.HasPrefix(pat[i:], "(?P<"):
+						captures++
+						seenNamed = true
+					case !current.explicitCapture && !strings.HasPrefix(pat[i:], "(?"):
+						captures++
+						if seenNamed {
+							replacement = fmt.Sprintf("(?<%d>", captures)
+						}
+					}
 				}
 			case ')':
 				if n := len(scopes); n > 0 {
@@ -1431,6 +1493,235 @@ func regexp2InlineOptions(pat string, start int, curM, curX bool) (next int, mul
 	return 0, curM, curX, false, false
 }
 
+// regexp2NamedGroupEnd recognizes simple named capture headers. Numeric
+// slots and balancing groups are left to the original regexp2 parser.
+func regexp2NamedGroupEnd(pat string, start int) int {
+	nameStart, close := start+3, byte('>')
+	switch {
+	case strings.HasPrefix(pat[start:], "(?<"):
+	case strings.HasPrefix(pat[start:], "(?P<"):
+		nameStart++
+	case strings.HasPrefix(pat[start:], "(?'"):
+		close = '\''
+	default:
+		return 0
+	}
+	if nameStart >= len(pat) || !isRegexpWordByte(pat[nameStart]) ||
+		(pat[nameStart] >= '0' && pat[nameStart] <= '9') {
+		return 0
+	}
+	i := nameStart + 1
+	for i < len(pat) && isRegexpWordByte(pat[i]) {
+		i++
+	}
+	if i < len(pat) && pat[i] == close {
+		return i + 1
+	}
+	return 0
+}
+
+func mayContainRegexpPossessive(pat string) bool {
+	for i := 1; i < len(pat); i++ {
+		if pat[i] == '+' && strings.IndexByte("+*?}", pat[i-1]) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// regexpQuantifierEnd consumes an ordinary repetition operator. regexp2
+// validates the numeric limits after the rewrite.
+func regexpQuantifierEnd(pat string, i int) int {
+	switch pat[i] {
+	case '+', '*', '?':
+		return i + 1
+	case '{':
+		j := i + 1
+		for j < len(pat) && pat[j] >= '0' && pat[j] <= '9' {
+			j++
+		}
+		if j == i+1 {
+			return i
+		}
+		if j < len(pat) && pat[j] == ',' {
+			j++
+			for j < len(pat) && pat[j] >= '0' && pat[j] <= '9' {
+				j++
+			}
+		}
+		if j < len(pat) && pat[j] == '}' {
+			return j + 1
+		}
+	}
+	return i
+}
+
+// rewriteRegexp2Possessive turns a possessive repetition into an atomic
+// group around the atom and its greedy repetition. Record byte offsets so
+// that nested repetitions require just one output allocation.
+// An ambiguous atom or a repeated quantifier leaves the pattern unchanged
+// so the matcher still reports its original syntax error.
+func rewriteRegexp2Possessive(pat string, bodyLimit, maxBytes int) (string, bool, error) {
+	if !mayContainRegexpPossessive(pat) {
+		return pat, false, nil
+	}
+	type group struct {
+		atom        int
+		freeSpacing bool
+	}
+	var groups []group
+	var opens, closes map[int]struct{}
+	const atomicOpen = "(?>"
+	freeSpacing := false
+	atom := -1
+	afterPossessive := false
+	for i := 0; i < len(pat); {
+		switch {
+		case strings.HasPrefix(pat[i:], "(?#"):
+			end := strings.IndexByte(pat[i+3:], ')')
+			if end < 0 {
+				return pat, false, nil
+			}
+			i += 4 + end
+			continue
+		case freeSpacing && pat[i] == '#':
+			end := strings.IndexByte(pat[i:], '\n')
+			if end < 0 {
+				i = len(pat)
+			} else {
+				i += end + 1
+			}
+			continue
+		case freeSpacing && strings.IndexByte(" \t\r\n\f", pat[i]) >= 0:
+			i++
+			continue
+		}
+
+		if end := regexpQuantifierEnd(pat, i); end > i {
+			if afterPossessive {
+				return pat, false, nil
+			}
+			if end < len(pat) && pat[end] == '+' {
+				if atom < 0 {
+					return pat, false, nil
+				}
+				if len(pat)+len(atomicOpen)*(len(closes)+1) > bodyLimit {
+					return "", false, regexp2PatternTooLargeErr(maxBytes)
+				}
+				if opens == nil {
+					opens, closes = make(map[int]struct{}), make(map[int]struct{})
+				}
+				opens[atom], closes[end] = struct{}{}, struct{}{}
+				afterPossessive = true
+				end++
+			} else if end < len(pat) && pat[end] == '?' {
+				end++
+			}
+			atom = -1
+			i = end
+			continue
+		}
+
+		afterPossessive = false
+		switch pat[i] {
+		case '\\':
+			atom = i
+			if i+1 < len(pat) && pat[i+1] == 'Q' {
+				atom = -1
+				end := strings.Index(pat[i+2:], `\E`)
+				if end < 0 {
+					i = len(pat)
+				} else {
+					i += end + 4
+				}
+			} else if i+1 < len(pat) && pat[i+1] >= '0' && pat[i+1] <= '9' {
+				// regexp2 can read numeric escapes as backreferences or octal
+				// literals. Their extent depends on the capture table.
+				atom = -1
+				i += 2
+				for i < len(pat) && pat[i] >= '0' && pat[i] <= '9' {
+					i++
+				}
+			} else {
+				if i+1 < len(pat) && strings.IndexByte("AbBGZz", pat[i+1]) >= 0 {
+					atom = -1
+				}
+				size := regexp2EscapeTokenLen(pat, i, false)
+				if size == 2 && i+2 < len(pat) {
+					esc, opener := pat[i+1], pat[i+2]
+					if esc == 'p' || esc == 'P' || (esc == 'x' && opener == '{') ||
+						(esc == 'k' && (opener == '<' || opener == '\'')) {
+						return pat, false, nil
+					}
+				}
+				i += size
+			}
+		case '[':
+			atom = i
+			i = regexp2CharClassEnd(pat, i)
+		case '(':
+			atom = -1
+			groupAtom, end := i, i+1
+			if end < len(pat) && pat[end] == '?' {
+				if next, _, x, scoped, ok := regexp2InlineOptions(pat, i, false, freeSpacing); ok {
+					if scoped {
+						groups = append(groups, group{groupAtom, freeSpacing})
+					}
+					freeSpacing, i = x, next
+					continue
+				}
+				switch {
+				case strings.HasPrefix(pat[i:], "(?:") || strings.HasPrefix(pat[i:], "(?>"):
+					end = i + 3
+				case strings.HasPrefix(pat[i:], "(?=") || strings.HasPrefix(pat[i:], "(?!"):
+					groupAtom, end = -1, i+3
+				case strings.HasPrefix(pat[i:], "(?<=") || strings.HasPrefix(pat[i:], "(?<!"):
+					groupAtom, end = -1, i+4
+				default:
+					end = regexp2NamedGroupEnd(pat, i)
+					if end == 0 {
+						return pat, false, nil
+					}
+				}
+			}
+			groups = append(groups, group{groupAtom, freeSpacing})
+			i = end
+		case ')':
+			if len(groups) == 0 {
+				return pat, false, nil
+			}
+			last := groups[len(groups)-1]
+			atom, freeSpacing = last.atom, last.freeSpacing
+			groups = groups[:len(groups)-1]
+			i++
+		case '^', '$', '|', '{', '}':
+			atom = -1
+			i++
+		default:
+			atom = i
+			_, size := utf8.DecodeRuneInString(pat[i:])
+			i += size
+		}
+	}
+	if len(groups) != 0 || len(closes) == 0 {
+		return pat, false, nil
+	}
+
+	var b strings.Builder
+	b.Grow(len(pat) + len(atomicOpen)*len(closes))
+	for i := 0; i < len(pat); i++ {
+		if _, ok := opens[i]; ok {
+			b.WriteString(atomicOpen)
+		}
+		if _, ok := closes[i]; ok {
+			b.WriteByte(')')
+		} else {
+			b.WriteByte(pat[i])
+		}
+	}
+	return b.String(), true, nil
+}
+
 func extendedPredicateSyntax(pat string) bool {
 	for i := 0; i < len(pat); i++ {
 		if pat[i] == '\\' {
@@ -1610,26 +1901,12 @@ func (rs *regexpSet) validateRegexpBeforeNullableResult(pat, pureMatchType, func
 		return err
 	}
 	if otherArgNull {
-		_, _, err := rs.getRegularMatcherInfoWithLineMode(
-			regexpPatternWithPureMatchType(pat, pureMatchType),
-			regexpLineMode(pureMatchType),
-		)
+		_, _, err := rs.compilePredicateMatcher(pat, pureMatchType)
 		if err != nil {
 			return regexpCompileError(functionName, pat, err)
 		}
 	}
 	return nil
-}
-
-func (rs *regexpSet) compileRegexpSubstrPattern(pat, pureMatchType string) (*regexp.Regexp, error) {
-	if err := validateRegexpRawPattern(pat); err != nil {
-		return nil, err
-	}
-	reg, _, err := rs.getRegularMatcherInfoWithLineMode(
-		regexpPatternWithPureMatchType(pat, pureMatchType),
-		regexpLineMode(pureMatchType),
-	)
-	return reg, err
 }
 
 func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64) (match bool, substr string, err error) {
@@ -1641,18 +1918,14 @@ func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64
 	if occurrence < 1 {
 		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
 	}
-	reg, err := rs.getRegularMatcher(pat)
+	reg, ext, err := rs.compileRegexpForSubject(pat, "", str, regexp2MaxPatternBytes)
 	if err != nil {
 		return false, "", err
 	}
-	selected, found := regexpNthMatchFrom(reg, str, start, occurrence)
-	if !found {
-		return false, "", nil
-	}
-	return true, str[selected[0]:selected[1]], nil
+	return regexpSubstrFrom(reg, ext, str, start, occurrence)
 }
 
-func regularSubstrWithCompiled(reg *regexp.Regexp, str string, pos, occurrence int64) (match bool, substr string, err error) {
+func regularSubstrWithCompiled(reg *regexp.Regexp, ext *regexp2.Regexp, str string, pos, occurrence int64) (match bool, substr string, err error) {
 	start := regexpStartOffset(str, pos)
 	// A position immediately after the last character is searchable;
 	// offsets beyond it map to the same byte offset but remain invalid.
@@ -1661,6 +1934,17 @@ func regularSubstrWithCompiled(reg *regexp.Regexp, str string, pos, occurrence i
 	}
 	if occurrence < 1 {
 		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+	}
+	return regexpSubstrFrom(reg, ext, str, start, occurrence)
+}
+
+func regexpSubstrFrom(reg *regexp.Regexp, ext *regexp2.Regexp, str string, start int, occurrence int64) (bool, string, error) {
+	if ext != nil {
+		m, err := regexp2NthMatch(ext, str, start, occurrence)
+		if err != nil || m == nil {
+			return false, "", err
+		}
+		return true, m.String(), nil
 	}
 	selected, found := regexpNthMatchFrom(reg, str, start, occurrence)
 	if !found {
@@ -1674,10 +1958,7 @@ func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, oc
 }
 
 func (rs *regexpSet) regularReplaceWithMatchType(pat string, str string, repl string, pos, occurrence int64, pureMatchType string) (r string, err error) {
-	reg, mayMatchEmpty, err := rs.getRegularMatcherInfoWithLineMode(
-		regexpPatternWithPureMatchType(pat, pureMatchType),
-		regexpLineMode(pureMatchType),
-	)
+	reg, ext, err := rs.compileRegexpForSubject(pat, pureMatchType, str, regexp2MaxPatternBytes)
 	if err != nil {
 		return "", regexpCompileError("regexp_replace", pat, err)
 	}
@@ -1694,6 +1975,9 @@ func (rs *regexpSet) regularReplaceWithMatchType(pat string, str string, repl st
 	if len(str) == 0 {
 		return str, nil
 	}
+	if ext != nil {
+		return regexp2Replace(ext, str, repl, start, occurrence, regexpReplaceMaxResultBytes)
+	}
 	if regexpReplacementNeedsExpansion(repl) {
 		return regularReplaceWithTemplate(reg, str, repl, start, occurrence, regexpReplaceMaxResultBytes)
 	}
@@ -1703,7 +1987,8 @@ func (rs *regexpSet) regularReplaceWithMatchType(pat string, str string, repl st
 			return regexpReplaceLiteralWithLimit(reg, str, repl, start, occurrence, regexpReplaceMaxResultBytes)
 		}
 	}
-	return regularReplaceLiteral(reg, str, repl, start, occurrence, mayMatchEmpty), nil
+	key := regexpCacheKey{pattern: regexpPatternWithPureMatchType(pat, pureMatchType), lineMode: regexpLineMode(pureMatchType)}
+	return regularReplaceLiteral(reg, str, repl, start, occurrence, rs.mayMatchEmpty[key]), nil
 }
 
 func regularReplaceLiteral(reg *regexp.Regexp, str, repl string, startByte int, occurrence int64, mayMatchEmpty bool) string {
@@ -1743,15 +2028,12 @@ func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64,
 }
 
 func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occurrence int64, retOption int8, pureMatchType string) (index int64, err error) {
-	reg, _, err := rs.getRegularMatcherInfoWithLineMode(
-		regexpPatternWithPureMatchType(pat, pureMatchType),
-		regexpLineMode(pureMatchType),
-	)
+	start := regexpStartOffset(str, pos)
+	reg, ext, err := rs.compileRegexpForSubject(pat, pureMatchType, str[start:], regexp2MaxPatternBytes)
 	if err != nil {
 		return 0, regexpCompileError("regexp_instr", pat, err)
 	}
 	// check position
-	start := regexpStartOffset(str, pos)
 	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
 		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
@@ -1766,6 +2048,13 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 
 	// The start position defines the input to the matcher, including its
 	// beginning-of-string assertions. Report positions in the original string.
+	if ext != nil {
+		m, err := regexp2NthMatch(ext, str[start:], 0, occurrence)
+		if err != nil || m == nil {
+			return 0, err
+		}
+		return pos + int64(m.Index) + int64(retOption)*int64(m.Length), nil
+	}
 	match, found := regexpNthMatchFrom(reg, str[start:], 0, occurrence)
 	if !found {
 		return 0, nil

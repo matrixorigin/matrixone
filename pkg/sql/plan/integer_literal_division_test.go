@@ -138,6 +138,39 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 	}
 }
 
+func TestIntegerLiteralDivisionTextConsumersInComparisons(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"select concat('', 16383/32768) = '0.5000'", true},
+		{"select concat('q=', 1/3) = 'q=0.3333'", true},
+		{"select concat('q=', 1/3) = 'q=0.333333333'", false},
+		{"select concat('q=', -1/3) = 'q=-0.3333'", true},
+		{"select concat('q=', 1/512) = 'q=0.0020'", true},
+		{"select length(concat('', 1/3)) = 6", true},
+		{"select length(concat('', 1/512)) = 6", true},
+		// Numeric controls keep comparison precision.
+		{"select 1/3 = 0.3333", false},
+		{"select -1/3 = -0.333333333", true},
+		{"select 1/32 between 0.031250 and 0.031250", true},
+		{"select 0.031250 between 1/32 and 1/16", true},
+		{"select sign(coalesce(1/32768, 2/32768)) = 1", true},
+		{"select concat('q=', coalesce(1/3, 0)) = 'q=0.3333'", true},
+		{"select if(1/32768, 10, 20) = 10", true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			_, folded := bindAndFoldDivision(t, tc.sql, 4)
+			lit := folded.GetLit()
+			require.NotNil(t, lit, "expression was not folded: %v", folded)
+			// GetBval also returns false for NULL and non-boolean literals.
+			require.False(t, lit.GetIsnull())
+			require.IsType(t, &plan.Literal_Bval{}, lit.GetValue())
+			require.Equal(t, tc.want, lit.GetBval())
+		})
+	}
+}
+
 func TestDivisionResultColumns(t *testing.T) {
 	// A comparison needs the guard digits, but neither the outer query nor
 	// a second reference through an alias should expose them as metadata.
