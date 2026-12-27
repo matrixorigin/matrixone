@@ -196,24 +196,8 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	}
 
 	wherePkEqPk, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-		{
-			Typ: s.pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: scanTag,
-					ColPos: s.pkPos,
-				},
-			},
-		},
-		{
-			Typ: s.pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: searchTag,
-					ColPos: 0,
-				},
-			},
-		},
+		GetColExpr(s.pkType, scanTag, s.pkPos),
+		GetColExpr(s.pkType, searchTag, 0),
 	})
 
 	var joinNodeID int32
@@ -269,15 +253,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 
 	orderByScore := []*OrderBySpec{
 		{
-			Expr: &Expr{
-				Typ: scoreColType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: searchTag,
-						ColPos: 1,
-					},
-				},
-			},
+			Expr: GetColExpr(scoreColType, searchTag, 1),
 			Flag: vecCtx.sortDirection,
 		},
 	}

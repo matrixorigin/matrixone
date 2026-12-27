@@ -292,8 +292,16 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 
 	var jm *message.JoinMap
 	joinMapOwned := false
+	spillPayloadInstalled := false
 	defer func() {
 		if joinMapOwned && jm != nil {
+			if spillPayloadInstalled {
+				// Publication did not transfer this map. Detach the files before
+				// FreeMemory so failed removals can survive on the producer.
+				if payload, err := jm.TakeSpillBuildPayload(); err == nil {
+					ctr.retireUnpublishedSpillPayload(payload)
+				}
+			}
 			jm.FreeMemory()
 		}
 	}()
@@ -336,11 +344,12 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 				BudgetRef: ctr.hashmapBuilder.budget,
 			}
 			ctr.spillBundle.keyFilter = nil
+			ctr.spillBundle = nil
 			if err := jm.SetSpillBuildPayload(payload); err != nil {
-				_ = payload.Close()
+				ctr.retireUnpublishedSpillPayload(payload)
 				return moerr.NewInternalError(proc.Ctx, err.Error())
 			}
-			ctr.spillBundle = nil
+			spillPayloadInstalled = true
 		}
 	}
 
@@ -426,9 +435,8 @@ func (hashBuild *HashBuild) build(
 				f.Close()
 			}
 		}
-		if !bundleTransferred && ctr.spillBundle != nil {
-			ctr.spillBundle.release()
-			ctr.spillBundle = nil
+		if !bundleTransferred {
+			ctr.retireSpillBundle()
 		}
 		ctr.freeSpillExprExecs()
 		ctr.spillConditions = nil

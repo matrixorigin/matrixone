@@ -191,11 +191,14 @@ func (tcc *TxnCompilerContext) InitExecuteStmtParam(execPlan *plan.Execute) (*pl
 	if err != nil {
 		return nil, nil, err
 	}
+	// EXPLAIN consumes the bound plan without compiling it for this handle.
+	wrapper := tcc.tcw.(*TxnComputationWrapper)
+	defer wrapper.discardRuntimeCacheCandidate()
 	_, p, st, _, owned, err := initExecuteStmtParamInSession(
 		tcc.execCtx,
 		owner,
 		tcc.execCtx.ses,
-		tcc.tcw.(*TxnComputationWrapper),
+		wrapper,
 		execPlan,
 		"",
 	)

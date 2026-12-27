@@ -582,9 +582,7 @@ func TestCRC32FoldedDefaultModifyComparison(t *testing.T) {
 			source := &planpb.ColDef{Typ: typ, Default: &planpb.Default{
 				NullAbility:  true,
 				OriginString: `(crc32(cast('{"t1":"a"}' as json)))`,
-				Expr: &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-					Value: &planpb.Literal_U64Val{U64Val: 3719146973},
-				}}},
+				Expr:         planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3719146973}}),
 			}}
 			stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint unsigned default `+tc.expression+`)`, 1)
 			require.NoError(t, err)
@@ -621,9 +619,7 @@ func TestCRC32FoldedDefaultOutputTypeChange(t *testing.T) {
 			newType := planpb.Type{Id: int32(types.T_int64)}
 			source := &planpb.ColDef{Typ: oldType, Default: &planpb.Default{
 				OriginString: `(crc32(cast('{"t1":"a"}' as json)))`,
-				Expr: &planpb.Expr{Typ: oldType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-					Value: &planpb.Literal_U64Val{U64Val: 3719146973},
-				}}},
+				Expr:         planpb.NewLiteralExpr(oldType, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3719146973}}),
 			}}
 			stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint default `+tc.expression+`)`, 1)
 			require.NoError(t, err)
@@ -663,9 +659,7 @@ func TestCRC32FoldedDefaultOutputTypeConversion(t *testing.T) {
 			newType := planpb.Type{Id: int32(tc.target)}
 			source := &planpb.ColDef{Typ: oldType, Default: &planpb.Default{
 				OriginString: tc.origin,
-				Expr: &planpb.Expr{Typ: oldType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-					Value: &planpb.Literal_U64Val{U64Val: tc.value},
-				}}},
+				Expr:         planpb.NewLiteralExpr(oldType, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: tc.value}}),
 			}}
 			stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint default `+tc.origin+`)`, 1)
 			require.NoError(t, err)
@@ -695,9 +689,7 @@ func TestCRC32FoldedDefaultAmbiguousOriginRejected(t *testing.T) {
 			typ := planpb.Type{Id: int32(types.T_uint64)}
 			source := &planpb.ColDef{Typ: typ, Default: &planpb.Default{
 				OriginString: origin,
-				Expr: &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-					Value: &planpb.Literal_U64Val{U64Val: 3719146973},
-				}}},
+				Expr:         planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3719146973}}),
 			}}
 			stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c bigint unsigned default (CRC32(CAST('null' AS JSON))))`, 1)
 			require.NoError(t, err)
@@ -716,9 +708,7 @@ func TestCRC32TextInOrdinaryDefaultDoesNotRejectAlter(t *testing.T) {
 	typ := planpb.Type{Id: int32(types.T_varchar), Width: 20}
 	source := &planpb.ColDef{Typ: typ, Default: &planpb.Default{
 		OriginString: `"crc32"`,
-		Expr: &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Sval{Sval: "crc32"},
-		}}},
+		Expr:         planpb.NewLiteralExpr(typ, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "crc32"}}),
 	}}
 	stmt, err := mysql.ParseOne(proc.Ctx, `create table t(c varchar(20) default 'crc32')`, 1)
 	require.NoError(t, err)
@@ -779,9 +769,7 @@ func TestCRC32FoldedDefaultIndexedModifyCopy(t *testing.T) {
 			require.NoError(t, err)
 			g.GeneratedCol = nil
 			g.Default = &planpb.Default{NullAbility: true, OriginString: `(crc32(cast('{"t1":"a"}' as json)))`,
-				Expr: &planpb.Expr{Typ: g.Typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-					Value: &planpb.Literal_U64Val{U64Val: 3719146973},
-				}}}}
+				Expr: planpb.NewLiteralExpr(g.Typ, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 3719146973}})}
 			for _, idx := range base.Indexes {
 				if idx.IndexName == "idx_generated_g" {
 					hidden := mock.ctxt.tables[idx.IndexTableName]

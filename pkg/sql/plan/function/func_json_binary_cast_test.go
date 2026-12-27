@@ -56,12 +56,11 @@ func TestJSONBinaryCastPreservesOpaqueSubtype(t *testing.T) {
 					expected = append(expected, encodeJSONCastValue(t, newTypedByteJson(bytejson.TpCodeBlob, fmt.Sprintf("base64:type%d:%s", tc.subtype, payload))))
 				}
 				nulls := []bool{false, false, false, true}
-				test := NewFunctionTestCase(proc, []FunctionTestInput{
+				checkFunction(t, proc, cast.fn,
+					NewFunctionTestResult(types.T_json.ToType(), false, expected, nulls),
 					NewFunctionTestInput(tc.oid.ToType(), []string{"{}", "\x00\xff", "", ""}, nulls),
 					NewFunctionTestInput(types.T_json.ToType(), []string{}, nil),
-				}, NewFunctionTestResult(types.T_json.ToType(), false, expected, nulls), cast.fn)
-				ok, info := test.RunAndFree()
-				require.True(t, ok, info)
+				)
 			})
 		}
 	}
@@ -95,9 +94,7 @@ func TestJSONBinaryCastRepresentationAdmissionAndMaskedNull(t *testing.T) {
 	})
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion51)
 	inputs := []FunctionTestInput{NewFunctionTestInput(types.T_blob.ToType(), []string{"bad"}, nil), NewFunctionTestInput(types.T_json.ToType(), []string{}, nil)}
-	test := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_json.ToType(), true, nil, nil), NewCast)
-	ok, info := test.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, NewCast, wantFunctionError(types.T_json.ToType()), inputs...)
 	input := []FunctionTestInput{NewFunctionTestInput(types.T_blob.ToType(), []string{"bad"}, []bool{true}), NewFunctionTestInput(types.T_json.ToType(), []string{}, nil)}
 	vec := runJsonFunctionForTest(t, proc, input, types.T_json.ToType(), NewCast)
 	require.True(t, vec.IsNull(0))

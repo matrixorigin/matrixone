@@ -48,8 +48,7 @@ func TestCatalogDDLOwnsInternalExecutionContext(t *testing.T) {
 	for _, scenario := range []string{"new account", "legacy head restore", "current head restore", "legacy revision restore", "current revision restore"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := defines.AttachAccountId(t.Context(), 42)
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			// Current revision restore validates its copied rows. Model an empty
 			// catalog explicitly so this admission test still traverses validation.
 			query := "select " + functionRevisionCatalogColumns + " from " +

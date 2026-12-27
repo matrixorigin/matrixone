@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sort"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -32,22 +33,22 @@ import (
 var runSqlAutoCommit = sqlexec.RunSqlAutoCommit
 
 // hnswGenerationSql returns the freshness-generation query for the VectorIndexCache cross-CN
-// IsStale check: every model's file checksum (an MD5 of the model file). The generation is the
-// MULTISET of those checksums — a pure CONTENT fingerprint, independent of any clock:
+// IsStale check. The model ID tells us how to interpret the keys in each file.
+// Only its encoding contributes to the fingerprint.
+// A singleton -1 and a real 0 can have identical model bytes but different search results:
 //
 //   - any content change (a CDC append/delete rewrites a model file, or a REBUILD/MERGE) yields a
 //     new checksum → the fingerprint changes;
 //   - emptying a model deletes its checksum row → the fingerprint changes;
-//   - a rebuild that reproduces byte-identical content yields the same checksums → the same
-//     generation, which is correct (serving identical bytes is not stale).
+//   - a rebuild with the same bytes and key encoding keeps the same generation.
 //
 // It deliberately does NOT use metadata.timestamp: a timestamp cannot survive an intermediate empty
 // state (a zero-row rebuild deletes every row), so an (X,N)→(0,0)→(X,N) rebuild sequence under a
 // reused/backward wall-clock could re-mint a generation a warm remote cache already holds. A content
 // checksum makes different content a different generation regardless of the clock — closing that ABA.
 func hnswGenerationSql(tblcfg vectorindex.IndexTableConfig) string {
-	return fmt.Sprintf("SELECT %s FROM %s",
-		catalog.Hnsw_TblCol_Metadata_Checksum,
+	return fmt.Sprintf("SELECT %s, %s FROM %s",
+		catalog.Hnsw_TblCol_Metadata_Checksum, catalog.Hnsw_TblCol_Metadata_Index_Id,
 		sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.MetadataTable))
 }
 
@@ -64,7 +65,11 @@ func genChecksums(res executor.Result) (fp uint64, count int64) {
 		v := bat.Vecs[0]
 		n := bat.RowCount()
 		for i := 0; i < n; i++ {
-			sums = append(sums, v.GetStringAt(i))
+			sum := v.GetStringAt(i)
+			if strings.HasSuffix(bat.Vecs[1].GetStringAt(i), minusOneSuffix) {
+				sum += minusOneSuffix
+			}
+			sums = append(sums, sum)
 		}
 	}
 	sort.Strings(sums)

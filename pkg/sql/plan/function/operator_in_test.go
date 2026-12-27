@@ -69,35 +69,21 @@ func BenchmarkOperatorStrInBinaryProbe(b *testing.B) {
 func TestOperatorInNullableListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key", ""}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", ""}, []bool{false, true}),
-		},
+	checkFunction(t, proc, newOpOperatorStrIn().operatorIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, true, true}),
-		newOpOperatorStrIn().operatorIn,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key", ""}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", ""}, []bool{false, true}),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorNotInNullableListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key", ""}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", ""}, []bool{false, true}),
-		},
+	checkFunction(t, proc, newOpOperatorStrIn().operatorNotIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{false, true, true}),
-		newOpOperatorStrIn().operatorNotIn,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key", ""}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", ""}, []bool{false, true}),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorCharInUsesPadSpaceKeys(t *testing.T) {
@@ -113,18 +99,11 @@ func TestOperatorCharInUsesPadSpaceKeys(t *testing.T) {
 		{name: "not in", fn: newOpOperatorStrIn().operatorNotIn, want: []bool{false, true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(charType, []string{"MO      ", "NO      "}, nil),
-					NewFunctionTestInput(charType, []string{"MO"}, nil),
-				},
+			checkFunction(t, proc, test.fn,
 				NewFunctionTestResult(types.T_bool.ToType(), false, test.want, nil),
-				test.fn,
+				NewFunctionTestInput(charType, []string{"MO      ", "NO      "}, nil),
+				NewFunctionTestInput(charType, []string{"MO"}, nil),
 			)
-
-			ok, errInfo := tc.RunAndFree()
-			require.True(t, ok, errInfo)
 		})
 	}
 }
@@ -142,17 +121,11 @@ func TestOperatorUnicodeInUsesCollationKeys(t *testing.T) {
 		{name: "not in", fn: newOpOperatorStrIn().operatorNotIn, want: []bool{false, false, true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(unicodeType, []string{"A", "ß", "b"}, nil),
-					NewFunctionTestInput(unicodeType, []string{"a", "ss"}, nil),
-				},
+			checkFunction(t, proc, test.fn,
 				NewFunctionTestResult(types.T_bool.ToType(), false, test.want, nil),
-				test.fn,
+				NewFunctionTestInput(unicodeType, []string{"A", "ß", "b"}, nil),
+				NewFunctionTestInput(unicodeType, []string{"a", "ss"}, nil),
 			)
-			ok, errInfo := tc.RunAndFree()
-			require.True(t, ok, errInfo)
 		})
 	}
 }
@@ -163,69 +136,42 @@ func TestOperatorUnicodeInUsesLeftComparisonDomain(t *testing.T) {
 	// Prepared/literal list vectors can carry the transport charset even when
 	// the left column owns a native Unicode collation.
 	listType := types.T_varchar.ToType()
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(leftType, []string{"A", "ß", "b"}, nil),
-			NewFunctionTestInput(listType, []string{"a", "ss"}, nil),
-		},
+	checkFunction(t, proc, newOpOperatorStrIn().operatorIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false}, nil),
-		newOpOperatorStrIn().operatorIn,
+		NewFunctionTestInput(leftType, []string{"A", "ß", "b"}, nil),
+		NewFunctionTestInput(listType, []string{"a", "ss"}, nil),
 	)
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorCharBetweenUsesPadSpaceOrdering(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	charType := types.New(types.T_char, 8, 0)
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(charType, []string{"MO      ", "NZ      "}, nil),
-			NewFunctionTestInput(charType, []string{"MO", "MO"}, nil),
-			NewFunctionTestInput(charType, []string{"MO", "MZ"}, nil),
-		},
+	checkFunction(t, proc, betweenImpl,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, nil),
-		betweenImpl,
+		NewFunctionTestInput(charType, []string{"MO      ", "NZ      "}, nil),
+		NewFunctionTestInput(charType, []string{"MO", "MO"}, nil),
+		NewFunctionTestInput(charType, []string{"MO", "MZ"}, nil),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorIntegerInConstListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 2, 0}, []bool{false, false, true}),
-			NewFunctionTestConstInput(types.T_int32.ToType(), []int32{1}, []bool{false}),
-		},
+	checkFunction(t, proc, newOpOperatorIntegerIn[int32]().operatorIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, true}),
-		newOpOperatorIntegerIn[int32]().operatorIn,
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 2, 0}, []bool{false, false, true}),
+		NewFunctionTestConstInput(types.T_int32.ToType(), []int32{1}, nil),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorIntegerInConstNullListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 2}, []bool{false, false}),
-			NewFunctionTestConstInput(types.T_int32.ToType(), []int32{0}, []bool{true}),
-		},
+	checkFunction(t, proc, newOpOperatorIntegerIn[int32]().operatorIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, []bool{true, true}),
-		newOpOperatorIntegerIn[int32]().operatorIn,
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 2}, nil),
+		NewFunctionTestConstInput(types.T_int32.ToType(), []int32{0}, []bool{true}),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorBitInAndNotInUseUnsignedThreeValuedLogic(t *testing.T) {
@@ -323,93 +269,50 @@ func TestOperatorBitInAndNotInUseUnsignedThreeValuedLogic(t *testing.T) {
 		})
 	}
 
-	constNullIn := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(bitType, []uint64{0, 1, maxBit}, nil),
-			NewFunctionTestConstInput(bitType, []uint64{0}, []bool{true}),
-		},
+	checkFunction(t, proc, newOpOperatorFixedIn[uint64]().operatorIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, true, true}),
-		newOpOperatorFixedIn[uint64]().operatorIn,
+		NewFunctionTestInput(bitType, []uint64{0, 1, maxBit}, nil),
+		NewFunctionTestConstInput(bitType, []uint64{0}, []bool{true}),
 	)
-	ok, errInfo := constNullIn.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorEnumInUsesOrdinalEquality(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(
-				types.T_enum.ToType(),
-				[]types.Enum{1, 2, 3, 0},
-				[]bool{false, false, false, true}),
-			NewFunctionTestInput(
-				types.T_enum.ToType(),
-				[]types.Enum{1, 3},
-				[]bool{false, false}),
-		},
-		NewFunctionTestResult(
-			types.T_bool.ToType(),
-			false,
-			[]bool{true, false, true, false},
-			[]bool{false, false, false, true}),
-		newOpOperatorFixedIn[types.Enum]().operatorIn,
+	checkFunction(t, proc, newOpOperatorFixedIn[types.Enum]().operatorIn,
+		NewFunctionTestResult(types.T_bool.ToType(), false,
+			[]bool{true, false, true, false}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 2, 3, 0}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 3}, nil),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorFixedNotInNullableListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 2, 0}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 0}, []bool{false, true}),
-		},
+	checkFunction(t, proc, newOpOperatorFixedIn[int32]().operatorNotIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{false, true, true}),
-		newOpOperatorFixedIn[int32]().operatorNotIn,
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 2, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 0}, []bool{false, true}),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorStrInConstListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key", ""}, []bool{false, false, true}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"keep"}, []bool{false}),
-		},
+	checkFunction(t, proc, newOpOperatorStrIn().operatorIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, true}),
-		newOpOperatorStrIn().operatorIn,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key", ""}, []bool{false, false, true}),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"keep"}, nil),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }
 
 func TestOperatorStrInConstNullListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key"}, []bool{false, false}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		},
+	checkFunction(t, proc, newOpOperatorStrIn().operatorIn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, []bool{true, true}),
-		newOpOperatorStrIn().operatorIn,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"keep", "key"}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
 	)
-
-	ok, errInfo := tc.RunAndFree()
-	require.True(t, ok, errInfo)
 }

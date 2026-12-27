@@ -310,19 +310,7 @@ func makeConstInputExprs(jsons, paths []string, jsonType string, outers []bool) 
 	if jsonType == "json" {
 		typeId = int32(types.T_json)
 	}
-	ret[0] = &plan.Expr{
-		Typ: plan.Type{
-			Id:    typeId,
-			Width: 256,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{
-					Sval: jsons[0],
-				},
-			},
-		},
-	}
+	ret[0] = plan.NewLiteralExpr(plan.Type{Id: typeId, Width: 256}, &plan.Literal{Value: &plan.Literal_Sval{Sval: jsons[0]}})
 	ret = appendOtherExprs(ret, paths, outers)
 	return ret
 }
@@ -333,45 +321,16 @@ func makeColExprs(jsonType string, paths []string, outers []bool) []*plan.Expr {
 	if jsonType == "json" {
 		typeId = int32(types.T_json)
 	}
-	ret[0] = &plan.Expr{
-		Typ: plan.Type{
-			Id: typeId,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: 0,
-			},
-		},
-	}
+	ret[0] = plan.NewColExpr(plan.Type{Id: typeId}, 0, 0, "")
 	ret = appendOtherExprs(ret, paths, outers)
 	return ret
 }
 
 func appendOtherExprs(ret []*plan.Expr, paths []string, outers []bool) []*plan.Expr {
-	ret[1] = &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(types.T_varchar),
-			Width: 256,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{
-					Sval: paths[0],
-				},
-			},
-		},
-	}
-	ret[2] = &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{
-					Bval: outers[0],
-				},
-			},
-		},
-	}
+	ret[1] = plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar), Width: 256},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: paths[0]}},
+	)
+	ret[2] = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: outers[0]}})
 	return ret
 }

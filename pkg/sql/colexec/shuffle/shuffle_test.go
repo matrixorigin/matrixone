@@ -697,10 +697,7 @@ func TestShuffleDrainsBufferedRowsAfterChildExecStop(t *testing.T) {
 	arg.BucketNum = 2
 	arg.ShuffleColIdx = 0
 	arg.ShuffleType = int32(plan.ShuffleType_Hash)
-	arg.ShuffleExpr = &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-	}
+	arg.ShuffleExpr = plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	arg.DrainAllBuckets = true
 	arg.AppendChild(limitArg)
 	defer func() {
@@ -741,10 +738,7 @@ func TestShuffleMetadata(t *testing.T) {
 // TestEvalAndShuffle covers expression-based hash and range shuffles.
 func TestEvalAndShuffle(t *testing.T) {
 	for _, tc := range makeTestCases(t) {
-		tc.arg.ShuffleExpr = &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			Typ:  plan.Type{Id: int32(tc.types[0].Oid)},
-		}
+		tc.arg.ShuffleExpr = plan.NewColExpr(plan.Type{Id: int32(tc.types[0].Oid)}, 0, 0, "")
 		runShuffleCase(t, tc, true)
 		runShuffleCase(t, tc, false)
 		tc.arg.Free(tc.proc, false, nil)
@@ -778,10 +772,7 @@ func TestEvalAndShuffleConst(t *testing.T) {
 			Typ:  plan.Type{Id: int32(types.T_varchar), Width: int32(len(s) + 8)},
 		}
 	}
-	nullExpr := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-	}
+	nullExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: true})
 
 	cases := []constCase{
 		{"hash_int64", plan.ShuffleType_Hash, mkInt64(42), types.T_int64.ToType(), 8, 0, 0, nil, nil},
@@ -848,10 +839,7 @@ func TestEvalAndShuffleConstRoutesForeignBucketThroughPool(t *testing.T) {
 	arg.BucketNum = 2
 	arg.CurrentShuffleIdx = 1
 	arg.ShuffleType = int32(plan.ShuffleType_Hash)
-	arg.ShuffleExpr = &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-	}
+	arg.ShuffleExpr = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: true})
 	arg.SetShufflePool(NewShufflePool(arg.BucketNum, 1, false))
 	require.NoError(t, arg.Prepare(proc))
 	defer func() {
@@ -919,10 +907,7 @@ func TestEvalAndShuffleSingleBucketExpressionRoutesForeignBucketThroughPool(t *t
 	arg.BucketNum = 2
 	arg.CurrentShuffleIdx = 1 - targetBucket
 	arg.ShuffleType = int32(plan.ShuffleType_Hash)
-	arg.ShuffleExpr = &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-	}
+	arg.ShuffleExpr = plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	arg.SetShufflePool(NewShufflePool(arg.BucketNum, 1, false))
 	require.NoError(t, arg.Prepare(proc))
 	defer func() {
@@ -955,10 +940,7 @@ func TestShuffleResetAndFreeReleaseRuntimeState(t *testing.T) {
 	defer arg.Release()
 	arg.BucketNum = 2
 	arg.ShuffleType = int32(plan.ShuffleType_Hash)
-	arg.ShuffleExpr = &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-	}
+	arg.ShuffleExpr = plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 
 	require.NoError(t, arg.Prepare(proc))
 	require.NotNil(t, arg.ctr.exprExec)

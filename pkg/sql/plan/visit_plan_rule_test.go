@@ -350,16 +350,13 @@ func TestInetNtoaPreparedArgumentUsesSQLExecuteSourceType(t *testing.T) {
 }
 
 func TestRestorePreparedRuntimeParamRefsKeepsTypedCast(t *testing.T) {
-	literal := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 90}},
-			Src: &planpb.Expr{
-				Typ:  planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1},
-				Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
-			},
-		}},
-	}
+	literal := planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1}, &planpb.Literal{
+		Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 90}},
+		Src: &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1},
+			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
+		},
+	})
 	prepared := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		Steps: []int32{0}, Nodes: []*planpb.Node{{NodeType: planpb.Node_VALUE_SCAN, ProjectList: []*planpb.Expr{literal}}},
 	}}}
@@ -2003,10 +2000,7 @@ func TestPreparedSetOperationReconciliationKeepsInternalRowIDColumn(t *testing.T
 	leftValueType := planpb.Type{Id: int32(types.T_int64)}
 	rightValueType := planpb.Type{Id: int32(types.T_int32)}
 	column := func(typ planpb.Type, pos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  typ,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return GetColExpr(typ, 0, pos)
 	}
 	left := &planpb.Node{
 		NodeType:    planpb.Node_PROJECT,
@@ -3137,13 +3131,7 @@ func TestNormalizePreparedLockRowsMatchesPrimaryKeyType(t *testing.T) {
 func TestFillValuesOfParamsKeepsBitDomainForExactTextComparison(t *testing.T) {
 	ctx := context.Background()
 	bitType := makePlan2Type(&types.Type{Oid: types.T_bit, Width: 64})
-	column := &planpb.Expr{
-		Typ: bitType,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	column := GetColExpr(bitType, 0, 0)
 	param := &planpb.Expr{
 		Typ:  planpb.Type{Id: int32(types.T_text)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
@@ -3183,13 +3171,7 @@ func TestFillValuesOfParamsKeepsBitDomainForExactTextComparison(t *testing.T) {
 
 func TestPreparedRuntimeTextComparisonUnknownTypeIsNotNumeric(t *testing.T) {
 	rule := &preparedRuntimeTextComparisonScanRule{}
-	expr := &planpb.Expr{
-		Typ: planpb.Type{Id: 999},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	expr := GetColExpr(planpb.Type{Id: 999}, 0, 0)
 	require.NotPanics(t, func() {
 		require.False(t, rule.exprHasNumericDomain(expr))
 	})
@@ -3274,10 +3256,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 		}
 	}
 	decimalColumn := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&decimalType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-		}
+		return GetColExpr(makePlan2Type(&decimalType), 0, 0)
 	}
 	makeQuery := func(t *testing.T, name string, args []*planpb.Expr) *planpb.Plan {
 		t.Helper()
@@ -3382,10 +3361,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 
 	t.Run("SQL eligibility includes integer peer with decimal variable kind", func(t *testing.T) {
 		intType := types.T_int32.ToType()
-		intColumn := &planpb.Expr{
-			Typ:  makePlan2Type(&intType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 2}},
-		}
+		intColumn := GetColExpr(makePlan2Type(&intType), 0, 2)
 		query := makeQuery(t, "=", []*planpb.Expr{intColumn, param(0)})
 		values := []any{ParamValue{
 			Value: "9.0", SourceType: decimalParamType("9.0"), HasSourceType: true, EnableNumericPrefix: true,
@@ -3405,10 +3381,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 
 	t.Run("SQL eligibility excludes float peer with decimal variable kind", func(t *testing.T) {
 		floatType := types.T_float32.ToType()
-		floatColumn := &planpb.Expr{
-			Typ:  makePlan2Type(&floatType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 2}},
-		}
+		floatColumn := GetColExpr(makePlan2Type(&floatType), 0, 2)
 		query := makeQuery(t, "=", []*planpb.Expr{floatColumn, param(0)})
 		require.False(t, PreparedPlanNeedsNumericPrefixSpecialization(query, []any{ParamValue{
 			Value: "1.2345678", SourceType: decimalParamType("1.2345678"), HasSourceType: true, EnableNumericPrefix: true,
@@ -3551,10 +3524,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 
 	t.Run("string peer keeps common value function in text domain", func(t *testing.T) {
 		stringType := types.T_varchar.ToType()
-		stringPeer := &planpb.Expr{
-			Typ:  makePlan2Type(&stringType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
-		}
+		stringPeer := GetColExpr(makePlan2Type(&stringType), 0, 1)
 		query := makeQuery(t, "greatest", []*planpb.Expr{param(0), decimalColumn(), stringPeer})
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(ctx, query, []any{
 			ParamValue{Value: "12.5tail", IsBinaryProtocol: true, EnableNumericPrefix: true},

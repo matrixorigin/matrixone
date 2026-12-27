@@ -556,10 +556,7 @@ func TestSortRollupCostModelAcceptsKnownEmptyStats(t *testing.T) {
 			Cost:     0,
 			Rowsize:  0,
 		}},
-		groupExprs: []*Expr{{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		}},
+		groupExprs: []*Expr{GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)},
 	}
 
 	estimate, ok := estimateSortRollupCost(probe, nil)
@@ -602,10 +599,7 @@ func TestSortRollupCostModelRejectsUnknownNDV(t *testing.T) {
 			Cost:     1000,
 			Rowsize:  64,
 		}},
-		groupExprs: []*Expr{{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		}},
+		groupExprs: []*Expr{GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)},
 	}
 
 	_, ok := estimateSortRollupCost(probe, nil)

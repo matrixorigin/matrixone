@@ -215,12 +215,11 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
 
 def _decode_index_comment(comment, server_version, backslash_escapes):
     """Undo SHOW CREATE formatting after the quoted literal has been parsed."""
-    from ..version import VersionInfo, VersionManager
+    from ..version import VersionManager
 
-    versions = VersionManager()
-    version = versions._parse_matrixone_version(server_version)
-    if version and versions.parse_version(version) <= VersionInfo(4, 2, 9):
-        # Released formatStr doubles backticks but leaves backslashes raw.
+    # Only the 4.2.9 release family uses this format in the supported range.
+    # Unversioned source builds can report a much older fallback version.
+    if VersionManager()._parse_matrixone_version(server_version) == '4.2.9':
         return comment.replace('``', '`')
     if not backslash_escapes:
         return comment

@@ -499,7 +499,7 @@ func (p *LocalDomainSource) addVectorShared(vec *vector.Vector, rows int) (Local
 		if p.scratch == nil {
 			p.scratch = new(bloomfilter.BlockedFilterScratch)
 		}
-		added = d.bloom.AddVectorStriped(vec, d.locks, p.scratch)
+		added = p.scratch.AddVector(d.bloom, vec, d.locks)
 	}
 	d.buildTime.Add(int64(time.Since(start)))
 	if !added {
@@ -511,15 +511,27 @@ func (p *LocalDomainSource) addVectorShared(vec *vector.Vector, rows int) (Local
 	return LocalDomainActive, nil
 }
 
-func (p *LocalDomainSource) Complete(pass bool) {
+// Complete returns the time this producer spent applying buffered hashes.
+// Repeated completion, abandoned inputs and unbuffered sources return zero.
+func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 	if p == nil {
-		return
+		return 0
 	}
 	d := p.owner
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if p.complete {
-		return
+		return 0
+	}
+	var flushTime time.Duration
+	// The write lock excludes every add and Close. Publish this source's
+	// tails before counting it finished, unless the domain is passing all
+	// rows (including after a concurrent Close).
+	if p.scratch != nil && !pass && !d.sealed {
+		start := time.Now()
+		p.scratch.Flush(d.bloom, d.locks)
+		flushTime = time.Since(start)
+		d.buildTime.Add(int64(flushTime))
 	}
 	p.complete = true
 	p.scratch = nil
@@ -541,11 +553,12 @@ func (p *LocalDomainSource) Complete(pass bool) {
 		d.buildTime.Add(int64(time.Since(start)))
 		if keys+fpr*(1-keys) >= d.maxPass {
 			d.disableLocked(LocalDomainUnprofitable)
-			return
+			return flushTime
 		}
 		d.sealed = true
 		close(d.done)
 	}
+	return flushTime
 }
 
 func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.BlockedFilter, bool, error) {

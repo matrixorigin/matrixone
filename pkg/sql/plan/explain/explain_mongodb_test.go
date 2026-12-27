@@ -28,29 +28,15 @@ import (
 )
 
 func mongodbExplainTestColumn(position int32, name string, typ types.T) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(typ)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: position, Name: name}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ)}, 0, position, name)
 }
 
 func mongodbExplainTestString(value string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: value},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: value}})
 }
 
 func mongodbExplainTestFunction(name string, arguments ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name},
-			Args: arguments,
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: name}, arguments)
 }
 
 func mongodbExplainTestNode(filters ...*plan.Expr) *plan.Node {

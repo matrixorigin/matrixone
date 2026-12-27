@@ -50,7 +50,7 @@ func withLegacyOctOverloads(current []overload) []overload {
 	for i, op := range legacyOps {
 		result[i] = current[i]
 		result[i].retType = func([]types.Type) types.Type { return types.T_decimal128.ToType() }
-		result[i].newOp = func() executeLogicOfOverload { return op }
+		result[i].eval = op
 	}
 	for i := range current {
 		current[i].overloadId += OctStringOverloadStart

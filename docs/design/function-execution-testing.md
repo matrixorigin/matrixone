@@ -16,6 +16,79 @@ with their implementation and feature designs, including
 | Parameter-wrapper reuse | [Vector function tools](../../pkg/container/vector/functionTools.go) | Require complete type equality and compatible wrapper shape before decoding. Rejected reuse leaves replacement to the existing conversion owner. |
 | Zonemap scratch vectors | [Zonemap expression evaluation](../../pkg/sql/colexec/evalExpression.go) | Release temporary operands and clear scratch slots on success and failure. Pruning and actual residual evaluation have separate correctness oracles. |
 
+## Binding a scalar evaluator
+
+The registry describes a function once. Each bound expression owns its
+execution. Keep a direct evaluator for an existing function value and a
+factory returning a `scalarOp` for an operation that needs construction.
+This private result carries only the four scalar callbacks. Returning a full
+`Execution` here copies plan-specific output and admission fields that a
+scalar factory cannot use. `GetPlanExecution` supplies that wider result.
+A factory must create its evaluator and any reset, free and retained-byte
+callbacks from the **same instance**. Binding another expression must give
+it independent state, even when no cleanup callback is needed. For example,
+a regexp cache belongs to a bound call, while both uses of an arithmetic
+function can refer to the same Go function.
+
+Wrapping every named function in a factory hides that distinction. Calling
+factories once at registration would instead share mutable state. Use direct
+bindings only for named functions, their typed instantiations and values
+already selected during registration. Leave calls that allocate, bind a
+method or capture state inside their factory. This replaces the two scalar
+factory fields without enlarging an overload or adding row-level dispatch.
+
+The executor obtains the four callbacks through `GetExecuteMethod`.
+It still owns reset, cleanup and accounting. XCall's borrowed output,
+multi-result value selection, script execution and plan-specific label
+readers retain their own admission and lifecycle. Binding does not change
+argument or result types, registration order, execution flags, overload
+ordinals or persisted identities. In particular old OCT ordinals still
+select the decimal implementation.
+
+## Checking scalar cases
+
+Use `checkFunction` for one terminal case and `checkNamedFunction` when the
+case already has a name. For a table of `namedCase` entries, `checkFunctionCases`
+owns one test process and releases the vectors after each case. Keep the
+expected result independent of the evaluator. Construct, evaluate, compare and free once, at
+the call site’s lifetime. A failed comparison reports the case and the
+actual mismatch. Keep the lower-level API for borrowing, repeated execution,
+custom diagnostics, error inspection and benchmark loops. A missing NULL
+mask means every row is present. An expected error has no expected payload.
+Do not infer expected SQL types from input vectors or from the implementation.
+
+Validate changes to these boundaries by comparing the registry slot by
+slot, including evaluator and lifecycle, and checking the input values,
+constant flags, NULL positions, result metadata, expected values and error
+polarity of executed cases. Run the complete function package with and
+without the race detector, plus actual plan and expression consumers.
+
+## Compact declarations and expression construction
+
+`scalarOverload` declares an ordinal, argument types, a result resolver and a
+direct evaluator. Ordinals stay explicit. A constant result
+resolver returns the same SQL type on every binding. Reuse named functions
+for these results so that registration needs no per-slot captured closure.
+Keep computed widths, precision, collation, custom flags, stateful factories
+and retired slots visible. The registry comparison must follow field
+ownership in the constructor and reject changed arguments, results or order.
+
+Use `GetColExpr` inside the planner for unnamed columns. The
+[protobuf constructors](../../pkg/pb/plan/plan.go) also accept named columns,
+function references with their arguments, and literal payloads. Preserve the supplied type, including its zero value, name, tag
+and position. A constructor for a protobuf expression only wraps the
+payload. It cannot bind, cast, look up an ID or infer a type. The caller
+owns every supplied child and chooses whether to copy it. Each call creates
+fresh mutable nodes. Retain explicit literals for incomplete or malformed
+messages when a helper would fill a missing field.
+
+Test data must continue to distinguish an input that round-trips unchanged
+from one that needs a specific rendering. Session, privilege and result-set
+fixtures can share construction when fields are identical. Each invocation
+must still own fresh data. Keep rollback, stubbing, transaction lifetime and
+cleanup ordering visible at their original scope. Verify equivalent inputs
+and results independently and run the affected packages.
+
 ## Selection and unary execution
 
 `FunctionSelectList` owns the flag and bitmap representation. `AllNull` suppresses
@@ -129,6 +202,7 @@ rerun or that the repository-wide quality audit is complete.
 
 | Contract | Existing regression owner |
 | --- | --- |
+| Independent bindings, reset and release | `TestIntegerMembershipExpressionLifetime` and the [ONNX operator](onnx.md). |
 | Construction rollback, borrowing, cleanup and complete result metadata | `TestFunctionTestCaseOwnership` and `TestFunctionResultMetadataContract` in [the fixture tests](../../pkg/sql/plan/function/func_testcase_test.go). |
 | Unary admission, errors, reuse and borrowed callback bytes | [Template selection tests](../../pkg/sql/plan/function/base_template_selection_test.go). |
 | Calendar/string arithmetic and TIMESTAMPADD wrapper reuse, denied growth and warning counts | [Temporal function tests](../../pkg/sql/plan/function/func_binary_test.go); [diagnostics and integer-date admission](../../pkg/sql/plan/function/temporal_compatibility_coverage_test.go); [binder metadata](../../pkg/sql/plan/base_binder_timestampadd_test.go). |
@@ -136,6 +210,18 @@ rerun or that the repository-wide quality audit is complete.
 | CAST precision, assignment, width and published precision | [CAST precision](../../pkg/sql/plan/function/func_cast_decimal_precision_test.go), [integer assignment](../../pkg/sql/plan/function/func_cast_integer_assignment_test.go), [string width](../../pkg/sql/plan/function/func_cast_width_test.go), [arithmetic publication](../../pkg/sql/plan/function/decimal_arithmetic_widen_test.go) and [Decimal256 consumers](../../pkg/sql/plan/function/decimal256_support_test.go). |
 | Parameter representation, NULL/value transitions and rejected reuse | `TestFunctionParameterReuseTransitions` and neighboring tests in [the vector owner](../../pkg/container/vector/functionTool_test.go). |
 | Constant admission/metadata and zonemap temporary ownership | [Expression allocation tests](../../pkg/sql/colexec/evalExpressionAllocation_test.go), [constant materialization](../../pkg/sql/colexec/evalExpression_test.go) and [zonemap/residual tests](../../pkg/sql/colexec/evalExpression_zonemap_test.go). |
+
+## Retiring redundant code
+
+Before removing an entry, check callers under every build tag and consider
+generated code, interface dispatch, registries, reflection and external tools.
+Check persisted formats and protocol identifiers separately. Removing a
+producer does not retire data already written by it.
+
+Map each old assertion to a surviving case. Preserve error classes, warning
+counts, session boundaries, resource lifetimes and independently constructed
+expected results. A benchmark that checks behavior also needs a replacement
+for that check. Keep cases separate if their setup changes what they exercise.
 
 ## Historical consolidation records
 
@@ -153,3 +239,8 @@ performance; private local artifacts are not included in these links.
 | [Fixture migration](https://github.com/matrixorigin/matrixone/blob/8f9c50468ea06cd52554f2a5ef94cfb137d930f6/docs/design/20261003-function-test-fixture-ownership.md) | Consumer lifetime inventory, mutation reports and validation chronology. |
 | [Temporal consolidation](https://github.com/matrixorigin/matrixone/blob/8f9c50468ea06cd52554f2a5ef94cfb137d930f6/docs/design/20261003-temporal-execution-consolidation.md) | Original alternatives and implementation plan. |
 | [Unary consolidation](https://github.com/matrixorigin/matrixone/blob/8f9c50468ea06cd52554f2a5ef94cfb137d930f6/docs/design/20261004-unary-selection-execution.md) | Historical entry inventory, private admission probes and measurements. |
+| [Mocks and helpers](https://github.com/matrixorigin/matrixone/blob/6888722a40e1104a94cd3371a9dcdca00bc7c363/docs/design/20261024-unused-mocks-and-helpers.md) | Mock consumers, build tags and integration boundaries from #31011. |
+| [Compute kernels](https://github.com/matrixorigin/matrixone/blob/6888722a40e1104a94cd3371a9dcdca00bc7c363/docs/design/retire-obsolete-compute-kernels.md) | K-means dispatch and bookkeeping checks from #30861. |
+| [Planner support](https://github.com/matrixorigin/matrixone/blob/6888722a40e1104a94cd3371a9dcdca00bc7c363/docs/design/retire-unconsumed-planner-support.md) | Planner assertion language and tests that retained each contract. |
+| [Kernel paths](https://github.com/matrixorigin/matrixone/blob/6888722a40e1104a94cd3371a9dcdca00bc7c363/docs/design/retire-unused-kernel-execution-paths.md) | SQL utility, CDC and memo reachability checks and decision history. |
+| [Storage and execution](https://github.com/matrixorigin/matrixone/blob/6888722a40e1104a94cd3371a9dcdca00bc7c363/docs/design/unused-storage-and-execution-helpers.md) | Storage format, import and execution helper boundaries. |

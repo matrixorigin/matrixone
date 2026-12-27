@@ -1483,9 +1483,7 @@ func Test_BuiltIn_RegexpEmptySubject(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, defaultInputs, tc.expected, tc.fn)
-			succeed, errInfo := tcc.RunAndFree()
-			require.True(t, succeed, errInfo)
+			checkFunction(t, proc, tc.fn, tc.expected, defaultInputs...)
 		})
 	}
 
@@ -1508,9 +1506,7 @@ func Test_BuiltIn_RegexpEmptySubject(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, explicitInputs, tc.expected, tc.fn)
-			succeed, errInfo := tcc.RunAndFree()
-			require.True(t, succeed, errInfo)
+			checkFunction(t, proc, tc.fn, tc.expected, explicitInputs...)
 		})
 	}
 
@@ -1773,12 +1769,12 @@ func Test_BuiltIn_RegexpValidatesPresentArgumentsBeforeNullableResult(t *testing
 		})
 	}
 	t.Run("valid_binary_pattern_null_subject", func(t *testing.T) {
-		tcc := NewFunctionTestCase(proc, []FunctionTestInput{
-			nullText, NewFunctionTestInput(types.T_varbinary.ToType(), []string{`^a`}, nil),
+		checkFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
+			nullText,
+			NewFunctionTestInput(types.T_varbinary.ToType(), []string{`^a`}, nil),
 			NewFunctionTestInput(text, []string{"m"}, nil),
-		}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}), newOpBuiltInRegexp().builtInRegexpLike)
-		ok, info := tcc.RunAndFree()
-		require.True(t, ok, info)
+		)
 	})
 
 	nullMatchType := NewFunctionTestInput(text, []string{""}, []bool{true})
@@ -1924,18 +1920,11 @@ func Test_BuiltIn_RegMatchRejectsEmptyPattern(t *testing.T) {
 
 func Test_BuiltIn_RegMatchPreservesNullPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tcc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		},
+	checkFunction(t, proc, newOpBuiltInRegexp().builtInRegMatch,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
-		newOpBuiltInRegexp().builtInRegMatch,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
 	)
-
-	succeed, errInfo := tcc.RunAndFree()
-	require.True(t, succeed, errInfo)
 }
 
 func Test_BuiltIn_RegMatchPreservesValidPatterns(t *testing.T) {
@@ -1951,18 +1940,11 @@ func Test_BuiltIn_RegMatchPreservesValidPatterns(t *testing.T) {
 		{name: "not_reg_match", pattern: "^z", expected: true, fn: newOpBuiltInRegexp().builtInNotRegMatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.pattern}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.expected}, []bool{false}),
-				tc.fn,
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.expected}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.pattern}, nil),
 			)
-
-			succeed, errInfo := tcc.RunAndFree()
-			require.True(t, succeed, errInfo)
 		})
 	}
 }
@@ -2154,18 +2136,11 @@ func Test_BuiltIn_LikeUTF8Underscore(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.pattern}, nil),
-				},
+			checkFunction(t, proc, newOpBuiltInRegexp().likeFn,
 				NewFunctionTestResult(types.T_bool.ToType(), false, tc.expected, nil),
-				newOpBuiltInRegexp().likeFn,
+				NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nil),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.pattern}, nil),
 			)
-
-			succeed, errInfo := tcc.RunAndFree()
-			require.True(t, succeed, errInfo)
 		})
 	}
 }
@@ -2325,17 +2300,11 @@ func Test_BuiltIn_LikeTrailingEscapeParity(t *testing.T) {
 							if constantPattern {
 								pattern = NewFunctionTestConstInput(types.T_varchar.ToType(), patterns, nil)
 							}
-							tcc := NewFunctionTestCase(
-								proc,
-								[]FunctionTestInput{
-									NewFunctionTestInput(types.T_varchar.ToType(), values, nullList),
-									pattern,
-								},
+							checkFunction(t, proc, evaluator.fn,
 								NewFunctionTestResult(types.T_bool.ToType(), false, expected, nullList),
-								evaluator.fn,
+								NewFunctionTestInput(types.T_varchar.ToType(), values, nullList),
+								pattern,
 							)
-							succeed, errInfo := tcc.RunAndFree()
-							require.True(t, succeed, errInfo)
 						})
 					}
 				})
@@ -2517,9 +2486,7 @@ func Test_BuiltIn_LikeWithEscape(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expected, tc.fn)
-			succeed, errInfo := tcc.RunAndFree()
-			require.True(t, succeed, errInfo)
+			checkFunction(t, proc, tc.fn, tc.expected, tc.inputs...)
 		})
 	}
 }
@@ -2552,18 +2519,12 @@ func Test_BuiltIn_LikeWithEscapeSQLMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			tc.configure(proc)
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil),
-				},
-				NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
-				newOpBuiltInRegexp().likeFn,
+			checkFunction(t, proc, newOpBuiltInRegexp().likeFn,
+				wantFunctionError(types.T_bool.ToType()),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil),
 			)
-			succeed, errInfo := tcc.RunAndFree()
-			require.True(t, succeed, errInfo)
 		})
 	}
 }
@@ -2576,18 +2537,12 @@ func Test_BuiltIn_LikeWithNullEscapeSQLMode(t *testing.T) {
 		resolverCalled = true
 		return "NO_BACKSLASH_ESCAPES", nil
 	})
-	tcc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		},
+	checkFunction(t, proc, newOpBuiltInRegexp().likeFn,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
-		newOpBuiltInRegexp().likeFn,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
 	)
-	succeed, errInfo := tcc.RunAndFree()
-	require.True(t, succeed, errInfo)
 	require.False(t, resolverCalled, "NULL ESCAPE must bypass explicit-empty SQL-mode validation")
 }
 
@@ -2766,10 +2721,7 @@ func Test_BuiltIn_LikeHonorsCollationCaseFolding(t *testing.T) {
 
 	run := func(t *testing.T, fn executeLogicOfOverload, inputs []FunctionTestInput, want []bool, wantNulls []bool) {
 		t.Helper()
-		tcc := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_bool.ToType(), false, want, wantNulls), fn)
-		succeed, errInfo := tcc.RunAndFree()
-		require.True(t, succeed, errInfo)
+		checkFunction(t, proc, fn, NewFunctionTestResult(types.T_bool.ToType(), false, want, wantNulls), inputs...)
 	}
 
 	t.Run("row patterns fold", func(t *testing.T) {
@@ -3084,10 +3036,7 @@ func Test_BuiltIn_RegexpHonorsCollationCaseFolding(t *testing.T) {
 
 	run := func(t *testing.T, fn executeLogicOfOverload, inputs []FunctionTestInput, want []bool, wantNulls []bool) {
 		t.Helper()
-		tcc := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_bool.ToType(), false, want, wantNulls), fn)
-		succeed, errInfo := tcc.RunAndFree()
-		require.True(t, succeed, errInfo)
+		checkFunction(t, proc, fn, NewFunctionTestResult(types.T_bool.ToType(), false, want, wantNulls), inputs...)
 	}
 
 	t.Run("reg match uniform path folds", func(t *testing.T) {

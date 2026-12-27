@@ -115,6 +115,30 @@ func (def *ColDef) GetOriginCaseName() string {
 	return def.OriginName
 }
 
+// NewColExpr builds a column reference using the supplied metadata verbatim.
+// The caller determines the column's name and position in the current plan.
+func NewColExpr(typ Type, relPos, colPos int32, name string) *Expr {
+	return &Expr{
+		Typ:  typ,
+		Expr: &Expr_Col{Col: &ColRef{RelPos: relPos, ColPos: colPos, Name: name}},
+	}
+}
+
+// NewFunctionExpr wraps an existing function reference and its arguments.
+// It does not bind the call or copy the reference, slice or children.
+func NewFunctionExpr(typ Type, ref *ObjectRef, args []*Expr) *Expr {
+	return &Expr{
+		Typ:  typ,
+		Expr: &Expr_F{F: &Function{Func: ref, Args: args}},
+	}
+}
+
+// NewLiteralExpr attaches a literal without converting its value or inferring
+// any type information from the physical representation.
+func NewLiteralExpr(typ Type, lit *Literal) *Expr {
+	return &Expr{Typ: typ, Expr: &Expr_Lit{Lit: lit}}
+}
+
 func (m *Expr) ExprString() string {
 	if m == nil {
 		return ""

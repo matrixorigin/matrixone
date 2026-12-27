@@ -190,6 +190,11 @@ func cFrameLayout() (i, p, r uintptr) {
 	return unsafe.Offsetof(f.i), unsafe.Offsetof(f.p), unsafe.Offsetof(f.r)
 }
 
+// pbitmapLayout is checked by XCPBitmap_V1 before returning its table.
+func pbitmapLayout() (table, fixed uintptr) {
+	return unsafe.Sizeof(pbitmapAPI{}), unsafe.Sizeof(fixedKeys{})
+}
+
 func sliceData[T any](s []T) unsafe.Pointer {
 	if len(s) == 0 {
 		return nil
@@ -363,14 +368,15 @@ type sdkFuncs struct {
 	// without it.
 	usearchSearch uintptr
 	usearchGet    uintptr
+	pbitmap       *pbitmapAPI
 	runtimes      uint64
 	// funcs holds the XCall_* functions resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new function.
 	funcs map[string]Func
 }
 
-// LoadAtStartup loads the SDK named by cfg. A failure is logged, not
-// returned: the service runs, and an XCall function fails when used.
+// LoadAtStartup loads the SDK named by cfg and logs failures. The service
+// checks Ready before starting. Standalone callers see errors on first use.
 //
 // With no path configured it tries lib/<LibName> beside the running binary,
 // where make stages it, then <LibName> on the dynamic loader's search path,
@@ -493,6 +499,10 @@ func Load(path string) (err error) {
 	if p, err := purego.Dlsym(h, "XCUsearch_Get"); err == nil {
 		f.usearchGet = p
 	}
+	if p, err := purego.Dlsym(h, "XCPBitmap_V1"); err == nil {
+		table, fixed := pbitmapLayout()
+		f.pbitmap = bindPBitmap(p, table, fixed)
+	}
 	ok = true
 	sdk.err = nil
 	sdk.loaded.Store(f)
@@ -531,8 +541,7 @@ func Loaded() bool {
 	return sdk.loaded.Load() != nil
 }
 
-// Ready reports why a server cannot run on the SDK as loaded: it is not
-// loaded, or it lacks a usearch operation that HNSW queries need.
+// Ready checks that the SDK supports HNSW search, vector readback and paged bitmaps.
 // mo-service checks it after LoadAtStartup and refuses to start on an error.
 func Ready() error {
 	f := sdk.loaded.Load()
@@ -546,6 +555,9 @@ func Ready() error {
 	}
 	if f.usearchGet == 0 {
 		return errNoUsearchGet()
+	}
+	if f.pbitmap == nil {
+		return errNoPBitmap()
 	}
 	return nil
 }

@@ -31,8 +31,8 @@ Total: 113 offline tests consolidated into one file
 import unittest
 import sys
 import os
-from unittest.mock import Mock, patch, MagicMock
-from datetime import datetime
+from unittest.mock import AsyncMock, Mock, patch, MagicMock
+from datetime import datetime, timezone
 
 # Add the matrixone package to the path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -42,7 +42,7 @@ _original_modules = {}
 
 
 # Import after path setup
-from matrixone.snapshot import SnapshotManager, Snapshot, SnapshotLevel
+from matrixone.snapshot import AsyncSnapshotManager, SnapshotManager, Snapshot, SnapshotLevel
 from matrixone.exceptions import (
     SnapshotError,
     SnapshotNotFound,
@@ -249,6 +249,30 @@ class TestSnapshotManager(unittest.TestCase):
         with patch.object(self.snapshot_manager, 'get', side_effect=SnapshotNotFound("not found")):
             result = self.snapshot_manager.exists("test_snap")
             self.assertFalse(result)
+
+
+class TestSnapshotCatalogTime(unittest.IsolatedAsyncioTestCase):
+    async def test_list_preserves_utc_microseconds_at_second_boundary(self):
+        # SQL returns nanoseconds; using a float can round this into the next second.
+        row = ("snap", 1640995201999999999, "cluster", "root", None, None)
+        expected = datetime(2022, 1, 1, 0, 0, 1, 999999, tzinfo=timezone.utc)
+
+        for manager_type in (SnapshotManager, AsyncSnapshotManager):
+            with self.subTest(manager=manager_type.__name__):
+                result = Mock()
+                result.fetchall.return_value = [row]
+                client = Mock()
+                if manager_type is AsyncSnapshotManager:
+                    client.execute = AsyncMock(return_value=result)
+                    snapshots = await manager_type(client).list()
+                    client.execute.assert_awaited_once()
+                else:
+                    client.execute.return_value = result
+                    snapshots = manager_type(client).list()
+                    client.execute.assert_called_once()
+                self.assertEqual(len(snapshots), 1)
+                self.assertEqual(snapshots[0].created_at, expected)
+                self.assertIs(snapshots[0].created_at.tzinfo, timezone.utc)
 
 
 class TestTransactionSnapshot(unittest.TestCase):

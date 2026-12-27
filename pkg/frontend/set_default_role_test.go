@@ -53,8 +53,7 @@ func TestSetDefaultRolePrivilegeAndSelfAuthorization(t *testing.T) {
 		DefaultRoleID: 1,
 	})
 	ses.SetFromRealUser(true)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	created := stubSetDefaultRoleBackgroundExec(t, bh, nil)
 
 	self, err := setDefaultRoleTargetsAreCurrentUser(context.Background(), ses, stmt)
@@ -246,8 +245,7 @@ func TestSetDefaultRoleWriterRejectsPartialAndUnsupportedRequests(t *testing.T) 
 			if tc.currentUser != "" {
 				ses.GetTenantInfo().User = tc.currentUser
 			}
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			created := stubSetDefaultRoleBackgroundExec(t, bh, nil)
 			require.ErrorContains(t, doSetDefaultRole(context.Background(), ses, tc.stmt), tc.wantError)
 			require.Zero(t, *created, "reject invalid input before allocating an executor")
@@ -465,8 +463,7 @@ func setDefaultRoleTestStatement(role string, usernames ...string) *tree.SetDefa
 }
 
 func newSetDefaultRoleTestBackgroundExec(role string, roleID int64, users []setDefaultRoleTestUser) *backgroundExecTest {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[fmt.Sprintf(
 		"select role_id, role_name from mo_catalog.mo_role where role_name = %s order by role_id for update;",
 		quoteSQLStringLiteral(role),
@@ -529,15 +526,7 @@ func newMrsForSetDefaultRoleUserRows(rows [][]interface{}) *MysqlResultSet {
 }
 
 func newMrsForSetDefaultRoleGrantRows(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-	column := &MysqlColumn{}
-	column.SetName("role_id")
-	column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	mrs.AddColumn(column)
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-	return mrs
+	return resultForRows(rows, resultColumn("role_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 type setDefaultRoleLifecycleExec struct {

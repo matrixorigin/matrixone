@@ -243,9 +243,10 @@ func TestAESKDFVectorContract(t *testing.T) {
 			for _, arg := range args {
 				inputs = append(inputs, NewFunctionTestInput(types.T_varchar.ToType(), []string{arg}, nil))
 			}
-			c := NewFunctionTestCase(newAESProcess(t, "aes-128-ecb"), inputs, NewFunctionTestResult(types.T_blob.ToType(), false, []string{want}, nil), fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkNamedFunction(t, newAESProcess(t, "aes-128-ecb"), fn, "",
+				NewFunctionTestResult(types.T_blob.ToType(), false, []string{want}, nil),
+				inputs...,
+			)
 		}
 	}
 	// NULL data/key wins over
@@ -256,9 +257,7 @@ func TestAESKDFVectorContract(t *testing.T) {
 			for i, arg := range []string{"hello", "password", "", "hkdf", "salt", "info"} {
 				inputs[i] = NewFunctionTestInput(types.T_varchar.ToType(), []string{arg}, []bool{i == nullAt})
 			}
-			c := NewFunctionTestCase(newAESProcess(t, "aes-128-ecb"), inputs, NewFunctionTestResult(types.T_blob.ToType(), true, nil, nil), fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkNamedFunction(t, newAESProcess(t, "aes-128-ecb"), fn, "", wantFunctionError(types.T_blob.ToType()), inputs...)
 		}
 	}
 }

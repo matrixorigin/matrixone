@@ -327,6 +327,7 @@ type container struct {
 
 	// Spill support for large build sides.
 	spillEngine    *spillutil.SpillEngine
+	spillCleanup   spillutil.PendingSpillCleanup
 	spillThreshold int64
 	autoSpill      bool
 }
@@ -532,10 +533,7 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 	ctr.cleanExprExecutor()
 	ctr.cleanStableUpdateVecs(proc)
 	ctr.cleanBatch(proc)
-	if ctr.spillEngine != nil {
-		ctr.spillEngine.Cleanup(proc)
-		ctr.spillEngine = nil
-	}
+	ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 	ctr.cleanEvalVectors()
 	ctr.roundStatusPublished = false
 	ctr.odkuSummary = process.ODKUResultSummary{}
@@ -556,10 +554,7 @@ func (dedupJoin *DedupJoin) Free(proc *process.Process, pipelineFailed bool, err
 	ctr.cleanBatch(proc)
 	ctr.cleanExprExecutor()
 	ctr.cleanStableUpdateVecs(proc)
-	if ctr.spillEngine != nil {
-		ctr.spillEngine.Cleanup(proc)
-		ctr.spillEngine = nil
-	}
+	ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 	ctr.cleanEvalVectors()
 	ctr.odkuSummary = process.ODKUResultSummary{}
 }

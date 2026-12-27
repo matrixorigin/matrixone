@@ -168,13 +168,7 @@ func newDerivedDistinctMinMaxSharedPlan() (*QueryBuilder, []*plan.Node) {
 	columnType := plan.Type{Id: int32(types.T_int64), NotNullable: true}
 	column := GetColExpr(columnType, 1, 0)
 	scalarMin := func() *plan.Expr {
-		return &plan.Expr{
-			Typ: columnType,
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "min"},
-				Args: []*plan.Expr{DeepCopyExpr(column)},
-			}},
-		}
+		return plan.NewFunctionExpr(columnType, &plan.ObjectRef{ObjName: "min"}, []*plan.Expr{DeepCopyExpr(column)})
 	}
 
 	nodes := []*plan.Node{

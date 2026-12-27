@@ -90,11 +90,7 @@ func TestPreflightQuantileExactWeightedConfigsReturnsPreparedValueError(t *testi
 
 	// A constant level does not need the prepared parameter path and reaches
 	// the same configuration through the ordinary construction boundary.
-	constLevel := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_float64)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Dval{Dval: 0.5}}},
-	}
+	constLevel := planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_float64)}, &planpb.Literal{Value: &planpb.Literal_Dval{Dval: 0.5}})
 	constBound, err := plan2.BindFuncExprImplByPlanExpr(
 		context.Background(), registryName,
 		[]*planpb.Expr{value, weight, constLevel})
@@ -114,10 +110,7 @@ func TestPreflightQuantileExactWeightedConfigsReturnsPreparedValueError(t *testi
 	require.ErrorContains(t, err,
 		"quantileExactWeighted requires a value, a weight, and a level argument")
 
-	columnLevel := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 3}},
-	}
+	columnLevel := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 3, "")
 	_, err = plan2.BindFuncExprImplByPlanExpr(
 		context.Background(), registryName,
 		[]*planpb.Expr{value, weight, columnLevel})

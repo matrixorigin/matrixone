@@ -41,7 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
-	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -555,8 +554,7 @@ func TestPersistPythonCreateIdentityLookupIncludesLanguage(t *testing.T) {
 		escapeSQLStringForDoubleQuotes(definition.canonicalInputDescriptor),
 		escapeSQLStringForDoubleQuotes(definition.lang),
 	)
-	b := &backgroundExecTest{}
-	b.init()
+	b := newBackgroundExecTest()
 	b.sql2result[query] = singleInt64Result("function_id", 101)
 
 	id, err := findPersistedFunctionID(context.Background(), b, definition)
@@ -604,8 +602,7 @@ func setRoutineProtocolForTest(t *testing.T, version int64) {
 }
 
 func TestFunctionRevisionCatalogAvailablePropagatesMalformedProbeResult(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	available, err := functionRevisionCatalogAvailable(context.Background(), bh)
 
@@ -747,8 +744,7 @@ func TestPublishRestoredPythonArtifactsRepublishesExactAccountArtifact(t *testin
 	decoded, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
 	const query = "select function_id, revision, language, artifact_digest, body from mo_catalog.mo_function_revisions order by function_id, revision limit 128;"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[query] = newMrsForRestoreStringRows(
 		[]string{"function_id", "revision", "language", "artifact_digest", "body"},
 		[][]interface{}{{"44", "1", "python", decoded.ArtifactDigest, body}},
@@ -796,8 +792,7 @@ func TestPublishRestoredPythonArtifactsRejectsMissingArtifactStore(t *testing.T)
 	decoded, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
 	const query = "select function_id, revision, language, artifact_digest, body from mo_catalog.mo_function_revisions order by function_id, revision limit 128;"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[query] = newMrsForRestoreStringRows(
 		[]string{"function_id", "revision", "language", "artifact_digest", "body"},
 		[][]interface{}{{"44", "1", "python", decoded.ArtifactDigest, body}},
@@ -907,8 +902,7 @@ func testReadScriptRevision(t *testing.T, language, label, body, otherLanguage s
 			revision.AddColumn(column)
 		}
 		revision.AddRow([]interface{}{int64(1), args, argTypes, body, retType, language, int64(schemaVersion), candidateFingerprint, "VOLATILE", udf.NullCallHandler, "DEFINER"})
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[baseSQL] = base
 		bh.sql2result[revisionSQL] = revision
 		return bh
@@ -981,8 +975,7 @@ func TestReadSQLRevisionBindsActiveHeadAndRejectsTampering(t *testing.T) {
 		return result
 	}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[baseSQL] = newBase()
 	bh.sql2result[revisionSQL] = newRevision(body, fingerprint)
 	got, found, err := readSQLRevision(context.Background(), bh, functionID, udf.LanguageSQL, nil)
@@ -1084,8 +1077,7 @@ func TestReadSQLRevisionBindsActiveHeadAndRejectsTampering(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			background := &backgroundExecTest{}
-			background.init()
+			background := newBackgroundExecTest()
 			base := newBase()
 			if tc.mutateBase != nil {
 				tc.mutateBase(base)
@@ -1187,8 +1179,7 @@ func TestValidateRestoredPythonRevisionCatalogChecksCurrentContract(t *testing.T
 		udf.PythonSDKVersion, udf.NullCallHandler, "VOLATILE", fingerprint, "2026-09-11 00:00:00", "INVOKER",
 	})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[query] = result
 	require.NoError(t, validateRestoredFunctionRevisionCatalog(context.Background(), bh, context.Background()))
 
@@ -1279,8 +1270,7 @@ func TestValidateRestoredPythonRevisionCatalogRejectsMalformedContracts(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			row := append([]string(nil), baseRow...)
 			row[tc.index] = tc.value
-			background := &backgroundExecTest{}
-			background.init()
+			background := newBackgroundExecTest()
 			background.sql2result[query] = newResult(row)
 			err := validateRestoredFunctionRevisionCatalog(context.Background(), background, context.Background())
 			require.ErrorContains(t, err, tc.want)
@@ -1317,8 +1307,7 @@ func TestValidateRestoredSharedRevisionCatalogAcceptsSQLAndRejectsTampering(t *t
 		return result
 	}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[query] = newResult(body, fingerprint)
 	require.NoError(t, validateRestoredFunctionRevisionCatalog(context.Background(), bh, context.Background()))
 
@@ -1381,8 +1370,7 @@ func TestValidateRestoredPythonCatalogHeadsBindsIdentityToActiveRevision(t *test
 		return result
 	}
 
-	b := &backgroundExecTest{}
-	b.init()
+	b := newBackgroundExecTest()
 	b.sql2result[query] = newResult()
 	require.NoError(t, validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background()))
 
@@ -1444,8 +1432,7 @@ func TestValidateRestoredLegacyPythonHeadIsPreservedButInert(t *testing.T) {
 		return result
 	}
 
-	b := &backgroundExecTest{}
-	b.init()
+	b := newBackgroundExecTest()
 	b.sql2result[query] = legacy("0", "0")
 	require.NoError(t, validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background()))
 
@@ -1482,8 +1469,7 @@ func TestValidateRestoredSharedCatalogHeadsChecksSQLRevision(t *testing.T) {
 		return result
 	}
 
-	b := &backgroundExecTest{}
-	b.init()
+	b := newBackgroundExecTest()
 	b.sql2result[query] = newResult(body, fingerprint)
 	require.NoError(t, validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background()))
 
@@ -1527,8 +1513,7 @@ func TestValidateRestoredSharedCatalogHeadsChecksInProcessRevision(t *testing.T)
 			return result
 		}
 		validate := func(result *MysqlResultSet) error {
-			b := &backgroundExecTest{}
-			b.init()
+			b := newBackgroundExecTest()
 			b.sql2result[restoredHeadPageFixtureQuery] = result
 			return validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background())
 		}
@@ -1574,8 +1559,7 @@ func TestReadPythonRevisionRequiresPersistedIdentitySignature(t *testing.T) {
 		udf.PythonInlineArtifactDigest("f", "def f(ctx, value): return value"), environment,
 		"INVOKER", "INVOKER",
 	})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[query] = result
 	revision, err := readPythonRevision(context.Background(), bh, 44, nil)
 	require.NoError(t, err)
@@ -1743,9 +1727,7 @@ func TestPythonDropSignatureUsesExactDescriptor(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ses := newSes(nil, ctrl)
 	ctx := ses.GetTxnHandler().GetTxnCtx()
-	bh := &backgroundExecTest{}
-	bh.init()
-	stub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, stub := stubBackgroundExec()
 	defer stub.Reset()
 	checkDB, err := getSqlForCheckDatabaseByAccount(ctx, "db")
 	require.NoError(t, err)

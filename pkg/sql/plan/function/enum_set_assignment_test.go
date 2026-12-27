@@ -131,9 +131,10 @@ func TestEnumSetAssignmentPolicySources(t *testing.T) {
 			}
 			sink := &arithmeticWarningSink{limit: 1}
 			proc.WarningSink = sink
-			fc := NewFunctionTestCase(proc, enumAssignmentTestInputs(NewFunctionTestInput(types.T_varchar.ToType(), []string{"2#1:a1:b"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad"}, nil)), NewFunctionTestResult(types.T_enum.ToType(), !tc.adjust, []types.Enum{0}, nil), castCollatedEnumValueToIndex)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, castCollatedEnumValueToIndex,
+				NewFunctionTestResult(types.T_enum.ToType(), !tc.adjust, []types.Enum{0}, nil),
+				enumAssignmentTestInputs(NewFunctionTestInput(types.T_varchar.ToType(), []string{"2#1:a1:b"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad"}, nil))...,
+			)
 			if tc.adjust {
 				require.Equal(t, uint64(1), sink.total)
 			} else {

@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -28,12 +29,16 @@ import (
 // trains its range from: quantizer.TrainInt8 samples at most this many values.
 const quantizeSampleElements = 2_000_000
 
+func quantizeSampleRows(dimension int) int {
+	return max(quantizeSampleElements/max(dimension, 1), 1)
+}
+
 // SampleQuantizeBounds trains the range an int8/uint8 index maps its vectors with from a random
 // sample of the source column, taken as ivfflat samples its training set: a SAMPLE rate of the
-// wanted rows over tblcfg.DataSize, the column's vector count. Unset when the column has no
-// vector.
+// wanted rows over tblcfg.DataSize, the column's vector count. Unset when the sample has no
+// storable vector.
 func SampleQuantizeBounds(sqlproc *sqlexec.SqlProcess, tblcfg vectorindex.IndexTableConfig, dimension int) (QuantizeBounds, error) {
-	nsample := max(quantizeSampleElements/max(dimension, 1), 1)
+	nsample := quantizeSampleRows(dimension)
 	ratio := 1.0
 	if tblcfg.DataSize > 0 {
 		ratio = min(float64(nsample)/float64(tblcfg.DataSize), 1.0)
@@ -47,23 +52,39 @@ func SampleQuantizeBounds(sqlproc *sqlexec.SqlProcess, tblcfg vectorindex.IndexT
 	}
 	defer res.Close()
 
+	return QuantizeBoundsFromBatches(res.Batches, 0, dimension), nil
+}
+
+// QuantizeBoundsFromBatches trains on whole storable rows of a sampled or streamed column.
+// The build still checks every source row to record ignored keys and enforce MAX_BAD_RECORDS.
+func QuantizeBoundsFromBatches(batches []*batch.Batch, column, dimension int) QuantizeBounds {
+	limit := quantizeSampleRows(dimension)
 	var sample [][]float32
-	for _, bat := range res.Batches {
-		if bat == nil || len(bat.Vecs) == 0 {
+	for _, bat := range batches {
+		if bat == nil || len(bat.Vecs) <= column {
 			continue
 		}
-		vec := bat.Vecs[0]
+		vec := bat.Vecs[column]
 		for i := 0; i < bat.RowCount(); i++ {
 			if vec.IsNull(uint64(i)) {
 				continue
 			}
-			sample = append(sample, sampleToFloat32(vec, i))
+			v := sampleToFloat32(vec, i)
+			// As in CheckStorable for I8/U8, narrowing to float32 is the only
+			// possible overflow. One non-finite element disqualifies the entire row.
+			if len(v) != dimension || !allFinite(v) {
+				continue
+			}
+			sample = append(sample, v)
+			if len(sample) == limit {
+				return TrainQuantizeBounds(sample)
+			}
 		}
 	}
 	if len(sample) == 0 {
-		return QuantizeBounds{}, nil
+		return QuantizeBounds{}
 	}
-	return TrainQuantizeBounds(sample), nil
+	return TrainQuantizeBounds(sample)
 }
 
 func sampleToFloat32(vec *vector.Vector, i int) []float32 {

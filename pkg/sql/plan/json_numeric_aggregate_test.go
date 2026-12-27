@@ -25,13 +25,7 @@ import (
 )
 
 func jsonNumericAggregatePlanColumn() *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_json)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 1,
-			ColPos: 1,
-		}},
-	}
+	return GetColExpr(planpb.Type{Id: int32(types.T_json)}, 1, 1)
 }
 
 func jsonNumericAggregateNotNullPlanColumn() *planpb.Expr {
@@ -92,13 +86,7 @@ func TestJSONNumericAggregateCastDoesNotInheritJSONNotNull(t *testing.T) {
 }
 
 func TestNumericCastKeepsNotNullSourceContract(t *testing.T) {
-	source := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64), NotNullable: true},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 1,
-			ColPos: 1,
-		}},
-	}
+	source := GetColExpr(planpb.Type{Id: int32(types.T_int64), NotNullable: true}, 1, 1)
 	cast, err := appendCastBeforeExpr(
 		context.Background(), source, planpb.Type{Id: int32(types.T_float64)})
 	require.NoError(t, err)
@@ -118,10 +106,7 @@ func TestJSONNumericAggregateBindingRejectsWrongShapes(t *testing.T) {
 				jsonNumericAggregatePlanColumn(), jsonNumericAggregatePlanColumn(),
 			})
 			require.Error(t, err)
-			_, err = BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{{
-				Typ:  planpb.Type{Id: int32(types.T_uuid)},
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 1}},
-			}})
+			_, err = BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_uuid)}, 1, 1)})
 			require.Error(t, err)
 		})
 	}
@@ -130,10 +115,7 @@ func TestJSONNumericAggregateBindingRejectsWrongShapes(t *testing.T) {
 func TestNumericAggregateBindingPreservesExistingDomains(t *testing.T) {
 	ctx := context.Background()
 	int64Column := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_int64)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 1}},
-		}
+		return GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 1, 1)
 	}
 
 	for _, name := range []string{

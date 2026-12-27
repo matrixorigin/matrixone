@@ -486,10 +486,7 @@ func TestExternalInsertOwnsConstFillReplacements(t *testing.T) {
 			Typ:  plan.Type{Id: int32(types.T_int64)},
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
 		},
-		{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, ""),
 	}
 	proj.AppendChild(colexec.NewMockOperator().WithBatchs(inputs))
 	require.NoError(t, proj.Prepare(proc))
@@ -556,14 +553,8 @@ func TestExternalInsertReleasesFillOnWriteFailure(t *testing.T) {
 		src.SetRowCount(3)
 		proj := projection.NewArgument()
 		proj.ProjectList = []*plan.Expr{
-			{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-			},
-			{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			},
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: true}),
+			plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, ""),
 		}
 		proj.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{src, nil}))
 		require.NoError(t, proj.Prepare(proc))
@@ -644,10 +635,7 @@ func TestExternalInsertReleasesPartialFillOnViolation(t *testing.T) {
 
 	proj := projection.NewArgument()
 	proj.ProjectList = []*plan.Expr{
-		{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: true}),
 		{ // geometry has no implicit default, so its fill stays a violation.
 			Typ:  plan.Type{Id: int32(types.T_geometry)},
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},

@@ -344,14 +344,8 @@ func TestBindStoredValueEqualityUsesStoredBytes(t *testing.T) {
 	}
 
 	t.Run("non-text keeps typed comparison", func(t *testing.T) {
-		oldCol := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_int64)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 2, Name: "old.id"}},
-		}
-		newCol := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_int64)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 2, ColPos: 3, Name: "new.id"}},
-		}
+		oldCol := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 1, 2, "old.id")
+		newCol := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 2, 3, "new.id")
 		got, err := bindStoredValueEquality(context.Background(), oldCol, newCol)
 		require.NoError(t, err)
 		fn := got.GetF()
@@ -369,10 +363,7 @@ func TestBindStoredValueEqualityUsesStoredBytes(t *testing.T) {
 	})
 
 	t.Run("returns cast error for old expression", func(t *testing.T) {
-		text := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 32, Charset: uint32(types.CharsetUTF8)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 2, ColPos: 3, Name: "new.body"}},
-		}
+		text := planpb.NewColExpr(planpb.Type{Id: int32(types.T_varchar), Width: 32, Charset: uint32(types.CharsetUTF8)}, 2, 3, "new.body")
 		castErr := moerr.NewInternalErrorNoCtx("test cast failure")
 		_, err := bindStoredValueEqualityWithCaster(context.Background(), text, text,
 			func(context.Context, *planpb.Expr, planpb.Type) (*planpb.Expr, error) {
@@ -382,10 +373,7 @@ func TestBindStoredValueEqualityUsesStoredBytes(t *testing.T) {
 	})
 
 	t.Run("returns cast error for new expression", func(t *testing.T) {
-		text := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 32, Charset: uint32(types.CharsetUTF8)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 2, Name: "old.body"}},
-		}
+		text := planpb.NewColExpr(planpb.Type{Id: int32(types.T_varchar), Width: 32, Charset: uint32(types.CharsetUTF8)}, 1, 2, "old.body")
 		castErr := moerr.NewInternalErrorNoCtx("test cast failure")
 		calls := 0
 		_, err := bindStoredValueEqualityWithCaster(context.Background(), text, text,

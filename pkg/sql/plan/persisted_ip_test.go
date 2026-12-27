@@ -95,26 +95,15 @@ func TestPersistedDecimalLiteralUsesDedicatedEpochInMixedOwner(t *testing.T) {
 }
 
 func TestPersistedMediumIntRequirementCombinesWithJSONInput(t *testing.T) {
-	mediumIntCast := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int32), Width: 24},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.CAST_ASSIGN, 0), ObjName: "cast_assign"},
-			Args: []*planpb.Expr{
-				{Typ: planpb.Type{Id: int32(types.T_int32)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}},
-				{Typ: planpb.Type{Id: int32(types.T_int32), Width: 24}, Expr: &planpb.Expr_T{T: &planpb.TargetType{}}},
-			},
-		}},
-	}
-	jsonConcat := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.CONCAT, 0)},
-			Args: []*planpb.Expr{{
-				Typ:  planpb.Type{Id: int32(types.T_json)},
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 1}},
-			}},
-		}},
-	}
+	mediumIntCast := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_int32), Width: 24}, &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.CAST_ASSIGN, 0), ObjName: "cast_assign"}, []*planpb.Expr{
+		{Typ: planpb.Type{Id: int32(types.T_int32)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}},
+		{Typ: planpb.Type{Id: int32(types.T_int32), Width: 24}, Expr: &planpb.Expr_T{T: &planpb.TargetType{}}},
+	})
+	jsonConcat := planpb.NewFunctionExpr(
+		planpb.Type{Id: int32(types.T_varchar)},
+		&planpb.ObjectRef{Obj: function.EncodeOverloadID(function.CONCAT, 0)},
+		[]*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_json)}, 0, 1)},
+	)
 	mediumIntVersion, err := RequiredPersistedExpressionProtocolVersion(mediumIntCast)
 	require.NoError(t, err)
 	require.Equal(t, int64(defines.MORPCVersion110), mediumIntVersion)
@@ -234,11 +223,10 @@ func TestPersistedDecimalLiteralProtocolAdmission(t *testing.T) {
 		}
 	}
 
-	plain := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_decimal64)}, Expr: &planpb.Expr_Lit{
-		Lit: &planpb.Literal{Value: &planpb.Literal_Decimal64Val{
-			Decimal64Val: &planpb.Decimal64{A: 125},
-		}},
-	}}
+	plain := planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_decimal64)},
+		&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 125}}},
+	)
 	require.NoError(t, RequirePersistedExpressionProtocol(proc.Ctx, proc, plain))
 }
 
@@ -301,11 +289,10 @@ func TestPersistedDecimalLiteralTargetTypedDefaultAdmission(t *testing.T) {
 		return version
 	}())
 
-	plain := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_decimal64)}, Expr: &planpb.Expr_Lit{
-		Lit: &planpb.Literal{Value: &planpb.Literal_Decimal64Val{
-			Decimal64Val: &planpb.Decimal64{A: 125},
-		}},
-	}}
+	plain := planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_decimal64)},
+		&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 125}}},
+	)
 	require.NoError(t, RequirePersistedExpressionProtocol(proc.Ctx, proc, plain))
 	// A temporal/non-DECIMAL target keeps the original spelling for the cast,
 	// so it does not depend on the exact DECIMAL literal carrier introduced by
@@ -1050,10 +1037,7 @@ func TestPersistedFollowupExpressionProtocolAdmission(t *testing.T) {
 	})
 
 	column := func(typ types.Type) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&typ),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}},
-		}
+		return GetColExpr(makePlan2Type(&typ), 0, 0)
 	}
 	cases := []struct {
 		name     string
@@ -1294,13 +1278,11 @@ func TestPersistedDependentProgramRequiresV119(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, defines.MORPCVersion119, version)
 	}
-	dateExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int32)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.DAYOFYEAR, 0)},
-			Args: []*planpb.Expr{{Typ: planpb.Type{Id: int32(types.T_date)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}},
-		}},
-	}
+	dateExpr := planpb.NewFunctionExpr(
+		planpb.Type{Id: int32(types.T_int32)},
+		&planpb.ObjectRef{Obj: function.EncodeOverloadID(function.DAYOFYEAR, 0)},
+		[]*planpb.Expr{{Typ: planpb.Type{Id: int32(types.T_date)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}},
+	)
 	owner := &planpb.TableDef{Cols: []*planpb.ColDef{
 		{GeneratedCol: &planpb.GeneratedCol{Expr: dateExpr}},
 		{GeneratedCol: &planpb.GeneratedCol{Expr: &planpb.Expr{

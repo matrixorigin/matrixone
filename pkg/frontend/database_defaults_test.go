@@ -63,8 +63,7 @@ func TestDatabaseDefaultsRestoreMetadata(t *testing.T) {
 				checkSQL = strings.ReplaceAll(checkSQL, "{MO_TS = 42}", fullHint)
 				readSQL = strings.ReplaceAll(readSQL, "{MO_TS = 42}", fullHint)
 			}
-			base := &backgroundExecTest{}
-			base.init()
+			base := newBackgroundExecTest()
 			bh := &accountRecordingBackgroundExec{backgroundExecTest: base}
 			exists := [][]interface{}{{"mo_database_defaults"}}
 			if tc.legacy {
@@ -116,8 +115,7 @@ func TestDatabaseDefaultsTSRestore(t *testing.T) {
 		{name: "invalid generation before drop", rows: [][]interface{}{{"2", "0", "0"}}, wantErr: "invalid database default metadata"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := &backgroundExecTest{}
-			base.init()
+			base := newBackgroundExecTest()
 			bh := &accountRecordingBackgroundExec{backgroundExecTest: base}
 			base.sql2result[sourceSQL] = newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{"source", "create database source", ""}})
 			base.sql2result[checkSQL] = newMrsForSqlForShowDatabases([][]interface{}{{catalog.MODatabaseDefaults}})

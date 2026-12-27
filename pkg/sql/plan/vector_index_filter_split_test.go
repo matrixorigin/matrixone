@@ -25,24 +25,11 @@ import (
 
 func makeIvfHelperColExpr(relPos, colPos int32, tableDef *TableDef) *Expr {
 	colDef := tableDef.Cols[colPos]
-	return &Expr{
-		Typ: colDef.Typ,
-		Expr: &planpb.Expr_Col{Col: &ColRef{
-			RelPos: relPos,
-			ColPos: colPos,
-			Name:   colDef.Name,
-		}},
-	}
+	return planpb.NewColExpr(colDef.Typ, relPos, colPos, colDef.Name)
 }
 
 func makeIvfHelperFnExpr(name string, typ Type, args ...*Expr) *Expr {
-	return &Expr{
-		Typ: typ,
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &ObjectRef{ObjName: name},
-			Args: args,
-		}},
-	}
+	return planpb.NewFunctionExpr(typ, &ObjectRef{ObjName: name}, args)
 }
 
 func TestSplitFiltersByVectorIndexCoverageBooleanTreesAndDistance(t *testing.T) {
@@ -86,12 +73,10 @@ func TestSplitFiltersByVectorIndexCoverageBooleanTreesAndDistance(t *testing.T) 
 			"l2_distance",
 			Type{Id: int32(types.T_float64)},
 			makeIvfHelperColExpr(scanTag, 1, scanNode.TableDef),
-			&Expr{
-				Typ: Type{Id: int32(types.T_array_float32)},
-				Expr: &planpb.Expr_Lit{
-					Lit: &planpb.Literal{Value: &planpb.Literal_VecVal{VecVal: "[1,1,1]"}},
-				},
-			},
+			planpb.NewLiteralExpr(
+				Type{Id: int32(types.T_array_float32)},
+				&planpb.Literal{Value: &planpb.Literal_VecVal{VecVal: "[1,1,1]"}},
+			),
 		),
 		MakePlan2Float64ConstExprWithType(0.5),
 	)

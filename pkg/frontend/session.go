@@ -2072,7 +2072,7 @@ func NewSession(
 		// XXX MPOOL
 		// We don't have a way to close a session, so the only sane way of creating
 		// a mpool is to use NoFixed
-		ses.pool, err = mpool.NewMPool("pipeline-"+ses.GetUUIDString(), pu.SV.GuestMmuLimitation, mpool.NoFixed)
+		ses.pool, err = mpool.NewMPool("pipeline-"+ses.GetUUIDString(), mpool.ClampToGlobalCap(pu.SV.GuestMmuLimitation), mpool.NoFixed)
 		if err != nil {
 			panic(err)
 		}
@@ -2595,8 +2595,8 @@ func (ses *Session) invalidateStaticSelectLimitSpecializations() {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	for _, stmt := range ses.prepareStmts {
-		if stmt.runtimeCompile != nil && stmt.runtimePlan.GetQuery().GetApplySqlSelectLimit() {
-			stmt.runtimeSpecializationKey = ""
+		if stmt.runtime.compile != nil && stmt.runtime.plan.GetQuery().GetApplySqlSelectLimit() {
+			stmt.runtime.key = ""
 		}
 	}
 }

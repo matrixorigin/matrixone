@@ -21,6 +21,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"math"
+	"math/big"
 	"path"
 	"reflect"
 	"slices"
@@ -1638,14 +1639,7 @@ func rejectsNull(filter *plan.Expr, proc *process.Process) bool {
 func replaceColRefWithNull(expr *plan.Expr) *plan.Expr {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		expr = &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: true,
-				},
-			},
-		}
+		expr = plan.NewLiteralExpr(expr.Typ, &plan.Literal{Isnull: true})
 
 	case *plan.Expr_F:
 		for i, arg := range exprImpl.F.Args {
@@ -4137,17 +4131,7 @@ func IsFalseExpr(e *Expr) bool {
 	return false
 }
 func MakeFalseExpr() *Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value:  &plan.Literal_Bval{Bval: false},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Isnull: false, Value: &plan.Literal_Bval{Bval: false}})
 }
 
 func MakeRuntimeFilter(tag int32, matchPrefix bool, upperlimit int32, expr *Expr, notOnPk bool) *plan.RuntimeFilterSpec {
@@ -4176,30 +4160,13 @@ func MakeIntervalExpr(num int64, str string) *Expr {
 }
 
 func GetColExpr(typ Type, relpos int32, colpos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relpos,
-				ColPos: colpos,
-			},
-		},
-	}
+	return plan.NewColExpr(typ, relpos, colpos, "")
 }
 
 func MakeSerialExtractExpr(ctx context.Context, fromExpr *Expr, origType Type, serialIdx int64) (*Expr, error) {
 	return BindFuncExprImplByPlanExpr(ctx, "serial_extract", []*plan.Expr{
 		fromExpr,
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_int64),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: serialIdx},
-				},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: serialIdx}}),
 		{
 			Typ: origType,
 			Expr: &plan.Expr_T{
@@ -4270,11 +4237,7 @@ func FillValuesOfParamsInExpr(ctx context.Context, expr *Expr, paramVals []any) 
 			paramType = makePlan2Type(&stringDomainType)
 		}
 		if val == nil {
-			params[i] = &plan.Expr{
-				Typ: paramType,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Isnull: true, Value: &plan.Literal_Sval{Sval: ""}}},
-			}
+			params[i] = plan.NewLiteralExpr(paramType, &plan.Literal{Isnull: true, Value: &plan.Literal_Sval{Sval: ""}})
 		} else if hasRuntimeType || hasSourceType && sourceType.Oid != 0 && sourceType.Oid != types.T_any {
 			// Bind the slot's own source type, matching what
 			// preparedExecutionBindingsInto and bindPreparedSource installed,
@@ -4302,11 +4265,7 @@ func FillValuesOfParamsInExpr(ctx context.Context, expr *Expr, paramVals []any) 
 			default:
 				spelling = fmt.Sprintf("%v", v)
 			}
-			params[i] = &plan.Expr{
-				Typ: paramType,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					IsBin: isBin, Value: &plan.Literal_Sval{Sval: spelling}}},
-			}
+			params[i] = plan.NewLiteralExpr(paramType, &plan.Literal{IsBin: isBin, Value: &plan.Literal_Sval{Sval: spelling}})
 		}
 		setPreparedRuntimeStringDomain(params[i], runtimeStringDomain)
 	}
@@ -4446,10 +4405,9 @@ func fillValuesOfParamsInEscapeSubtree(e *Expr, params []*Expr) *Expr {
 	}
 }
 
-// ValidatePreparedWindowParams validates LAG/LEAD/NTH_VALUE markers before the
-// generic expression cast path can discard their protocol source type. This
-// is also called by the cached prepared-execution path, which does not replace
-// ParamRefs in the plan for each execution.
+// ValidatePreparedWindowParams validates original window argument domains before
+// the generic expression cast path can round away a fraction or a sign. This is
+// also called by cached prepared execution, which retains ParamRefs in the plan.
 func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramVals []any) error {
 	if preparePlan == nil || len(paramVals) == 0 {
 		return nil
@@ -4471,6 +4429,13 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 			if window == nil {
 				continue
 			}
+			if window.Frame != nil {
+				for _, bound := range []*plan.FrameBound{window.Frame.Start, window.Frame.End} {
+					if err := validatePreparedWindowFrameBound(ctx, window, bound, paramVals); err != nil {
+						return err
+					}
+				}
+			}
 			function := window.GetWindowFunc().GetF()
 			if function == nil || len(function.Args) < 2 {
 				continue
@@ -4483,9 +4448,15 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 				if position < 0 || int(position) >= len(paramVals) {
 					return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
 				}
-				valid := isNonNegativePreparedInteger(paramVals[position])
+				value := paramVals[position]
+				var valid bool
 				if name == "nth_value" {
-					valid = isPositivePreparedInteger(paramVals[position])
+					valid = preparedWindowParamIsNull(value) || isPositivePreparedInteger(value)
+					if !valid {
+						_, valid = preparedNativeNthValueOffset(value)
+					}
+				} else {
+					valid = isNonNegativePreparedInteger(value)
 				}
 				if !valid {
 					return moerr.NewWrongArguments(ctx, name)
@@ -4496,19 +4467,106 @@ func ValidatePreparedWindowParams(ctx context.Context, preparePlan *Plan, paramV
 	return nil
 }
 
-// PreparedLagLeadParamPositions returns the zero-based parameter positions
-// used as prepared LAG/LEAD offsets.
-func PreparedLagLeadParamPositions(preparePlan *Plan) []int32 {
+func validatePreparedWindowFrameBound(
+	ctx context.Context,
+	window *plan.WindowSpec,
+	bound *plan.FrameBound,
+	paramVals []any,
+) error {
+	if bound == nil || bound.UnBounded || bound.Val == nil {
+		return nil
+	}
+	position, ok := preparedWindowArgumentParamPosition(bound.Val)
+	if !ok {
+		return nil
+	}
+	if position < 0 || int(position) >= len(paramVals) {
+		return moerr.NewInternalErrorf(ctx, "get prepare params error, index %d not exists", position)
+	}
+	value := paramVals[position]
+	if param, ok := AsParamValue(value); ok {
+		value = param.Value
+	}
+	if value == nil {
+		return moerr.NewInvalidInput(ctx, "window frame bound cannot be NULL")
+	}
+
+	// Read the original domain before an integer ORDER BY key can round
+	// away a negative fraction. RANGE permits positive fractions.
+	integer, negative := validatePreparedPaginationValue(value)
+	switch v := value.(type) {
+	case float32:
+		value = float64(v)
+	case []byte:
+		value = string(v)
+	}
+	switch v := value.(type) {
+	case float64:
+		negative = v < 0 || math.IsNaN(v) || math.IsInf(v, 0)
+		integer = v < 1<<64 && math.Trunc(v) == v
+	case string:
+		if number, ok := windowFrameDecimal(v); ok {
+			negative = number.Sign() < 0
+			integer = number.IsInt() && number.Num().IsUint64()
+		}
+	}
+	switch window.Frame.Type {
+	case plan.FrameClause_ROWS:
+		if negative || !integer {
+			return moerr.NewInvalidInput(ctx, "window frame bound must be a non-negative integer")
+		}
+	case plan.FrameClause_RANGE:
+		if negative {
+			return moerr.NewInvalidInput(ctx, "window RANGE frame bound must be a finite non-negative numeric value")
+		}
+	}
+	return nil
+}
+
+func preparedWindowParamIsNull(value any) bool {
+	if param, ok := AsParamValue(value); ok {
+		return param.Value == nil
+	}
+	return value == nil
+}
+
+// Normalize SQL decimal syntax before exact comparison. Rat.SetString
+// alone also accepts rational fractions and arbitrarily large exponents.
+func windowFrameDecimal(text string) (*big.Rat, bool) {
+	_, _, canonical, ok := PreparedDecimalRuntimeDomains(text)
+	if !ok {
+		return nil, false
+	}
+	return new(big.Rat).SetString(canonical)
+}
+
+// Only a COM_STMT string marker may supply an integer as decimal text.
+func preparedNativeNthValueOffset(value any) (int64, bool) {
+	param, ok := AsParamValue(value)
+	if !ok || !param.IsBinaryProtocol || ParamValueKind(param) != types.StringConversionString {
+		return 0, false
+	}
+	var text string
+	switch v := param.Value.(type) {
+	case string:
+		text = v
+	case []byte:
+		text = string(v)
+	default:
+		return 0, false
+	}
+	offset, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	return offset, err == nil && offset > 0
+}
+
+// PreparedWindowOffsets collects fixed LAG/LEAD markers and direct NTH_VALUE
+// user variables in one pass per prepared plan. Only the latter need the
+// current assignment type even when the statement has no markers.
+func PreparedWindowOffsets(preparePlan *Plan) (lagLeadPositions []int32, hasNthValueVariable bool) {
 	positions := make(map[int32]struct{})
-	if preparePlan == nil {
-		return nil
-	}
 	query := preparePlan.GetQuery()
-	if query == nil && preparePlan.GetDdl() != nil {
-		query = preparePlan.GetDdl().GetQuery()
-	}
 	if query == nil {
-		return nil
+		query = preparePlan.GetDdl().GetQuery()
 	}
 
 	for _, node := range query.GetNodes() {
@@ -4525,21 +4583,25 @@ func PreparedLagLeadParamPositions(preparePlan *Plan) []int32 {
 				continue
 			}
 			name := function.GetFunc().GetObjName()
-			if name != "lag" && name != "lead" {
-				continue
-			}
-			if position, ok := preparedWindowArgumentParamPosition(function.Args[1]); ok {
-				positions[position] = struct{}{}
+			switch name {
+			case "lag", "lead":
+				if position, ok := preparedWindowArgumentParamPosition(function.Args[1]); ok {
+					positions[position] = struct{}{}
+				}
+			case "nth_value":
+				if variable := function.Args[1].GetV(); variable != nil && !variable.System {
+					hasNthValueVariable = true
+				}
 			}
 		}
 	}
 
-	result := make([]int32, 0, len(positions))
+	lagLeadPositions = make([]int32, 0, len(positions))
 	for position := range positions {
-		result = append(result, position)
+		lagLeadPositions = append(lagLeadPositions, position)
 	}
-	slices.Sort(result)
-	return result
+	slices.Sort(lagLeadPositions)
+	return lagLeadPositions, hasNthValueVariable
 }
 
 func preparedNumericComparisonTextParamPositions(
@@ -6922,13 +6984,10 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			return castText()
 		}
 		paramType.Width, paramType.Scale = width, scale
-		return &Expr{
-			Typ: paramType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				IsBin: isBin,
-				Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(value)}},
-			}},
-		}, nil
+		return plan.NewLiteralExpr(paramType, &plan.Literal{
+			IsBin: isBin,
+			Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(value)}},
+		}), nil
 	case types.T_decimal128:
 		width, scale := runtimeType.Width, runtimeType.Scale
 		if width <= 0 || scale < 0 || scale > width {
@@ -6941,15 +7000,12 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			return castText()
 		}
 		paramType.Width, paramType.Scale = width, scale
-		return &Expr{
-			Typ: paramType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				IsBin: isBin,
-				Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{
-					A: int64(value.B0_63), B: int64(value.B64_127),
-				}},
+		return plan.NewLiteralExpr(paramType, &plan.Literal{
+			IsBin: isBin,
+			Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{
+				A: int64(value.B0_63), B: int64(value.B64_127),
 			}},
-		}, nil
+		}), nil
 	case types.T_decimal256:
 		// The plan literal protocol has no Decimal256 oneof.  Keep the
 		// conversion explicit so execution still materializes a Decimal256
@@ -7129,7 +7185,8 @@ func replaceParamValsWithSelection(
 	// result-domain specialization (for example SET @k = 2 may carry DECIMAL
 	// metadata while LIMIT still requires UINT64).
 	fixedIntegerPositions := PreparedPaginationParamPositions(plan0)
-	fixedIntegerPositions = append(fixedIntegerPositions, PreparedLagLeadParamPositions(plan0)...)
+	lagLeadPositions, _ := PreparedWindowOffsets(plan0)
+	fixedIntegerPositions = append(fixedIntegerPositions, lagLeadPositions...)
 	for _, position := range fixedIntegerPositions {
 		if position >= 0 && int(position) < len(sqlExecuteNumericParams) {
 			sqlExecuteNumericParams[position] = nil
@@ -8266,14 +8323,7 @@ func appendPreparedSetOperationBranchProjection(
 		if sourceCol := source.GetCol(); sourceCol != nil {
 			name = sourceCol.Name
 		}
-		expr := &plan.Expr{
-			Typ: source.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: int32(colPos),
-				Name:   name,
-			}},
-		}
+		expr := plan.NewColExpr(source.Typ, 0, int32(colPos), name)
 		if colPos < len(eligibleColumns) && eligibleColumns[colPos] &&
 			colPos < len(targetTypes) && colPos < len(targetValid) && targetValid[colPos] {
 			sourceType := makeTypeByPlan2Expr(source)

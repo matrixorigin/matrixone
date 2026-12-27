@@ -1194,3 +1194,15 @@ func TestPrepareParamsStringSourceLifecycle(t *testing.T) {
 	proc.RestorePrepareParams(state)
 	require.Equal(t, types.StringSourceSQLPrepare, proc.GetPrepareParamsStringSource())
 }
+
+func TestNewCodecServiceWithGlobalCapBelowOneTB(t *testing.T) {
+	old := mpool.GlobalCap()
+	mpool.InitCap(11 * mpool.GB)
+	defer mpool.InitCap(old)
+
+	var svc ProcessCodecService
+	require.NotPanics(t, func() {
+		svc = NewCodecService(fakeCodecTxnClient{op: fakeCodecTxnOperator{}}, nil, nil, nil, nil, nil, nil, nil)
+	})
+	require.NotNil(t, svc)
+}

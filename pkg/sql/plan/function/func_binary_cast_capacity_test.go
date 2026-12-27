@@ -40,12 +40,11 @@ func TestStrictBinaryCapacityCountsBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			target := types.New(tc.oid, tc.width, 0)
-			caseTest := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, NewStrictCast,
+				NewFunctionTestResult(target, tc.failure, []string{tc.expected}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.input}, nil),
 				NewFunctionTestInput(target, []string{""}, nil),
-			}, NewFunctionTestResult(target, tc.failure, []string{tc.expected}, nil), NewStrictCast)
-			ok, info := caseTest.RunAndFree()
-			require.True(t, ok, info)
+			)
 			require.Zero(t, proc.Mp().CurrNB())
 		})
 	}

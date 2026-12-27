@@ -192,16 +192,11 @@ func TestBoolToDecimalCast(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := GetFunctionByName(ctx, "cast", []types.Type{types.T_bool.ToType(), tc.to})
 			require.NoError(t, err)
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(),
-						[]bool{true, false, true}, []bool{false, false, true}),
-					NewFunctionTestInput(tc.to, tc.target, nil),
-				},
+			checkFunction(t, proc, NewCast,
 				NewFunctionTestResult(tc.to, false, tc.want, []bool{false, false, true}),
-				NewCast)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, []bool{false, false, true}),
+				NewFunctionTestInput(tc.to, tc.target, nil),
+			)
 		})
 	}
 }
@@ -245,15 +240,11 @@ func TestBoolToDecimalAssignmentWidth(t *testing.T) {
 			[]types.Decimal64{1, 0}, []bool{true, false}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(), tc.values, tc.nulls),
-					NewFunctionTestInput(tc.to, tc.target, nil),
-				},
+			checkFunction(t, proc, NewCast,
 				NewFunctionTestResult(tc.to, false, tc.want, tc.nulls),
-				NewCast)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_bool.ToType(), tc.values, tc.nulls),
+				NewFunctionTestInput(tc.to, tc.target, nil),
+			)
 		})
 	}
 
@@ -331,15 +322,11 @@ func TestBoolToDecimalAssignmentWidth(t *testing.T) {
 func TestBoolToDecimalExplicitCastClamps(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	d := types.New(types.T_decimal64, 1, 1)
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-			NewFunctionTestInput(d, []types.Decimal64{}, nil),
-		},
+	checkFunction(t, proc, NewExplicitCast,
 		NewFunctionTestResult(d, false, []types.Decimal64{9, 0}, nil),
-		NewExplicitCast)
-	ok, info := fc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+		NewFunctionTestInput(d, []types.Decimal64{}, nil),
+	)
 }
 
 // A full-scale DECIMAL128 next to a BOOL must promote its arithmetic operands

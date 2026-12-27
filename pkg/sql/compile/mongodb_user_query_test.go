@@ -43,29 +43,15 @@ func mongoUserQueryNode() *plan.Node {
 }
 
 func mongoQueryTestColumn(position int32, name string, typ types.T) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(typ)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: position, Name: name}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ)}, 0, position, name)
 }
 
 func mongoQueryTestString(value string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: value},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: value}})
 }
 
 func mongoQueryTestFunction(name string, functionID int64, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name, Obj: functionID << 32},
-			Args: args,
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: name, Obj: functionID << 32}, args)
 }
 
 func newMongoUserQueryTestCompiler(t *testing.T) *Compile {
@@ -90,12 +76,12 @@ func TestConfigureMongoUserQuerySeparatesSelectorAndResidual(t *testing.T) {
 	valueColumn := mongoQueryTestColumn(0, "value", types.T_int64)
 	source := `{"filter":{"value":{"$gte":10}}}`
 	selector := mongoQueryTestFunction("=", function.EQUAL, queryColumn, mongoQueryTestString(source))
-	ordinary := mongoQueryTestFunction("=", function.EQUAL, valueColumn, &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_I64Val{I64Val: 11},
-		}},
-	})
+	ordinary := mongoQueryTestFunction(
+		"=",
+		function.EQUAL,
+		valueColumn,
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 11}}),
+	)
 	node.FilterList = []*plan.Expr{selector, ordinary}
 	node.ProjectList = []*plan.Expr{valueColumn}
 	compiler := newMongoUserQueryTestCompiler(t)

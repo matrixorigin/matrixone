@@ -114,6 +114,12 @@ type container struct {
 	orderCols  [][]*vector.Vector
 	orderKeys  [][]vector.SQLColumn // of orderCols, for the in-memory merge
 	orderTypes []types.Type
+	// forwardedRun marks batchList[0] as producer-owned. It is only set for a
+	// final run whose producer guarantees its lifetime through consumer cleanup.
+	forwardedRun bool
+	// forwardedOrderColOwned records ownership while the producer batch is
+	// intact. Cleanup must not infer aliases after the producer clears bat.Vecs.
+	forwardedOrderColOwned []bool
 	// indexList[i] = k means the number of rows before k in batchList[i] has been merged and send.
 	indexList []int64
 
@@ -122,8 +128,10 @@ type container struct {
 	compares  vector.SQLCompares
 
 	buf *batch.Batch
-	// bufMP is the pool buf was created with.
-	bufMP *mpool.MPool
+	// bufMP is the pool buf was created with. It is nil for a producer-owned
+	// borrowed output, which cleanBuf only drops.
+	bufMP       *mpool.MPool
+	bufBorrowed bool
 	// sortMP is the pool a standalone SortBatch charges its resident sorted
 	// copies and result to; nil means proc's pool.
 	sortMP *mpool.MPool
@@ -223,8 +231,9 @@ func (mergeOrder *MergeOrder) Reset(proc *process.Process, pipelineFailed bool, 
 		ctr.executors = nil
 	}
 	if ctr.buf != nil {
-		if ctr.allocationAccount != nil {
-			// Accounted output cannot survive its statement-attempt boundary.
+		if ctr.allocationAccount != nil || ctr.bufBorrowed {
+			// Accounted output cannot survive its statement-attempt boundary;
+			// borrowed output is dropped because its producer owns the data.
 			ctr.cleanBuf()
 		} else {
 			ctr.buf.CleanOnlyData()
@@ -399,17 +408,14 @@ func (ctr *container) clearAllocationAccount(
 
 func (mergeOrder *MergeOrder) cleanBatchAndCol(proc *process.Process) {
 	ctr := &mergeOrder.ctr
-	// Resident batches were created with residentMP (the retained view when
-	// an account is bound); free them with that pool, as the sending and
-	// spilling paths do. Reset after a failed pipeline reaches here with
-	// batches still resident.
-	mp := ctr.residentMP(proc)
+	// Owned resident batches use residentMP; a forwarded final run is only
+	// dropped because its producer remains the cleanup owner.
 	for i := range ctr.batchList {
 		if ctr.batchList[i] != nil && i < len(ctr.orderCols) && ctr.orderCols[i] != nil {
-			freeOrderColumns(mp, ctr.batchList[i], ctr.orderCols[i])
+			ctr.freeResidentOrderColumns(proc, i)
 		}
 		if ctr.batchList[i] != nil {
-			ctr.batchList[i].Clean(mp)
+			ctr.releaseResidentBatch(proc, i)
 		}
 	}
 }
@@ -543,13 +549,44 @@ func (ctr *container) residentMP(proc *process.Process) *mpool.MPool {
 	return proc.Mp()
 }
 
-// cleanBuf frees the output buffer with the pool it was created with.
-func (ctr *container) cleanBuf() {
-	if ctr.buf != nil {
-		ctr.buf.Clean(ctr.bufMP)
-		ctr.buf = nil
-		ctr.bufMP = nil
+// freeResidentOrderColumns releases only keys owned by MergeOrder. For a
+// forwarded run, use the ownership recorded at admission rather than bat.Vecs,
+// which the producer may already have cleared during child-first teardown.
+func (ctr *container) freeResidentOrderColumns(proc *process.Process, index int) {
+	bat := ctr.batchList[index]
+	cols := ctr.orderCols[index]
+	if index == 0 && ctr.forwardedRun {
+		for i, vec := range cols {
+			if vec != nil && ctr.forwardedOrderColOwned[i] {
+				vec.Free(vec.MPool())
+			}
+		}
+		ctr.forwardedOrderColOwned = nil
+		return
 	}
+	freeOrderColumns(ctr.residentMP(proc), bat, cols)
+}
+
+// releaseResidentBatch releases one resident batch with its actual owner.
+// A forwarded final run remains owned by its producer and is only dropped.
+func (ctr *container) releaseResidentBatch(proc *process.Process, index int) {
+	if index == 0 && ctr.forwardedRun {
+		ctr.forwardedRun = false
+		ctr.forwardedOrderColOwned = nil
+		return
+	}
+	ctr.batchList[index].Clean(ctr.residentMP(proc))
+}
+
+// cleanBuf frees an owned output buffer with the pool it was created with and
+// only drops a producer-owned borrowed output.
+func (ctr *container) cleanBuf() {
+	if ctr.buf != nil && !ctr.bufBorrowed {
+		ctr.buf.Clean(ctr.bufMP)
+	}
+	ctr.buf = nil
+	ctr.bufMP = nil
+	ctr.bufBorrowed = false
 }
 
 // cleanOwned frees a batch whose vectors may come from different pools (a

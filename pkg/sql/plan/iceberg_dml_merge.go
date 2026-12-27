@@ -566,10 +566,7 @@ func rewriteIcebergMergeProjection(ctx CompilerContext, query *planpb.Query, cla
 	if len(root.Children) == 1 && root.Children[0] >= 0 && int(root.Children[0]) < len(query.Nodes) {
 		winnerPos = len(query.Nodes[root.Children[0]].ProjectList) - 1
 	}
-	wForward := &planpb.Expr{
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: int32(winnerPos)}},
-		Typ:  *wTyp,
-	}
+	wForward := GetColExpr(*wTyp, 0, int32(winnerPos))
 	preProjects = append(preProjects, wForward)
 	inputProjects := icebergProjectOutputRefs(preProjects)
 	wRef := DeepCopyExpr(inputProjects[len(inputProjects)-1])
@@ -638,15 +635,7 @@ func icebergProjectOutputRefs(projects []*planpb.Expr) []*planpb.Expr {
 		if expr != nil {
 			typ = expr.Typ
 		}
-		out[idx] = &planpb.Expr{
-			Typ: typ,
-			Expr: &planpb.Expr_Col{
-				Col: &planpb.ColRef{
-					RelPos: 0,
-					ColPos: int32(idx),
-				},
-			},
-		}
+		out[idx] = GetColExpr(typ, 0, int32(idx))
 	}
 	return out
 }
@@ -1000,10 +989,7 @@ func rowSelectIcebergMergeClauseValues(ctx CompilerContext, query *planpb.Query,
 	if fileCol == nil {
 		return nil, moerr.NewInternalErrorf(ctx.GetContext(), "Iceberg MERGE winner step requires a traceable target data-file identity")
 	}
-	classRef := &planpb.Expr{
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: fileCol.RelPos, ColPos: fileCol.ColPos}},
-		Typ:  fileTyp,
-	}
+	classRef := GetColExpr(fileTyp, fileCol.RelPos, fileCol.ColPos)
 	unmatchedClass, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnull", []*planpb.Expr{classRef})
 	if err != nil {
 		return nil, err
@@ -1035,10 +1021,7 @@ func rowSelectIcebergMergeClauseValues(ctx CompilerContext, query *planpb.Query,
 				return moerr.NewInternalErrorf(ctx.GetContext(), "Iceberg MERGE winner step cannot trace clause %d WHEN to a producer input", wc.ordinal)
 			}
 			if condCol != nil {
-				wc.cond = &planpb.Expr{
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: condCol.RelPos, ColPos: condCol.ColPos}},
-					Typ:  condTyp,
-				}
+				wc.cond = GetColExpr(condTyp, condCol.RelPos, condCol.ColPos)
 			} else {
 				wc.cond = condExpr
 			}
@@ -1126,10 +1109,7 @@ func rowSelectIcebergMergeClauseValues(ctx CompilerContext, query *planpb.Query,
 	// Each consumer-visible payload slot reads the published W at position
 	// joinWidth and evaluates only when the row selected that exact clause.
 	wTyp := DeepCopyExpr(wExpr).Typ
-	wRef := &planpb.Expr{
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: int32(joinWidth)}},
-		Typ:  wTyp,
-	}
+	wRef := GetColExpr(wTyp, 0, int32(joinWidth))
 	payloadAtProducer := make(map[int]bool)
 	for _, wc := range ordered {
 		if wc.valueStart < 0 {
@@ -1199,9 +1179,6 @@ func rowSelectIcebergMergeClauseValues(ctx CompilerContext, query *planpb.Query,
 	// single trailing output slot, preserving every existing offset (the
 	// file and row-ordinal metadata included). The writer reads this slot
 	// through the preProject passthrough below.
-	producer.ProjectList = append(producer.ProjectList, &planpb.Expr{
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: int32(joinWidth)}},
-		Typ:  wTyp,
-	})
+	producer.ProjectList = append(producer.ProjectList, GetColExpr(wTyp, 0, int32(joinWidth)))
 	return &wTyp, nil
 }

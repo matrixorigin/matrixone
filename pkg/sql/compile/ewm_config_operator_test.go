@@ -278,14 +278,11 @@ func ewmConstFnTree(
 	t.Helper()
 	resolved, err := function.GetFunctionByName(proc.Ctx, name, argTypes)
 	require.NoError(t, err)
-	return &plan.Expr{
-		Typ: argTypes[len(argTypes)-1].PlanType(),
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				ObjName: name, Obj: resolved.GetEncodedOverloadID()},
-			Args: branches,
-		}},
-	}
+	return plan.NewFunctionExpr(
+		argTypes[len(argTypes)-1].PlanType(),
+		&plan.ObjectRef{ObjName: name, Obj: resolved.GetEncodedOverloadID()},
+		branches,
+	)
 }
 
 // TestEwmConstantCaseConfigEvaluation (review-22 P1): a statement-level
@@ -327,20 +324,14 @@ func TestEwmConstantCaseConfigEvaluation(t *testing.T) {
 
 	// ifnull(null, false) in the adjust position: binding lowers IFNULL
 	// to case(isnull(x), y, x); the lowered shape shares the admission
-	nullBoolLit := &plan.Expr{
-		Typ:  boolType.PlanType(),
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
+	nullBoolLit := plan.NewLiteralExpr(boolType.PlanType(), &plan.Literal{Isnull: true})
 	isnullResolved, err := function.GetFunctionByName(proc.Ctx, "isnull", []types.Type{boolType})
 	require.NoError(t, err)
-	isnullNode := &plan.Expr{
-		Typ: boolType.PlanType(),
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				ObjName: "isnull", Obj: isnullResolved.GetEncodedOverloadID()},
-			Args: []*plan.Expr{nullBoolLit},
-		}},
-	}
+	isnullNode := plan.NewFunctionExpr(
+		boolType.PlanType(),
+		&plan.ObjectRef{ObjName: "isnull", Obj: isnullResolved.GetEncodedOverloadID()},
+		[]*plan.Expr{nullBoolLit},
+	)
 	constIfnullPolicy := ewmConstFnTree(t, proc, "case",
 		[]*plan.Expr{isnullNode, boolLit(false), nullBoolLit},
 		boolType, boolType, boolType)
@@ -523,12 +514,9 @@ func TestValidateEwmWindowConfigsAfterModeResolution(t *testing.T) {
 		return &plan.Node{WinSpecList: []*plan.Expr{{
 			Typ: plan.Type{Id: int32(types.T_float64)},
 			Expr: &plan.Expr_W{W: &plan.WindowSpec{
-				Name: plan2.NameEwmMean,
-				WindowFunc: &plan.Expr{Typ: plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: plan2.NameEwmMean},
-						Args: args}}},
-				OrderBy: orderBy,
+				Name:       plan2.NameEwmMean,
+				WindowFunc: plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float64)}, &plan.ObjectRef{ObjName: plan2.NameEwmMean}, args),
+				OrderBy:    orderBy,
 			}},
 		}}}
 	}
@@ -685,12 +673,10 @@ func ewmMinPeriodsDecimal64ConstExpr(
 	t *testing.T, raw int64, width, scale int32,
 ) *plan.Expr {
 	t.Helper()
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_decimal64), Width: width, Scale: scale},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: raw}},
-		}},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_decimal64), Width: width, Scale: scale},
+		&plan.Literal{Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: raw}}},
+	)
 }
 
 func ewmMinPeriodsDecimal128ConstExpr(
@@ -699,13 +685,10 @@ func ewmMinPeriodsDecimal128ConstExpr(
 	t.Helper()
 	lo := new(big.Int).And(raw, mask64).Uint64()
 	hi := new(big.Int).Rsh(raw, 64).Uint64()
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_decimal128), Width: width, Scale: scale},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Decimal128Val{
-				Decimal128Val: &plan.Decimal128{A: int64(lo), B: int64(hi)}},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: width, Scale: scale}, &plan.Literal{
+		Value: &plan.Literal_Decimal128Val{
+			Decimal128Val: &plan.Decimal128{A: int64(lo), B: int64(hi)}},
+	})
 }
 
 var mask64 = new(big.Int).Sub(
@@ -727,18 +710,10 @@ func ewmMinPeriodsDecimal256CastConstExpr(
 		proc.Ctx, "cast", []types.Type{source, target})
 	require.NoError(t, err)
 	typ := plan.Type{Id: int32(target.Oid), Width: target.Width, Scale: target.Scale}
-	return &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "cast", Obj: resolved.GetEncodedOverloadID()},
-		Args: []*plan.Expr{
-			{
-				Typ: source.PlanType(),
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{Sval: text},
-				}},
-			},
-			{Typ: typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
-		},
-	}}}
+	return plan.NewFunctionExpr(typ, &plan.ObjectRef{ObjName: "cast", Obj: resolved.GetEncodedOverloadID()}, []*plan.Expr{
+		plan.NewLiteralExpr(source.PlanType(), &plan.Literal{Value: &plan.Literal_Sval{Sval: text}}),
+		{Typ: typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+	})
 }
 
 // pow10BigOf returns 10^n exactly.

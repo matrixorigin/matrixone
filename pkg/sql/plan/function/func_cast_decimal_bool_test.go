@@ -44,9 +44,7 @@ func TestCastDecimalToBool(t *testing.T) {
 			NewFunctionTestInput(types.T_bool.ToType(), []bool{}, []bool{}),
 		}
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false, expected, nulls)
-		tc := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := tc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewCast, expect, inputs...)
 	}
 
 	t.Run("decimal64", func(t *testing.T) {
