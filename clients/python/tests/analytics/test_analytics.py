@@ -200,7 +200,7 @@ def test_wide_median_decimal_protocol_to_arrow(length, expected):
         (pa.decimal128(10, 0), pa.float32(), "16777217"),
         (pa.decimal128(30, 0), pa.float64(), "9007199254740993"),
         (pa.decimal128(10, 1), pa.float64(), "-0.1"),
-        (pa.decimal256(40, 0), pa.float32(), "1E+39"),
+        (pa.decimal128(10, 0), pa.opaque(pa.float32(), "amount", "mo"), "16777217"),
     ],
 )
 def test_decimal_result_rejects_inexact_float(source_type, target_type, value):
@@ -225,6 +225,38 @@ def test_decimal_result_preserves_exact_float_regardless_of_scale(source_type, t
     batch = _rows_to_batch(rows, source, target)
     assert batch.schema == target
     assert batch.column(0).to_pylist() == [-0.125, None, float(boundary)]
+
+
+def test_decimal_result_float32_range():
+    source = pa.schema([("amount", pa.decimal256(40, 0))])
+    target = pa.schema([("amount", pa.float32())])
+    # Both integers are exact in binary64. Only the first fits in binary32.
+    largest = 2**128 - 2**104
+    batch = _rows_to_batch([(Decimal(largest),)], source, target)
+    assert batch.column(0)[0].as_py() == largest
+    with pytest.raises(ValueError, match="result column amount"):
+        _rows_to_batch([(Decimal(2**128),)], source, target)
+
+
+@pytest.mark.parametrize(
+    "source_type,storage_type,valid,expected,invalid",
+    [
+        (pa.decimal128(30, 11), pa.float64(), Decimal("0.125"), 0.125, Decimal("0.1")),
+        (pa.float64(), pa.float32(), 1.25, 1.25, 0.1),
+        (pa.int32(), pa.bool_(), 1, True, 2),
+        (pa.timestamp("us"), pa.date32(), datetime(2026, 1, 1), date(2026, 1, 1), datetime(2026, 1, 1, 12)),
+        (pa.duration("us"), pa.time32("s"), timedelta(seconds=2), time(0, 0, 2), timedelta(days=1)),
+    ],
+)
+def test_extension_result_checks_storage_values(source_type, storage_type, valid, expected, invalid):
+    source = pa.schema([("v", source_type)])
+    wrapped = pa.opaque(pa.opaque(storage_type, "inner", "mo"), "outer", "mo")
+    target = pa.schema([pa.field("v", wrapped, metadata={"unit": "test"})])
+    batch = _rows_to_batch([(valid,), (None,)], source, target)
+    assert batch.schema.equals(target, check_metadata=True)
+    assert batch.column(0).storage.storage.to_pylist() == [expected, None]
+    with pytest.raises(ValueError):
+        _rows_to_batch([(valid,), (invalid,)], source, target)
 
 
 def test_wide_median_arrow_query(analytics):

@@ -56,12 +56,13 @@ async def test_async_stream_exact_types_empty_result_and_early_close(trial, asyn
 
 
 @pytest.mark.asyncio
-async def test_inexact_decimal_closes_async_stream_after_exact_batch(async_client):
+@pytest.mark.parametrize('dtype', [pa.float64(), pa.opaque(pa.float64(), 'amount', 'mo')])
+async def test_inexact_decimal_closes_async_stream_after_exact_batch(async_client, dtype):
     sql = (
         "SELECT CAST(v AS DECIMAL(30,11)) AS amount FROM "
         "(SELECT 1 AS id, '0.125' AS v UNION ALL SELECT 2, '0.1') AS t ORDER BY id"
     )
-    schema = pa.schema([('amount', pa.float64())])
+    schema = pa.schema([('amount', dtype)])
     async with async_client.analytics.query(sql, schema=schema, batch_size=1) as stream:
         assert (await stream.__anext__()).column(0).to_pylist() == [0.125]
         with pytest.raises(ValueError, match='result column amount'):

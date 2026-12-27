@@ -310,6 +310,8 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
   For SQL `DECIMAL`, omit `schema` to keep exact decimal values. An explicit
   `float32` or `float64` accepts only exactly representable values. For example,
   `0.125` succeeds and `0.1` raises `ValueError` before the batch is returned.
+  Arrow extension types follow the same checks as their underlying storage
+  types. Returned batches preserve the requested extension and field metadata.
 - Queries enable strict SQL mode and use UTC for protocol timestamps. Normal
   stream exhaustion restores both session settings and returns the connection;
   early close or conversion failure discards it instead of draining unread rows.

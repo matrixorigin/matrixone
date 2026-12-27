@@ -445,55 +445,57 @@ def _exact_decimal_floats(values, column):
     return pa.array(values, type=pa.float64())
 
 
+def _result_array(values, source_type, field):
+    """Check the storage conversion before applying the requested logical type."""
+    pa = _arrow()
+    target = field.type
+    if isinstance(target, pa.BaseExtensionType):
+        # Arrow's direct cast to an extension can silently round its storage.
+        storage = _result_array(values, source_type, field.with_type(target.storage_type))
+        return pa.ExtensionArray.from_storage(target, storage)
+
+    if not field.nullable and any(v is None for v in values):
+        raise ValueError("NULL in non-nullable result column %s" % field.name)
+    if pa.types.is_time(target):
+        # Driver clock values are in microseconds. Cast from that unit to
+        # rescale and reject fractional narrowing.
+        values = [None if v is None else _time_microseconds(v) for v in values]
+        source_type = pa.time64("us")
+    elif pa.types.is_boolean(target) or pa.types.is_boolean(source_type):
+        if any(v is not None and v not in (0, 1) for v in values):
+            raise ValueError("Non-boolean value in result column %s" % field.name)
+        values = [None if v is None else bool(v) for v in values]
+        source_type = pa.bool_()
+
+    # Constructing an integer array directly from floats can truncate even
+    # with safe=True. Validate the protocol precision and scale before casting.
+    source = pa.array(values, type=source_type, safe=True)
+    if source_type == target:
+        return source
+    if pa.types.is_decimal(source_type) and target in (pa.float32(), pa.float64()):
+        source = _exact_decimal_floats(values, field.name)
+
+    array = source.cast(target, safe=True)
+    if pa.types.is_timestamp(source.type) and pa.types.is_date(target):
+        if not array.cast(source.type, safe=True).equals(source):
+            raise ValueError("Lossy timestamp-to-date conversion in result column %s" % field.name)
+    if pa.types.is_floating(source.type) and pa.types.is_floating(target) and source.type.bit_width > target.bit_width:
+        import pyarrow.compute as pc
+
+        equal = pc.or_(pc.equal(source, array.cast(source.type)), pc.is_nan(source))
+        if not pc.all(pc.fill_null(equal, True)).as_py():
+            raise ValueError("Lossy floating-point narrowing in result column %s" % field.name)
+    return array
+
+
 def _rows_to_batch(rows, source_schema, schema):
     """Convert detached rows; this helper never owns a driver or connection."""
     with phase('conversion'):
         pa = _arrow()
-        arrays = []
-        for i, f in enumerate(schema):
-            values = [r[i] for r in rows]
-            if pa.types.is_boolean(f.type):
-                if any(v is not None and v not in (0, 1) for v in values):
-                    raise ValueError("Non-boolean value in result column %s" % f.name)
-                values = [None if v is None else bool(v) for v in values]
-            if pa.types.is_time(f.type):
-                values = [None if v is None else _time_microseconds(v) for v in values]
-            if not f.nullable and any(v is None for v in values):
-                raise ValueError("NULL in non-nullable result column %s" % f.name)
-            if pa.types.is_time(f.type):
-                # The driver conversion above always yields microseconds.
-                # Arrow must rescale and reject fractional narrowing.
-                array = pa.array(values, type=pa.time64("us"), safe=True).cast(f.type, safe=True)
-            elif pa.types.is_boolean(f.type):
-                array = pa.array(values, type=f.type, safe=True)
-            else:
-                # pa.array([1.5], type=int64, safe=True) still truncates. Cast
-                # from the actual protocol type to enforce fractional checks.
-                source_type = source_schema.field(i).type
-                if pa.types.is_boolean(source_type):
-                    if any(v is not None and v not in (0, 1) for v in values):
-                        raise ValueError("Invalid boolean protocol value in column %s" % f.name)
-                    values = [None if v is None else bool(v) for v in values]
-                source = pa.array(values, type=source_type, safe=True)
-                if pa.types.is_decimal(source_type) and f.type in (pa.float32(), pa.float64()):
-                    # Validate the protocol precision/scale first, then share
-                    # the float narrowing check below for float32 targets.
-                    source = _exact_decimal_floats(values, f.name)
-                array = source.cast(f.type, safe=True)
-                if pa.types.is_timestamp(source.type) and pa.types.is_date(f.type):
-                    if not array.cast(source.type, safe=True).equals(source):
-                        raise ValueError("Lossy timestamp-to-date conversion in result column %s" % f.name)
-                if (
-                    pa.types.is_floating(source.type)
-                    and pa.types.is_floating(f.type)
-                    and source.type.bit_width > f.type.bit_width
-                ):
-                    import pyarrow.compute as pc
-
-                    equal = pc.or_(pc.equal(source, array.cast(source.type)), pc.is_nan(source))
-                    if not pc.all(pc.fill_null(equal, True)).as_py():
-                        raise ValueError("Lossy floating-point narrowing in result column %s" % f.name)
-            arrays.append(array)
+        arrays = [
+            _result_array([row[i] for row in rows], source_schema.field(i).type, field)
+            for i, field in enumerate(schema)
+        ]
         return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 

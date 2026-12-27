@@ -26,6 +26,10 @@ Build a batch in its protocol-derived types, then apply any explicit schema with
 
 Reject boolean values outside 0/1; boolean-to-integer conversion remains lossless.
 
+For an Arrow extension field, apply the same checked conversion to its storage
+type, including nested extensions. Wrap the validated array without recasting
+its values. Preserve the requested field metadata and nullability.
+
 For an explicit float32 or float64 result, verify that the driver's decimal
 value equals the exact value of its binary64 conversion. A cast back to the
 source decimal scale could hide rounding. Apply the existing float narrowing
@@ -56,7 +60,8 @@ Preserve declared/protocol scalar types and NULLs, reject requested lossy conver
 | S08 | Kill server after first streamed batch, then restart | Interrupted read error, released connection, complete persistent source data after restart | `run_chaos.py` (`streaming`) |
 | S09 | SQLAlchemy 1.4.54/2.1.4 and PyArrow 18.0/18.1/21 | Compatibility matrix passes without skips | Full `tests/analytics` matrix |
 | S10 | Two-second TIME to seconds/milliseconds/microseconds/nanoseconds; default Parquet `time32(ms)`; fractional narrowing | Correct units and NULLs; lossy narrowing closes the stream and allows pool reuse | `test_time_units.py` offline and native cases |
-| S11 | DECIMAL to float32 and float64, including large scales, integer boundaries and a later inexact batch | Preserve exact values and NULLs, reject rounding and allow pool reuse | `test_decimal_result_rejects_inexact_float`, `test_decimal_result_preserves_exact_float_regardless_of_scale`, `test_explicit_result_schema_cannot_silently_truncate`, `test_inexact_decimal_closes_async_stream_after_exact_batch` |
+| S11 | DECIMAL to float32 and float64, including large scales, integer boundaries and overflow | Preserve exact values and NULLs and reject rounding | `test_decimal_result_rejects_inexact_float`, `test_decimal_result_preserves_exact_float_regardless_of_scale`, `test_decimal_result_float32_range` |
+| S12 | Plain and wrapped fields, including a later inexact batch | Enforce the same storage checks, preserve metadata and release the connection on failure | `test_extension_result_checks_storage_values`, `test_inexact_decimal_closes_async_stream_after_exact_batch` |
 
 ## Implementation and validation
 
