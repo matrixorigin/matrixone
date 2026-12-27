@@ -58,6 +58,31 @@ constant flags, NULL positions, result metadata, expected values and error
 polarity of executed cases. Run the complete function package with and
 without the race detector, plus actual plan and expression consumers.
 
+## Compact declarations and expression construction
+
+A scalar slot with only an ordinal, arguments, result resolver and a direct
+evaluator has one constructor. Ordinals stay explicit. A constant result
+resolver returns the same SQL type on every binding. Reuse named functions
+for these results so that registration needs no per-slot captured closure.
+Keep computed widths, precision, collation, custom flags, stateful factories
+and retired slots visible. The registry comparison must follow field
+ownership in the constructor and reject changed arguments, results or order.
+
+For column references, use the planner's existing column helper wherever
+possible. Preserve the supplied type, including its zero value, name, tag
+and position. A constructor for a protobuf expression only wraps the
+payload. It cannot bind, cast, look up an ID or infer a type. The caller
+owns every supplied child and chooses whether to copy it. Each call creates
+fresh mutable nodes. Retain explicit literals for incomplete or malformed
+messages when a helper would fill a missing field.
+
+Test data must continue to distinguish an input that round-trips unchanged
+from one that needs a specific rendering. Session, privilege and result-set
+fixtures can share construction when fields are identical. Each invocation
+must still own fresh data. Keep rollback, stubbing, transaction lifetime and
+cleanup ordering visible at their original scope. Verify equivalent inputs
+and results independently and run the affected packages.
+
 ## Selection and unary execution
 
 `FunctionSelectList` owns the flag and bitmap representation. `AllNull` suppresses
