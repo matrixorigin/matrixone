@@ -965,7 +965,7 @@ func doAlterPitr(ctx context.Context, ses *Session, stmt *tree.AlterPitr) (err e
 
 func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	ctx, _ = compile.WithSchemaEvolutionDeferredBatch(ctx)
 	opts := &BackgroundExecOption{
 		forcePessimisticRC: true,
 		txnUnlockWait:      publicationTxnUnlockWait,
@@ -1175,7 +1175,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			if rtnErr != nil {
 				return rtnErr
 			}
-			if rtnErr = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); rtnErr != nil {
+			if rtnErr = verifyRestoredSchema(ctx, ses, bh); rtnErr != nil {
 				return rtnErr
 			}
 			if rtnErr = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); rtnErr != nil {
@@ -1394,65 +1394,13 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
-	pubReplayCtx := ctx
-	if evoBatch.HasEvolvedTables() {
-		pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+	completion := restoreCompletion{
+		level: restoreLevel, name: pitrName, ts: ts,
+		sourceAccount: tenantInfo.TenantID, targetAccount: tenantInfo.TenantID,
+		database: dbName, replayDatabase: queryPublicationRestoreState(ctx).pitrReplayDB,
+		accountPubs: accountPubs, views: viewMap, privileges: partialPrivileges,
 	}
-	if queryPublicationRestoreState(ctx).pitrReplayDB {
-		if err = createPubByPitr(pubReplayCtx, ses.GetService(), bh, pitrName, dbName, tenantInfo.TenantID, ts, publicationOmittedViews(viewMap)); err != nil {
-			return stats, err
-		}
-	}
-	if restoreLevel == tree.RESTORELEVELTABLE {
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
-	}
-	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
-		return stats, err
-	}
-
-	if restoreLevel == tree.RESTORELEVELACCOUNT {
-		if err = createPubs(pubReplayCtx, ses.GetService(), bh, pitrName, ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
-			return stats, err
-		}
-	}
-	if restoreLevel != tree.RESTORELEVELTABLE {
-		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
-			return stats, err
-		}
-	}
-	if restoreLevel == tree.RESTORELEVELACCOUNT {
-		// Account PITR recreates databases and relations just like snapshot
-		// restore. Run the same catalog-owner phase only after FK tables and
-		// views exist, so every physical or logical source ID has a final target
-		// identity to bind to. Database/table PITR intentionally does not replace
-		// account-level authorization catalogs and therefore skips this phase.
-		if err = restoreSystemCatalogsAfterObjects(
-			ctx,
-			ses.GetService(),
-			bh,
-			ts,
-			tenantInfo.GetTenantID(),
-			tenantInfo.GetTenantID(),
-		); err != nil {
-			return
-		}
-		if err = reconcileAccountViewMetadata(ctx, ses, bh, tenantInfo.GetTenantID()); err != nil {
-			return
-		}
-	}
-	if partialPrivileges != nil {
-		if err = partialPrivileges.rebind(ctx, bh); err != nil {
-			return stats, err
-		}
-	}
-
-	if err != nil {
-		return
-	}
-	return
-
+	return stats, completion.finish(ctx, ses, bh)
 }
 
 func preflightRestorePitrEntry(
