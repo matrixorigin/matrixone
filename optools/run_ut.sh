@@ -3745,19 +3745,33 @@ function split_pooled_jobs_by_race_need(){
     logger "INF" "Run rotated roots under -race in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
 }
 
-# Keep the audited embed batches from collapsing into a single long race
-# process that repeatedly retires shared clusters. Reserve room for both
-# shared topologies and three private batches, using the same cost model
-# and worker pool as the original inventory. Never split a whole-package
-# fallback. racyroots remains the sole source of race membership.
+# Size the selected race work against this package's audited batches before
+# their costs are discounted for the non-race binary. A regular rotation
+# usually fits one batch. A broad test change can select the entire package.
 function append_racy_root_jobs(){
     local index=$1 roots=$2 package=${race_packages[$1]} group cost
-    local batches=5 test_count=0 profiled_count=0
+    local batches=1 jobs=0 largest=0 test_count=0 profiled_count=0
     local -a shard_patterns=() shard_counts=() shard_costs=() shard_unknown=()
-    if [[ "${package}" != github.com/matrixorigin/matrixone/pkg/embed || "${race_patterns[index]}" == '.*' ]] ||
+    cost=$(racy_roots_profile_cost "${package}" "${roots}") || cost=0
+    if [[ "${race_patterns[index]}" != '.*' ]] && batched_embedded_package "${package}"; then
+        if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed ]]; then
+            # Reserve both shared topologies and three private batches.
+            batches=5
+        else
+            for group in "${!race_packages[@]}"; do
+                [[ "${race_packages[group]}" == "${package}" ]] || continue
+                jobs=$((jobs + 1))
+                if (( race_costs[group] > largest )); then largest=${race_costs[group]}; fi
+            done
+            if (( largest > 0 && cost > largest )); then
+                batches=$(( (cost + largest - 1) / largest ))
+                if (( batches > jobs )); then batches=${jobs}; fi
+            fi
+        fi
+    fi
+    if (( batches == 1 )) ||
         ! partition_race_test_inventory /dev/stdin "${batches}" cost-lpt "${package}" "${UT_RACE_COST_PROFILE:-}" <<< "${roots//|/$'\n'}" ||
         (( profiled_count < batches )); then
-        cost=$(racy_roots_profile_cost "${package}" "${roots}") || cost=0
         shard_patterns=("^(${roots})\$")
         shard_counts=(1)
         shard_costs=("${cost}")
