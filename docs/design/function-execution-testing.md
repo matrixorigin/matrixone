@@ -16,6 +16,48 @@ with their implementation and feature designs, including
 | Parameter-wrapper reuse | [Vector function tools](../../pkg/container/vector/functionTools.go) | Require complete type equality and compatible wrapper shape before decoding. Rejected reuse leaves replacement to the existing conversion owner. |
 | Zonemap scratch vectors | [Zonemap expression evaluation](../../pkg/sql/colexec/evalExpression.go) | Release temporary operands and clear scratch slots on success and failure. Pruning and actual residual evaluation have separate correctness oracles. |
 
+## Binding a scalar evaluator
+
+The registry describes a function once. Each bound expression owns its
+execution. Keep a direct evaluator for an existing function value and a
+factory returning an `Execution` for an operation that needs construction.
+A factory must create its evaluator and any reset, free and retained-byte
+callbacks from the **same instance**. Binding another expression must give
+it independent state, even when no cleanup callback is needed. For example,
+a regexp cache belongs to a bound call, while both uses of an arithmetic
+function can refer to the same Go function.
+
+Wrapping every named function in a factory hides that distinction. Calling
+factories once at registration would instead share mutable state. Use direct
+bindings only for named functions, their typed instantiations and values
+already selected during registration. Leave calls that allocate, bind a
+method or capture state inside their factory. This replaces the two scalar
+factory fields without enlarging an overload or adding row-level dispatch.
+
+The executor obtains the existing callback tuple through `GetExecuteMethod`.
+It still owns reset, cleanup and accounting. XCall's borrowed output,
+multi-result value selection, script execution and plan-specific label
+readers retain their own admission and lifecycle. Binding does not change
+argument or result types, registration order, execution flags, overload
+ordinals or persisted identities. In particular old OCT ordinals still
+select the decimal implementation.
+
+## Checking scalar cases
+
+For a terminal check, pass the inputs and the independent expected result
+to the common assertion. Construct, evaluate, compare and free once, at
+the call site’s lifetime. A failed comparison reports the case and the
+actual mismatch. Keep the lower-level API for borrowing, repeated execution,
+custom diagnostics, error inspection and benchmark loops. A missing NULL
+mask means every row is present. An expected error has no expected payload.
+Do not infer expected SQL types from input vectors or from the implementation.
+
+Validate changes to these boundaries by comparing the registry slot by
+slot, including evaluator and lifecycle, and checking the input values,
+constant flags, NULL positions, result metadata, expected values and error
+polarity of executed cases. Run the complete function package with and
+without the race detector, plus actual plan and expression consumers.
+
 ## Selection and unary execution
 
 `FunctionSelectList` owns the flag and bitmap representation. `AllNull` suppresses
