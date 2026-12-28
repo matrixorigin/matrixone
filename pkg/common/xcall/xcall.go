@@ -366,9 +366,10 @@ type sdkFuncs struct {
 	jitAvailable, jitCompile, jitSymbol, jitFree uintptr
 	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
 	// without it.
-	usearchSearch uintptr
-	pbitmap       *pbitmapAPI
-	runtimes      uint64
+	usearchSearch   uintptr
+	usearchSearch64 uintptr // distinct symbol so the SDK cannot write float slots into a double buffer
+	pbitmap         *pbitmapAPI
+	runtimes        uint64
 	// funcs holds the XCall_* functions resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new function.
 	funcs map[string]Func
@@ -494,6 +495,9 @@ func Load(path string) (err error) {
 	}
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
+	}
+	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch64"); err == nil {
+		f.usearchSearch64 = p
 	}
 	if p, err := purego.Dlsym(h, "XCPBitmap_V1"); err == nil {
 		table, fixed := pbitmapLayout()
@@ -889,6 +893,16 @@ func errNoUsearchSearch() error {
 // A process that has not loaded the SDK (an embedded service, a test) loads
 // it from the default places on first use.
 func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float32) (int, error) {
+	return usearchFilteredSearch(s, query, keys, distances)
+}
+
+// UsearchFilteredSearch64 preserves distances that cannot be represented by
+// the legacy float slots. An older SDK must fail before writing any slot.
+func UsearchFilteredSearch64(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float64) (int, error) {
+	return usearchFilteredSearch(s, query, keys, distances)
+}
+
+func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []D) (int, error) {
 	if len(keys) == 0 || len(keys) != len(distances) {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: usearch search needs result slots")
 	}
@@ -901,13 +915,19 @@ func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64
 			return 0, notLoaded()
 		}
 	}
-	if f.usearchSearch == 0 {
+	entry := f.usearchSearch
+	if _, wide := any(distances).([]float64); wide {
+		entry = f.usearchSearch64
+		if entry == 0 {
+			return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch64")
+		}
+	} else if entry == 0 {
 		return 0, errNoUsearchSearch()
 	}
 	s.Count = uint64(len(keys))
 	s.found, s.err = 0, 0
 	// The SDK refuses a struct of another size rather than write into it.
-	rc := callC(f.usearchSearch, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
+	rc := callC(entry, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
 	if int32(rc) != 0 {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK's XCUsearchSearch layout differs from this binary's")
 	}

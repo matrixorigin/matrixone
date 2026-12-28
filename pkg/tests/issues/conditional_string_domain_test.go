@@ -76,6 +76,32 @@ func TestConditionalStringDomain(t *testing.T) {
 			require.Equal(t, tc.want, queryRowsAsText(t, ctx, conn, tc.sql), tc.sql)
 		}
 
+		t.Run("text byte capacity", func(t *testing.T) {
+			testutils.RequireExec(t, ctx, conn, "create table labels(id int, t tinytext, v varchar(255), s text, m mediumtext)")
+			testutils.RequireExec(t, ctx, conn, `insert into labels values
+				(1, null, concat(repeat('中',85),'A'), null, repeat('x',65536)),
+				(2, null, repeat('中',85), 'short', null)`)
+			testutils.RequireExec(t, ctx, conn, "delete from labels where coalesce(t,v) = repeat('中',85)")
+			requireNoWarnings(t, ctx, conn)
+			require.Equal(t, "1", queryRowsAsText(t, ctx, conn, "select id from labels"))
+			testutils.RequireExec(t, ctx, conn, `create table chosen as
+				select ifnull(t,v) as label, case when s is null then m else s end as payload from labels`)
+			require.Equal(t, "256,A,65536", queryRowsAsText(t, ctx, conn, "select length(label), right(label,1), length(payload) from chosen"))
+		})
+
+		t.Run("year and text retain selected values", func(t *testing.T) {
+			testutils.RequireExec(t, ctx, conn, "create table years_src(id int, y year, s varchar(1), note mediumtext)")
+			testutils.RequireExec(t, ctx, conn, `insert into years_src values
+				(1, 2025, null, null), (2, null, 'x', repeat('z', 66560)), (3, 0, null, null)`)
+			testutils.RequireExec(t, ctx, conn, `create table years_copy as
+				select id, coalesce(y,s) as a, if(y is null,s,y) as b,
+				       case when y is null then s else y end as c, ifnull(y,note) as d
+				from years_src`)
+			requireNoWarnings(t, ctx, conn)
+			require.Equal(t, "2025,2025,2025,4;x,x,x,66560;0000,0000,0000,4", queryRowsAsText(t, ctx, conn,
+				"select a,b,c,length(d) from years_copy order by id"))
+		})
+
 		t.Run("temporal text fallbacks", func(t *testing.T) {
 			testutils.RequireExec(t, ctx, conn, "create table dates(id int, d date, dt datetime, tm time, s mediumtext)")
 			testutils.RequireExec(t, ctx, conn, "insert into dates values (1, null, null, null, repeat('x', 66560)), (2, '2024-05-01', '2024-05-01 10:00:00', '10:00:00', null)")
@@ -105,8 +131,15 @@ func TestConditionalStringDomain(t *testing.T) {
 			requireNoWarnings(t, ctx, conn)
 			require.Equal(t, "1", queryRowsAsText(t, ctx, conn, "select count(*) from dates where ifnull(d, '') = ''"))
 			requireNoWarnings(t, ctx, conn)
-			testutils.RequireExec(t, ctx, conn, "create table copied as select ifnull(d,s) as val, if(tm is null,s,tm) as picked from dates where id=1")
-			require.Equal(t, "66560,66560", queryRowsAsText(t, ctx, conn, "select length(val), length(picked) from copied"))
+			testutils.RequireExec(t, ctx, conn, `create table copied as
+				select ifnull(d,s) as val, if(tm is null,s,tm) as picked, coalesce(dt,s) as fallback
+				from dates where id=1`)
+			require.Equal(t, "66560,66560,66560", queryRowsAsText(t, ctx, conn, "select length(val), length(picked), length(fallback) from copied"))
+
+			testutils.RequireExec(t, ctx, conn, "insert into dates(id) values (3)")
+			testutils.RequireExec(t, ctx, conn, "delete from dates where coalesce(d,s) is null")
+			requireNoWarnings(t, ctx, conn)
+			require.Equal(t, "1;2", queryRowsAsText(t, ctx, conn, "select id from dates order by id"))
 		})
 	})
 }

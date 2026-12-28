@@ -2217,6 +2217,18 @@ func TestConditionalTextFamilyMarkersStayBounded(t *testing.T) {
 		length int
 	}{
 		{
+			name:   "tinytext fits 63 utf8mb4 characters",
+			result: iffCheck(nil, []types.Type{types.T_bool.ToType(), tiny, types.New(types.T_varchar, 63, 0)}),
+			width:  types.MaxTinyTextLen,
+			length: 3,
+		},
+		{
+			name:   "tinytext cannot hold 64 utf8mb4 characters",
+			result: iffCheck(nil, []types.Type{types.T_bool.ToType(), types.New(types.T_char, 64, 0), tiny}),
+			width:  0, // ordinary TEXT
+			length: 3,
+		},
+		{
 			name:   "case mediumtext",
 			result: caseCheck(nil, []types.Type{types.T_bool.ToType(), medium, types.New(types.T_varchar, 10, 0)}),
 			width:  types.MaxMediumTextLen,
@@ -2268,11 +2280,10 @@ func TestConditionalTextFamilyMarkersStayBounded(t *testing.T) {
 	require.Equal(t, int32(types.MaxMediumTextLen),
 		coalesceStringReturnType(types.T_text, []types.Type{medium, medium}).Width)
 
-	// Plain TEXT has no persisted subtype bound. It must keep the existing
-	// conservative width when combined with a bounded TEXT-family marker.
-	result := caseCheck(nil, []types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium})
-	require.NotEqual(t, failedFunctionParametersWrong, result.status)
-	require.Zero(t, caseReturnType([]types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium}).Width)
+	// An unbounded expression must not erase the capacity of a wider peer
+	// when the result is materialized as a table column.
+	require.Equal(t, int32(types.MaxLongTextLen),
+		caseReturnType([]types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium}).Width)
 }
 
 func TestConditionalStringCollationRevisionPreserved(t *testing.T) {
@@ -2843,7 +2854,7 @@ func TestConditionalTemporalTextBranchResolution(t *testing.T) {
 	}{{"mysql", true}, {"native", false}} {
 		for _, name := range []string{"if", "case"} {
 			for _, temporal := range []types.Type{
-				types.T_date.ToType(), types.New(types.T_datetime, 6, 6),
+				types.T_year.ToType(), types.T_date.ToType(), types.New(types.T_datetime, 6, 6),
 				types.New(types.T_timestamp, 6, 6), types.New(types.T_time, 6, 6),
 			} {
 				t.Run(mode.name+"/"+name+"/"+temporal.Oid.String(), func(t *testing.T) {
@@ -2853,9 +2864,40 @@ func TestConditionalTemporalTextBranchResolution(t *testing.T) {
 						require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
 					}
 					temporalOnly := mustResolveFunction(t, ctx, name, []types.Type{boolType, temporal, temporal})
-					require.Equal(t, temporal.Oid, temporalOnly.GetReturnType().Oid)
+					// Without a string branch, YEAR keeps its existing integer promotion.
+					want := temporal.Oid
+					if want == types.T_year {
+						want = types.T_int64
+					}
+					require.Equal(t, want, temporalOnly.GetReturnType().Oid)
 					require.Equal(t, temporal.Scale, temporalOnly.GetReturnType().Scale)
 				})
+			}
+		}
+	}
+}
+
+func TestCoalesceTemporalVarcharWidth(t *testing.T) {
+	for _, tc := range []struct {
+		temporal    types.Type
+		width, want int32
+	}{
+		{types.T_year.ToType(), 1, 4},
+		{types.T_year.ToType(), 12, 12},
+		{types.T_date.ToType(), 3, 10},
+		{types.T_time.ToTypeWithScale(6), 3, 17},
+		{types.T_datetime.ToType(), 48, 48},
+		{types.T_timestamp.ToTypeWithScale(6), 10, 26},
+	} {
+		text := types.New(types.T_varchar, tc.width, 0)
+		for _, inputs := range [][]types.Type{{text, tc.temporal}, {tc.temporal, text}} {
+			resolved := mustResolveFunction(t, t.Context(), "coalesce", inputs)
+			require.Equal(t, tc.want, resolved.GetReturnType().Width, inputs)
+			casts, ok := resolved.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			for _, cast := range casts {
+				require.Equal(t, types.T_varchar, cast.Oid)
+				require.Equal(t, tc.want, cast.Width, inputs)
 			}
 		}
 	}
@@ -2873,6 +2915,9 @@ func TestConditionalTemporalTextBoundaries(t *testing.T) {
 		{"empty literal", "case", []types.Type{b, types.New(types.T_char, 0, 0), d}, types.T_varchar},
 		{"wide text", "if", []types.Type{b, txt, types.T_time.ToType()}, types.T_text},
 		{"untyped null", "case", []types.Type{b, d, b, types.T_any.ToType(), txt}, types.T_text},
+		{"year with wide text", "coalesce", []types.Type{types.T_year.ToType(), txt}, types.T_text},
+		{"coalesce temporal first", "coalesce", []types.Type{d, txt}, types.T_text},
+		{"coalesce text first", "coalesce", []types.Type{txt, types.T_any.ToType(), types.T_timestamp.ToType()}, types.T_text},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resolved := mustResolveFunction(t, t.Context(), tc.fn, tc.inputs)
