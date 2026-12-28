@@ -33,17 +33,21 @@ jobs:
     outputs:
       check_id: ${{ steps.publish.outputs.check_id }}
       attempt: ${{ github.run_attempt }}
-    steps: &publisher
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+    steps:
+      - &checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        id: trusted
+        if: success() || (cancelled() && env.PHASE == 'finish')
         with:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: .github/ci
           persist-credentials: false
-      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+      - &publisher
+        uses: &script actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
         id: publish
         env:
           FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
-        with:
+        with: &publish-check
           script: |
             const { publish } = require('./.github/ci/external-ci.cjs');
             await publish({ github, context, core });
@@ -65,13 +69,24 @@ jobs:
   result:
     name: Publish approved result
     needs: [start, tests]
-    if: needs.start.outputs.check_id != '' && !cancelled()
+    # Close the check even when the whole workflow was cancelled during tests.
+    if: always() && needs.start.outputs.check_id != ''
     permissions: *publish
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       PHASE: finish
+      CHECK_ATTEMPT: ${{ needs.start.outputs.attempt }}
       CHECK_ID: ${{ needs.start.outputs.check_id }}
       VERIFIED_ATTEMPT: ${{ needs.tests.outputs.verified_attempt }}
       CALL_RESULT: ${{ needs.tests.result }}
-    steps: *publisher
+    steps:
+      - *checkout
+      - *publisher
+      - name: Close cancelled check
+        if: cancelled() && steps.trusted.outcome == 'success' && steps.publish.outcome != 'success'
+        uses: *script
+        env:
+          FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
+          CALL_RESULT: cancelled
+        with: *publish-check

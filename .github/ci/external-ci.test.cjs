@@ -436,6 +436,58 @@ for (const [name, change] of Object.entries({
   assert.equal(f.receipts.size, 0);
 });
 
+function labelHistory(f, count, mutate = () => {}) {
+  const list = f.api.actions.listWorkflowRuns;
+  const ignored = Array.from({ length: count }, (_, i) => ({
+    id: 1000 + i, event: 'pull_request_target', head_sha: head, status: 'completed',
+    path: '.github/workflows/approved-pr-ci.yml', display_title: 'CI label ignored', actor: bot,
+    repository: f.pr.base.repo, head_repository: f.pr.head.repo, head_branch: f.pr.head.ref,
+  }));
+  f.api.actions.listWorkflowRuns = args => {
+    if (args.workflow_id !== 'approved-pr-ci.yml') return list(args);
+    const rows = [...ignored, ...list(args).data.workflow_runs];
+    const offset = ((args.page ?? 1) - 1) * args.per_page;
+    const data = { total_count: rows.length, workflow_runs: rows.slice(offset, offset + args.per_page) };
+    mutate(data, args.page);
+    return { data };
+  };
+}
+
+test('ordinary label history cannot hide a new approval or an active earlier run', async () => {
+  for (const count of [99, 100, 101, 999]) {
+    const f = fixture();
+    labelHistory(f, count);
+    await f.run();
+    assert.equal(await f.label(), 'external:' + head);
+  }
+  const f = fixture();
+  activeRun(f, 'CI label 2 ' + head);
+  labelHistory(f, 100);
+  await assert.rejects(f.run(), /previous CI request/);
+  assert.equal(f.signals.length, 0);
+});
+
+test('incomplete, overlapping, changing or excessive label history grants nothing', async () => {
+  for (const change of [
+    data => { data.workflow_runs.pop(); },
+    data => { data.workflow_runs[0].id = 1000; },
+    data => { data.total_count++; },
+  ]) {
+    const f = fixture();
+    labelHistory(f, 100, (data, page) => {
+      if (page === 2) change(data);
+    });
+    await assert.rejects(f.run(), /history/);
+    assert.equal(f.signals[0].conclusion, 'failure');
+    assert.equal(f.receipts.size, 0);
+  }
+  const full = fixture();
+  labelHistory(full, 1000);
+  await assert.rejects(full.run(), /exceeds the admission limit/);
+  assert.equal(full.signals[0].conclusion, 'failure');
+  assert.equal(full.receipts.size, 0);
+});
+
 test('a missing wake-up fails within twelve polls, and an uncleared label blocks a second request', async () => {
   const f = fixture();
   let elapsed = 0;
@@ -1454,11 +1506,12 @@ test('ordinary labels reserve no runner and a partial retry cannot start the sha
     ['', '', false, false], ['200', '1', false, true], ['201', '2', true, true],
   ]) {
     const scope = { needs: { start: { outputs: { check_id, attempt } } },
-      github: { run_attempt: '2' }, cancelled: () => false };
+      github: { run_attempt: '2' }, always: () => true, cancelled: () => false };
     assert.equal(runInNewContext(start, scope), tests);
     assert.equal(runInNewContext(finish, scope), publisher);
-    assert.equal(runInNewContext(finish, { ...scope, cancelled: () => true }), false);
+    assert.equal(runInNewContext(finish, { ...scope, cancelled: () => true }), publisher);
   }
+  assert.match(yaml, /CHECK_ATTEMPT: \$\{\{ needs\.start\.outputs\.attempt \}\}/);
   assert.match(yaml, /VERIFIED_ATTEMPT: \$\{\{ needs\.tests\.outputs\.verified_attempt \}\}/);
   assert.match(yaml, /CHECK_ID: \$\{\{ needs\.start\.outputs\.check_id \}\}/);
   assert.match(yaml, /CALL_RESULT: \$\{\{ needs\.tests\.result \}\}/);
@@ -1478,7 +1531,11 @@ async function approvedRun() {
     repository: f.pr.base.repo, action: 'labeled', pull_request: structuredClone(f.pr),
     sender: bot, label: { name: 'ci:run-approved' },
   } };
-  const core = { setOutput(key, value) { assert.equal(key, 'check_id'); env.CHECK_ID = value; } };
+  const core = { setOutput(key, value) {
+    assert.equal(key, 'check_id');
+    env.CHECK_ID = value;
+    env.CHECK_ATTEMPT = env.GITHUB_RUN_ATTEMPT;
+  } };
   const get = id => checks.find(check => check.id === id);
   Object.assign(f.api.checks, {
     create(args) {
@@ -1514,6 +1571,47 @@ test('only an admitted external run creates a pending check and finishes its own
   assert.equal(f.checks[1].external_id, 'approved-pr-ci/90/2');
   await f.finish();
   assert.deepEqual(f.updates.map(u => [u.check_run_id, u.conclusion]), [[200, 'success'], [201, 'success']]);
+});
+
+test('cancellation closes the current check and a full retry owns a new one', async () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/approved-pr-ci.yml'), 'utf8');
+  const result = yaml.split('\n  result:')[1];
+  const finish = result.match(/^    if: (.*)$/m)[1];
+  const checkout = yaml.match(/id: trusted\n +if: (.*)/)[1];
+  const cleanup = result.match(/name: Close cancelled check\n +if: (.*)/)[1];
+  const cancelled = result.match(/^          CALL_RESULT: (\w+)$/m)[1];
+  for (const [call, stopped] of [['cancelled', false], ['cancelled', true], ['success', true]]) {
+    const f = await approvedRun();
+    await f.start();
+    const needs = { start: { outputs: { check_id: f.env.CHECK_ID } }, tests: { result: call } };
+    const steps = { trusted: { outcome: 'success' }, publish: { outcome: stopped ? 'skipped' : 'success' } };
+    const ctx = { needs, steps, env: { PHASE: 'finish' }, always: () => true,
+      cancelled: () => stopped, success: () => !stopped };
+    assert.ok(runInNewContext(finish, ctx));
+    assert.ok(runInNewContext(checkout, ctx));
+    f.env.CALL_RESULT = runInNewContext(cleanup, ctx) ? cancelled : call;
+    await f.finish();
+    assert.equal(f.checks[0].status, 'completed');
+    assert.equal(f.checks[0].conclusion, 'cancelled');
+    steps.publish.outcome = 'success';
+    assert.equal(runInNewContext(cleanup, ctx), false);
+    Object.assign(f.env, { PHASE: 'start', GITHUB_RUN_ATTEMPT: '2', VERIFIED_ATTEMPT: '2', CALL_RESULT: 'success' });
+    await f.start();
+    await f.finish();
+    assert.deepEqual(f.updates.map(u => [u.check_run_id, u.conclusion]), [[200, 'cancelled'], [201, 'success']]);
+  }
+});
+
+test('partial retries direct the operator to a full rerun without touching the previous check', async () => {
+  const f = await approvedRun();
+  await f.start();
+  f.env.GITHUB_RUN_ATTEMPT = '2';
+  f.api.checks.get = () => assert.fail('an earlier check must not be reused');
+  for (const result of ['skipped', 'cancelled']) {
+    f.env.CALL_RESULT = result;
+    await assert.rejects(f.finish(), /Re-run all jobs/);
+  }
+  assert.deepEqual(f.updates, []);
 });
 
 test('approval follows the native gate when a reusable workflow reports failure', async () => {
@@ -1582,7 +1680,7 @@ test('ordinary labels, missing receipts, wrong sources and unselected runs creat
 
 test('an unverified result or a revoked grant closes the admitted check as failed', async () => {
   for (const change of [
-    f => { f.env.CALL_RESULT = 'cancelled'; }, f => { f.env.CALL_RESULT = 'skipped'; },
+    f => { f.env.CALL_RESULT = 'skipped'; },
     f => { delete f.env.CALL_RESULT; }, f => { f.env.CALL_RESULT = 'failure'; f.env.VERIFIED_ATTEMPT = '2'; },
     f => { delete f.env.VERIFIED_ATTEMPT; }, f => { f.env.VERIFIED_ATTEMPT = '2'; },
     f => { f.access.permission = 'read'; }, f => { f.pr.head.sha = after; },
@@ -1599,6 +1697,7 @@ test('an unverified result or a revoked grant closes the admitted check as faile
 test('a retry cannot update another attempt, app, head or check', async () => {
   for (const change of [
     f => { f.env.GITHUB_RUN_ATTEMPT = '2'; }, f => { f.checks[0].name = 'other'; },
+    f => { f.env.CALL_RESULT = 'cancelled'; f.checks[0].external_id = 'approved-pr-ci/90/2'; },
     f => { f.checks[0].app.id++; }, f => { f.checks[0].head_sha = after; },
     f => { f.checks[0].external_id = 'approved-pr-ci/91/1'; }, f => { f.context.runId++; },
     f => { f.env.CHECK_ID = '0'; }, f => { f.checks[0].status = 'completed'; },

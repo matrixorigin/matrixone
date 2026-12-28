@@ -156,29 +156,33 @@ function needsRenewal(grant, now) {
   return now - grant.issued >= day || grant.depth > maxUpdates;
 }
 
-// Every page must describe the same complete set of checks. A truncated
-// response must never be treated as absence of a grant or a duplicate.
-async function* checkHistory(api, repo, ref, name = checkName) {
+// Never interpret a missing page as absence of a prior grant or active run.
+async function* history(field, read) {
   const seen = new Set();
   let total;
   for (let page = 1; page <= maxPages; page++) {
-    const { data } = await api.checks.listForRef({ ...repo, ref, check_name: name,
-      filter: 'all', per_page: pageSize, page, app_id: 15368 });
+    const { data } = await read({ per_page: pageSize, page });
+    const rows = data[field];
     if (page === 1) total = data.total_count;
     if (!Number.isSafeInteger(total) || total < 0 || data.total_count !== total ||
-        data.check_runs.length !== Math.min(pageSize, total - seen.size))
-      throw Error('Incomplete or changing check history. Wait for pending checks to finish and retry.');
+        !Array.isArray(rows) || rows.length !== Math.min(pageSize, total - seen.size))
+      throw Error('Incomplete or changing CI history. Wait for pending runs to finish and retry.');
     if (total > maxPages * pageSize)
-      throw Error('Check history exceeds the admission limit. Contact a CI maintainer.');
-    for (const check of data.check_runs) {
-      if (!Number.isSafeInteger(check.id) || seen.has(check.id))
-        throw Error('Inconsistent check history. Retry when checks have settled.');
-      seen.add(check.id);
-      yield check;
+      throw Error('CI history exceeds the admission limit. Contact a CI maintainer.');
+    for (const row of rows) {
+      if (!Number.isSafeInteger(row.id) || row.id < 1 || seen.has(row.id))
+        throw Error('Inconsistent CI history. Retry when runs have settled.');
+      seen.add(row.id);
+      yield row;
     }
     if (seen.size === total) return;
   }
-  throw Error('Incomplete check history');
+  throw Error('Incomplete CI history');
+}
+
+function checkHistory(api, repo, ref, name = checkName) {
+  return history('check_runs', page => api.checks.listForRef({ ...repo, ref, check_name: name,
+    filter: 'all', app_id: 15368, ...page }));
 }
 
 async function records(api, repo, ref, key, repository) {
@@ -352,11 +356,10 @@ async function checkWriterFork(api, repo, pr, record, runs) {
 async function requestRun(api, repo, pr, grant, record, wait, now) {
   await checkIdle(api, repo, pr);
   const readRuns = async workflow => {
-    const { data } = await api.actions.listWorkflowRuns({ ...repo, workflow_id: workflow,
-      event: 'pull_request_target', head_sha: grant.head, per_page: 100 });
-    if (data.total_count !== data.workflow_runs.length) throw Error('Incomplete CI run history');
+    const pages = history('workflow_runs', page => api.actions.listWorkflowRuns({ ...repo,
+      workflow_id: workflow, event: 'pull_request_target', head_sha: grant.head, ...page }));
     const runs = [];
-    for (const run of data.workflow_runs) {
+    for await (const run of pages) {
       const event = mainEvent(run);
       if (run.path === '.github/workflows/' + workflow &&
           event?.number === pr.number && run.repository.id === grant.repository &&
@@ -518,6 +521,8 @@ async function publish({ github, context, core, env = process.env, wait = sleep,
 
   const id = Number(env.CHECK_ID);
   if (env.PHASE !== 'finish' || !Number.isSafeInteger(id) || id < 1) throw Error('Invalid required check ID');
+  if (env.CHECK_ATTEMPT !== attempt)
+    throw Error('Select Re-run all jobs to recheck approval for this external commit.');
   const target = { ...repo, check_run_id: id };
   const { data: check } = await checks.get(target);
   if (check.id !== id || check.app?.id !== 15368 || check.name !== 'CI Required' ||
@@ -526,6 +531,10 @@ async function publish({ github, context, core, env = process.env, wait = sleep,
 
   // A stale retry must never complete an earlier attempt's check. Once
   // ownership is proven, failed tests and revoked grants close it as failed.
+  if (env.CALL_RESULT === 'cancelled') {
+    await checks.update({ ...target, status: 'completed', conclusion: 'cancelled' });
+    return;
+  }
   let conclusion = 'failure';
   try {
     // The call includes optional jobs such as size labels. Only the shared

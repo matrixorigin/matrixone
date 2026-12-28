@@ -72,9 +72,10 @@ Do not add a personal token, a new app, a service or a queue of test runs.
    workflow, app actor, event, PR, head and a new run ID after the request.
    Require one unambiguous first attempt. Bind that run ID to the receipt.
    Wait for creation only, never for a job to execute. Poll at most twelve
-   times in two minutes with bounded reads, inside a five-minute job. Reject
-   incomplete responses. Complete the request and controller receipt on
-   success, or fail the request with recovery instructions. The toggle
+   times in two minutes inside a five-minute job. Read up to ten pages of
+   100 runs per workflow and head, including ignored labels. Reject truncated,
+   overlapping, changing or oversized histories. Complete the request and
+   controller receipt on success, or fail with recovery instructions. The toggle
    clears when the request ends. The receipt job has a fixed check name.
    Its successful confirmation step must contain the exact digest of the
    grant. Serialize decisions for the same PR and head through the receipt
@@ -98,9 +99,10 @@ Do not add a personal token, a new app, a service or a queue of test runs.
    A successful preflight will not rerun automatically with a failed test.
    Bind every external test job to its preflight attempt, including on
    Mergify updates. If preflight belongs to an older attempt, run no new
-   tests or Coverage jobs and fail the required result with instructions
-   to rerun all jobs. A retry starting at preflight is also valid. No new
-   credential or runner pool is needed. Verify this for every scope.
+   tests or Coverage jobs and tell the operator to rerun all jobs.
+   On a direct approval the retry must include Verify approval. Reject
+   a reused check ID before accessing the previous attempt's check.
+   On a native sync the retry can start at preflight. Verify every scope.
 
 Only adding the label is an entry event. Removal does not schedule CI.
 Mergify delivery is an integration dependency to prove before rollout.
@@ -170,9 +172,11 @@ red even when all required jobs pass, including BVT rebuilt from source.
 The publisher rejects cancelled or skipped calls and requires the exact
 verified attempt and current authorization. It checks the original app,
 ID, name, SHA, run and attempt before updating the check. A failed
-required job or revoked grant fails the owned check. A lost
-response or interrupted publisher can leave a pending check. Use a full
-rerun while approval remains valid, or authorize the current head again.
+required job or revoked grant fails the owned check. On ordinary workflow
+cancellation the publisher closes its check as cancelled, even if the
+gate passed before cancellation. A forced stop or a lost API response
+can still leave a pending check. Rerun all jobs while approval remains
+valid, or authorize the current head again.
 Never mark a pending check successful manually.
 
 ## Execution and the Coverage companion
