@@ -89,7 +89,57 @@ func (p *PartitionBinder) BindDefaultFunc(_ *tree.UnresolvedName, _ int32) (*pla
 	return nil, moerr.NewInvalidInput(p.GetContext(), "partition expression cannot contain DEFAULT function")
 }
 
+func partitionBoundValues(part *tree.Partition) tree.Exprs {
+	switch v := part.Values.(type) {
+	case *tree.ValuesLessThan:
+		return v.ValueList
+	case *tree.ValuesIn:
+		return v.ValueList
+	}
+	return nil
+}
+
+// Keys and bounds survive in stored SQL even if a particular expression
+// isn't bound or is folded away. Inspect the original syntax, including tuples.
+func rejectJSONSearchPartitionExpr(ctx context.Context, source tree.Expr) error {
+	if source == nil {
+		return nil
+	}
+	var err error
+	walkGroupingSetOrderByExpr(source, func(expr tree.Expr) bool {
+		if call, ok := expr.(*tree.FuncExpr); ok && call.FuncName != nil && isJSONSearchName(call.FuncName.Compare()) {
+			err = moerr.NewNotSupported(ctx, "JSON_SEARCH is not supported in non-view persisted expressions")
+		}
+		return err == nil
+	})
+	return err
+}
+
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
+	for _, part := range []*tree.PartitionBy{option.PartBy, option.SubPartBy} {
+		if part == nil {
+			continue
+		}
+		var key tree.Expr
+		switch method := part.PType.(type) {
+		case *tree.HashType:
+			key = method.Expr
+		case *tree.RangeType:
+			key = method.Expr
+		case *tree.ListType:
+			key = method.Expr
+		}
+		if err := rejectJSONSearchPartitionExpr(ctx, key); err != nil {
+			return nil, err
+		}
+	}
+	for _, part := range option.Partitions {
+		for _, bound := range partitionBoundValues(part) {
+			if err := rejectJSONSearchPartitionExpr(ctx, bound); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var defs []*plan.PartitionDef
 	switch method := option.PartBy.PType.(type) {
 	case *tree.HashType:
