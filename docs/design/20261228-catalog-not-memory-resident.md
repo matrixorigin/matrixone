@@ -8,10 +8,10 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | --- | --- | --- | --- |
 | 0 | Design (this document) | #36604 | merged |
 | **1** | **TN: do not allocate empty or duplicate structures** | | |
-| 1.1 | Object lists start from shared empty trees; maps on first insert | #36605 | in review |
-| 1.2 | Tables share equal tombstone schemas | #36605 | in review |
+| 1.1 | Object lists start from shared empty trees; maps on first insert | #36605 | merged |
+| 1.2 | Tables share equal tombstone schemas | #36605 | merged |
 | **2** | **CN: look up tables by ID** | | |
-| 2.1 | In-memory ID index instead of a scan of the account | #36606 | in review |
+| 2.1 | In-memory ID index instead of a scan of the account | #36606 | merged |
 | 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | in review |
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |

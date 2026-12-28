@@ -35,8 +35,7 @@ var (
 // Int64BatchHashExact reports whether Int64BatchHash gives different keys
 // different hashes. The CRC32 hashes keep the high 32 bits of a key and replace
 // the low 32 bits with a CRC of the key, which for the same high bits is an
-// invertible function of the low bits. A table of such hashes, as
-// Int64HashMap is, tells keys apart exactly.
+// invertible function of the low bits.
 var Int64BatchHashExact = false
 
 // Hashing algorithm inspired by
@@ -134,6 +133,31 @@ func r4(p unsafe.Pointer) uint64 {
 
 func r8(p unsafe.Pointer) uint64 {
 	return *(*uint64)(p)
+}
+
+// hashInt64Keys generates keys for Int64HashMap. The table stores only the
+// hash, so the mapping must be one-to-one even without hardware CRC.
+func hashInt64Keys(data unsafe.Pointer, hashes *uint64, n int) {
+	if Int64BatchHashExact {
+		Int64BatchHash(data, hashes, n)
+		return
+	}
+	keys := unsafe.Slice((*uint64)(data), n)
+	out := unsafe.Slice(hashes, n)
+	for i, key := range keys {
+		out[i] = Mix64(key)
+	}
+}
+
+// Mix64 is the MurmurHash3 finalizer. Each xor-shift and multiplication
+// by an odd number is invertible over 64-bit words.
+func Mix64(x uint64) uint64 {
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	return x
 }
 
 func wyhashInt64Batch(data unsafe.Pointer, hashes *uint64, length int) {
