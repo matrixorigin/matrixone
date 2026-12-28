@@ -81,16 +81,66 @@ func MemoryTotal() uint64 {
 
 // CgroupMemoryLimit returns the memory limit for the current process cgroup,
 // including when the process is not PID 1 (for example a systemd scope or a
-// nested container cgroup). Zero means unavailable.
+// nested container cgroup). Zero means unavailable or unbounded.
 func CgroupMemoryLimit() uint64 {
 	if limit := hierarchicalCgroupMemoryLimit(pid); limit > 0 {
 		return limit
 	}
 	limit, err := cgroup.GetMemLimit(pid)
-	if err != nil || limit <= 0 {
+	if err != nil {
 		return 0
 	}
-	return uint64(limit)
+	return normalizeCgroupLimit(limit)
+}
+
+// NormalizeMemoryCapacity maps a raw memory-capacity reading onto the value
+// used by sizing callers. Zero means that no finite capacity was discovered.
+// In particular, cgroup v1 reports PAGE_COUNTER_MAX (and some kernels report
+// LONG_MAX) for an unlimited hierarchy; treating either as a real capacity
+// turns an automatic budget into an effectively infinite (or overflowing) one.
+func NormalizeMemoryCapacity(limit uint64) uint64 {
+	return normalizeMemoryCapacity(limit, uint64(os.Getpagesize()))
+}
+
+func normalizeMemoryCapacity(limit, pageSize uint64) uint64 {
+	// cgroup v1 PAGE_COUNTER_MAX in bytes is LONG_MAX rounded down
+	// to the kernel page boundary, which can be larger than 4 KiB.
+	if limit >= uint64(math.MaxInt64)&^(pageSize-1) {
+		return 0
+	}
+	return limit
+}
+
+// normalizeCgroupLimit maps a raw cgroup limit onto "0 means no bound".
+func normalizeCgroupLimit(limit int64) uint64 {
+	if limit <= 0 {
+		return 0
+	}
+	return NormalizeMemoryCapacity(uint64(limit))
+}
+
+func effectiveContainerMemoryTotal(limit int64, hostTotal uint64) uint64 {
+	if normalized := normalizeCgroupLimit(limit); normalized > 0 {
+		return normalized
+	}
+	return NormalizeMemoryCapacity(hostTotal)
+}
+
+func readCgroupLimit(path string) (uint64, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	value := strings.TrimSpace(string(data))
+	if value == "" || value == "max" {
+		return 0, false
+	}
+	limit, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	limit = NormalizeMemoryCapacity(limit)
+	return limit, limit != 0
 }
 
 func hierarchicalCgroupMemoryLimit(pid int) uint64 {
@@ -164,14 +214,9 @@ func minHierarchicalLimit(dir, mountPoint, filename string) uint64 {
 	mountPoint = filepath.Clean(mountPoint)
 	var minimum uint64
 	for {
-		data, err := os.ReadFile(filepath.Join(dir, filename))
-		if err == nil {
-			value := strings.TrimSpace(string(data))
-			if value != "" && value != "max" {
-				if limit, parseErr := strconv.ParseUint(value, 10, 64); parseErr == nil && limit > 0 && (minimum == 0 || limit < minimum) {
-					minimum = limit
-				}
-			}
+		if limit, ok := readCgroupLimit(filepath.Join(dir, filename)); ok && limit > 0 &&
+			(minimum == 0 || limit < minimum) {
+			minimum = limit
 		}
 		if dir == mountPoint {
 			break
@@ -193,7 +238,11 @@ func MemoryAvailable() uint64 {
 			logutil.Errorf("failed to get memory usage: %v", err)
 			return 0
 		}
-		return memoryTotal.Load() - uint64(used)
+		total := memoryTotal.Load()
+		if used < 0 || uint64(used) >= total {
+			return 0
+		}
+		return total - uint64(used)
 	}
 	s := gosigar.ConcreteSigar{}
 	mem, err := s.GetMem()
@@ -403,12 +452,43 @@ func shouldRefreshQuotaConfig() bool {
 	return now-last >= int64(quotaRefreshDebounceSeconds)*int64(time.Second)
 }
 
+type quotaSources struct {
+	inContainer bool
+	cpuStats    func(pid int) (cgroup.CPUSubsystem, error)
+	memLimit    func(pid int) (int64, error)
+	hostMemory  func() (gosigar.Mem, error)
+}
+
+func nodeQuotaSources() quotaSources {
+	return quotaSources{
+		inContainer: InContainer(),
+		cpuStats:    cgroup.GetCPUStats,
+		memLimit:    cgroup.GetMemLimit,
+		hostMemory: func() (gosigar.Mem, error) {
+			s := gosigar.ConcreteSigar{}
+			return s.GetMem()
+		},
+	}
+}
+
 // refreshQuotaConfig get CPU/Mem config from dev. If run in container, get it from the cgroup config.
 // Tips: Currently, the callings are serial in two places: 1) init; 2) runWatchCgroupConfig
 func refreshQuotaConfig() {
+	refreshQuotaConfigFrom(nodeQuotaSources())
+}
+
+func refreshQuotaConfigFrom(src quotaSources) {
 	lastQuotaRefreshTime.Store(time.Now().UnixNano())
-	if InContainer() {
-		cpu, err := cgroup.GetCPUStats(pid)
+	hostMemoryTotal := func() (uint64, bool) {
+		mem, err := src.hostMemory()
+		if err != nil {
+			logutil.Errorf("failed to get memory stats: %v", err)
+			return 0, false
+		}
+		return mem.Total, true
+	}
+	if src.inContainer {
+		cpu, err := src.cpuStats(pid)
 		if err != nil {
 			logutil.Errorf("failed to get cgroup cpu stats: %v", err)
 		} else {
@@ -418,20 +498,35 @@ func refreshQuotaConfig() {
 				cpuNum.Store(int32(runtime.NumCPU()))
 			}
 		}
-		limit, err := cgroup.GetMemLimit(pid)
-		if err != nil {
-			logutil.Errorf("failed to get cgroup mem limit: %v", err)
+		limit, err := src.memLimit(pid)
+		if err != nil || limit <= 0 {
+			if err != nil {
+				logutil.Errorf("failed to get cgroup mem limit: %v", err)
+			}
+			// gosigar can return (0, nil) without reading a value. Only
+			// bootstrap from the host until a positive reading confirms
+			// a finite quota or an explicit unlimited sentinel.
+			if memoryTotal.Load() == 0 {
+				if total, ok := hostMemoryTotal(); ok {
+					memoryTotal.CompareAndSwap(0, NormalizeMemoryCapacity(total))
+				}
+			}
+		} else if normalized := normalizeCgroupLimit(limit); normalized > 0 {
+			memoryTotal.Store(normalized)
 		} else {
-			memoryTotal.Store(uint64(limit))
+			// An unlimited cgroup is not a 9.2 EB machine. Fall back to the
+			// host memory capacity so automatic consumers keep a finite sizing
+			// input while CgroupMemoryLimit remains 0 (unbounded).
+			if total, ok := hostMemoryTotal(); ok {
+				if effective := effectiveContainerMemoryTotal(limit, total); effective > 0 {
+					memoryTotal.Store(effective)
+				}
+			}
 		}
 	} else {
 		cpuNum.Store(int32(runtime.NumCPU()))
-		s := gosigar.ConcreteSigar{}
-		mem, err := s.GetMem()
-		if err != nil {
-			logutil.Errorf("failed to get memory stats: %v", err)
-		} else {
-			memoryTotal.Store(mem.Total)
+		if total, ok := hostMemoryTotal(); ok {
+			memoryTotal.Store(total)
 		}
 	}
 }
