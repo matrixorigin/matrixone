@@ -3224,7 +3224,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 				return err
 			}
 		}
-		if err := encoding.markUnicodeCIIndex(indexDef, tableDef.Cols[0]); err != nil {
+		if err := encoding.markTextWeightIndex(indexDef, tableDef.Cols[0]); err != nil {
 			return err
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)

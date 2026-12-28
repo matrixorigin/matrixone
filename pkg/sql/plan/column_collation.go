@@ -314,7 +314,7 @@ func hasRawTextKey(table *TableDef, name string, unicode bool) bool {
 		return true
 	}
 	for _, idx := range table.Indexes {
-		if !idx.Unique || !slices.Contains(idx.Parts, name) || IsUnicodeCIIndex(idx) {
+		if !idx.Unique || !slices.Contains(idx.Parts, name) || textWeightTransform(idx) != 0 {
 			continue
 		}
 		// Composite and prefix indexes store raw parts. Their backfill
