@@ -430,14 +430,24 @@ func (c *LogtailClient) assembleResponse(
 	return resp, nil
 }
 
-// streamBroken returns true if stream is borken.
-func (c *LogtailClient) streamBroken() bool {
+// IsStreamBroken reports whether this client's underlying morpc stream has
+// observed a transport disconnect or send failure. It is safe on a nil or
+// zero-value LogtailClient.
+func (c *LogtailClient) IsStreamBroken() bool {
+	if c == nil || c.broken == nil {
+		return false
+	}
 	select {
 	case <-c.broken:
 		return true
 	default:
+		return false
 	}
-	return false
+}
+
+// streamBroken returns true if stream is broken.
+func (c *LogtailClient) streamBroken() bool {
+	return c.IsStreamBroken()
 }
 
 func (c *LogtailClient) markStreamBroken() {
