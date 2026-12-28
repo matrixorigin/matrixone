@@ -174,4 +174,12 @@ var (
 			Name:      "subscription_request_total",
 			Help:      "Total numbers of logtail subscription the tn have received.",
 		})
+
+	LogTailReadBarrierReconnectRetryCounter = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "mo",
+			Subsystem: "logtail",
+			Name:      "read_barrier_reconnect_retry_total",
+			Help:      "Total number of logtail read barrier retries across stream reconnects.",
+		})
 )

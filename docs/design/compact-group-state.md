@@ -26,3 +26,29 @@ Readiness criterion updated by the user on 2026-11-04: require no confirmed quer
 SF10 stays local; SF100 uses server129 only when available. Report a Total row.
 No new load/profiling is authorized while server129 remains busy.
 Use the repository PR template and keep benchmark evidence outside the squash-message section.
+
+## Grouped SUM with interleaved IDs
+
+[`sum128Exec`](../../pkg/sql/colexec/aggexec/sum128.go) keeps one Decimal128
+sum per group. With a single state chunk, it can accumulate up to 8,192
+rows for up to 16 groups in local `int64` sums. Checking for a run every
+four rows adds overhead when group IDs are interleaved.
+[#36265](https://github.com/matrixorigin/matrixone/pull/36265) lets both
+flat and dictionary inputs skip those checks.
+
+With at most seven groups and at least eight rows, `useSmallSums` examines
+the first two blocks of four IDs. If either block mixes IDs, the loop
+skips run detection and adds the four rows of each block to independent
+lanes of a `[4][8]int64` table (256 bytes). Slot zero in each lane absorbs
+unmatched rows and is discarded. Other local calls keep run detection.
+For example, `1 1 1 1 2 2 2 2` selects the run loop because each block is
+uniform. Both loops handle any later change in group order.
+
+The row limit keeps each local sum within `int64` when
+every value is in `[-2^50, 2^50)`. The flat loop checks that range as it
+sums, including the tail. If any value fails, it leaves the group state
+untouched and `sumRuns` repeats the call in Decimal128. For a NULL-free
+dictionary, `dictSumEntries` checks every entry before the loop reads the
+codes. Both local loops widen the final totals before adding them to the
+state. `markFilled` tracks which groups have seen a non-NULL value, so a
+group with no values stays NULL.
