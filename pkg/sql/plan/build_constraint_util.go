@@ -1681,6 +1681,42 @@ func forceCastExprWithName(ctx context.Context, expr *Expr, targetType Type, fun
 	}, nil
 }
 
+// The parser keeps a leading minus outside fractional literals. Fold
+// only that sign for TINYINT(1), leaving general expressions to the binder.
+func insertNumericLiteral(expr tree.Expr, typ *types.Type) *tree.NumVal {
+	if n, ok := expr.(*tree.NumVal); ok {
+		return n
+	}
+	if typ.Oid != types.T_int8 || typ.Width != 1 {
+		return nil
+	}
+	expr = unwrapParenExpr(expr)
+	neg := false
+	for {
+		u, ok := expr.(*tree.UnaryExpr)
+		if !ok {
+			break
+		}
+		switch u.Op {
+		case tree.UNARY_MINUS:
+			neg = !neg
+		case tree.UNARY_PLUS:
+		default:
+			return nil
+		}
+		expr = unwrapParenExpr(u.Expr)
+	}
+	n, ok := expr.(*tree.NumVal)
+	if !ok || n.ValType != tree.P_float64 {
+		return nil
+	}
+	if !neg {
+		return n
+	}
+	v, _ := n.Float64()
+	return tree.NewNumVal(-v, "-"+n.String(), true, tree.P_float64)
+}
+
 func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool) (*plan.Expr, error) {
 	if numVal.ValType == tree.P_null || numVal.ValType == tree.P_nulltext {
 		return makePlan2NullConstExprWithType(), nil
@@ -1942,7 +1978,7 @@ func buildValueScan(
 						continue
 					}
 				}
-				if nv, ok := r[i].(*tree.NumVal); ok && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
+				if nv := insertNumericLiteral(r[i], &colTyp); nv != nil && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
 					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
 					if err != nil {
 						return err

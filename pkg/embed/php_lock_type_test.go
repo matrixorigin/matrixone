@@ -55,7 +55,7 @@ func TestPHPCompatibilityLockAndTypeBoundaries(t *testing.T) {
 		exec("USE " + database)
 		exec("set session mo_mysql_ddl_compat=1")
 		exec("create table jobs(id int primary key, v boolean, t tinyint(1))")
-		exec("insert into jobs values (3,-1,5),(1,2,7),(2,3,9)")
+		exec("insert into jobs values (3,-0.5,5),(1,1.7,7),(2,3,9)")
 		var v, count int
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.columns where table_schema=database() and table_name='jobs' and lower(column_type)='tinyint(1)'").Scan(&count))
 		require.Equal(t, 2, count)
