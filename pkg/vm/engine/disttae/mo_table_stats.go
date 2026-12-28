@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/predefine"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -1684,7 +1685,10 @@ func buildTablePairs(
 ) (pairs []tablePair, err error) {
 	de := eng.(*Engine)
 	cc := de.GetLatestCatalogCache()
-	items := make([]*cache.TableItem, len(tbls))
+	found := make([]tablePair, len(tbls)) // in the order of tbls
+	resolve := func(i int, item *cache.TableItem) {
+		found[i], _ = buildTablePairFromItem(item, accs[i], dbs[i], tbls[i], snapshot, onlyUpdateTS)
+	}
 	var missing []int
 	for i := range tbls {
 		pin, ok := cc.TryAcquireAccount(uint32(accs[i]))
@@ -1699,30 +1703,20 @@ func buildTablePairs(
 			missing = append(missing, i)
 			continue
 		}
-		items[i] = findStatsTable(cc, pin, accs[i], dbs[i], tbls[i], snapshot)
+		resolve(i, findStatsTable(cc, pin, accs[i], dbs[i], tbls[i], snapshot))
 		pin.Release()
 	}
 	if len(missing) > 0 {
-		ids := make([]statsTableID, len(missing))
-		for n, i := range missing {
-			ids[n] = statsTableID{accs[i], tbls[i]}
-		}
-		found, err := de.readStatsTables(ctx, ids, de.LatestLogtailAppliedTime())
-		if err != nil {
+		id := func(i int) statsTableID { return statsTableID{accs[i], tbls[i]} }
+		if err = de.readStatsTables(ctx, missing, id, func(i int, item *cache.TableItem) {
+			if item != nil && (dbs[i] == 0 || item.DatabaseId == dbs[i]) {
+				resolve(i, item)
+			}
+		}); err != nil {
 			return nil, err
 		}
-		for n, i := range missing {
-			if item := found[ids[n]]; item != nil && (dbs[i] == 0 || item.DatabaseId == dbs[i]) {
-				items[i] = item
-			}
-		}
 	}
-	for i, item := range items {
-		if tbl, ok := buildTablePairFromItem(item, accs[i], dbs[i], tbls[i], snapshot, onlyUpdateTS); ok {
-			pairs = append(pairs, tbl)
-		}
-	}
-	return pairs, nil
+	return slices.DeleteFunc(found, func(tbl tablePair) bool { return !tbl.valid }), nil
 }
 
 type statsTableID struct{ account, table uint64 }
@@ -1737,61 +1731,81 @@ const (
 )
 
 // readStatsTables reads from the catalog tables what buildTablePairFromItem
-// needs. A table ID alone selects the rows, and the account limits the search.
-func (e *Engine) readStatsTables(ctx context.Context, ids []statsTableID, at timestamp.Timestamp) (map[statsTableID]*cache.TableItem, error) {
+// needs, and passes it to resolve for each index, or nil if the table does not
+// exist. All tables are read at one snapshot, but only the metadata of one
+// chunk is in memory.
+func (e *Engine) readStatsTables(ctx context.Context, indexes []int, id func(int) statsTableID, resolve func(int, *cache.TableItem)) (err error) {
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
-	op, err := e.newCatalogReadTxn(ctx, at)
+	op, err := e.newCatalogReadTxn(ctx, e.LatestLogtailAppliedTime())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { finishReplayTransaction(ctx, e.Hints().CommitOrRollbackTimeout, op, err) }()
+	return resolveStatsTables(indexes, id, func(accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error) {
+		return readStatsTableChunk(ctx, op, accounts, tables)
+	}, resolve)
+}
 
-	found := make(map[statsTableID]*cache.TableItem, len(ids))
-	for chunk := range slices.Chunk(ids, statsTablesPerRead) {
+func resolveStatsTables(
+	indexes []int,
+	id func(int) statsTableID,
+	read func(accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error),
+	resolve func(int, *cache.TableItem),
+) error {
+	for chunk := range slices.Chunk(indexes, statsTablesPerRead) {
 		accounts, tables := make([]uint64, len(chunk)), make([]uint64, len(chunk))
-		for i, id := range chunk {
-			accounts[i], tables[i] = id.account, id.table
+		for n, i := range chunk {
+			accounts[n], tables[n] = id(i).account, id(i).table
 		}
 		slices.Sort(accounts)
-		accountList, releaseAccounts := intsJoin(slices.Compact(accounts), ",")
-		tableList, releaseTables := intsJoin(tables, ",")
-		read := func(format string, add func(id statsTableID, bat *batch.Batch, row int)) error {
-			result, err := execReadSql(ctx, op, fmt.Sprintf(format, accountList, tableList), true)
-			if err != nil {
-				return err
-			}
-			defer result.Close()
-			for _, bat := range result.Batches {
-				accounts := vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[0])
-				tables := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])
-				for row := range bat.RowCount() {
-					add(statsTableID{uint64(accounts[row]), tables[row]}, bat, row)
-				}
-			}
-			return nil
-		}
-		if err = read(readStatsTablesSQL, func(id statsTableID, bat *batch.Batch, row int) {
-			found[id] = &cache.TableItem{
-				AccountId: uint32(id.account), Id: id.table, PrimarySeqnum: -1,
-				DatabaseId:   vector.GetFixedAtNoTypeCheck[uint64](bat.Vecs[2], row),
-				DatabaseName: bat.Vecs[3].GetStringAt(row),
-				Name:         bat.Vecs[4].GetStringAt(row),
-				Kind:         bat.Vecs[5].GetStringAt(row),
-			}
-		}); err == nil {
-			err = read(readStatsKeysSQL, func(id statsTableID, bat *batch.Batch, row int) {
-				if item := found[id]; item != nil {
-					item.PrimarySeqnum = int(vector.GetFixedAtNoTypeCheck[uint16](bat.Vecs[2], row))
-				}
-			})
-		}
-		releaseAccounts()
-		releaseTables()
+		found, err := read(slices.Compact(accounts), tables)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		for _, i := range chunk {
+			resolve(i, found[id(i)])
 		}
 	}
-	return found, nil
+	return nil
+}
+
+func readStatsTableChunk(ctx context.Context, op client.TxnOperator, accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error) {
+	accountList, releaseAccounts := intsJoin(accounts, ",")
+	defer releaseAccounts()
+	tableList, releaseTables := intsJoin(tables, ",")
+	defer releaseTables()
+	read := func(format string, add func(id statsTableID, bat *batch.Batch, row int)) error {
+		result, err := execReadSql(ctx, op, fmt.Sprintf(format, accountList, tableList), true)
+		if err != nil {
+			return err
+		}
+		defer result.Close()
+		for _, bat := range result.Batches {
+			accounts := vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[0])
+			tables := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])
+			for row := range bat.RowCount() {
+				add(statsTableID{uint64(accounts[row]), tables[row]}, bat, row)
+			}
+		}
+		return nil
+	}
+	found := make(map[statsTableID]*cache.TableItem, len(tables))
+	if err := read(readStatsTablesSQL, func(id statsTableID, bat *batch.Batch, row int) {
+		found[id] = &cache.TableItem{
+			AccountId: uint32(id.account), Id: id.table, PrimarySeqnum: -1,
+			DatabaseId:   vector.GetFixedAtNoTypeCheck[uint64](bat.Vecs[2], row),
+			DatabaseName: bat.Vecs[3].GetStringAt(row),
+			Name:         bat.Vecs[4].GetStringAt(row),
+			Kind:         bat.Vecs[5].GetStringAt(row),
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return found, read(readStatsKeysSQL, func(id statsTableID, bat *batch.Batch, row int) {
+		if item := found[id]; item != nil {
+			item.PrimarySeqnum = int(vector.GetFixedAtNoTypeCheck[uint16](bat.Vecs[2], row))
+		}
+	})
 }
 
 func (tp *tablePair) String() string {
