@@ -28,3 +28,43 @@ column_1
 select column_2 from (values row(0, 1, cast('[3, 4, 5]' as vecf32(3)))) as v;
 column_2
 [3, 4, 5]
+prepare values_mixed from 'values row(?,9),row(9,?)';
+set @v_first=42, @v_last=-1;
+execute values_mixed using @v_first, @v_last;
+column_0    column_1
+42    9
+9    -1
+set @v_first=null, @v_last=1;
+execute values_mixed using @v_first, @v_last;
+column_0    column_1
+null    9
+9    1
+deallocate prepare values_mixed;
+values row(1.2, 1), row(2.34, null);
+column_0    column_1
+1.20    1
+2.34    null
+values row('x', cast('longer' as binary(6))), row(null, null), row(cast('2024-02-03' as date), 'x');
+column_0    column_1
+x    longer
+null    null
+2024-02-03    x
+values row(cast('2024-02-03' as date), 'x'), row(null, null), row('x', cast('longer' as binary(6)));
+column_0    column_1
+2024-02-03    x
+null    null
+x    longer
+values row(cast(2.375 as double), cast(1234.5 as double(5,1)), cast(1.125 as decimal(5,3))), row(cast(1.5 as double(5,1)), cast(1.25 as double(5,2)), cast(1234.5 as double(5,1)));
+column_0    column_1    column_2
+2.375    1234.5    1.125
+1.5    1.25    1234.5
+values row(cast(1.5 as double(5,1)), cast(1.25 as double(5,2)), cast(1234.5 as double(5,1))), row(cast(2.375 as double), cast(1234.5 as double(5,1)), cast(1.125 as decimal(5,3)));
+column_0    column_1    column_2
+1.5    1.25    1234.5
+2.375    1234.5    1.125
+select count(*) as negative_count from (values row(cast('-0.000000000000000001' as decimal(19,18))), row(cast(1.5 as double(5,1)))) as v(x) where x < 0;
+negative_count
+1
+select count(*) as negative_count from (values row(-cast(1e-18 as float(20,18))), row(cast(1.5 as double(5,1)))) as v(x) where x < 0;
+negative_count
+1

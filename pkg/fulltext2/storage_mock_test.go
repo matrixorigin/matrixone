@@ -224,10 +224,39 @@ func TestLoadBudgetGates(t *testing.T) {
 			return executor.Result{Mp: mp, Batches: []*batch.Batch{int64Batch(mp, total)}}, nil
 		})
 		if total == 0 {
+			require.NoError(t, checkBaseLoadBudget(sp, cfg))
 			require.NoError(t, checkTailLoadBudget(sp, cfg))
 		} else {
+			require.Error(t, checkBaseLoadBudget(sp, cfg), "invalid or overflowing doc count %d", total)
 			require.Error(t, checkTailLoadBudget(sp, cfg), "invalid or overflowing byte total %d", total)
 		}
+	}
+}
+
+func TestBaseLoadBudgetOverflowSafe(t *testing.T) {
+	sp, _ := mockSqlProc(t)
+	cfg := testStorageCfg()
+	ctx := sp.GetContext()
+
+	// Regression for #36510: cgroup v1 unlimited sentinel (0x7FFFFFFFFFFFF000)
+	// previously overflowed int64(MemoryTotal)*8/10 to -3276 B, rejecting a 5000-doc
+	// index with negative free heap.
+	const cgroupV1Unlimited = uint64(0x7FFFFFFFFFFFF000)
+	require.NoError(t, checkBaseLoadBudgetWithMem(ctx, cfg, 5000, cgroupV1Unlimited, 1301<<20))
+	require.NoError(t, checkBaseLoadBudgetWithMem(ctx, cfg, 5000, math.MaxUint64, 1301<<20))
+	require.NoError(t, checkBaseLoadBudgetWithMem(ctx, cfg, 5000, 251<<30, 1301<<20))
+
+	// With an unlimited cgroup, the host fallback still bounds a 12 GiB load.
+	require.Error(t, checkBaseLoadBudgetWithMem(ctx, cfg, 50331648, 8<<30, 1<<30))
+
+	// Genuinely exhausted CN memory must still be rejected with an actionable error.
+	err := checkBaseLoadBudgetWithMem(ctx, cfg, 5000, 16<<30, 14<<30)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "needs ~")
+
+	// Huge / negative doc counts must never wrap past the budget gate.
+	for _, ndoc := range []int64{-1, math.MaxInt64 / 2, math.MaxInt64} {
+		require.Error(t, checkBaseLoadBudgetWithMem(ctx, cfg, ndoc, 251<<30, 1301<<20))
 	}
 }
 
