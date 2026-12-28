@@ -176,18 +176,11 @@ func TestFullTextTokenizeCallGojieba(t *testing.T) {
 
 func makeConstInputGojiebaExprsFTT() []*plan.Expr {
 	return []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_int32)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1}},
-			},
-		},
-		{
-			Typ: plan.Type{Id: int32(types.T_varchar), Width: 128},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "我来到北京"}},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1}}),
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar), Width: 128},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: "我来到北京"}},
+		),
 	}
 }
 
@@ -393,32 +386,12 @@ func makeNullableFullTextBatch(t *testing.T, proc *process.Process, left, right 
 func makeConstInputExprsFTT() []*plan.Expr {
 
 	ret := []*plan.Expr{
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_int32),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I32Val{
-						I32Val: 1,
-					},
-				},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1}}),
 
-		{
-			Typ: plan.Type{
-				Id:    int32(types.T_varchar),
-				Width: 128,
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{
-						Sval: "this is a text",
-					},
-				},
-			},
-		}}
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar), Width: 128},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: "this is a text"}},
+		)}
 
 	return ret
 }
@@ -441,32 +414,12 @@ func makeBatchFTT(proc *process.Process) *batch.Batch {
 func makeConstInputJSONExprsFTT() []*plan.Expr {
 
 	ret := []*plan.Expr{
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_int32),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I32Val{
-						I32Val: 1,
-					},
-				},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 1}}),
 
-		{
-			Typ: plan.Type{
-				Id:    int32(types.T_varchar),
-				Width: 128,
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{
-						Sval: "{\"a\":\"abcdedfghijklmnopqrstuvwxyz\"}",
-					},
-				},
-			},
-		}}
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar), Width: 128},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: "{\"a\":\"abcdedfghijklmnopqrstuvwxyz\"}"}},
+		)}
 
 	return ret
 }

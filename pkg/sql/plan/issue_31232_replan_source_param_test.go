@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -57,9 +56,8 @@ func TestSerializedSourceParamSurvivesReplan(t *testing.T) {
 	}
 
 	t.Run("full legacy double plan", func(t *testing.T) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err)
+		ctx := newTestCompiler(t, true)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		load, ok := stmt.(*tree.Load)
 		require.True(t, ok)
@@ -82,9 +80,8 @@ func TestSerializedSourceParamSurvivesReplan(t *testing.T) {
 	})
 
 	t.Run("binder replay sequence", func(t *testing.T) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err)
+		ctx := newTestCompiler(t, true)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		param := stmt.(*tree.Load).Param
 
@@ -134,9 +131,8 @@ func TestSerializedSourceParamSurvivesUserVariableReplan(t *testing.T) {
 		const legacySQL = "LOAD DATA INLINE FORMAT='csv', DATA='1,keep\\n2,sentinel\\n' " +
 			"INTO TABLE nation FIELDS TERMINATED BY ',' (n_nationkey, n_regionkey, n_name, @v) " +
 			"SET n_comment=NULLIF(@v,'sentinel')"
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-		stmt, err := mysql.ParseOne(t.Context(), legacySQL, 1)
-		require.NoError(t, err)
+		ctx := newTestCompiler(t, true)
+		stmt := mustParseStmt(t, t.Context(), legacySQL)
 		defer stmt.Free()
 		load, ok := stmt.(*tree.Load)
 		require.True(t, ok)
@@ -247,9 +243,8 @@ func TestSerializedSourceParamSurvivesUserVariableReplan(t *testing.T) {
 	t.Run("binder replay sequence keeps the assignment rebindable", func(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-				stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
-				require.NoError(t, err)
+				ctx := newTestCompiler(t, true)
+				stmt := mustParseStmt(t, t.Context(), tc.sql)
 				defer stmt.Free()
 				param := stmt.(*tree.Load).Param
 

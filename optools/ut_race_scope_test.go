@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -318,11 +319,10 @@ esac
 	}
 }
 
-func TestEmbedRaceJobsKeepFixtureGroupsAndCoverage(t *testing.T) {
+func TestPooledRaceJobsKeepFixtureGroupsAndCoverage(t *testing.T) {
 	t.Parallel()
 	script := `source ./run_ut.sh UT
 function logger() { :; }
-package=github.com/matrixorigin/matrixone/pkg/embed
 binary="$CASE_DIR/embed.test"
 touch "$binary" "$CASE_DIR/embed.norace.test"
 chmod +x "$binary" "$CASE_DIR/embed.norace.test"
@@ -332,7 +332,11 @@ classified=(TestSingle1 TestSingle2 TestDual TestA TestB TestC TestUnknown)
 function list_racy_test_roots() {
     printf 'embed\t%s\n' "${classified[@]}"
 }
-for mode in split missing invalid sparse whole; do
+for mode in split missing invalid sparse whole large small fallback; do
+    package=github.com/matrixorigin/matrixone/pkg/embed
+    case "$mode" in
+        large|small|fallback) package=github.com/matrixorigin/matrixone/pkg/tests/issues ;;
+    esac
     printf '%s\tTestSingle1\t5000\tsingle-cn\n%s\tTestSingle2\t5000\tsingle-cn\n%s\tTestDual\t10000\tdual-cn\n' "$package" "$package" "$package" > "$UT_RACE_COST_PROFILE"
     if [[ "$mode" != sparse ]]; then
         for name in TestA TestB TestC; do printf '%s\t%s\t10000\n' "$package" "$name" >> "$UT_RACE_COST_PROFILE"; done
@@ -347,11 +351,15 @@ for mode in split missing invalid sparse whole; do
     case "$mode" in
         missing) rm "$UT_RACE_COST_PROFILE" ;;
         invalid) printf '%s\tTestA\tbad\n' "$package" >> "$UT_RACE_COST_PROFILE" ;;
-        whole) race_patterns[0]='.*'; race_patterns[1]='^$' ;;
+        small) race_costs=(70000 70000) ;;
+        whole|fallback) race_patterns[0]='.*'; race_patterns[1]='^$' ;;
     esac
     split_pooled_jobs_by_race_need || exit 90
     expected=3
-    [[ "$mode" != split ]] || expected=7
+    case "$mode" in
+        split) expected=7 ;;
+        large) expected=4 ;;
+    esac
     [[ ${#race_patterns[@]} == "$expected" ]] || { echo "$mode $expected ${race_patterns[*]}"; exit 91; }
     for root in "${classified[@]}" TestOther; do
         hits=0
@@ -375,7 +383,7 @@ for mode in split missing invalid sparse whole; do
 done
 `
 	if out, err := scheduleHarness(t, script); err != nil {
-		t.Fatalf("embed race jobs: %v\n%s", err, out)
+		t.Fatalf("pooled race jobs: %v\n%s", err, out)
 	}
 }
 
@@ -550,7 +558,7 @@ case "$1" in
   done
   printf '%s %s\n' "${output##*/}" "$race" >> "$CASE_DIR/builds"
   [[ "$race" == 1 || "${NORACE_BUILD_FAILS:-0}" != 1 ]] || exit 3
-  printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\n"\n' > "$output"
+  printf '#!/bin/bash\ncat "$CASE_DIR/inventory"\n' > "$output"
   chmod +x "$output"
   exit 0
   ;;
@@ -570,18 +578,19 @@ esac
 exit 99
 `
 
-// The engine and plan stages rotate per root: their shards run from a binary
-// built without -race and skip this run's bucket, which one more job runs
-// from the race binary.
+// The engine and plan use different filters but must give each root to
+// exactly one binary with the requested instrumentation.
 func TestPrebuiltStagesRotateRoots(t *testing.T) {
 	t.Parallel()
 	script := `source ./run_ut.sh UT
 function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
 UT_RACE_SCOPE=$SCOPE
+printf '%s\n' TestA TestB TestC TestD > "$CASE_DIR/inventory"
 function list_racy_test_roots() {
  printf '%s\n' "$@" >> "$CASE_DIR/classified"
  case "$MODE" in
   fail) return 3 ;;
+  empty) return 0 ;;
   bad) printf '/elsewhere\tTestB\n' ;;
   *) printf '%s\tTestB\n%s\tTestD\n' "$CASE_DIR" "$CASE_DIR" ;;
  esac
@@ -602,18 +611,24 @@ case "$STAGE" in
 esac
 sort "$CASE_DIR/builds" | sed "s#^$race #RACE #; s#^$norace #NORACE #" > "$CASE_DIR/builds.sorted"
 diff <(printf '%s' "$WANT_BUILDS") "$CASE_DIR/builds.sorted" >&2 || exit 91
-# Every dispatch: binary kind, whether it carries a run filter, its skip.
+expected=2
+if [[ "$STAGE" == engine && "$MODE" == rotate ]]; then expected=3; fi
+(( $(wc -l < "$CASE_DIR/runs") == expected )) || exit 93
 while IFS=$'\t' read -r bin run skip; do
- case "$bin" in "$race") kind=RACE ;; "$norace") kind=NORACE ;; *) kind="?$bin" ;; esac
- printf '%s %s\n' "$kind" "$skip"
- [[ "$kind" != RACE || -z "$skip" ]] || exit 92
- [[ "$kind" != RACE || "$WANT_RACE_RUN" == '*' || "$run" == "$WANT_RACE_RUN" ]] || { printf 'race run %s\n' "$run" >&2; exit 93; }
-done < "$CASE_DIR/runs" | sort | uniq -c | sed 's/^ *//' > "$CASE_DIR/runs.sorted"
+ case "$bin" in "$race") kind=RACE ;; "$norace") kind=NORACE ;; *) exit 92 ;; esac
+ while read -r root; do
+  [[ "$root" =~ $run ]] || continue
+  [[ -n "$skip" && "$root" =~ $skip ]] && continue
+  printf '%s %s\n' "$root" "$kind"
+ done < "$CASE_DIR/inventory"
+done < "$CASE_DIR/runs" > "$CASE_DIR/executed"
+sort "$CASE_DIR/executed" > "$CASE_DIR/runs.sorted"
 diff <(printf '%s' "$WANT_RUNS") "$CASE_DIR/runs.sorted" >&2 || exit 94
 [[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || { cat "$CASE_DIR/messages" >&2; exit 95; }
 `
-	const rotated = "2 NORACE ^(TestB|TestD)$\n1 RACE \n"
-	const allRace = "2 RACE \n"
+	const rotated = "TestA NORACE\nTestB RACE\nTestC NORACE\nTestD RACE\n"
+	const allRace = "TestA RACE\nTestB RACE\nTestC RACE\nTestD RACE\n"
+	const allPlain = "TestA NORACE\nTestB NORACE\nTestC NORACE\nTestD NORACE\n"
 	for _, stage := range []struct{ name, pkg string }{
 		{"engine", "github.com/matrixorigin/matrixone/pkg/vm/engine/test"},
 		{"plan", "example/plan"},
@@ -622,11 +637,12 @@ diff <(printf '%s' "$WANT_RUNS") "$CASE_DIR/runs.sorted" >&2 || exit 94
 			name string
 			env  []string
 		}{
-			{"rotate", []string{"SCOPE=rotate", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=^(TestB|TestD)$", "WANT_RUNS=" + rotated}},
-			{"all", []string{"SCOPE=all", "WANT_BUILDS=RACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace}},
-			{"norace-build-fails", []string{"SCOPE=rotate", "NORACE_BUILD_FAILS=1", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace, "WARN=without -race; every root runs under -race"}},
-			{"classifier-failure", []string{"SCOPE=rotate", "MODE=fail", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace, "WARN=cannot select the rotation bucket"}},
-			{"unexpected-output", []string{"SCOPE=rotate", "MODE=bad", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace, "WARN=unexpected racyroots output"}},
+			{"rotate", []string{"SCOPE=rotate", "MODE=rotate", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RUNS=" + rotated}},
+			{"empty", []string{"SCOPE=rotate", "MODE=empty", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RUNS=" + allPlain}},
+			{"all", []string{"SCOPE=all", "WANT_BUILDS=RACE 1\n", "WANT_RUNS=" + allRace}},
+			{"norace-build-fails", []string{"SCOPE=rotate", "NORACE_BUILD_FAILS=1", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RUNS=" + allRace, "WARN=without -race; every root runs under -race"}},
+			{"classifier-failure", []string{"SCOPE=rotate", "MODE=fail", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RUNS=" + allRace, "WARN=cannot select the rotation bucket"}},
+			{"unexpected-output", []string{"SCOPE=rotate", "MODE=bad", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RUNS=" + allRace, "WARN=unexpected racyroots output"}},
 		} {
 			t.Run(stage.name+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -635,6 +651,94 @@ diff <(printf '%s' "$WANT_RUNS") "$CASE_DIR/runs.sorted" >&2 || exit 94
 					t.Fatalf("%v\n%s", err, out)
 				}
 			})
+		}
+	}
+}
+
+func TestPlanRejectsTruncatedInventory(t *testing.T) {
+	t.Parallel()
+	// An input error looks like EOF to a Bash read loop. Cut the input
+	// after one real root, both before and during shard construction.
+	script := `source ./run_ut.sh UT
+printf '%s\n' TestA TestB > "$CASE_DIR/inventory" || exit 90
+reads=0
+function read() {
+ if [[ "${FUNCNAME[1]}" == "$READER" ]] && (( ++reads == 2 )); then
+  builtin read "$@" < /dev/null
+  return
+ fi
+ builtin read "$@"
+}
+status=0
+PLAN_RACE_SHARDS=2
+run_plan_race_shards "$PKG" || status=$?
+[[ "$reads" == 2 && "$status" == 2 ]] || exit 91
+[[ ! -e "$CASE_DIR/runs" && ! -e "$PLAN_RACE_REPORT.ready" ]] || exit 92
+`
+	for _, reader := range []string{"partition_plan_test_inventory", "partition_race_test_inventory"} {
+		t.Run(reader, func(t *testing.T) {
+			if out, err := scheduleHarnessWithMock(t, script, prebuiltRotationMock,
+				"PKG=example/plan", "READER="+reader); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestPlanRotationBoundsExecArguments(t *testing.T) {
+	t.Parallel()
+	// Both selections exceed Linux's single-argument limit even after
+	// factoring prefixes. The plain selection only exceeds it in bytes.
+	names := []string{"FuzzSeeds", "Example_result", "TestRace"}
+	for i := 0; i < 64; i++ {
+		names = append(names,
+			fmt.Sprintf("TestRace%d_%s", i, strings.Repeat("a", 2100)),
+			fmt.Sprintf("TestPlain%d_%s", i, strings.Repeat("界", 700)))
+	}
+	dir := t.TempDir()
+	writeScopeFixture(t, dir, "inventory", strings.Join(names, "\n")+"\n")
+	script := `source ./run_ut.sh UT
+cp "$INPUT/inventory" "$CASE_DIR/inventory" || exit 90
+function list_racy_test_roots() {
+ awk -v dir="$CASE_DIR" '/^TestRace/ { print dir "\t" $0 }' "$CASE_DIR/inventory"
+ printf '%s\tTestExcludedByBuildTag\n' "$CASE_DIR"
+}
+PLAN_RACE_SHARDS=1 PLAN_RACE_PARALLEL=1
+run_plan_race_shards "$PKG" || exit 91
+cp "$CASE_DIR/runs" "$INPUT/runs"`
+	if out, err := scheduleHarnessWithMock(t, script, prebuiltRotationMock,
+		"UT_RACE_SCOPE=rotate", "PKG=example/plan", "INPUT="+dir); err != nil {
+		t.Fatalf("large rotation: %v\n%s", err, out)
+	}
+	runs, err := os.ReadFile(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits := make(map[string]int)
+	for _, line := range strings.Split(strings.TrimSuffix(string(runs), "\n"), "\n") {
+		bin, args, _ := strings.Cut(line, "\t")
+		run, skip, ok := strings.Cut(args, "\t")
+		if !ok || skip != "" || len("-test.run="+run) >= 128<<10 {
+			t.Fatalf("unexpected %s filter: run=%dB skip=%dB", bin, len(run), len(skip))
+		}
+		match := regexp.MustCompile(run)
+		if match.MatchString("TestExcludedByBuildTag") {
+			t.Fatal("selected a root outside the compiled inventory")
+		}
+		race := !strings.HasSuffix(bin, ".norace.test")
+		for _, name := range names {
+			if !match.MatchString(name) {
+				continue
+			}
+			if race != strings.HasPrefix(name, "TestRace") {
+				t.Fatalf("wrong binary %s for %.20s", bin, name)
+			}
+			hits[name]++
+		}
+	}
+	for _, name := range names {
+		if hits[name] != 1 {
+			t.Fatalf("%.20s matched %d jobs", name, hits[name])
 		}
 	}
 }

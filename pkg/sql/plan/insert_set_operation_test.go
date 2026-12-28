@@ -45,56 +45,36 @@ func TestDirectInsertSetOperationSources(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			stmt, err := parsers.ParseOne(
-				context.Background(),
-				dialect.MYSQL,
-				"insert into nation select * from nation "+test.operator+" select * from nation2",
-				1,
-			)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			stmt := mustParseStmt(t, context.Background(), "insert into nation select * from nation "+test.operator+" select * from nation2")
 			t.Cleanup(stmt.Free)
 
 			insertStmt, ok := stmt.(*tree.Insert)
 			require.True(t, ok)
 			require.IsType(t, &tree.UnionClause{}, insertStmt.Rows.Select)
 
-			logicPlan, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-			require.NoError(t, err)
+			logicPlan := mustBuildPlan(t, mock.CurrentContext(), stmt)
 			require.True(t, insertPlanHasNodeType(logicPlan, test.nodeType))
 		})
 	}
 }
 
 func TestParenthesizedInsertSetOperationSourceRemainsSupported(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(
-		context.Background(),
-		dialect.MYSQL,
-		"insert into nation (select * from nation union all select * from nation2)",
-		1,
-	)
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	stmt := mustParseStmt(t, context.Background(), "insert into nation (select * from nation union all select * from nation2)")
 	t.Cleanup(stmt.Free)
 
 	insertStmt, ok := stmt.(*tree.Insert)
 	require.True(t, ok)
 	require.IsType(t, &tree.ParenSelect{}, insertStmt.Rows.Select)
 
-	logicPlan, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, mock.CurrentContext(), stmt)
 	require.True(t, insertPlanHasNodeType(logicPlan, planpb.Node_UNION_ALL))
 }
 
 func TestLegacyDirectInsertSetOperationSource(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(
-		context.Background(),
-		dialect.MYSQL,
-		"insert into nation select * from nation union all select * from nation2",
-		1,
-	)
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	stmt := mustParseStmt(t, context.Background(), "insert into nation select * from nation union all select * from nation2")
 	t.Cleanup(stmt.Free)
 
 	logicPlan, err := buildInsert(stmt.(*tree.Insert), mock.CurrentContext(), false, false)
@@ -104,7 +84,7 @@ func TestLegacyDirectInsertSetOperationSource(t *testing.T) {
 
 func TestParenthesizedInsertSourcePreservesOuterLock(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 			"insert into nation (select * from nation union all select * from nation2)", 1)
 		require.NoError(t, err)
@@ -128,7 +108,7 @@ func TestParenthesizedInsertCTEPaginationKeepsRewrite(t *testing.T) {
 	const source = `(with w as (select rewritten_value from tpch.dept)
 		(select rewritten_value from w limit 2) limit 1)`
 	for _, query := range []string{source, "(" + source + ")"} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		p, err := runOneStmtWithRewriteHints(mock, t, insert+query)
 		require.NoError(t, err, query)
 		require.True(t, p.GetQuery().GetHasTableRewrite(), query)
@@ -136,7 +116,7 @@ func TestParenthesizedInsertCTEPaginationKeepsRewrite(t *testing.T) {
 }
 
 func TestDirectInsertSetOperationReportsBranchWidthError(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(
 		context.Background(),
 		dialect.MYSQL,
@@ -175,8 +155,7 @@ func TestSetOperationMaterializesBinaryCharacterResults(t *testing.T) {
 		{"bit literals", "select b'00110001' union all select b'00110010'", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.query)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.query)
 			set := lastSetOperationNode(p.GetQuery())
 			require.NotNil(t, set)
 			require.Len(t, set.ProjectList, 1)
@@ -228,18 +207,16 @@ func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 			" order by i * (select max(dir) from sort_direction) limit 1", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["sort_direction"] = &planpb.TableDef{
 				Name: "sort_direction",
 				Cols: []*planpb.ColDef{{Name: "dir", Typ: planpb.Type{Id: int32(types.T_int32)}}},
 			}
 			mock.ctxt.objects["sort_direction"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "sort_direction"}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
 
-			p, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, mock.CurrentContext(), stmt)
 			scans := 0
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN && node.GetObjRef().GetObjName() == "sort_direction" {
@@ -268,7 +245,7 @@ func TestPaginationCTEStarHeadings(t *testing.T) {
 		{"empty", "with j as (select * from " + hidden + ") " + page, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["sort_direction"] = &planpb.TableDef{
 				Name: "sort_direction",
 				Cols: []*planpb.ColDef{{Name: "dir", Typ: planpb.Type{Id: int32(types.T_int32)}}},
@@ -355,8 +332,7 @@ func TestPageScalarWrappedFreeNames(t *testing.T) {
 			nil, []string{"a", "k", "lim"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
 			reserved := make(map[string]struct{})
 			var free, uncertain []string

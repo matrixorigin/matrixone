@@ -19,7 +19,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -35,7 +34,7 @@ import (
 
 func starlarkOutputTestSession(t *testing.T) *Session {
 	t.Helper()
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	proc := testutil.NewProcess(t)
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: context.Background(), proc: proc, ses: ses}
@@ -48,8 +47,7 @@ func starlarkOutputTestInterpreter(t *testing.T, ses *Session, declaration strin
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "create procedure p("+declaration+") language 'starlark' $$pass$$", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	back := &backgroundExecTest{}
-	back.init()
+	back := newBackgroundExecTest()
 	interp := &Interpreter{ctx: ctx, ses: ses, bh: back, argsAttr: make(map[string]tree.InOutArgType), argsMap: make(map[string]tree.Expr), argsType: make(map[string]plan.Type), outParamMap: make(map[string]interface{})}
 	for _, arg := range stmt.(*tree.CreateProcedure).Args {
 		decl := arg.(*tree.ProcedureArgDecl)

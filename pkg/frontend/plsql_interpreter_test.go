@@ -19,7 +19,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -33,8 +32,6 @@ import (
 )
 
 func TestStoredProcedureDecimalVariableEvaluation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	scopes := []map[string]interface{}{{
 		"n1": nil,
@@ -51,7 +48,7 @@ func TestStoredProcedureDecimalVariableEvaluation(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.VarScopeTypeKey{}, &typeScopes)
 	ctx = context.WithValue(ctx, defines.InSp{}, true)
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	execCtx := &ExecCtx{
 		reqCtx: ctx,
@@ -83,11 +80,9 @@ func TestStoredProcedureDecimalVariableEvaluation(t *testing.T) {
 }
 
 func TestInterpreterCoercesDecimalDeclarationAndAssignment(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	proc := testutil.NewProcess(t)
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
@@ -105,8 +100,7 @@ func TestInterpreterCoercesDecimalDeclarationAndAssignment(t *testing.T) {
 	defer stmt.Free()
 	statements := stmt.(*tree.CompoundStmt).Stmts
 
-	back := &backgroundExecTest{}
-	back.init()
+	back := newBackgroundExecTest()
 	valueScopes := []map[string]interface{}{{}}
 	typeScopes := []map[string]plan.Type{{}}
 	interpreter := &Interpreter{
@@ -143,8 +137,7 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 	run := func(t *testing.T, sqlMode, body string) ([]tree.Statement, *Interpreter, []map[string]interface{}) {
 		t.Helper()
 
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		t.Cleanup(ses.Close)
 		proc := testutil.NewProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
@@ -216,8 +209,6 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 }
 
 func TestInterpreterCoercesDecimalParameters(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	decimalType := plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2}
 	callerValueScopes := []map[string]interface{}{{"outer_p": "10.00"}}
@@ -225,7 +216,7 @@ func TestInterpreterCoercesDecimalParameters(t *testing.T) {
 	ctx := context.WithValue(context.Background(), defines.VarScopeKey{}, &callerValueScopes)
 	ctx = context.WithValue(ctx, defines.VarScopeTypeKey{}, &callerTypeScopes)
 	ctx = context.WithValue(ctx, defines.InSp{}, true)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	proc := testutil.NewProcess(t)
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
@@ -280,11 +271,9 @@ func TestInterpreterCoercesDecimalParameters(t *testing.T) {
 }
 
 func TestInterpreterSetUserVariable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
 		reqCtx: ctx,
@@ -295,8 +284,7 @@ func TestInterpreterSetUserVariable(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	back := &backgroundExecTest{}
-	back.init()
+	back := newBackgroundExecTest()
 	varScope := []map[string]interface{}{}
 	interpreter := &Interpreter{
 		ctx:      ctx,
@@ -319,11 +307,9 @@ func TestInterpreterSetUserVariable(t *testing.T) {
 }
 
 func TestBackgroundPreparedStatementUsesClientRegistry(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	owner := newTestSession(t, ctrl)
+	owner := newTestSession(t)
 	defer owner.Close()
 	prepared := &PrepareStmt{Name: "inside_proc", Sql: "select 1"}
 	require.NoError(t, owner.SetPrepareStmt(ctx, prepared.Name, prepared))
@@ -358,8 +344,7 @@ func TestExecuteSpRollsBackCanceledRepeatIteration(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	back := &backgroundExecTest{}
-	back.init()
+	back := newBackgroundExecTest()
 	conditionEvaluated := false
 	back.beforeExec = func(sql string) {
 		if sql != "select 1" {
@@ -376,7 +361,7 @@ func TestExecuteSpRollsBackCanceledRepeatIteration(t *testing.T) {
 		cancel()
 	}
 
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	interpreter := &Interpreter{
 		ctx:    ctx,
@@ -392,11 +377,9 @@ func TestExecuteSpRollsBackCanceledRepeatIteration(t *testing.T) {
 // stop the enclosing procedure with the original error instead of falling
 // through to the next statement.
 func TestInterpreterCaseStmtPropagatesConditionError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
 		reqCtx: ctx,
@@ -484,8 +467,7 @@ end`
 	}
 
 	t.Run("condition error stops procedure", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
+		back := newBackgroundExecTest()
 		respondTo(back, map[string]ExecResult{
 			"select 1 = (select id from choices)": &evalCondResult{value: 0},
 		})
@@ -506,8 +488,7 @@ end`
 	})
 
 	t.Run("matched condition enters when branch", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
+		back := newBackgroundExecTest()
 		respondTo(back, map[string]ExecResult{
 			"select 1 = (select id from choices)": &evalCondResult{value: 1},
 		})
@@ -524,8 +505,7 @@ end`
 	})
 
 	t.Run("unmatched condition enters else branch", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
+		back := newBackgroundExecTest()
 		respondTo(back, map[string]ExecResult{
 			"select 1 = (select id from choices)": &evalCondResult{value: 0},
 		})
@@ -542,8 +522,7 @@ end`
 	})
 
 	t.Run("null falls through to else branch", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
+		back := newBackgroundExecTest()
 		respondTo(back, map[string]ExecResult{
 			"select 1 = null": &nullCondResult{},
 		})
@@ -563,8 +542,7 @@ end`
 	})
 
 	t.Run("null falls through to later matching when", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
+		back := newBackgroundExecTest()
 		respondTo(back, map[string]ExecResult{
 			"select 1 = null": &nullCondResult{},
 			"select 1 = 1":    &evalCondResult{value: 1},
@@ -585,8 +563,7 @@ end`
 	})
 
 	t.Run("null then later when error stops the procedure", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
+		back := newBackgroundExecTest()
 		respondTo(back, map[string]ExecResult{
 			"select 1 = null":                     &nullCondResult{},
 			"select 1 = (select id from choices)": &evalCondResult{value: 0},
@@ -617,8 +594,7 @@ end`
 			{name: "null", result: &nullCondResult{}},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				back := &backgroundExecTest{}
-				back.init()
+				back := newBackgroundExecTest()
 				respondTo(back, map[string]ExecResult{"select 1 = 9": test.result})
 
 				interpreter, stmt := statementsWith(back, noElseBody)
@@ -654,8 +630,7 @@ end`
 					ses.setRoutine(&Routine{})
 					t.Cleanup(func() { ses.setRoutine(nil) })
 				}
-				back := &backgroundExecTest{}
-				back.init()
+				back := newBackgroundExecTest()
 				respondTo(back, map[string]ExecResult{"select 1 = 9": &evalCondResult{value: 0}})
 				if test.commitErr != nil {
 					back.sql2err["commit;"] = test.commitErr
@@ -756,8 +731,7 @@ func TestInterpreterPreservesAlterIndexAlgoAndCloneRoutine(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			back := &backgroundExecTest{}
-			back.init()
+			back := newBackgroundExecTest()
 			back.beforeExec = func(string) {
 				back.resultSets = []interface{}{newMrsForStoredProcedure([][]interface{}{})}
 			}

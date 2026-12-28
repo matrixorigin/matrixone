@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +35,7 @@ import (
 func rangeSelPartContext(t *testing.T) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		statsCache:          NewStatsCache(),
 	}}
 	part := ctx.tables["part"]
@@ -55,8 +54,7 @@ func rangeSelPartContext(t *testing.T) (*fixedStatsCompilerContext, *statsinfo.S
 
 func rangeSelBuiltPlan(t *testing.T, ctx CompilerContext, sql string, prepared bool) *Plan {
 	t.Helper()
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	t.Cleanup(stmt.Free)
 	p, err := BuildPlan(ctx, stmt, prepared, nil)
 	require.NoError(t, err)
@@ -76,7 +74,7 @@ func rangeSelScan(t *testing.T, p *Plan, table string) *planpb.Node {
 
 func rangeSelIndexContext(t *testing.T) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Indexes = table.Indexes[:1]
@@ -393,8 +391,7 @@ func TestRangeSelectivityTransientMembership(t *testing.T) {
 			b, _ := aggregateMembershipTestBuilder(t)
 			domain := b.qry.Nodes[1]
 			key := GetColExpr(domain.TableDef.Cols[0].Typ, domain.BindingTags[0], 0)
-			expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), ">=", []*planpb.Expr{key, makePlan2Int32ConstExprWithType(1)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, b.GetContext(), ">=", []*planpb.Expr{key, makePlan2Int32ConstExprWithType(1)})
 			stats := &statsinfo.StatsInfo{TableCnt: 100000,
 				MinValMap: map[string]float64{"part": 1}, MaxValMap: map[string]float64{"part": 20},
 				DataTypeMap: map[string]uint64{"part": uint64(types.T_int32)}}

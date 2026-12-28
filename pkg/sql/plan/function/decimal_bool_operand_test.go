@@ -190,18 +190,12 @@ func TestBoolToDecimalCast(t *testing.T) {
 		{"decimal256", d256, []types.Decimal256{}, []types.Decimal256{one256, {}, {}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := GetFunctionByName(ctx, "cast", []types.Type{types.T_bool.ToType(), tc.to})
-			require.NoError(t, err)
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(),
-						[]bool{true, false, true}, []bool{false, false, true}),
-					NewFunctionTestInput(tc.to, tc.target, nil),
-				},
+			mustResolveFunction(t, ctx, "cast", []types.Type{types.T_bool.ToType(), tc.to})
+			checkFunction(t, proc, NewCast,
 				NewFunctionTestResult(tc.to, false, tc.want, []bool{false, false, true}),
-				NewCast)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, []bool{false, false, true}),
+				NewFunctionTestInput(tc.to, tc.target, nil),
+			)
 		})
 	}
 }
@@ -245,15 +239,11 @@ func TestBoolToDecimalAssignmentWidth(t *testing.T) {
 			[]types.Decimal64{1, 0}, []bool{true, false}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(), tc.values, tc.nulls),
-					NewFunctionTestInput(tc.to, tc.target, nil),
-				},
+			checkFunction(t, proc, NewCast,
 				NewFunctionTestResult(tc.to, false, tc.want, tc.nulls),
-				NewCast)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_bool.ToType(), tc.values, tc.nulls),
+				NewFunctionTestInput(tc.to, tc.target, nil),
+			)
 		})
 	}
 
@@ -331,15 +321,11 @@ func TestBoolToDecimalAssignmentWidth(t *testing.T) {
 func TestBoolToDecimalExplicitCastClamps(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	d := types.New(types.T_decimal64, 1, 1)
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-			NewFunctionTestInput(d, []types.Decimal64{}, nil),
-		},
+	checkFunction(t, proc, NewExplicitCast,
 		NewFunctionTestResult(d, false, []types.Decimal64{9, 0}, nil),
-		NewExplicitCast)
-	ok, info := fc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+		NewFunctionTestInput(d, []types.Decimal64{}, nil),
+	)
 }
 
 // A full-scale DECIMAL128 next to a BOOL must promote its arithmetic operands
@@ -361,22 +347,19 @@ func TestDecimalBoolArithmeticWideningBoundary(t *testing.T) {
 		if op == "*" {
 			decSide = types.New(types.T_decimal256, 39, full.Scale)
 		}
-		decimalFirst, err := GetFunctionByName(context.Background(), op, []types.Type{full, boolT})
-		require.NoError(t, err, op)
+		decimalFirst := mustResolveFunction(t, context.Background(), op, []types.Type{full, boolT})
 		casts, needCast := decimalFirst.ShouldDoImplicitTypeCast()
 		require.True(t, needCast, op)
 		require.Equal(t, []types.Type{decSide, boolDomain}, casts, op)
 
-		boolFirst, err := GetFunctionByName(context.Background(), op, []types.Type{boolT, full})
-		require.NoError(t, err, op)
+		boolFirst := mustResolveFunction(t, context.Background(), op, []types.Type{boolT, full})
 		casts, needCast = boolFirst.ShouldDoImplicitTypeCast()
 		require.True(t, needCast, op)
 		require.Equal(t, []types.Type{boolDomain, decSide}, casts, op)
 
 		// INT64 promotes the decimal operand into the same physical domain
 		// with the identical intermediate width.
-		intRef, err := GetFunctionByName(context.Background(), op, []types.Type{full, intT})
-		require.NoError(t, err, op)
+		intRef := mustResolveFunction(t, context.Background(), op, []types.Type{full, intT})
 		intCasts, needCast := intRef.ShouldDoImplicitTypeCast()
 		require.True(t, needCast, op)
 		require.Equal(t, []types.Type{decSide, types.New(types.T_decimal256, 19, 0)}, intCasts, op)
@@ -409,9 +392,7 @@ func TestDecimalBoolDivisionPrecisionDerivation(t *testing.T) {
 		{"decimal256 dividend by bool", 4, []types.Type{types.New(types.T_decimal256, 60, 4), boolT}, types.New(types.T_decimal256, 64, 8)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(
-				WithDivPrecisionIncrement(context.Background(), tc.increment), "/", tc.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, WithDivPrecisionIncrement(context.Background(), tc.increment), "/", tc.inputs)
 			require.Equal(t, tc.want, resolved.GetReturnType())
 		})
 	}
@@ -419,10 +400,8 @@ func TestDecimalBoolDivisionPrecisionDerivation(t *testing.T) {
 	// A DECIMAL dividend divides by BOOL with the same result type as by INT64.
 	for _, side := range []types.Type{
 		d10s2, types.New(types.T_decimal128, 38, 0), types.New(types.T_decimal256, 60, 4)} {
-		boolDiv, err := GetFunctionByName(context.Background(), "/", []types.Type{side, boolT})
-		require.NoError(t, err)
-		intDiv, err := GetFunctionByName(context.Background(), "/", []types.Type{side, intT})
-		require.NoError(t, err)
+		boolDiv := mustResolveFunction(t, context.Background(), "/", []types.Type{side, boolT})
+		intDiv := mustResolveFunction(t, context.Background(), "/", []types.Type{side, intT})
 		require.Equal(t, intDiv.GetReturnType(), boolDiv.GetReturnType(), "dividend %v", side)
 	}
 }

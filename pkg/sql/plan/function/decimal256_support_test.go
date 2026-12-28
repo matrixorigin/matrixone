@@ -15,6 +15,7 @@
 package function
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -119,47 +120,31 @@ func TestDecimal256CompareFns(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_bool.ToType(), false, tc.expect, tc.nulls), executeLogicOfOverload(tc.fn))
-			ok, info := ftc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, executeLogicOfOverload(tc.fn),
+				NewFunctionTestResult(types.T_bool.ToType(), false, tc.expect, tc.nulls),
+				inputs...,
+			)
 		})
 	}
 
-	nullSafe := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, true, true}),
-			NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, false, true}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false}),
-		nullSafeEqualFn,
+	checkFunction(t, proc, nullSafeEqualFn,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, nil),
+		NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, true, true}),
+		NewFunctionTestInput(decType, []types.Decimal256{v1, v1, {}}, []bool{false, false, true}),
 	)
-	ok, info := nullSafe.RunAndFree()
-	require.True(t, ok, info)
 }
 
-func TestDecimal256CompareScaleOverflowReturnsError(t *testing.T) {
+func TestDecimal256CompareBeyondCommonScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	dec0 := types.New(types.T_decimal256, 65, 0)
-	dec2 := types.New(types.T_decimal256, 65, 2)
-
-	left := types.Decimal256{
-		B0_63:    ^uint64(0),
-		B64_127:  ^uint64(0),
-		B128_191: ^uint64(0),
-		B192_255: ^uint64(0) >> 1,
-	}
-	right := mustParseDecimal256(t, "0.00", 2)
-
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(dec0, []types.Decimal256{left}, []bool{false}),
-			NewFunctionTestInput(dec2, []types.Decimal256{right}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), true, []bool{}, []bool{}),
-		equalFn,
-	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	// Both inputs fit their declarations. Scaling 10^60 up by 29 does not.
+	x := mustParseDecimal256(t, "1"+strings.Repeat("0", 60), 0)
+	y := mustParseDecimal256(t, "1.00000000000000000000000000001", 29)
+	coarse := NewFunctionTestInput(types.New(types.T_decimal256, 65, 0), []types.Decimal256{x, x.Minus(), {}}, nil)
+	fine := NewFunctionTestConstInput(types.New(types.T_decimal256, 65, 29), []types.Decimal256{y}, nil)
+	want := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true, true}, nil)
+	checkFunction(t, proc, lessThanFn, want, coarse, fine)
+	checkFunction(t, proc, greatThanFn, want, fine, coarse)
+	checkFunction(t, proc, equalFn, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, nil), coarse, fine)
 }
 
 func TestDecimal256RangeAndInOperators(t *testing.T) {

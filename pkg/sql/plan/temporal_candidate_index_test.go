@@ -83,8 +83,7 @@ func TestTemporalIndexLifetimeFromPublicPlanning(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, statements, 1)
 			defer statements[0].Free()
-			p, err := BuildPlan(ctx, statements[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, statements[0])
 			q := p.GetQuery()
 			if prepared := p.GetDcl().GetPrepare(); prepared != nil {
 				q = prepared.Plan.GetQuery()
@@ -106,10 +105,8 @@ func TestTemporalIndexHintRequiresWholePlanAndIndexProof(t *testing.T) {
 	datetimeType := Type{Id: int32(types.T_datetime), Scale: 6}
 	column := GetColExpr(datetimeType, 1, 0)
 	column.GetCol().Name = "d"
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
-	predicate, err := BindFuncExprImplByPlanExpr(proc.Ctx, "<", []*Expr{column, now})
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
+	predicate := mustBindFunction(t, proc.Ctx, "<", []*Expr{column, now})
 	scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{1}, FilterList: []*Expr{predicate}, TableDef: &plan.TableDef{
 		Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
 		Name2ColIndex: map[string]int32{"d": 0, "id": 1},

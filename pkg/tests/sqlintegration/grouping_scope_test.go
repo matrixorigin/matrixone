@@ -16,13 +16,13 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,18 +33,16 @@ func TestGroupingSetQueryBlockIsolation(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists grouping_scope")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		for _, statement := range []string{
 			"create database grouping_scope", "use grouping_scope",
 			"create table small(g int,h int,v int)", "insert into small values (1,NULL,10)",
 		} {
-			execSQLRequire(t, ctx, db, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		check := func(t *testing.T, query string, want []string) {
 			t.Helper()
@@ -119,16 +117,16 @@ func TestGroupingSetQueryBlockIsolation(t *testing.T) {
 			})
 		}
 		t.Run("view", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create view rolled as "+inner)
+			testutils.RequireExec(t, ctx, db, "create view rolled as "+inner)
 			check(t, "select g,h,count(*),sum(total) from rolled group by g,h", []string{"1:NULL:2:20", "NULL:NULL:1:10"})
 		})
 		t.Run("ctas", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table persisted as "+plain)
+			testutils.RequireExec(t, ctx, db, "create table persisted as "+plain)
 			check(t, "select * from persisted", []string{"1:NULL:2:20", "NULL:NULL:1:10"})
 		})
 		t.Run("insert-select", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table inserted(g int,h int,n bigint,total bigint)")
-			execSQLRequire(t, ctx, db, "insert into inserted "+plain)
+			testutils.RequireExec(t, ctx, db, "create table inserted(g int,h int,n bigint,total bigint)")
+			testutils.RequireExec(t, ctx, db, "insert into inserted "+plain)
 			check(t, "select * from inserted", []string{"1:NULL:2:20", "NULL:NULL:1:10"})
 		})
 	})

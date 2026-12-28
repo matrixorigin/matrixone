@@ -59,7 +59,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	previous, _ := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
 	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, previous)
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion119)
-	optimizer := plan2.NewMockOptimizer(true, proc)
+	optimizer := plan2.NewMockOptimizer(proc)
 	stmts, err := mysql.Parse(proc.Ctx, `SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1 LIMIT 5`, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
@@ -159,10 +159,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 func TestDependentPaginationBounds(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
-	nullableBound := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_uint64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
+	nullableBound := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Isnull: true})
 	one := plan2.MakePlan2Uint64ConstExprWithType(1)
 	maxBound := plan2.MakePlan2Uint64ConstExprWithType(math.MaxUint64)
 	valueType := plan.Type{Id: int32(types.T_int32)}
@@ -266,10 +263,7 @@ func TestDependentScalarNullLimitScope(t *testing.T) {
 					Stages:     []*plan.CorrelationStage{{OwnerNode: 0, Kind: plan.CorrelationStage_INPUT}},
 				},
 			}
-			q.Nodes[tc.limitNode].Limit = &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_uint64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-			}
+			q.Nodes[tc.limitNode].Limit = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_uint64)}, &plan.Literal{Isnull: true})
 			template, err := dependent.Compile(proc.Ctx, q, func(node *plan.Node) (dependent.SourceFactory, error) {
 				return func(_ *process.Process, allocation *mpool.MPool, _ *mpool.AllocationAccount) (dependent.Source, error) {
 					require.Zero(t, node.NodeId, "a zero-row page must not open its input")

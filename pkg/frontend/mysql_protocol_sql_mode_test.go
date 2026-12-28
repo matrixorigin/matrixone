@@ -19,13 +19,11 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMysqlProtocolSQLModeStatus(t *testing.T) {
-	ses := newSes(nil, gomock.NewController(t))
-	defer ses.Close()
+	ses := newPrivilegeSession(t, nil)
 	wire := &prepareResponseCaptureConn{}
 	ioSession, err := NewIOSession(wire, getPu(""), "")
 	require.NoError(t, err)

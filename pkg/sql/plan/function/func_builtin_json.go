@@ -776,11 +776,14 @@ func isJsonNumericType(tp bytejson.TpCode) bool {
 	}
 }
 
-func jsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+// JsonLength counts the selected value. An unmatched path and a SQL NULL
+// both yield SQL NULL. A JSON null is a scalar except under legacy binding.
+func JsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	legacy := legacyJSONBinding(proc.Ctx)
 	jsonVec := parameters[0]
 	jsonWrapper := vector.GenerateFunctionStrParameter(jsonVec)
 	rs := vector.MustFunctionResult[int64](result)
+	var pathWrapper vector.FunctionParameterWrapper[types.Varlena]
 
 	for i := uint64(0); i < uint64(length); i++ {
 		jsonBytes, jIsNull := jsonWrapper.GetStrValue(i)
@@ -802,9 +805,10 @@ func jsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			}
 		}
 
-		hasPath := len(parameters) > 1
-		if hasPath {
-			pathWrapper := vector.GenerateFunctionStrParameter(parameters[1])
+		if len(parameters) > 1 {
+			if pathWrapper == nil {
+				pathWrapper = vector.GenerateFunctionStrParameter(parameters[1])
+			}
 			pathStr, pIsNull := pathWrapper.GetStrValue(i)
 			if pIsNull {
 				if err := rs.Append(0, true); err != nil {
@@ -832,37 +836,26 @@ func jsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			}
 		}
 
-		// #30781: the JSON literal null is a scalar of length 1 (MySQL).
-		// SQL-NULL documents were already handled by jIsNull above.
-		if bj.IsNull() {
-			value := int64(1)
-			if legacy {
-				value = 0
-			}
-			if err := rs.Append(value, legacy); err != nil {
+		if legacy && bj.IsNull() {
+			if err := rs.Append(0, true); err != nil {
 				return err
 			}
 			continue
 		}
-
-		switch bj.Type {
-		case bytejson.TpCodeObject, bytejson.TpCodeArray:
-			if err := rs.Append(int64(bj.GetElemCnt()), false); err != nil {
-				return err
-			}
-		case bytejson.TpCodeLiteral:
-			// Non-null literal (e.g., boolean true/false) is a scalar, return 1.
-			// JSON null literal is already handled by bj.IsNull() above.
-			if err := rs.Append(1, false); err != nil {
-				return err
-			}
-		default:
-			if err := rs.Append(1, false); err != nil {
-				return err
-			}
+		if err := rs.Append(jsonValueLength(bj), false); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func jsonValueLength(bj bytejson.ByteJson) int64 {
+	switch bj.Type {
+	case bytejson.TpCodeObject, bytejson.TpCodeArray:
+		return int64(bj.GetElemCnt())
+	default:
+		return 1
+	}
 }
 
 func computeJsonSet(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
@@ -2089,93 +2082,6 @@ func JsonValid(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 		fn = strValid
 	}
 	return opUnaryBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, fn)
-}
-
-// JSON_LENGTH
-func JsonLength(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	if len(ivecs) == 2 {
-		return jsonLengthWithPath(ivecs, result, proc, length)
-	}
-	return jsonLengthRoot(ivecs, result, proc, length)
-}
-
-func jsonLengthRoot(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	jsonFn := func(v []byte) (int64, error) {
-		bj := types.DecodeJson(v)
-		return jsonValueLength(bj), nil
-	}
-	strFn := func(v []byte) (int64, error) {
-		bj, err := types.ParseSliceToByteJson(v)
-		if err != nil {
-			return 0, moerr.NewInvalidArg(proc.Ctx, "json_length", "invalid JSON document")
-		}
-		return jsonValueLength(bj), nil
-	}
-	fn := jsonFn
-	if ivecs[0].GetType().Oid.IsMySQLString() {
-		fn = strFn
-	}
-	return opUnaryBytesToFixedWithErrorCheck[int64](ivecs, result, proc, length, fn)
-}
-
-func jsonLengthWithPath(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	legacy := legacyJSONBinding(proc.Ctx)
-	result.UseOptFunctionParamFrame(2)
-	rs := vector.MustFunctionResult[int64](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, ivecs[0])
-	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, ivecs[1])
-	rsVec := rs.GetResultVector()
-	rss := vector.MustFixedColNoTypeCheck[int64](rsVec)
-	rsNull := rsVec.GetNulls()
-
-	isJson := !ivecs[0].GetType().Oid.IsMySQLString()
-
-	for i := uint64(0); i < uint64(length); i++ {
-		jsonBytes, null1 := p1.GetStrValue(i)
-		pathBytes, null2 := p2.GetStrValue(i)
-		if null1 || null2 {
-			rsNull.Add(i)
-			continue
-		}
-		var bj bytejson.ByteJson
-		var err error
-		if isJson {
-			bj = types.DecodeJson(jsonBytes)
-		} else {
-			bj, err = types.ParseSliceToByteJson(jsonBytes)
-		}
-		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_length", "invalid JSON document")
-		}
-		path, err := types.ParseStringToPath(string(pathBytes))
-		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_length", "invalid path expression")
-		}
-		// A JSON literal null under the path is an existing value of scalar
-		// length 1 (MySQL); only a non-matching path yields SQL NULL.
-		val, exists := bj.QueryWithExists([]*bytejson.Path{&path})
-		if legacy {
-			val = bj.Query([]*bytejson.Path{&path})
-			exists = !val.IsNull()
-		}
-		if !exists {
-			rsNull.Add(i)
-			continue
-		}
-		rss[int(i)] = jsonValueLength(val)
-	}
-	return nil
-}
-
-func jsonValueLength(bj bytejson.ByteJson) int64 {
-	switch bj.Type {
-	case bytejson.TpCodeObject:
-		return int64(bj.GetElemCnt())
-	case bytejson.TpCodeArray:
-		return int64(bj.GetElemCnt())
-	default:
-		return 1
-	}
 }
 
 // JSON_KEYS

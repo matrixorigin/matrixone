@@ -355,8 +355,8 @@ func TestCanceledResetAdmissionDoesNotTouchSession(t *testing.T) {
 }
 
 func TestCanceledResetWaitingForRequestKeepsSession(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+
+	oldSession := newTestSession(t)
 	routine := NewRoutine(context.Background(), oldSession.GetResponser().MysqlRrWr(), &config.FrontendParameters{})
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
@@ -425,8 +425,8 @@ func TestResetAdmissionRejectsConcurrentLifecycleOperation(t *testing.T) {
 }
 
 func TestResetAdmissionRejectsStaleLifecycleAttempt(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+
+	oldSession := newTestSession(t)
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
 	rm.sessionManager = queryservice.NewSessionManager()
@@ -594,7 +594,7 @@ func TestResetAdmissionAllowsOnlyOnePendingRequestWaiter(t *testing.T) {
 
 func TestRoutineCloseCancelsResetRollback(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+	oldSession := newTestSession(t)
 	require.NoError(t, oldSession.SetUserDefinedVar("must_not_leak", "previous-client", ""))
 	oldSession.GetTxnHandler().Close()
 
@@ -667,7 +667,7 @@ func TestMigrateConnectionFromRejectsClosedRoutineBeforeReadingSession(t *testin
 
 func TestRoutineCleanupCancelsRequestBeforeRollback(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.GetTxnHandler().Close()
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
@@ -701,9 +701,8 @@ func TestRoutineCleanupCancelsRequestBeforeRollback(t *testing.T) {
 }
 
 func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetLastAffectedRows(7)
 	ses.SetLastInsertID(13)
 	ses.SetLastFoundRows(11)
@@ -720,8 +719,8 @@ func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
 }
 
 func TestMigrateConnectionFromPreservesMultiStatementOption(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	protocol := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
 	protocol.loginMultiStatements = CLIENT_MULTI_STATEMENTS
@@ -742,9 +741,8 @@ func TestMigrateConnectionFromPreservesMultiStatementOption(t *testing.T) {
 }
 
 func TestMigrateConnectionFromRejectsMissingLastInsertIDCapability(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetLastInsertID(13)
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
@@ -760,8 +758,8 @@ func TestMigrateConnectionFromRejectsMissingLastInsertIDCapability(t *testing.T)
 }
 
 func TestMigrateConnectionFromExportsTemporaryTablesOnlyToCapableProxy(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.AddTempTable("db.with.dot", "tmp.with.dot", "__mo_tmp_source_db_tmp")
 	ses.AddTempIndexTable("db.with.dot", "hidden_idx", "__mo_tmp_source_db_hidden")
 	rt := &Routine{mc: newMigrateController()}
@@ -794,9 +792,8 @@ func TestMigrateConnectionFromExportsTemporaryTablesOnlyToCapableProxy(t *testin
 }
 
 func TestMigrateConnectionFromRejectsOversizedTemporaryTableSnapshot(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	for i := 0; i <= maxMigrateTempTableCount; i++ {
 		alias := fmt.Sprintf("tmp_%d", i)
 		ses.AddTempTable("db", alias, "__mo_tmp_source_"+alias)
@@ -818,8 +815,8 @@ func TestMigrateConnectionFromRejectsOversizedTemporaryTableSnapshot(t *testing.
 }
 
 func TestMigrateConnectionFromRejectsPendingPreparedLongData(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	prepared := &PrepareStmt{
 		Name:                  GetPrepareStmtName(41),
 		rewritePolicyCaptured: true,
@@ -848,8 +845,8 @@ func TestMigrateConnectionFromRejectsPendingPreparedLongData(t *testing.T) {
 }
 
 func TestMigrateConnectionFromRejectsActivePreparedCursors(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	first := &PrepareStmt{
 		Name:                  GetPrepareStmtName(41),
 		Sql:                   "select 1",
@@ -888,8 +885,8 @@ func TestMigrateConnectionFromRejectsActivePreparedCursors(t *testing.T) {
 }
 
 func TestMigrateConnectionFromWaitsForCursorCloseRequest(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	const cursorBytes = 128
 	require.True(t, ses.tryReservePreparedCursorBytes(cursorBytes, cursorBytes))
 	stmt := &PrepareStmt{
@@ -947,8 +944,8 @@ func TestMigrateConnectionFromWaitsForCursorCloseRequest(t *testing.T) {
 }
 
 func TestMigrateConnectionFromRejectsInvalidatedRewritePreparedStmt(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.rewriteEnabled.Store(true)
 	prepared := &PrepareStmt{
 		Name:                    GetPrepareStmtName(41),
@@ -978,8 +975,8 @@ func TestMigrateConnectionFromRejectsInvalidatedRewritePreparedStmt(t *testing.T
 }
 
 func TestMigrateConnectionFromRejectsUnvalidatedRewriteGeneration(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.prepareStmts = map[string]*PrepareStmt{
 		"old": {Name: "old", Sql: "select 1", rewritePolicyCaptured: true},
@@ -1000,9 +997,8 @@ func TestMigrateConnectionFromRejectsUnvalidatedRewriteGeneration(t *testing.T) 
 }
 
 func TestMigrateConnectionFromExportsEvaluatedUserVariables(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1033,9 +1029,8 @@ func TestMigrateConnectionFromExportsEvaluatedUserVariables(t *testing.T) {
 }
 
 func TestMigrateConnectionFromMarksPreparedUserStateUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1061,9 +1056,8 @@ func TestMigrateConnectionFromMarksPreparedUserStateUnreplayable(t *testing.T) {
 }
 
 func TestMigrateConnectionFromFailsClosedWhenTypedSnapshotTooLarge(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1095,9 +1089,8 @@ func TestMigrateConnectionFromFailsClosedWhenTypedSnapshotTooLarge(t *testing.T)
 }
 
 func TestMigrateConnectionFromMarksTypedUserSnapshotTooLargeForLegacyReplay(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1130,9 +1123,8 @@ func TestMigrateConnectionFromMarksTypedUserSnapshotTooLargeForLegacyReplay(t *t
 }
 
 func TestMigrateConnectionFromFailsClosedWhenTypedSystemSnapshotTooLargeAndUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1159,9 +1151,8 @@ func TestMigrateConnectionFromFailsClosedWhenTypedSystemSnapshotTooLargeAndUnrep
 }
 
 func TestMigrateConnectionFromMarksTypedSystemSnapshotTooLargeForLegacyReplay(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1198,9 +1189,8 @@ func TestClearPrivilegeCacheDefersActiveRoleValidation(t *testing.T) {
 		{name: "catalog errors fail closed", catalogErr: fmt.Errorf("role grant catalog unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant:        "test_account",
 				User:          "reader_user",
@@ -1213,8 +1203,7 @@ func TestClearPrivilegeCacheDefersActiveRoleValidation(t *testing.T) {
 			require.NoError(t, ses.SetSessionSysVar(ctx, "enable_privilege_cache", int8(1)))
 			ses.GetPrivilegeCache().setActiveRoleGrant(2, 3, true)
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			roleGrantSQL := getSqlForCheckUserGrantForAuthorization(3, 2)
 			if tc.catalogErr != nil {
 				bh.sql2err[roleGrantSQL] = tc.catalogErr
@@ -1234,7 +1223,7 @@ func TestClearPrivilegeCacheDefersActiveRoleValidation(t *testing.T) {
 
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "set session clear_privilege_cache = on", 1)
 			require.NoError(t, err)
-			err = doSetVar(ses, newTestExecCtx(ctx, ctrl), stmt.(*tree.SetVar), "", false)
+			err = doSetVar(ses, &ExecCtx{reqCtx: ctx}, stmt.(*tree.SetVar), "", false)
 			require.NoError(t, err)
 			require.Empty(t, bh.executedSQLs, "clearing must not read the catalog")
 			_, cached := ses.GetPrivilegeCache().getActiveRoleGrant(2, 3)
@@ -1257,9 +1246,8 @@ func TestClearPrivilegeCacheDefersActiveRoleValidation(t *testing.T) {
 }
 
 func TestEnablePrivilegeCacheInvalidatesDisabledModeRoleGrant(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:        "test_account",
 		User:          "reader_user",
@@ -1275,12 +1263,11 @@ func TestEnablePrivilegeCacheInvalidatesDisabledModeRoleGrant(t *testing.T) {
 
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "set session enable_privilege_cache = on", 1)
 	require.NoError(t, err)
-	require.NoError(t, doSetVar(ses, newTestExecCtx(ctx, ctrl), stmt.(*tree.SetVar), "", false))
+	require.NoError(t, doSetVar(ses, &ExecCtx{reqCtx: ctx}, stmt.(*tree.SetVar), "", false))
 	_, cached := ses.GetPrivilegeCache().getActiveRoleGrant(2, 3)
 	require.False(t, cached)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	roleGrantSQL := getSqlForCheckUserGrantForAuthorization(3, 2)
 	bh.sql2result[roleGrantSQL] = newMrsForCheckUserGrant(nil)
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -1293,15 +1280,14 @@ func TestEnablePrivilegeCacheInvalidatesDisabledModeRoleGrant(t *testing.T) {
 }
 
 func TestCancelledNextTransactionIsolationRemainsReplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 
 	nextSQL := "set transaction isolation level read committed"
 	nextStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, nextSQL, 1)
 	require.NoError(t, err)
-	nextExecCtx := newTestExecCtx(ctx, ctrl)
+	nextExecCtx := &ExecCtx{reqCtx: ctx}
 	nextExecCtx.ses = ses
 	nextExecCtx.singleStatementQuery = true
 	nextExecCtx.sqlOfStmt = nextSQL
@@ -1311,7 +1297,7 @@ func TestCancelledNextTransactionIsolationRemainsReplayable(t *testing.T) {
 	cancelSQL := "set @@session.transaction_isolation = 'REPEATABLE-READ'"
 	cancelStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, cancelSQL, 1)
 	require.NoError(t, err)
-	cancelExecCtx := newTestExecCtx(ctx, ctrl)
+	cancelExecCtx := &ExecCtx{reqCtx: ctx}
 	cancelExecCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(
 		ses, cancelExecCtx, cancelStmt.(*tree.SetVar), cancelSQL, false))
@@ -1325,34 +1311,32 @@ func TestCancelledNextTransactionIsolationRemainsReplayable(t *testing.T) {
 }
 
 func TestPreparedSystemAssignmentIsMarkedUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "set optimizer_hints = prepared_hint", 1)
 	require.NoError(t, err)
 	require.NoError(t, doSetVar(
-		ses, newTestExecCtx(ctx, ctrl), stmt.(*tree.SetVar), "", true))
+		ses, &ExecCtx{reqCtx: ctx}, stmt.(*tree.SetVar), "", true))
 	require.True(t, ses.hasUnreplayableMigrationSystemVars())
 }
 
 func TestCapturedSystemAssignmentAfterPreparedWriteRemainsUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 
 	preparedSQL := "set session sql_mode = 'ANSI_QUOTES'"
 	preparedStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, preparedSQL, 1)
 	require.NoError(t, err)
 	require.NoError(t, doSetVar(
-		ses, newTestExecCtx(ctx, ctrl), preparedStmt.(*tree.SetVar), "", true))
+		ses, &ExecCtx{reqCtx: ctx}, preparedStmt.(*tree.SetVar), "", true))
 	require.True(t, ses.hasUnreplayableMigrationSystemVars())
 
 	rawSQL := "set session sql_mode = @@sql_mode"
 	rawStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, rawSQL, 1)
 	require.NoError(t, err)
-	rawExecCtx := newTestExecCtx(ctx, ctrl)
+	rawExecCtx := &ExecCtx{reqCtx: ctx}
 	rawExecCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(
 		ses, rawExecCtx, rawStmt.(*tree.SetVar), rawSQL, false))
@@ -1362,22 +1346,21 @@ func TestCapturedSystemAssignmentAfterPreparedWriteRemainsUnreplayable(t *testin
 }
 
 func TestCapturedUserAssignmentAfterPreparedWriteRemainsUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 
 	preparedSQL := "set @x = 1"
 	preparedStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, preparedSQL, 1)
 	require.NoError(t, err)
 	require.NoError(t, doSetVar(
-		ses, newTestExecCtx(ctx, ctrl), preparedStmt.(*tree.SetVar), "", true))
+		ses, &ExecCtx{reqCtx: ctx}, preparedStmt.(*tree.SetVar), "", true))
 	require.True(t, ses.hasUnreplayableMigrationUserVars())
 
 	rawSQL := "set @x = @x + 1"
 	rawStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, rawSQL, 1)
 	require.NoError(t, err)
-	rawExecCtx := newTestExecCtx(ctx, ctrl)
+	rawExecCtx := &ExecCtx{reqCtx: ctx}
 	rawExecCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(
 		ses, rawExecCtx, rawStmt.(*tree.SetVar), rawSQL, false))
@@ -1387,12 +1370,10 @@ func TestCapturedUserAssignmentAfterPreparedWriteRemainsUnreplayable(t *testing.
 }
 
 func TestPreparedGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "optimizer_hints")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1407,17 +1388,15 @@ func TestPreparedGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "set global optimizer_hints = prepared_hint", 1)
 	require.NoError(t, err)
 	require.NoError(t, doSetVar(
-		ses, newTestExecCtx(ctx, ctrl), stmt.(*tree.SetVar), "", true))
+		ses, &ExecCtx{reqCtx: ctx}, stmt.(*tree.SetVar), "", true))
 	require.True(t, ses.hasUnreplayableMigrationSystemVars())
 }
 
 func TestMultiStatementGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "runtime_filter_limit_in")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1431,7 +1410,7 @@ func TestMultiStatementGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T)
 	t.Cleanup(func() { ExeSqlInBgSes = previousExeSqlInBgSes })
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "set global runtime_filter_limit_in = 42", 1)
 	require.NoError(t, err)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	// The frontend executes this as part of a multi-statement COM_QUERY, so
 	// the proxy does not retain the raw SET for a legacy migration hop.
 	execCtx.singleStatementQuery = false
@@ -1441,12 +1420,10 @@ func TestMultiStatementGlobalRuntimeAssignmentIsMarkedUnreplayable(t *testing.T)
 }
 
 func TestRawGlobalScopeBothAssignmentIsMarkedUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "autocommit")] =
 		newMrsForSystemVariableNameOfAccount([][]interface{}{})
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -1462,7 +1439,7 @@ func TestRawGlobalScopeBothAssignmentIsMarkedUnreplayable(t *testing.T) {
 	sql := "set global autocommit = 0"
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(
 		ses, execCtx, stmt.(*tree.SetVar), sql, false))
@@ -1470,14 +1447,13 @@ func TestRawGlobalScopeBothAssignmentIsMarkedUnreplayable(t *testing.T) {
 }
 
 func TestRawNextTransactionAssignmentIsReplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	sql := "set @@transaction_isolation = 'READ-COMMITTED'"
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(
 		ses, execCtx, stmt.(*tree.SetVar), sql, false))
@@ -1485,14 +1461,13 @@ func TestRawNextTransactionAssignmentIsReplayable(t *testing.T) {
 }
 
 func TestMultiStatementSetAssignmentIsUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	sql := "set @large = repeat('a', 16777216)"
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	// The frontend executes this statement as part of a multi-statement
 	// COM_QUERY. The proxy does not capture raw replay for that request.
 	require.NoError(t, doSetVar(
@@ -1501,9 +1476,8 @@ func TestMultiStatementSetAssignmentIsUnreplayable(t *testing.T) {
 }
 
 func TestMigrateConnectionFromV20KeepsLegacyUserVariableReplay(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion20)
@@ -1538,7 +1512,7 @@ func (p resetObservingProtocol) Reset(ses *Session) {
 
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+	oldSession := newTestSession(t)
 	timeZone := time.FixedZone("reset-session-test", 8*60*60)
 	oldSession.SetTimeZone(timeZone)
 	require.NoError(t, oldSession.SetUserDefinedVar("must_not_leak", int64(1), "set @must_not_leak = 1"))
@@ -1656,7 +1630,7 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 
 func TestRoutineResetSessionFailureRestoresProtocolState(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+	oldSession := newTestSession(t)
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
 	rm.sessionManager = queryservice.NewSessionManager()
@@ -1704,8 +1678,8 @@ func TestRoutineResetSessionFailureRestoresProtocolState(t *testing.T) {
 }
 
 func TestRoutineHandleSessionCommandRejectsResetPayload(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	session := newTestSession(t, ctrl)
+
+	session := newTestSession(t)
 	parameters := &config.FrontendParameters{}
 	parameters.SetDefaultValues()
 	routine := NewRoutine(context.Background(), session.GetResponser().MysqlRrWr(), parameters)
@@ -1724,8 +1698,8 @@ func TestRoutineHandleSessionCommandRejectsResetPayload(t *testing.T) {
 }
 
 func TestRoutineHandleSessionCommandRejectsInvalidStateAndPayload(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	session := newTestSession(t, ctrl)
+
+	session := newTestSession(t)
 	parameters := &config.FrontendParameters{}
 	parameters.SetDefaultValues()
 	routine := NewRoutine(context.Background(), session.GetResponser().MysqlRrWr(), parameters)
@@ -1761,7 +1735,7 @@ func (p *disconnectRecordingProtocol) Disconnect() error {
 
 func TestRoutineHandleSessionCommandClosesPartialTempTableReset(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+	oldSession := newTestSession(t)
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
 	rm.sessionManager = queryservice.NewSessionManager()
@@ -1837,7 +1811,7 @@ func TestRoutineHandleSessionCommandClosesRollbackFailedReset(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			oldSession := newTestSession(t, ctrl)
+			oldSession := newTestSession(t)
 			rm, err := NewRoutineManager(context.Background(), "")
 			require.NoError(t, err)
 			rm.sessionManager = queryservice.NewSessionManager()
@@ -1923,7 +1897,7 @@ func TestRoutineHandleSessionCommandClosesRollbackFailedReset(t *testing.T) {
 
 func TestRoutineHandleSessionCommandKeepsConnectionWhenDeadlineExpiresBeforeResetMutation(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+	oldSession := newTestSession(t)
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
 	rm.sessionManager = queryservice.NewSessionManager()
@@ -2386,7 +2360,7 @@ func TestMySQLWireResetConnectionPreservesDatabase(t *testing.T) {
 
 func TestRoutineChangeUserAuthenticatesBeforeReplacingSession(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+	oldSession := newTestSession(t)
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)
 	txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), gomock.Any()).
 		Times(2).
@@ -2465,7 +2439,7 @@ func TestRoutineChangeUserAuthenticatesBeforeReplacingSession(t *testing.T) {
 
 func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+	oldSession := newTestSession(t)
 	setProtocolVersionForTest(t, oldSession.GetService(), defines.MORPCLatestVersion)
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)
 	txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), timestamp.Timestamp{PhysicalTime: math.MaxInt64}).
@@ -2686,7 +2660,7 @@ func TestDatabaseSelectionChecksCurrentSubscriptionMembership(t *testing.T) {
 	const subscriber, publisher, alias, publication = "subscriber", "publisher", "alias_db", "publication"
 	ctx := defines.AttachAccountId(t.Context(), subscriberID)
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetTenantInfo(&TenantInfo{Tenant: subscriber, TenantID: subscriberID})
 	pu := getPu(ses.GetService())
@@ -2699,8 +2673,7 @@ func TestDatabaseSelectionChecksCurrentSubscriptionMembership(t *testing.T) {
 	eng.EXPECT().Database(ctx, alias, op).Return(db, nil).Times(2)
 	db.EXPECT().IsSubscription(ctx).Return(true).Times(2)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	defer bh.Close()
 	bh.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_subs' and attname = 'sub_account_name'"] =
 		newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{int64(1)}})
@@ -2768,8 +2741,8 @@ func TestRoutineResetSessionRejectsLifecycleConflict(t *testing.T) {
 }
 
 func TestRoutineManagerClosedRemovesResetReplacement(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	oldSession := newTestSession(t, ctrl)
+
+	oldSession := newTestSession(t)
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
 	rm.sessionManager = queryservice.NewSessionManager()
@@ -2800,7 +2773,7 @@ func TestRoutineManagerClosedRemovesResetReplacement(t *testing.T) {
 		return routine.mc.closed
 	}, time.Second, time.Millisecond)
 
-	newSession := newTestSession(t, ctrl)
+	newSession := newTestSession(t)
 	newSession.uuid = oldSession.uuid
 	newSession.setRoutineManager(rm)
 	newSession.setRoutine(routine)
@@ -3037,8 +3010,8 @@ func Test_ConnectionCount(t *testing.T) {
 }
 
 func TestMigrateConnectionFromRejectsForeignConns(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 
@@ -3069,8 +3042,8 @@ func TestMigrateConnectionFromAllowsPolicyIndependentLegacyPrepare(t *testing.T)
 		"select cast(1 as decimal(6,4)), 0x41",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			st := &PrepareStmt{Name: "historical", Sql: sql, rewritePolicyCaptured: true, legacyRadixBinding: true}
 			require.NoError(t, ses.SetPrepareStmt(t.Context(), st.Name, st))
@@ -3090,8 +3063,8 @@ func TestMigrateConnectionFromAllowsPolicyIndependentLegacyPrepare(t *testing.T)
 }
 
 func TestMigrateConnectionFromRejectsLegacyRadixPreparedStmt(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	current := &PrepareStmt{Name: "current", Sql: "select cast(0x41 as decimal(6,4))", rewritePolicyCaptured: true}
 	legacy := &PrepareStmt{Name: "historical", Sql: current.Sql, rewritePolicyCaptured: true, legacyRadixBinding: true}
@@ -3112,8 +3085,8 @@ func TestMigrateConnectionFromRejectsLegacyRadixPreparedStmt(t *testing.T) {
 }
 
 func TestMigrateConnectionFromAllowsLosslessLegacyRadixPreparedStmt(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	handles := []*PrepareStmt{
 		{Name: "historical_scale_zero", Sql: "select cast(0x41 as decimal(6,0))", rewritePolicyCaptured: true, legacyRadixBinding: true},

@@ -60,7 +60,7 @@ func TestBareEndColumnOwnerParsesFormatsAndBuildsPlan(t *testing.T) {
 		require.True(t, ok, sql)
 		require.Equal(t, "end", end.Name.ColName(), sql)
 
-		p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+		p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 		require.NoError(t, err, sql)
 		ddl := p.GetDdl().GetCreateTable()
 		require.NotNil(t, ddl, sql)

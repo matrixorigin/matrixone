@@ -62,7 +62,7 @@ func makeConsistentIvfMultiTableIndexForTest(indexName, idxAlgoParams string, pa
 }
 
 func TestPrepareIvfIndexContextRejectsUnsupportedInputs(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	distFn := &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}
 	cases := []struct {
 		name   string
@@ -192,7 +192,7 @@ func TestPrepareIvfIndexContextRejectsUnsupportedInputs(t *testing.T) {
 
 // TestPrepareIvfIndexContext_ArgsNotFound tests the case where getArgsFromDistFn returns found=false
 func TestPrepareIvfIndexContext_ArgsNotFound(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		TableDef: &plan.TableDef{
@@ -227,18 +227,8 @@ func TestPrepareIvfIndexContext_ArgsNotFound(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -257,7 +247,7 @@ func TestPrepareIvfIndexContext_ArgsNotFound(t *testing.T) {
 
 // TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads tests the case where ResolveVariable returns error for ivf_threads_search
 func TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -278,20 +268,8 @@ func TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							ColPos: 0,
-						},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -311,7 +289,7 @@ func TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads(t *testing.T) {
 
 // TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit tests the case where ResolveVariable returns error for probe_limit
 func TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -335,20 +313,8 @@ func TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							ColPos: 0,
-						},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -368,7 +334,7 @@ func TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit(t *testing.T) {
 
 // TestPrepareIvfIndexContext_ProbeLimitNotInt64 tests the case where probe_limit is not int64
 func TestPrepareIvfIndexContext_ProbeLimitNotInt64(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -392,20 +358,8 @@ func TestPrepareIvfIndexContext_ProbeLimitNotInt64(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							ColPos: 0,
-						},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -425,7 +379,7 @@ func TestPrepareIvfIndexContext_ProbeLimitNotInt64(t *testing.T) {
 
 // TestPrepareIvfIndexContext_Success tests the successful case
 func TestPrepareIvfIndexContext_Success(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -449,20 +403,8 @@ func TestPrepareIvfIndexContext_Success(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							ColPos: 0,
-						},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -493,7 +435,7 @@ func TestPrepareIvfIndexContext_Success(t *testing.T) {
 }
 
 func TestPrepareIvfIndexContext_ImplicitDescendingOrderDisablesIvfRewrite(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -517,18 +459,8 @@ func TestPrepareIvfIndexContext_ImplicitDescendingOrderDisablesIvfRewrite(t *tes
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{ColPos: 0},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode:      scanNode,
@@ -548,7 +480,7 @@ func TestPrepareIvfIndexContext_ImplicitDescendingOrderDisablesIvfRewrite(t *tes
 }
 
 func TestPrepareIvfIndexContext_ExplicitDescendingOrderFallsBackToOriginalSearch(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, true)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -572,18 +504,8 @@ func TestPrepareIvfIndexContext_ExplicitDescendingOrderFallsBackToOriginalSearch
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{ColPos: 0},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode:      scanNode,
@@ -608,7 +530,7 @@ func TestPrepareIvfIndexContext_ExplicitDescendingOrderFallsBackToOriginalSearch
 // ============================================================================
 
 func TestShouldUseForceMode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	tests := []struct {
 		name        string
@@ -682,13 +604,7 @@ func TestShouldUseForceMode(t *testing.T) {
 				Stats: stats,
 			}
 
-			limitExpr := &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_U64Val{U64Val: tt.limitVal},
-					},
-				},
-			}
+			limitExpr := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: tt.limitVal}})
 
 			vecCtx := &vectorSortContext{
 				scanNode: scanNode,
@@ -702,7 +618,7 @@ func TestShouldUseForceMode(t *testing.T) {
 }
 
 func TestShouldUseForceMode_NilLimit(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	vecCtx := &vectorSortContext{
 		scanNode: &plan.Node{
@@ -716,18 +632,14 @@ func TestShouldUseForceMode_NilLimit(t *testing.T) {
 }
 
 func TestShouldUseForceMode_NonLiteralLimit(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	// Limit is a column reference, not a literal
 	vecCtx := &vectorSortContext{
 		scanNode: &plan.Node{
 			Stats: &plan.Stats{TableCnt: 10},
 		},
-		limit: &plan.Expr{
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{ColPos: 0},
-			},
-		},
+		limit: GetColExpr(plan.Type{}, 0, 0),
 	}
 
 	result := builder.shouldUseForceMode(vecCtx)
@@ -739,7 +651,7 @@ func TestShouldUseForceMode_NonLiteralLimit(t *testing.T) {
 // ============================================================================
 
 func TestResolveVectorSearchMode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	// Create a vecCtx with stats that won't trigger force mode
 	largeTableCtx := func() *vectorSortContext {
@@ -750,13 +662,7 @@ func TestResolveVectorSearchMode(t *testing.T) {
 					Selectivity: 0.5,
 				},
 			},
-			limit: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_U64Val{U64Val: 10},
-					},
-				},
-			},
+			limit: plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 		}
 	}
 
@@ -864,32 +770,20 @@ func TestResolveVectorSearchMode(t *testing.T) {
 }
 
 func TestResolveVectorSearchMode_AutoModeTriggersForce(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	for _, filter := range []bool{false, true} {
 		// A table smaller than LIMIT × 2: without a filter auto runs post, with one the exact search.
 		scan := &plan.Node{Stats: &plan.Stats{TableCnt: 5, Selectivity: 1.0}}
 		if filter {
 			scan.BindingTags = []int32{1}
-			scan.FilterList = []*plan.Expr{{
-				Typ: plan.Type{Id: int32(types.T_bool)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "="},
-					Args: []*plan.Expr{
-						{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 3}}},
-						MakePlan2Int32ConstExprWithType(1),
-					},
-				}},
-			}}
+			scan.FilterList = []*plan.Expr{plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+				{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 3}}},
+				MakePlan2Int32ConstExprWithType(1),
+			})}
 		}
 		vecCtx := &vectorSortContext{
-			scanNode: scan,
-			limit: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_U64Val{U64Val: 10},
-					},
-				},
-			},
+			scanNode:   scan,
+			limit:      plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 			rankOption: &plan.RankOption{Mode: "auto"},
 		}
 
@@ -920,14 +814,14 @@ func TestBuildPkExprFromNode_NilBuilder(t *testing.T) {
 
 // TestBuildPkExprFromNode_NegativeNodeID tests when nodeID is negative
 func TestBuildPkExprFromNode_NegativeNodeID(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	result := builder.buildPkExprFromNode(-1, plan.Type{}, "id")
 	assert.Nil(t, result)
 }
 
 // TestBuildPkExprFromNode_TableScan_Success tests TABLE_SCAN node with valid setup
 func TestBuildPkExprFromNode_TableScan_Success(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,
@@ -958,7 +852,7 @@ func TestBuildPkExprFromNode_TableScan_Success(t *testing.T) {
 }
 
 func TestBuildPkExprFromNode_IndexTableScan_UsesIndexPrimaryColumn(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,
@@ -989,7 +883,7 @@ func TestBuildPkExprFromNode_IndexTableScan_UsesIndexPrimaryColumn(t *testing.T)
 
 // TestBuildPkExprFromNode_TableScan_NilTableDef tests TABLE_SCAN with nil TableDef
 func TestBuildPkExprFromNode_TableScan_NilTableDef(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,
@@ -1003,7 +897,7 @@ func TestBuildPkExprFromNode_TableScan_NilTableDef(t *testing.T) {
 
 // TestBuildPkExprFromNode_TableScan_NoBindingTags tests TABLE_SCAN with no BindingTags
 func TestBuildPkExprFromNode_TableScan_NoBindingTags(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,
@@ -1021,23 +915,14 @@ func TestBuildPkExprFromNode_TableScan_NoBindingTags(t *testing.T) {
 
 // TestBuildPkExprFromNode_Project_Success tests PROJECT node
 func TestBuildPkExprFromNode_Project_Success(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.nameByColRef = make(map[[2]int32]string)
 	builder.nameByColRef[[2]int32{100, 0}] = "id"
 
 	projNode := &plan.Node{
 		NodeType: plan.Node_PROJECT,
 		ProjectList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 100,
-						ColPos: 0,
-						Name:   "id",
-					},
-				},
-			},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 100, 0, "id"),
 		},
 		Children: []int32{},
 	}
@@ -1051,7 +936,7 @@ func TestBuildPkExprFromNode_Project_Success(t *testing.T) {
 
 // TestBuildPkExprFromNode_Project_Recursive tests PROJECT node that recurses to child
 func TestBuildPkExprFromNode_Project_Recursive(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,
@@ -1076,7 +961,7 @@ func TestBuildPkExprFromNode_Project_Recursive(t *testing.T) {
 
 // TestBuildPkExprFromNode_Join_Recursive tests JOIN node
 func TestBuildPkExprFromNode_Join_Recursive(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,
@@ -1099,23 +984,14 @@ func TestBuildPkExprFromNode_Join_Recursive(t *testing.T) {
 }
 
 func TestBuildPkExprFromNode_Project_ExposesPk_Success(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.nameByColRef = make(map[[2]int32]string)
 	builder.nameByColRef[[2]int32{200, 1}] = "id"
 
 	projNode := &plan.Node{
 		NodeType: plan.Node_PROJECT,
 		ProjectList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 200,
-						ColPos: 1,
-						Name:   "id",
-					},
-				},
-			},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 200, 1, "id"),
 		},
 		Children: []int32{0},
 	}
@@ -1134,7 +1010,7 @@ func TestBuildPkExprFromNode_Project_ExposesPk_Success(t *testing.T) {
 // ============================================================================
 
 func TestFindScanNodeByTag_FindsMatchingScan(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	scanNode := &plan.Node{
 		NodeType:    plan.Node_TABLE_SCAN,
@@ -1152,7 +1028,7 @@ func TestFindScanNodeByTag_FindsMatchingScan(t *testing.T) {
 }
 
 func TestFindScanNodeByTag_CycleDoesNotLoop(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	// Create a malformed graph cycle: node0 -> node1 -> node0.
 	node0 := &plan.Node{
@@ -1176,7 +1052,7 @@ func TestFindScanNodeByTag_CycleDoesNotLoop(t *testing.T) {
 
 // TestGetColName_NilCol tests when col is nil
 func TestGetColName_NilCol(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	result := builder.getColName(nil)
 	assert.Equal(t, "", result)
 }
@@ -1191,7 +1067,7 @@ func TestGetColName_NilBuilder(t *testing.T) {
 
 // TestGetColName_NilNameByColRef tests when nameByColRef is nil
 func TestGetColName_NilNameByColRef(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.nameByColRef = nil
 	col := &plan.ColRef{Name: "test_col"}
 	result := builder.getColName(col)
@@ -1200,7 +1076,7 @@ func TestGetColName_NilNameByColRef(t *testing.T) {
 
 // TestGetColName_FoundInMap tests when name is found in map
 func TestGetColName_FoundInMap(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.nameByColRef = make(map[[2]int32]string)
 	builder.nameByColRef[[2]int32{100, 5}] = "mapped_name"
 
@@ -1216,7 +1092,7 @@ func TestGetColName_FoundInMap(t *testing.T) {
 
 // TestGetColName_NotFoundInMap tests when name is not in map
 func TestGetColName_NotFoundInMap(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.nameByColRef = make(map[[2]int32]string)
 
 	col := &plan.ColRef{
@@ -1235,14 +1111,14 @@ func TestGetColName_NotFoundInMap(t *testing.T) {
 
 // TestRebindScanNode_NilNode tests when scanNode is nil
 func TestRebindScanNode_NilNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	// Should not panic
 	builder.rebindScanNode(nil)
 }
 
 // TestRebindScanNode_NoBindingTags tests when BindingTags is empty
 func TestRebindScanNode_NoBindingTags(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	scanNode := &plan.Node{
 		BindingTags: []int32{},
 	}
@@ -1252,7 +1128,7 @@ func TestRebindScanNode_NoBindingTags(t *testing.T) {
 
 // TestRebindScanNode_Success tests successful rebinding
 func TestRebindScanNode_Success(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	oldTag := int32(100)
 	scanNode := &plan.Node{
@@ -1265,24 +1141,10 @@ func TestRebindScanNode_Success(t *testing.T) {
 		},
 		BindingTags: []int32{oldTag},
 		FilterList: []*plan.Expr{
-			{
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: oldTag,
-						ColPos: 0,
-					},
-				},
-			},
+			GetColExpr(plan.Type{}, oldTag, 0),
 		},
 		BlockFilterList: []*plan.Expr{
-			{
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: oldTag,
-						ColPos: 1,
-					},
-				},
-			},
+			GetColExpr(plan.Type{}, oldTag, 1),
 		},
 	}
 
@@ -1312,14 +1174,7 @@ func TestReplaceColRefTag_NilExpr(t *testing.T) {
 
 // TestReplaceColRefTag_ColRef tests replacing tag in ColRef
 func TestReplaceColRefTag_ColRef(t *testing.T) {
-	expr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 100,
-				ColPos: 5,
-			},
-		},
-	}
+	expr := GetColExpr(plan.Type{}, 100, 5)
 
 	replaceColRefTag(expr, 100, 200)
 
@@ -1329,14 +1184,7 @@ func TestReplaceColRefTag_ColRef(t *testing.T) {
 
 // TestReplaceColRefTag_ColRef_NoMatch tests when tag doesn't match
 func TestReplaceColRefTag_ColRef_NoMatch(t *testing.T) {
-	expr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 150,
-				ColPos: 5,
-			},
-		},
-	}
+	expr := GetColExpr(plan.Type{}, 150, 5)
 
 	replaceColRefTag(expr, 100, 200)
 
@@ -1350,20 +1198,8 @@ func TestReplaceColRefTag_Function(t *testing.T) {
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 100,
-							},
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 100,
-							},
-						},
-					},
+					GetColExpr(plan.Type{}, 100, 0),
+					GetColExpr(plan.Type{}, 100, 0),
 				},
 			},
 		},
@@ -1382,13 +1218,7 @@ func TestReplaceColRefTag_List(t *testing.T) {
 		Expr: &plan.Expr_List{
 			List: &plan.ExprList{
 				List: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 100,
-							},
-						},
-					},
+					GetColExpr(plan.Type{}, 100, 0),
 				},
 			},
 		},
@@ -1406,14 +1236,14 @@ func TestReplaceColRefTag_List(t *testing.T) {
 
 // TestCanApplyRegularIndex_NilNode tests when node is nil
 func TestCanApplyRegularIndex_NilNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	result := builder.canApplyRegularIndex(nil)
 	assert.False(t, result)
 }
 
 // TestCanApplyRegularIndex_NilTableDef tests when TableDef is nil
 func TestCanApplyRegularIndex_NilTableDef(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	node := &plan.Node{
 		TableDef: nil,
 	}
@@ -1423,7 +1253,7 @@ func TestCanApplyRegularIndex_NilTableDef(t *testing.T) {
 
 // TestCanApplyRegularIndex_ZeroCols tests when there are no columns
 func TestCanApplyRegularIndex_ZeroCols(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	node := &plan.Node{
 		TableDef: &plan.TableDef{
 			Cols: []*plan.ColDef{},
@@ -1435,7 +1265,7 @@ func TestCanApplyRegularIndex_ZeroCols(t *testing.T) {
 
 // TestCanApplyRegularIndex_NoFilters tests when there are no filters
 func TestCanApplyRegularIndex_NoFilters(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	node := &plan.Node{
 		TableDef: &plan.TableDef{
 			Cols: []*plan.ColDef{
@@ -1451,7 +1281,7 @@ func TestCanApplyRegularIndex_NoFilters(t *testing.T) {
 
 // TestCanApplyRegularIndex_ColRefOutOfRange tests when colPos is out of range
 func TestCanApplyRegularIndex_ColRefOutOfRange(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	node := &plan.Node{
 		TableDef: &plan.TableDef{
 			Cols: []*plan.ColDef{
@@ -1475,7 +1305,7 @@ func TestCanApplyRegularIndex_ColRefOutOfRange(t *testing.T) {
 
 // TestCanApplyRegularIndex_Success tests successful case
 func TestCanApplyRegularIndex_Success(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	node := &plan.Node{
 		TableDef: &plan.TableDef{
 			Cols: []*plan.ColDef{
@@ -1484,13 +1314,7 @@ func TestCanApplyRegularIndex_Success(t *testing.T) {
 			},
 		},
 		FilterList: []*plan.Expr{
-			{
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: 0,
-					},
-				},
-			},
+			GetColExpr(plan.Type{}, 0, 0),
 		},
 	}
 	result := builder.canApplyRegularIndex(node)
@@ -1540,26 +1364,14 @@ func TestColRefsWithin_NilExpr(t *testing.T) {
 
 // TestColRefsWithin_ColRef_Within tests when ColPos is within range
 func TestColRefsWithin_ColRef_Within(t *testing.T) {
-	expr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: 5,
-			},
-		},
-	}
+	expr := GetColExpr(plan.Type{}, 0, 5)
 	result := colRefsWithin(expr, 10)
 	assert.True(t, result)
 }
 
 // TestColRefsWithin_ColRef_OutOfRange tests when ColPos is out of range
 func TestColRefsWithin_ColRef_OutOfRange(t *testing.T) {
-	expr := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: 15,
-			},
-		},
-	}
+	expr := GetColExpr(plan.Type{}, 0, 15)
 	result := colRefsWithin(expr, 10)
 	assert.False(t, result)
 }
@@ -1570,16 +1382,8 @@ func TestColRefsWithin_Function_AllWithin(t *testing.T) {
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 3},
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 7},
-						},
-					},
+					GetColExpr(plan.Type{}, 0, 3),
+					GetColExpr(plan.Type{}, 0, 7),
 				},
 			},
 		},
@@ -1594,16 +1398,8 @@ func TestColRefsWithin_Function_OneOutOfRange(t *testing.T) {
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 3},
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 15},
-						},
-					},
+					GetColExpr(plan.Type{}, 0, 3),
+					GetColExpr(plan.Type{}, 0, 15),
 				},
 			},
 		},
@@ -1618,16 +1414,8 @@ func TestColRefsWithin_List_AllWithin(t *testing.T) {
 		Expr: &plan.Expr_List{
 			List: &plan.ExprList{
 				List: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 2},
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 8},
-						},
-					},
+					GetColExpr(plan.Type{}, 0, 2),
+					GetColExpr(plan.Type{}, 0, 8),
 				},
 			},
 		},
@@ -1642,16 +1430,8 @@ func TestColRefsWithin_List_OneOutOfRange(t *testing.T) {
 		Expr: &plan.Expr_List{
 			List: &plan.ExprList{
 				List: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 2},
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 20},
-						},
-					},
+					GetColExpr(plan.Type{}, 0, 2),
+					GetColExpr(plan.Type{}, 0, 20),
 				},
 			},
 		},
@@ -1662,13 +1442,7 @@ func TestColRefsWithin_List_OneOutOfRange(t *testing.T) {
 
 // TestColRefsWithin_Literal tests with literal (non-ColRef) expr
 func TestColRefsWithin_Literal(t *testing.T) {
-	expr := &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 42},
-			},
-		},
-	}
+	expr := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 42}})
 	result := colRefsWithin(expr, 10)
 	assert.True(t, result)
 }
@@ -1683,20 +1457,12 @@ func TestColRefsWithin_NestedFunction(t *testing.T) {
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
 								Args: []*plan.Expr{
-									{
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{ColPos: 5},
-										},
-									},
+									GetColExpr(plan.Type{}, 0, 5),
 								},
 							},
 						},
 					},
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 3},
-						},
-					},
+					GetColExpr(plan.Type{}, 0, 3),
 				},
 			},
 		},
@@ -1836,25 +1602,11 @@ func TestGetResultColumnsFromPlanMapsPrunedVectorIndexSlotsByName(t *testing.T) 
 	makePlan := func(vectorCols, resultCols []*plan.ColDef, headings []string) *plan.Plan {
 		projectList := make([]*plan.Expr, len(vectorCols))
 		for i, col := range vectorCols {
-			projectList[i] = &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: int32(i),
-					Name:   col.Name,
-				}},
-			}
+			projectList[i] = plan.NewColExpr(col.Typ, 0, int32(i), col.Name)
 		}
 		resultProjectList := make([]*plan.Expr, len(resultCols))
 		for i, col := range resultCols {
-			resultProjectList[i] = &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: int32(i),
-					Name:   col.Name,
-				}},
-			}
+			resultProjectList[i] = plan.NewColExpr(col.Typ, 0, int32(i), col.Name)
 		}
 		return &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
 			StmtType: plan.Query_SELECT,
@@ -1980,13 +1732,9 @@ func TestGetResultColumnsFromPlanMapsPrunedVectorIndexSlotsByName(t *testing.T) 
 	}
 	leftScanProjects := make([]*plan.Expr, len(joinTable.Cols))
 	for i, col := range joinTable.Cols {
-		leftScanProjects[i] = &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 7, ColPos: int32(i), Name: col.Name,
-		}}}
+		leftScanProjects[i] = plan.NewColExpr(col.Typ, 7, int32(i), col.Name)
 	}
-	rightScanProjects := []*plan.Expr{{Typ: joinTable.Cols[0].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-		RelPos: 8, ColPos: 0, Name: "id",
-	}}}}
+	rightScanProjects := []*plan.Expr{plan.NewColExpr(joinTable.Cols[0].Typ, 8, 0, "id")}
 	joinPlan := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
 		StmtType: plan.Query_SELECT,
 		Steps:    []int32{4},

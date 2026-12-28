@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -171,28 +169,20 @@ func TestAggPullupSkipsRightScanColumnsUnderFullTextMatch(t *testing.T) {
 		join := &planpb.Node{
 			NodeId: 3, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER,
 			Children: []int32{1, 2},
-			OnList: []*planpb.Expr{{
-				Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-					Args: []*planpb.Expr{GetColExpr(intType, 20, 0), GetColExpr(intType, 30, 0)},
-				}},
-			}},
+			OnList: []*planpb.Expr{planpb.NewFunctionExpr(
+				planpb.Type{Id: int32(types.T_bool), NotNullable: true},
+				getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
+				[]*planpb.Expr{GetColExpr(intType, 20, 0), GetColExpr(intType, 30, 0)},
+			)},
 			Stats: &planpb.Stats{Outcnt: 1},
 		}
 		projected := GetColExpr(planpb.Type{Id: int32(types.T_text)}, 30, 1)
 		if withMatch {
-			projected = &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "fulltext_match"},
-					Args: []*planpb.Expr{
-						makePlan2StringConstExprWithType("anchor", false),
-						makePlan2Int64ConstExprWithType(0),
-						GetColExpr(planpb.Type{Id: int32(types.T_text)}, 30, 1),
-					},
-				}},
-			}
+			projected = planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "fulltext_match"}, []*planpb.Expr{
+				makePlan2StringConstExprWithType("anchor", false),
+				makePlan2Int64ConstExprWithType(0),
+				GetColExpr(planpb.Type{Id: int32(types.T_text)}, 30, 1),
+			})
 		}
 		proj := &planpb.Node{
 			NodeId: 4, NodeType: planpb.Node_PROJECT, Children: []int32{3},
@@ -280,8 +270,7 @@ func TestFullTextProjectedMatchStopsAtDerivedPagination(t *testing.T) {
 			}
 			cc.tables["ft"], cc.objects["ft"] = def, &planpb.ObjectRef{SchemaName: "test", ObjName: "ft"}
 			cc.tables["base"], cc.objects["base"] = makeFullTextJoinTestTableDef("base", false), &planpb.ObjectRef{SchemaName: "test", ObjName: "base"}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, q.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), q.sql)
 			p, err := BuildPlan(cc, stmt, false, nil)
 			stmt.Free()
 			require.NoError(t, err)

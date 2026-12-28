@@ -444,15 +444,12 @@ func TestDateFormatUsesTemporalLocaleForGenericPatterns(t *testing.T) {
 		return "", nil
 	})
 	datetime := types.DatetimeFromClock(2024, 12, 25, 1, 2, 3, 0)
-	caseTest := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{datetime, types.DatetimeFromClock(2024, 6, 1, 0, 0, 0, 0), types.DatetimeFromClock(2024, 7, 1, 0, 0, 0, 0)}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"%M %W", "%b", "%b"}, nil),
-		},
+	checkFunction(t, proc, DateFormat,
 		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"décembre mercredi", "jun", "jui"}, nil),
-		DateFormat)
-	succeeded, info := caseTest.RunAndFree()
-	require.True(t, succeeded, info)
+		NewFunctionTestInput(types.T_datetime.ToType(),
+			[]types.Datetime{datetime, types.DatetimeFromClock(2024, 6, 1, 0, 0, 0, 0), types.DatetimeFromClock(2024, 7, 1, 0, 0, 0, 0)}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"%M %W", "%b", "%b"}, nil),
+	)
 }
 
 func TestDateFormatReportedLocales(t *testing.T) {
@@ -477,15 +474,11 @@ func TestDateFormatReportedLocales(t *testing.T) {
 	} {
 		t.Run(tc.locale, func(t *testing.T) {
 			locale = tc.locale
-			caseTest := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{date}, nil),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"%W|%M|%a|%b"}, nil),
-				},
+			checkFunction(t, proc, DateFormat,
 				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
-				DateFormat)
-			ok, info := caseTest.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{date}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"%W|%M|%a|%b"}, nil),
+			)
 		})
 	}
 }
@@ -522,77 +515,53 @@ func TestTimestampWindowBoundaryLordHoweFold(t *testing.T) {
 	}
 }
 
-func initAddFaultPointTestCase() []tcTemp {
-	return []tcTemp{
-		{
-			info: "test space",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{":5::"}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"return"}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), true,
-				[]bool{true},
-				[]bool{false}),
-		},
+func initAddFaultPointTestCase() []scalarCase {
+	return []scalarCase{
+		namedCase("test space",
+			wantFunctionError(types.T_bool.ToType()),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{":5::"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"return"}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil),
+		),
 	}
 }
 
 func TestAddFaultPoint(t *testing.T) {
-	testCases := initAddFaultPointTestCase()
-
-	// do the test work.
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, AddFaultPoint)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, AddFaultPoint, initAddFaultPointTestCase())
 }
 
-func initRoundingTestCases(rfs []float64, names [3]string) []tcTemp {
+func initRoundingTestCases(rfs []float64, names [3]string) []scalarCase {
 	fs := []float64{math.SmallestNonzeroFloat64, -1.2, -2.3, math.MinInt64 + 1, math.MinInt64 + 2, -100.2, -1.3, 0.9, 0,
 		1.5, 4.4, 8.5, 16.32, 32.345, 64.09, math.MaxInt64, math.MaxFloat64, 0}
 	bs := make([]bool, len(fs))
-	return []tcTemp{
+	return []scalarCase{
 		{
 			info: names[0],
 			typ:  types.T_uint64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1, 4, 8, 16, 32, math.MaxUint64, 0},
-					[]bool{false, false, false, false, false, false, false}),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 4, 8, 16, 32, math.MaxUint64, 0}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{1, 4, 8, 16, 32, math.MaxUint64, 0},
-				[]bool{false, false, false, false, false, false, false}),
+			expect: NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 4, 8, 16, 32, math.MaxUint64, 0}, nil),
 		},
 		{
 			info: names[1],
 			typ:  types.T_int64,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0},
-					[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false}),
+					[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0},
-				[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false}),
+				[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0}, nil),
 		},
 		{
 			info: names[2],
 			typ:  types.T_float64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					fs,
-					bs),
+				NewFunctionTestInput(types.T_float64.ToType(), fs, bs),
 			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				rfs,
-				bs),
+			expect: NewFunctionTestResult(types.T_float64.ToType(), false, rfs, bs),
 		},
 	}
 }
@@ -602,7 +571,7 @@ func TestCeil(t *testing.T) {
 		0, 2, 5, 9, 17, 33, 65, math.MaxInt64, math.MaxFloat64, 0}, [3]string{"test ceil", "test ceil", "test ceil"})
 
 	// do the test work.
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		var fcTC FunctionTestCase
@@ -657,22 +626,18 @@ func TestCeilDecimal128RequestedScale(t *testing.T) {
 }
 
 func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	decimalType := types.New(types.T_decimal128, 38, 20)
 	value, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
 	require.NoError(t, err)
 
 	t.Run("positive scale above int32", func(t *testing.T) {
-		testCase := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(decimalType, []types.Decimal128{value}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2147483648}, []bool{false}),
-			},
-			NewFunctionTestResult(decimalType, false, []types.Decimal128{value}, []bool{false}),
-			CeilDecimal128)
-		succeeded, info := testCase.RunAndFree()
-		require.True(t, succeeded, info)
+		checkFunction(t, proc, CeilDecimal128,
+			NewFunctionTestResult(decimalType, false, []types.Decimal128{value}, nil),
+			NewFunctionTestInput(decimalType, []types.Decimal128{value}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2147483648}, nil),
+		)
 	})
 
 	for _, tc := range []struct {
@@ -707,7 +672,7 @@ func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
 }
 
 func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	decimalType := types.New(types.T_decimal128, 38, 20)
 	positive, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
@@ -725,29 +690,21 @@ func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
 	for _, value := range values {
 		for _, digits := range []int64{math.MaxInt32, math.MaxInt32 + 1, math.MaxInt32 + 2, 1 << 32} {
 			t.Run(fmt.Sprintf("%s/%d", value.name, digits), func(t *testing.T) {
-				testCase := NewFunctionTestCase(proc,
-					[]FunctionTestInput{
-						NewFunctionTestInput(decimalType, []types.Decimal128{value.value}, []bool{false}),
-						NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, []bool{false}),
-					},
-					NewFunctionTestResult(decimalType, false, []types.Decimal128{value.value}, []bool{false}),
-					FloorDecimal128)
-				succeeded, info := testCase.RunAndFree()
-				require.True(t, succeeded, info)
+				checkFunction(t, proc, FloorDecimal128,
+					NewFunctionTestResult(decimalType, false, []types.Decimal128{value.value}, nil),
+					NewFunctionTestInput(decimalType, []types.Decimal128{value.value}, nil),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, nil),
+				)
 			})
 		}
 	}
 
 	t.Run("null", func(t *testing.T) {
-		testCase := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(decimalType, []types.Decimal128{positive}, []bool{true}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{math.MaxInt32 + 1}, []bool{false}),
-			},
+		checkFunction(t, proc, FloorDecimal128,
 			NewFunctionTestResult(decimalType, false, []types.Decimal128{positive}, []bool{true}),
-			FloorDecimal128)
-		succeeded, info := testCase.RunAndFree()
-		require.True(t, succeeded, info)
+			NewFunctionTestInput(decimalType, []types.Decimal128{positive}, []bool{true}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{math.MaxInt32 + 1}, nil),
+		)
 	})
 
 	for _, tc := range []struct {
@@ -761,15 +718,11 @@ func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want, err := types.ParseDecimal128(tc.want, decimalType.Width, decimalType.Scale)
 			require.NoError(t, err)
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(decimalType, []types.Decimal128{tc.value}, []bool{false}),
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-17}, []bool{false}),
-				},
-				NewFunctionTestResult(decimalType, false, []types.Decimal128{want}, []bool{false}),
-				FloorDecimal128)
-			succeeded, info := testCase.RunAndFree()
-			require.True(t, succeeded, info)
+			checkFunction(t, proc, FloorDecimal128,
+				NewFunctionTestResult(decimalType, false, []types.Decimal128{want}, nil),
+				NewFunctionTestInput(decimalType, []types.Decimal128{tc.value}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-17}, nil),
+			)
 		})
 	}
 
@@ -799,7 +752,7 @@ func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
 }
 
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	decimalType := types.New(types.T_decimal128, 19, 0)
 	values := make([]types.Decimal128, 0, 6)
@@ -826,12 +779,10 @@ func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	}
 	for _, function := range functions {
 		t.Run(function.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(decimalType, values, nulls)},
+			checkFunction(t, proc, function.fn,
 				NewFunctionTestResult(decimalType, false, values, nulls),
-				function.fn)
-			succeeded, info := testCase.RunAndFree()
-			require.True(t, succeeded, info)
+				NewFunctionTestInput(decimalType, values, nulls),
+			)
 		})
 	}
 }
@@ -841,7 +792,7 @@ func TestFloor(t *testing.T) {
 		0, 1, 4, 8, 16, 32, 64, math.MaxInt64, math.MaxFloat64, 0}, [3]string{"test floor uint64", "test floor int64", "test floor floa64"})
 
 	// do the test work.
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		var fcTC FunctionTestCase
@@ -862,7 +813,7 @@ func TestFloor(t *testing.T) {
 }
 
 func TestFloorStrSkipsNullAndMaskedRows(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	for _, tc := range []struct {
@@ -912,9 +863,7 @@ func TestFloorStrSkipsNullAndMaskedRows(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			floorCase := NewFunctionTestCase(proc, []FunctionTestInput{tc.input}, tc.expect, FloorStr)
-			succeeded, info := floorCase.RunAndFree()
-			require.True(t, succeeded, info)
+			checkFunction(t, proc, FloorStr, tc.expect, tc.input)
 		})
 	}
 
@@ -933,7 +882,7 @@ func TestFloorStrSkipsNullAndMaskedRows(t *testing.T) {
 }
 
 func TestFloorStrDecimalPlacesMustBeConstant(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 
 	for _, tc := range []struct {
@@ -968,55 +917,43 @@ func TestFloorStrDecimalPlacesMustBeConstant(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			floorCase := NewFunctionTestCase(proc, tc.inputs, tc.expect, FloorStr)
-			succeeded, info := floorCase.RunAndFree()
-			require.True(t, succeeded, info)
+			checkFunction(t, proc, FloorStr, tc.expect, tc.inputs...)
 		})
 	}
 }
 
-func initRoundTestCase() []tcTemp {
+func initRoundTestCase() []scalarCase {
 	rfs := []float64{0, -1, -2, math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 1,
 		0, 2, 4, 8, 16, 32, 64, math.MaxInt64, math.MaxFloat64, 0}
 	fs := []float64{math.SmallestNonzeroFloat64, -1.2, -2.3, math.MinInt64 + 1, math.MinInt64 + 2, -100.2, -1.3, 0.9, 0,
 		1.5, 4.4, 8.5, 16.32, 32.345, 64.09, math.MaxInt64, math.MaxFloat64, 0}
 	bs := make([]bool, len(fs))
-	return []tcTemp{
+	return []scalarCase{
 		{
 			info: "test round uint64",
 			typ:  types.T_uint64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1, 4, 8, 16, 32, math.MaxUint64, 0},
-					[]bool{false, false, false, false, false, false, false}),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 4, 8, 16, 32, math.MaxUint64, 0}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{1, 4, 8, 16, 32, math.MaxUint64, 0},
-				[]bool{false, false, false, false, false, false, false}),
+			expect: NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 4, 8, 16, 32, math.MaxUint64, 0}, nil),
 		},
 		{
 			info: "test round int64",
 			typ:  types.T_int64,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0},
-					[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false}),
+					[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0},
-				[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false}),
+				[]int64{math.MinInt64 + 1, math.MinInt64 + 2, -100, -1, 0, 1, 4, 8, 16, 32, 64, math.MaxInt64, 0}, nil),
 		},
 		{
 			info: "test round floa64",
 			typ:  types.T_float64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					fs,
-					bs),
+				NewFunctionTestInput(types.T_float64.ToType(), fs, bs),
 			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				rfs,
-				bs),
+			expect: NewFunctionTestResult(types.T_float64.ToType(), false, rfs, bs),
 		},
 	}
 }
@@ -1025,7 +962,7 @@ func TestRound(t *testing.T) {
 	testCases := initRoundTestCase()
 
 	// do the test work.
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		var fcTC FunctionTestCase
@@ -1045,67 +982,48 @@ func TestRound(t *testing.T) {
 	}
 }
 
-func initCoalesceTestCase() []tcTemp {
-	return []tcTemp{
+func initCoalesceTestCase() []scalarCase {
+	return []scalarCase{
 		{
 			info: "test Coalesce int64",
 			typ:  types.T_int64,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 4, 8, 16, 32, 0},
-					[]bool{true, true, true, true, true, true}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 4, 8, 16, 32, 0},
-					[]bool{false, false, false, false, false, false}),
+					[]int64{1, 4, 8, 16, 32, 0}, []bool{true, true, true, true, true, true}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 4, 8, 16, 32, 0}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 4, 8, 16, 32, 0},
-				[]bool{false, false, false, false, false, false}),
+			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 4, 8, 16, 32, 0}, nil),
 		},
 		{
 			info: "test Coalesce varchar",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "", "world"},
-					[]bool{false, true, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "-", "world"},
-					[]bool{true, false, true}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"hello", "", "world"}, []bool{false, true, false}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"hello", "-", "world"}, []bool{true, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"hello", "-", "world"},
-				[]bool{false, false, false}),
+			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"hello", "-", "world"}, nil),
 		},
 		{
 			info: "test Coalesce vecf32",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_array_float32.ToType(),
-					[][]float32{{1, 2, 3}, {}, {4, 5, 6}},
-					[]bool{false, true, false}),
+					[][]float32{{1, 2, 3}, {}, {4, 5, 6}}, []bool{false, true, false}),
 				NewFunctionTestInput(types.T_array_float32.ToType(),
-					[][]float32{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}},
-					[]bool{true, false, true}),
+					[][]float32{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}}, []bool{true, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_array_float32.ToType(), false,
-				[][]float32{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}},
-				[]bool{false, false, false}),
+			expect: NewFunctionTestResult(types.T_array_float32.ToType(), false, [][]float32{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}}, nil),
 		},
 		{
 			info: "test Coalesce vecf64",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_array_float64.ToType(),
-					[][]float64{{1, 2, 3}, {}, {4, 5, 6}},
-					[]bool{false, true, false}),
+					[][]float64{{1, 2, 3}, {}, {4, 5, 6}}, []bool{false, true, false}),
 				NewFunctionTestInput(types.T_array_float64.ToType(),
-					[][]float64{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}},
-					[]bool{true, false, true}),
+					[][]float64{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}}, []bool{true, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_array_float64.ToType(), false,
-				[][]float64{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}},
-				[]bool{false, false, false}),
+			expect: NewFunctionTestResult(types.T_array_float64.ToType(), false, [][]float64{{1, 2, 3}, {0, 0, 0}, {4, 5, 6}}, nil),
 		},
 	}
 }
@@ -1130,7 +1048,7 @@ func TestCoalesce(t *testing.T) {
 	}
 }
 
-func initTimestampAddTestCase(t *testing.T) []tcTemp {
+func initTimestampAddTestCase(t *testing.T) []scalarCase {
 	t.Helper()
 	d1, err := types.ParseDateCast("2024-12-20")
 	require.NoError(t, err)
@@ -1160,13 +1078,13 @@ func initTimestampAddTestCase(t *testing.T) []tcTemp {
 	}
 	// DATE plus a time unit changes the result type dynamically; it is covered
 	// by TestAddIntervalMicrosecond in datetime_test.go.
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
-		result = append(result, tcTemp{
+		result = append(result, scalarCase{
 			info: tc.info,
 			typ:  tc.typ,
 			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"DAY"}, []bool{false}),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"DAY"}, nil),
 				NewFunctionTestInput(types.T_int64.ToType(), []int64{5}, []bool{tc.intervalNull}),
 				NewFunctionTestInput(tc.typ.ToType(), tc.value, []bool{tc.valueNull}),
 			},
@@ -1352,40 +1270,23 @@ func TestTimestampAddDateWithMicrosecond(t *testing.T) {
 // Note: TestTimestampAddDateWithTimeUnits and TestTimestampAddDateWithDateUnits were removed
 // as they are covered by TestTimestampAddComprehensiveFromExpectResult and TestTimestampAddMySQLCompatibility
 
-func initConcatWsTestCase() []tcTemp {
-	return []tcTemp{
+func initConcatWsTestCase() []scalarCase {
+	return []scalarCase{
 		{
 			info: "test ConcatWs",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"---", "---", "---"},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a", "b", "c"},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a", "b", "c"},
-					[]bool{false, false, false}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"---", "---", "---"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "c"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "c"}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"a---a", "b---b", "c---c"},
-				[]bool{false, false, false}),
+			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a---a", "b---b", "c---c"}, nil),
 		},
 	}
 }
 
 func TestConcatWs(t *testing.T) {
-	testCases := initConcatWsTestCase()
-
-	// do the test work.
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, ConcatWs)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, ConcatWs, initConcatWsTestCase())
 }
 
 // TestTimestampAddComprehensiveFromExpectResult tests all cases from expect result files
@@ -2280,63 +2181,39 @@ func TestTimestampAddMySQLCompatibility(t *testing.T) {
 	})
 }
 
-func initDateArithmeticTestCase(resultDate, stringCaseInfo string) []tcTemp {
+func initDateArithmeticTestCase(resultDate, stringCaseInfo string) []scalarCase {
 	d1, _ := types.ParseDatetime("2022-01-01", 6)
 	r1, _ := types.ParseDatetime(resultDate, 6)
-	return []tcTemp{
+	return []scalarCase{
 		{
 			info: "test DateAdd",
 			typ:  types.T_date,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{d1.ToDate()},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{int64(types.Day)},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_date.ToType(), []types.Date{d1.ToDate()}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(types.Day)}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_date.ToType(), false,
-				[]types.Date{r1.ToDate()},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{r1.ToDate()}, nil),
 		},
 		{
 			info: "test DatetimeAdd",
 			typ:  types.T_datetime,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_datetime.ToType(),
-					[]types.Datetime{d1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{int64(types.Day)},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{d1}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(types.Day)}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{r1},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{r1}, nil),
 		},
 		{
 			info: stringCaseInfo,
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"2022-01-01"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{int64(types.Day)},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"2022-01-01"}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(types.Day)}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{resultDate},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{resultDate}, nil),
 		},
 	}
 }
@@ -2702,7 +2579,7 @@ func TestDateAddOverflowNegativeQuarter(t *testing.T) {
 	}
 }
 
-func initConvertTzTestCase() []tcTemp {
+func initConvertTzTestCase() []scalarCase {
 	d1, _ := types.ParseDatetime("2023-01-01 00:00:00", 6)
 	r1 := "2022-12-31 13:07:00"
 	d2, _ := types.ParseDatetime("2022-01-01 00:00:00", 6)
@@ -2732,15 +2609,15 @@ func initConvertTzTestCase() []tcTemp {
 		{"test ConvertTz err5", d1, "+00:00", "+18:00", "", true},
 		{"test ConvertTz when tz is empty", d3, "", "", "", true},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
-		result = append(result, tcTemp{
+		result = append(result, scalarCase{
 			info: tc.info,
 			typ:  types.T_datetime,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{tc.value}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.from}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.to}, []bool{false}),
+				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{tc.value}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.from}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.to}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.wantNull}),
 		})
@@ -2749,16 +2626,7 @@ func initConvertTzTestCase() []tcTemp {
 }
 
 func TestConvertTz(t *testing.T) {
-	testCases := initConvertTzTestCase()
-
-	// do the test work.
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, ConvertTz)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, ConvertTz, initConvertTzTestCase())
 }
 
 func TestConvertTzConstantTimezones(t *testing.T) {
@@ -2892,9 +2760,7 @@ func TestConvSemantics(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Conv)
-			s, info := fcTC.RunAndFree()
-			require.True(t, s, info)
+			checkFunction(t, proc, Conv, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -2917,17 +2783,12 @@ func TestConvStringUsesNumericPrefix(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, []bool{false}),
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.base}, []bool{false}),
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{false}),
-				Conv,
+			checkFunction(t, proc, Conv,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.base}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
 			)
-			s, info := fcTC.RunAndFree()
-			require.True(t, s, info)
 		})
 	}
 }
@@ -2941,19 +2802,17 @@ func TestConvTypeCheckAcceptsNullBase(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = GetFunctionByName(context.Background(), "conv", []types.Type{
+	mustResolveFunction(t, context.Background(), "conv", []types.Type{
 		types.T_varchar.ToType(),
 		types.T_int64.ToType(),
 		types.T_any.ToType(),
 	})
-	require.NoError(t, err)
 
-	parameter, err := GetFunctionByName(ctx, "conv", []types.Type{
+	parameter := mustResolveFunction(t, ctx, "conv", []types.Type{
 		types.T_any.ToType(),
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(13), parameter.overloadId)
 	require.False(t, parameter.needCast)
 }
@@ -2974,15 +2833,12 @@ func TestConvTypedNumericDispatch(t *testing.T) {
 	decimalType := types.New(types.T_decimal64, 4, 1)
 
 	testCase := func(input FunctionTestInput, wanted []string, nulls []bool) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				input,
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false, wanted, nulls), Conv)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, Conv,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, wanted, nulls),
+			input,
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
+		)
 	}
 
 	t.Run("bool", func(t *testing.T) {
@@ -3007,15 +2863,12 @@ func TestConvTypedNumericDispatch(t *testing.T) {
 	})
 	t.Run("temporal prefix honors from base", func(t *testing.T) {
 		testTemporalCase := func(input FunctionTestInput, wanted string) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					input,
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{wanted}, []bool{false}), Conv)
-			succeed, info := fc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, Conv,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{wanted}, nil),
+				input,
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+			)
 		}
 
 		testTemporalCase(NewFunctionTestInput(types.T_date.ToType(), []types.Date{date}, []bool{false}), "8228")
@@ -3056,15 +2909,12 @@ func TestConvTypedNumericDispatch(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				fc := NewFunctionTestCase(proc,
-					[]FunctionTestInput{
-						tc.input,
-						NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.from}, []bool{false}),
-						NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.to}, []bool{false}),
-					},
-					NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{false}), Conv)
-				succeed, info := fc.RunAndFree()
-				require.True(t, succeed, info)
+				checkFunction(t, proc, Conv,
+					NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
+					tc.input,
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.from}, nil),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.to}, nil),
+				)
 			})
 		}
 	})
@@ -3096,35 +2946,26 @@ func TestConvNegativeFromBaseUsesSignedSourceDomain(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					tc.input,
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, []bool{false}),
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{false}),
-				Conv)
-			succeed, info := fc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, Conv,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
+				tc.input,
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
+			)
 		})
 	}
 }
 
 func TestConvFloatUsesMySQLNumericPrefix(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{1e20, -1e20, math.Ldexp(1, 63), 999999, 1e6, 1e15, 1.2345678901234567e-5, 1e-5, 1e-16},
-				[]bool{false, false, false, false, false, false, false, false, false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10, 10, -10, 10, 10, 10, 10, 10, 10}, []bool{false, false, false, false, false, false, false, false, false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16, 16, 16, 16, 16, 16, 16, 16, 16}, []bool{false, false, false, false, false, false, false, false, false}),
-		},
+	checkFunction(t, proc, Conv,
 		NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"1", "FFFFFFFFFFFFFFFF", "9", "F423F", "F4240", "1", "1", "0", "1"},
-			[]bool{false, false, false, false, false, false, false, false, false}), Conv)
-	succeed, info := fc.RunAndFree()
-	require.True(t, succeed, info)
+			[]string{"1", "FFFFFFFFFFFFFFFF", "9", "F423F", "F4240", "1", "1", "0", "1"}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(),
+			[]float64{1e20, -1e20, math.Ldexp(1, 63), 999999, 1e6, 1e15, 1.2345678901234567e-5, 1e-5, 1e-16}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10, 10, -10, 10, 10, 10, 10, 10, 10}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16, 16, 16, 16, 16, 16, 16, 16, 16}, nil),
+	)
 }
 
 func TestAppendMySQLNumericFloatBoundary(t *testing.T) {
@@ -3157,41 +2998,32 @@ func TestAppendMySQLNumericFloatBoundary(t *testing.T) {
 
 func TestConvFloatScientificPrefixRespectsSourceBase(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{1e20}, []bool{false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"7712"}, []bool{false}), Conv)
-	succeed, info := fc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, Conv,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"7712"}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1e20}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+	)
 }
 
 func TestConvFloatNegativeWidthBoundaryPreservesPrefix(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{-1.2345678901234567e-4}, []bool{false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"-1"}, []bool{false}), Conv)
-	succeed, info := fc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, Conv,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"-1"}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{-1.2345678901234567e-4}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, nil),
+	)
 }
 
 func TestConvFloatScientificWidthRoundsExponentCarry(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{-9.999999999999999e-100}, []bool{false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"-1"}, []bool{false}), Conv)
-	succeed, info := fc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, Conv,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"-1"}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{-9.999999999999999e-100}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, nil),
+	)
 }
 
 func TestConvCoversRemainingTypedDomains(t *testing.T) {
@@ -3219,52 +3051,40 @@ func TestConvCoversRemainingTypedDomains(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					tc.input,
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_varchar.ToType(), false, tc.wanted, []bool{false}), Conv)
-			succeed, info := fc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, Conv,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, tc.wanted, nil),
+				tc.input,
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
+			)
 		})
 	}
 
 	t.Run("bit value is not reparsed from decimal text", func(t *testing.T) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{15}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"15"}, []bool{false}), Conv)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, Conv,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"15"}, nil),
+			NewFunctionTestInput(types.T_bit.ToType(), []uint64{15}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+		)
 	})
 
 	t.Run("bit keeps the full unsigned pattern with a negative source base", func(t *testing.T) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{math.MaxUint64}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"FFFFFFFFFFFFFFFF"}, []bool{false}), Conv)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, Conv,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"FFFFFFFFFFFFFFFF"}, nil),
+			NewFunctionTestInput(types.T_bit.ToType(), []uint64{math.MaxUint64}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-10}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
+		)
 	})
 
 	t.Run("unsupported fixed width type is rejected", func(t *testing.T) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_uuid.ToType(), []types.Uuid{{}}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, []bool{true}), Conv)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, Conv,
+			wantFunctionError(types.T_varchar.ToType()),
+			NewFunctionTestInput(types.T_uuid.ToType(), []types.Uuid{{}}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{10}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{16}, nil),
+		)
 	})
 
 	t.Run("untyped marker vector returns NULL", func(t *testing.T) {
@@ -3404,7 +3224,7 @@ var dateFormatScenarios = []dateFormatScenario{
 }
 
 // UTs need each literal pair once; benchmarks retain their original row batch.
-func newDateFormatTestCase(tb testing.TB, scenario dateFormatScenario, rowCount int) tcTemp {
+func newDateFormatTestCase(tb testing.TB, scenario dateFormatScenario, rowCount int) scalarCase {
 	tb.Helper()
 	dates := make([]types.Datetime, len(scenario.pairs))
 	for i, pair := range scenario.pairs {
@@ -3421,12 +3241,12 @@ func newDateFormatTestCase(tb testing.TB, scenario dateFormatScenario, rowCount 
 		values[row] = dates[pair]
 		results[row] = scenario.pairs[pair].expected
 	}
-	return tcTemp{
+	return scalarCase{
 		info: scenario.name,
 		typ:  types.T_datetime,
 		inputs: []FunctionTestInput{
 			NewFunctionTestInput(types.T_datetime.ToType(), values, nulls),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{scenario.format}, []bool{false}),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{scenario.format}, nil),
 		},
 		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, results, resultNulls),
 	}
@@ -3635,80 +3455,48 @@ func TestDateSub(t *testing.T) {
 	}
 }
 
-func initFieldTestCase() []tcTemp {
-	return []tcTemp{
+func initFieldTestCase() []scalarCase {
+	return []scalarCase{
 		{
 			info: "test Field",
 			typ:  types.T_uint64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{0},
-					[]bool{true}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0}, []bool{true}),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1}, nil),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0}, nil),
 		},
 		{
 			info: "test Field",
 			typ:  types.T_uint64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{2},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1}, nil),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2}, nil),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{2},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2}, nil),
 		},
 		{
 			info: "test Field",
 			typ:  types.T_uint64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{2},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{3},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1}, nil),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2}, nil),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{3}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0}, nil),
 		},
 
 		{
 			info: "test Field",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello"},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"hello"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"hello"}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{2},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2}, nil),
 		},
 	}
 }
@@ -3749,11 +3537,10 @@ func TestFieldDecimalExact(t *testing.T) {
 				NewFunctionTestInput(tc.typ, tc.first, []bool{false}),
 				NewFunctionTestInput(tc.typ, tc.second, []bool{false}),
 			}
-			fc := NewFunctionTestCase(proc, inputs,
-				NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{tc.want}, []bool{false}),
-				FieldDecimal128)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, FieldDecimal128,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{tc.want}, nil),
+				inputs...,
+			)
 		})
 	}
 }
@@ -3778,7 +3565,7 @@ func TestField(t *testing.T) {
 	}
 }
 
-func initFormat2Or3TestCase() []tcTemp {
+func initFormat2Or3TestCase() []scalarCase {
 	cases := []struct{ value, precision, locale, want string }{
 		{"12332.123456", "4", "", "12,332.1235"},
 		{"12332.1", "4", "", "12,332.1000"},
@@ -3789,7 +3576,7 @@ func initFormat2Or3TestCase() []tcTemp {
 		{"12332.2", "0", "ar_SA", "12332"},
 		{"-.12334.2", "2", "ar_SA", "-0.12"},
 	}
-	tests := make([]tcTemp, 0, len(cases)+2)
+	tests := make([]scalarCase, 0, len(cases)+2)
 	for _, c := range cases {
 		inputs := []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{c.value}, []bool{false}),
@@ -3800,42 +3587,30 @@ func initFormat2Or3TestCase() []tcTemp {
 			inputs = append(inputs, NewFunctionTestInput(types.T_varchar.ToType(), []string{c.locale}, []bool{false}))
 			arity = "3"
 		}
-		tests = append(tests, tcTemp{info: arity, typ: types.T_varchar, inputs: inputs,
+		tests = append(tests, scalarCase{info: arity, typ: types.T_varchar, inputs: inputs,
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{c.want}, []bool{false})})
 	}
-	return append(tests, []tcTemp{
+	return append(tests, []scalarCase{
 		{
 			info: "2",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"-", "1.25", "1234.56"},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"2", "", "2"},
-					[]bool{false, false, false}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"-", "1.25", "1234.56"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"2", "", "2"}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"0.00", "1", "1,234.56"},
-				[]bool{false, false, false}),
+			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"0.00", "1", "1,234.56"}, nil),
 		},
 		{
 			info: "3",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"123456789.12", "-123456789.12", "123456789.12", "1234.56"},
-					[]bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"2", "2", "2", "2"},
-					[]bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"en_IN", "ta_IN", "te_IN", "de_de"},
-					[]bool{false, false, false, false}),
+					[]string{"123456789.12", "-123456789.12", "123456789.12", "1234.56"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"2", "2", "2", "2"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"en_IN", "ta_IN", "te_IN", "de_de"}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"12,34,56,789.12", "-12,34,56,789.12", "12,34,56,789.12", "1.234,56"},
-				[]bool{false, false, false, false}),
+				[]string{"12,34,56,789.12", "-12,34,56,789.12", "12,34,56,789.12", "1.234,56"}, nil),
 		},
 	}...)
 }
@@ -3943,17 +3718,11 @@ func TestFormatNumericDomainsKeepTheirRoundingContracts(t *testing.T) {
 		{name: "null", typ: types.T_int64.ToType(), values: []int64{0}, want: []string{""}, nulls: []bool{true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caseTest := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(tc.typ, tc.values, tc.nulls),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"0"}, []bool{false}),
-				},
+			checkFunction(t, proc, FormatWith2Args,
 				NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, tc.nulls),
-				FormatWith2Args,
+				NewFunctionTestInput(tc.typ, tc.values, tc.nulls),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"0"}, nil),
 			)
-			ok, detail := caseTest.RunAndFree()
-			require.True(t, ok, detail)
 		})
 	}
 }
@@ -4006,85 +3775,64 @@ func TestFormatLegacyAndCanonicalSourceDomains(t *testing.T) {
 	}
 }
 
-func initFromUnixTimeTestCase(t *testing.T) []tcTemp {
+func initFromUnixTimeTestCase(t *testing.T) []scalarCase {
 	d1, _ := types.ParseDatetime("1970-01-01 00:00:00", 6)
 	d2, _ := types.ParseDatetime("2016-01-01 00:00:00", 6)
 	d3, _ := types.ParseDatetime("2016-01-01 00:00:00.999999", 6)
-	return []tcTemp{
+	return []scalarCase{
 		{
 			info: "test from unix time int64",
 			typ:  types.T_int64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{d1},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{d1}, nil),
 		},
 		{
 			info: "test from unix time uint64",
 			typ:  types.T_uint64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1451606400},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1451606400}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{d2},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{d2}, nil),
 		},
 		{
 			info: "test from unix time float64",
 			typ:  types.T_float64,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1451606400.999999},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{1451606400.999999}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false,
-				[]types.Datetime{d3},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false, []types.Datetime{d3}, nil),
 		},
 		{
 			info: "test from unix time decimal256",
 			typ:  types.T_decimal256,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.New(types.T_decimal256, 65, 6),
-					[]types.Decimal256{mustDecimal256ForUnixTime(t, "1451606400.999999", 6)},
-					[]bool{false}),
+					[]types.Decimal256{mustDecimal256ForUnixTime(t, "1451606400.999999", 6)}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false,
-				[]types.Datetime{d3},
-				[]bool{false}),
+			expect: NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false, []types.Datetime{d3}, nil),
 		},
 		{
 			info: "test from unix time decimal256 large precise",
 			typ:  types.T_decimal256,
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.New(types.T_decimal256, 65, 6),
-					[]types.Decimal256{mustDecimal256ForUnixTime(t, "32536771198.999999", 6)},
-					[]bool{false}),
+					[]types.Decimal256{mustDecimal256ForUnixTime(t, "32536771198.999999", 6)}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_datetime.ToTypeWithScale(6), false,
-				[]types.Datetime{mustDatetimeForUnixTime(t, "3001-01-18 23:59:58.999999")},
-				[]bool{false}),
+				[]types.Datetime{mustDatetimeForUnixTime(t, "3001-01-18 23:59:58.999999")}, nil),
 		},
 		{
 			info: "test from unix time float64",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{"%b %M %m %c %D %d %e %j %k %h %i %p %r %T %s %f %v %x %Y %y"},
-					[]bool{false}),
+					[]string{"%b %M %m %c %D %d %e %j %k %h %i %p %r %T %s %f %v %x %Y %y"}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"Jan January 01 1 1st 01 1 001 0 12 00 AM 12:00:00 AM 00:00:00 00 000000 01 1970 1970 70"},
-				[]bool{false}),
+				[]string{"Jan January 01 1 1st 01 1 001 0 12 00 AM 12:00:00 AM 00:00:00 00 000000 01 1970 1970 70"}, nil),
 		},
 	}
 }
@@ -4321,8 +4069,7 @@ func TestFromUnixTimeReturnType(t *testing.T) {
 		{name: "decimal scale 9", input: types.New(types.T_decimal256, 65, 9), scale: 6},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "from_unixtime", []types.Type{test.input})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "from_unixtime", []types.Type{test.input})
 			got := resolved.GetReturnType()
 			require.Equal(t, types.T_datetime, got.Oid)
 			require.Equal(t, test.scale, got.Scale)
@@ -4330,8 +4077,7 @@ func TestFromUnixTimeReturnType(t *testing.T) {
 			if test.input.Oid.IsDecimal() {
 				_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 				require.Equal(t, int32(3), overload)
-				formatted, err := GetFunctionByName(context.Background(), "from_unixtime", []types.Type{test.input, types.T_varchar.ToType()})
-				require.NoError(t, err)
+				formatted := mustResolveFunction(t, context.Background(), "from_unixtime", []types.Type{test.input, types.T_varchar.ToType()})
 				_, overload = DecodeOverloadID(formatted.GetEncodedOverloadID())
 				require.Equal(t, int32(7), overload)
 			}
@@ -4340,7 +4086,7 @@ func TestFromUnixTimeReturnType(t *testing.T) {
 
 }
 
-func initStrCmpTestCase() []tcTemp {
+func initStrCmpTestCase() []scalarCase {
 	cases := []struct {
 		info                  string
 		leftType, rightType   types.T
@@ -4371,9 +4117,9 @@ func initStrCmpTestCase() []tcTemp {
 			leftNulls: []bool{false, false, false}, rightNulls: []bool{false, false, false},
 			want: []int8{0, 1, 1}, outputNulls: []bool{false, false, false}},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
-		result = append(result, tcTemp{info: c.info, typ: c.leftType,
+		result = append(result, scalarCase{info: c.info, typ: c.leftType,
 			inputs: []FunctionTestInput{NewFunctionTestInput(c.leftType.ToType(), c.left, c.leftNulls), NewFunctionTestInput(c.rightType.ToType(), c.right, c.rightNulls)},
 			expect: NewFunctionTestResult(types.T_int8.ToType(), false, c.want, c.outputNulls)})
 	}
@@ -4396,21 +4142,14 @@ func TestStrCmp(t *testing.T) {
 
 func TestStrCmpInt32ResultWrapper(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "a"}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a", "b"}, nil),
-		},
-		NewFunctionTestResult(types.T_int32.ToType(), false,
-			[]int32{0, 1, -1}, []bool{false, false, false}),
-		StrCmp,
+	checkFunction(t, proc, StrCmp,
+		NewFunctionTestResult(types.T_int32.ToType(), false, []int32{0, 1, -1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "a"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a", "b"}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
-func initSubStrTestCase() []tcTemp {
+func initSubStrTestCase() []scalarCase {
 	cases := []struct {
 		info             string
 		typ              types.T
@@ -4429,7 +4168,7 @@ func initSubStrTestCase() []tcTemp {
 		{"3", types.T_varchar, "abcdefghijklmn", "abcdefghij", -14, 10},
 		{"3", types.T_varchar, "abcdefghijklmn", "cd", -12, 2},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
 		inputs := []FunctionTestInput{
 			NewFunctionTestInput(tc.typ.ToType(), []string{tc.value}, []bool{false}),
@@ -4438,7 +4177,7 @@ func initSubStrTestCase() []tcTemp {
 		if tc.info == "3" {
 			inputs = append(inputs, NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.length}, []bool{false}))
 		}
-		result = append(result, tcTemp{
+		result = append(result, scalarCase{
 			info:   tc.info,
 			typ:    tc.typ,
 			inputs: inputs,
@@ -4468,7 +4207,7 @@ func TestSubStr(t *testing.T) {
 	}
 }
 
-func initSubStrIndexTestCase() []tcTemp {
+func initSubStrIndexTestCase() []scalarCase {
 	cases := []struct {
 		value, delimiter string
 		count            int64
@@ -4486,33 +4225,24 @@ func initSubStrIndexTestCase() []tcTemp {
 		{"aaa.bbb.ccc.ddd.eee", ".", -9223372036854775808, "aaa.bbb.ccc.ddd.eee"},
 		{"aaa.bbb.ccc.ddd.eee", ".", int64(922337203685477580), "aaa.bbb.ccc.ddd.eee"},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
-		result = append(result, tcTemp{
+		result = append(result, scalarCase{
 			info: "3",
 			typ:  types.T_varchar,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.delimiter}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.count}, []bool{false}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.delimiter}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.count}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{false}),
+			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
 		})
 	}
 	return result
 }
 
 func TestSubStrIndex(t *testing.T) {
-	testCases := initSubStrIndexTestCase()
-
-	// do the test work.
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, SubStrIndex[int64])
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, SubStrIndex[int64], initSubStrIndexTestCase())
 }
 
 func TestSubStrIndexOverlappingDelimiters(t *testing.T) {
@@ -4535,7 +4265,7 @@ func TestSubStrIndexOverlappingDelimiters(t *testing.T) {
 	}
 }
 
-func initTimeDiffInTimeTestCase() []tcTemp {
+func initTimeDiffInTimeTestCase() []scalarCase {
 	//Test Set 1
 	t11, _ := types.ParseTime("22:22:22", 6)
 	t12, _ := types.ParseTime("11:11:11", 6)
@@ -4580,30 +4310,20 @@ func initTimeDiffInTimeTestCase() []tcTemp {
 	r10, _ := types.ParseTime("00:00:00", 6)
 
 	bb := make([]bool, 10)
-	return []tcTemp{
-		{
-			info: "test timediff time 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_time.ToType(), []types.Time{t11, t21, t31, t41, t51, t61, t71, t81, t91, t101}, bb),
-				NewFunctionTestInput(types.T_time.ToType(), []types.Time{t12, t22, t32, t42, t52, t62, t72, t82, t92, t102}, bb),
-			},
-			expect: NewFunctionTestResult(types.T_time.ToType(), false, []types.Time{r1, r2, r3, r4, r5, r6, r7, r8, r9, r10}, bb),
-		},
+	return []scalarCase{
+		namedCase("test timediff time 1",
+			NewFunctionTestResult(types.T_time.ToType(), false, []types.Time{r1, r2, r3, r4, r5, r6, r7, r8, r9, r10}, bb),
+			NewFunctionTestInput(types.T_time.ToType(), []types.Time{t11, t21, t31, t41, t51, t61, t71, t81, t91, t101}, bb),
+			NewFunctionTestInput(types.T_time.ToType(), []types.Time{t12, t22, t32, t42, t52, t62, t72, t82, t92, t102}, bb),
+		),
 	}
 }
 
 func TestTimeDiffInTime(t *testing.T) {
-	testCases := initTimeDiffInTimeTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, TimeDiff[types.Time])
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, TimeDiff[types.Time], initTimeDiffInTimeTestCase())
 }
 
-func initTimeDiffInDatetimeTestCase() []tcTemp {
+func initTimeDiffInDatetimeTestCase() []scalarCase {
 	// Test case 1
 	t11, _ := types.ParseDatetime("2012-12-12 22:22:22", 6)
 	t12, _ := types.ParseDatetime("2012-12-12 11:11:11", 6)
@@ -4649,30 +4369,23 @@ func initTimeDiffInDatetimeTestCase() []tcTemp {
 	t92, _ := types.ParseDatetime("2012-12-10 11:11:11", 6)
 	r9, _ := types.ParseTime("00:00:00", 0)
 
-	return []tcTemp{
-		{
-			info: "test Datetimediff Datetime 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{t11, t21, t31, t41, t51, t61, t71, t81, t91}, []bool{}),
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{t12, t22, t32, t42, t52, t62, t72, t82, t92}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_time.ToType(), false, []types.Time{r1, r2, r3, r4, r5, r6, r7, r8, r9}, []bool{false, false, true, true, true, true, false, false, false}),
-		},
+	return []scalarCase{
+		namedCase("test Datetimediff Datetime 1",
+			NewFunctionTestResult(types.T_time.ToType(), false,
+				[]types.Time{r1, r2, r3, r4, r5, r6, r7, r8, r9}, []bool{false, false, true, true, true, true, false, false, false}),
+			NewFunctionTestInput(types.T_datetime.ToType(),
+				[]types.Datetime{t11, t21, t31, t41, t51, t61, t71, t81, t91}, []bool{}),
+			NewFunctionTestInput(types.T_datetime.ToType(),
+				[]types.Datetime{t12, t22, t32, t42, t52, t62, t72, t82, t92}, []bool{}),
+		),
 	}
 }
 
 func TestTimeDiffInDateTime(t *testing.T) {
-	testCases := initTimeDiffInDatetimeTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, TimeDiff[types.Datetime])
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, TimeDiff[types.Datetime], initTimeDiffInDatetimeTestCase())
 }
 
-func initTimeDiffStringTestCase() []tcTemp {
+func initTimeDiffStringTestCase() []scalarCase {
 	// Test cases for TimeDiffString with string inputs (including colon format)
 	// expr1, expr2, expected result
 	testCases := []struct {
@@ -4736,32 +4449,22 @@ func initTimeDiffStringTestCase() []tcTemp {
 		nulls[i] = false
 	}
 
-	return []tcTemp{
-		{
-			info: "test timediff string inputs with colon format",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), inputs1, nulls),
-				NewFunctionTestInput(types.T_varchar.ToType(), inputs2, nulls),
-			},
-			expect: NewFunctionTestResult(types.T_time.ToType(), false, expected, nulls),
-		},
+	return []scalarCase{
+		namedCase("test timediff string inputs with colon format",
+			NewFunctionTestResult(types.T_time.ToType(), false, expected, nulls),
+			NewFunctionTestInput(types.T_varchar.ToType(), inputs1, nulls),
+			NewFunctionTestInput(types.T_varchar.ToType(), inputs2, nulls),
+		),
 	}
 }
 
 func TestTimeDiffString(t *testing.T) {
-	testCases := initTimeDiffStringTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, TimeDiffString)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, TimeDiffString, initTimeDiffStringTestCase())
 }
 
 // TIMESTAMPDIFF
 
-func initTimestampDiffTestCase(t *testing.T) []tcTemp {
+func initTimestampDiffTestCase(t *testing.T) []scalarCase {
 	t.Helper()
 	cases := []struct {
 		name, start, end, unit string
@@ -4786,21 +4489,18 @@ func initTimestampDiffTestCase(t *testing.T) []tcTemp {
 		{"TEST17", "2018-01-01 12:15:12", "2017-01-01 12:15:12", "quarter", -4},
 		{"TEST18", "2018-01-01 12:15:12", "2017-01-01 12:15:12", "year", -1},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
 		start, err := types.ParseDatetime(tc.start, 6)
 		require.NoError(t, err, tc.name)
 		end, err := types.ParseDatetime(tc.end, 6)
 		require.NoError(t, err, tc.name)
-		result = append(result, tcTemp{
-			info: "test TimestampDiff " + tc.name,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.unit}, []bool{}),
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{start}, []bool{}),
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{end}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{tc.want}, []bool{}),
-		})
+		result = append(result, namedCase("test TimestampDiff "+tc.name,
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{tc.want}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.unit}, []bool{}),
+			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{start}, []bool{}),
+			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{end}, []bool{}),
+		))
 	}
 	return result
 }
@@ -4810,15 +4510,13 @@ func TestTimestampDiff(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, TimestampDiff)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, TimestampDiff, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 // StartsWith
 
-func initAffixTestCase(info string, charVecBase []string) []tcTemp {
+func initAffixTestCase(info string, charVecBase []string) []scalarCase {
 	var charVecBase2 = []string{"-", "+", "1", ""}
 	var nsp1, nsp2 []uint64
 	var origVecs = make([]FunctionTestInput, 2)
@@ -4853,17 +4551,13 @@ func initAffixTestCase(info string, charVecBase []string) []tcTemp {
 	origVecs[0] = makeAffixTestInput(inputVec, nsp1)
 	origVecs[1] = makeAffixTestInput(inputVec2, nsp2)
 
-	return []tcTemp{
-		{
-			info: info,
-			inputs: []FunctionTestInput{
-				origVecs[0],
-				origVecs[1],
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true, false, false, true, true, false, true, false, true, false, false, false, true, false, false, false, true},
-				[]bool{false, false, false, true, false, false, false, true, false, false, false, true, false, false, false, true, true, true, true, true}),
-		},
+	return []scalarCase{
+		namedCase(info,
+			NewFunctionTestResult(types.T_bool.ToType(), false,
+				[]bool{true, false, false, true, false, false, true, true, false, true, false, true, false, false, false, true, false, false, false, true}, []bool{false, false, false, true, false, false, false, true, false, false, false, true, false, false, false, true, true, true, true, true}),
+			origVecs[0],
+			origVecs[1],
+		),
 	}
 }
 
@@ -4873,9 +4567,7 @@ func TestStartsWith(t *testing.T) {
 	// do the test work.
 	proc := testutil.NewProcess(t)
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StartsWith)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, StartsWith, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -4887,45 +4579,29 @@ func TestEndsWith(t *testing.T) {
 	// do the test work.
 	proc := testutil.NewProcess(t)
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, EndsWith)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, EndsWith, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 // FindInSet
 
-func initFindInSetTestCase() []tcTemp {
-	return []tcTemp{{
-		info: "test findinset",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"abc", "xyz", "z", "abc", "abc", "abc", "", "abc"},
-				[]bool{false, false, false, false, false, false, true, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"abc,def", "dec,xyz,abc", "a,e,c,z", "abc,def", "abc,def", "abc,def", "abc", ""},
-				[]bool{false, false, false, false, false, false, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{1, 2, 4, 1, 1, 1, 0, 0},
-			[]bool{false, false, false, false, false, false, true, true}),
-	}}
+func initFindInSetTestCase() []scalarCase {
+	return []scalarCase{namedCase("test findinset",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{1, 2, 4, 1, 1, 1, 0, 0}, []bool{false, false, false, false, false, false, true, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"abc", "xyz", "z", "abc", "abc", "abc", "", "abc"}, []bool{false, false, false, false, false, false, true, false}),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"abc,def", "dec,xyz,abc", "a,e,c,z", "abc,def", "abc,def", "abc,def", "abc", ""}, []bool{false, false, false, false, false, false, false, true}),
+	)}
 }
 
 func TestFindInSet(t *testing.T) {
-	testCases := initFindInSetTestCase()
-
-	// do the test work.
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, FindInSet)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, FindInSet, initFindInSetTestCase())
 }
 
 func TestFindInSetConstantInputs(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	typ := types.T_varchar.ToType()
 	for _, tc := range []struct {
@@ -4951,59 +4627,36 @@ func TestFindInSetConstantInputs(t *testing.T) {
 
 func TestFindInSetInt32ResultWrapper(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"b", "x", "a"}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b", "a,b", "a,b"}, nil),
-		},
-		NewFunctionTestResult(types.T_int32.ToType(), false,
-			[]int32{2, 0, 1}, []bool{false, false, false}),
-		FindInSet,
+	checkFunction(t, proc, FindInSet,
+		NewFunctionTestResult(types.T_int32.ToType(), false, []int32{2, 0, 1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"b", "x", "a"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b", "a,b", "a,b"}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestFindInSetEmptyStringList(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"", "needle", "", "", "", "", "needle", ""},
-				[]bool{false, false, false, false, false, false, false, true}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"", "", ",", ",a", "a,", "a,,b", "", ""},
-				[]bool{false, false, false, false, false, false, true, false}),
-		},
+	checkFunction(t, proc, FindInSet,
 		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{0, 0, 1, 1, 2, 2, 0, 0},
-			[]bool{false, false, false, false, false, false, true, true}),
-		FindInSet,
+			[]uint64{0, 0, 1, 1, 2, 2, 0, 0}, []bool{false, false, false, false, false, false, true, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"", "needle", "", "", "", "", "needle", ""}, []bool{false, false, false, false, false, false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"", "", ",", ",a", "a,", "a,,b", "", ""}, []bool{false, false, false, false, false, false, true, false}),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestFindInSetEmptyStringListInt32ResultWrapper(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "x", "", "a"}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "", ",a", "a,b"}, nil),
-		},
-		NewFunctionTestResult(types.T_int32.ToType(), false,
-			[]int32{0, 0, 1, 1}, []bool{false, false, false, false}),
-		FindInSet,
+	checkFunction(t, proc, FindInSet,
+		NewFunctionTestResult(types.T_int32.ToType(), false, []int32{0, 0, 1, 1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "x", "", "a"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "", ",a", "a,b"}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestFindInSetListBoundaries(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	// Pin the boundary scan to the byte domain: under the default general_ci
 	// varchar charset the needle "A" fold-matches the member "a" (issue
@@ -5023,9 +4676,7 @@ func TestFindInSetListBoundaries(t *testing.T) {
 		{"int32", types.T_int32.ToType(), []int32{0, 1, 2, 1, 1, 3, 2, 0, 2, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(tc.typ, false, tc.want, nulls), FindInSet)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, FindInSet, NewFunctionTestResult(tc.typ, false, tc.want, nulls), inputs...)
 		})
 	}
 }
@@ -5039,51 +4690,30 @@ func TestFindInSetHonorsCollationCaseFolding(t *testing.T) {
 	text := types.T_varchar.ToType()
 
 	t.Run("ci list folds membership", func(t *testing.T) {
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(text, []string{"A", "B", "z", "a,b", ""}, nil),
-				NewFunctionTestInput(text, []string{"a,b", "a,b", "a,b", "a,b", "a,b"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{1, 2, 0, 0, 0}, []bool{false, false, false, false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 2, 0, 0, 0}, nil),
+			NewFunctionTestInput(text, []string{"A", "B", "z", "a,b", ""}, nil),
+			NewFunctionTestInput(text, []string{"a,b", "a,b", "a,b", "a,b", "a,b"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	t.Run("legacy byte identity stays case sensitive", func(t *testing.T) {
 		legacy := types.T_varchar.ToType()
 		legacy.Charset = types.CharsetLegacy
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(text, []string{"A", "a"}, nil),
-				NewFunctionTestInput(legacy, []string{"a,b", "a,b"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0, 1}, []bool{false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 1}, nil),
+			NewFunctionTestInput(text, []string{"A", "a"}, nil),
+			NewFunctionTestInput(legacy, []string{"a,b", "a,b"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	t.Run("binary list stays case sensitive", func(t *testing.T) {
 		binary := types.T_varbinary.ToType()
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(binary, []string{"A", "a"}, nil),
-				NewFunctionTestInput(binary, []string{"a,b", "a,b"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0, 1}, []bool{false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 1}, nil),
+			NewFunctionTestInput(binary, []string{"A", "a"}, nil),
+			NewFunctionTestInput(binary, []string{"a,b", "a,b"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	// MySQL resolves the FIND_IN_SET comparison collation from both
@@ -5091,53 +4721,32 @@ func TestFindInSetHonorsCollationCaseFolding(t *testing.T) {
 	// the byte-wise membership test (issue #31175 review).
 	t.Run("binary needle stays case sensitive", func(t *testing.T) {
 		binary := types.T_varbinary.ToType()
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(binary, []string{"A", "a"}, nil),
-				NewFunctionTestInput(text, []string{"a,b", "a,b"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0, 1}, []bool{false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 1}, nil),
+			NewFunctionTestInput(binary, []string{"A", "a"}, nil),
+			NewFunctionTestInput(text, []string{"a,b", "a,b"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	// The sigma fold orbit (U+03A3/U+03C3/U+03C2) collapses in membership,
 	// matching MySQL's shared 0x03A3 weight (issue #31175 review).
 	t.Run("sigma family folds membership", func(t *testing.T) {
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(text, []string{"ς", "σ"}, nil),
-				NewFunctionTestInput(text, []string{"σ,Σ", "Σ,ς"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{1, 1}, []bool{false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 1}, nil),
+			NewFunctionTestInput(text, []string{"ς", "σ"}, nil),
+			NewFunctionTestInput(text, []string{"σ,Σ", "Σ,ς"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	// Issue #31175 review: a utf8mb4_general_ci list compares per-character
 	// collation weights, folding accented and dotless-i pairs (á=a, ı=I)
 	// without multi-character expansions (ß=s but ß≠ss).
 	t.Run("general ci list compares collation weights", func(t *testing.T) {
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(text, []string{"á", "ı", "ß", "ß"}, nil),
-				NewFunctionTestInput(text, []string{"a,b", "I,x", "s,x", "ss,x"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{1, 1, 1, 0}, []bool{false, false, false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 1, 1, 0}, nil),
+			NewFunctionTestInput(text, []string{"á", "ı", "ß", "ß"}, nil),
+			NewFunctionTestInput(text, []string{"a,b", "I,x", "s,x", "ss,x"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	// Issue #31175 review: a utf8mb4_unicode_ci list compares the same
@@ -5146,18 +4755,11 @@ func TestFindInSetHonorsCollationCaseFolding(t *testing.T) {
 	t.Run("unicode ci list compares collation keys", func(t *testing.T) {
 		ucaText := types.T_varchar.ToType()
 		ucaText.Charset = types.CharsetUTF8MB4UnicodeCI
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(ucaText, []string{"ß", "ı", "œ", "æ", "á"}, nil),
-				NewFunctionTestInput(ucaText, []string{"ss,x", "I,x", "oe,y", "ae,y", "a,b"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{1, 0, 1, 0, 1}, []bool{false, false, false, false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 0, 1, 0, 1}, nil),
+			NewFunctionTestInput(ucaText, []string{"ß", "ı", "œ", "æ", "á"}, nil),
+			NewFunctionTestInput(ucaText, []string{"ss,x", "I,x", "oe,y", "ae,y", "a,b"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	// MySQL compares FIND_IN_SET list members with the unpadded
@@ -5167,35 +4769,21 @@ func TestFindInSetHonorsCollationCaseFolding(t *testing.T) {
 	t.Run("unicode ci list keeps trailing spaces significant", func(t *testing.T) {
 		ucaText := types.T_varchar.ToType()
 		ucaText.Charset = types.CharsetUTF8MB4UnicodeCI
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(ucaText, []string{"a", "a ", "a", "", "ß"}, nil),
-				NewFunctionTestInput(ucaText, []string{"a ,a", "a,b", "a , a", "a,,b", "ss,x"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{2, 0, 0, 2, 1}, []bool{false, false, false, false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2, 0, 0, 2, 1}, nil),
+			NewFunctionTestInput(ucaText, []string{"a", "a ", "a", "", "ß"}, nil),
+			NewFunctionTestInput(ucaText, []string{"a ,a", "a,b", "a , a", "a,,b", "ss,x"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	// The general_ci path already compares per-character weights with the
 	// space weight intact, so it never equated 'a ' with 'a' (control).
 	t.Run("general ci list keeps trailing spaces significant", func(t *testing.T) {
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(text, []string{"a", "a "}, nil),
-				NewFunctionTestInput(text, []string{"a ,a", "a,b"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{2, 0}, []bool{false, false}),
-			FindInSet,
+		checkFunction(t, proc, FindInSet,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2, 0}, nil),
+			NewFunctionTestInput(text, []string{"a", "a "}, nil),
+			NewFunctionTestInput(text, []string{"a ,a", "a,b"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 }
 
@@ -5291,44 +4879,28 @@ func TestFindInSetMemberScanCancellation(t *testing.T) {
 
 func TestFindInSetSetDefinition(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"a", "A", "m", "z", "a", "x", "", "", "a"},
-				[]bool{false, false, false, false, false, false, false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, 4, 7, 3, 7, 0, 2, 0},
-				[]bool{false, false, false, false, false, false, false, false, false}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"z,a,m"}, []bool{false}),
-		},
+	checkFunction(t, proc, FindInSet,
 		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{2, 2, 3, 1, 2, 0, 0, 0, 0},
-			[]bool{false, false, false, false, false, false, false, false, true}),
-		FindInSet,
+			[]uint64{2, 2, 3, 1, 2, 0, 0, 0, 0}, []bool{false, false, false, false, false, false, false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"a", "A", "m", "z", "a", "x", "", "", "a"}, []bool{false, false, false, false, false, false, false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2, 2, 4, 7, 3, 7, 0, 2, 0}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"z,a,m"}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestFindInSetSetDefinitionEmptyMember(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "", "", "", "", ""}, nil),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, 1, 2, 2, 0, 1}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{",a", ",a", "a,", "a,,b", ",", ","}, nil),
-		},
+	checkFunction(t, proc, FindInSet,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 1, 2, 2, 0, 1}, nil),
-		FindInSet,
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "", "", "", "", ""}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, 1, 2, 2, 0, 1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{",a", ",a", "a,", "a,,b", ",", ","}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 // INSTR
-func initInstrTestCase() []tcTemp {
+func initInstrTestCase() []scalarCase {
 	cases := []struct {
 		strs    []string
 		substrs []string
@@ -5346,10 +4918,10 @@ func initInstrTestCase() []tcTemp {
 		},
 	}
 
-	var testInputs = make([]tcTemp, 0, len(cases))
+	var testInputs = make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
 
-		testInputs = append(testInputs, tcTemp{
+		testInputs = append(testInputs, scalarCase{
 
 			info: "test instr ",
 			inputs: []FunctionTestInput{
@@ -5366,18 +4938,11 @@ func initInstrTestCase() []tcTemp {
 }
 
 func TestInstr(t *testing.T) {
-	testCases := initInstrTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Instr)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, Instr, initInstrTestCase())
 }
 
 func TestInstrConstantArguments(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	varchar := types.T_varchar.ToType()
 	cases := []struct {
@@ -5402,7 +4967,7 @@ func TestInstrConstantArguments(t *testing.T) {
 }
 
 // Left
-func initLeftTestCase() []tcTemp {
+func initLeftTestCase() []scalarCase {
 	cases := []struct {
 		s    string
 		len  int64
@@ -5444,10 +5009,10 @@ func initLeftTestCase() []tcTemp {
 		{" 123 ", 2, " 1"},
 	}
 
-	var testInputs = make([]tcTemp, 0, len(cases))
+	var testInputs = make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
 
-		testInputs = append(testInputs, tcTemp{
+		testInputs = append(testInputs, scalarCase{
 
 			//TODO: Avoiding TestLeft2. Original code: https://github.com/m-schen/matrixone/blob/0c480ca11b6302de26789f916a3e2faca7f79d47/pkg/sql/plan/function/builtin/binary/left_test.go#L247
 			info: "test left ",
@@ -5465,14 +5030,7 @@ func initLeftTestCase() []tcTemp {
 }
 
 func TestLeft(t *testing.T) {
-	testCases := initLeftTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Left)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, Left, initLeftTestCase())
 }
 
 // Right
@@ -5483,12 +5041,10 @@ func TestLeftNullArguments(t *testing.T) {
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{2, 2, 2}, []bool{false, true, false}),
 	}
 	expected := NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "", "ab"}, []bool{true, true, false})
-	tc := NewFunctionTestCase(proc, inputs, expected, Left)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, Left, expected, inputs...)
 }
 
-func initRightTestCase() []tcTemp {
+func initRightTestCase() []scalarCase {
 	cases := []struct {
 		s    string
 		len  int64
@@ -5514,53 +5070,37 @@ func initRightTestCase() []tcTemp {
 		{"test", 1, "t"},
 	}
 
-	var testInputs = make([]tcTemp, 0, len(cases))
+	var testInputs = make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
-		testInputs = append(testInputs, tcTemp{
-			info: fmt.Sprintf("test right('%s', %d) = '%s'", c.s, c.len, c.want),
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{c.s}, []bool{}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{c.len}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{c.want}, []bool{}),
-		})
+		testInputs = append(testInputs, namedCase(fmt.Sprintf("test right('%s', %d) = '%s'", c.s, c.len, c.want),
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{c.want}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{c.s}, []bool{}),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{c.len}, []bool{}),
+		))
 	}
 
 	// Add NULL test cases
-	testInputs = append(testInputs, tcTemp{
-		info: "test right with NULL first argument",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{5}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
-	})
+	testInputs = append(testInputs, namedCase("test right with NULL first argument",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{5}, nil),
+	))
 
-	testInputs = append(testInputs, tcTemp{
-		info: "test right with NULL second argument",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"Hello World"}, []bool{false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
-	})
+	testInputs = append(testInputs, namedCase("test right with NULL second argument",
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"Hello World"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
+	))
 
 	return testInputs
 }
 
 func TestRight(t *testing.T) {
-	testCases := initRightTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Right)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, Right, initRightTestCase())
 }
 
 // POWER
-func initPowerTestCase() []tcTemp {
+func initPowerTestCase() []scalarCase {
 	cases := []struct {
 		left  float64
 		right float64
@@ -5604,10 +5144,10 @@ func initPowerTestCase() []tcTemp {
 		{-1, 2, 1},
 	}
 
-	var testInputs = make([]tcTemp, 0, len(cases))
+	var testInputs = make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
 
-		testInputs = append(testInputs, tcTemp{
+		testInputs = append(testInputs, scalarCase{
 			info: fmt.Sprintf("test pow(%v, %v) = %v", c.left, c.right, c.want),
 			inputs: []FunctionTestInput{
 				// Create a input entry <float64, float64>
@@ -5619,46 +5159,29 @@ func initPowerTestCase() []tcTemp {
 	}
 
 	// Add NULL test cases
-	testInputs = append(testInputs, tcTemp{
-		info: "test pow with NULL first argument",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{2}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
-	})
+	testInputs = append(testInputs, namedCase("test pow with NULL first argument",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{2}, nil),
+	))
 
-	testInputs = append(testInputs, tcTemp{
-		info: "test pow with NULL second argument",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{2}, []bool{false}),
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
-		},
-		expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
-	})
+	testInputs = append(testInputs, namedCase("test pow with NULL second argument",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{2}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
+	))
 
-	testInputs = append(testInputs, tcTemp{
-		info: "test pow with both NULL arguments",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
-		},
-		expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
-	})
+	testInputs = append(testInputs, namedCase("test pow with both NULL arguments",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
+	))
 
 	return testInputs
 }
 
 func TestPower(t *testing.T) {
-	testCases := initPowerTestCase()
-
-	// do the test work.
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Power)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, Power, initPowerTestCase())
 }
 
 // Overflow and non-finite results produce NULL. Finite underflow produces zero.
@@ -5703,15 +5226,11 @@ func TestPowerNonDomainFailuresReturnNull(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{tc.bases, tc.exponents},
+			checkFunction(t, proc, Power,
 				NewFunctionTestResult(types.T_float64.ToType(), false, tc.values, tc.nulls),
-				Power,
+				tc.bases,
+				tc.exponents,
 			)
-
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -5764,14 +5283,11 @@ func TestPowerNegativeFractionalExponentReturnsNull(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{tc.bases, tc.exponents},
+			checkFunction(t, proc, Power,
 				NewFunctionTestResult(floatType, false, tc.values, tc.nulls),
-				Power,
+				tc.bases,
+				tc.exponents,
 			)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -5788,8 +5304,7 @@ func TestPowerOverloadBinding(t *testing.T) {
 				{types.T_bool.ToType(), types.T_int64.ToType()},
 				{types.New(types.T_decimal64, 10, 2), floatType},
 			} {
-				bound, err := GetFunctionByName(t.Context(), name, inputs)
-				require.NoError(t, err)
+				bound := mustResolveFunction(t, t.Context(), name, inputs)
 				require.Equal(t, EncodeOverloadID(149, 1), bound.GetEncodedOverloadID())
 				require.Equal(t, floatType, bound.GetReturnType())
 				speculative, ok := GetFunctionByNameWithoutError(name, inputs)
@@ -5869,7 +5384,7 @@ func TestPowerEmptyBatchEvaluatesNoRows(t *testing.T) {
 }
 
 // TRUNCATE
-func initTruncateTestCase() []tcTemp {
+func initTruncateTestCase() []scalarCase {
 	cases := []struct {
 		left  float64
 		right int64
@@ -5892,37 +5407,28 @@ func initTruncateTestCase() []tcTemp {
 		{-10.123456, 3, -10.123},
 	}
 
-	var testInputs = make([]tcTemp, 0, len(cases))
+	var testInputs = make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
-		testInputs = append(testInputs, tcTemp{
-			info: fmt.Sprintf("test truncate(%v, %v) = %v", c.left, c.right, c.want),
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{c.left}, []bool{}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{c.right}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{c.want}, []bool{}),
-		})
+		testInputs = append(testInputs, namedCase(fmt.Sprintf("test truncate(%v, %v) = %v", c.left, c.right, c.want),
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{c.want}, []bool{}),
+			NewFunctionTestInput(types.T_float64.ToType(), []float64{c.left}, []bool{}),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{c.right}, []bool{}),
+		))
 	}
 
 	// Add NULL test cases
-	testInputs = append(testInputs, tcTemp{
-		info: "test truncate with NULL first argument",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
-	})
+	testInputs = append(testInputs, namedCase("test truncate with NULL first argument",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{0}, []bool{true}),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+	))
 
 	// NULL precision propagates to the result instead of being rejected.
-	testInputs = append(testInputs, tcTemp{
-		info: "test truncate with NULL second argument",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{4.567}, []bool{false}),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
-		},
-		expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
-	})
+	testInputs = append(testInputs, namedCase("test truncate with NULL second argument",
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{4.567}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
+	))
 
 	return testInputs
 }
@@ -5936,7 +5442,7 @@ func TestUnsignedFloorAndTruncateDigits(t *testing.T) {
 		{"truncate", TruncateUint64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 			for _, c := range []struct {
 				digits int64
@@ -5959,12 +5465,10 @@ func TestUnsignedFloorAndTruncateDigits(t *testing.T) {
 func TestTruncate(t *testing.T) {
 	testCases := initTruncateTestCase()
 
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, TruncateFloat64)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, TruncateFloat64, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -5980,23 +5484,21 @@ func TestMathPrecisionNullContract(t *testing.T) {
 		{"truncate", TruncateFloat64, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 			for _, nullValue := range []bool{false, true} {
-				fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				checkFunction(t, proc, tc.fn,
+					NewFunctionTestResult(types.T_float64.ToType(), tc.wantError, []float64{0}, []bool{true}),
 					NewFunctionTestConstInput(types.T_float64.ToType(), []float64{123.342}, []bool{nullValue}),
 					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
-				}, NewFunctionTestResult(types.T_float64.ToType(), tc.wantError, []float64{0}, []bool{true}), tc.fn)
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				)
 			}
 			if tc.wantError {
-				fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				checkFunction(t, proc, tc.fn,
+					wantFunctionError(types.T_float64.ToType()),
 					NewFunctionTestConstInput(types.T_float64.ToType(), []float64{123.342}, nil),
 					NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1}, nil),
-				}, NewFunctionTestResult(types.T_float64.ToType(), true, nil, nil), tc.fn)
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+				)
 			}
 		})
 	}
@@ -6012,7 +5514,7 @@ func TestRoundAndTruncateReusePrecisionFrame(t *testing.T) {
 		{"truncate", TruncateFloat64, []float64{140, 149}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 			result := vector.NewFunctionResultWrapper(types.T_float64.ToType(), proc.Mp())
 			defer result.Free()
@@ -6056,7 +5558,7 @@ func TestRoundAndTruncateReusePrecisionFrame(t *testing.T) {
 }
 
 func TestRoundAndTruncateWithDynamicDigits(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	values := NewFunctionTestInput(types.T_float64.ToType(), []float64{123.4567, 123.4567, 123.4567, 123.4567, -123.4567, 123.4567}, nil)
 	digits := NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1, 2, -1, 1, 0}, []bool{false, false, false, false, false, true})
@@ -6073,46 +5575,29 @@ func TestRoundAndTruncateWithDynamicDigits(t *testing.T) {
 		{name: "truncate", fn: TruncateFloat64, want: &expectedTruncate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{values, digits}, *tc.want, tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, *tc.want, values, digits)
 		})
 	}
 }
 
 // SQRT
-func initSqrtTestCase() []tcTemp {
-	return []tcTemp{
-		{
-			info: "test sqrt regular",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1, 4, 2, 10, 25, 10000, 0, 0, 1.41},
-					[]bool{false, false, false, false, false, false, true, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1, 2, 1.4142135623730951, 3.1622776601683795, 5, 100, 0, 0, 1.1874342087037917},
-				[]bool{false, false, false, false, false, false, true, false, false, true}),
-		},
-		{
-			info: "test sqrt error",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{-2}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
-		},
+func initSqrtTestCase() []scalarCase {
+	return []scalarCase{
+		namedCase("test sqrt regular",
+			NewFunctionTestResult(types.T_float64.ToType(), false,
+				[]float64{1, 2, 1.4142135623730951, 3.1622776601683795, 5, 100, 0, 0, 1.1874342087037917}, []bool{false, false, false, false, false, false, true, false, false, true}),
+			NewFunctionTestInput(types.T_float64.ToType(),
+				[]float64{1, 4, 2, 10, 25, 10000, 0, 0, 1.41}, []bool{false, false, false, false, false, false, true, false, false}),
+		),
+		namedCase("test sqrt error",
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
+			NewFunctionTestInput(types.T_float64.ToType(), []float64{-2}, nil),
+		),
 	}
 }
 
 func TestSqrt(t *testing.T) {
-	testCases := initSqrtTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSqrt)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, builtInSqrt, initSqrtTestCase())
 }
 
 // Inner Product
@@ -6120,7 +5605,7 @@ func TestSqrt(t *testing.T) {
 // Cosine Similarity
 
 // L2 Distance
-func initStDistanceTestCase() []tcTemp {
+func initStDistanceTestCase() []scalarCase {
 	cases := []struct {
 		info                          string
 		left, right                   []string
@@ -6237,16 +5722,13 @@ func initStDistanceTestCase() []tcTemp {
 			wantNull:  []bool{true},
 		},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
-		result = append(result, tcTemp{
-			info: tc.info,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), tc.left, tc.leftNull),
-				NewFunctionTestInput(types.T_geometry.ToType(), tc.right, tc.rightNull),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false, tc.want, tc.wantNull),
-		})
+		result = append(result, namedCase(tc.info,
+			NewFunctionTestResult(types.T_float64.ToType(), false, tc.want, tc.wantNull),
+			NewFunctionTestInput(types.T_geometry.ToType(), tc.left, tc.leftNull),
+			NewFunctionTestInput(types.T_geometry.ToType(), tc.right, tc.rightNull),
+		))
 	}
 	return result
 }
@@ -6407,9 +5889,7 @@ func TestStMeasuresGeodeticRejectInvalidCoordinates(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, tc.inputs, wantError, tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, wantError, tc.inputs...)
 		})
 	}
 }
@@ -6474,9 +5954,7 @@ func TestStMeasuresGeodeticGeometry32RejectInvalidCoordinates(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, tc.inputs, wantError, tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, wantError, tc.inputs...)
 		})
 	}
 }
@@ -6550,9 +6028,7 @@ func TestStMeasuresGeodeticSRID0Compatibility(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, tc.inputs, tc.want, tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, tc.want, tc.inputs...)
 		})
 	}
 
@@ -6586,14 +6062,11 @@ func TestGeometry32Distances(t *testing.T) {
 	}
 	run := func(fn executeLogicOfOverload, a, b string, want float32) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry32.ToType(), []string{g32(a)}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry32.ToType(), []string{g32(b)}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_float32.ToType(), false, []float32{want}, []bool{false}), fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_float32.ToType(), false, []float32{want}, nil),
+			NewFunctionTestInput(types.T_geometry32.ToType(), []string{g32(a)}, nil),
+			NewFunctionTestInput(types.T_geometry32.ToType(), []string{g32(b)}, nil),
+		)
 	}
 
 	// ST_Distance / Frechet / Hausdorff on GEOMETRY32 return float32.
@@ -6804,14 +6277,11 @@ func TestOverlayOps(t *testing.T) {
 		r, _ := geo.Overlay(ga, gb, op)
 		require.InDelta(t, wantArea, geo.CartesianArea(r), 1e-9)
 		// And exercise the SQL wiring.
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{expect(g1, g2, op)}, []bool{false}), fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{expect(g1, g2, op)}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, nil),
+		)
 	}
 
 	run(StIntersection, a, b, geo.OpIntersection, 4.0)
@@ -6825,14 +6295,11 @@ func TestDiscreteDistances(t *testing.T) {
 
 	run := func(fn executeLogicOfOverload, g1, g2 string, want float64) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{want}, []bool{false}), fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{want}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, nil),
+		)
 	}
 
 	run(StHausdorffDistance, "LINESTRING(0 0, 10 0)", "LINESTRING(0 1, 10 1)", 1.0)
@@ -6890,14 +6357,11 @@ func TestDiscreteDistances(t *testing.T) {
 		{name: "empty right geometry", left: valid, right: "LINESTRING EMPTY"},
 	} {
 		t.Run(pair.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_geometry.ToType(), []string{pair.left}, []bool{false}),
-					NewFunctionTestInput(types.T_geometry.ToType(), []string{pair.right}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float64.ToType(), true, []float64{0}, nil), StHausdorffDistance)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, StHausdorffDistance,
+				wantFunctionError(types.T_float64.ToType()),
+				NewFunctionTestInput(types.T_geometry.ToType(), []string{pair.left}, nil),
+				NewFunctionTestInput(types.T_geometry.ToType(), []string{pair.right}, nil),
+			)
 		})
 	}
 }
@@ -6907,14 +6371,11 @@ func TestLinearReferencing(t *testing.T) {
 
 	geomFloat := func(fn executeLogicOfOverload, line string, f float64, wantWKT string) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{line}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{f}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{wantWKT}, []bool{false}), fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_geometry.ToType(), false, []string{wantWKT}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{line}, nil),
+			NewFunctionTestInput(types.T_float64.ToType(), []float64{f}, nil),
+		)
 	}
 
 	geomFloat(StLineInterpolatePoint, "LINESTRING(0 0, 10 0)", 0.5, "POINT(5 0)")
@@ -7017,15 +6478,11 @@ func TestGeoJSONFunctions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eval := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_geometry.ToType(), []string{tc.wkt}, []bool{false}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.maxDec}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{false}),
-				StAsGeoJSONPrec)
-			ok, info := eval.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, StAsGeoJSONPrec,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
+				NewFunctionTestInput(types.T_geometry.ToType(), []string{tc.wkt}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.maxDec}, nil),
+			)
 		})
 	}
 
@@ -7040,15 +6497,11 @@ func TestGeoJSONFunctions(t *testing.T) {
 
 	t.Run("invalid precision is rejected by evaluator", func(t *testing.T) {
 		for _, precision := range []int64{-1, 1 << 32, math.MaxInt64} {
-			eval := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, []bool{false}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{precision}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_varchar.ToType(), true, nil, nil),
-				StAsGeoJSONPrec)
-			ok, info := eval.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, StAsGeoJSONPrec,
+				wantFunctionError(types.T_varchar.ToType()),
+				NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{precision}, nil),
+			)
 		}
 	})
 
@@ -7127,14 +6580,11 @@ func TestMBRPredicates(t *testing.T) {
 
 	run := func(fn executeLogicOfOverload, g1, g2 string, want bool) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want}, []bool{false}), fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, nil),
+		)
 	}
 
 	outer := "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))"
@@ -7169,14 +6619,11 @@ func TestMBRPredicatesDegenerateBoundaries(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	run := func(t *testing.T, fn executeLogicOfOverload, g1, g2 string, want bool) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want}, []bool{false}), fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g1}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{g2}, nil),
+		)
 	}
 
 	for _, tc := range []struct {
@@ -7281,10 +6728,7 @@ func TestGeoHashFunctionsRejectInvalidInputsAndPreserveNulls(t *testing.T) {
 	runError := func(name string, inputs []FunctionTestInput, resultType types.Type, fn executeLogicOfOverload) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc, inputs,
-				NewFunctionTestResult(resultType, true, nil, nil), fn)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, fn, wantFunctionError(resultType), inputs...)
 		})
 	}
 
@@ -7394,11 +6838,10 @@ func TestPointMiscFunctions(t *testing.T) {
 	geom := types.T_geometry.ToType()
 
 	runFloat := func(fn executeLogicOfOverload, wkt string, want float64) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(geom, []string{wkt}, []bool{false})},
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{want}, []bool{false}), fn)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{want}, nil),
+			NewFunctionTestInput(geom, []string{wkt}, nil),
+		)
 	}
 	runFloat(StLongitude, "POINT(3 4)", 3)
 	runFloat(StLatitude, "POINT(3 4)", 4)
@@ -7452,52 +6895,33 @@ func TestStMeasuresWithSRID(t *testing.T) {
 	wantCart, _ := geometryArea(encodeGeometryPayload(poly, 0, false))
 
 	// ST_Area(poly, 4326) forces geodesic even though the type SRID is 0.
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(geom, []string{poly}, []bool{false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{4326}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{wantGeo}, []bool{false}),
-		StAreaWithSRID)
-	ok, info := fc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, StAreaWithSRID,
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{wantGeo}, nil),
+		NewFunctionTestInput(geom, []string{poly}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{4326}, nil),
+	)
 
 	// ST_Area(poly, 0) forces Cartesian.
-	fc2 := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(geom, []string{poly}, []bool{false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{wantCart}, []bool{false}),
-		StAreaWithSRID)
-	ok2, info2 := fc2.RunAndFree()
-	require.True(t, ok2, info2)
+	checkFunction(t, proc, StAreaWithSRID,
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{wantCart}, nil),
+		NewFunctionTestInput(geom, []string{poly}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil),
+	)
 
 	// ST_Distance(p1, p2, 4326) is geodesic.
 	wantDist, _ := geodeticDistance(
 		encodeGeometryPayload("POINT(0 0)", 0, false),
 		encodeGeometryPayload("POINT(1 0)", 0, false))
-	fc3 := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(geom, []string{"POINT(0 0)"}, []bool{false}),
-			NewFunctionTestInput(geom, []string{"POINT(1 0)"}, []bool{false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{4326}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{wantDist}, []bool{false}),
-		StDistanceWithSRID)
-	ok3, info3 := fc3.RunAndFree()
-	require.True(t, ok3, info3)
+	checkFunction(t, proc, StDistanceWithSRID,
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{wantDist}, nil),
+		NewFunctionTestInput(geom, []string{"POINT(0 0)"}, nil),
+		NewFunctionTestInput(geom, []string{"POINT(1 0)"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{4326}, nil),
+	)
 }
 
 func TestStDistance(t *testing.T) {
-	testCases := initStDistanceTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StDistance)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StDistance, initStDistanceTestCase())
 }
 
 func TestStDistanceSupportsGeometryCollection(t *testing.T) {
@@ -7524,9 +6948,7 @@ func TestStDistanceSupportsGeometryCollection(t *testing.T) {
 	}
 	expect := NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1, 1, 1, 4, 4}, []bool{false, false, false, false, false})
 
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDistance)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDistance, expect, inputs...)
 }
 
 func TestStDistanceGeometryCollectionEmptyMembers(t *testing.T) {
@@ -7546,9 +6968,7 @@ func TestStDistanceGeometryCollectionEmptyMembers(t *testing.T) {
 		}, nil),
 	}
 	expect := NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 1, 0}, []bool{true, true, false, true})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDistance)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDistance, expect, inputs...)
 }
 
 func TestStDistanceGeometryCollectionPrecisionAndSRID(t *testing.T) {
@@ -7635,9 +7055,7 @@ func TestStDistanceValidationOrder(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{tc.left, tc.right}, tc.want, tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn, tc.want, tc.left, tc.right)
 		})
 	}
 
@@ -7651,13 +7069,12 @@ func TestStDistanceValidationOrder(t *testing.T) {
 		{name: "float32", geomType: types.T_geometry32.ToType(), resultType: types.T_float32.ToType(), fn: StDistanceWithSRID32},
 	} {
 		t.Run("explicit unsupported SRID "+tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(tc.geomType, []string{"GEOMETRYCOLLECTION EMPTY"}, []bool{false}),
-				NewFunctionTestInput(tc.geomType, []string{"POINT(0 0)"}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{3857}, []bool{false}),
-			}, NewFunctionTestResult(tc.resultType, true, nil, nil), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				wantFunctionError(tc.resultType),
+				NewFunctionTestInput(tc.geomType, []string{"GEOMETRYCOLLECTION EMPTY"}, nil),
+				NewFunctionTestInput(tc.geomType, []string{"POINT(0 0)"}, nil),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{3857}, nil),
+			)
 		})
 	}
 }
@@ -7783,9 +7200,7 @@ func TestStDistanceWithPolygonHoles(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0.5, 0}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDistance)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDistance, expect, inputs...)
 }
 
 func TestStDistanceWithPolygonHoleLines(t *testing.T) {
@@ -7805,9 +7220,7 @@ func TestStDistanceWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 0, 0.25}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDistance)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDistance, expect, inputs...)
 }
 
 func TestStDistanceWithPolygonHolePolygons(t *testing.T) {
@@ -7830,9 +7243,7 @@ func TestStDistanceWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 0.25}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDistance)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDistance, expect, inputs...)
 }
 
 func TestStDistanceWithMultiGeometries(t *testing.T) {
@@ -7872,9 +7283,7 @@ func TestStDistanceWithMultiGeometries(t *testing.T) {
 			[]bool{false, false, false, false, false, false, false, false, false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1, 1, 1, 1, 0, 2, 1, 0, 1, 1, 1, 0}, []bool{false, false, false, false, false, false, false, false, false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDistance)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDistance, expect, inputs...)
 }
 
 type spatialPredicateFixture struct {
@@ -7882,26 +7291,28 @@ type spatialPredicateFixture struct {
 	want        bool
 }
 
-func spatialPredicateFixtures(name string, rows []spatialPredicateFixture, nullLeft, nullRight string) []tcTemp {
+func spatialPredicateFixtures(name string, rows []spatialPredicateFixture, nullLeft, nullRight string) []scalarCase {
 	left := make([]string, len(rows))
 	right := make([]string, len(rows))
 	want := make([]bool, len(rows))
 	for i, row := range rows {
 		left[i], right[i], want[i] = row.left, row.right, row.want
 	}
-	return []tcTemp{
-		{info: name + " basic", inputs: []FunctionTestInput{
+	return []scalarCase{
+		namedCase(name+" basic",
+			NewFunctionTestResult(types.T_bool.ToType(), false, want, make([]bool, len(rows))),
 			NewFunctionTestInput(types.T_geometry.ToType(), left, make([]bool, len(rows))),
 			NewFunctionTestInput(types.T_geometry.ToType(), right, make([]bool, len(rows))),
-		}, expect: NewFunctionTestResult(types.T_bool.ToType(), false, want, make([]bool, len(rows)))},
-		{info: name + " null", inputs: []FunctionTestInput{
+		),
+		namedCase(name+" null",
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
 			NewFunctionTestInput(types.T_geometry.ToType(), []string{nullLeft}, []bool{true}),
-			NewFunctionTestInput(types.T_geometry.ToType(), []string{nullRight}, []bool{false}),
-		}, expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true})},
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{nullRight}, nil),
+		),
 	}
 }
 
-func initStContainsTestCase() []tcTemp {
+func initStContainsTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_contains", []spatialPredicateFixture{
 		{"POINT(0 0)", "POINT(0 0)", true},
 		{"POINT(0 0)", "POINT(1 1)", false},
@@ -7923,14 +7334,7 @@ func initStContainsTestCase() []tcTemp {
 }
 
 func TestStContains(t *testing.T) {
-	testCases := initStContainsTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StContains)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StContains, initStContainsTestCase())
 }
 
 func TestStContainsRejectInvalidInput(t *testing.T) {
@@ -8043,9 +7447,7 @@ func TestStContainsWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StContains)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StContains, expect, inputs...)
 }
 
 func TestStContainsWithPolygonHolePolygons(t *testing.T) {
@@ -8064,9 +7466,7 @@ func TestStContainsWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StContains)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StContains, expect, inputs...)
 }
 
 func TestStContainsWithGeometryCollections(t *testing.T) {
@@ -8104,7 +7504,7 @@ func TestStContainsWithGeometryCollections(t *testing.T) {
 	}
 }
 
-func initStWithinTestCase() []tcTemp {
+func initStWithinTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_within", []spatialPredicateFixture{
 		{"POINT(0 0)", "POINT(0 0)", true},
 		{"POINT(1 1)", "POINT(0 0)", false},
@@ -8126,14 +7526,7 @@ func initStWithinTestCase() []tcTemp {
 }
 
 func TestStWithin(t *testing.T) {
-	testCases := initStWithinTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StWithin)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StWithin, initStWithinTestCase())
 }
 
 func TestStWithinRejectInvalidInput(t *testing.T) {
@@ -8246,9 +7639,7 @@ func TestStWithinWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StWithin)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StWithin, expect, inputs...)
 }
 
 func TestStWithinWithPolygonHolePolygons(t *testing.T) {
@@ -8267,9 +7658,7 @@ func TestStWithinWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StWithin)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StWithin, expect, inputs...)
 }
 
 func TestStWithinWithGeometryCollections(t *testing.T) {
@@ -8307,7 +7696,7 @@ func TestStWithinWithGeometryCollections(t *testing.T) {
 	}
 }
 
-func initStIntersectsTestCase() []tcTemp {
+func initStIntersectsTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_intersects", []spatialPredicateFixture{
 		{"POINT(1 1)", "POINT(1 1)", true},
 		{"POINT(1 1)", "POINT(2 2)", false},
@@ -8329,14 +7718,7 @@ func initStIntersectsTestCase() []tcTemp {
 }
 
 func TestStIntersects(t *testing.T) {
-	testCases := initStIntersectsTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StIntersects)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StIntersects, initStIntersectsTestCase())
 }
 
 func TestStIntersectsRejectInvalidInput(t *testing.T) {
@@ -8390,9 +7772,7 @@ func TestStIntersectsWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, false}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StIntersects)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StIntersects, expect, inputs...)
 }
 
 func TestStIntersectsWithPolygonHolePolygons(t *testing.T) {
@@ -8415,9 +7795,7 @@ func TestStIntersectsWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StIntersects)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StIntersects, expect, inputs...)
 }
 
 func TestStIntersectsWithGeometryCollections(t *testing.T) {
@@ -8476,7 +7854,7 @@ func TestStIntersectsRejectExcessiveGeometryCollectionDepth(t *testing.T) {
 	require.Contains(t, err.Error(), "geometry collection nesting depth exceeds")
 }
 
-func initStDisjointTestCase() []tcTemp {
+func initStDisjointTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_disjoint", []spatialPredicateFixture{
 		{"POINT(1 1)", "POINT(2 2)", true},
 		{"POINT(1 1)", "POINT(1 1)", false},
@@ -8495,14 +7873,7 @@ func initStDisjointTestCase() []tcTemp {
 }
 
 func TestStDisjoint(t *testing.T) {
-	testCases := initStDisjointTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StDisjoint)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StDisjoint, initStDisjointTestCase())
 }
 
 func TestStDisjointRejectInvalidInput(t *testing.T) {
@@ -8556,9 +7927,7 @@ func TestStDisjointWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, true}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDisjoint)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDisjoint, expect, inputs...)
 }
 
 func TestStDisjointWithPolygonHolePolygons(t *testing.T) {
@@ -8581,9 +7950,7 @@ func TestStDisjointWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, true}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StDisjoint)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StDisjoint, expect, inputs...)
 }
 
 func TestStDisjointWithGeometryCollections(t *testing.T) {
@@ -8621,7 +7988,7 @@ func TestStDisjointWithGeometryCollections(t *testing.T) {
 	}
 }
 
-func initStTouchesTestCase() []tcTemp {
+func initStTouchesTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_touches", []spatialPredicateFixture{
 		{"POINT(0 0)", "POINT(0 0)", false},
 		{"POINT(0 0)", "POINT(1 1)", false},
@@ -8643,14 +8010,7 @@ func initStTouchesTestCase() []tcTemp {
 }
 
 func TestStTouches(t *testing.T) {
-	testCases := initStTouchesTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StTouches)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StTouches, initStTouchesTestCase())
 }
 
 func TestStTouchesRejectInvalidInput(t *testing.T) {
@@ -8676,9 +8036,7 @@ func TestStTouchesRejectInvalidInput(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, holeInputs, holeExpect, StTouches)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StTouches, holeExpect, holeInputs...)
 }
 
 func TestStTouchesWithMultiGeometries(t *testing.T) {
@@ -8793,9 +8151,7 @@ func TestStTouchesWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StTouches)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StTouches, expect, inputs...)
 }
 
 func TestStTouchesWithPolygonHolePolygons(t *testing.T) {
@@ -8818,12 +8174,10 @@ func TestStTouchesWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StTouches)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StTouches, expect, inputs...)
 }
 
-func initStCrossesTestCase() []tcTemp {
+func initStCrossesTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_crosses", []spatialPredicateFixture{
 		{"POINT(0 0)", "POINT(0 0)", false},
 		{"POINT(1 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
@@ -8852,14 +8206,7 @@ func initStCrossesTestCase() []tcTemp {
 }
 
 func TestStCrosses(t *testing.T) {
-	testCases := initStCrossesTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StCrosses)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StCrosses, initStCrossesTestCase())
 }
 
 func TestStCrossesRejectInvalidInput(t *testing.T) {
@@ -8929,12 +8276,10 @@ func TestStCrossesWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StCrosses)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StCrosses, expect, inputs...)
 }
 
-func initStOverlapsTestCase() []tcTemp {
+func initStOverlapsTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_overlaps", []spatialPredicateFixture{
 		{"POINT(1 1)", "POINT(1 1)", false},
 		{"POINT(1 1)", "LINESTRING(0 0,2 0)", false},
@@ -8961,14 +8306,7 @@ func initStOverlapsTestCase() []tcTemp {
 }
 
 func TestStOverlaps(t *testing.T) {
-	testCases := initStOverlapsTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StOverlaps)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StOverlaps, initStOverlapsTestCase())
 }
 
 func TestStOverlapsRejectInvalidInput(t *testing.T) {
@@ -9096,12 +8434,10 @@ func TestStOverlapsWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StOverlaps)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StOverlaps, expect, inputs...)
 }
 
-func initStEqualsTestCase() []tcTemp {
+func initStEqualsTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_equals", []spatialPredicateFixture{
 		{"POINT(0 0)", "POINT(0 0)", true},
 		{"POINT(0 0)", "POINT(1 1)", false},
@@ -9131,14 +8467,7 @@ func initStEqualsTestCase() []tcTemp {
 }
 
 func TestStEquals(t *testing.T) {
-	testCases := initStEqualsTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StEquals)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StEquals, initStEqualsTestCase())
 }
 
 func TestStEqualsRejectInvalidInput(t *testing.T) {
@@ -9211,87 +8540,63 @@ func TestStEqualsWithPolygonHoles(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StEquals)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StEquals, expect, inputs...)
 }
 
-func initStCoversTestCase() []tcTemp {
-	return []tcTemp{
-		{
-			info: "test st_covers basic",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(),
-					[]string{
-						"POINT(0 0)",
-						"POINT(0 0)",
-						"POINT(0 0)",
-						"POINT(0 0)",
-						"LINESTRING(0 0,2 0)",
-						"LINESTRING(0 0,2 0)",
-						"LINESTRING(0 0,2 0)",
-						"LINESTRING(0 0,2 0)",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-					},
-					[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false}),
-				NewFunctionTestInput(types.T_geometry.ToType(),
-					[]string{
-						"POINT(0 0)",
-						"POINT(1 1)",
-						"LINESTRING(0 0,2 0)",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"POINT(2 0)",
-						"LINESTRING(0.5 0,1.5 0)",
-						"LINESTRING(0 0,3 0)",
-						"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-						"POINT(1 1)",
-						"POINT(0 1)",
-						"LINESTRING(0.5 0.5,1.5 1.5)",
-						"LINESTRING(0 0,2 0)",
-						"LINESTRING(-1 1,1 1)",
-						"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-						"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-						"SRID=4326;LINESTRING(0 0,2 0)",
-					},
-					[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, false, true, true, false, false, true, true, true, true, false, true, true, true},
-				[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}),
-		},
-		{
-			info: "test st_covers null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(),
-					[]string{"POINT(0 0)"},
-					[]bool{true}),
-				NewFunctionTestInput(types.T_geometry.ToType(),
-					[]string{"POINT(0 0)"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false},
-				[]bool{true}),
-		},
+func initStCoversTestCase() []scalarCase {
+	return []scalarCase{
+		namedCase("test st_covers basic",
+			NewFunctionTestResult(types.T_bool.ToType(), false,
+				[]bool{true, false, false, false, true, true, false, false, true, true, true, true, false, true, true, true}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(),
+				[]string{
+					"POINT(0 0)",
+					"POINT(0 0)",
+					"POINT(0 0)",
+					"POINT(0 0)",
+					"LINESTRING(0 0,2 0)",
+					"LINESTRING(0 0,2 0)",
+					"LINESTRING(0 0,2 0)",
+					"LINESTRING(0 0,2 0)",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
+				}, nil),
+			NewFunctionTestInput(types.T_geometry.ToType(),
+				[]string{
+					"POINT(0 0)",
+					"POINT(1 1)",
+					"LINESTRING(0 0,2 0)",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"POINT(2 0)",
+					"LINESTRING(0.5 0,1.5 0)",
+					"LINESTRING(0 0,3 0)",
+					"POLYGON((0 0,1 0,1 1,0 1,0 0))",
+					"POINT(1 1)",
+					"POINT(0 1)",
+					"LINESTRING(0.5 0.5,1.5 1.5)",
+					"LINESTRING(0 0,2 0)",
+					"LINESTRING(-1 1,1 1)",
+					"POLYGON((0 0,1 0,1 1,0 1,0 0))",
+					"POLYGON((0 0,2 0,2 2,0 2,0 0))",
+					"SRID=4326;LINESTRING(0 0,2 0)",
+				}, nil),
+		),
+		namedCase("test st_covers null",
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(0 0)"}, []bool{true}),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(0 0)"}, nil),
+		),
 	}
 }
 
 func TestStCovers(t *testing.T) {
-	testCases := initStCoversTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StCovers)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StCovers, initStCoversTestCase())
 }
 
 func TestStCoversRejectInvalidInput(t *testing.T) {
@@ -9403,9 +8708,7 @@ func TestStCoversWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true, false}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StCovers)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StCovers, expect, inputs...)
 }
 
 func TestStCoversWithPolygonHolePolygons(t *testing.T) {
@@ -9424,9 +8727,7 @@ func TestStCoversWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StCovers)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StCovers, expect, inputs...)
 }
 
 func TestStCoversWithGeometryCollections(t *testing.T) {
@@ -9464,7 +8765,7 @@ func TestStCoversWithGeometryCollections(t *testing.T) {
 	}
 }
 
-func initStCoveredByTestCase() []tcTemp {
+func initStCoveredByTestCase() []scalarCase {
 	return spatialPredicateFixtures("test st_coveredby", []spatialPredicateFixture{
 		{"POINT(0 0)", "POINT(0 0)", true},
 		{"POINT(1 1)", "POINT(0 0)", false},
@@ -9484,14 +8785,7 @@ func initStCoveredByTestCase() []tcTemp {
 }
 
 func TestStCoveredBy(t *testing.T) {
-	testCases := initStCoveredByTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, StCoveredBy)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, StCoveredBy, initStCoveredByTestCase())
 }
 
 func TestStCoveredByRejectInvalidInput(t *testing.T) {
@@ -9603,9 +8897,7 @@ func TestStCoveredByWithPolygonHoleLines(t *testing.T) {
 			[]bool{false, false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true, false}, []bool{false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StCoveredBy)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StCoveredBy, expect, inputs...)
 }
 
 func TestStCoveredByWithPolygonHolePolygons(t *testing.T) {
@@ -9624,9 +8916,7 @@ func TestStCoveredByWithPolygonHolePolygons(t *testing.T) {
 			[]bool{false, false, false}),
 	}
 	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StCoveredBy)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, StCoveredBy, expect, inputs...)
 }
 
 func TestStCoveredByWithGeometryCollections(t *testing.T) {
@@ -9869,11 +9159,11 @@ func TestCollectTreatsUndefinedAndExplicitZeroSRIDsAsEqual(t *testing.T) {
 	// Width 1 encodes an explicitly declared SRID 0; Width 0 is undefined/default
 	// and must resolve to the same effective SRID at the evaluator boundary.
 	right.typ.Width = 1
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{left, right},
-		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"MULTIPOINT(0 0,1 1)"}, []bool{false}), StCollect)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, StCollect,
+		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"MULTIPOINT(0 0,1 1)"}, nil),
+		left,
+		right,
+	)
 }
 
 func TestBinarySpatialSRIDMismatchPreservesNullPropagation(t *testing.T) {
@@ -10077,7 +9367,7 @@ func TestGeometryDistanceHelpersRejectMalformedSlices(t *testing.T) {
 // wrong metric constant would live — has no coverage.
 func TestL1DistanceArrayConstQuery(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := tcTemp{
+	tc := scalarCase{
 		info: "test L1Distance float32 array against a constant query vector",
 		inputs: []FunctionTestInput{
 			NewFunctionTestInput(types.T_array_float32.ToType(),
@@ -10090,9 +9380,7 @@ func TestL1DistanceArrayConstQuery(t *testing.T) {
 		expect: NewFunctionTestResult(types.T_float64.ToType(), false,
 			[]float64{54, 45}, []bool{false, false}),
 	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, L1DistanceArray[float32])
-	s, info := fcTC.RunAndFree()
-	require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+	checkNamedFunction(t, proc, L1DistanceArray[float32], tc.info, tc.expect, tc.inputs...)
 }
 
 // TestL1DistanceArrayConstQueryF64Precision: whether the query vector is constant decides
@@ -10102,7 +9390,7 @@ func TestL1DistanceArrayConstQuery(t *testing.T) {
 func TestL1DistanceArrayConstQueryF64Domain(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	const beyondF32 = 16777217.0
-	tc := tcTemp{
+	tc := scalarCase{
 		// Vector distances are a float32 domain for every base type (#29040 / #29050): a float64
 		// column's l1_distance is rounded to float32, so a value beyond float32's integer range
 		// (16777217) reads as 16777216, matching what a vector index would return.
@@ -10116,9 +9404,7 @@ func TestL1DistanceArrayConstQueryF64Domain(t *testing.T) {
 		expect: NewFunctionTestResult(types.T_float64.ToType(), false,
 			[]float64{float64(float32(beyondF32)), float64(float32(beyondF32 - 1))}, []bool{false, false}),
 	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, L1DistanceArray[float64])
-	s, info := fcTC.RunAndFree()
-	require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+	checkNamedFunction(t, proc, L1DistanceArray[float64], tc.info, tc.expect, tc.inputs...)
 }
 
 // TestL1DistanceArrayConstQueryDimMismatch: a dimension mismatch must raise the documented
@@ -10145,7 +9431,7 @@ func TestL1DistanceArrayConstQueryDimMismatch(t *testing.T) {
 // Cosine Distance
 
 // Extract
-func initExtractTestCase() []tcTemp {
+func initExtractTestCase() []scalarCase {
 	MakeDates := func(values ...string) []types.Date {
 		ds := make([]types.Date, len(values))
 		for i, s := range values {
@@ -10180,28 +9466,25 @@ func initExtractTestCase() []tcTemp {
 
 	dateValues := MakeDates("2020-01-01", "2021-02-03", "2024-03-04", "")
 
-	return []tcTemp{
+	return []scalarCase{
 		{
 			info: "test extractFromDate year",
 			typ:  types.T_date,
 			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"year", "year", "year", "year"}, []bool{false, false, false, false}),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"year", "year", "year", "year"}, nil),
 				NewFunctionTestInput(types.T_date.ToType(), dateValues, []bool{false, false, false, true}),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{2020, 2021, 2024, 1},
-				[]bool{false, false, false, true}),
+				[]int64{2020, 2021, 2024, 1}, []bool{false, false, false, true}),
 		},
 		{
 			info: "test extractFromDate month",
 			typ:  types.T_date,
 			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"month", "month", "month", "month"}, []bool{false, false, false, false}),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"month", "month", "month", "month"}, nil),
 				NewFunctionTestInput(types.T_date.ToType(), dateValues, []bool{false, false, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 2, 3, 1},
-				[]bool{false, false, false, true}),
+			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 2, 3, 1}, []bool{false, false, false, true}),
 		},
 		{
 			info: "test extractFromDate day",
@@ -10210,31 +9493,29 @@ func initExtractTestCase() []tcTemp {
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"day", "day", "day", "day"}, []bool{}),
 				NewFunctionTestInput(types.T_date.ToType(), dateValues, []bool{false, false, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 3, 4, 1},
-				[]bool{false, false, false, true}),
+			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 3, 4, 1}, []bool{false, false, false, true}),
 		},
 		{
 			info: "test extractFromDate year_month",
 			typ:  types.T_date,
 			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"year_month", "year_month", "year_month", "year_month"}, []bool{}),
+				NewFunctionTestConstInput(types.T_varchar.ToType(),
+					[]string{"year_month", "year_month", "year_month", "year_month"}, []bool{}),
 				NewFunctionTestInput(types.T_date.ToType(), dateValues, []bool{false, false, false, true}),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{202001, 202102, 202403, 101},
-				[]bool{false, false, false, true}),
+				[]int64{202001, 202102, 202403, 101}, []bool{false, false, false, true}),
 		},
 		{
 			info: "test extractFromDateTime year",
 			typ:  types.T_datetime,
 			inputs: []FunctionTestInput{
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"year", "year", "year", "year"}, []bool{}),
-				NewFunctionTestInput(types.T_datetime.ToType(), MakeDateTimes("2020-01-01 11:12:13.0006", "2006-01-02 15:03:04.1234", "2024-03-04 12:13:14", ""), []bool{false, false, false, true}),
+				NewFunctionTestInput(types.T_datetime.ToType(),
+					MakeDateTimes("2020-01-01 11:12:13.0006", "2006-01-02 15:03:04.1234", "2024-03-04 12:13:14", ""), []bool{false, false, false, true}),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{2020, 2006, 2024, 0},
-				[]bool{false, false, false, true}),
+				[]int64{2020, 2006, 2024, 0}, []bool{false, false, false, true}),
 		},
 	}
 }
@@ -10306,9 +9587,7 @@ func TestExtractWeekZeroTemporalsReturnNull(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc, tc.inputs, tc.expect, tc.fn)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, tc.fn, tc.expect, tc.inputs...)
 		})
 	}
 }
@@ -10325,36 +9604,22 @@ func TestExtractFromVarcharTimeIsNotColonDate(t *testing.T) {
 		{unit: "minute_second", expect: 1112},
 	} {
 		t.Run(tc.unit, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.unit}, nil),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"10:11:12"}, nil),
-				},
+			checkFunction(t, proc, ExtractFromVarchar,
 				NewFunctionTestResult(types.T_int64.ToType(), false, []int64{tc.expect}, nil),
-				ExtractFromVarchar,
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.unit}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"10:11:12"}, nil),
 			)
-
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
 
 func TestExtractFromVarcharColonClockHasNoYear(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"year"}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"10:11:12", "2010-11-12"}, nil),
-		},
+	checkFunction(t, proc, ExtractFromVarchar,
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 2010}, []bool{true, false}),
-		ExtractFromVarchar,
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"year"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"10:11:12", "2010-11-12"}, nil),
 	)
-
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 // TestExtractMicrosecondFromDateAddString tests EXTRACT(MICROSECOND FROM DATE_ADD(...))
@@ -10401,7 +9666,7 @@ func TestExtractMicrosecondFromDateAddString(t *testing.T) {
 
 // REPLACE
 
-func initReplaceTestCase() []tcTemp {
+func initReplaceTestCase() []scalarCase {
 	cases := []struct {
 		info   string
 		input  [][]string
@@ -10452,10 +9717,10 @@ func initReplaceTestCase() []tcTemp {
 		},
 	}
 
-	var testInputs = make([]tcTemp, 0, len(cases))
+	var testInputs = make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
 
-		testInputs = append(testInputs, tcTemp{
+		testInputs = append(testInputs, scalarCase{
 			info: "test replace " + c.info,
 			inputs: []FunctionTestInput{
 				// Create a input entry <[]string, []string, []string>
@@ -10471,7 +9736,7 @@ func initReplaceTestCase() []tcTemp {
 }
 
 // INSERT
-func initInsertTestCase() []tcTemp {
+func initInsertTestCase() []scalarCase {
 	cases := []struct {
 		info, value, replacement, want string
 		position, length               int64
@@ -10491,42 +9756,25 @@ func initInsertTestCase() []tcTemp {
 		{"test insert with max int64 length exceeding string", "abc", "X", "aX", 2, math.MaxInt64, [5]bool{}},
 		{"test insert with max int64 length exceeding multibyte string", "你好世界", "MO", "你好MO", 3, math.MaxInt64, [5]bool{}},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
-		result = append(result, tcTemp{
-			info: tc.info,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, []bool{tc.nulls[0]}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.position}, []bool{tc.nulls[1]}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.length}, []bool{tc.nulls[2]}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.replacement}, []bool{tc.nulls[3]}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.nulls[4]}),
-		})
+		result = append(result, namedCase(tc.info,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.nulls[4]}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, []bool{tc.nulls[0]}),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.position}, []bool{tc.nulls[1]}),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.length}, []bool{tc.nulls[2]}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.replacement}, []bool{tc.nulls[3]}),
+		))
 	}
 	return result
 }
 
 func TestInsert(t *testing.T) {
-	testCases := initInsertTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Insert)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, Insert, initInsertTestCase())
 }
 
 func TestReplace(t *testing.T) {
-	testCases := initReplaceTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Replace)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, Replace, initReplaceTestCase())
 }
 
 func TestReplaceVectorAndConstantInputs(t *testing.T) {
@@ -10541,7 +9789,7 @@ func TestReplaceVectorAndConstantInputs(t *testing.T) {
 		{"per-row arguments", []string{"Matrix", "Origin"}, []string{"a", "i"}, []string{"b", "d"}, []string{"Mbtrix", "Ordgdn"}, false, false, false},
 		{"single row", []string{"cool"}, []string{"o"}, []string{"a"}, []string{"caal"}, false, false, false},
 	}
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -10637,19 +9885,16 @@ func TestReplaceIdentitySemantics(t *testing.T) {
 		},
 	}
 
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(tc.typ, tc.value, tc.valueNulls),
-					NewFunctionTestInput(tc.typ, tc.needle, tc.needleNulls),
-					NewFunctionTestInput(tc.typ, tc.replacement, tc.replacementNulls),
-				},
-				NewFunctionTestResult(tc.typ, false, tc.want, tc.wantNulls), Replace)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, Replace,
+				NewFunctionTestResult(tc.typ, false, tc.want, tc.wantNulls),
+				NewFunctionTestInput(tc.typ, tc.value, tc.valueNulls),
+				NewFunctionTestInput(tc.typ, tc.needle, tc.needleNulls),
+				NewFunctionTestInput(tc.typ, tc.replacement, tc.replacementNulls),
+			)
 		})
 	}
 
@@ -10680,7 +9925,7 @@ func TestReplaceIdentitySemantics(t *testing.T) {
 }
 
 func TestReplaceIdentityPreservesAppendErrors(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range []struct {
 		name, needle, replacement string
@@ -10729,7 +9974,7 @@ func BenchmarkReplaceIdentity(b *testing.B) {
 		{name: "longer than source last byte different", needle: longNeedle, replacement: string(longReplacementDifferent)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			proc := newMemoryFunctionTestProcess(b)
+			proc := testutil.NewPlanProcess(b)
 			b.Cleanup(func() { proc.Free(); require.Zero(b, proc.Mp().CurrNB()) })
 			typ := types.T_varbinary.ToType()
 			fc := NewFunctionTestCase(proc,
@@ -10759,7 +10004,7 @@ func BenchmarkReplaceIdentity(b *testing.B) {
 
 // TRIM
 
-func initTrimTestCase() []tcTemp {
+func initTrimTestCase() []scalarCase {
 	cases := []struct {
 		mode     string
 		input    string
@@ -10872,19 +10117,15 @@ func initTrimTestCase() []tcTemp {
 		},
 	}
 
-	var testInputs = make([]tcTemp, 0, len(cases))
+	var testInputs = make([]scalarCase, 0, len(cases))
 	for _, c := range cases {
 
-		testInputs = append(testInputs, tcTemp{
-
-			info: "test trim ",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{c.mode}, []bool{}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{c.trimWord}, []bool{}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{c.input}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{c.output}, []bool{}),
-		})
+		testInputs = append(testInputs, namedCase("test trim ",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{c.output}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{c.mode}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{c.trimWord}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{c.input}, []bool{}),
+		))
 	}
 
 	return testInputs
@@ -10946,8 +10187,7 @@ func TestTrimBinding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, source := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_varbinary, types.T_int64} {
 				args[2] = source.ToType()
-				fn, err := GetFunctionByName(tc.ctx, "trim", args)
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, tc.ctx, "trim", args)
 				require.Equal(t, tc.want, fn.GetEncodedOverloadID(), source.String())
 			}
 		})
@@ -10956,42 +10196,29 @@ func TestTrimBinding(t *testing.T) {
 
 // SPLIT PART
 
-func initSplitPart() []tcTemp {
+func initSplitPart() []scalarCase {
 
 	//TODO: Need to validate testcases: https://github.com/m-schen/matrixone/blob/3b58fe39a4c233739a8d3b9cd4fcd562fa2a1568/pkg/sql/plan/function/builtin/multi/split_part_test.go#L50
 	// I have skipped the scalar testcases. Please add if it is relevant.
-	return []tcTemp{
-		{
-			info: "test split_part",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,c"}, []bool{}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{","}, []bool{}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{1}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a"}, []bool{}),
-		},
-		{
-			info: "test split_part Error",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,c"}, []bool{}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{","}, []bool{}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{0}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), true, []string{"a"}, []bool{}),
-		},
+	return []scalarCase{
+		namedCase("test split_part",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a"}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,c"}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{","}, []bool{}),
+			NewFunctionTestInput(types.T_uint32.ToType(), []uint32{1}, []bool{}),
+		),
+		namedCase("test split_part Error",
+			wantFunctionError(types.T_varchar.ToType()),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,c"}, []bool{}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{","}, []bool{}),
+			NewFunctionTestInput(types.T_uint32.ToType(), []uint32{0}, []bool{}),
+		),
 	}
 
 }
 
 func TestSplitPart(t *testing.T) {
-	testCases := initSplitPart()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, SplitPart)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, SplitPart, initSplitPart())
 }
 
 func Test_castBinaryArrayToInt(t *testing.T) {
@@ -11020,7 +10247,7 @@ func Test_castBinaryArrayToInt(t *testing.T) {
 	}
 }
 
-func initTimeFormatTestCase(t *testing.T) []tcTemp {
+func initTimeFormatTestCase(t *testing.T) []scalarCase {
 	t.Helper()
 	parse := func(value string) types.Time {
 		parsed, err := types.ParseTime(value, 6)
@@ -11113,16 +10340,13 @@ func initTimeFormatTestCase(t *testing.T) []tcTemp {
 			wantNull:   []bool{true},
 		},
 	}
-	testCases := make([]tcTemp, 0, 18)
+	testCases := make([]scalarCase, 0, 18)
 	for _, tc := range cases {
-		testCases = append(testCases, tcTemp{
-			info: tc.info,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_time.ToType(), tc.values, tc.valueNull),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), tc.format, tc.formatNull),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, tc.wantNull),
-		})
+		testCases = append(testCases, namedCase(tc.info,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, tc.wantNull),
+			NewFunctionTestInput(types.T_time.ToType(), tc.values, tc.valueNull),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), tc.format, tc.formatNull),
+		))
 	}
 	for _, tc := range []struct {
 		format   string
@@ -11140,15 +10364,11 @@ func initTimeFormatTestCase(t *testing.T) []tcTemp {
 		{"时刻%", "时刻%", "-时刻%"},
 		{"%界%", "界%", "-界%"},
 	} {
-		testCases = append(testCases, tcTemp{
-			info: "test time_format - percent termination: " + tc.format,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_time.ToType(), []types.Time{t1, t6}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.format}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{tc.positive, tc.negative}, nil),
-		})
+		testCases = append(testCases, namedCase("test time_format - percent termination: "+tc.format,
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.positive, tc.negative}, nil),
+			NewFunctionTestInput(types.T_time.ToType(), []types.Time{t1, t6}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.format}, nil),
+		))
 	}
 	return testCases
 }
@@ -11158,9 +10378,7 @@ func TestTimeFormat(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, TimeFormat)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, TimeFormat, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -11301,36 +10519,26 @@ func TestSecToTimeMySQLRangeAndFraction(t *testing.T) {
 	max0 := types.MySQLTimeFunctionMaxForScale(0)
 
 	t.Run("signed integer saturates", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_int64.ToType(),
-				[]int64{3020399, 3020400, -3020399, -3020400, math.MaxInt64, math.MinInt64, 0},
-				[]bool{false, false, false, false, false, false, true})},
+		checkFunction(t, proc, SecToTime,
 			NewFunctionTestResult(types.T_time.ToType(), false,
 				[]types.Time{
 					max0, max0, -max0, -max0,
 					max0, -max0, 0,
-				},
-				[]bool{false, false, false, false, false, false, true}),
-			SecToTime)
-		ok, info := fcTC.RunAndFree()
-		require.True(t, ok, info)
+				}, []bool{false, false, false, false, false, false, true}),
+			NewFunctionTestInput(types.T_int64.ToType(),
+				[]int64{3020399, 3020400, -3020399, -3020400, math.MaxInt64, math.MinInt64, 0}, []bool{false, false, false, false, false, false, true}),
+		)
 	})
 
 	t.Run("unsigned integer saturates without wrapping", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{3020399, 3020400, math.MaxUint64}, nil)},
-			NewFunctionTestResult(types.T_time.ToType(), false,
-				[]types.Time{max0, max0, max0}, nil),
-			SecToTime)
-		ok, info := fcTC.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, SecToTime,
+			NewFunctionTestResult(types.T_time.ToType(), false, []types.Time{max0, max0, max0}, nil),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{3020399, 3020400, math.MaxUint64}, nil),
+		)
 	})
 
 	t.Run("floating point preserves microseconds", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_float64.ToTypeWithScale(6),
-				[]float64{2378.7, -2378.7, 1.0000004, 1.0000005, 3020399.9999991, 3020400, math.Inf(1), math.Inf(-1), math.NaN()}, nil)},
+		checkFunction(t, proc, SecToTime,
 			NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false,
 				[]types.Time{
 					types.TimeFromClock(false, 0, 39, 38, 700000),
@@ -11338,18 +10546,14 @@ func TestSecToTimeMySQLRangeAndFraction(t *testing.T) {
 					types.TimeFromClock(false, 0, 0, 1, 0),
 					types.TimeFromClock(false, 0, 0, 1, 1),
 					types.MySQLTimeFunctionMax, max0, max0, -max0, 0,
-				},
-				[]bool{false, false, false, false, false, false, false, false, true}),
-			SecToTime)
-		ok, info := fcTC.RunAndFree()
-		require.True(t, ok, info)
+				}, []bool{false, false, false, false, false, false, false, false, true}),
+			NewFunctionTestInput(types.T_float64.ToTypeWithScale(6),
+				[]float64{2378.7, -2378.7, 1.0000004, 1.0000005, 3020399.9999991, 3020400, math.Inf(1), math.Inf(-1), math.NaN()}, nil),
+		)
 	})
 
 	t.Run("exact decimal text preserves rounding and clamps exponents", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"2378.7", "-2378.7", "1.0000004", "1.0000005", "3020399.999999", "-3020399.999999", "3020400", "-3020400", "1e999999999", "-1e999999999", "1e-999999999", "foo", ""},
-				[]bool{false, false, false, false, false, false, false, false, false, false, false, false, true})},
+		checkFunction(t, proc, SecToTime,
 			NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false,
 				[]types.Time{
 					types.TimeFromClock(false, 0, 39, 38, 700000),
@@ -11358,11 +10562,10 @@ func TestSecToTimeMySQLRangeAndFraction(t *testing.T) {
 					types.TimeFromClock(false, 0, 0, 1, 1),
 					types.MySQLTimeFunctionMax, -types.MySQLTimeFunctionMax,
 					max0, -max0, max0, -max0, 0, 0, 0,
-				},
-				[]bool{false, false, false, false, false, false, false, false, false, false, false, false, true}),
-			SecToTime)
-		ok, info := fcTC.RunAndFree()
-		require.True(t, ok, info)
+				}, []bool{false, false, false, false, false, false, false, false, false, false, false, false, true}),
+			NewFunctionTestInput(types.T_varchar.ToType(),
+				[]string{"2378.7", "-2378.7", "1.0000004", "1.0000005", "3020399.999999", "-3020399.999999", "3020400", "-3020400", "1e999999999", "-1e999999999", "1e-999999999", "foo", ""}, []bool{false, false, false, false, false, false, false, false, false, false, false, false, true}),
+		)
 	})
 }
 
@@ -11377,12 +10580,10 @@ func TestSecToTimeOutOfRangeWarning(t *testing.T) {
 			session := &numericWarningSession{}
 			proc := testutil.NewProcess(t)
 			proc.Session = session
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{input},
+			checkFunction(t, proc, SecToTime,
 				NewFunctionTestResult(types.T_time.ToType(), false, []types.Time{types.MySQLTimeFunctionMaxForScale(0)}, nil),
-				SecToTime)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+				input,
+			)
 			wantWarnings := 1
 			if input.typ.Oid == types.T_varchar {
 				// A textual exponent beyond DECIMAL's conversion range retains
@@ -11406,14 +10607,12 @@ func TestSecToTimeVarcharConversionWarningsAreBounded(t *testing.T) {
 	session := &numericWarningSession{}
 	proc := testutil.NewProcess(t)
 	proc.Session = session
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(),
-			[]string{"foo", "1foo", "1e+", "1e-999999999", "3020400x", longInvalid}, nil)},
+	checkFunction(t, proc, SecToTime,
 		NewFunctionTestResult(types.T_time.ToType(), false,
 			[]types.Time{0, types.MicroSecsPerSec, types.MicroSecsPerSec, 0, types.MySQLTimeFunctionMaxForScale(0), 0}, nil),
-		SecToTime)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"foo", "1foo", "1e+", "1e-999999999", "3020400x", longInvalid}, nil),
+	)
 
 	// Each invalid conversion remains visible. A value that is both partially
 	// converted and outside TIME's range retains both diagnostics.
@@ -11432,14 +10631,11 @@ func TestSecToTimeVarcharDecimalConversionBoundaryWarnings(t *testing.T) {
 	session := &numericWarningSession{}
 	proc := testutil.NewProcess(t)
 	proc.Session = session
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(),
-			[]string{"1e-81", "1e-82", "1e80", "1e81"}, nil)},
+	checkFunction(t, proc, SecToTime,
 		NewFunctionTestResult(types.T_time.ToType(), false,
 			[]types.Time{0, 0, types.MySQLTimeFunctionMaxForScale(0), types.MySQLTimeFunctionMaxForScale(0)}, nil),
-		SecToTime)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"1e-81", "1e-82", "1e80", "1e81"}, nil),
+	)
 
 	// 1e-81 is a valid DECIMAL value which simply rounds to zero. 1e-82
 	// underflows DECIMAL, whereas 1e81 has both a DECIMAL conversion warning
@@ -11460,13 +10656,11 @@ func TestSecToTimeVarcharMantissaOverflowBeforeExponent(t *testing.T) {
 	session := &numericWarningSession{}
 	proc := testutil.NewProcess(t)
 	proc.Session = session
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{valid, overflow}, nil)},
+	checkFunction(t, proc, SecToTime,
 		NewFunctionTestResult(types.T_time.ToType(), false,
 			[]types.Time{types.MicroSecsPerSec, types.MySQLTimeFunctionMaxForScale(0)}, nil),
-		SecToTime)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{valid, overflow}, nil),
+	)
 	// The overflowing mantissa produces its DECIMAL diagnostic and the
 	// independent SEC_TO_TIME range diagnostic; the adjacent 81-digit control
 	// remains exactly one second with no warning.
@@ -13876,12 +13070,9 @@ func TestMoWinTruncateTimestampCanonicalizesDSTGapIdempotently(t *testing.T) {
 }
 
 func TestMoWinTruncateTimestampOverloadDoesNotCastToDatetime(t *testing.T) {
-	got, err := GetFunctionByName(
-		context.Background(),
+	got := mustResolveFunction(t, context.Background(),
 		"mo_win_truncate",
-		[]types.Type{types.T_timestamp.ToTypeWithScale(6), types.T_int64.ToType(), types.T_int64.ToType()},
-	)
-	require.NoError(t, err)
+		[]types.Type{types.T_timestamp.ToTypeWithScale(6), types.T_int64.ToType(), types.T_int64.ToType()})
 	_, shouldCast := got.ShouldDoImplicitTypeCast()
 	require.False(t, shouldCast)
 	_, overloadID := DecodeOverloadID(got.GetEncodedOverloadID())
@@ -14428,88 +13619,69 @@ func Test_doDateStringSub_Edge(t *testing.T) {
 	require.Error(t, err)
 }
 
-func initGetFormatTestCase() []tcTemp {
-	cases := []tcTemp{
-		{
-			info:   "get_format date usa",
-			inputs: []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"DATE"}, []bool{false}), NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"USA"}, []bool{false})},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%m.%d.%Y"}, []bool{false}),
-		},
-		{
-			info:   "get_format datetime jis",
-			inputs: []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"DATETIME"}, []bool{false}), NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"JIS"}, []bool{false})},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%Y-%m-%d %H:%i:%s"}, []bool{false}),
-		},
-		{
-			info:   "get_format time iso",
-			inputs: []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"TIME"}, []bool{false}), NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"ISO"}, []bool{false})},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%H:%i:%s"}, []bool{false}),
-		},
-		{
-			info:   "get_format timestamp eur",
-			inputs: []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"TIMESTAMP"}, []bool{false}), NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"EUR"}, []bool{false})},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%Y-%m-%d %H.%i.%s"}, []bool{false}),
-		},
+func initGetFormatTestCase() []scalarCase {
+	cases := []scalarCase{
+		namedCase("get_format date usa",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%m.%d.%Y"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"DATE"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"USA"}, nil),
+		),
+		namedCase("get_format datetime jis",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%Y-%m-%d %H:%i:%s"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"DATETIME"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"JIS"}, nil),
+		),
+		namedCase("get_format time iso",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%H:%i:%s"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"TIME"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"ISO"}, nil),
+		),
+		namedCase("get_format timestamp eur",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"%Y-%m-%d %H.%i.%s"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"TIMESTAMP"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"EUR"}, nil),
+		),
 	}
 	return cases
 }
 
 func TestGetFormat(t *testing.T) {
-	testCases := initGetFormatTestCase()
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, GetFormat)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	checkFunctionCases(t, GetFormat, initGetFormatTestCase())
 }
 
 func TestEltHandlesUnsignedAndBitOverflowIndexes(t *testing.T) {
-	testCases := []tcTemp{
-		{
-			info: "elt uint64 overflow returns null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 2, math.MaxUint64}, []bool{false, false, false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"b"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a", "b", ""}, []bool{false, false, true}),
-		},
-		{
-			info: "elt bit overflow returns null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{1, 2, math.MaxUint64}, []bool{false, false, false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"b"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a", "b", ""}, []bool{false, false, true}),
-		},
+	testCases := []scalarCase{
+		namedCase("elt uint64 overflow returns null",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a", "b", ""}, []bool{false, false, true}),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 2, math.MaxUint64}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"b"}, nil),
+		),
+		namedCase("elt bit overflow returns null",
+			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a", "b", ""}, []bool{false, false, true}),
+			NewFunctionTestInput(types.T_bit.ToType(), []uint64{1, 2, math.MaxUint64}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"b"}, nil),
+		),
 	}
 
 	proc := testutil.NewProcess(t)
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Elt)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, Elt, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func TestEltCoversSignedIndexPaths(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Run("int64 path returns null for null string and out of range indexes", func(t *testing.T) {
-		tc := tcTemp{
-			info: "elt int64 path",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 2, 3, -1, 0}, []bool{false, false, false, false, false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"b", "b", "b", "b", "b"}, []bool{false, true, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a", "", "", "", ""}, []bool{false, true, true, true, true}),
-		}
-
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Elt)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, Elt, "elt int64 path",
+			NewFunctionTestResult(types.T_varchar.ToType(), false,
+				[]string{"a", "", "", "", ""}, []bool{false, true, true, true, true}),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 2, 3, -1, 0}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(),
+				[]string{"b", "b", "b", "b", "b"}, []bool{false, true, false, false, false}),
+		)
 	})
 
 	testIndex := func(t *testing.T, indexType types.Type, indexValues any) {
@@ -14578,18 +13750,12 @@ func TestParameterIntervalsCoverSegmentNearEpsilonBoundary(t *testing.T) {
 
 func TestConvertTzZeroDatetimeReturnsNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{types.ZeroDatetime}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"+00:00"}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"+01:00"}, nil),
-		},
+	checkFunction(t, proc, ConvertTz,
 		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
-		ConvertTz,
+		NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{types.ZeroDatetime}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"+00:00"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"+01:00"}, nil),
 	)
-	succeed, info := testCase.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
@@ -14729,9 +13895,7 @@ func TestAddAndSubTimeZeroTemporalReturnsNull(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc, []FunctionTestInput{test.input, timeArg}, test.expect, test.fn)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, test.fn, test.expect, test.input, timeArg)
 		})
 	}
 }
@@ -14751,25 +13915,22 @@ func TestStringTimeArithmeticKeepsTimeDomain(t *testing.T) {
 		{"sub", SubTime, []string{"11:00:00", "838:59:58", "35:32:52.623456", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			case1 := NewFunctionTestCase(proc, []FunctionTestInput{first, second},
-				NewFunctionTestResult(types.New(types.T_varchar, 0, 6), false, tc.want, []bool{false, false, false, true}), tc.fn)
-			ok, info := case1.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.New(types.T_varchar, 0, 6), false, tc.want, []bool{false, false, false, true}),
+				first,
+				second,
+			)
 		})
 	}
 }
 
 func TestTimeDiffStringRejectsMixedKinds(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	case1 := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-01-02 12:00:00"}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"01:00:00"}, nil),
-		},
+	checkFunction(t, proc, TimeDiffString,
 		NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false, []types.Time{0}, []bool{true}),
-		TimeDiffString)
-	ok, info := case1.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-01-02 12:00:00"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"01:00:00"}, nil),
+	)
 }
 
 func TestTimeDiffZeroDatetimeReturnsNull(t *testing.T) {
@@ -14821,9 +13982,7 @@ func TestTimeDiffZeroDatetimeReturnsNull(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc, test.inputs, test.expect, test.fn)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, test.fn, test.expect, test.inputs...)
 		})
 	}
 }
@@ -14844,14 +14003,11 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff legacy planar", fn: StHausdorffDistance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom4326, []string{lineA}, []bool{false}),
-					NewFunctionTestInput(geom4326, []string{lineB}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1}, nil),
+				NewFunctionTestInput(geom4326, []string{lineA}, nil),
+				NewFunctionTestInput(geom4326, []string{lineB}, nil),
+			)
 		})
 	}
 
@@ -14872,14 +14028,11 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff legacy planar 3857", fn: StHausdorffDistance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom3857, []string{line3857A}, []bool{false}),
-					NewFunctionTestInput(geom3857, []string{line3857B}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{4}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{4}, nil),
+				NewFunctionTestInput(geom3857, []string{line3857A}, nil),
+				NewFunctionTestInput(geom3857, []string{line3857B}, nil),
+			)
 		})
 	}
 	for _, tc := range []struct {
@@ -14898,14 +14051,11 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 			require.NoError(t, err)
 			rightWKB, err := geo.WriteWKBFloat32(right)
 			require.NoError(t, err)
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom3857_32, []string{string(leftWKB)}, []bool{false}),
-					NewFunctionTestInput(geom3857_32, []string{string(rightWKB)}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float32.ToType(), false, []float32{4}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float32.ToType(), false, []float32{4}, nil),
+				NewFunctionTestInput(geom3857_32, []string{string(leftWKB)}, nil),
+				NewFunctionTestInput(geom3857_32, []string{string(rightWKB)}, nil),
+			)
 		})
 	}
 
@@ -14917,14 +14067,11 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff geodetic", fn: StHausdorffDistanceGeodetic},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom4326, []string{lineA}, []bool{false}),
-					NewFunctionTestInput(geom4326, []string{lineB}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{oneDegreeMeters}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{oneDegreeMeters}, nil),
+				NewFunctionTestInput(geom4326, []string{lineA}, nil),
+				NewFunctionTestInput(geom4326, []string{lineB}, nil),
+			)
 		})
 	}
 
@@ -14948,14 +14095,11 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff legacy geometry32 planar", fn: StHausdorffDistance32},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom4326_32, []string{g32(lineA)}, []bool{false}),
-					NewFunctionTestInput(geom4326_32, []string{g32(lineB)}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float32.ToType(), false, []float32{1}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float32.ToType(), false, []float32{1}, nil),
+				NewFunctionTestInput(geom4326_32, []string{g32(lineA)}, nil),
+				NewFunctionTestInput(geom4326_32, []string{g32(lineB)}, nil),
+			)
 		})
 	}
 	for _, tc := range []struct {
@@ -14966,14 +14110,11 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff geodetic geometry32", fn: StHausdorffDistanceGeodetic32},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom4326_32, []string{g32(lineA)}, []bool{false}),
-					NewFunctionTestInput(geom4326_32, []string{g32(lineB)}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float32.ToType(), false, []float32{float32(oneDegreeMeters)}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float32.ToType(), false, []float32{float32(oneDegreeMeters)}, nil),
+				NewFunctionTestInput(geom4326_32, []string{g32(lineA)}, nil),
+				NewFunctionTestInput(geom4326_32, []string{g32(lineB)}, nil),
+			)
 		})
 	}
 
@@ -14986,15 +14127,12 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff", fn: StHausdorffDistanceWithUnit},
 	} {
 		t.Run(tc.name+" kilometre", func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom4326, []string{lineA}, []bool{false}),
-					NewFunctionTestInput(geom4326, []string{lineB}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"kilometre"}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{oneDegreeMeters / 1000}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{oneDegreeMeters / 1000}, nil),
+				NewFunctionTestInput(geom4326, []string{lineA}, nil),
+				NewFunctionTestInput(geom4326, []string{lineB}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"kilometre"}, nil),
+			)
 		})
 	}
 
@@ -15011,14 +14149,12 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff", fn: StHausdorffDistanceWithUnit},
 	} {
 		t.Run(tc.name+" rejects SRID 0 units", func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom0, []string{lineA}, []bool{false}),
-					NewFunctionTestInput(geom0, []string{lineB}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"metre"}, []bool{false}),
-				}, unitError, tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				unitError,
+				NewFunctionTestInput(geom0, []string{lineA}, nil),
+				NewFunctionTestInput(geom0, []string{lineB}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"metre"}, nil),
+			)
 		})
 	}
 
@@ -15065,14 +14201,12 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "hausdorff", fn: StHausdorffDistanceWithUnit},
 	} {
 		t.Run(tc.name+" NULL unit masks SRID mismatch", func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom0, []string{lineA}, []bool{false}),
-					NewFunctionTestInput(geom4326, []string{lineB}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"metre"}, []bool{true}),
-				}, NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0}, []bool{true}),
+				NewFunctionTestInput(geom0, []string{lineA}, nil),
+				NewFunctionTestInput(geom4326, []string{lineB}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"metre"}, []bool{true}),
+			)
 		})
 	}
 
@@ -15110,14 +14244,12 @@ func TestGeodeticDiscreteDistanceDispatchAndUnits(t *testing.T) {
 		{name: "frechet", fn: StFrechetDistanceWithUnit32},
 	} {
 		t.Run(tc.name+" geometry32 unit", func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(geom32, []string{line32(lineA)}, []bool{false}),
-					NewFunctionTestInput(geom32, []string{line32(lineB)}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"kilometre"}, []bool{false}),
-				}, NewFunctionTestResult(types.T_float32.ToType(), false, []float32{float32(oneDegreeMeters / 1000)}, []bool{false}), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_float32.ToType(), false, []float32{float32(oneDegreeMeters / 1000)}, nil),
+				NewFunctionTestInput(geom32, []string{line32(lineA)}, nil),
+				NewFunctionTestInput(geom32, []string{line32(lineB)}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"kilometre"}, nil),
+			)
 		})
 	}
 }
@@ -15303,12 +14435,10 @@ func TestSpatialDistanceUnitOverloadsResolve(t *testing.T) {
 			} else {
 				name = "st_hausdorffdistance"
 			}
-			resolved, err := GetFunctionByName(context.Background(), name, tc.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), name, tc.args)
 			require.Equal(t, tc.want, resolved.overloadId)
 			if tc.legacyArgs != nil {
-				legacy, err := GetFunctionByName(context.Background(), name, tc.legacyArgs)
-				require.NoError(t, err)
+				legacy := mustResolveFunction(t, context.Background(), name, tc.legacyArgs)
 				require.Equal(t, tc.legacyWant, legacy.overloadId)
 			}
 		})
@@ -15399,8 +14529,7 @@ func TestSpatialDistanceRegisteredExecutors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), tc.function, tc.argTypes)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.function, tc.argTypes)
 			inputs := make([]*vector.Vector, len(tc.inputTypes))
 			for i, typ := range tc.inputTypes {
 				input := newVectorByType(mp, typ, tc.values[i], nil)
@@ -15479,8 +14608,7 @@ func TestDecimalPrecisionKernelSelection(t *testing.T) {
 		for _, name := range []string{"ceil", "floor", "round"} {
 			t.Run(oid.String()+"/"+name, func(t *testing.T) {
 				typ := types.New(oid, width, 0)
-				resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{typ, types.T_int64.ToType()})
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{typ, types.T_int64.ToType()})
 				overload, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 				require.NoError(t, err)
 				kernel, _, cleanup, _ := overload.GetExecuteMethod()
@@ -15663,8 +14791,7 @@ func TestDateStringInterval(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			warnings.warnings = nil
-			bound, err := GetFunctionByName(proc.Ctx, tc.op, []types.Type{tc.typ.ToType(), types.T_int64.ToType(), types.T_int64.ToType()})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, proc.Ctx, tc.op, []types.Type{tc.typ.ToType(), types.T_int64.ToType(), types.T_int64.ToType()})
 			require.Equal(t, tc.typ, bound.GetReturnType().Oid)
 			op, err := GetFunctionById(proc.Ctx, bound.GetEncodedOverloadID())
 			require.NoError(t, err)
@@ -15672,7 +14799,7 @@ func TestDateStringInterval(t *testing.T) {
 				NewFunctionTestConstInput(tc.typ.ToType(), []string{tc.input}, nil),
 				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.diff}, nil),
 				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(tc.unit)}, nil),
-			}, NewFunctionTestResult(tc.typ.ToType(), false, []string{tc.want}, []bool{tc.null}), executeLogicOfOverload(op.newOp()))
+			}, NewFunctionTestResult(tc.typ.ToType(), false, []string{tc.want}, []bool{tc.null}), op.testEval(t))
 			defer c.Free()
 			ok, info := c.Run()
 			require.True(t, ok, info)

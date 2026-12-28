@@ -21,7 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -39,12 +38,8 @@ func TestImplicitLoadScanSkipsGeneratedColumns(t *testing.T) {
 		{"no primary key", "create table gen_gap(a int, g int as (a*2) stored, b varchar(5), c int)", []string{"a", "b", "c"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-			create, err := mysql.ParseOne(t.Context(), tc.create, 1)
-			require.NoError(t, err)
-			defer create.Free()
-			ddl, err := BuildPlan(ctx, create, false, nil)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, true)
+			ddl := mustPlanWithContext(t, t.Context(), ctx, tc.create)
 			table := ddl.GetDdl().GetCreateTable().TableDef
 			table.TblId = 990137
 			table.Name2ColIndex = make(map[string]int32, len(table.Cols))
@@ -54,15 +49,14 @@ func TestImplicitLoadScanSkipsGeneratedColumns(t *testing.T) {
 			ctx.tables["gen_gap"] = table
 			ctx.objects["gen_gap"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "gen_gap"}
 
-			load, err := mysql.ParseOne(t.Context(),
-				"load data inline format='csv', data='1,11,21' into table gen_gap fields terminated by ','", 1)
-			require.NoError(t, err)
+			load := mustParseStmt(t, t.Context(),
+				"load data inline format='csv', data='1,11,21' into table gen_gap fields terminated by ','")
 			defer load.Free()
 			// Inspect the binder output: with the mock catalog the full BuildPlan
 			// falls back to the legacy LOAD planner, which has its own mapping.
 			builder := NewQueryBuilder(planpb.Query_INSERT, ctx, false, true)
 			bindCtx := NewBindContext(builder, nil)
-			_, err = builder.bindLoad(load.(*tree.Load), bindCtx)
+			_, err := builder.bindLoad(load.(*tree.Load), bindCtx)
 			if err != nil {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML), err.Error())
 			}

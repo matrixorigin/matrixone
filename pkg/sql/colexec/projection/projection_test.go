@@ -46,12 +46,7 @@ func makeTestCases(t *testing.T) []projectionTestCase {
 			},
 			arg: &Projection{
 				ProjectList: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-						Typ: plan.Type{
-							Id: int32(types.T_int32),
-						},
-					},
+					plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""),
 				},
 			},
 		},
@@ -252,10 +247,7 @@ func TestGroupingSetProjectionRejectsInvalidMetadata(t *testing.T) {
 }
 
 func makeProjectionCol(pos int32, typ types.T) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(typ)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ)}, 0, pos, "")
 }
 
 func resetChildren(arg *Projection, m *mpool.MPool) *colexec.MockOperator {

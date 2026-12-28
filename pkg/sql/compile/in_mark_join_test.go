@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
@@ -192,7 +193,7 @@ func TestCompileJoinFallsBackForUnprovenMaterializedMarkKey(t *testing.T) {
 }
 
 func TestCompileBroadcastCompositeMarkExpressionsUseHashJoin(t *testing.T) {
-	compilerCtx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	compilerCtx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	statements, err := mysql.Parse(
 		compilerCtx.GetContext(),
 		`select (n.n_nationkey + 0, n.n_regionkey + 0) in (
@@ -275,7 +276,7 @@ func TestCompileBroadcastCompositeMarkExpressionsUseHashJoin(t *testing.T) {
 }
 
 func TestCompileNullableNotExistsAntiJoinUsesHashJoin(t *testing.T) {
-	compilerCtx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	compilerCtx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	statements, err := mysql.Parse(
 		compilerCtx.GetContext(),
 		`select n.n_nationkey
@@ -340,7 +341,7 @@ func TestCompileArithmeticExistenceUsesHashJoin(t *testing.T) {
 		{"nullable disjunction", `select exists (select 1 from tpch.region r where r.r_comment=n.n_comment or r.r_comment=n.n_name) from tpch.nation n`, plan.Node_MARK, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 			statements, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
 			require.NoError(t, err)
 			require.Len(t, statements, 1)
@@ -549,27 +550,15 @@ func makeMarkJoinTestMixedSideCondition(t *testing.T) *plan.Expr {
 	equal, err := function.GetFunctionByName(context.Background(), "=", []types.Type{typ, typ})
 	require.NoError(t, err)
 
-	mixedOperand := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: plus.GetEncodedOverloadID(), ObjName: "+"},
-			Args: []*plan.Expr{
-				makeMarkJoinTestColumn(1, 1, true),
-				makeMarkJoinTestColumn(0, 1, true),
-			},
-		}},
-	}
+	mixedOperand := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, &plan.ObjectRef{Obj: plus.GetEncodedOverloadID(), ObjName: "+"}, []*plan.Expr{
+		makeMarkJoinTestColumn(1, 1, true),
+		makeMarkJoinTestColumn(0, 1, true),
+	})
 
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="},
-			Args: []*plan.Expr{
-				mixedOperand,
-				makeMarkJoinTestColumn(0, 2, true),
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, &plan.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="}, []*plan.Expr{
+		mixedOperand,
+		makeMarkJoinTestColumn(0, 2, true),
+	})
 }
 
 func TestConstructBroadcastHashBuildForMark(t *testing.T) {
@@ -622,36 +611,15 @@ func makeMarkJoinTestCondition(t *testing.T, name string, colPos int32, notNulla
 		args[i] = makeMarkJoinTestColumn(int32(i), colPos, notNullable)
 	}
 
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: notNullable,
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     overload.GetEncodedOverloadID(),
-					ObjName: name,
-				},
-				Args: args,
-			},
-		},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool), NotNullable: notNullable},
+		&plan.ObjectRef{Obj: overload.GetEncodedOverloadID(), ObjName: name},
+		args,
+	)
 }
 
 func makeMarkJoinTestColumn(relPos, colPos int32, notNullable bool) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: notNullable,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: notNullable}, relPos, colPos, "")
 }
 
 func TestJoinKeysRejectMixedOperandAndRetainResidual(t *testing.T) {

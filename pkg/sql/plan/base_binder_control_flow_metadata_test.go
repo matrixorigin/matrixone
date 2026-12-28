@@ -21,8 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,25 +37,21 @@ func TestBindControlFlowMetadata(t *testing.T) {
 			{name: "selected text", condition: false, wantDomain: possibleStringDomainText},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				selected, err := BindFuncExprImplByPlanExpr(ctx, "if", []*planpb.Expr{
+				selected := mustBindFunction(t, ctx, "if", []*planpb.Expr{
 					makePlan2BoolConstExprWithType(test.condition),
 					makePlan2VarBinaryConstExprWithType("e4bda0e5a5bd"),
 					makePlan2StringConstExprWithType("你好"),
 				})
-				require.NoError(t, err)
 				require.Equal(t, test.wantDomain, possibleStringDomainsForExpr(selected))
 
-				left, err := BindFuncExprImplByPlanExpr(ctx, "left", []*planpb.Expr{
+				left := mustBindFunction(t, ctx, "left", []*planpb.Expr{
 					selected, makePlan2Int64ConstExprWithType(2),
 				})
-				require.NoError(t, err)
-				substring, err := BindFuncExprImplByPlanExpr(ctx, "substring", []*planpb.Expr{
+				substring := mustBindFunction(t, ctx, "substring", []*planpb.Expr{
 					left, makePlan2Int64ConstExprWithType(2), makePlan2Int64ConstExprWithType(1),
 				})
-				require.NoError(t, err)
 
-				hex, err := BindFuncExprImplByPlanExpr(ctx, "hex", []*planpb.Expr{substring})
-				require.NoError(t, err)
+				hex := mustBindFunction(t, ctx, "hex", []*planpb.Expr{substring})
 				require.Equal(t, int32(types.T_varchar), hex.Typ.Id)
 				if test.condition {
 					require.Equal(t, int32(2), hex.Typ.Width)
@@ -69,24 +63,22 @@ func TestBindControlFlowMetadata(t *testing.T) {
 	})
 
 	t.Run("if mixed string numeric keeps bounded varchar", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "if", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "if", []*planpb.Expr{
 			makePlan2BoolConstExprWithType(true),
 			makePlan2StringConstExprWithType("2"),
 			makePlan2Int64ConstExprWithType(3),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 		require.Equal(t, int32(2), expr.Typ.Width)
 		require.True(t, expr.Typ.NotNullable)
 	})
 
 	t.Run("if signed unsigned promotes to decimal", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "if", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "if", []*planpb.Expr{
 			makePlan2BoolConstExprWithType(true),
 			makePlan2Uint64ConstExprWithType(1),
 			makePlan2Int64ConstExprWithType(-1),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_decimal128), expr.Typ.Id)
 		require.Equal(t, int32(21), expr.Typ.Width)
 		require.Zero(t, expr.Typ.Scale)
@@ -94,12 +86,11 @@ func TestBindControlFlowMetadata(t *testing.T) {
 	})
 
 	t.Run("coalesce is non-null when an argument is non-null", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "coalesce", []*planpb.Expr{
 			MakePlan2NullTextConstExprWithType(""),
 			makePlan2StringConstExprWithType("8"),
 			makePlan2Int64ConstExprWithType(9),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 		require.Equal(t, int32(2), expr.Typ.Width)
 		require.True(t, expr.Typ.NotNullable)
@@ -148,8 +139,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "if", test.args)
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, "if", test.args)
 			require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 			require.Equal(t, int32(types.MaxVarcharLen), expr.Typ.Width)
 
@@ -210,8 +200,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, test.function, test.args)
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, test.function, test.args)
 			require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 			require.Equal(t, test.width, expr.Typ.Width)
 		})
@@ -239,8 +228,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, test.function, test.args)
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, test.function, test.args)
 			require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 			require.Equal(t, int32(3), expr.Typ.Width)
 			for _, arg := range expr.GetF().Args {
@@ -284,8 +272,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 			decimal.Typ.Width = 8
 			decimal.Typ.Scale = 2
 
-			expr, err := BindFuncExprImplByPlanExpr(ctx, test.function, test.args(decimal))
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, test.function, test.args(decimal))
 			require.True(t, types.T(expr.Typ.Id).IsDecimal())
 			require.Equal(t, int32(8), expr.Typ.Width)
 			require.Equal(t, int32(2), expr.Typ.Scale)
@@ -337,8 +324,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 				temporal.Typ.Scale = 6
 			}
 
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", test.args(temporal))
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, "coalesce", test.args(temporal))
 			require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 			require.Equal(t, test.width, expr.Typ.Width)
 		})
@@ -376,74 +362,62 @@ func TestBindControlFlowMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			value := &planpb.Expr{
-				Typ:  planpb.Type{Id: int32(test.typ.Oid), Width: test.typ.Width, Scale: test.typ.Scale},
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-			}
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{
+			value := GetColExpr(planpb.Type{Id: int32(test.typ.Oid), Width: test.typ.Width, Scale: test.typ.Scale}, 0, 0)
+			expr := mustBindFunction(t, ctx, "coalesce", []*planpb.Expr{
 				makePlan2StringConstExprWithType("x"),
 				makePlan2Int64ConstExprWithType(1),
 				value,
 			})
-			require.NoError(t, err)
 			require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 			require.Equal(t, test.width, expr.Typ.Width)
 		})
 	}
 
 	t.Run("json uses unbounded text", func(t *testing.T) {
-		value := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_json)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{
+		value := GetColExpr(planpb.Type{Id: int32(types.T_json)}, 0, 0)
+		expr := mustBindFunction(t, ctx, "coalesce", []*planpb.Expr{
 			makePlan2StringConstExprWithType("x"),
 			makePlan2Int64ConstExprWithType(1),
 			value,
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_text), expr.Typ.Id)
 		require.Zero(t, expr.Typ.Width)
 	})
 
 	t.Run("greatest remains nullable in metadata", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "greatest", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "greatest", []*planpb.Expr{
 			makePlan2DateConstExprWithType(0),
 			makePlan2DateConstExprWithType(1),
 		})
-		require.NoError(t, err)
 		require.False(t, expr.Typ.NotNullable)
 	})
 
 	t.Run("case temporal promotion remains nullable in metadata", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "case", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "case", []*planpb.Expr{
 			makePlan2BoolConstExprWithType(true),
 			makePlan2DateConstExprWithType(0),
 			makePlan2DateTimeConstExprWithType(0),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
 		require.False(t, expr.Typ.NotNullable)
 	})
 
 	t.Run("case temporal promotion in else remains nullable in metadata", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "case", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "case", []*planpb.Expr{
 			makePlan2BoolConstExprWithType(false),
 			makePlan2DateTimeConstExprWithType(0),
 			makePlan2DateConstExprWithType(0),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
 		require.False(t, expr.Typ.NotNullable)
 	})
 
 	t.Run("case binary character uses literal byte metadata", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "case", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "case", []*planpb.Expr{
 			makePlan2BoolConstExprWithType(true),
 			makePlan2VarBinaryConstExprWithType("a"),
 			makePlan2StringConstExprWithType("bc"),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_varbinary), expr.Typ.Id)
 		require.Equal(t, int32(8), expr.Typ.Width)
 		require.True(t, expr.Typ.NotNullable)
@@ -493,8 +467,7 @@ func TestBindControlFlowMetadata(t *testing.T) {
 				low = makePlan2DateTimeConstExprWithType(0)
 				low.Typ.Scale, low.Typ.Width = 3, 3
 			}
-			expr, err := BindFuncExprImplByPlanExpr(ctx, test.fn, test.args(high, low))
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, test.fn, test.args(high, low))
 			require.Equal(t, int32(test.oid), expr.Typ.Id)
 			require.Equal(t, int32(6), expr.Typ.Scale)
 			require.Equal(t, int32(6), expr.Typ.Width)
@@ -502,24 +475,22 @@ func TestBindControlFlowMetadata(t *testing.T) {
 	}
 
 	t.Run("if binary character uses literal byte metadata", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "if", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "if", []*planpb.Expr{
 			makePlan2BoolConstExprWithType(true),
 			makePlan2VarBinaryConstExprWithType("a"),
 			makePlan2StringConstExprWithType("bc"),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_varbinary), expr.Typ.Id)
 		require.Equal(t, int32(8), expr.Typ.Width)
 		require.True(t, expr.Typ.NotNullable)
 	})
 
 	t.Run("binary character column keeps conservative capacity", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "if", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx, "if", []*planpb.Expr{
 			makePlan2BoolConstExprWithType(true),
 			makePlan2VarBinaryConstExprWithType("a"),
 			{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 2}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}},
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_varbinary), expr.Typ.Id)
 		require.Equal(t, int32(8), expr.Typ.Width)
 	})
@@ -577,12 +548,10 @@ func TestBuildControlFlowTemporalFSPMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 			defer stmt.Free()
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -596,10 +565,7 @@ func TestBuildControlFlowTemporalFSPMetadata(t *testing.T) {
 func TestBindControlFlowTemporalFSPMetadataProtocolFence(t *testing.T) {
 	ctx := context.Background()
 	condition := func(pos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return GetColExpr(planpb.Type{Id: int32(types.T_bool)}, 0, pos)
 	}
 	timestamp := func() *planpb.Expr {
 		expr := makePlan2TimestampConstExprWithType(0)
@@ -634,8 +600,7 @@ func TestBindControlFlowTemporalFSPMetadataProtocolFence(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, test.function, test.args())
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, test.function, test.args())
 			require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
 			require.Equal(t, int32(6), expr.Typ.Scale)
 			require.Equal(t, int32(6), expr.Typ.Width)
@@ -685,41 +650,30 @@ func TestBindControlFlowBinaryCharacterCharsetWidth(t *testing.T) {
 }
 
 func TestBuildCaseSignedUnsignedMetadataWithNull(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "leading null",
-			sql: `select case
+	for _, test := range []namedSQL{
+		{"leading null",
+			`select case
 				when false then null
 				when true then cast(18446744073709551615 as unsigned)
 				else cast(-1 as signed)
-			end`,
-		},
-		{
-			name: "middle null",
-			sql: `select case
+			end`},
+		{"middle null",
+			`select case
 				when false then cast(18446744073709551615 as unsigned)
 				when false then null
 				else cast(-1 as signed)
-			end`,
-		},
-		{
-			name: "trailing null",
-			sql: `select case
+			end`},
+		{"trailing null",
+			`select case
 				when true then cast(18446744073709551615 as unsigned)
 				when false then cast(-1 as signed)
 				else null
-			end`,
-		},
+			end`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -737,11 +691,9 @@ func TestBuildControlFlowUTF8MB4BinaryWidth(t *testing.T) {
 		`select if(0, _binary 0x61, "😀") as c`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -762,11 +714,9 @@ func TestBuildControlFlowBinaryCharacterLiteralWidth(t *testing.T) {
 		{sql: `select case when 1 then _binary 'a' else '😀' end as c`, width: 4},
 	} {
 		t.Run(test.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -816,11 +766,9 @@ func TestBuildControlFlowDecimalStringMetadataWidth(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -831,32 +779,22 @@ func TestBuildControlFlowDecimalStringMetadataWidth(t *testing.T) {
 }
 
 func TestBuildControlFlowTimeVarcharMetadata(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "case",
-			sql: `select case
+	for _, test := range []namedSQL{
+		{"case",
+			`select case
 				when false then 'x'
 				when false then 1
 				else cast('12:34:56.123456' as time(6))
-			end`,
-		},
-		{
-			name: "coalesce",
-			sql: `select coalesce(
+			end`},
+		{"coalesce", `select coalesce(
 				'x',
 				1,
-				cast('12:34:56.123456' as time(6)))`,
-		},
+				cast('12:34:56.123456' as time(6)))`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -907,11 +845,9 @@ func TestBuildControlFlowTypedNullVarcharMetadata(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -922,7 +858,7 @@ func TestBuildControlFlowTypedNullVarcharMetadata(t *testing.T) {
 }
 
 func TestBuildControlFlowTextFamilyMetadataFromColumns(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["text_family"] = &planpb.TableDef{
 		TblId:     1001,
 		Name:      "text_family",
@@ -946,12 +882,7 @@ func TestBuildControlFlowTextFamilyMetadataFromColumns(t *testing.T) {
 		{name: "coalesce tiny", sql: "select coalesce(tiny_col, tiny_col) from text_family", width: types.MaxTinyTextLen},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-
-			pl, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustPlanWithContext(t, context.Background(), ctx, test.sql)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -967,11 +898,9 @@ func TestBuildCaseSameFixedBinaryMetadata(t *testing.T) {
 		`select if(true, cast('a' as binary(4)), cast('b' as binary(4)))`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -987,11 +916,9 @@ func TestBuildControlFlowDifferentFixedBinaryMetadata(t *testing.T) {
 		`select if(true, cast('a' as binary(4)), cast('b' as binary(8)))`,
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -1039,11 +966,9 @@ func TestBuildCaseBinaryMetadataWithNullBranches(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -1144,8 +1069,7 @@ func TestUnquotedDecimal256LiteralKeepsAllDigits(t *testing.T) {
 				require.Equal(t, test.value, expr.GetF().Args[0].GetLit().GetSval())
 			}
 
-			stmt, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+test.value)
-			require.NoError(t, err)
+			stmt := mustPlanSQL(t, "select "+test.value)
 			root := stmt.GetQuery().Nodes[stmt.GetQuery().Steps[len(stmt.GetQuery().Steps)-1]]
 			require.Len(t, root.ProjectList, 1)
 			require.Equal(t, int32(test.want), root.ProjectList[0].Typ.Id, root.ProjectList[0].String())
@@ -1159,8 +1083,7 @@ func TestUnquotedDecimal256LiteralKeepsAllDigits(t *testing.T) {
 }
 
 func TestUnquotedScientificLiteralKeepsExistingFloatPath(t *testing.T) {
-	stmt, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select 12345678901234567890123456789012345678e-30")
-	require.NoError(t, err)
+	stmt := mustPlanSQL(t, "select 12345678901234567890123456789012345678e-30")
 	root := stmt.GetQuery().Nodes[stmt.GetQuery().Steps[len(stmt.GetQuery().Steps)-1]]
 	require.Len(t, root.ProjectList, 1)
 	require.Equal(t, int32(types.T_float64), root.ProjectList[0].Typ.Id, root.ProjectList[0].String())
@@ -1181,7 +1104,7 @@ func TestUnquotedDecimalLiteralRejectsBeyondDecimal256Precision(t *testing.T) {
 			// These cases must go through the parser and binder as well. The
 			// parser classifies a decimal point as P_float64; falling back to
 			// astExpr.Float64 there would hide the Decimal256 range error.
-			_, err = runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+test.value)
+			_, err = runOneStmt(newTestOptimizer(t), t, "select "+test.value)
 			require.Error(t, err)
 		})
 	}
@@ -1220,8 +1143,7 @@ func TestUnquotedDecimalLiteralNormalizesSpellingBeforeParsing(t *testing.T) {
 			require.Equal(t, test.wantCanonical, expr.GetF().Args[0].GetLit().GetSval())
 			require.True(t, expr.GetF().Args[0].GetLit().GetDecimalLiteralRequiresV82(), expr.String())
 
-			stmt, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+test.value)
-			require.NoError(t, err)
+			stmt := mustPlanSQL(t, "select "+test.value)
 			root := stmt.GetQuery().Nodes[stmt.GetQuery().Steps[len(stmt.GetQuery().Steps)-1]]
 			require.Len(t, root.ProjectList, 1)
 			require.NotNil(t, root.ProjectList[0].GetF(), root.ProjectList[0].String())
@@ -1263,11 +1185,9 @@ func TestBuildIfNullMetadata(t *testing.T) {
 		"select ifnull(null, 9.5) from nation group by n_regionkey",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 
-			pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-			require.NoError(t, err)
+			pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 			query := pl.GetQuery()
 			projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 			require.Len(t, projectList, 1)
@@ -1280,13 +1200,11 @@ func TestBuildIfNullMetadata(t *testing.T) {
 }
 
 func TestBuildIfNullMetadataAfterOuterJoin(t *testing.T) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, `
+	stmt := mustParseStmt(t, context.Background(), `
 		select ifnull(r.r_regionkey, 9.5), ifnull(r.r_regionkey, n.n_comment)
-		from nation n left join region r on n.n_regionkey = r.r_regionkey`, 1)
-	require.NoError(t, err)
+		from nation n left join region r on n.n_regionkey = r.r_regionkey`)
 
-	pl, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	pl := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 	query := pl.GetQuery()
 	projectList := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
 	require.Len(t, projectList, 2)

@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planpkg "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -52,7 +53,7 @@ func TestSQLJSONPlannerLiteralVectorDifferentials(t *testing.T) {
 				sql := fmt.Sprintf("select n_name from nation where %s in (%s)", tc.column, list)
 				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 				require.NoError(t, err)
-				compiler := planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))
+				compiler := planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 				compiler.GetProcess().GetSessionInfo().TimeZone = time.UTC
 				query, err := planpkg.NewBaseOptimizer(compiler).Optimize(stmt, false, nil)
 				require.NoError(t, err)
@@ -193,7 +194,7 @@ func TestSQLJSONPlannerVectorLiteral(t *testing.T) {
 		t.Run(value, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "select cast('"+value+"' as vecf32(3))", 1)
 			require.NoError(t, err)
-			query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			var found bool
 			for _, node := range query.Nodes {
@@ -225,7 +226,7 @@ func TestSQLJSONPlannerRecursiveUnionMode(t *testing.T) {
 		t.Run(tc.mode, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "with recursive r(n) as (select 1 "+tc.union+" select n+1 from r where n<10) select * from r", 1)
 			require.NoError(t, err)
-			query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			var recursive *plan.Node
 			for _, node := range query.Nodes {
@@ -271,7 +272,7 @@ func TestSQLJSONPlannerRecursiveUnionMode(t *testing.T) {
 func TestSQLJSONPlannerFillRoles(t *testing.T) {
 	for _, mode := range []string{"prev", "next", "linear", "value, 7", "value, 8"} {
 		t.Run(mode, func(t *testing.T) {
-			queryPlan, err := buildOneStmt(planpkg.NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			queryPlan, err := buildOneStmt(planpkg.NewMockOptimizer(testutil.NewPlanProcess(t)), t,
 				"select c from (select _wstart as a, max(val) as b, min(val) as c from "+twTable+" interval(updated_at, 5, second) fill("+mode+")) x")
 			require.NoError(t, err)
 			query := queryPlan.GetQuery()
@@ -345,7 +346,7 @@ func TestSQLJSONPlannerSerializedPredicates(t *testing.T) {
 				sql := "select n_name from nation where " + fmt.Sprintf(form, "serial(cast("+value+" as decimal(38,0)))")
 				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 				require.NoError(t, err)
-				query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+				query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
 				require.NoError(t, err)
 				serialized := 0
 				var visit func(*plan.Expr)
@@ -408,7 +409,7 @@ func TestExplainRecursiveDedupKey(t *testing.T) {
 		stmt, err := mysql.ParseOne(t.Context(), "with recursive r(a, b, c) as (select 1, 2, 3 union select a, b+1, c from r) select b from r", 1)
 		require.NoError(t, err)
 		stmt.(*tree.Select).With.CTEs[0].DedupKeys = keys
-		query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+		query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
 		require.NoError(t, err)
 
 		buffer := NewExplainDataBuffer()

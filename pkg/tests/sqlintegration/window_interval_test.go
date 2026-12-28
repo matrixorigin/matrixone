@@ -16,8 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +23,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,10 +33,8 @@ func TestWindowTemporalIntervals(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists window_interval_regression")
@@ -46,7 +43,7 @@ func TestWindowTemporalIntervals(t *testing.T) {
 			"create table dt(id int primary key, at datetime(6), v int)",
 			"insert into dt values (1,'2026-01-01 00:00:00',10),(2,'2026-01-01 00:00:00.000500',20),(3,'2026-01-01 00:00:01.499999',30),(4,'2026-01-01 00:00:01.500000',40),(5,'2026-01-01 00:00:01.500001',50),(6,'2026-01-01 00:00:02',60)",
 		} {
-			execSQLRequire(t, ctx, db, q)
+			testutils.RequireExec(t, ctx, db, q)
 		}
 		query := func(t *testing.T, q string, args ...any) []string {
 			t.Helper()
@@ -75,8 +72,8 @@ func TestWindowTemporalIntervals(t *testing.T) {
 			require.Equal(t, zero, query(t, frameQuery("false second")))
 		})
 		t.Run("preceding_overflow", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "set time_zone = '+00:00'")
-			defer execSQLRequire(t, ctx, db, "set time_zone = default")
+			testutils.RequireExec(t, ctx, db, "set time_zone = '+00:00'")
+			defer testutils.RequireExec(t, ctx, db, "set time_zone = default")
 			for _, tc := range []struct {
 				name, key, interval, aggregates string
 				want                            []string
@@ -109,19 +106,18 @@ func TestWindowTemporalIntervals(t *testing.T) {
 			}
 		})
 		t.Run("SQL prepared reuse", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "prepare frame_param from '"+frameQuery("? second")+"'")
-			defer execSQLRequire(t, ctx, db, "deallocate prepare frame_param")
+			testutils.RequireExec(t, ctx, db, "prepare frame_param from '"+frameQuery("? second")+"'")
+			defer testutils.RequireExec(t, ctx, db, "deallocate prepare frame_param")
 			for _, tc := range []struct {
 				value string
 				want  []string
 			}{{"0", zero}, {"true", one}, {"false", zero}, {"1", one}, {"1.5", fraction}, {"cast('0.000001' as decimal(38,6))", []string{"1:10", "2:20", "3:30", "4:70", "5:90", "6:60"}}, {"0.0000009", zero}, {"2", []string{"1:10", "2:30", "3:60", "4:100", "5:150", "6:210"}}, {"0", zero}} {
-				execSQLRequire(t, ctx, db, "set @frame_offset="+tc.value)
+				testutils.RequireExec(t, ctx, db, "set @frame_offset="+tc.value)
 				require.Equal(t, tc.want, query(t, "execute frame_param using @frame_offset"))
 			}
 		})
 		t.Run("binary prepared reuse and failures", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, frameQuery("? second"))
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, frameQuery("? second"))
 			defer stmt.Close()
 			for _, tc := range []struct {
 				value any
@@ -154,16 +150,16 @@ func TestWindowTemporalIntervals(t *testing.T) {
 			}
 		})
 		t.Run("empty input still validates parameters", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table empty_dt like dt")
+			testutils.RequireExec(t, ctx, db, "create table empty_dt like dt")
 			q := strings.ReplaceAll(frameQuery("? second"), "from dt", "from empty_dt")
-			execSQLRequire(t, ctx, db, "prepare empty_frame from '"+q+"'")
-			defer execSQLRequire(t, ctx, db, "deallocate prepare empty_frame")
+			testutils.RequireExec(t, ctx, db, "prepare empty_frame from '"+q+"'")
+			defer testutils.RequireExec(t, ctx, db, "deallocate prepare empty_frame")
 			for _, value := range []string{"-1", "NULL", "9223372036854.775808"} {
-				execSQLRequire(t, ctx, db, "set @frame_offset="+value)
+				testutils.RequireExec(t, ctx, db, "set @frame_offset="+value)
 				_, err := db.ExecContext(ctx, "execute empty_frame using @frame_offset")
 				require.Error(t, err, value)
 			}
-			execSQLRequire(t, ctx, db, "set @frame_offset=0")
+			testutils.RequireExec(t, ctx, db, "set @frame_offset=0")
 			require.Empty(t, query(t, "execute empty_frame using @frame_offset"))
 		})
 		t.Run("LIMIT zero still validates parameters", func(t *testing.T) {
@@ -177,9 +173,9 @@ func TestWindowTemporalIntervals(t *testing.T) {
 				{"parameter", frameQuery("? second") + " limit ?", true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					execSQLRequire(t, ctx, db, "prepare zero_frame from '"+tc.sql+"'")
-					defer execSQLRequire(t, ctx, db, "deallocate prepare zero_frame")
-					execSQLRequire(t, ctx, db, "set @frame_limit=0")
+					testutils.RequireExec(t, ctx, db, "prepare zero_frame from '"+tc.sql+"'")
+					defer testutils.RequireExec(t, ctx, db, "deallocate prepare zero_frame")
+					testutils.RequireExec(t, ctx, db, "set @frame_limit=0")
 					execute := "execute zero_frame using @frame_offset"
 					if tc.dynamic {
 						execute += ",@frame_limit"
@@ -189,7 +185,7 @@ func TestWindowTemporalIntervals(t *testing.T) {
 						values = append(values, "true", "false")
 					}
 					for _, value := range values {
-						execSQLRequire(t, ctx, db, "set @frame_offset="+value)
+						testutils.RequireExec(t, ctx, db, "set @frame_offset="+value)
 						if value == "0" || value == "1.5" || value == "true" || value == "false" {
 							require.Empty(t, query(t, execute))
 						} else {
@@ -197,8 +193,7 @@ func TestWindowTemporalIntervals(t *testing.T) {
 							require.Error(t, err, value)
 						}
 					}
-					stmt, err := db.PrepareContext(ctx, tc.sql)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, db, tc.sql)
 					defer stmt.Close()
 					argsToTest := []any{int64(0), int64(-1), nil, "9223372036854.775808", "1.5", int64(-1), int64(0)}
 					if tc.name == "literal" {
@@ -223,14 +218,14 @@ func TestWindowTemporalIntervals(t *testing.T) {
 						}()
 					}
 					if tc.dynamic {
-						execSQLRequire(t, ctx, db, "set @frame_limit=1")
+						testutils.RequireExec(t, ctx, db, "set @frame_limit=1")
 						require.Equal(t, zero[:1], query(t, execute))
 					}
 				})
 			}
 		})
 		t.Run("NULL interval keeps NULL order peers", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "insert into dt values (7,NULL,70),(8,NULL,80)")
+			testutils.RequireExec(t, ctx, db, "insert into dt values (7,NULL,70),(8,NULL,80)")
 			require.Equal(t, []string{"1:NULL", "2:NULL", "3:NULL", "4:NULL", "5:NULL", "6:NULL", "7:150", "8:150"}, query(t, frameQuery("'00:01.5' minute_second")))
 			for _, direction := range []string{"asc", "desc"} {
 				q := "select id,count(*) over w,cast(avg(v) over w as decimal(10,1)) from dt window w as (order by at " + direction + " range between interval '00:01.5' minute_second preceding and current row) order by id"

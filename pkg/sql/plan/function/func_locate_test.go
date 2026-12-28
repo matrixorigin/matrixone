@@ -68,7 +68,7 @@ func TestRuneByteOffsetSuffix(t *testing.T) {
 	}
 }
 
-func initLocateTestCase() []tcTemp {
+func initLocateTestCase() []scalarCase {
 	cases := []struct {
 		info, needle, value string
 		position, want      int64
@@ -83,7 +83,7 @@ func initLocateTestCase() []tcTemp {
 		{"3", "xxx", "abcdefghijklmn", 8, 0},
 		{"3", "abcdefghijklmn", "abcdefghijklmn", 0, 0},
 	}
-	result := make([]tcTemp, 0, len(cases))
+	result := make([]scalarCase, 0, len(cases))
 	for _, tc := range cases {
 		inputs := []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.needle}, []bool{false}),
@@ -92,7 +92,7 @@ func initLocateTestCase() []tcTemp {
 		if tc.info == "3" {
 			inputs = append(inputs, NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.position}, []bool{false}))
 		}
-		result = append(result, tcTemp{
+		result = append(result, scalarCase{
 			info:   tc.info,
 			typ:    types.T_varchar,
 			inputs: inputs,

@@ -32,31 +32,24 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		admin := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer admin.Close()
-		conn, err := admin.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, admin)
 		defer conn.Close()
 
 		database := testutils.GetDatabaseName(t)
-		_, err = conn.ExecContext(ctx, "create database `"+database+"`")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database `"+database+"`")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = conn.ExecContext(cleanupCtx, "drop database if exists `"+database+"`")
 		}()
-		_, err = conn.ExecContext(ctx, "use `"+database+"`")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "use `"+database+"`")
 
-		_, err = conn.ExecContext(ctx, "create table scalar_rows(id int primary key, a int, b int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into scalar_rows values (1,1,5),(2,1,null),(3,2,8),(4,2,10)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table scalar_rows(id int primary key, a int, b int)")
+		testutils.RequireExec(t, ctx, conn, "insert into scalar_rows values (1,1,5),(2,1,null),(3,2,8),(4,2,10)")
 
 		assertBool := func(query string, want sql.NullBool) {
 			t.Helper()
@@ -79,15 +72,13 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 		assertBool("select (1,2) = (select 1,2 limit 1 offset 1)", sql.NullBool{})
 		assertBool("select (1,2) = (select 1,2 limit 1 offset 0)", sql.NullBool{Bool: true, Valid: true})
 		assertBool("select (1,2) <=> (select 1,2 limit 0)", sql.NullBool{Valid: true})
-		_, err = conn.ExecContext(ctx, "create table scalar_decimal(x decimal(10,2) not null, y int not null)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table scalar_decimal(x decimal(10,2) not null, y int not null)")
 		assertBool("select (1.001,1) = (select x,y from scalar_decimal)", sql.NullBool{})
 		assertBool("select (1.001,1) <> (select x,y from scalar_decimal)", sql.NullBool{})
 		assertBool("select (select x,y from scalar_decimal) = (1.001,1)", sql.NullBool{})
 		assertBool("select 1.001 = (select x from scalar_decimal)", sql.NullBool{})
 		assertBool("select (1.001,1) <=> (select x,y from scalar_decimal)", sql.NullBool{Valid: true})
-		_, err = conn.ExecContext(ctx, "insert into scalar_decimal values (1.00,1)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "insert into scalar_decimal values (1.00,1)")
 		assertBool("select (1.001,1) = (select x,y from scalar_decimal)", sql.NullBool{Valid: true})
 		assertBool("select (1.001,1) <> (select x,y from scalar_decimal)", sql.NullBool{Bool: true, Valid: true})
 		assertBool("select (select x,y from scalar_decimal) <> (1.001,1)", sql.NullBool{Bool: true, Valid: true})
@@ -97,14 +88,13 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 		assertBool("select (select a,b from scalar_rows where id=1) = ((select 1),5)", sql.NullBool{Bool: true, Valid: true})
 
 		var correlatedCount int
-		err = conn.QueryRowContext(ctx, `select count(*) from scalar_rows outer_row
+		err := conn.QueryRowContext(ctx, `select count(*) from scalar_rows outer_row
 			where (outer_row.a, outer_row.b) =
 				(select inner_row.a, inner_row.b from scalar_rows inner_row where inner_row.id = outer_row.id)`).Scan(&correlatedCount)
 		require.NoError(t, err)
 		require.Equal(t, 3, correlatedCount)
 
-		_, err = conn.ExecContext(ctx, "create table scalar_outer(k int primary key)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table scalar_outer(k int primary key)")
 		_, err = conn.ExecContext(ctx, "insert into scalar_outer values (1),(2)")
 		require.NoError(t, err)
 		for _, tc := range []struct {
@@ -120,10 +110,8 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, correlatedCount)
 		}
-		_, err = conn.ExecContext(ctx, "create table scalar_inner(k int, v int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into scalar_inner values (1,10)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table scalar_inner(k int, v int)")
+		testutils.RequireExec(t, ctx, conn, "insert into scalar_inner values (1,10)")
 		err = conn.QueryRowContext(ctx, `select count(*) from scalar_outer o
 			where (1.001,1) <> (select i.x,i.y from scalar_decimal i where i.y=o.k)`).Scan(&correlatedCount)
 		require.NoError(t, err)
@@ -162,10 +150,8 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 		assertBool(`select (0,null) <=>
 			(select count(*),sum(v) from scalar_inner i where i.k=o.k having count(*)=0)
 			from scalar_outer o where o.k=2`, sql.NullBool{Bool: true, Valid: true})
-		_, err = conn.ExecContext(ctx, "create table having_outer(k int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into having_outer values (0),(1),(2)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table having_outer(k int)")
+		testutils.RequireExec(t, ctx, conn, "insert into having_outer values (0),(1),(2)")
 		assertHavingRows := func(query string, oracle func(int) string) {
 			t.Helper()
 			got := func() []sql.NullBool {
@@ -218,8 +204,7 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 		assertBool(`select (select count(*),sum(i.v) from scalar_inner i
 			where i.k=o.k having o.k=1) <=> (null,null)
 			from having_outer o where o.k=0`, sql.NullBool{Bool: true, Valid: true})
-		_, err = conn.ExecContext(ctx, "insert into having_outer values (null),(1)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "insert into having_outer values (null),(1)")
 		assertBool(`select (null,null) <=> (select count(*),sum(i.v)
 			from scalar_inner i where i.k=o.k having count(*)=o.k)
 			from having_outer o where o.k is null`, sql.NullBool{Bool: true, Valid: true})
@@ -229,11 +214,10 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 				where i.k=o.k having count(*)=o.k)`).Scan(&repeatedMatches))
 		require.Equal(t, 2, repeatedMatches)
 		func() {
-			preparedHaving, prepareErr := conn.PrepareContext(ctx, `select (0,null) <=>
+			preparedHaving := testutils.RequirePrepare(t, ctx, conn, `select (0,null) <=>
 			(select count(*),sum(i.v) from scalar_inner i where i.k=o.k
 				having count(*)<=? and o.k>=0)
 			from having_outer o where o.k=? limit 1`)
-			require.NoError(t, prepareErr)
 			defer func() { require.NoError(t, preparedHaving.Close()) }()
 			for _, tc := range []struct {
 				threshold int
@@ -270,8 +254,7 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 			from having_outer o`), "not yet implemented")
 		assertBool("select (1,10) <=> (select count(*),sum(i.v) from scalar_inner i where i.k=1)",
 			sql.NullBool{Bool: true, Valid: true})
-		_, err = conn.ExecContext(ctx, "create sequence row_scalar_guard_seq")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create sequence row_scalar_guard_seq")
 		require.ErrorContains(t, drainQueryError(ctx, conn,
 			"select (nextval('row_scalar_guard_seq'),0) < (select 1,1)"),
 			"volatile row ordering comparison")
@@ -314,14 +297,10 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 			return values
 		}()
 		require.Equal(t, []int{10, 0}, ifNullValues)
-		_, err = conn.ExecContext(ctx, "create table ifnull_outer(k int primary key)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into ifnull_outer values (1),(2),(3)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "create table ifnull_inner(k int, v int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into ifnull_inner values (1,10),(1,20),(2,null)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table ifnull_outer(k int primary key)")
+		testutils.RequireExec(t, ctx, conn, "insert into ifnull_outer values (1),(2),(3)")
+		testutils.RequireExec(t, ctx, conn, "create table ifnull_inner(k int, v int)")
+		testutils.RequireExec(t, ctx, conn, "insert into ifnull_inner values (1,10),(1,20),(2,null)")
 		ifNullSelected := func() []int {
 			rows, queryErr := conn.QueryContext(ctx, `select o.k,
 				ifnull((select min(i.v) from ifnull_inner i where i.k<o.k),0)
@@ -411,8 +390,7 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 			from scalar_outer o where o.k=2`, sql.NullBool{Valid: true})
 		require.NoError(t, conn.QueryRowContext(ctx, "select 1").Scan(&emptyCount))
 		require.Equal(t, 1, emptyCount)
-		_, err = conn.ExecContext(ctx, "insert into scalar_inner values (1,null)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "insert into scalar_inner values (1,null)")
 		assertBool(`select (1,2) <=> (select count(distinct 1),sum(1)
 			from scalar_inner i where i.k<o.k) from scalar_outer o where o.k=2`,
 			sql.NullBool{Bool: true, Valid: true})
@@ -422,8 +400,7 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 		assertBool(`select (1,0,null) <=> (select count(*),count(i.v),sum(i.v)
 			from scalar_inner i where i.k<o.k and i.v is null)
 			from scalar_outer o where o.k=2`, sql.NullBool{Bool: true, Valid: true})
-		_, err = conn.ExecContext(ctx, "insert into scalar_inner values (1,20),(1,10)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "insert into scalar_inner values (1,20),(1,10)")
 		var concat sql.NullString
 		require.NoError(t, conn.QueryRowContext(ctx, `select
 			(select group_concat(i.v order by i.v desc separator '~')
@@ -437,10 +414,8 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 			(select group_concat(1 order by i.v desc separator '~')
 			 from scalar_inner i where i.k<o.k) from scalar_outer o where o.k=2`).Scan(&concat))
 		require.Equal(t, sql.NullString{String: "1~1~1~1", Valid: true}, concat)
-		_, err = conn.ExecContext(ctx, "create table scalar_outer_dup(k int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into scalar_outer_dup values (2),(2)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table scalar_outer_dup(k int)")
+		testutils.RequireExec(t, ctx, conn, "insert into scalar_outer_dup values (2),(2)")
 		require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from scalar_outer_dup o
 			where (4,40) <=> (select count(1),sum(i.v) from scalar_inner i where i.k<o.k)`).Scan(&emptyCount))
 		require.Equal(t, 2, emptyCount)
@@ -449,11 +424,8 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 			"select (1,5) = (select a,b from scalar_rows where id > 0)")
 		assertSubqueryCardinalityError(t, queryErr)
 
-		_, err = conn.ExecContext(ctx, "set @issue28295_a = 1, @issue28295_b = 5")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx,
-			"prepare issue28295_text from 'select (?,?) = (select a,b from scalar_rows where id=1)'")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set @issue28295_a = 1, @issue28295_b = 5")
+		testutils.RequireExec(t, ctx, conn, "prepare issue28295_text from 'select (?,?) = (select a,b from scalar_rows where id=1)'")
 		defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue28295_text") }()
 		assertBool("execute issue28295_text using @issue28295_a, @issue28295_b", sql.NullBool{Bool: true, Valid: true})
 
@@ -481,13 +453,11 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 					require.NoError(t, rows.Err())
 					return values
 				}
-				_, err := conn.ExecContext(ctx, "prepare row_operand_text from '"+query("?")+"'")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "prepare row_operand_text from '"+query("?")+"'")
 				defer func() {
 					cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cancel()
-					_, err := conn.ExecContext(cleanup, "deallocate prepare row_operand_text")
-					require.NoError(t, err)
+					testutils.RequireExec(t, cleanup, conn, "deallocate prepare row_operand_text")
 				}()
 				stmt, err := conn.PrepareContext(ctx, query("?"))
 				require.NoError(t, err)
@@ -514,8 +484,7 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 					require.Equal(t, want, readRows(func() (*sql.Rows, error) {
 						return stmt.QueryContext(ctx, tc.value)
 					}), tc.literal)
-					_, err = conn.ExecContext(ctx, "set @row_operand_value="+tc.literal)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set @row_operand_value="+tc.literal)
 					require.Equal(t, want, readRows(func() (*sql.Rows, error) {
 						return conn.QueryContext(ctx, "execute row_operand_text using @row_operand_value")
 					}), tc.literal)
@@ -523,9 +492,7 @@ func TestIssue28295RowConstructorScalarSubquery(t *testing.T) {
 			})
 		}
 
-		prepared, err := conn.PrepareContext(ctx,
-			"select (?,?) = (select a,b from scalar_rows where id=1)")
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, conn, "select (?,?) = (select a,b from scalar_rows where id=1)")
 		defer prepared.Close()
 		var preparedResult sql.NullBool
 		require.NoError(t, prepared.QueryRowContext(ctx, int64(1), int64(5)).Scan(&preparedResult))

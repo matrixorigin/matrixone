@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,8 +33,8 @@ import (
 // delegates every other variable back to the stock mock behavior.
 func newSqlAutoIsNullTestContext(t *testing.T, value interface{}, resolveErr error) *MockCompilerContext {
 	t.Helper()
-	base := NewMockCompilerContext(false, newPlanTestProcess(t))
-	cc := NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := newTestCompiler(t, false)
+	cc := newTestCompiler(t, false)
 	cc.ResolveVariableFunc = func(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 		if name == sqlAutoIsNullVariableName {
 			return value, resolveErr
@@ -48,11 +46,7 @@ func newSqlAutoIsNullTestContext(t *testing.T, value interface{}, resolveErr err
 
 func buildSqlAutoIsNullQuery(t *testing.T, cc *MockCompilerContext, sql string) *plan.Query {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(cc, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), cc, sql)
 	require.NotNil(t, p.GetQuery())
 	return p.GetQuery()
 }

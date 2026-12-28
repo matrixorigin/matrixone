@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -37,9 +36,8 @@ import (
 )
 
 func TestUserDefinedVarMigrationRoundTrip(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 
 	values := map[string]any{
 		"null_value":      nil,
@@ -149,9 +147,8 @@ func TestUserDefinedVarMigrationPreservesCollationMetadata(t *testing.T) {
 }
 
 func TestUserDefinedVarMigrationPreservesRuntimeStringDomain(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	rt := runtime.ServiceRuntime(ses.service)
 	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
 
@@ -281,9 +278,7 @@ func TestDecodeUserDefinedVarsRejectsDuplicateAndOversize(t *testing.T) {
 	_, err = decodeUserDefinedVars(context.Background(), []*query.MigrateUserDefinedVar{{Name: "large", Value: largeValue}}, false)
 	require.ErrorContains(t, err, "size limit")
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	require.NoError(t, ses.SetUserDefinedVar("large", string(make([]byte, maxMigrateUserDefinedVarsSize)), ""))
 	_, err = ses.snapshotUserDefinedVars(context.Background())
 	require.ErrorContains(t, err, "size limit")
@@ -438,8 +433,7 @@ func TestSessionSystemVariableMigrationValidation(t *testing.T) {
 	require.Len(t, vars, 1)
 	require.Equal(t, transactionReadOnlySystemVariable, vars[0].name)
 
-	ctrl := gomock.NewController(t)
-	session := newTestSession(t, ctrl)
+	session := newTestSession(t)
 	defer session.Close()
 	exported, err := session.snapshotSessionSystemVars(context.Background())
 	require.NoError(t, err)
@@ -610,9 +604,8 @@ func TestUserVariableNullRegexpHistoryMigration(t *testing.T) {
 }
 
 func TestUserVariableNullRegexpHistoryMigrationProtocol(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	rt := runtime.ServiceRuntime(ses.proc.GetService())
 	previous, present := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	t.Cleanup(func() {

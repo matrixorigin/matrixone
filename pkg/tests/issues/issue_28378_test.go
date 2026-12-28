@@ -222,8 +222,7 @@ func runIssue28378IVF(t *testing.T, cluster embed.Cluster, state *ivfRunState,
 	execSQL := func(statement string) error { _, err := conns[0].ExecContext(ctx, statement); return err }
 	exec := func(t *testing.T, conn *sql.Conn, statement string) {
 		t.Helper()
-		_, err := conn.ExecContext(ctx, statement)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, statement)
 	}
 	prepareIndex := func(tc ivfCase) error {
 		started := time.Now()

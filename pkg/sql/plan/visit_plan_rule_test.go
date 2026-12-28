@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -43,8 +42,7 @@ func TestHexPreparedArgumentUsesSQLExecuteSourceType(t *testing.T) {
 	require.False(t, preparedFunctionArgUsesSQLExecuteNumericSource(nil, "hex", 0, 2))
 
 	ctx := context.Background()
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare stmt_hex from 'select hex(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_hex from 'select hex(?)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 	preparedHex := findPlanFunctionExpr(preparedPlan, "hex")
 	require.NotNil(t, preparedHex)
@@ -89,8 +87,7 @@ func TestHexPreparedArgumentUsesSQLExecuteSourceType(t *testing.T) {
 			require.Equal(t, tc.argType, types.T(hexExpr.GetF().GetArgs()[0].Typ.Id), hexExpr.String())
 
 			proc := testutil.NewProcess(t)
-			executor, execErr := colexec.NewExpressionExecutor(proc, hexExpr)
-			require.NoError(t, execErr)
+			executor := mustNewExecutor(t, proc, hexExpr)
 			defer executor.Free()
 			out, execErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, execErr)
@@ -104,9 +101,7 @@ func TestHexPreparedArgumentUsesSQLExecuteSourceType(t *testing.T) {
 }
 
 func TestPreparedProjectedExplicitCastDomain(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		`prepare projected_cast from 'select hex(x) from (select cast(? as double) x) d'`)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, `prepare projected_cast from 'select hex(x) from (select cast(? as double) x) d'`)
 	original := prepared.GetDcl().GetPrepare().Plan
 	originalSource := findPlanFunctionExpr(original, "hex").GetF().Args[0].GetF().Args[0]
 	require.True(t, originalSource.GetPreparedNumeric().GetProjectedCommonValue())
@@ -120,8 +115,7 @@ func TestPreparedProjectedExplicitCastDomain(t *testing.T) {
 	require.True(t, boundSource.GetPreparedNumeric().GetProjectedCommonValue())
 	require.Equal(t, int32(types.T_float64), boundSource.Typ.Id)
 	proc := testutil.NewProcess(t)
-	executor, err := colexec.NewExpressionExecutor(proc, hexExpr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, hexExpr)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 	require.NoError(t, err)
@@ -129,9 +123,7 @@ func TestPreparedProjectedExplicitCastDomain(t *testing.T) {
 }
 
 func TestPreparedDerivedSelectorCommonDomain(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		`prepare derived_selector from 'select hex(x) from (select if(true,?,?) as x) d'`)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, `prepare derived_selector from 'select hex(x) from (select if(true,?,?) as x) d'`)
 	original := prepared.GetDcl().GetPrepare().Plan
 	bound, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), original, []any{
 		ParamValue{Value: "2.5", SourceType: types.New(types.T_decimal64, 2, 1), HasSourceType: true},
@@ -144,8 +136,7 @@ func TestPreparedDerivedSelectorCommonDomain(t *testing.T) {
 	require.True(t, commonValue.GetPreparedNumeric().GetProjectedCommonValue())
 	require.Equal(t, int32(types.T_float64), commonValue.Typ.Id)
 	proc := testutil.NewProcess(t)
-	executor, err := colexec.NewExpressionExecutor(proc, hexExpr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, hexExpr)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 	require.NoError(t, err)
@@ -153,9 +144,7 @@ func TestPreparedDerivedSelectorCommonDomain(t *testing.T) {
 }
 
 func TestPreparedGroupedIfnullSourceDomain(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		`prepare grouped_source from 'select hex(char(ifnull((select ? group by 1 limit 1),1.5e0)))'`)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, `prepare grouped_source from 'select hex(char(ifnull((select ? group by 1 limit 1),1.5e0)))'`)
 	bound, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{
 		ParamValue{Value: float64(1.5), SourceType: types.T_float64.ToType(), HasSourceType: true},
 	})
@@ -168,9 +157,7 @@ func TestPreparedGroupedIfnullSourceDomain(t *testing.T) {
 }
 
 func TestPreparedAggregateIntegerSourceDomain(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		`prepare aggregate_source from 'select make_set((select max(?)),"a","b")'`)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, `prepare aggregate_source from 'select make_set((select max(?)),"a","b")'`)
 	original := prepared.GetDcl().GetPrepare().Plan
 	for _, tc := range []struct {
 		name   string
@@ -207,13 +194,11 @@ func TestHexIfNullPreservesCommonNumericValue(t *testing.T) {
 		{"case selector", "select hex(case when true then cast(2.5 as decimal(20,1)) else 1.5e0 end)", "3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			bound := mustPlanSQL(t, tc.sql)
 			hexExpr := findPlanFunctionExpr(bound, "hex")
 			require.NotNil(t, hexExpr)
 			proc := testutil.NewProcess(t)
-			executor, err := colexec.NewExpressionExecutor(proc, hexExpr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, hexExpr)
 			defer executor.Free()
 			out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -236,16 +221,14 @@ func TestHexPreparedCoalesceRebindsNumericSourceDomain(t *testing.T) {
 		{"ifnull decimal source", "select hex(ifnull(?,1.5e0))", "2", ParamValue{Value: "2.5", SourceType: types.New(types.T_decimal64, 20, 1), HasSourceType: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare stmt_hex_coalesce from '"+tc.sql+"'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare stmt_hex_coalesce from '"+tc.sql+"'")
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{tc.param})
 			require.NoError(t, err)
 			hexExpr := findPlanFunctionExpr(filled, "hex")
 			require.NotNil(t, hexExpr)
 			proc := testutil.NewProcess(t)
-			executor, err := colexec.NewExpressionExecutor(proc, hexExpr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, hexExpr)
 			defer executor.Free()
 			out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -256,9 +239,7 @@ func TestHexPreparedCoalesceRebindsNumericSourceDomain(t *testing.T) {
 
 func TestInetNtoaPreparedArgumentUsesSQLExecuteSourceType(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_inet_ntoa from 'select inet_ntoa(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_inet_ntoa from 'select inet_ntoa(?)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 	preparedInetNtoa := findPlanFunctionExpr(preparedPlan, "inet_ntoa")
 	require.NotNil(t, preparedInetNtoa)
@@ -334,8 +315,7 @@ func TestInetNtoaPreparedArgumentUsesSQLExecuteSourceType(t *testing.T) {
 			require.Equal(t, tc.argType, types.T(inetNtoa.GetF().GetArgs()[0].Typ.Id), inetNtoa.String())
 
 			proc := testutil.NewProcess(t)
-			executor, execErr := colexec.NewExpressionExecutor(proc, inetNtoa)
-			require.NoError(t, execErr)
+			executor := mustNewExecutor(t, proc, inetNtoa)
 			defer executor.Free()
 			out, execErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, execErr)
@@ -350,16 +330,13 @@ func TestInetNtoaPreparedArgumentUsesSQLExecuteSourceType(t *testing.T) {
 }
 
 func TestRestorePreparedRuntimeParamRefsKeepsTypedCast(t *testing.T) {
-	literal := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 90}},
-			Src: &planpb.Expr{
-				Typ:  planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1},
-				Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
-			},
-		}},
-	}
+	literal := planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1}, &planpb.Literal{
+		Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: 90}},
+		Src: &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1},
+			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
+		},
+	})
 	prepared := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		Steps: []int32{0}, Nodes: []*planpb.Node{{NodeType: planpb.Node_VALUE_SCAN, ProjectList: []*planpb.Expr{literal}}},
 	}}}
@@ -558,7 +535,7 @@ func TestCollectPrepareDdlSchemas(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+			mock := newTestCompiler(t, false)
 			for i, name := range []string{"t1", "t2"} {
 				mock.objects[name] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: name}
 				mock.tables[name] = &planpb.TableDef{Name: name, DbId: 10, TblId: uint64(20 + i), Version: 30}
@@ -603,7 +580,7 @@ func TestCollectPrepareDdlSchemasRenameNamespace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &renameNamespaceCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				temporary: map[string]*TableDef{
 					"rn_src": {Name: "physical_rn_src", TblId: 99, Version: 90, IsTemporary: true},
 					"rn_dst": {Name: "physical_rn_dst", TblId: 100, Version: 90, IsTemporary: true},
@@ -643,7 +620,7 @@ func TestCollectPrepareDdlSchemasRenameNamespace(t *testing.T) {
 }
 
 func TestCollectPrepareDdlSchemasRecordsMissingTable(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	statements, err := mysql.Parse(context.Background(), "drop table if exists missing", 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
@@ -656,7 +633,7 @@ func TestCollectPrepareDdlSchemasRecordsMissingTable(t *testing.T) {
 }
 
 func TestCollectPrepareDdlSchemasRecordsMissingDatabase(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.DatabaseExistsFunc = func(string, *Snapshot) bool { return false }
 	statements, err := mysql.Parse(context.Background(), "drop table if exists future_db.missing", 1)
 	require.NoError(t, err)
@@ -671,7 +648,7 @@ func TestCollectPrepareDdlSchemasRecordsMissingDatabase(t *testing.T) {
 
 func TestCollectPrepareDdlSchemasPropagatesResolveError(t *testing.T) {
 	expected := errors.New("resolve failed")
-	ctx := &resolveErrorCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), err: expected}
+	ctx := &resolveErrorCompilerContext{MockCompilerContext: newTestCompiler(t, false), err: expected}
 	statements, err := mysql.Parse(context.Background(), "truncate table t1", 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
@@ -701,7 +678,7 @@ func TestCollectPrepareDdlSchemasUsesCloneSourceMetadata(t *testing.T) {
 		}},
 	}}}
 
-	schemas, err := collectPrepareDdlSchemas(NewMockCompilerContext(false, newPlanTestProcess(t)), statements[0], clonePlan)
+	schemas, err := collectPrepareDdlSchemas(newTestCompiler(t, false), statements[0], clonePlan)
 	require.NoError(t, err)
 	require.Equal(t, []*planpb.ObjectRef{
 		{
@@ -725,7 +702,7 @@ func TestCollectPrepareDdlSchemasTracksCreateTargetDatabase(t *testing.T) {
 			require.NoError(t, err)
 			defer statements[0].Free()
 
-			mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+			mock := newTestCompiler(t, false)
 			mock.DatabaseExistsFunc = func(name string, _ *Snapshot) bool { return name == "db1" }
 			schemas, err := collectPrepareDdlSchemas(mock, statements[0], &planpb.Plan{
 				Plan: &planpb.Plan_Ddl{Ddl: &planpb.DataDefinition{}},
@@ -746,7 +723,7 @@ func TestCollectPrepareDdlSchemasCollectsForeignKeyParents(t *testing.T) {
 	)
 	require.NoError(t, err)
 	defer statements[0].Free()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.objects["parent"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "parent"}
 	mock.tables["parent"] = &planpb.TableDef{Name: "parent", DbId: 10, TblId: 20, Version: 30}
 	createPlan := &planpb.Plan{Plan: &planpb.Plan_Ddl{Ddl: &planpb.DataDefinition{
@@ -767,7 +744,7 @@ func TestCollectPrepareDdlSchemasCollectsExpandedForeignKeyParents(t *testing.T)
 	statements, err := mysql.Parse(context.Background(), "create table child like src", 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	for i, name := range []string{"src", "parent"} {
 		mock.objects[name] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: name}
 		mock.tables[name] = &planpb.TableDef{Name: name, DbId: 10, TblId: uint64(20 + i), Version: 30}
@@ -791,7 +768,7 @@ func TestCollectPrepareDdlSchemasCollectsForwardReferenceChildren(t *testing.T) 
 	statements, err := mysql.Parse(context.Background(), "create table parent (id int primary key)", 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.objects["child"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "child"}
 	mock.tables["child"] = &planpb.TableDef{Name: "child", DbId: 10, TblId: 20, Version: 30}
 	createPlan := &planpb.Plan{Plan: &planpb.Plan_Ddl{Ddl: &planpb.DataDefinition{
@@ -813,7 +790,7 @@ func TestCollectPrepareDdlSchemasCollectsViewQuery(t *testing.T) {
 	require.NoError(t, err)
 	defer statements[0].Free()
 
-	schemas, err := collectPrepareDdlSchemas(NewMockCompilerContext(false, newPlanTestProcess(t)), statements[0], &planpb.Plan{
+	schemas, err := collectPrepareDdlSchemas(newTestCompiler(t, false), statements[0], &planpb.Plan{
 		Plan: &planpb.Plan_Ddl{Ddl: &planpb.DataDefinition{}},
 	})
 	require.NoError(t, err)
@@ -879,7 +856,7 @@ func TestResetPreparePlanCollectsDdlQuerySchemas(t *testing.T) {
 		},
 	}}}
 
-	schemas, _, err := ResetPreparePlan(NewMockCompilerContext(false, newPlanTestProcess(t)), ddlPlan)
+	schemas, _, err := ResetPreparePlan(newTestCompiler(t, false), ddlPlan)
 	require.NoError(t, err)
 	require.Len(t, schemas, 1)
 	require.Equal(t, "src", schemas[0].ObjName)
@@ -902,7 +879,7 @@ func TestResetPreparePlanCollectsExternalScans(t *testing.T) {
 				}},
 			}}}
 
-			schemas, _, err := ResetPreparePlan(NewMockCompilerContext(false, newPlanTestProcess(t)), queryPlan)
+			schemas, _, err := ResetPreparePlan(newTestCompiler(t, false), queryPlan)
 			require.NoError(t, err)
 			require.Len(t, schemas, 1)
 			require.Equal(t, "src", schemas[0].ObjName)
@@ -923,7 +900,7 @@ func TestResetPreparePlanSkipsScanWithoutCatalogIdentity(t *testing.T) {
 		}},
 	}}}
 
-	schemas, _, err := ResetPreparePlan(NewMockCompilerContext(false, newPlanTestProcess(t)), queryPlan)
+	schemas, _, err := ResetPreparePlan(newTestCompiler(t, false), queryPlan)
 	require.NoError(t, err)
 	require.Empty(t, schemas)
 }
@@ -942,7 +919,7 @@ func TestResetPreparePlanPreservesScanSnapshot(t *testing.T) {
 		}},
 	}}}
 
-	schemas, _, err := ResetPreparePlan(NewMockCompilerContext(false, newPlanTestProcess(t)), queryPlan)
+	schemas, _, err := ResetPreparePlan(newTestCompiler(t, false), queryPlan)
 	require.NoError(t, err)
 	require.Len(t, schemas, 1)
 	require.Equal(t, snapshot, schemas[0].GetSnapshot())
@@ -965,7 +942,7 @@ func TestAppendPrepareSchemasKeepsDistinctSnapshots(t *testing.T) {
 }
 
 func TestCollectPrepareViewSchemasPreservesIdentity(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	snapshot := &Snapshot{
 		TS:     &timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7},
 		Tenant: &SnapshotTenant{TenantID: 11, TenantName: "publisher"},
@@ -1003,7 +980,7 @@ func TestCollectPrepareViewSchemasPreservesIdentity(t *testing.T) {
 
 func TestCollectPrepareViewSchemasKeepsLogicalSubscriptions(t *testing.T) {
 	ctx := &viewDependencyCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		views:               []string{"subscription_one#v", "subscription_two#v"},
 	}
 	ctx.resolve = func(databaseName, tableName string, _ *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
@@ -1068,7 +1045,7 @@ func TestBindViewRecordsCompleteTableSnapshot(t *testing.T) {
 		TS:     &timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7},
 		Tenant: &SnapshotTenant{TenantID: 11, TenantName: "publisher"},
 	}
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), true, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), true, false)
 	bindCtx := NewBindContext(builder, nil)
 	viewRef := &ObjectRef{
 		SchemaName: "db",
@@ -1130,7 +1107,7 @@ func TestBindViewPropagatesOuterRewriteOption(t *testing.T) {
 		t.Run(qualifier, func(t *testing.T) {
 			storedCaseSensitive := int64(0)
 			mock := &lowerCaseTableNamesCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				lowerCaseTableNames: 1,
 			}
 			mock.dbs["db"] = true
@@ -1209,7 +1186,7 @@ func (c *lowerCaseTableNamesCompilerContext) GetLowerCaseTableNames() int64 {
 }
 
 func TestBindViewRejectsFutureProtocolBeforePreparedBinding(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	previous, hadPrevious := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -1261,7 +1238,7 @@ func TestCollectPrepareViewSchemasRejectsInvalidDependencies(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			ctx := &viewDependencyCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				views:               []string{testCase.view},
 				resolve: func(string, string, *Snapshot, *TableResolution) (*ObjectRef, *TableDef, error) {
 					t.Fatal("invalid dependency must fail before resolution")
@@ -1277,7 +1254,7 @@ func TestCollectPrepareViewSchemasRejectsInvalidDependencies(t *testing.T) {
 func TestCollectPrepareViewSchemasPropagatesResolutionFailures(t *testing.T) {
 	resolveErr := errors.New("resolve failed")
 	ctx := &viewDependencyCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		views:               []string{"db#v"},
 		resolve: func(string, string, *Snapshot, *TableResolution) (*ObjectRef, *TableDef, error) {
 			return nil, nil, resolveErr
@@ -1295,7 +1272,7 @@ func TestCollectPrepareViewSchemasPropagatesResolutionFailures(t *testing.T) {
 
 func TestBuildPrepareClearsViewsFromPreviousStatement(t *testing.T) {
 	ctx := &viewDependencyCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		views:               []string{"dropped_db#dropped_view"},
 		resolve: func(databaseName, tableName string, _ *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
 			require.NotEqual(t, "dropped_db", databaseName)
@@ -1326,7 +1303,7 @@ func TestResetPreparePlanPreservesSubscriptionIdentity(t *testing.T) {
 		},
 	}}}
 
-	schemas, _, err := ResetPreparePlan(NewMockCompilerContext(false, newPlanTestProcess(t)), ddlPlan)
+	schemas, _, err := ResetPreparePlan(newTestCompiler(t, false), ddlPlan)
 	require.NoError(t, err)
 	require.Len(t, schemas, 1)
 	require.Equal(t, "subscriber_db", schemas[0].SubscriptionName)
@@ -1371,7 +1348,7 @@ func TestDecrementParamOrdinalRuleTraversesFunctionsAndLists(t *testing.T) {
 
 func TestResetPreparePlanCollectsHiddenIndexSchemas(t *testing.T) {
 	const hiddenTable = "__mo_index_hidden"
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.objects[hiddenTable] = &planpb.ObjectRef{
 		Db:               10,
 		Obj:              20,
@@ -1423,7 +1400,7 @@ func TestRecordPreparedPluginDependenciesSurvivesScanRemoval(t *testing.T) {
 	snapshot := &planpb.Snapshot{
 		TS: &timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7},
 	}
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.objects[hiddenTable] = &planpb.ObjectRef{
 		Db:         10,
 		Obj:        20,
@@ -1499,15 +1476,13 @@ func TestRecordPreparedPluginDependenciesSurvivesScanRemoval(t *testing.T) {
 }
 
 func TestPrepareSkipsNilIndexMetadata(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := mock.ctxt.tables["single_idx_t"]
 	require.NotNil(t, tableDef)
 	require.NotEmpty(t, tableDef.Indexes)
 	tableDef.Indexes = append([]*planpb.IndexDef{nil}, tableDef.Indexes...)
 
-	logicPlan, err := runOneStmt(mock, t,
-		"prepare sparse_index_stmt from 'select val from single_idx_t where val = ?'")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "prepare sparse_index_stmt from 'select val from single_idx_t where val = ?'")
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	require.Len(t, prepare.ParamTypes, 1)
@@ -1539,13 +1514,13 @@ func TestResetPreparedSetMergesTransientCatalogDependencies(t *testing.T) {
 	}
 
 	schemas, _, err := resetPreparePlan(
-		NewMockCompilerContext(false, newPlanTestProcess(t)), preparePlan, transientQuery)
+		newTestCompiler(t, false), preparePlan, transientQuery)
 	require.NoError(t, err)
 	require.Equal(t, []*planpb.ObjectRef{dependency}, schemas)
 }
 
 func TestRecordPreparedPluginDependenciesIsAtomicOnResolutionFailure(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), true, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), true, true)
 	scanNode := &planpb.Node{
 		NodeType: planpb.Node_TABLE_SCAN,
 		ObjRef: &planpb.ObjectRef{
@@ -1591,7 +1566,7 @@ func TestResetPreparePlanResetsWindowParameterOrder(t *testing.T) {
 		}},
 	}
 
-	_, paramTypes, err := ResetPreparePlan(NewMockCompilerContext(false, newPlanTestProcess(t)), queryPlan)
+	_, paramTypes, err := ResetPreparePlan(newTestCompiler(t, false), queryPlan)
 	require.NoError(t, err)
 	require.Len(t, paramTypes, 5)
 	require.Equal(t, int32(4), window.WindowFunc.GetF().Args[0].GetP().Pos)
@@ -1621,7 +1596,7 @@ func TestResetPreparePlanCollectsSubqueryParameters(t *testing.T) {
 		},
 	}}}
 
-	_, paramTypes, err := ResetPreparePlan(NewMockCompilerContext(false, newPlanTestProcess(t)), queryPlan)
+	_, paramTypes, err := ResetPreparePlan(newTestCompiler(t, false), queryPlan)
 	require.NoError(t, err)
 	require.Len(t, paramTypes, 1)
 	require.Equal(t, int32(0), param.GetP().Pos)
@@ -1634,8 +1609,7 @@ func TestResetParamRefRuleReplacesWindowParameters(t *testing.T) {
 			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: pos}},
 		}
 	}
-	windowFunc, err := BindFuncExprImplByPlanExpr(context.Background(), "abs", []*planpb.Expr{paramExpr(0)})
-	require.NoError(t, err)
+	windowFunc := mustBindFunction(t, context.Background(), "abs", []*planpb.Expr{paramExpr(0)})
 	window := &planpb.WindowSpec{
 		WindowFunc:  windowFunc,
 		PartitionBy: []*planpb.Expr{paramExpr(1)},
@@ -1673,8 +1647,7 @@ func TestResetParamRefRulePreservesAggregateConfig(t *testing.T) {
 		Typ:  planpb.Type{Id: int32(types.T_int64)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), "abs", []*planpb.Expr{param})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), "abs", []*planpb.Expr{param})
 	fraction := &planpb.Expr{
 		Typ:  planpb.Type{Id: int32(types.T_int64)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 1}},
@@ -1704,13 +1677,11 @@ func TestResetParamRefRuleRebindsTypedAncestors(t *testing.T) {
 		Typ:  planpb.Type{Id: int32(types.T_text)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
-	inner, err := BindFuncExprImplByPlanExpr(ctx, "+", []*planpb.Expr{
+	inner := mustBindFunction(t, ctx, "+", []*planpb.Expr{
 		param,
 		makePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
-	outer, err := BindFuncExprImplByPlanExpr(ctx, "abs", []*planpb.Expr{inner})
-	require.NoError(t, err)
+	outer := mustBindFunction(t, ctx, "abs", []*planpb.Expr{inner})
 
 	rule := NewResetParamRefRule(ctx, []*planpb.Expr{
 		makePlan2Float64ConstExprWithType(-1.5),
@@ -1727,8 +1698,7 @@ func TestPreparedBitwiseAggregateRebindsExecutionSourceDomain(t *testing.T) {
 		Typ:  planpb.Type{Id: int32(types.T_text)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
-	prepared, err := BindFuncExprImplByPlanExpr(ctx, "bit_and", []*planpb.Expr{marker})
-	require.NoError(t, err)
+	prepared := mustBindFunction(t, ctx, "bit_and", []*planpb.Expr{marker})
 	require.True(t, isBitwiseAggregatePrivateCast(prepared.GetF().Args[0]))
 
 	decimalType := types.New(types.T_decimal64, 18, 1)
@@ -2003,10 +1973,7 @@ func TestPreparedSetOperationReconciliationKeepsInternalRowIDColumn(t *testing.T
 	leftValueType := planpb.Type{Id: int32(types.T_int64)}
 	rightValueType := planpb.Type{Id: int32(types.T_int32)}
 	column := func(typ planpb.Type, pos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  typ,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return GetColExpr(typ, 0, pos)
 	}
 	left := &planpb.Node{
 		NodeType:    planpb.Node_PROJECT,
@@ -2106,9 +2073,7 @@ func TestPreparedBitwiseAggregateReconcilesSetOperationBranches(t *testing.T) {
 	require.Len(t, setNode.Children, 2)
 	require.Len(t, setNode.ProjectList, 1)
 
-	staticPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"select bit_and(3) as b union all select bit_and(cast(X'02' as varbinary(1)))")
-	require.NoError(t, err)
+	staticPlan := mustPlanSQL(t, "select bit_and(3) as b union all select bit_and(cast(X'02' as varbinary(1)))")
 	var staticSetNode *planpb.Node
 	for _, node := range staticPlan.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_UNION_ALL {
@@ -2179,8 +2144,7 @@ func TestPreparedSetOperationCommonTypeTreatsPureNullAsNeutral(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, specialized)
 
-			staticPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.static)
-			require.NoError(t, err)
+			staticPlan := mustPlanSQL(t, test.static)
 			findUnionAll := func(query *planpb.Query) *planpb.Node {
 				for _, node := range query.Nodes {
 					if node.NodeType == planpb.Node_UNION_ALL {
@@ -2330,13 +2294,11 @@ func TestPreparedBitwiseAggregateRebindsNestedExecutionSourceDomain(t *testing.T
 		Typ:  planpb.Type{Id: int32(types.T_text)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
-	commonValue, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{
+	commonValue := mustBindFunction(t, ctx, "coalesce", []*planpb.Expr{
 		marker,
 		makePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
-	prepared, err := BindFuncExprImplByPlanExpr(ctx, "bit_xor", []*planpb.Expr{commonValue})
-	require.NoError(t, err)
+	prepared := mustBindFunction(t, ctx, "bit_xor", []*planpb.Expr{commonValue})
 	prepared.GetF().Func.Obj = int64(uint64(prepared.GetF().Func.Obj) | uint64(planfunction.Distinct))
 	require.True(t, isBitwiseAggregatePrivateCast(prepared.GetF().Args[0]))
 	preparedTemplate := DeepCopyExpr(prepared)
@@ -2376,8 +2338,7 @@ func TestFillValuesOfParamsInPlanUsesBinaryRuntimeType(t *testing.T) {
 		}
 	}
 
-	selectParam, err := BindFuncExprImplByPlanExpr(ctx, "abs", []*planpb.Expr{param()})
-	require.NoError(t, err)
+	selectParam := mustBindFunction(t, ctx, "abs", []*planpb.Expr{param()})
 	query := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -2412,8 +2373,7 @@ func TestFillValuesOfParamsInPlanUsesBinaryRuntimeType(t *testing.T) {
 	require.Nil(t, stringResult.GetF().Args[0].GetF())
 	require.Equal(t, int64(-15), stringResult.GetF().Args[0].GetLit().GetDecimal64Val().A)
 
-	sleepParam, err := BindFuncExprImplByPlanExpr(ctx, "sleep", []*planpb.Expr{param()})
-	require.NoError(t, err)
+	sleepParam := mustBindFunction(t, ctx, "sleep", []*planpb.Expr{param()})
 	sleepQuery := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -2482,8 +2442,7 @@ func TestFillValuesOfParamsInPlanPreservesMaterializedBinaryStringDomain(t *test
 			Typ:  planpb.Type{Id: int32(types.T_text)},
 			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 		}
-		ord, err := BindFuncExprImplByPlanExpr(ctx, "ord", []*planpb.Expr{param})
-		require.NoError(t, err)
+		ord := mustBindFunction(t, ctx, "ord", []*planpb.Expr{param})
 		return &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 			StmtType: planpb.Query_SELECT,
 			Steps:    []int32{0},
@@ -2559,10 +2518,9 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeOnlyInNumericConsumers(
 	}
 	makeAddition := func(t *testing.T) *planpb.Plan {
 		t.Helper()
-		addition, err := BindFuncExprImplByPlanExpr(ctx, "+", []*planpb.Expr{
+		addition := mustBindFunction(t, ctx, "+", []*planpb.Expr{
 			makeParam(), makePlan2Int64ConstExprWithType(1),
 		})
-		require.NoError(t, err)
 		return makeQuery(t, addition)
 	}
 
@@ -2589,10 +2547,9 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeOnlyInNumericConsumers(
 	require.True(t, preparedExprContainsParam(decimalResult), decimalResult.String())
 
 	makeDivision := func() *planpb.Expr {
-		division, bindErr := BindFuncExprImplByPlanExpr(ctx, "/", []*planpb.Expr{
+		division := mustBindFunction(t, ctx, "/", []*planpb.Expr{
 			makeParam(), makePlan2Int64ConstExprWithType(2),
 		})
-		require.NoError(t, bindErr)
 		return division
 	}
 	for _, test := range []struct {
@@ -2641,8 +2598,7 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeOnlyInNumericConsumers(
 		t.Run(test.name, func(t *testing.T) {
 			peer, peerErr := test.peer()
 			require.NoError(t, peerErr)
-			expr, bindErr := BindFuncExprImplByPlanExpr(ctx, "+", []*planpb.Expr{makeDivision(), peer})
-			require.NoError(t, bindErr)
+			expr := mustBindFunction(t, ctx, "+", []*planpb.Expr{makeDivision(), peer})
 			filled, specialized, fillErr := FillValuesOfParamsInPlanWithSpecialization(
 				ctx, makeQuery(t, expr), []any{ParamValue{
 					Value: "9007199254740993.5", SourceType: types.New(types.T_decimal128, 17, 1), HasSourceType: true,
@@ -2654,11 +2610,10 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeOnlyInNumericConsumers(
 	}
 
 	intType := types.T_int32.ToType()
-	comparison, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
+	comparison := mustBindFunction(t, ctx, "=", []*planpb.Expr{
 		{Typ: makePlan2Type(&intType), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}},
 		makeParam(),
 	})
-	require.NoError(t, err)
 	comparisonFilled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		ctx, makeQuery(t, comparison), []any{ParamValue{
 			Value: "9.0", SourceType: types.New(types.T_decimal64, 2, 1), HasSourceType: true,
@@ -2668,8 +2623,7 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeOnlyInNumericConsumers(
 	require.Equal(t, int32(types.T_int32), comparisonResult.GetF().Args[1].Typ.Id,
 		"a SQL source type must not replace the comparison domain")
 
-	sign, err := BindFuncExprImplByPlanExpr(ctx, "sign", []*planpb.Expr{makeParam()})
-	require.NoError(t, err)
+	sign := mustBindFunction(t, ctx, "sign", []*planpb.Expr{makeParam()})
 	signFilled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		ctx, makeQuery(t, sign), []any{ParamValue{
 			Value: "true", SourceType: types.T_bool.ToType(), HasSourceType: true,
@@ -2684,9 +2638,7 @@ func TestFillValuesOfParamsInstallsValueOnlyNumericSourceRewrite(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{"round", "truncate"} {
 		t.Run(name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare stmt_precision from 'select "+name+"(1.25, ?)'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare stmt_precision from 'select "+name+"(1.25, ?)'")
 			filled, specialized, err := FillValuesOfParamsInPlanWithSpecialization(
 				ctx, prepared.GetDcl().GetPrepare().Plan, []any{ParamValue{
 					Value: "true", SourceType: types.T_bool.ToType(), HasSourceType: true,
@@ -2738,9 +2690,7 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeInPreparedResultConsume
 		{name: "ifnull with explicit decimal peer", sql: "select ifnull(?, cast(1 as decimal(38,10)))", function: "case"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare stmt_numeric_source from '"+test.sql+"'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare stmt_numeric_source from '"+test.sql+"'")
 			filled, specialized, err := FillValuesOfParamsInPlanWithSpecialization(
 				ctx, prepared.GetDcl().GetPrepare().Plan, []any{ParamValue{
 					Value: "9007199254740993.5", SourceType: types.New(types.T_decimal128, 17, 1), HasSourceType: true,
@@ -2767,9 +2717,7 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeInPreparedResultConsume
 	}
 
 	t.Run("nullif preserves varbinary result occurrence", func(t *testing.T) {
-		prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-			"prepare stmt_binary_nullif from 'select nullif(?, cast(1 as decimal(38,10)))'")
-		require.NoError(t, err)
+		prepared := mustPlanSQL(t, "prepare stmt_binary_nullif from 'select nullif(?, cast(1 as decimal(38,10)))'")
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 			ctx, prepared.GetDcl().GetPrepare().Plan, []any{ParamValue{
 				Value: "12.5tail", SourceType: types.T_varbinary.ToType(), HasSourceType: true,
@@ -2783,9 +2731,7 @@ func TestFillValuesOfParamsInPlanUsesSQLExecuteSourceTypeInPreparedResultConsume
 }
 
 func TestFillValuesOfParamsPreservesSQLExecuteRuntimeStringDomain(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_runtime_domain from 'select char_length(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_runtime_domain from 'select char_length(?)'")
 	original := prepared.GetDcl().GetPrepare().Plan
 
 	for _, test := range []struct {
@@ -2819,8 +2765,7 @@ func TestFillValuesOfParamsPreservesSQLExecuteRuntimeStringDomain(t *testing.T) 
 				require.Equal(t, test.wantForm, literal.LiteralForm)
 
 				proc := testutil.NewProc(t)
-				executor, execErr := colexec.NewExpressionExecutor(proc, charLength)
-				require.NoError(t, execErr)
+				executor := mustNewExecutor(t, proc, charLength)
 				t.Cleanup(executor.Free)
 				result, execErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, execErr)
@@ -2838,13 +2783,11 @@ func TestFillValuesOfParamsMaterializesInferredTextNumericLiteral(t *testing.T) 
 			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: pos}},
 		}
 	}
-	absExpr, err := BindFuncExprImplByPlanExpr(ctx, "abs", []*planpb.Expr{param(0)})
-	require.NoError(t, err)
-	eqExpr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
+	absExpr := mustBindFunction(t, ctx, "abs", []*planpb.Expr{param(0)})
+	eqExpr := mustBindFunction(t, ctx, "=", []*planpb.Expr{
 		makePlan2Int64ConstExprWithType(1),
 		param(1),
 	})
-	require.NoError(t, err)
 	query := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -2871,8 +2814,7 @@ func TestFillValuesOfParamsUsesDoubleDomainForNumericTextComparison(t *testing.T
 			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: pos}},
 		}
 	}
-	comparison, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{param(0), param(1)})
-	require.NoError(t, err)
+	comparison := mustBindFunction(t, ctx, "=", []*planpb.Expr{param(0), param(1)})
 	query := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -2954,11 +2896,10 @@ func TestFillValuesOfParamsUsesDoubleDomainForNumericTextComparison(t *testing.T
 		require.Equal(t, "cast", boundComparison.GetF().Args[1].GetF().Func.GetObjName(), textValue)
 	}
 
-	implicitComparison, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
+	implicitComparison := mustBindFunction(t, ctx, "=", []*planpb.Expr{
 		makePlan2Int64ConstExprWithType(0),
 		param(0),
 	})
-	require.NoError(t, err)
 	implicitQuery := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -3137,19 +3078,12 @@ func TestNormalizePreparedLockRowsMatchesPrimaryKeyType(t *testing.T) {
 func TestFillValuesOfParamsKeepsBitDomainForExactTextComparison(t *testing.T) {
 	ctx := context.Background()
 	bitType := makePlan2Type(&types.Type{Oid: types.T_bit, Width: 64})
-	column := &planpb.Expr{
-		Typ: bitType,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	column := GetColExpr(bitType, 0, 0)
 	param := &planpb.Expr{
 		Typ:  planpb.Type{Id: int32(types.T_text)},
 		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 	}
-	comparison, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{column, param})
-	require.NoError(t, err)
+	comparison := mustBindFunction(t, ctx, "=", []*planpb.Expr{column, param})
 	query := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -3183,13 +3117,7 @@ func TestFillValuesOfParamsKeepsBitDomainForExactTextComparison(t *testing.T) {
 
 func TestPreparedRuntimeTextComparisonUnknownTypeIsNotNumeric(t *testing.T) {
 	rule := &preparedRuntimeTextComparisonScanRule{}
-	expr := &planpb.Expr{
-		Typ: planpb.Type{Id: 999},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	expr := GetColExpr(planpb.Type{Id: 999}, 0, 0)
 	require.NotPanics(t, func() {
 		require.False(t, rule.exprHasNumericDomain(expr))
 	})
@@ -3203,8 +3131,7 @@ func TestFillValuesOfParamsSpecializationTracksBinaryExecutionDomains(t *testing
 			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 		}
 	}
-	absExpr, err := BindFuncExprImplByPlanExpr(ctx, "abs", []*planpb.Expr{param()})
-	require.NoError(t, err)
+	absExpr := mustBindFunction(t, ctx, "abs", []*planpb.Expr{param()})
 	query := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -3220,8 +3147,7 @@ func TestFillValuesOfParamsSpecializationTracksBinaryExecutionDomains(t *testing
 	require.NoError(t, err)
 	require.True(t, specialized, "COM_STMT text numeric values must rebind ABS")
 
-	sleepExpr, err := BindFuncExprImplByPlanExpr(ctx, "sleep", []*planpb.Expr{param()})
-	require.NoError(t, err)
+	sleepExpr := mustBindFunction(t, ctx, "sleep", []*planpb.Expr{param()})
 	sleepQuery := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},
@@ -3274,15 +3200,11 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 		}
 	}
 	decimalColumn := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&decimalType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}},
-		}
+		return GetColExpr(makePlan2Type(&decimalType), 0, 0)
 	}
 	makeQuery := func(t *testing.T, name string, args []*planpb.Expr) *planpb.Plan {
 		t.Helper()
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 			StmtType: planpb.Query_SELECT,
 			Steps:    []int32{0},
@@ -3362,8 +3284,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 	}
 
 	t.Run("nested common value keeps exact outer comparison", func(t *testing.T) {
-		common, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{param(0), decimalColumn()})
-		require.NoError(t, err)
+		common := mustBindFunction(t, ctx, "coalesce", []*planpb.Expr{param(0), decimalColumn()})
 		query := makeQuery(t, "=", []*planpb.Expr{common, decimalColumn()})
 		values := []any{ParamValue{
 			Value: "9007199254740992.0001tail", IsBinaryProtocol: true, EnableNumericPrefix: true,
@@ -3382,10 +3303,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 
 	t.Run("SQL eligibility includes integer peer with decimal variable kind", func(t *testing.T) {
 		intType := types.T_int32.ToType()
-		intColumn := &planpb.Expr{
-			Typ:  makePlan2Type(&intType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 2}},
-		}
+		intColumn := GetColExpr(makePlan2Type(&intType), 0, 2)
 		query := makeQuery(t, "=", []*planpb.Expr{intColumn, param(0)})
 		values := []any{ParamValue{
 			Value: "9.0", SourceType: decimalParamType("9.0"), HasSourceType: true, EnableNumericPrefix: true,
@@ -3405,10 +3323,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 
 	t.Run("SQL eligibility excludes float peer with decimal variable kind", func(t *testing.T) {
 		floatType := types.T_float32.ToType()
-		floatColumn := &planpb.Expr{
-			Typ:  makePlan2Type(&floatType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 2}},
-		}
+		floatColumn := GetColExpr(makePlan2Type(&floatType), 0, 2)
 		query := makeQuery(t, "=", []*planpb.Expr{floatColumn, param(0)})
 		require.False(t, PreparedPlanNeedsNumericPrefixSpecialization(query, []any{ParamValue{
 			Value: "1.2345678", SourceType: decimalParamType("1.2345678"), HasSourceType: true, EnableNumericPrefix: true,
@@ -3551,10 +3466,7 @@ func TestFillValuesOfParamsUsesNumericPrefixForPreparedCommonType(t *testing.T) 
 
 	t.Run("string peer keeps common value function in text domain", func(t *testing.T) {
 		stringType := types.T_varchar.ToType()
-		stringPeer := &planpb.Expr{
-			Typ:  makePlan2Type(&stringType),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
-		}
+		stringPeer := GetColExpr(makePlan2Type(&stringType), 0, 1)
 		query := makeQuery(t, "greatest", []*planpb.Expr{param(0), decimalColumn(), stringPeer})
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(ctx, query, []any{
 			ParamValue{Value: "12.5tail", IsBinaryProtocol: true, EnableNumericPrefix: true},
@@ -3741,7 +3653,7 @@ func TestVisitPlanDeduplicatesAliasedWindowPartitionExpr(t *testing.T) {
 		paramExpr := func(pos int32) *planpb.Expr {
 			return &planpb.Expr{Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: pos}}}
 		}
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+		builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 		bindCtx := NewBindContext(builder, nil)
 		bindCtx.windowTag = builder.GenNewBindTag()
 		inputID := builder.appendNode(&planpb.Node{NodeType: planpb.Node_VALUE_SCAN}, bindCtx)
@@ -3819,8 +3731,7 @@ func TestRestorePreparedExactIntegerTextExecutesNormalization(t *testing.T) {
 				value += strings.Repeat("0", 60) + "E-60"
 			}
 			require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
-			executor, err := colexec.NewExpressionExecutor(proc, restored)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, restored)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)

@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -60,7 +59,7 @@ func TestScalarMaxProductCountElimination(t *testing.T) {
 		{name: "conditioned join", join: "join", tail: " on true", keepProduct: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.bigint {
 				mock.ctxt.tables["nation"].Cols[0].Typ = types.T_int64.ToType().PlanType()
 				mock.ctxt.tables["region"].Cols[0].Typ = types.T_int64.ToType().PlanType()
@@ -117,8 +116,7 @@ func TestScalarMaxProductCountElimination(t *testing.T) {
 func buildScalarMaxProductCountTest(t *testing.T, mock *MockOptimizer, sql string, prepared bool) *Plan {
 	t.Helper()
 	ctx := mock.CurrentContext()
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	p, err := BuildPlan(ctx, stmt, prepared, nil)
 	require.NoError(t, err)
@@ -156,11 +154,10 @@ func TestScalarMaxProductCountRejectsUnexpectedBoundState(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := mock.CurrentContext()
-			stmt, err := mysql.ParseOne(ctx.GetContext(),
-				"select count(*) from nation t cross join (select max(r_regionkey) from region) s", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(),
+				"select count(*) from nation t cross join (select max(r_regionkey) from region) s")
 			defer stmt.Free()
 			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
 			builder.zeroScalarPolicy = zeroScalarExecutable
@@ -190,11 +187,10 @@ func TestScalarMaxProductCountRejectsUnexpectedBoundState(t *testing.T) {
 }
 
 func TestScalarMaxProductCountNarrowLiteralProof(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext()
-	stmt, err := mysql.ParseOne(ctx.GetContext(),
-		"select max(r_regionkey) from region where r_regionkey>0 and r_regionkey<10", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(),
+		"select max(r_regionkey) from region where r_regionkey>0 and r_regionkey<10")
 	defer stmt.Free()
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
 	builder.zeroScalarPolicy = zeroScalarExecutable

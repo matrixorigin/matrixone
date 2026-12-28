@@ -1391,14 +1391,7 @@ func newTestCase(t testing.TB, m *mpool.MPool, ts []types.Type, limit int64, fs 
 }
 
 func newExpression(pos int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-		Typ: plan.Type{},
-	}
+	return plan.NewColExpr(plan.Type{}, 0, pos, "")
 }
 
 // create a new block based on the type information

@@ -42,12 +42,7 @@ func TestReplaceFoldExprPreservesCastTargetMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			column := &planpb.Expr{
-				Typ: makePlan2Type(&tc.source),
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					Name: "v", ColPos: 0,
-				}},
-			}
+			column := planpb.NewColExpr(makePlan2Type(&tc.source), 0, 0, "v")
 			var left, cast, right *planpb.Expr
 			var err error
 			if tc.ordinary {
@@ -71,8 +66,7 @@ func TestReplaceFoldExprPreservesCastTargetMetadata(t *testing.T) {
 			require.Equal(t, "cast", cast.GetF().Func.ObjName)
 			targetMarker := cast.GetF().Args[1]
 			require.NotNil(t, targetMarker.GetT())
-			filter, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*planpb.Expr{left, right})
-			require.NoError(t, err)
+			filter := mustBindFunction(t, t.Context(), "=", []*planpb.Expr{left, right})
 			var executors []colexec.ExpressionExecutor
 			t.Cleanup(func() {
 				for _, executor := range executors {
@@ -129,11 +123,10 @@ func TestReplaceFoldExprPreservesCastTargetMetadata(t *testing.T) {
 func TestReplaceFoldExprStillFoldsWholeConstantCast(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	target := types.T_uint64.ToType()
-	cast, err := BindFuncExprImplByPlanExpr(t.Context(), "cast", []*planpb.Expr{
+	cast := mustBindFunction(t, t.Context(), "cast", []*planpb.Expr{
 		makePlan2StringConstExprWithType("7"),
 		{Typ: makePlan2Type(&target), Expr: &planpb.Expr_T{T: &planpb.TargetType{}}},
 	})
-	require.NoError(t, err)
 	var executors []colexec.ExpressionExecutor
 	t.Cleanup(func() {
 		for _, executor := range executors {
@@ -145,14 +138,8 @@ func TestReplaceFoldExprStillFoldsWholeConstantCast(t *testing.T) {
 	require.True(t, canFold, "the type marker must not make a constant CAST non-foldable")
 	require.Empty(t, executors)
 
-	column := &planpb.Expr{
-		Typ: makePlan2Type(&target),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			Name: "v", ColPos: 0,
-		}},
-	}
-	filter, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*planpb.Expr{column, cast})
-	require.NoError(t, err)
+	column := planpb.NewColExpr(makePlan2Type(&target), 0, 0, "v")
+	filter := mustBindFunction(t, t.Context(), "=", []*planpb.Expr{column, cast})
 	canFold, err = ReplaceFoldExpr(proc, filter, &executors)
 	require.NoError(t, err)
 	require.False(t, canFold)

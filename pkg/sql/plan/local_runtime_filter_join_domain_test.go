@@ -286,7 +286,7 @@ func tpchSF100PlanSQLWithHints(t *testing.T, sql, hints string) *planpb.Query {
 
 func tpchPlanWithStats(t *testing.T, sql, hints string, rows, columnNDV map[string]float64) *planpb.Query {
 	t.Helper()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	if hints != "" {
 		mock.SetContext(context.WithValue(mock.GetContext(), defines.OptimizerHints{}, hints))
 	}

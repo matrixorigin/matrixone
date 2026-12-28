@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -54,9 +53,8 @@ func TestSavedV428IndexPlanPrivilege(t *testing.T) {
 	require.True(t, restored.GetQuery().Nodes[0].IndexScanInfo.IsIndexScan)
 	require.False(t, restored.GetQuery().Nodes[0].IndexScanInfo.RequiresCapturedExecution)
 	ioutil.RunPipelineTest(func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.proc.Base.SessionInfo.Account = sysAccountName
 		ses.proc.Base.SessionInfo.Role = moAdminRoleName
@@ -87,8 +85,7 @@ func TestSavedV428IndexPlanPrivilege(t *testing.T) {
 		grantSQL, err := getSqlForCheckRoleHasTableLevelPrivilegeWithObjType(ctx, objectTypeTable, int64(moAdminRoleID), PrivilegeTypeSelect, "tpch", "orders")
 		require.NoError(t, err)
 		for _, allow := range []bool{true, false} {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.beforeExec = func(sql string) {
 				if strings.HasPrefix(sql, "select ") {
 					if strings.Contains(sql, "mo_role_grant") {

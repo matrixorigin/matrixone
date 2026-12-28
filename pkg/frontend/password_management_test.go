@@ -20,11 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
-	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
 
-	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -51,34 +48,15 @@ func TestReverseBytes(t *testing.T) {
 
 func Test_GetUserPassword(t *testing.T) {
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	sql := getPasswordHistotyOfUserSql(rootName)
@@ -90,34 +68,16 @@ func Test_GetUserPassword(t *testing.T) {
 }
 
 func Test_CheckPasswordHistoryRule(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	reuseInfo := &passwordReuseInfo{
@@ -132,34 +92,16 @@ func Test_CheckPasswordHistoryRule(t *testing.T) {
 }
 
 func Test_CheckPasswordIntervalRule(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	reuseInfo := &passwordReuseInfo{
@@ -174,34 +116,16 @@ func Test_CheckPasswordIntervalRule(t *testing.T) {
 }
 
 func Test_PasswordVerification(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	reuseInfo := &passwordReuseInfo{
@@ -337,34 +261,16 @@ func TestPasswordTimeIntervalCheck(t *testing.T) {
 }
 
 func Test_checkPasswordReusePolicy(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	ses.SetTenantInfo(tenant)

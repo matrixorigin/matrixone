@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -32,12 +30,7 @@ import (
 
 func TestFuncCastForEnumTypeKeepsMatchingErrorMember(t *testing.T) {
 	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
-	expr := &plan.Expr{
-		Typ: target,
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_EnumVal{EnumVal: 0},
-		}},
-	}
+	expr := plan.NewLiteralExpr(target, &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: 0}})
 
 	got, err := funcCastForEnumType(context.Background(), expr, target)
 	require.NoError(t, err)
@@ -101,7 +94,7 @@ func TestPreparedUpdateEnumSetMarkers(t *testing.T) {
 		{"set", types.T_uint64},
 	} {
 		t.Run(target.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, col := range mock.ctxt.tables["emp"].Cols {
 				if col.Name == "sal" {
 					col.Typ.Id = int32(target.oid)
@@ -126,7 +119,7 @@ func TestUpdateSpecialExpressionBindsRowScope(t *testing.T) {
 		{"set", types.T_uint64},
 	} {
 		t.Run(target.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, col := range mock.ctxt.tables["emp"].Cols {
 				if col.Name == "sal" {
 					col.Typ.Id = int32(target.oid)
@@ -137,15 +130,14 @@ func TestUpdateSpecialExpressionBindsRowScope(t *testing.T) {
 				"update constraint_test.emp set sal=if(sal=1,2,1) where empno=1",
 				"update constraint_test.emp set sal=if(sal=1,2,1), deptno=1 where empno=1",
 			} {
-				_, err := runOneStmt(mock, t, sql)
-				require.NoError(t, err, sql)
+				mustPlan(t, mock, sql)
 			}
 		})
 	}
 }
 
 func TestPreparedInsertSetMarker(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, col := range mock.ctxt.tables["emp"].Cols {
 		if col.Name == "sal" {
 			col.Typ.Id = int32(types.T_uint64)
@@ -170,7 +162,7 @@ func TestPreparedSetAssignmentUsesSourceDomain(t *testing.T) {
 		{"update bitmap", "update constraint_test.emp set sal=? where empno=1", moSetCastIndexValueToIndexFun, types.T_int64.ToType(), int64(3)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			for _, col := range mock.ctxt.tables["emp"].Cols {
 				if col.Name == "sal" {
 					col.Typ.Id = int32(types.T_uint64)
@@ -179,8 +171,7 @@ func TestPreparedSetAssignmentUsesSourceDomain(t *testing.T) {
 			}
 			mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(),
 				[]PreparedSourceBinding{{Position: 0, Type: tc.source}}, []any{tc.value}))
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			require.NotEmpty(t, queryFunctionsNamed(p.GetQuery(), tc.converter))
 		})
 	}
@@ -265,10 +256,9 @@ func TestFindInSetSetBindingUsesStoredBitmap(t *testing.T) {
 	display, err := makeEnumOrSetDisplayValue(ctx, &plan.Expr{Typ: setType})
 	require.NoError(t, err)
 
-	bound, err := BindFuncExprImplByPlanExpr(ctx, "find_in_set", []*plan.Expr{
+	bound := mustBindFunction(t, ctx, "find_in_set", []*plan.Expr{
 		makePlan2StringConstExprWithType("a"), display,
 	})
-	require.NoError(t, err)
 	fn := bound.GetF()
 	require.NotNil(t, fn)
 	require.Len(t, fn.Args, 3)
@@ -293,10 +283,7 @@ func TestSumAvgRawSetBindingUsesDoubleDomain(t *testing.T) {
 				label = "ordinary UINT64"
 			}
 			t.Run(name+"/"+label, func(t *testing.T) {
-				source := &plan.Expr{
-					Typ:  plan.Type{Id: int32(types.T_uint64), Enumvalues: members},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-				}
+				source := GetColExpr(plan.Type{Id: int32(types.T_uint64), Enumvalues: members}, 1, 0)
 				original := DeepCopyExpr(source)
 				args, err := (*baseBinder)(nil).useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 					ctx, name, []*plan.Expr{source})
@@ -315,8 +302,7 @@ func TestSumAvgRawSetBindingUsesDoubleDomain(t *testing.T) {
 				require.Equal(t, int32(types.T_uint64), bitmap.Typ.Id)
 				require.Empty(t, bitmap.Typ.Enumvalues)
 				require.Equal(t, source.GetCol(), bitmap.GetCol())
-				bound, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-				require.NoError(t, err)
+				bound := mustBindFunction(t, ctx, name, args)
 				if members != "" {
 					require.Equal(t, int32(types.T_float64), bound.Typ.Id)
 				} else {
@@ -340,18 +326,14 @@ func TestBitwiseAggregateBindingUsesStoredValues(t *testing.T) {
 			{"raw enum", types.T_enum, false},
 		} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				storage := &plan.Expr{
-					Typ:  plan.Type{Id: int32(tc.typ), Enumvalues: "z,a,m"},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-				}
+				storage := GetColExpr(plan.Type{Id: int32(tc.typ), Enumvalues: "z,a,m"}, 1, 0)
 				arg := storage
 				if tc.display {
 					var err error
 					arg, err = makeEnumOrSetDisplayValue(ctx, storage)
 					require.NoError(t, err)
 				}
-				bound, err := BindFuncExprImplByPlanExpr(ctx, name, []*plan.Expr{arg})
-				require.NoError(t, err)
+				bound := mustBindFunction(t, ctx, name, []*plan.Expr{arg})
 				require.Equal(t, int32(types.T_uint64), bound.Typ.Id)
 				fn := bound.GetF()
 				require.NotNil(t, fn)
@@ -379,10 +361,7 @@ func TestFindInSetRewriteHelpersRejectInvalidProvenance(t *testing.T) {
 	search := makePlan2StringConstExprWithType("a")
 	plain := makePlan2StringConstExprWithType("a,b")
 	setType := plan.Type{Id: int32(types.T_uint64), Enumvalues: "z,a,m"}
-	rawSet := &plan.Expr{
-		Typ:  setType,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-	}
+	rawSet := GetColExpr(setType, 1, 0)
 
 	for _, tc := range []struct {
 		name string
@@ -393,26 +372,18 @@ func TestFindInSetRewriteHelpersRejectInvalidProvenance(t *testing.T) {
 		{name: "ordinary string", args: []*plan.Expr{search, plain}},
 		{
 			name: "malformed display wrapper",
-			args: []*plan.Expr{search, {
-				Typ: plan.Type{Id: int32(types.T_varchar)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
-					Args: []*plan.Expr{makePlan2StringConstExprWithType(setType.Enumvalues)},
-				}},
-			}},
+			args: []*plan.Expr{search, plan.NewFunctionExpr(
+				plan.Type{Id: int32(types.T_varchar)},
+				&plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
+				[]*plan.Expr{makePlan2StringConstExprWithType(setType.Enumvalues)},
+			)},
 		},
 		{
 			name: "display wrapper with non SET storage",
-			args: []*plan.Expr{search, {
-				Typ: plan.Type{Id: int32(types.T_varchar)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
-					Args: []*plan.Expr{
-						makePlan2StringConstExprWithType(setType.Enumvalues),
-						makePlan2StringConstExprWithType("a"),
-					},
-				}},
-			}},
+			args: []*plan.Expr{search, plan.NewFunctionExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.ObjectRef{ObjName: moSetCastIndexToValueFun}, []*plan.Expr{
+				makePlan2StringConstExprWithType(setType.Enumvalues),
+				makePlan2StringConstExprWithType("a"),
+			})},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -438,10 +409,7 @@ func TestFindInSetSetProvenanceThroughBindingBoundary(t *testing.T) {
 	bindCtx.bindingByTag[7] = &Binding{
 		mysqlSpecialOrderTypes: []*plan.Type{&setType},
 	}
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 7, ColPos: 0}},
-	}
+	column := GetColExpr(plan.Type{Id: int32(types.T_varchar)}, 7, 0)
 	args := []*plan.Expr{makePlan2StringConstExprWithType("a"), column}
 
 	rewritten, ok, err := rewriteFindInSetSetProvenance(ctx, nil, bindCtx, args)
@@ -530,57 +498,43 @@ func TestFindInSetPlannerPreservesSetContractAcrossQueryBoundary(t *testing.T) {
 // bare WKB and SRID lives in the type).
 func TestGeomFromTextSRIDInResultType(t *testing.T) {
 	ctx := context.Background()
-	wktArg := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}}},
-	}
+	wktArg := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}})
 	sridArg := makePlan2Int64ConstExprWithType(4326)
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "st_geomfromtext", []*plan.Expr{wktArg, sridArg})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "st_geomfromtext", []*plan.Expr{wktArg, sridArg})
 	require.Equal(t, int32(types.T_geometry), expr.Typ.Id)
 	srid, defined := decodeGeometrySRIDWidth(expr.Typ.Width)
 	require.True(t, defined)
 	require.Equal(t, uint32(4326), srid)
 
 	// Without an SRID argument, the result type carries no SRID.
-	expr2, err := BindFuncExprImplByPlanExpr(ctx, "st_geomfromtext", []*plan.Expr{wktArg})
-	require.NoError(t, err)
+	expr2 := mustBindFunction(t, ctx, "st_geomfromtext", []*plan.Expr{wktArg})
 	_, defined2 := decodeGeometrySRIDWidth(expr2.Typ.Width)
 	require.False(t, defined2)
 }
 
 func TestGeometrySRIDOverloadsAndPreparedMetadata(t *testing.T) {
 	ctx := context.Background()
-	wkbArg := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "wkb"}}},
-	}
-	geometryArg := &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(types.T_geometry32),
-			Scale: 1,
-			Width: encodeGeometrySRIDWidth(4326, true),
-		},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}}},
-	}
+	wkbArg := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "wkb"}})
+	geometryArg := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_geometry32), Scale: 1, Width: encodeGeometrySRIDWidth(4326, true)},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: "POINT(1 2)"}},
+	)
 
 	for _, name := range []string{"st_geomfromwkb", "st_geometryfromwkb"} {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, []*plan.Expr{
+		expr := mustBindFunction(t, ctx, name, []*plan.Expr{
 			wkbArg,
 			makePlan2Int64ConstExprWithType(3857),
 		})
-		require.NoError(t, err, name)
 		srid, defined := decodeGeometrySRIDWidth(expr.Typ.Width)
 		require.True(t, defined, name)
 		require.Equal(t, uint32(3857), srid, name)
 	}
 
-	setter, err := BindFuncExprImplByPlanExpr(ctx, "st_srid", []*plan.Expr{
+	setter := mustBindFunction(t, ctx, "st_srid", []*plan.Expr{
 		geometryArg,
 		makePlan2Int64ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_geometry32), setter.Typ.Id)
 	require.Equal(t, int32(1), setter.Typ.Scale)
 	srid, defined := decodeGeometrySRIDWidth(setter.Typ.Width)
@@ -591,11 +545,10 @@ func TestGeometrySRIDOverloadsAndPreparedMetadata(t *testing.T) {
 		Typ:  plan.Type{Id: int32(types.T_text)},
 		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
 	}
-	prepared, err := BindFuncExprImplByPlanExpr(ctx, "st_srid", []*plan.Expr{
+	prepared := mustBindFunction(t, ctx, "st_srid", []*plan.Expr{
 		geometryArg,
 		param,
 	})
-	require.NoError(t, err)
 	_, defined = decodeGeometrySRIDWidth(prepared.Typ.Width)
 	require.False(t, defined)
 
@@ -631,12 +584,10 @@ func TestGeometrySRIDOverloadsAndPreparedMetadata(t *testing.T) {
 
 func TestPreparedGeometrySRIDPlanIsValueSpecialized(t *testing.T) {
 	ctx := context.Background()
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
-		"select st_srid(st_geomfromtext('POINT(1 2)'), ?)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx, "select st_srid(st_geomfromtext('POINT(1 2)'), ?)")
 	defer stmt.Free()
 
-	prepared, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
+	prepared, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
 	require.NoError(t, NormalizePrepareParamRefs(ctx, prepared))
 	fn := findPlanFunctionExpr(prepared, "st_srid")
@@ -849,18 +800,8 @@ func TestGeometrySubtypeCompatible(t *testing.T) {
 func TestFuncCastForGeometryTypeNull(t *testing.T) {
 	target := *geometryPlanType(types.T_geometry, "GEOMETRY", 0, false)
 	for _, expr := range []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_any)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		},
-		{
-			Typ: plan.Type{Id: int32(types.T_text)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true}),
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_text)}, &plan.Literal{Isnull: true}),
 	} {
 		casted, err := funcCastForGeometryType(context.Background(), expr, target)
 		require.NoError(t, err)
@@ -874,7 +815,7 @@ func TestFuncCastForGeometryTypeNull(t *testing.T) {
 
 func mockGeometryPreparedDMLPlan(t *testing.T, sql string, srid uint32, sridDefined bool) *plan.Plan {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	table := ctx.tables["emp"]
 	for _, col := range table.Cols {
 		if col.Name == "sal" {
@@ -882,8 +823,7 @@ func mockGeometryPreparedDMLPlan(t *testing.T, sql string, srid uint32, sridDefi
 		}
 	}
 	ctx.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")] = table
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	p, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
@@ -893,7 +833,7 @@ func mockGeometryPreparedDMLPlan(t *testing.T, sql string, srid uint32, sridDefi
 
 func mockInetNtoaPreparedDMLPlan(t *testing.T, sql string) *plan.Plan {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	table := ctx.tables["emp"]
 	for _, col := range table.Cols {
 		if col.Name == "sal" {
@@ -901,8 +841,7 @@ func mockInetNtoaPreparedDMLPlan(t *testing.T, sql string) *plan.Plan {
 		}
 	}
 	ctx.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")] = table
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	p, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
@@ -1081,11 +1020,10 @@ func TestGeometrySRIDNullShortCircuit(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), test.fn, []*plan.Expr{
+			expr := mustBindFunction(t, context.Background(), test.fn, []*plan.Expr{
 				test.arg,
 				makePlan2Int64ConstExprWithType(-1),
 			})
-			require.NoError(t, err)
 			_, defined := decodeGeometrySRIDWidth(expr.Typ.Width)
 			require.False(t, defined)
 		})

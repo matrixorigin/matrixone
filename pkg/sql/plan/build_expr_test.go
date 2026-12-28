@@ -41,7 +41,7 @@ import (
 
 func TestExpr_1(t *testing.T) {
 	convey.Convey("selectAndStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		params := []bool{false, true}
 		input := []string{"select 0 and 1 from dual;",
 			"select false and 1 from dual;",
@@ -82,7 +82,7 @@ func TestExpr_1(t *testing.T) {
 
 func TestExpr_2(t *testing.T) {
 	convey.Convey("selectORStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		params := []bool{false, true}
 		input := []string{"select 0 or 1 from dual;",
 			"select false or 1 from dual;",
@@ -123,7 +123,7 @@ func TestExpr_2(t *testing.T) {
 
 func TestExpr_3(t *testing.T) {
 	convey.Convey("selectNotStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		params := []bool{false, false, true, true}
 		input := []string{"select not 0 from dual;",
 			"select not false from dual;",
@@ -164,7 +164,7 @@ func TestExpr_3(t *testing.T) {
 
 func TestExpr_4(t *testing.T) {
 	convey.Convey("selectEqualStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 = 1 from dual;",
 			"select 1 = 1 from dual;",
@@ -194,7 +194,7 @@ func TestExpr_4(t *testing.T) {
 
 func TestExpr_5(t *testing.T) {
 	convey.Convey("selectLessStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 < 1 from dual;",
 			"select 1 < 1 from dual;",
@@ -222,7 +222,7 @@ func TestExpr_5(t *testing.T) {
 
 func TestExpr_6(t *testing.T) {
 	convey.Convey("selectLessEqualStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 <= 1 from dual;",
 			"select 1 <= 1 from dual;",
@@ -250,7 +250,7 @@ func TestExpr_6(t *testing.T) {
 
 func TestExpr_7(t *testing.T) {
 	convey.Convey("selectGreatStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 > 1 from dual;",
 			"select 1 > 1 from dual;",
@@ -278,7 +278,7 @@ func TestExpr_7(t *testing.T) {
 
 func TestExpr_8(t *testing.T) {
 	convey.Convey("selectGreatEqualStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 >= 1 from dual;",
 			"select 1 >= 1 from dual;",
@@ -306,7 +306,7 @@ func TestExpr_8(t *testing.T) {
 
 func TestExpr_9(t *testing.T) {
 	convey.Convey("selectGreatEqualStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 != 1 from dual;",
 			"select 1 != 1 from dual;",
@@ -337,7 +337,7 @@ func TestExpr_9(t *testing.T) {
 
 func TestExpr_A(t *testing.T) {
 	convey.Convey("selectAndStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 < 1 and 1 > 0 from dual;",
 			"select 0 < 1 or 1 > 0 from dual;",
@@ -368,7 +368,7 @@ func TestExpr_A(t *testing.T) {
 
 func TestExpr_B(t *testing.T) {
 	convey.Convey("selectAndStmt succ", t, func() {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		// var params []bool = []bool{false, false, true, true}
 		input := []string{"select 0 < 1 and 1 > 0 && not false from dual;"}
 		for i := 0; i < len(input); i++ {
@@ -395,7 +395,7 @@ func TestExpr_B(t *testing.T) {
 }
 
 func TestConvertBitConstantToJSONPreservesBitType(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	pl, err := runOneExprStmt(mock, t, "select convert(cast(b'1' as bit(1)), json)")
 	require.NoError(t, err)
 
@@ -423,7 +423,7 @@ func TestConstantFoldBitCastPreservesBitType(t *testing.T) {
 		{name: "bit9", literal: "b'100001010'", width: 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			pl, err := runOneExprStmt(mock, t, fmt.Sprintf("select convert(cast(%s as bit(%d)), json)", tc.literal, tc.width))
 			require.NoError(t, err)
 
@@ -454,7 +454,7 @@ func TestConvertBitConstantToJSONAfterConstantFold(t *testing.T) {
 		{name: "bit9", literal: "b'100001010'", width: 9, payload: `"AQo="`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			pl, err := runOneExprStmt(mock, t, fmt.Sprintf("select convert(cast(%s as bit(%d)), json)", tc.literal, tc.width))
 			require.NoError(t, err)
 
@@ -494,7 +494,7 @@ func TestEnumToJSONQuotesDisplayValueDuringBinding(t *testing.T) {
 		{name: "nullable column", enumValues: "alpha,beta", nullable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			column := mock.ctxt.tables["nation"].Cols[1]
 			column.Typ = plan.Type{
 				Id:          int32(types.T_enum),
@@ -663,7 +663,7 @@ func TestEnumAndSetKeepStoredValuesInExpressionContexts(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["nation"].Cols[1].Typ = tc.typ
 
 			pl, err := runOneExprStmt(mock, t, tc.sql)
@@ -737,7 +737,7 @@ func TestEnumAndSetNumericContractsUseStoredValues(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["nation"].Cols[1].Typ = tc.typ
 
 			pl, err := runOneExprStmt(mock, t, tc.sql)
@@ -798,8 +798,7 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newMySQLSpecialOrderMock(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 
 			require.Nil(t, findPlanFunctionExpr(logicPlan, tc.functionName),
 				"grouped %s should use retained storage, not reconstruct it from a label", tc.definition)
@@ -807,38 +806,28 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 	}
 
 	t.Run("tuple IN subquery recovers each side by position", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select (e, 1) in (select 1, e from enum_order_t group by e) from enum_order_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select (e, 1) in (select 1, e from enum_order_t group by e) from enum_order_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun),
 			"both grouped ENUM inputs retain their storage values")
 	})
 
 	t.Run("row-level conversion remains raw", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select e + 0 from enum_order_t")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select e + 0 from enum_order_t")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
 	t.Run("numeric group key remains numeric", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select e + 0 from enum_order_t group by e + 0")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select e + 0 from enum_order_t group by e + 0")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
 	t.Run("explicit lexical cast clears provenance", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select cast(e as char) + 0 from enum_order_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select cast(e as char) + 0 from enum_order_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
 	t.Run("mixed IN list keeps display comparison", func(t *testing.T) {
-		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
-			"select e in ('low', 1) from enum_order_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select e in ('low', 1) from enum_order_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
@@ -847,9 +836,7 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 		mock.ctxt.tables["enum_duplicate_t"].Cols[0].Typ = plan.Type{
 			Id: int32(types.T_enum), Enumvalues: ",a",
 		}
-		logicPlan, err := runOneStmt(mock, t,
-			"select e + 0 from enum_duplicate_t group by e")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "select e + 0 from enum_duplicate_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun))
 	})
 
@@ -906,8 +893,7 @@ func TestGroupedEnumRecoveryExecutesAfterPlanRoundTrip(t *testing.T) {
 			require.True(t, proto.Equal(expr, &restored))
 			requireRegisteredEnumRecoveryFunctions(t, &restored)
 
-			executor, err := colexec.NewExpressionExecutor(proc, &restored)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, &restored)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -966,7 +952,7 @@ func containsEnumOrSetDisplayValue(expr *plan.Expr) bool {
 }
 
 func TestEnumDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t)).GetContext()
+	ctx := newTestCompiler(t, true).GetContext()
 	displayExpr := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_varchar)},
 		Expr: &plan.Expr_F{F: &plan.Function{
@@ -995,19 +981,12 @@ func TestEnumDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
 }
 
 func TestRawMySQLSpecialTypeToJSONUsesDisplayValue(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t)).GetContext()
+	ctx := newTestCompiler(t, true).GetContext()
 	for _, typ := range []plan.Type{
 		{Id: int32(types.T_enum), Enumvalues: "a,b,"},
 		{Id: int32(types.T_uint64), Enumvalues: "x,y,z"},
 	} {
-		raw := &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: 1,
-				ColPos: 2,
-				Name:   "special",
-			}},
-		}
+		raw := plan.NewColExpr(typ, 1, 2, "special")
 
 		got, rewritten, err := rewriteMySQLSpecialTypeDisplayCast(
 			ctx, raw, plan.Type{Id: int32(types.T_json)},
@@ -1021,7 +1000,7 @@ func TestRawMySQLSpecialTypeToJSONUsesDisplayValue(t *testing.T) {
 }
 
 func TestSetDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t)).GetContext()
+	ctx := newTestCompiler(t, true).GetContext()
 	displayExpr := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_varchar)},
 		Expr: &plan.Expr_F{F: &plan.Function{
@@ -1047,27 +1026,19 @@ func TestSetDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
 }
 
 func TestSetDisplayValueNumericCastUsesStoredBitmap(t *testing.T) {
-	raw := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
-			ColPos: 2,
-		}},
-	}
-	displayExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
-			Args: []*plan.Expr{{}, raw},
-		}},
-	}
+	raw := GetColExpr(plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}, 1, 2)
+	displayExpr := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_varchar)},
+		&plan.ObjectRef{ObjName: moSetCastIndexToValueFun},
+		[]*plan.Expr{{}, raw},
+	)
 
 	for _, target := range []plan.Type{
 		{Id: int32(types.T_int64)},
 		{Id: int32(types.T_uint64)},
 	} {
 		got, rewritten, err := rewriteMySQLSpecialTypeDisplayCast(
-			NewMockCompilerContext(true, newPlanTestProcess(t)).GetContext(), displayExpr, target,
+			newTestCompiler(t, true).GetContext(), displayExpr, target,
 		)
 		require.NoError(t, err)
 		require.False(t, rewritten)
@@ -1078,13 +1049,8 @@ func TestSetDisplayValueNumericCastUsesStoredBitmap(t *testing.T) {
 }
 
 func TestJSONSourceCastsAreNotSkipped(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t)).GetContext()
-	jsonExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_json)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0, Name: "j"},
-		},
-	}
+	ctx := newTestCompiler(t, true).GetContext()
+	jsonExpr := plan.NewColExpr(plan.Type{Id: int32(types.T_json)}, 0, 0, "j")
 
 	textType := plan.Type{Id: int32(types.T_text)}
 	expr, err := appendCastBeforeExpr(ctx, DeepCopyExpr(jsonExpr), textType)
@@ -1108,7 +1074,7 @@ func TestJSONComparisonOperandDomains(t *testing.T) {
 		{name: "string", sql: "select cast('\"active\"' as json) = 'active'", left: types.T_varchar, right: types.T_varchar},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			pl, err := runOneExprStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 
@@ -1126,7 +1092,7 @@ func TestCoalesceLargeJSONCharacterFallbackIsLossless(t *testing.T) {
 	expected := `{"payload": "` + value + `"}`
 	require.Greater(t, len(expected), int(types.MaxVarcharLen))
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	pl, err := runOneExprStmt(mock, t, "select coalesce(cast('"+jsonText+"' as json), '{}', 0)")
 	require.NoError(t, err)
 
@@ -1136,8 +1102,7 @@ func TestCoalesceLargeJSONCharacterFallbackIsLossless(t *testing.T) {
 
 	proc := testutil.NewProc(t)
 	defer proc.Free()
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	defer executor.Free()
 
 	result, err := executor.Eval(proc, nil, nil)
@@ -1160,7 +1125,7 @@ func TestJSONBooleanEqualityPreservesOperandTypes(t *testing.T) {
 		{name: "null safe JSON left", sql: `select cast('"true"' as json) <=> true`, left: types.T_json, right: types.T_bool},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			pl, err := runOneExprStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 
@@ -1242,7 +1207,7 @@ func TestMakeTimeBinaryLiteralBindAndExecute(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			pl, err := runOneExprStmt(mock, t, test.sql)
 			require.NoError(t, err)
 
@@ -1251,8 +1216,7 @@ func TestMakeTimeBinaryLiteralBindAndExecute(t *testing.T) {
 			expr := query.Nodes[1].ProjectList[0]
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 
 			result, err := executor.Eval(proc, nil, nil)
@@ -1272,25 +1236,21 @@ func TestMakeTimeBinaryLiteralBindAndExecute(t *testing.T) {
 }
 
 func TestMakeTimeExtremeExactSecondBindAndExecute(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{"exponent", "select maketime(12, 34, '1e" + strings.Repeat("9", 8192) + "')"},
 		{"mantissa", "select maketime(12, 34, '" + strings.Repeat("9", 4097) + "')"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			pl, err := runOneExprStmt(mock, t, test.sql)
 			require.NoError(t, err)
 
 			expr := pl.GetQuery().Nodes[1].ProjectList[0]
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, nil, nil)
 			require.NoError(t, err)
@@ -1301,66 +1261,30 @@ func TestMakeTimeExtremeExactSecondBindAndExecute(t *testing.T) {
 
 func makeTimeExpr(s string, p int32) *plan.Expr {
 	dt, _ := types.ParseTime(s, 0)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(types.T_time),
-			Scale: p,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Timeval{
-					Timeval: int64(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_time), Scale: p},
+		&plan.Literal{Value: &plan.Literal_Timeval{Timeval: int64(dt)}},
+	)
 }
 
 func makeDateExpr(s string) *plan.Expr {
 	dt, _ := types.ParseDateCast(s)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_date),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Dateval{
-					Dateval: int32(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_date)}, &plan.Literal{Value: &plan.Literal_Dateval{Dateval: int32(dt)}})
 }
 
 func makeTimestampExpr(s string, p int32, loc *time.Location) *plan.Expr {
 	dt, _ := types.ParseTimestamp(loc, s, p)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_timestamp),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Timestampval{
-					Timestampval: int64(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_timestamp)},
+		&plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: int64(dt)}},
+	)
 }
 func makeDatetimeExpr(s string, p int32) *plan.Expr {
 	dt, _ := types.ParseDatetime(s, p)
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_datetime),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Datetimeval{
-					Datetimeval: int64(dt),
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_datetime)},
+		&plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dt)}},
+	)
 }
 
 func TestTime(t *testing.T) {
@@ -1368,8 +1292,7 @@ func TestTime(t *testing.T) {
 	e := makeTimeExpr(s, 0)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
@@ -1380,8 +1303,7 @@ func TestDatetime(t *testing.T) {
 	e := makeDatetimeExpr(s, 0)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
@@ -1391,8 +1313,7 @@ func TestTimestamp(t *testing.T) {
 	e := makeTimestampExpr(s, 0, time.Local)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
@@ -1402,17 +1323,14 @@ func TestDate(t *testing.T) {
 	e := makeDateExpr(s)
 	bat := batch.NewWithSize(1)
 	bat.SetRowCount(1)
-	executor, err := colexec.NewExpressionExecutor(testutil.NewProc(t), e)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, testutil.NewProc(t), e)
 	r, err := executor.Eval(testutil.NewProc(t), []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
 }
 
 func TestPreparedDynamicIntervalHasVersionedUnit(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare interval_units from select date_add('2026-01-01', interval ? second)")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "prepare interval_units from select date_add('2026-01-01', interval ? second)")
 	preparedPlan := p.GetDcl().GetPrepare().GetPlan()
 	require.NotNil(t, findPlanFunctionExpr(preparedPlan, "to_calendar_interval"))
 	require.Nil(t, findPlanFunctionExpr(preparedPlan, "to_interval"))
@@ -1430,11 +1348,10 @@ func TestPreparedDynamicIntervalHasVersionedUnit(t *testing.T) {
 func TestSerialExtractEnumDomain(t *testing.T) {
 	for _, domain := range []string{"cold,hot,warm", ",2,1"} {
 		target := &plan.Expr{Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: domain}, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
-		extracted, err := BindFuncExprImplByPlanExpr(context.Background(), "serial_extract", []*plan.Expr{
+		extracted := mustBindFunction(t, context.Background(), "serial_extract", []*plan.Expr{
 			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
 			makePlan2Int64ConstExprWithType(0), target,
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_enum), extracted.Typ.Id)
 		require.Equal(t, domain, extracted.Typ.Enumvalues)
 		assigned, err := funcCastForEnumType(context.Background(), extracted, target.Typ)

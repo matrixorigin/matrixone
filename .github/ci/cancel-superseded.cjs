@@ -8,6 +8,7 @@
 // specific language governing permissions and limitations under the License.
 'use strict';
 
+const { mainEvent } = require('./pr-run.cjs');
 const active = new Set(['queued', 'in_progress', 'pending', 'waiting', 'requested']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const identityRetryDelayMs = 5_000;
@@ -67,9 +68,8 @@ function readRecovery(wait) {
   };
 }
 
-// Match entrypoint's head-repository/branch concurrency identity, never branch
-// name alone (two forks can have identically named branches). Run IDs order new
-// runs; run_started_at also protects a newer rerun of an older run ID.
+// First match the source repository and branch across forks. A newer retry
+// of an old run ID is protected by its start time and attempt number.
 function isSuperseded(candidate, successor) {
   return active.has(candidate.status) && candidate.event === 'pull_request_target' &&
     candidate.workflow_id === successor.workflow_id &&
@@ -78,6 +78,10 @@ function isSuperseded(candidate, successor) {
     candidate.head_repository?.id === successor.head_repository.id &&
     !!successor.head_branch && candidate.head_branch === successor.head_branch &&
     Date.parse(candidate.run_started_at) <= Date.parse(successor.created_at);
+}
+
+function legacyRun(run) {
+  return !run.display_title?.startsWith('CI label ') && !run.display_title?.startsWith('PR #');
 }
 
 async function releaseSupersededRuns({ github, context, core, runId, wait = sleep }) {
@@ -93,13 +97,31 @@ async function releaseSupersededRuns({ github, context, core, runId, wait = slee
       !successor.head_repository?.id || !successor.head_branch) {
     throw new Error('Successor must be a MatrixOne ALL CI pull_request_target run');
   }
-  if (!active.has(successor.status)) return;
-
-  const matches = run => isSuperseded(run, successor);
+  // A label is only a wake-up. A release or inactive workflow must not
+  // retire a run belonging to the separately managed main PR.
+  if (successor.display_title?.startsWith('CI label ')) return;
+  const event = mainEvent(successor);
+  if (!event && (successor.display_title?.startsWith('PR #') || !active.has(successor.status))) return;
+  const matches = run => {
+    if (!isSuperseded(run, successor)) return false;
+    if (!event) return legacyRun(run);
+    return mainEvent(run)?.number === event.number && run.repository?.id === successor.repository?.id &&
+      run.head_sha !== successor.head_sha;
+  };
   const candidates = await findActiveRuns(github, repo, workflow.id, successor.head_branch, matches, recovery);
   const stillCurrent = async () => {
     const current = await get(successor.id);
-    return active.has(current.status) && current.run_attempt === successor.run_attempt;
+    if (current.run_attempt !== successor.run_attempt) return false;
+    if (!event) return active.has(current.status);
+    // An unapproved push can finish before this controller starts. Its
+    // live head still supersedes stale work, including during the grace period.
+    if (current.head_sha !== successor.head_sha || current.workflow_id !== workflow.id ||
+        current.head_repository?.id !== successor.head_repository.id ||
+        current.head_branch !== successor.head_branch) return false;
+    const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: event.number });
+    return pr.state === 'open' && pr.number === event.number && pr.base.ref === 'main' &&
+      pr.base.repo.id === successor.repository?.id && pr.head.repo?.id === successor.head_repository.id &&
+      pr.head.ref === successor.head_branch && pr.head.sha === successor.head_sha;
   };
   await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery });
 }
@@ -129,25 +151,34 @@ async function releaseClosedPullRequestRuns({ github, context, core, wait = slee
   }
   const recovery = readRecovery(wait);
   const repo = context.repo;
+  const closedAt = Date.parse(closed.closed_at);
+  let exclusiveBranch = false;
   const stillCurrent = async () => {
     const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: closed.number });
-    if (pr.state !== 'closed' || pr.closed_at !== closed.closed_at ||
+    if (pr.number !== closed.number || pr.state !== 'closed' || pr.closed_at !== closed.closed_at ||
+        pr.base?.repo?.id !== closed.base?.repo?.id || pr.base?.ref !== closed.base?.ref ||
         !closed.head.repo?.id || pr.head.repo?.id !== closed.head.repo.id ||
         pr.head.ref !== closed.head.ref) return false;
-    // A head branch can serve another open PR against a different base. The
-    // Actions branch identity alone must not authorize cancelling its work.
+    // Only legacy runs rely on branch ownership. Identified main runs
+    // belong to one PR even if its source also targets a release branch.
     const { data: open } = await github.rest.pulls.list({
       ...repo, state: 'open', head: `${closed.head.repo.owner.login}:${closed.head.ref}`, per_page: 1,
     });
-    return open.length === 0;
+    exclusiveBranch = open.length === 0;
+    return true;
   };
   if (!await recovery.read(stillCurrent)) return;
   const workflow = (await recovery.read(() => github.rest.actions.getWorkflow({ ...repo, workflow_id: 'entrypoint.yaml' }))).data;
+  const belongsToPR = run => {
+    if (legacyRun(run)) return exclusiveBranch;
+    // The PR may have changed its target since this main run started.
+    return !!closed.base?.repo?.id && run.repository?.id === closed.base.repo.id &&
+      mainEvent(run)?.number === closed.number;
+  };
   const matches = run => active.has(run.status) && run.event === 'pull_request_target' &&
     run.workflow_id === workflow.id && run.head_repository?.id === closed.head.repo.id &&
-    run.head_branch === closed.head.ref &&
-    Date.parse(run.created_at) <= Date.parse(closed.closed_at) &&
-    Date.parse(run.run_started_at) <= Date.parse(closed.closed_at);
+    run.head_branch === closed.head.ref && Date.parse(run.created_at) <= closedAt &&
+    Date.parse(run.run_started_at) <= closedAt && belongsToPR(run);
   const candidates = await findActiveRuns(github, repo, workflow.id, closed.head.ref, matches, recovery);
   const get = async id => (await github.rest.actions.getWorkflowRun({ ...repo, run_id: id })).data;
   await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery });

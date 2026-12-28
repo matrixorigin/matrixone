@@ -26,7 +26,7 @@ import (
 )
 
 func TestPrivilegeLevelProbeOrderAndScope(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(getDefaultAccount())
 	ses.SetDatabaseName("a'pp")
@@ -63,8 +63,7 @@ func TestPrivilegeLevelProbeOrderAndScope(t *testing.T) {
 				require.Contains(t, queries[2], "t\\'able")
 			}
 			for hit := -1; hit < len(queries); hit++ {
-				bh := &backgroundExecTest{}
-				bh.init()
+				bh := newBackgroundExecTest()
 				for i, q := range queries {
 					var rows [][]interface{}
 					if i == hit {
@@ -128,7 +127,7 @@ func TestPrivilegeLevelProbeOrderAndScope(t *testing.T) {
 }
 
 func TestPrivilegeLevelProbeErrorsRemainOrdered(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(getDefaultAccount())
 	ses.SetDatabaseName("app")
@@ -140,8 +139,7 @@ func TestPrivilegeLevelProbeErrorsRemainOrdered(t *testing.T) {
 	require.NoError(t, err)
 	second, err := getSqlForPrivilege2(ctx, ses, 7, entry, levels[1])
 	require.NoError(t, err)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[first] = newMrsForWithGrantOptionPrivilege(nil)
 	bh.sql2err[second] = errors.New("catalog read failed")
 	cache := &privilegeCache{}

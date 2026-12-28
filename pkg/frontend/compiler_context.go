@@ -191,11 +191,14 @@ func (tcc *TxnCompilerContext) InitExecuteStmtParam(execPlan *plan.Execute) (*pl
 	if err != nil {
 		return nil, nil, err
 	}
+	// EXPLAIN consumes the bound plan without compiling it for this handle.
+	wrapper := tcc.tcw.(*TxnComputationWrapper)
+	defer wrapper.discardRuntimeCacheCandidate()
 	_, p, st, _, owned, err := initExecuteStmtParamInSession(
 		tcc.execCtx,
 		owner,
 		tcc.execCtx.ses,
-		tcc.tcw.(*TxnComputationWrapper),
+		wrapper,
 		execPlan,
 		"",
 	)
@@ -2143,7 +2146,7 @@ func systemVariableDeclaredType(name string) plan2.Type {
 	switch svType := def.Type.(type) {
 	case SystemVariableIntType:
 		engineType = types.T_uint64
-		if svType.minimum < 0 || svType.maybeMinusOne {
+		if svType.minimum < 0 {
 			engineType = types.T_int64
 		}
 	case SystemVariableUintType:

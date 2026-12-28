@@ -26,18 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The vector builtins gained vecbf16/vecf16/vecint8/vecuint8 overloads. Each
-// overload contributes two closures to the registration table in
-// list_builtIn.go — retType(...) and newOp(...) — and NEITHER is reached by the
-// usual tcTemp harness, which hands the execute function to NewFunctionTestCase
-// directly and so never consults the table at all.
-//
-// Going through GetFunctionByName -> RunFunctionDirectly is what exercises the
-// registration: GetFunctionByName runs checkFn and then retType, and
-// RunFunctionDirectly calls GetExecuteMethod, which is what invokes newOp.
-// That path also proves the thing an overload table can get quietly wrong —
-// that the narrow argument types actually RESOLVE to an overload, rather than
-// falling through to a cast or a "function not supported" error.
+// Resolve and run the narrow vector overloads through the registry. Direct
+// evaluator tests cannot detect a missing registration or an unintended cast.
 func TestNarrowVectorFunctionOverloads(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	mp := proc.Mp()

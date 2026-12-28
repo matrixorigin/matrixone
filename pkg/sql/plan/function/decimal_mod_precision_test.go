@@ -50,8 +50,7 @@ func TestDecimalModOriginalOperandPrecision(t *testing.T) {
 					if reverse {
 						inputs[0], inputs[1] = inputs[1], inputs[0]
 					}
-					resolved, err := GetFunctionByName(context.Background(), name, inputs)
-					require.NoError(t, err)
+					resolved := mustResolveFunction(t, context.Background(), name, inputs)
 					got := resolved.GetReturnType()
 					require.Equal(t, tc.width, got.Width)
 					require.Equal(t, tc.decimal.Scale, got.Scale)
@@ -102,8 +101,7 @@ func TestDecimalModDecimalDomainsAndExclusions(t *testing.T) {
 		{"integer only", types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "mod", []types.Type{tc.left, tc.right})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "mod", []types.Type{tc.left, tc.right})
 			require.Equal(t, tc.want, resolved.GetReturnType())
 			switch tc.name {
 			case "time exclusion":

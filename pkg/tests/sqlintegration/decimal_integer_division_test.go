@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,18 +32,14 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		setupCtx, cancelSetup := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancelSetup()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(setupCtx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, setupCtx, db)
 		defer conn.Close()
 		const schema = "decimal_div_domain_30158"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
-		_, err = conn.ExecContext(setupCtx, "drop database if exists "+schema)
-		require.NoError(t, err)
+		testutils.RequireExec(t, setupCtx, conn, "drop database if exists "+schema)
 		cancelSetup()
 		startRound := 0
 		if testing.Short() {
@@ -190,8 +187,7 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 				var max string
 				require.NoError(t, conn.QueryRowContext(ctx, "select cast('18446744073709551615' as decimal(20,0)) div cast(1 as unsigned)").Scan(&max))
 				require.Equal(t, "18446744073709551615", max)
-				stmt, err := conn.PrepareContext(ctx, "select d div ? from src where id=2")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, "select d div ? from src where id=2")
 				func() {
 					defer stmt.Close()
 					for _, tc := range []struct {
@@ -211,7 +207,7 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 				}()
 				exec("create table dst(id int primary key,q bigint)")
 				exec("insert into dst values(2,99)")
-				_, err = conn.ExecContext(ctx, "insert into dst select id,d div u from src where id=2 on duplicate key update q=values(q)")
+				_, err := conn.ExecContext(ctx, "insert into dst select id,d div u from src where id=2 on duplicate key update q=values(q)")
 				require.ErrorContains(t, err, "out of range")
 				var kept int64
 				require.NoError(t, conn.QueryRowContext(ctx, "select q from dst where id=2").Scan(&kept))
@@ -220,10 +216,8 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 				// Still require deletion and verify it before reusing the fixture.
 				cleanup, cancelCleanup := context.WithTimeout(t.Context(), 30*time.Second)
 				defer cancelCleanup()
-				_, err = conn.ExecContext(cleanup, "use mo_catalog")
-				require.NoError(t, err)
-				_, err = conn.ExecContext(cleanup, "drop database "+schema)
-				require.NoError(t, err)
+				testutils.RequireExec(t, cleanup, conn, "use mo_catalog")
+				testutils.RequireExec(t, cleanup, conn, "drop database "+schema)
 				var remaining int
 				require.NoError(t, conn.QueryRowContext(cleanup, "select count(*) from information_schema.schemata where schema_name=?", schema).Scan(&remaining))
 				require.Zero(t, remaining)

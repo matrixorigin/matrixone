@@ -17,13 +17,13 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,10 +33,8 @@ func TestCorrelatedCTEProjectionIdentity(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists correlated_cte_identity")
@@ -116,7 +114,7 @@ func TestCorrelatedCTEProjectionIdentity(t *testing.T) {
 			"INSERT INTO tree_rows VALUES(1,NULL,10),(2,1,20),(3,1,30)",
 			"CREATE TABLE bag_rows(k INT,v INT)",
 			"INSERT INTO bag_rows VALUES(NULL,7),(0,NULL),(2,10),(2,10)"} {
-			execSQLRequire(t, ctx, db, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		read := func(t *testing.T, rows *sql.Rows, columns []string) []string {
 			t.Helper()
@@ -219,9 +217,8 @@ LIMIT 10;
 			})
 		}
 		t.Run("prepared range expression reuse", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, `SELECT b.k,
+			stmt := testutils.RequirePrepare(t, ctx, db, `SELECT b.k,
     (SELECT COALESCE(MAX(x.v),?)+COUNT(*) FROM bag_rows x WHERE x.k<=b.k) AS v FROM bag_rows b`)
-			require.NoError(t, err)
 			defer stmt.Close()
 			for _, tc := range []struct {
 				value any
@@ -242,10 +239,9 @@ LIMIT 10;
 			}
 		})
 		t.Run("prepared reuse after empty output and scalar error", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, `WITH q AS(SELECT * FROM bag_rows) SELECT b.k,
+			stmt := testutils.RequirePrepare(t, ctx, db, `WITH q AS(SELECT * FROM bag_rows) SELECT b.k,
     (SELECT MAX(v) FROM q x WHERE x.k<=b.k) AS m,
     (SELECT COUNT(*) FROM q x WHERE x.k<=b.k) AS c FROM q b WHERE b.k>=?`)
-			require.NoError(t, err)
 			defer stmt.Close()
 			check := func(bound int, want []string) {
 				t.Helper()
@@ -266,12 +262,12 @@ LIMIT 10;
 					read(t, rows, []string{"m"}))
 				require.NoError(t, rows.Err())
 			}()
-			_, err = db.ExecContext(ctx, `SELECT (SELECT x.k FROM bag_rows x WHERE x.k<=b.k)
+			_, err := db.ExecContext(ctx, `SELECT (SELECT x.k FROM bag_rows x WHERE x.k<=b.k)
     FROM bag_rows b WHERE b.k=2`)
 			var serverErr *mysql.MySQLError
 			require.ErrorAs(t, err, &serverErr)
 			require.EqualValues(t, 1242, serverErr.Number)
-			execSQLRequire(t, ctx, db, "INSERT INTO bag_rows VALUES(1,20)")
+			testutils.RequireExec(t, ctx, db, "INSERT INTO bag_rows VALUES(1,20)")
 			check(-1, []string{"0:NULL:1", "1:20:2", "2:20:4", "2:20:4"})
 		})
 	})

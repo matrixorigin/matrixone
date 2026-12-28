@@ -267,7 +267,7 @@ func TestTxnHandler_NewTxn(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 		setPu("", pu)
 		catalog2.SetupDefines("")
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.reqCtx = ctx
 		ec.ses = &Session{}
 		txn := InitTxnHandler("", eng, ctx, nil)
@@ -332,7 +332,7 @@ func TestTxnHandler_CommitTxn(t *testing.T) {
 		pu, err := getParameterUnit("test/system_vars_config.toml", eng, txnClient)
 		convey.So(err, convey.ShouldBeNil)
 		setPu("", pu)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.reqCtx = ctx
 		ec.ses = &Session{}
 		catalog2.SetupDefines("")
@@ -394,7 +394,7 @@ func TestTxnHandler_RollbackTxn(t *testing.T) {
 
 		txn := InitTxnHandler("", eng, ctx, nil)
 		setPu("", pu)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.reqCtx = ctx
 		ec.ses = &Session{}
 		catalog2.SetupDefines("")
@@ -453,7 +453,7 @@ func TestSession_TxnBegin(t *testing.T) {
 		defer ctrl.Finish()
 
 		ses := genSession(ctrl)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses = ses
 		err := ses.GetTxnHandler().Create(ec)
 		convey.So(err, convey.ShouldBeNil)
@@ -683,10 +683,8 @@ func TestSession_ResolveTempIndexTable(t *testing.T) {
 }
 
 func TestSession_updateTimeZone(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(t, nil)
 	ctx := context.Background()
 
 	// Test offset timezones
@@ -861,10 +859,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
@@ -961,8 +956,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(0)] = newMrsForInheritedRoleIdOfRoleId(nil)
 		bh.sql2result[getSqlForRoleRulesOfRoleIDs([]int64{0})] = newMrsForRewriteRules(nil)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -1059,9 +1053,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
@@ -1144,9 +1136,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
@@ -1224,9 +1214,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
@@ -1260,9 +1248,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
@@ -1326,10 +1312,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
@@ -1349,8 +1332,7 @@ func TestSession_Migrate(t *testing.T) {
 	})
 
 	t.Run("restore database before prepare", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		defer gostub.StubFunc(&NewBackgroundExec, bh).Reset()
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
 		runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
@@ -1394,10 +1376,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
@@ -1437,43 +1416,24 @@ func TestSession_Migrate(t *testing.T) {
 }
 
 func Test_connectionid(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	s := newSes(nil, ctrl)
+
+	s := newPrivilegeSession(t, nil)
 	s.SetConnectionID(10)
 	x := s.GetConnectionID()
 	assert.Equal(t, uint32(10), x)
 }
 
 func TestCheckPasswordExpired(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	// password never expires
@@ -1518,34 +1478,16 @@ func TestCheckPasswordExpired(t *testing.T) {
 }
 
 func Test_CheckLockTimeExpired(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	_, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	// lock time expires
@@ -1563,34 +1505,16 @@ func Test_CheckLockTimeExpired(t *testing.T) {
 }
 
 func Test_OperatorLock(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	// lock
@@ -1611,9 +1535,8 @@ func Test_OperatorLock(t *testing.T) {
 }
 
 func TestReserveConnAndClose(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	rm, _ := NewRoutineManager(context.Background(), "")
 	ses.rm = rm

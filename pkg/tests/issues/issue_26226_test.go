@@ -24,20 +24,19 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssue26226ViewDistinctUsesVisibleSetValue(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		dbConn, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		dbConn := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer dbConn.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		execSQLRequire(t, ctx, dbConn, "set role moadmin")
+		testutils.RequireExec(t, ctx, dbConn, "set role moadmin")
 
 		const db = "issue_26226"
 		defer func() {
@@ -84,7 +83,7 @@ func TestIssue26226ViewDistinctUsesVisibleSetValue(t *testing.T) {
 			"create table " + db + ".defaults_cte as with d as (select e, s, n from " + db + ".defaults_src) select e, s, n from d",
 			"create table " + db + ".defaults_union as select e, s, n from " + db + ".defaults_src union all select e, s, n from " + db + ".defaults_src",
 		} {
-			execSQLRequire(t, ctx, dbConn, stmt)
+			testutils.RequireExec(t, ctx, dbConn, stmt)
 		}
 		var baseCount, viewCount int
 		require.NoError(t, dbConn.QueryRowContext(ctx,

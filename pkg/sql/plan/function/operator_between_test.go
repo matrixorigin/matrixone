@@ -38,17 +38,13 @@ func TestBetweenDatetimeTimestampPreservesInstantSemantics(t *testing.T) {
 	require.NoError(t, err)
 	want := datetime.ToTimestamp(zone) >= lower && datetime.ToTimestamp(zone) <= upper
 
-	testCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{datetime, datetime}, []bool{false, true}),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{lower}, nil),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
-		},
+	checkFunction(t, proc, betweenImpl,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want, false}, []bool{false, true}),
-		betweenImpl,
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6),
+			[]types.Datetime{datetime, datetime}, []bool{false, true}),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{lower}, nil),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
 	)
-	ok, info := testCase.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
@@ -62,17 +58,12 @@ func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
 	upper, err := types.ParseTimestamp(time.UTC, "2026-08-10 12:00:00.123100", 6)
 	require.NoError(t, err)
 
-	testCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{value}, nil),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{lower}, nil),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
-		},
+	checkFunction(t, proc, betweenImpl,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
-		betweenImpl,
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{value}, nil),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{lower}, nil),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
 	)
-	ok, info := testCase.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
@@ -147,17 +138,10 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				test.inputs,
-				NewFunctionTestResult(
-					types.T_bool.ToType(), false,
-					[]bool{true, false}, []bool{false, true},
-				),
-				betweenImpl,
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, []bool{false, true}),
+				test.inputs...,
 			)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 }
@@ -212,13 +196,12 @@ func TestOpBetweenBool(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{tc.input, tc.lb, tc.ub},
+			checkFunction(t, proc, betweenImpl,
 				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, tc.wantNul),
-				betweenImpl,
+				tc.input,
+				tc.lb,
+				tc.ub,
 			)
-			ok, info := fn.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 }
@@ -236,18 +219,12 @@ func TestOpBetweenRowsFalseDominatesNull(t *testing.T) {
 		{name: "bytes", typ: types.T_varchar.ToType(), values: []string{"3", "1"}, lower: []string{"", "2"}, upper: []string{"2", ""}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(test.typ, test.values, nil),
-					NewFunctionTestInput(test.typ, test.lower, []bool{true, false}),
-					NewFunctionTestInput(test.typ, test.upper, []bool{false, true}),
-				},
-				NewFunctionTestResult(types.T_bool.ToType(), false,
-					[]bool{false, false}, []bool{false, false}),
-				betweenImpl,
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, nil),
+				NewFunctionTestInput(test.typ, test.values, nil),
+				NewFunctionTestInput(test.typ, test.lower, []bool{true, false}),
+				NewFunctionTestInput(test.typ, test.upper, []bool{false, true}),
 			)
-			ok, info := fn.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 }
@@ -256,18 +233,12 @@ func TestOpBetweenFixedNullBound(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	int64Type := types.T_int64.ToType()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
-			NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
-			NewFunctionTestConstInput(int64Type, []int64{5}, nil),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, false}, []bool{true, true, true}),
-		betweenImpl,
+	checkFunction(t, proc, betweenImpl,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, true, true}),
+		NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
+		NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
+		NewFunctionTestConstInput(int64Type, []int64{5}, nil),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestOpBetweenFixedRowBounds(t *testing.T) {
@@ -275,18 +246,13 @@ func TestOpBetweenFixedRowBounds(t *testing.T) {
 	defer proc.Free()
 	int64Type := types.T_int64.ToType()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3, 4}, nil),
-			NewFunctionTestInput(int64Type, []int64{1, 1, 4, 4}, []bool{false, false, true, false}),
-			NewFunctionTestInput(int64Type, []int64{1, 2, 5, 3}, nil),
-		},
+	checkFunction(t, proc, betweenImpl,
 		NewFunctionTestResult(types.T_bool.ToType(), false,
 			[]bool{true, true, false, false}, []bool{false, false, true, false}),
-		betweenImpl,
+		NewFunctionTestInput(int64Type, []int64{1, 2, 3, 4}, nil),
+		NewFunctionTestInput(int64Type, []int64{1, 1, 4, 4}, []bool{false, false, true, false}),
+		NewFunctionTestInput(int64Type, []int64{1, 2, 5, 3}, nil),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestOpBetweenBytesRowBounds(t *testing.T) {
@@ -294,18 +260,12 @@ func TestOpBetweenBytesRowBounds(t *testing.T) {
 	defer proc.Free()
 	varcharType := types.T_varchar.ToType()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(varcharType, []string{"b", "c", "d"}, nil),
-			NewFunctionTestInput(varcharType, []string{"a", "d", "c"}, nil),
-			NewFunctionTestInput(varcharType, []string{"b", "z", "e"}, []bool{false, false, true}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false}, []bool{false, false, true}),
-		betweenImpl,
+	checkFunction(t, proc, betweenImpl,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, true}),
+		NewFunctionTestInput(varcharType, []string{"b", "c", "d"}, nil),
+		NewFunctionTestInput(varcharType, []string{"a", "d", "c"}, nil),
+		NewFunctionTestInput(varcharType, []string{"b", "z", "e"}, []bool{false, false, true}),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestInRangeBool(t *testing.T) {
@@ -326,36 +286,25 @@ func TestInRangeBool(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(boolType, []bool{true, false}, nil),
-					NewFunctionTestConstInput(boolType, []bool{false}, nil),
-					NewFunctionTestConstInput(boolType, []bool{true}, nil),
-					NewFunctionTestConstInput(uint8Type, []uint8{tc.flag}, nil),
-				},
+			checkFunction(t, proc, inRangeImpl,
 				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, nil),
-				inRangeImpl,
+				NewFunctionTestInput(boolType, []bool{true, false}, nil),
+				NewFunctionTestConstInput(boolType, []bool{false}, nil),
+				NewFunctionTestConstInput(boolType, []bool{true}, nil),
+				NewFunctionTestConstInput(uint8Type, []uint8{tc.flag}, nil),
 			)
-			ok, info := fn.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 
 	// null bound produces all nulls
 	t.Run("null bound", func(t *testing.T) {
-		fn := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(boolType, []bool{true, false}, nil),
-				NewFunctionTestConstInput(boolType, []bool{false}, nil),
-				NewFunctionTestConstInput(boolType, []bool{true}, []bool{true}),
-				NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
-			},
-			NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false}, []bool{true, true}),
-			inRangeImpl,
+		checkFunction(t, proc, inRangeImpl,
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, []bool{true, true}),
+			NewFunctionTestInput(boolType, []bool{true, false}, nil),
+			NewFunctionTestConstInput(boolType, []bool{false}, nil),
+			NewFunctionTestConstInput(boolType, []bool{true}, []bool{true}),
+			NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
 		)
-		ok, info := fn.RunAndFree()
-		require.True(t, ok, info)
 	})
 }
 
@@ -364,17 +313,11 @@ func TestInRangeFixedNullBound(t *testing.T) {
 	int64Type := types.T_int64.ToType()
 	uint8Type := types.T_uint8.ToType()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
-			NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
-			NewFunctionTestConstInput(int64Type, []int64{5}, nil),
-			NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, false}, []bool{true, true, true}),
-		inRangeImpl,
+	checkFunction(t, proc, inRangeImpl,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, true, true}),
+		NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
+		NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
+		NewFunctionTestConstInput(int64Type, []int64{5}, nil),
+		NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }

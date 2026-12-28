@@ -128,8 +128,7 @@ func TestBoundedBuiltinReturnTypes(t *testing.T) {
 		{name: "aes encrypt varbinary", fn: "aes_encrypt", args: []types.Type{varbinary(12), varchar(3)}, want: 16},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, test.fn, test.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, test.fn, test.args)
 			result := resolved.GetReturnType()
 			if test.fn == "md5" || test.fn == "sha1" || test.fn == "sha2" {
 				require.Equal(t, types.T_varchar, result.Oid)
@@ -279,8 +278,7 @@ func TestToBase64RegisteredBinaryExecutors(t *testing.T) {
 			if tc.oid == types.T_blob {
 				typ.Width = 0
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, "to_base64", []types.Type{typ})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "to_base64", []types.Type{typ})
 			id, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 			require.Equal(t, int32(TO_BASE64), id)
 			require.Equal(t, tc.overload, overload)
@@ -315,8 +313,7 @@ func TestToBase64ResolverKeepsWireOverloadIDs(t *testing.T) {
 		{name: "array float32", input: types.T_array_float32.ToType(), overload: 1, resultOID: types.T_text},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(ctx, "to_base64", []types.Type{test.input})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, ctx, "to_base64", []types.Type{test.input})
 			functionID, overloadID := DecodeOverloadID(resolved.GetEncodedOverloadID())
 			require.Equal(t, int32(TO_BASE64), functionID)
 			require.Equal(t, test.overload, overloadID)
@@ -349,8 +346,7 @@ func TestSoundexReturnTypePreservesOutputCapacity(t *testing.T) {
 		{name: "unbounded binary input remains binary", input: types.T_blob.ToType(), wantOID: types.T_blob, wantWidth: 0, charset: types.CharsetBinary},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "soundex", []types.Type{test.input})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "soundex", []types.Type{test.input})
 			result := resolved.GetReturnType()
 			require.Equal(t, test.wantOID, result.Oid)
 			require.Equal(t, test.wantWidth, result.Width)
@@ -615,8 +611,7 @@ func TestFormattedFloatStringByteBounds(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	resolved, err := GetFunctionByName(proc.Ctx, "concat", []types.Type{types.T_float64.ToType()})
-	require.NoError(t, err)
+	resolved := mustResolveFunction(t, proc.Ctx, "concat", []types.Type{types.T_float64.ToType()})
 	casts, needCast := resolved.ShouldDoImplicitTypeCast()
 	require.True(t, needCast)
 	require.Len(t, casts, 1)
@@ -628,8 +623,7 @@ func TestFormattedFloatStringByteBounds(t *testing.T) {
 
 func TestLegacyFloatStringBoundsAreValidationOnly(t *testing.T) {
 	require.False(t, LegacyFloatStringBounds(nil))
-	resolved, err := GetFunctionByName(nil, "concat", []types.Type{types.T_float64.ToType()})
-	require.NoError(t, err)
+	resolved := mustResolveFunction(t, nil, "concat", []types.Type{types.T_float64.ToType()})
 	require.Equal(t, int32(34), resolved.GetReturnType().Width)
 	inputs := []types.Type{types.T_float64.ToType()}
 	for _, resolve := range []func(context.Context, string, []types.Type) (FuncGetResult, error){
@@ -731,8 +725,7 @@ func TestDerivedTextFunctionsKeepVarcharMetadata(t *testing.T) {
 		{name: "trim", inputs: []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(), text}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, test.name, test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, test.name, test.inputs)
 			result := resolved.GetReturnType()
 			require.Equal(t, types.T_varchar, result.Oid)
 			require.LessOrEqual(t, result.Width, int32(types.MaxVarcharLen))
@@ -772,8 +765,7 @@ func TestRegexpReplaceReturnTypeCoversZeroWidthExpansion(t *testing.T) {
 		{varchar(2), varchar(1), varchar(3), types.T_int64.ToType()},
 		{varchar(2), varchar(1), varchar(3), types.T_int64.ToType(), types.T_int64.ToType()},
 	} {
-		resolved, err := GetFunctionByName(context.Background(), "regexp_replace", args)
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "regexp_replace", args)
 		require.Equal(t, int32(11), resolved.GetReturnType().Width,
 			"every REGEXP_REPLACE arity must use the expansion-aware callback")
 	}
@@ -799,16 +791,14 @@ func TestRegexpReplaceReturnTypeCoversZeroWidthExpansion(t *testing.T) {
 
 func TestStringConsumersPreserveTextAndBoundedWidths(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	binaryReverse, err := GetFunctionByName(proc.Ctx, "reverse", []types.Type{types.New(types.T_varbinary, 1, 0)})
-	require.NoError(t, err)
+	binaryReverse := mustResolveFunction(t, proc.Ctx, "reverse", []types.Type{types.New(types.T_varbinary, 1, 0)})
 	casts, needCast := binaryReverse.ShouldDoImplicitTypeCast()
 	require.False(t, needCast)
 	require.Empty(t, casts)
 	require.Equal(t, types.T_varbinary, binaryReverse.GetReturnType().Oid)
 	require.Equal(t, int32(1), binaryReverse.GetReturnType().Width)
 
-	blobReverse, err := GetFunctionByName(proc.Ctx, "reverse", []types.Type{types.T_blob.ToType()})
-	require.NoError(t, err)
+	blobReverse := mustResolveFunction(t, proc.Ctx, "reverse", []types.Type{types.T_blob.ToType()})
 	casts, needCast = blobReverse.ShouldDoImplicitTypeCast()
 	require.False(t, needCast)
 	require.Empty(t, casts)
@@ -831,8 +821,7 @@ func TestStringConsumersPreserveTextAndBoundedWidths(t *testing.T) {
 			require.Zero(t, resolved.GetReturnType().Width)
 		}
 
-		resolved, err = GetFunctionByName(proc.Ctx, name, []types.Type{types.New(types.T_char, 4, 0)})
-		require.NoError(t, err)
+		resolved = mustResolveFunction(t, proc.Ctx, name, []types.Type{types.New(types.T_char, 4, 0)})
 		require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
 		require.Equal(t, int32(4), resolved.GetReturnType().Width)
 	}
@@ -851,8 +840,7 @@ func TestStringConsumersPreserveTextAndBoundedWidths(t *testing.T) {
 		{name: "upper", inputs: []types.Type{types.T_text.ToType()}, wantOID: types.T_text},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, test.name, test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, test.name, test.inputs)
 			result := resolved.GetReturnType()
 			require.Equal(t, test.wantOID, result.Oid)
 			if test.wantWidth != 0 {
@@ -898,8 +886,7 @@ func TestConcatPreservesFormattedScalarBoundsAfterCast(t *testing.T) {
 	require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
 	require.Equal(t, int32(40), resolved.GetReturnType().Width)
 
-	resolved, err = GetFunctionByName(proc.Ctx, "quote", []types.Type{types.T_int64.ToType()})
-	require.NoError(t, err)
+	resolved = mustResolveFunction(t, proc.Ctx, "quote", []types.Type{types.T_int64.ToType()})
 	casts, needCast = resolved.ShouldDoImplicitTypeCast()
 	require.True(t, needCast)
 	require.Equal(t, int32(20), casts[0].Width)
@@ -929,8 +916,7 @@ func TestStringDomainFunctionsPreserveBinaryInputsBeforeExecution(t *testing.T) 
 			if fn == "" {
 				fn = test.name
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, fn, test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, fn, test.inputs)
 			require.Equal(t, test.wantOID, resolved.GetReturnType().Oid)
 			casts, needCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, needCast)
@@ -938,8 +924,7 @@ func TestStringDomainFunctionsPreserveBinaryInputsBeforeExecution(t *testing.T) 
 		})
 	}
 
-	quote, err := GetFunctionByName(proc.Ctx, "quote", []types.Type{types.New(types.T_varbinary, 64, 0)})
-	require.NoError(t, err)
+	quote := mustResolveFunction(t, proc.Ctx, "quote", []types.Type{types.New(types.T_varbinary, 64, 0)})
 	require.Equal(t, types.T_varchar, quote.GetReturnType().Oid)
 	require.Equal(t, int32(130), quote.GetReturnType().Width)
 	require.Equal(t, types.CharsetUTF8, quote.GetReturnType().Charset)
@@ -947,8 +932,7 @@ func TestStringDomainFunctionsPreserveBinaryInputsBeforeExecution(t *testing.T) 
 	require.False(t, needCast)
 	require.Empty(t, casts)
 
-	soundex, err := GetFunctionByName(proc.Ctx, "soundex", []types.Type{types.New(types.T_varbinary, 64, 0)})
-	require.NoError(t, err)
+	soundex := mustResolveFunction(t, proc.Ctx, "soundex", []types.Type{types.New(types.T_varbinary, 64, 0)})
 	require.Equal(t, types.T_varbinary, soundex.GetReturnType().Oid)
 	require.Equal(t, int32(64), soundex.GetReturnType().Width)
 	require.Equal(t, types.CharsetBinary, soundex.GetReturnType().Charset)

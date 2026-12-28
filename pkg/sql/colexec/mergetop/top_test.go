@@ -775,16 +775,7 @@ func newTestCase(t testing.TB, ts []types.Type, limit int64, fs []*plan.OrderByS
 }
 
 func newExpression(pos int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-		Typ: plan.Type{
-			Id: int32(types.T_int64),
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, pos, "")
 }
 
 func newStringExpression(pos int32) *plan.Expr {

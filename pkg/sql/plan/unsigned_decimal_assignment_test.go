@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -58,7 +59,7 @@ func withUnsignedDecimalAuthoringFloor(t *testing.T, proc *process.Process) {
 // across decimal64/128/256 widths, and a plain signed DECIMAL keeps mask zero
 // (I4: unattributed plans stay byte-identical).
 func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -80,12 +81,7 @@ func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, tc.sql)
 			cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			require.NotEmpty(t, cols)
 			require.Equal(t, tc.colName, cols[0].Name)
@@ -97,12 +93,7 @@ func TestBuildDDLUnsignedDecimalMaskIntoTableDef(t *testing.T) {
 	}
 
 	t.Run("integer unsigned channels stay out of the decimal mask axis", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table ud_t8 (a tinyint unsigned, b decimal(10,2))", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), ctx, "create table ud_t8 (a tinyint unsigned, b decimal(10,2))")
 		cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 		require.Zero(t, cols[0].Typ.GetNumericAttributes(), "integer columns keep the legacy signedness channel")
 		require.Zero(t, cols[1].Typ.GetNumericAttributes())
@@ -120,7 +111,7 @@ const unsignedDecimalAdmissionStrictQuoted = `"` + unsignedDecimalAdmissionStric
 // persisted DEFAULT composition carries the mode-resolved admission entry
 // (strict evaluation happens at replay, never at authoring).
 func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -145,17 +136,11 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 			"create table sd_signed (a decimal(10,2) default -1.5)", 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		_, err = BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		mustBuildPlan(t, ctx, stmt)
 	})
 
 	t.Run("constant non-negative default persists the admission composition", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table sd_ok (a decimal(10,2) unsigned default 1.25)", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), ctx, "create table sd_ok (a decimal(10,2) unsigned default 1.25)")
 		def := built.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault()
 		require.NotNil(t, def)
 		text := def.GetExpr().String()
@@ -171,8 +156,7 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 			"create table sd_null_u (a decimal(10,2) unsigned default null)",
 			"create table sd_null_s (a decimal(10,2) default null)",
 		} {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			built, err := BuildPlan(ctx, stmt, false, nil)
 			require.NoError(t, err, sql)
 			def := built.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault()
@@ -185,9 +169,7 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 	})
 
 	t.Run("volatile negative-producing default passes authoring", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table sd_vol (a decimal(10,2) unsigned default (-1-rand()))", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "create table sd_vol (a decimal(10,2) unsigned default (-1-rand()))")
 		defer stmt.Free()
 		built, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err, "volatile sources are validated at replay, never at authoring")
@@ -205,7 +187,7 @@ func TestBuildDDLUnsignedDecimalStrictConstantDefault(t *testing.T) {
 // (ER_INVALID_DEFAULT, 1067) and compose the mode-resolved admission for a
 // constant non-negative source.
 func TestBuildDDLUnsignedDecimalOnUpdateStrictConstant(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	_ = NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -218,8 +200,7 @@ func TestBuildDDLUnsignedDecimalOnUpdateStrictConstant(t *testing.T) {
 
 	parsedExpr := func(t *testing.T, sql string) tree.Expr {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		sel, ok := stmt.(*tree.Select).Select.(*tree.SelectClause)
 		require.True(t, ok)
@@ -304,18 +285,13 @@ func newUnsignedDecimalMockTable(ctx *MockCompilerContext) {
 // layers on the ignore axis; plain statements take the mode-resolved names;
 // and the plain signed control column keeps the untouched assignment shape.
 func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 	newUnsignedDecimalMockTable(ctx)
 
 	t.Run("plain insert composes mode-resolved admission on the attributed column only", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert into ud_ins(a, b) values (-1.5, -2.5)", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into ud_ins(a, b) values (-1.5, -2.5)")
 		text := built.String()
 		// The composition appears at the VALUES-rowset layer and again at the
 		// projection assignment boundary; the admission is policy-idempotent,
@@ -331,12 +307,7 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 	})
 
 	t.Run("insert ignore switches both boundary layers to the ignore entry", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert ignore into ud_ins(a, b) values (-1.5, -2.5)", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert ignore into ud_ins(a, b) values (-1.5, -2.5)")
 		text := built.String()
 		admissions := strings.Count(text, unsignedDecimalAdmissionIgnoreQuoted)
 		require.GreaterOrEqual(t, admissions, 1, text)
@@ -354,12 +325,7 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 				Default: &plan.Default{NullAbility: true}},
 		)
 		ctx.objects["sd_ins"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "sd_ins"}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"insert into sd_ins(b) values (-2.5)", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), ctx, "insert into sd_ins(b) values (-2.5)")
 		require.Zero(t, strings.Count(built.String(), "unsigned_decimal_admission"),
 			"a plain signed DECIMAL keeps the pre-change assignment shapes")
 	})
@@ -374,7 +340,7 @@ func TestBuildInsertUnsignedDecimalAdmission(t *testing.T) {
 // carrying a non-distinctive target mask (I4).
 func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 	tctx := context.Background()
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
 	attributed := plan.Type{
@@ -383,10 +349,7 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 		Scale:             2,
 		NumericAttributes: types.NumericAttributeUnsigned,
 	}
-	src := &plan.Expr{
-		Typ:  attributed,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, RelPos: 0}},
-	}
+	src := GetColExpr(attributed, 0, 0)
 
 	names := func(expr *plan.Expr) (outer, inner string) {
 		f := expr.GetF()
@@ -500,16 +463,10 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 		// A user CAST over the attributed type has a literal user arg where the
 		// plan-owned admission node would sit: the rewriter must abstain and
 		// return the input pointer unchanged.
-		userCast := &plan.Expr{
-			Typ: attributed,
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "cast"},
-				Args: []*plan.Expr{src, {
-					Typ:  attributed,
-					Expr: &plan.Expr_T{T: &plan.TargetType{}},
-				}},
-			}},
-		}
+		userCast := plan.NewFunctionExpr(attributed, &plan.ObjectRef{ObjName: "cast"}, []*plan.Expr{src, {
+			Typ:  attributed,
+			Expr: &plan.Expr_T{T: &plan.TargetType{}},
+		}})
 		_, _, ok := matchUnsignedDecimalAssignmentComposition(userCast)
 		require.False(t, ok)
 		out, err := rePoliceUnsignedDecimalAssignmentBoundary(tctx, userCast, true, proc)
@@ -538,10 +495,7 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 	})
 
 	t.Run("NULL-by-construction sources degrade to the plain cast wrapper", func(t *testing.T) {
-		nullLit := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_any)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		nullLit := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})
 		wrapped, err := forceUnsignedDecimalAssignmentComposition(tctx, nullLit, attributed, "cast_assign", "ud_amt")
 		require.NoError(t, err)
 		require.Equal(t, "cast", wrapped.GetF().Func.ObjName)
@@ -560,7 +514,7 @@ func TestUnsignedDecimalBoundaryRewriter(t *testing.T) {
 // existing row re-enters through the write-side assignment admission. An
 // identical definition keeps INPLACE.
 func TestAlterModifyUnsignedDomainForcesCopy(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(false, proc)
 	withUnsignedDecimalAuthoringFloor(t, proc)
 
@@ -577,8 +531,7 @@ func TestAlterModifyUnsignedDomainForcesCopy(t *testing.T) {
 
 	algorithmOf := func(t *testing.T, sql string) plan.AlterTable_AlgorithmType {
 		t.Helper()
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		built, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err, sql)
@@ -614,7 +567,7 @@ func TestAlterModifyUnsignedDomainForcesCopy(t *testing.T) {
 // The plan-internal composition path is unaffected and is pinned by
 // TestBuildInsertUnsignedDecimalAdmission above.
 func TestUnsignedDecimalAdmissionNamesRejectPublicCalls(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		// ANY-typed bare NULL source: the exact reviewer reconstruction.
 		"select unsigned_decimal_admission(NULL, cast(0 as decimal(10,2)), 'x')",

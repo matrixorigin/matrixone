@@ -349,3 +349,8 @@ func TestBuildHnswCreate_OK(t *testing.T) {
 	require.Len(t, node.TblFuncExprList, 1)
 	require.True(t, node.TableDef.TblFunc.IsSingle)
 }
+
+func TestHnswConnectivityLegacySearch(t *testing.T) {
+	_, err := SearchIndexConfig(`{"op_type":"vector_l2_ops","m":"1"}`)
+	require.ErrorContains(t, err, "Connectivity must be at least 2")
+}

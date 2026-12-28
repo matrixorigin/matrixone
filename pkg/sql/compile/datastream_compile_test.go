@@ -25,26 +25,13 @@ import (
 )
 
 func datastreamTestNode(recheck bool) *plan.Node {
-	pushable := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "t.a"}}},
-				{
-					Typ:  plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}},
-				},
-			},
-		}},
-	}
-	unpushable := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "abs"},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "t.a"}}},
-			},
-		}},
-	}
+	pushable := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "<"}, []*plan.Expr{
+		{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "t.a"}}},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}),
+	})
+	unpushable := plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "abs"}, []*plan.Expr{
+		{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "t.a"}}},
+	})
 	return &plan.Node{
 		NodeType: plan.Node_EXTERNAL_SCAN,
 		TableDef: &plan.TableDef{

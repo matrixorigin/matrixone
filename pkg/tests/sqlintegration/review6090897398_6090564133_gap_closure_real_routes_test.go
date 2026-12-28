@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +25,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,24 +42,19 @@ func TestReview6090GapClosureRealRoutesRoundtrip(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "create database if not exists r6090_gap_db")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "use r6090_gap_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database if not exists r6090_gap_db")
+		testutils.RequireExec(t, ctx, conn, "use r6090_gap_db")
 		defer func() { _, _ = conn.ExecContext(ctx, "drop database if exists r6090_gap_db") }()
 
 		// The exact review SQL at the real native prepared route: the
 		// redundant outer literal count prepares, executes and persists
 		// the child's authored row.
-		_, err = conn.ExecContext(ctx, "PREPARE redundant_p FROM 'CREATE TABLE ctas_r2 AS (SELECT 7 AS a LIMIT 1) LIMIT 2'")
+		_, err := conn.ExecContext(ctx, "PREPARE redundant_p FROM 'CREATE TABLE ctas_r2 AS (SELECT 7 AS a LIMIT 1) LIMIT 2'")
 		require.NoErrorf(t, err, "the redundant outer literal count prepares through the shared child-only boundary")
 		_, err = conn.ExecContext(ctx, "EXECUTE redundant_p")
 		require.NoErrorf(t, err, "the prepared redundant count executes and persists the child's rows")
@@ -74,32 +69,24 @@ func TestReview6090GapClosureRealRoutesRoundtrip(t *testing.T) {
 			require.False(t, rows.Next(), "the child's own LIMIT caps the destination at its row")
 			require.NoError(t, rows.Err())
 		}()
-		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE redundant_p")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE redundant_p")
 
 		// The released PREPARE route accepted the outer-narrower literal
 		// shape. The selected source must preserve the effective cap for
 		// inference, authorization and the actual INSERT.
-		_, err = conn.ExecContext(ctx, "PREPARE narrow_p FROM 'CREATE TABLE ctas_page AS (SELECT 7 AS a LIMIT 2) LIMIT 1'")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "EXECUTE narrow_p")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE narrow_p")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "PREPARE narrow_p FROM 'CREATE TABLE ctas_page AS (SELECT 7 AS a LIMIT 2) LIMIT 1'")
+		testutils.RequireExec(t, ctx, conn, "EXECUTE narrow_p")
+		testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE narrow_p")
 		var literal int
 		require.NoError(t, conn.QueryRowContext(ctx, "select a from ctas_page").Scan(&literal))
 		require.Equal(t, 7, literal)
 		// A cardinality-discriminating witness ensures we did not merely
 		// restore admission by silently discarding the narrower count.
 		const narrowSQL = "CREATE TABLE %s AS (SELECT result AS a FROM generate_series(1,5) g ORDER BY a DESC LIMIT 5) LIMIT 3"
-		_, err = conn.ExecContext(ctx, "PREPARE narrow_rows FROM '"+fmt.Sprintf(narrowSQL, "ctas_narrow")+"'")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "EXECUTE narrow_rows")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE narrow_rows")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, fmt.Sprintf(narrowSQL, "ctas_narrow_direct"))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "PREPARE narrow_rows FROM '"+fmt.Sprintf(narrowSQL, "ctas_narrow")+"'")
+		testutils.RequireExec(t, ctx, conn, "EXECUTE narrow_rows")
+		testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE narrow_rows")
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf(narrowSQL, "ctas_narrow_direct"))
 		for _, table := range []string{"ctas_narrow", "ctas_narrow_direct"} {
 			func() {
 				rows, err := conn.QueryContext(ctx, "select a from "+table+" order by a")
@@ -119,10 +106,8 @@ func TestReview6090GapClosureRealRoutesRoundtrip(t *testing.T) {
 		// Explicit OFFSET 0 is exactly the same cap as an omitted offset.
 		// Drive the review's PREPARE through the real authorization and
 		// INSERT path, not merely column inference on a mock catalog.
-		_, err = conn.ExecContext(ctx, "PREPARE zero_p FROM 'CREATE TABLE ctas_zero AS (SELECT 7 AS a LIMIT 2 OFFSET 0) LIMIT 1'")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "EXECUTE zero_p")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "PREPARE zero_p FROM 'CREATE TABLE ctas_zero AS (SELECT 7 AS a LIMIT 2 OFFSET 0) LIMIT 1'")
+		testutils.RequireExec(t, ctx, conn, "EXECUTE zero_p")
 		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE zero_p")
 		require.NoError(t, err)
 		require.NoError(t, conn.QueryRowContext(ctx, "select a from ctas_zero").Scan(&literal))
@@ -132,10 +117,8 @@ func TestReview6090GapClosureRealRoutesRoundtrip(t *testing.T) {
 				table := fmt.Sprintf("ctas_zero_%d_%t", i, prepared)
 				stmt := fmt.Sprintf("create table %s as (select result as a from generate_series(1,5) g order by a desc limit %s) limit %s", table, limits[0], limits[1])
 				if prepared {
-					_, err = conn.ExecContext(ctx, "prepare zero_rows from '"+stmt+"'")
-					require.NoError(t, err)
-					_, err = conn.ExecContext(ctx, "execute zero_rows")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "prepare zero_rows from '"+stmt+"'")
+					testutils.RequireExec(t, ctx, conn, "execute zero_rows")
 					_, err = conn.ExecContext(ctx, "deallocate prepare zero_rows")
 				} else {
 					_, err = conn.ExecContext(ctx, stmt)
@@ -259,10 +242,8 @@ func TestReview6090GapClosureRealRoutesRoundtrip(t *testing.T) {
 			"the canonical text is distinguished from the raw submitted CREATE spelling")
 		require.NotContainsf(t, catalogSQL, "r6090_sibling_marker",
 			"the canonical row excludes the sibling statement that shared the COM_QUERY")
-		_, err = conn.ExecContext(ctx, "create database if not exists r6090_replay_db")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "use r6090_replay_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database if not exists r6090_replay_db")
+		testutils.RequireExec(t, ctx, conn, "use r6090_replay_db")
 		defer func() { _, _ = conn.ExecContext(ctx, "drop database if exists r6090_replay_db") }()
 		replay := strings.ReplaceAll(catalogSQL, "r6090_gap_db", "r6090_replay_db")
 		replay = strings.ReplaceAll(replay, "ctas_charset_canon", "ctas_charset_replay")

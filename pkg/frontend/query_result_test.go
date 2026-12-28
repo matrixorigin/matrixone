@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/prashantv/gostub"
 	"github.com/smartystreets/goconvey/convey"
@@ -83,23 +82,14 @@ func (fs *queryResultDeleteFailFS) Delete(ctx context.Context, paths ...string) 
 func TestRetryDiscardOutputRetainsSaverOnCleanupFailure(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.proc.Base.SessionInfo.Account = sysAccountName
 			ses.proc.Base.SessionInfo.Role = moAdminRoleName
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 
-			ses.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			ses.SetTenantInfo(GetBackgroundTenant())
 
 			proc := testutil.NewProcess(t)
 			pu := getPu("")
@@ -196,19 +186,18 @@ func TestRetryDiscardOutputRetainsSaverOnCleanupFailure(t *testing.T) {
 		})
 }
 
-func newTestSession(t *testing.T, ctrl *gomock.Controller) *Session {
+func newTestSession(t *testing.T) *Session {
+	t.Helper()
 	var err error
 	var testPool *mpool.MPool
 	//parameter
 	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 	_, err = toml.DecodeFile("test/system_vars_config.toml", pu.SV)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	pu.SV.SetDefaultValues()
 	pu.SV.SaveQueryResult = "on"
 	testPool, err = mpool.NewMPool("testPool", pu.SV.GuestMmuLimitation, mpool.NoFixed)
-	if err != nil {
-		assert.Nil(t, err)
-	}
+	require.NoError(t, err)
 	//file service
 	pu.FileService = newLocalETLFS(t, defines.SharedFileServiceName)
 	setPu("", pu)
@@ -216,21 +205,14 @@ func newTestSession(t *testing.T, ctrl *gomock.Controller) *Session {
 	//io session
 
 	ioses, err := NewIOSession(&testConn{}, pu, "")
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
 
 	testutil.SetupAutoIncrService("")
 	//new session
 	ses := NewSession(context.TODO(), "", proto, testPool)
 	catalog.SetupDefines("")
-	tenant := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	}
+	tenant := GetBackgroundTenant()
 	ses.SetTenantInfo(tenant)
 
 	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
@@ -262,8 +244,8 @@ func newBatch(ts []types.Type, rows int, proc *process.Process) *batch.Batch {
 }
 
 func TestCanSaveQueryResultBySQLSource(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ctx := context.Background()
@@ -318,7 +300,7 @@ func TestCanSaveQueryResultBySQLSource(t *testing.T) {
 			{"SELECT t.begin, t.rank FROM t; /* save_result */ SELECT 2", true, []string{constant.InternalSql, constant.InternalSql}, []bool{false, false}},
 		} {
 			t.Run(fmt.Sprintf("internal=%t/%s", tc.internal, tc.sql), func(t *testing.T) {
-				execCtx := newTestExecCtx(ctx, ctrl)
+				execCtx := &ExecCtx{reqCtx: ctx}
 				execCtx.ses = ses
 				execCtx.input = &UserInput{sql: tc.sql, isInternalInput: tc.internal}
 				cws, err := GetComputationWrapper(execCtx, "", "root", nil, proc, ses)
@@ -360,13 +342,12 @@ func TestBuildQueryResultMetaBatchCleansPartialBatchOnAppendFailure(t *testing.T
 func Test_saveQueryResultMeta(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
+
 			var err error
 			var retColDef *plan.ResultColDef
 			var files []resultFileInfo
 			//prepare session
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.proc.Base.SessionInfo.Account = sysAccountName
 			ses.proc.Base.SessionInfo.Role = moAdminRoleName
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
@@ -505,10 +486,8 @@ func Test_saveQueryResultMeta(t *testing.T) {
 
 func TestSaveBatchPreservesBroadcastConstantRows(t *testing.T) {
 	ioutil.RunPipelineTest(func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		stmtID := uuid.New()
 		ses.SetStmtId(stmtID)
@@ -563,10 +542,8 @@ func TestSaveBatchPreservesBroadcastConstantRows(t *testing.T) {
 
 func TestSaveBatchPreservesTrailingFlatNullRows(t *testing.T) {
 	ioutil.RunPipelineTest(func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		stmtID := uuid.New()
 		ses.SetStmtId(stmtID)
@@ -614,10 +591,8 @@ func TestSaveBatchPreservesTrailingFlatNullRows(t *testing.T) {
 
 func TestSaveBatchUsesNormalizedSizeForAdmission(t *testing.T) {
 	ioutil.RunPipelineTest(func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.SetStmtId(uuid.New())
 		require.NoError(t, initQueryResulConfig(context.Background(), ses))
@@ -734,20 +709,11 @@ func Test_getFileSize(t *testing.T) {
 
 func Test_checkPrivilege(t *testing.T) {
 	convey.Convey("checkPrivilege error test", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		uuids := []string{
@@ -762,10 +728,8 @@ func Test_checkPrivilege(t *testing.T) {
 func TestGetQueryResultMetaKeepsOriginCase(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 
@@ -823,23 +787,14 @@ func TestGetQueryResultMetaKeepsOriginCase(t *testing.T) {
 func TestCursorRetryAbortAttemptPreservesPlanForPublication(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.proc.Base.SessionInfo.Account = sysAccountName
 			ses.proc.Base.SessionInfo.Role = moAdminRoleName
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 
-			ses.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			ses.SetTenantInfo(GetBackgroundTenant())
 
 			proc := testutil.NewProcess(t)
 			proc.Base.FileService = getPu("").FileService
@@ -959,23 +914,14 @@ func TestCursorRetryAbortAttemptPreservesPlanForPublication(t *testing.T) {
 func TestRetryDiscardOutputAbortsPerformSavedResult(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.proc.Base.SessionInfo.Account = sysAccountName
 			ses.proc.Base.SessionInfo.Role = moAdminRoleName
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 
-			ses.SetTenantInfo(&TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			})
+			ses.SetTenantInfo(GetBackgroundTenant())
 
 			proc := testutil.NewProcess(t)
 			proc.Base.FileService = getPu("").FileService
@@ -1094,10 +1040,8 @@ func TestRetryDiscardOutputAbortsPerformSavedResult(t *testing.T) {
 func Test_openResultMeta_NotFound(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 
 			tenant := &TenantInfo{
@@ -1130,10 +1074,8 @@ func Test_openResultMeta_NotFound(t *testing.T) {
 func Test_getResultFiles_NotFound(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			_ = ses.SetSessionSysVar(context.TODO(), "save_query_result", int8(1))
 			defer ses.Close()
 

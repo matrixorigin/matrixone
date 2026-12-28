@@ -420,8 +420,7 @@ func stubEmptyRewriteRuleCache(t *testing.T) {
 	t.Helper()
 	previous := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.beforeExec = func(sql string) {
 			if strings.HasPrefix(sql, "select role_id, rule_name, `rule` from") {
 				bh.sql2result[sql] = newMrsForRewriteRules(nil)
@@ -488,35 +487,11 @@ func TestMysqlClientProtocol_Handshake(t *testing.T) {
 }
 
 func newMrsForConnectionId(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("connection_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows, resultColumn("connection_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForSleep(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("sleep")
-	col1.SetColumnType(defines.MYSQL_TYPE_TINY)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return resultForRows(rows, resultColumn("sleep", defines.MYSQL_TYPE_TINY))
 }
 
 func TestKill(t *testing.T) {
@@ -2677,7 +2652,7 @@ func TestSendPrepareResponse(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-		compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+		compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		preparePlan, err := buildPlan(context.TODO(), nil, compCtx, st)
 		if err != nil {
 			t.Error(err)
@@ -2748,7 +2723,7 @@ func TestSendPrepareResponse(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-		compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+		compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		preparePlan, err := buildPlan(context.TODO(), nil, compCtx, st)
 		if err != nil {
 			t.Error(err)
@@ -2956,14 +2931,14 @@ func TestJsonQuoteBinaryProtocolMetadata(t *testing.T) {
 			resultIndex: 1,
 			typ:         defines.MYSQL_TYPE_LONG_BLOB,
 			length:      uint32(types.MaxLongTextLen),
-			compilerCtx: plan.NewMockCompilerContext(false, newPlanTestProcess(t)),
+			compilerCtx: plan.NewMockCompilerContext(false, testutil.NewPlanProcess(t)),
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			conn := &prepareResponseCaptureConn{}
 			compilerCtx := test.compilerCtx
 			if compilerCtx == nil {
-				compilerCtx = plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+				compilerCtx = plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			}
 			proto, proc, prepareStmt := newBinaryPrepareProtocolTestCaseWithConnAndContext(
 				t, test.sql, conn, compilerCtx)
@@ -3096,7 +3071,7 @@ func FuzzParseExecuteData(f *testing.F) {
 	if err != nil {
 		f.Error(err)
 	}
-	compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(f))
+	compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(f))
 	preparePlan, err := buildPlan(context.TODO(), nil, compCtx, st)
 	if err != nil {
 		f.Error(err)
@@ -3148,7 +3123,7 @@ func newBinaryPrepareProtocolTestCase(t *testing.T, sql string) (*MysqlProtocolI
 }
 
 func newBinaryPrepareProtocolTestCaseWithConn(t *testing.T, sql string, conn net.Conn) (*MysqlProtocolImpl, *process.Process, *PrepareStmt) {
-	return newBinaryPrepareProtocolTestCaseWithConnAndContext(t, sql, conn, plan.NewEmptyCompilerContext(newPlanTestProcess(t)))
+	return newBinaryPrepareProtocolTestCaseWithConnAndContext(t, sql, conn, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)))
 }
 
 func newBinaryPrepareProtocolTestCaseWithConnAndContext(
@@ -3960,9 +3935,7 @@ func TestMysqlProtocolWriteUsesLogicalBatchRowCount(t *testing.T) {
 			proto.ses = ses
 			mrs := &MysqlResultSet{}
 			for _, name := range []string{"projection_value", "total"} {
-				column := &MysqlColumn{}
-				column.SetName(name)
-				column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				column := resultColumn(name, defines.MYSQL_TYPE_LONGLONG)
 				mrs.AddColumn(column)
 			}
 			ses.SetMysqlResultSet(mrs)
@@ -4035,9 +4008,7 @@ func TestDatetimeExactSecondWireRowsKeepDeclaredScale(t *testing.T) {
 			proto.ses = ses
 
 			mrs := &MysqlResultSet{}
-			column := &MysqlColumn{}
-			column.SetName("dt6")
-			column.SetColumnType(defines.MYSQL_TYPE_DATETIME)
+			column := resultColumn("dt6", defines.MYSQL_TYPE_DATETIME)
 			column.SetDecimal(6)
 			mrs.AddColumn(column)
 
@@ -4081,9 +4052,7 @@ func TestMysqlProtocolWriteSendsLogicalConstNullRow(t *testing.T) {
 	ses.SetCmd(COM_QUERY)
 	proto.ses = ses
 	mrs := &MysqlResultSet{}
-	column := &MysqlColumn{}
-	column.SetName("null_input")
-	column.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	column := resultColumn("null_input", defines.MYSQL_TYPE_VARCHAR)
 	mrs.AddColumn(column)
 	ses.SetMysqlResultSet(mrs)
 
@@ -4851,11 +4820,7 @@ func (fp *testMysqlWriter) MakeColumnDefData(ctx context.Context, columns []*pla
 func newMrsForDate() *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("a")
-	col1.SetColumnType(defines.MYSQL_TYPE_DATE)
-
-	mrs.AddColumn(col1)
+	mrs.AddColumn(resultColumn("a", defines.MYSQL_TYPE_DATE))
 
 	dt, _ := types.ParseDateCast("2024-12-18")
 	rows := [][]any{
@@ -4896,17 +4861,11 @@ func Test_appendResultSetDate(t *testing.T) {
 func newMrsForBinary() *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("a")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col1 := resultColumn("a", defines.MYSQL_TYPE_VARCHAR)
 
-	col2 := &MysqlColumn{}
-	col2.SetName("b")
-	col2.SetColumnType(defines.MYSQL_TYPE_STRING)
+	col2 := resultColumn("b", defines.MYSQL_TYPE_STRING)
 
-	col3 := &MysqlColumn{}
-	col3.SetName("c")
-	col3.SetColumnType(defines.MYSQL_TYPE_JSON)
+	col3 := resultColumn("c", defines.MYSQL_TYPE_JSON)
 
 	mrs.AddColumn(col1)
 	mrs.AddColumn(col2)
@@ -4928,11 +4887,7 @@ func newMrsForBinary() *MysqlResultSet {
 func newMrsForBinary2() *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col3 := &MysqlColumn{}
-	col3.SetName("c")
-	col3.SetColumnType(defines.MYSQL_TYPE_JSON)
-
-	mrs.AddColumn(col3)
+	mrs.AddColumn(resultColumn("c", defines.MYSQL_TYPE_JSON))
 
 	c3, _ := bytejson.CreateByteJSON("c1")
 

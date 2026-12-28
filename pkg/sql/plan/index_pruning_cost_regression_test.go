@@ -69,9 +69,8 @@ func TestJoinIndexCostsProbeFanout(t *testing.T) {
 			buildStats.MaxValMap["tenant_id"] = 49_999
 			ctx.statsCache.Set(ctx.tables["cost_tags"].TblId, buildStats)
 			optimizer := &encodedIndexPlanTestOptimizer{ctx: ctx}
-			query, err := runOneStmt(optimizer, t, "select count(*) from cost_activity "+tc.hint+
+			query := mustPlan(t, optimizer, "select count(*) from cost_activity "+tc.hint+
 				" where state in (select tenant_id from cost_tags where tenant_id < 100)"+tc.residual)
-			require.NoError(t, err)
 			require.Equal(t, int64(1), query.GetQuery().MaxDop)
 			require.True(t, reachablePlanHasJoinType(query.GetQuery(), planpb.Node_SEMI))
 			require.Equal(t, tc.wantIndex, planHasIndexJoin(query))
@@ -477,8 +476,7 @@ func TestRegularIndexBackfillBroadEqualityPlan(t *testing.T) {
 		{name: "forced", hint: "force index(idx_state_pk)", wantIndex: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query, err := runOneStmt(optimizer, t, "select sum(amount) from cost_activity "+tc.hint+" where state = 'READY'")
-			require.NoError(t, err)
+			query := mustPlan(t, optimizer, "select sum(amount) from cost_activity "+tc.hint+" where state = 'READY'")
 			require.Equal(t, tc.wantIndex, planHasIndexJoin(query))
 			if tc.wantIndex {
 				require.Equal(t, "idx_state_pk", findFirstIndexScanName(query))

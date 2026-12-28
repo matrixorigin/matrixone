@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,10 +109,7 @@ func TestAssertConditionExplainLabel(t *testing.T) {
 
 func TestPartitionTopNExplain(t *testing.T) {
 	column := func(pos int32) *plan2.Expr {
-		return &plan2.Expr{
-			Typ:  plan2.Type{Id: int32(types.T_int64)},
-			Expr: &plan2.Expr_Col{Col: &plan2.ColRef{RelPos: 0, ColPos: pos, Name: fmt.Sprintf("c%d", pos)}},
-		}
+		return plan2.NewColExpr(plan2.Type{Id: int32(types.T_int64)}, 0, pos, fmt.Sprintf("c%d", pos))
 	}
 	node := &plan2.Node{
 		NodeType: plan2.Node_PARTITION,
@@ -170,7 +168,7 @@ func TestSingleSql(t *testing.T) {
 	//input := "explain verbose SELECT l.L_ORDERKEY a FROM CUSTOMER c, ORDERS o, LINEITEM l WHERE c.C_CUSTKEY = o.O_CUSTKEY and l.L_ORDERKEY = o.O_ORDERKEY and o.O_ORDERKEY < 10"
 	//input := "explain verbose update emp set sal = sal + 500, comm = 1200 where deptno = 10"
 	input := "explain verbose select case when p_type like 'PROMO%' then l_extendedprice * (1 - l_discount) when p_type like 'PRX%' then l_extendedprice * (2 - l_discount) else 0 end from lineitem,part where l_shipdate < date '1996-04-01' + interval '1' month"
-	mock := plan.NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	err := runOneStmt(mock, t, input)
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -194,7 +192,7 @@ func TestBasicSqlExplain(t *testing.T) {
 		"explain verbose select case when p_type like 'PROMO%' then l_extendedprice * (1 - l_discount) when p_type like 'PRX%' then l_extendedprice * (2 - l_discount) else 0 end from lineitem,part where l_shipdate < date '1996-04-01' + interval '1' month",
 		"explain verbose select column_2 from (values row(0, 1, cast('[3, 4, 5]' as vecf32(3)))) as v",
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -229,7 +227,7 @@ func TestSingleTableQuery(t *testing.T) {
 		// "explain verbose SELECT N_REGIONKEY FROM NATION where N_REGIONKEY is null and N_NAME is not null",
 		// "explain SELECT N_REGIONKEY FROM NATION where N_REGIONKEY is null and N_NAME is not null",
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -262,7 +260,7 @@ func TestJoinQuery(t *testing.T) {
 		"explain verbose SELECT * FROM NATION a join REGION b on a.N_REGIONKEY = b.R_REGIONKEY WHERE a.N_REGIONKEY > 0",
 		"explain SELECT * FROM NATION a join REGION b on a.N_REGIONKEY = b.R_REGIONKEY WHERE a.N_REGIONKEY > 0",
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -289,7 +287,7 @@ func TestNestedQuery(t *testing.T) {
 				l_partkey = p_partkey
 		);`, //tpch q17
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -307,7 +305,7 @@ func TestDerivedTableQuery(t *testing.T) {
 		"explain select * from (select c_custkey, count(C_NATIONKEY) ff from CUSTOMER group by c_custkey ) a join NATION b on a.c_custkey = b.N_REGIONKEY where b.N_NATIONKEY > 10",
 		"explain verbose select * from (select c_custkey, count(C_NATIONKEY) ff from CUSTOMER group by c_custkey ) a join NATION b on a.c_custkey = b.N_REGIONKEY where b.N_NATIONKEY > 10",
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -330,7 +328,7 @@ func TestCollectionQuery(t *testing.T) {
 		"explain verbose SELECT distinct(l.L_ORDERKEY) FROM LINEITEM AS l WHERE l.L_SHIPINSTRUCT='DELIVER IN PERSON' UNION SELECT distinct(l.L_ORDERKEY) FROM LINEITEM AS l WHERE l.L_SHIPMODE='AIR' OR  l.L_SHIPMODE='AIR REG'",
 		"explain verbose SELECT distinct(l.L_ORDERKEY) FROM LINEITEM AS l WHERE l.L_SHIPMODE IN ('AIR','AIR REG') EXCEPT SELECT distinct(l.L_ORDERKEY) FROM LINEITEM AS l WHERE l.L_SHIPINSTRUCT='DELIVER IN PERSON'",
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -345,7 +343,7 @@ func TestDMLInsert(t *testing.T) {
 		"explain verbose insert ignore into nation select * from nation2",
 		"explain verbose insert into nation select * from nation2 on duplicate key update n_comment = n_name",
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -358,7 +356,7 @@ func TestDMLUpdate(t *testing.T) {
 		"explain UPDATE NATION SET N_NAME ='U1', N_REGIONKEY=N_REGIONKEY+2 WHERE N_NATIONKEY > 10 LIMIT 20",
 		"explain verbose UPDATE NATION SET N_NAME ='U1', N_REGIONKEY=N_REGIONKEY+2 WHERE N_NATIONKEY > 10 LIMIT 20",
 	}
-	mockOptimizer := plan.NewMockOptimizer(true, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -375,7 +373,7 @@ func TestDMLDelete(t *testing.T) {
 		"explain verbose UPDATE NATION SET N_NAME ='U1', N_REGIONKEY=N_REGIONKEY+2 WHERE N_NATIONKEY > 10 LIMIT 20",
 		"explain verbose UPDATE NATION,NATION2 SET NATION.N_NAME ='U1',NATION2.N_NATIONKEY=15 WHERE NATION.N_NATIONKEY = NATION2.N_NATIONKEY",
 	}
-	mockOptimizer := plan.NewMockOptimizer(true, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -393,7 +391,7 @@ func TestSystemVariableAndUserVariable(t *testing.T) {
 		"explain verbose select @@session.autocommit,@val from NATION",
 		"explain verbose select @@session.autocommit,@val,N_NAME from NATION",
 	}
-	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -427,7 +425,7 @@ func TestSingleTableDeleteSQL(t *testing.T) {
 		"explain verbose delete from emp where deptno = 20 order by sal limit 2",
 		"explain verbose delete from emp where empno > 7800 order by empno limit 2",
 	}
-	mockOptimizer := plan.NewMockOptimizer(true, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -445,7 +443,7 @@ func TestCompositeUniqueIndexTableDeleteSQL(t *testing.T) {
 		"explain verbose delete employees, dept from employees, dept where employees.deptno = dept.deptno and sal > 2000",
 		"explain verbose DELETE FROM employees, dept USING employees INNER JOIN dept WHERE employees.deptno = dept.deptno",
 	}
-	mockOptimizer := plan.NewMockOptimizer(true, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -459,7 +457,7 @@ func TestMultiTableDeleteSQL(t *testing.T) {
 		"explain verbose delete emp,dept from emp ,dept where emp.deptno = dept.deptno and empno = 7839",
 		"explain verbose DELETE FROM emp, dept USING emp INNER JOIN dept WHERE emp.deptno = dept.deptno",
 	}
-	mockOptimizer := plan.NewMockOptimizer(true, newPlanTestProcess(t))
+	mockOptimizer := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
 }
 
@@ -895,12 +893,7 @@ func TestPositionFunctionExplain(t *testing.T) {
 	options := NewExplainDefaultOptions()
 
 	literal := func(s string) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_varchar)},
-			Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
-				Value: &plan2.Literal_Sval{Sval: s},
-			}},
-		}
+		return plan2.NewLiteralExpr(plan2.Type{Id: int32(types.T_varchar)}, &plan2.Literal{Value: &plan2.Literal_Sval{Sval: s}})
 	}
 	badExpr := func() *plan2.Expr {
 		return &plan2.Expr{
@@ -911,16 +904,11 @@ func TestPositionFunctionExplain(t *testing.T) {
 		}
 	}
 	positionExpr := func(args ...*plan2.Expr) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_int64)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{
-					Obj:     function.EncodeOverloadID(function.POSITION, 0),
-					ObjName: "position",
-				},
-				Args: args,
-			}},
-		}
+		return plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_int64)},
+			&plan2.ObjectRef{Obj: function.EncodeOverloadID(function.POSITION, 0), ObjName: "position"},
+			args,
+		)
 	}
 
 	tests := []struct {
@@ -970,12 +958,7 @@ func TestLikeWithEscapeExplain(t *testing.T) {
 	ctx := context.Background()
 	options := NewExplainDefaultOptions()
 	literal := func(s string) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_varchar)},
-			Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
-				Value: &plan2.Literal_Sval{Sval: s},
-			}},
-		}
+		return plan2.NewLiteralExpr(plan2.Type{Id: int32(types.T_varchar)}, &plan2.Literal{Value: &plan2.Literal_Sval{Sval: s}})
 	}
 	operator := func(name string) *plan2.Expr {
 		registered, err := function.GetFunctionByName(ctx, name, []types.Type{
@@ -986,26 +969,22 @@ func TestLikeWithEscapeExplain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve %s: %v", name, err)
 		}
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_bool)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: name},
-				Args: []*plan2.Expr{literal("a_b"), literal("a!_b"), literal("!")},
-			}},
-		}
+		return plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_bool)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: name},
+			[]*plan2.Expr{literal("a_b"), literal("a!_b"), literal("!")},
+		)
 	}
 	not := func(arg *plan2.Expr) *plan2.Expr {
 		registered, err := function.GetFunctionByName(ctx, "not", []types.Type{types.T_bool.ToType()})
 		if err != nil {
 			t.Fatalf("resolve not: %v", err)
 		}
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_bool)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "not"},
-				Args: []*plan2.Expr{arg},
-			}},
-		}
+		return plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_bool)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "not"},
+			[]*plan2.Expr{arg},
+		)
 	}
 
 	tests := []struct {
@@ -1067,14 +1046,8 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 					Obj:     test.id,
 				},
 				Args: []*plan2.Expr{
-					{
-						Typ:  plan2.Type{Id: int32(types.T_varchar)},
-						Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.v"}},
-					},
-					{
-						Typ:  plan2.Type{Id: int32(types.T_int64)},
-						Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.k"}},
-					},
+					plan2.NewColExpr(plan2.Type{Id: int32(types.T_varchar)}, 0, 0, "tw.v"),
+					plan2.NewColExpr(plan2.Type{Id: int32(types.T_int64)}, 0, 0, "tw.k"),
 				},
 				AggConfig: &plan2.AggregateConfig{Kind: &plan2.AggregateConfig_GroupConcat{
 					GroupConcat: &plan2.GroupConcatConfig{
@@ -1139,10 +1112,7 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 
 func TestExplainOrderedPercentile(t *testing.T) {
 	ctx := context.Background()
-	value := &plan2.Expr{
-		Typ:  plan2.Type{Id: int32(types.T_int64)},
-		Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.v"}},
-	}
+	value := plan2.NewColExpr(plan2.Type{Id: int32(types.T_int64)}, 0, 0, "tw.v")
 	percentile := plan.MakePlan2Float64ConstExprWithType(0.95)
 
 	for _, tc := range []struct {
@@ -1187,15 +1157,11 @@ func TestExplainOrderedPercentile(t *testing.T) {
 		registered, err := function.GetFunctionByName(ctx, "approx_percentile",
 			[]types.Type{types.T_int64.ToType(), types.T_float64.ToType()})
 		require.NoError(t, err)
-		expr := &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_float64)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{
-					Obj: registered.GetEncodedOverloadID(), ObjName: "approx_percentile",
-				},
-				Args: []*plan2.Expr{value, percentile},
-			}},
-		}
+		expr := plan2.NewFunctionExpr(
+			plan2.Type{Id: int32(types.T_float64)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "approx_percentile"},
+			[]*plan2.Expr{value, percentile},
+		)
 		buf := bytes.NewBuffer(nil)
 		require.NoError(t, describeExpr(ctx, expr, &ExplainOptions{}, buf))
 		require.Equal(t, "approx_percentile(tw.v, 0.95)", buf.String())

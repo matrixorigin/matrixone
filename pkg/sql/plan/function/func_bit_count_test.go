@@ -29,21 +29,26 @@ import (
 
 func TestBitCountInteger(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1, 64, -1, -2}, nil),
-		},
+	checkFunction(t, proc, BitCountInteger[int64],
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 1, 1, 64, 63}, nil),
-		BitCountInteger[int64])
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1, 64, -1, -2}, nil),
+	)
 }
 
 func TestBitCountString(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{
+	checkFunction(t, proc, BitCountNonBinaryString,
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{
+				0, 0, 1, 1, 64, 63, 8,
+				1,
+				64,
+				64,
+				1,
+				1,
+			}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{
 				"", "   ", "64", "+1", "-1", "-2", "255",
 				"9223372036854775808",
 				"18446744073709551615",
@@ -51,18 +56,7 @@ func TestBitCountString(t *testing.T) {
 				"-9223372036854775808",
 				"-18446744073709551616",
 			}, nil),
-		},
-		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{
-			0, 0, 1, 1, 64, 63, 8,
-			1,
-			64,
-			64,
-			1,
-			1,
-		}, nil),
-		BitCountNonBinaryString)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	)
 }
 
 func TestBitCountStringNumericPrefixCoercion(t *testing.T) {
@@ -113,11 +107,10 @@ func TestBitCountTruncatedFloat(t *testing.T) {
 		{types.T_float64, values, bitCountTruncatedFloat[float64]},
 	} {
 		t.Run(tc.typ.String(), func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(tc.typ.ToType(), tc.values, nulls)},
-				NewFunctionTestResult(types.T_uint64.ToType(), false, want, nulls), tc.fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, tc.fn,
+				NewFunctionTestResult(types.T_uint64.ToType(), false, want, nulls),
+				NewFunctionTestInput(tc.typ.ToType(), tc.values, nulls),
+			)
 		})
 	}
 
@@ -169,11 +162,10 @@ func TestBitCountReleasedFloatOverloads(t *testing.T) {
 			typ := tc.typ.ToType()
 			released, err := GetFunctionById(proc.Ctx, encodeOverloadID(BIT_COUNT, tc.overloadID))
 			require.NoError(t, err)
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(typ, tc.values, nulls)},
-				NewFunctionTestResult(types.T_uint64.ToType(), false, want, nulls), released.newOp())
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, released.testEval(t),
+				NewFunctionTestResult(types.T_uint64.ToType(), false, want, nulls),
+				NewFunctionTestInput(typ, tc.values, nulls),
+			)
 		})
 	}
 }
@@ -189,14 +181,10 @@ func TestBitCountDecimal64(t *testing.T) {
 		values[i] = v
 	}
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(typ, values, nil),
-		},
+	checkFunction(t, proc, BitCountDecimal64,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 1, 2, 64, 63, 63}, nil),
-		BitCountDecimal64)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(typ, values, nil),
+	)
 
 	got, err := bitCountFromDecimal64(types.Decimal64Max, 0)
 	require.NoError(t, err)
@@ -225,14 +213,10 @@ func TestBitCountDecimal128(t *testing.T) {
 		values[i] = v
 	}
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(typ, values, nil),
-		},
+	checkFunction(t, proc, BitCountDecimal128,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{63, 1, 64, 64, 1, 1}, nil),
-		BitCountDecimal128)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(typ, values, nil),
+	)
 
 	overflow, err := types.ParseDecimal128("18446744073709551616", typ.Width, typ.Scale)
 	require.NoError(t, err)
@@ -254,14 +238,10 @@ func TestBitCountDecimal256(t *testing.T) {
 		mustParseDecimal256(t, "-18446744073709551616.0", 1),
 	}
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(typ, values, nil),
-		},
+	checkFunction(t, proc, BitCountDecimal256,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{1, 2, 63, 63, 1, 64, 64, 1}, nil),
-		BitCountDecimal256)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(typ, values, nil),
+	)
 
 	overflow := mustParseDecimal256(t, "18446744073709551616.0", typ.Scale)
 	_, err := bitCountFromDecimal256(overflow, typ.Scale)
@@ -270,14 +250,10 @@ func TestBitCountDecimal256(t *testing.T) {
 
 func TestBitCountBinaryString(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varbinary.ToType(), []string{"64", "@", "\xff"}, nil),
-		},
+	checkFunction(t, proc, BitCountBinaryString,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{7, 1, 8}, nil),
-		BitCountBinaryString)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_varbinary.ToType(), []string{"64", "@", "\xff"}, nil),
+	)
 }
 
 func TestBitCountVarcharWithIsBin(t *testing.T) {
@@ -303,8 +279,7 @@ func TestBitCountVarcharWithIsBin(t *testing.T) {
 func TestBitCountTypeCheck(t *testing.T) {
 	ctx := context.Background()
 
-	get, err := GetFunctionByName(ctx, "bit_count", []types.Type{types.T_varchar.ToType()})
-	require.NoError(t, err)
+	get := mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_varchar.ToType()})
 	require.Equal(t, int32(BIT_COUNT), get.fid)
 	require.Equal(t, int32(13), get.overloadId)
 	overload, err := GetFunctionById(ctx, get.GetEncodedOverloadID())
@@ -312,22 +287,18 @@ func TestBitCountTypeCheck(t *testing.T) {
 	require.False(t, overload.IsVolatile(), "text diagnostics do not make the result nondeterministic")
 	require.True(t, overload.CannotFold(), "folding must preserve row diagnostics")
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_any.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_any.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 	require.True(t, get.needCast)
 	require.Equal(t, types.T_varbinary, get.targetTypes[0].Oid)
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_binary.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_binary.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_varbinary.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_varbinary.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_blob.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_blob.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 }
 
@@ -423,12 +394,10 @@ func TestBitCountFloatFieldDiagnostics(t *testing.T) {
 			proc.WarningSink = warnings
 			if tc.float32Field {
 				values := []float32{float32(tc.values[0]), float32(tc.values[1])}
-				fc := NewFunctionTestCase(proc,
-					[]FunctionTestInput{NewFunctionTestInput(types.T_float32.ToType(), values, nil)},
+				checkNamedFunction(t, proc, bitCountFloatField[float32](0x1p63, math.MinInt64, false), "",
 					NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, tc.wantNulls),
-					bitCountFloatField[float32](0x1p63, math.MinInt64, false))
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
+					NewFunctionTestInput(types.T_float32.ToType(), values, nil),
+				)
 				require.Empty(t, warnings.warnings)
 				return
 			}

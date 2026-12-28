@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	planpkg "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -40,12 +41,7 @@ func sqlJSONTestVarcharColumn(name string) *plan.ColDef {
 }
 
 func sqlJSONTestString(value string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: value},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: value}})
 }
 
 func sqlJSONTestFuncID(name string) (int32, bool) {
@@ -78,13 +74,11 @@ func sqlJSONTestFuncExpr(t *testing.T, name string, args ...*plan.Expr) *plan.Ex
 	t.Helper()
 	fid, ok := sqlJSONTestFuncID(name)
 	require.True(t, ok, "unsupported test function %q", name)
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
-			Args: args,
-		}},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
+		args,
+	)
 }
 
 func TestBuildSQLJSONPlanQueryBlockIndexAndKeyMetadata(t *testing.T) {
@@ -591,7 +585,7 @@ func TestBuildSQLJSONPlanWithRealPlannerSelectAndJoin(t *testing.T) {
 		stmt, err := mysql.ParseOne(context.Background(), sql, 1)
 		require.NoError(t, err, sql)
 		defer stmt.Free()
-		opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+		opt := planpkg.NewMockOptimizer(testutil.NewPlanProcess(t))
 		p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
 		require.NoError(t, err, sql)
 		require.NotNil(t, p.GetQuery(), sql)
@@ -697,7 +691,7 @@ func TestBuildSQLJSONPlanRealSetOperations(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "EXPLAIN FORMAT=JSON "+tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := planpkg.NewMockOptimizer(testutil.NewPlanProcess(t))
 			p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 			q := p.GetQuery()
@@ -746,7 +740,7 @@ func TestBuildSQLJSONPlanRealRecursiveCTE(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := planpkg.NewMockOptimizer(testutil.NewPlanProcess(t))
 			p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 			q := p.GetQuery()
@@ -911,13 +905,11 @@ func sqlJSONTestNamedFunc(name string, args ...*plan.Expr) *plan.Expr {
 	if !ok {
 		panic("unsupported test function: " + name)
 	}
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
-			Args: args,
-		}},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
+		args,
+	)
 }
 
 func sqlJSONTestBuilder(query *plan.Query) *sqlJSONPlanBuilder {
@@ -986,16 +978,10 @@ func TestSQLJSONPopulateQueryBlockEdgeCases(t *testing.T) {
 			NodeId:   0,
 			NodeType: plan.Node_TABLE_SCAN,
 			ObjRef:   &plan.ObjectRef{ObjName: "t"},
-			FilterList: []*plan.Expr{{
-				Typ: plan.Type{Id: int32(types.T_bool)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{
-						Obj:     function.EncodeOverloadID(function.FUNCTION_END_NUMBER+1, 0),
-						ObjName: "no_such_function",
-					},
-					Args: []*plan.Expr{sqlJSONTestCol(0, 0, "t.a")},
-				}},
-			}},
+			FilterList: []*plan.Expr{plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{
+				Obj:     function.EncodeOverloadID(function.FUNCTION_END_NUMBER+1, 0),
+				ObjName: "no_such_function",
+			}, []*plan.Expr{sqlJSONTestCol(0, 0, "t.a")})},
 		}},
 	}
 	require.Error(t, sqlJSONTestBuilder(bad).populateQueryBlock(&sqlJSONQueryBlock{}))
@@ -1448,13 +1434,11 @@ func TestSQLJSONInspectIndexKeyExpr(t *testing.T) {
 
 	// Row-dependent expressions on the opposite side of an index key filter are
 	// not runtime constants and must not be classified as const/ref/range.
-	rowDep := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.PLUS, 0), ObjName: "+"},
-			Args: []*plan.Expr{other(), lit},
-		}},
-	}
+	rowDep := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_int64)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(function.PLUS, 0), ObjName: "+"},
+		[]*plan.Expr{other(), lit},
+	)
 	rowDepSerial := sqlJSONTestNamedFunc("serial", lit, other())
 	check(sqlJSONTestNamedFunc("=", keyCol(), rowDep), info(true, "a"), predNone, false)
 	check(sqlJSONTestNamedFunc("=", rowDep, keyCol()), info(true, "a"), predNone, false)
@@ -1590,13 +1574,11 @@ func TestSQLJSONCollectExprColumnPredicates(t *testing.T) {
 	require.Empty(t, singleSideScanCol(scan, lit, nil))
 	require.False(t, allRuntimeConstants(nil))
 
-	rowDep := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.PLUS, 0), ObjName: "+"},
-			Args: []*plan.Expr{sqlJSONTestCol(0, 1, "t.b"), lit},
-		}},
-	}
+	rowDep := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_int64)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(function.PLUS, 0), ObjName: "+"},
+		[]*plan.Expr{sqlJSONTestCol(0, 1, "t.b"), lit},
+	)
 	volatile := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_float64)},
 		Expr: &plan.Expr_F{F: &plan.Function{
@@ -1735,7 +1717,7 @@ func (c *sqlJSONIndexPlannerContext) GetStatsCache() *planpkg.StatsCache { retur
 func newSQLJSONIndexPlannerContext(t *testing.T) *sqlJSONIndexPlannerContext {
 	t.Helper()
 	ctx := &sqlJSONIndexPlannerContext{
-		MockCompilerContext: planpkg.NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t)),
 		tables:              make(map[string]*plan.TableDef),
 		stats:               make(map[uint64]*statspb.StatsInfo),
 		cache:               planpkg.NewStatsCache(),

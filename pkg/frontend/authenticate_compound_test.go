@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
@@ -141,13 +140,11 @@ func compoundTablePrivileges(tables ...string) *privilege {
 
 func newCompoundPrivilegeSession(t *testing.T, priv *privilege, grants map[int64][]string, inherited map[int64][]int64, cacheEnabled bool) (*Session, *backgroundExecTest) {
 	t.Helper()
-	ses := newSes(priv, gomock.NewController(t))
-	t.Cleanup(ses.Close)
+	ses := newPrivilegeSession(t, priv)
 	ses.GetTenantInfo().SetDefaultRoleID(5)
 	stub := gostub.Stub(&privilegeCacheIsEnabled, func(context.Context, *Session) (bool, error) { return cacheEnabled, nil })
 	t.Cleanup(stub.Reset)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	stub = gostub.StubFunc(&NewBackgroundExec, bh)
 	t.Cleanup(stub.Reset)
 	for _, role := range []int64{5, 7, 9} {

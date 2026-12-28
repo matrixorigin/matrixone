@@ -988,9 +988,7 @@ func (builder *QueryBuilder) leadingCompositeRangeBlockFilter(filter *plan.Expr,
 		return isRuntimeConstExpr(bound) && bound.Typ.Id == col.Typ.Id &&
 			(bound.Typ.Scale == col.Typ.Scale || types.T(col.Typ.Id) == types.T_datetime)
 	}
-	key := &plan.Expr{Typ: tableDef.Cols[compoundPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-		RelPos: tag, ColPos: compoundPos, Name: tableDef.Cols[compoundPos].Name,
-	}}}
+	key := plan.NewColExpr(tableDef.Cols[compoundPos].Typ, tag, compoundPos, tableDef.Cols[compoundPos].Name)
 	serial := func(bound *plan.Expr) *plan.Expr {
 		ret, ok := builder.bindCompositeKeySerial([]*plan.Expr{bound})
 		if !ok {
@@ -3364,15 +3362,7 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 						},
 					}
 					exprType.NotNullable = function.DeduceNotNullable(funcID, args)
-					inExpr := &plan.Expr{
-						Typ: exprType,
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: getFunctionObjRef(funcID, pkFnName),
-								Args: args,
-							},
-						},
-					}
+					inExpr := plan.NewFunctionExpr(exprType, getFunctionObjRef(funcID, pkFnName), args)
 
 					newOrArgs = append(newOrArgs, inExpr)
 				}
@@ -3544,15 +3534,7 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 	}
 
 	var compositePKFilter *plan.Expr
-	pkExpr := &plan.Expr{
-		Typ: tableDef.Cols[sortkeyIdx].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: tableTag,
-				ColPos: sortkeyIdx,
-			},
-		},
-	}
+	pkExpr := GetColExpr(tableDef.Cols[sortkeyIdx].Typ, tableTag, sortkeyIdx)
 
 	compositePKFilterSel := 1.0
 	for i := range filterIdx {
@@ -3836,15 +3818,7 @@ var (
 )
 
 func makeBetweenExpr(col, lb, ub *plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: betweenFuncRef,
-				Args: []*plan.Expr{col, lb, ub},
-			},
-		},
-		Typ: boolType,
-	}
+	return plan.NewFunctionExpr(boolType, betweenFuncRef, []*plan.Expr{col, lb, ub})
 }
 
 func makeInRangeExpr(col, lb, ub *plan.Expr, flag uint8) *plan.Expr {

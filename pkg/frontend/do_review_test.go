@@ -476,8 +476,7 @@ func TestPreparedDoMigrationInheritedMode(t *testing.T) {
 
 	// Restoring the privilege-cache controls invalidates the target's
 	// rewrite cache. Supply the empty catalog read required by PREPARE.
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(0)] = newMrsForInheritedRoleIdOfRoleId(nil)
 	bh.sql2result[getSqlForRoleRulesOfRoleIDs([]int64{0})] = newMrsForRewriteRules(nil)
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)

@@ -45,45 +45,23 @@ func newFilterTestScanNode() *plan.Node {
 // Helper builders ---------------------------------------------------------
 
 func colExpr(name string, colPos int32, oid types.T) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(oid)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: testScanTag,
-			ColPos: colPos,
-			Name:   name,
-		}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(oid)}, testScanTag, colPos, name)
 }
 
 func i64Lit(v int64) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}})
 }
 
 func f32Lit(v float32) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float32)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: v}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_float32)}, &plan.Literal{Value: &plan.Literal_Fval{Fval: v}})
 }
 
 func sLit(v string) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: v}}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: v}})
 }
 
 func fnExpr(name string, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: name},
-			Args: args,
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: name}, args)
 }
 
 // Tests -------------------------------------------------------------------

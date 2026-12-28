@@ -36,11 +36,10 @@ func checkIntegerMembership[T constraints.Integer](t *testing.T, typ types.T, me
 	list.SetSorted(sorted)
 	for _, name := range []string{"in", "not_in"} {
 		t.Run(name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{typ.ToType(), typ.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{typ.ToType(), typ.ToType()})
 			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 			require.NoError(t, err)
-			fn, _, _, _ := ov.GetExecuteMethod()
+			fn := ov.testEval(t)
 			for _, mode := range []string{"flat", "all_null", "constant", "const_null"} {
 				constant := mode == "constant" || mode == "const_null"
 				t.Run(mode, func(t *testing.T) {
@@ -150,6 +149,43 @@ func TestIntegerMembershipFallbacks(t *testing.T) {
 }
 
 // Admission is a storage bound, independent of the number of probe batches.
+// Two expressions can bind the same overload with different constant lists.
+// Each keeps its own set, even after the other expression has been released.
+func TestIntegerMembershipExpressionLifetime(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	typ := types.T_int64.ToType()
+	bound := mustResolveFunction(t, proc.Ctx, "in", []types.Type{typ, typ})
+	ov, err := GetFunctionById(proc.Ctx, bound.GetEncodedOverloadID())
+	require.NoError(t, err)
+
+	run := func(t *testing.T, eval executeLogicOfOverload, start int64, want bool) {
+		t.Helper()
+		members := make([]int64, 16)
+		for i := range members {
+			members[i] = start + int64(i)
+		}
+		fc := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(typ, []int64{7}, nil),
+			NewFunctionTestInput(typ, members, nil),
+		}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want}, nil), eval)
+		fc.parameters[1].SetSorted(true)
+		ok, reason := fc.RunAndFree()
+		require.True(t, ok, reason)
+	}
+	before := proc.Mp().CurrNB()
+	t.Run("first", func(t *testing.T) {
+		first := ov.testEval(t)
+		run(t, first, 0, true)
+		secondOK := t.Run("second", func(t *testing.T) {
+			run(t, ov.testEval(t), 16, false)
+		})
+		if secondOK {
+			run(t, first, 0, true)
+		}
+	})
+	require.Equal(t, before, proc.Mp().CurrNB())
+}
+
 func TestIntegerMembershipBitmapAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -174,6 +210,7 @@ func TestIntegerMembershipBitmapAdmission(t *testing.T) {
 			require.NoError(t, vector.AppendFixed(list, tc.last, false, proc.Mp()))
 			list.SetSorted(true)
 			op := newOpOperatorIntegerIn[int64]()
+			defer func() { require.NoError(t, op.free()) }()
 			require.Equal(t, tc.want, op.initBitmap(list, proc.Mp()))
 			if tc.want {
 				require.True(t, op.bits.Contains(uint64(tc.last)-op.lower))
@@ -274,11 +311,10 @@ func TestIntegerMembershipShortenedProbeNulls(t *testing.T) {
 	probe.SetLength(rows)
 	for _, name := range []string{"in", "not_in"} {
 		t.Run(name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
 			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 			require.NoError(t, err)
-			fn, _, _, _ := ov.GetExecuteMethod()
+			fn := ov.testEval(t)
 			out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
 			defer out.Free()
 			require.NoError(t, out.PreExtendAndReset(rows))

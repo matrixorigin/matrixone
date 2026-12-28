@@ -44,7 +44,6 @@ func TestCTASConflictModifiersParseAndFormat(t *testing.T) {
 		require.True(t, create.IsAsSelect, tc.sql)
 		require.Equal(t, tc.modifier, create.CTASConflict, tc.sql)
 		formatted := tree.String(create, dialect.MYSQL)
-		_, err = ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		mustParseStatement(t, context.Background(), formatted)
 	}
 }

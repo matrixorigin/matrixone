@@ -157,12 +157,7 @@ func TestAccountedFillValueAndPrevLifecycle(t *testing.T) {
 		{
 			name:     "value",
 			fillType: plan.Node_VALUE,
-			fillVal: []*plan.Expr{{
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: 5},
-				}},
-				Typ: plan.Type{Id: int32(types.T_int64)},
-			}},
+			fillVal:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}})},
 			expected: []int64{5, 2},
 		},
 		{
@@ -212,12 +207,7 @@ func TestAccountedFillValueNoNullAvoidsOutputAllocation(t *testing.T) {
 	op := &Fill{
 		ColLen:   1,
 		FillType: plan.Node_VALUE,
-		FillVal: []*plan.Expr{{
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 5},
-			}},
-			Typ: plan.Type{Id: int32(types.T_int64)},
-		}},
+		FillVal:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}})},
 	}
 	state := installFillTestAllocation(t, op, proc, 64<<20)
 	source := partitionedBatch(proc.Mp(), []int64{1, 2}, nil, []int64{1, 1})

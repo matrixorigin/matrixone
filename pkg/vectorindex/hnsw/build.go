@@ -34,6 +34,7 @@ type HnswBuild[T types.ArrayElement] struct {
 	cfg      vectorindex.IndexConfig
 	tblcfg   vectorindex.IndexTableConfig
 	indexes  []*HnswModel[T]
+	minusOne *HnswModel[T]
 	nthread  int
 	add_chan chan AddItem[T]
 	wg       sync.WaitGroup
@@ -171,12 +172,16 @@ func (h *HnswBuild[T]) addFromChannel(sqlproc *sqlexec.SqlProcess) (stream_close
 // returns the first worker error (nil on success). It is idempotent; later calls
 // return the same recorded error.
 func (h *HnswBuild[T]) CloseAndWait() error {
-	if h.nthread > 1 {
-		h.once.Do(func() {
+	h.once.Do(func() {
+		if h.nthread > 1 {
 			close(h.add_chan)
 			h.wg.Wait()
-		})
-	}
+		}
+		// Keep the singleton out of capacity accounting and rollover.
+		if h.minusOne != nil {
+			h.indexes = append(h.indexes, h.minusOne)
+		}
+	})
 	return h.WorkerErr()
 }
 
@@ -202,6 +207,26 @@ func (h *HnswBuild[T]) Destroy() error {
 func (h *HnswBuild[T]) Add(key int64, vec []T) error {
 	if NeedsQuantizeBounds(h.cfg.Usearch.Quantization) && !h.bounds.Set {
 		return moerr.NewInternalErrorNoCtx("hnsw int8/uint8 build has no quantization range")
+	}
+	if key == -1 {
+		m, err := NewHnswModelForBuild[T](h.uid+minusOneSuffix, h.cfg, h.nthread, 1, 1, h.tmpDir)
+		if err != nil {
+			return err
+		}
+		m.Bounds = h.bounds
+		if err := m.Add(key, vec); err != nil {
+			m.Destroy()
+			return err
+		}
+		h.mutex.Lock()
+		if h.minusOne != nil {
+			h.mutex.Unlock()
+			m.Destroy()
+			return moerr.NewInternalErrorNoCtx("duplicate hnsw primary key -1")
+		}
+		h.minusOne = m
+		h.mutex.Unlock()
+		return nil
 	}
 	return h.add(key, vec)
 }

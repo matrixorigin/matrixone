@@ -16,13 +16,13 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -31,15 +31,13 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		setupCtx, cancelSetup := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancelSetup()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 
 		const schema = "view_check_option_canonicalization"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
-		execSQLRequire(t, setupCtx, db, "drop database if exists "+schema)
+		testutils.RequireExec(t, setupCtx, db, "drop database if exists "+schema)
 		cancelSetup()
 		for round := 0; round < 2; round++ {
 			t.Run(fmt.Sprintf("round_%d", round+1), func(t *testing.T) {
@@ -47,8 +45,8 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 				// teardown budget; the preceding round must not consume it.
 				ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 				defer cancel()
-				execSQLRequire(t, ctx, db, "create database "+schema)
-				execSQLRequire(t, ctx, db, "create view "+schema+".current_v as select 1 with cAsCaDeD check option")
+				testutils.RequireExec(t, ctx, db, "create database "+schema)
+				testutils.RequireExec(t, ctx, db, "create view "+schema+".current_v as select 1 with cAsCaDeD check option")
 				var current string
 				require.NoError(t, db.QueryRowContext(ctx,
 					"select mo_view_check_option(viewdef) from mo_catalog.mo_tables where reldatabase=? and relname='current_v' and account_id=0", schema).Scan(&current))
@@ -144,7 +142,7 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 						}
 						names := [3]string{fmt.Sprintf("name_const_source_%d", index)}
 						source := fmt.Sprintf("%s.name_const_source_%d", schema, index)
-						execSQLRequire(t, ctx, db, "create view "+source+" as "+tc.selectSQL)
+						testutils.RequireExec(t, ctx, db, "create view "+source+" as "+tc.selectSQL)
 						read := func(view string) [3]string {
 							t.Helper()
 							valueRows, err := db.QueryContext(ctx, "select *, charset(c), collation(c) from "+view)
@@ -187,7 +185,7 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 						for generation, definition := range []string{currentDefinition, legacyDefinition} {
 							names[generation+1] = fmt.Sprintf("name_const_replayed_%d_%d", index, generation)
 							replayed := schema + "." + names[generation+1]
-							execSQLRequire(t, ctx, db, "create view "+replayed+" as "+definition)
+							testutils.RequireExec(t, ctx, db, "create view "+replayed+" as "+definition)
 							require.Equal(t, want, read(replayed), definition)
 						}
 						metadataNames = append(metadataNames, names)
@@ -226,12 +224,12 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 					// round so same-CN teardown and name reuse remain covered.
 					const sourceName = "name_const_source_0"
 					const replayName = "name_const_replayed_0_1"
-					execSQLRequire(t, ctx, db, "create view "+schema+"."+sourceName+" as select 'ab' as c")
+					testutils.RequireExec(t, ctx, db, "create view "+schema+"."+sourceName+" as select 'ab' as c")
 					var definition string
 					require.NoError(t, db.QueryRowContext(ctx,
 						"select mo_view_definition(viewdef) from mo_catalog.mo_tables where account_id=0 and reldatabase=? and relname=?",
 						schema, sourceName).Scan(&definition))
-					execSQLRequire(t, ctx, db, "create view "+schema+"."+replayName+" as "+definition)
+					testutils.RequireExec(t, ctx, db, "create view "+schema+"."+replayName+" as "+definition)
 					columnTypes := make(map[string]string, 2)
 					for _, name := range []string{sourceName, replayName} {
 						var value, columnType string
@@ -245,7 +243,7 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 					}
 					require.Equal(t, columnTypes[sourceName], columnTypes[replayName])
 				}
-				execSQLRequire(t, ctx, db, "drop database "+schema)
+				testutils.RequireExec(t, ctx, db, "drop database "+schema)
 				var remaining int
 				require.NoError(t, db.QueryRowContext(ctx,
 					"select count(*) from mo_catalog.mo_tables where reldatabase=? and account_id=0", schema).Scan(&remaining))

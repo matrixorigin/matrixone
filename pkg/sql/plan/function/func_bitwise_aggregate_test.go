@@ -67,8 +67,7 @@ func TestBitwiseAggregateAcceptsBoundedBinaryExpressions(t *testing.T) {
 		{name: "inet6_aton", args: []types.Type{textInput}},
 	} {
 		t.Run(producer.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(ctx, producer.name, producer.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, ctx, producer.name, producer.args)
 			resultType := resolved.GetReturnType()
 			require.Equal(t, types.T_varbinary, resultType.Oid)
 			require.Equal(t, int32(16), resultType.Width)
@@ -84,8 +83,7 @@ func TestBitwiseAggregateAcceptsBoundedBinaryExpressions(t *testing.T) {
 	operand := types.NewWithCharset(types.T_varbinary, 16, 0, types.CharsetBinary)
 	for _, operatorName := range []string{"&", "|", "^"} {
 		t.Run("binary operator "+operatorName, func(t *testing.T) {
-			resolved, err := GetFunctionByName(ctx, operatorName, []types.Type{operand, operand})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, ctx, operatorName, []types.Type{operand, operand})
 			require.Equal(t, types.T_varbinary, resolved.GetReturnType().Oid)
 			require.Equal(t, int32(16), resolved.GetReturnType().Width)
 		})
@@ -317,12 +315,11 @@ func TestBitwiseAggregateCastRegistration(t *testing.T) {
 
 	value, err := types.ParseDecimal128("9223372036854775808", decimalType.Width, decimalType.Scale)
 	require.NoError(t, err)
-	testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+	checkFunction(t, proc, executeLogicOfOverload(eval),
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{math.MinInt64}, nil),
 		NewFunctionTestInput(decimalType, []types.Decimal128{value}, nil),
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{math.MinInt64}, nil), executeLogicOfOverload(eval))
-	success, info := testCase.RunAndFree()
-	require.True(t, success, info)
+	)
 }
 
 func TestBitwiseAggregateCastDispatchAndErrors(t *testing.T) {
@@ -628,8 +625,7 @@ func TestBitwiseAggregatePreservesBlobType(t *testing.T) {
 	for _, width := range []int32{0, 511} {
 		operand := types.NewWithCharset(types.T_blob, width, 0, types.CharsetBinary)
 		for _, name := range []string{"bit_and", "bit_or", "bit_xor"} {
-			resolved, err := GetFunctionByName(context.Background(), name, []types.Type{operand})
-			require.NoError(t, err, name)
+			resolved := mustResolveFunction(t, context.Background(), name, []types.Type{operand})
 			require.Equal(t, operand, resolved.GetReturnType())
 		}
 	}

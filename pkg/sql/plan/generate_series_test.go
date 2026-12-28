@@ -46,7 +46,7 @@ func TestGenerateSeriesDatetimeLiteralScale(t *testing.T) {
 }
 
 func TestPreparedGenerateSeriesParameterInfo(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	prepared, err := runOneStmt(newTestOptimizer(t), t,
 		"prepare series_info from 'select result from generate_series(?,?,?) g'")
 	require.NoError(t, err)
 	positions, parameterized := PreparedPlanGenerateSeriesParameterInfo(
@@ -54,9 +54,7 @@ func TestPreparedGenerateSeriesParameterInfo(t *testing.T) {
 	require.True(t, parameterized)
 	require.Equal(t, []int32{0, 1}, positions)
 
-	prepared, err = runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare series_step from 'select result from generate_series(''2020-01-01'',''2020-01-02'',?) g'")
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare series_step from 'select result from generate_series(''2020-01-01'',''2020-01-02'',?) g'")
 	positions, parameterized = PreparedPlanGenerateSeriesParameterInfo(
 		prepared.GetDcl().GetPrepare().Plan)
 	require.True(t, parameterized)
@@ -65,13 +63,7 @@ func TestPreparedGenerateSeriesParameterInfo(t *testing.T) {
 
 func TestGenerateSeriesDatetimeScale(t *testing.T) {
 	columnExpr := func(typ types.Type) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: makePlan2Type(&typ),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			}},
-		}
+		return GetColExpr(makePlan2Type(&typ), 0, 0)
 	}
 	str := MakePlan2StringConstExprWithType
 
@@ -115,13 +107,7 @@ func TestGenerateSeriesDatetimeScale(t *testing.T) {
 
 func TestBindGenerateSeriesArgs(t *testing.T) {
 	columnExpr := func(typ types.Type, colPos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: makePlan2Type(&typ),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: colPos,
-			}},
-		}
+		return GetColExpr(makePlan2Type(&typ), 0, colPos)
 	}
 
 	t.Run("numeric behavior is unchanged", func(t *testing.T) {
@@ -208,9 +194,7 @@ func TestBindGenerateSeriesArgs(t *testing.T) {
 }
 
 func TestPreparedGenerateSeriesEndpointDomain(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare gs from 'select min(result), max(result) from generate_series(?,?,?) g'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare gs from 'select min(result), max(result) from generate_series(?,?,?) g'")
 	original := prepared.GetDcl().GetPrepare().Plan
 	findScan := func(p *planpb.Plan) *planpb.Node {
 		for _, node := range p.GetQuery().Nodes {
@@ -299,9 +283,7 @@ func TestPreparedGenerateSeriesEndpointDomain(t *testing.T) {
 }
 
 func TestPreparedGenerateSeriesMixedTemporalEndpoint(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare gs_mixed from 'select result from generate_series(?,''2020-01-03 00:00:00'',''1 day'') g'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare gs_mixed from 'select result from generate_series(?,''2020-01-03 00:00:00'',''1 day'') g'")
 	original := prepared.GetDcl().GetPrepare().Plan
 	bound, changed, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), original,
 		[]any{ParamValue{Value: "2020-01-01 00:00:00", SourceType: types.T_text.ToType(), HasSourceType: true}})
@@ -322,9 +304,7 @@ func TestPreparedGenerateSeriesMixedTemporalEndpoint(t *testing.T) {
 
 func TestBuildGenerateSeriesOwnsStableResultSchema(t *testing.T) {
 	build := func() *planpb.Node {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-			"select * from generate_series('2020-02-29 23:59:59.124356', '2020-02-29 23:59:59.124360', '1 microsecond') g")
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "select * from generate_series('2020-02-29 23:59:59.124356', '2020-02-29 23:59:59.124360', '1 microsecond') g")
 		resultColumns := GetResultColumnsFromPlan(logicPlan)
 		require.Len(t, resultColumns, 1)
 		require.Equal(t, types.T_varchar, types.T(resultColumns[0].Typ.Id))
@@ -454,8 +434,7 @@ func TestTableFunctionInputDependency(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 
 			query := resolveQueryPlan(logicPlan).GetQuery()
 			functionScan := findFunctionScan(query, test.functionName)
@@ -471,7 +450,7 @@ func TestTableFunctionInputDependency(t *testing.T) {
 
 func TestFullTextIndexTokenizeRequiresInputRelation(t *testing.T) {
 	_, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		"select * from fulltext_index_tokenize('', 1, 'body') f",
 	)
@@ -511,7 +490,7 @@ func TestGenerateSeriesArgumentCount(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			if test.wantErr == "" {
 				require.NoError(t, err)
 			} else {

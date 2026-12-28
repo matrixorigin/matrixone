@@ -27,12 +27,11 @@ import (
 
 func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 	t.Run("preserved side", func(t *testing.T) {
-		logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		logicalPlan := mustPlanSQL(t, `
 			select n.n_nationkey, o.o_orderkey
 			from nation n
 			left join orders o on n.n_nationkey = o.o_custkey
 			join region r on n.n_regionkey = r.r_regionkey`)
-		require.NoError(t, err)
 
 		query := logicalPlan.GetQuery()
 		require.True(t, reachableJoinHasChildTableSets(
@@ -44,12 +43,11 @@ func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 	})
 
 	t.Run("nullable side", func(t *testing.T) {
-		logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		logicalPlan := mustPlanSQL(t, `
 			select n.n_nationkey, c.c_custkey, o.o_orderkey
 			from nation n
 			left join customer c on n.n_nationkey = c.c_nationkey
 			join orders o on c.c_custkey = o.o_custkey`)
-		require.NoError(t, err)
 
 		query := logicalPlan.GetQuery()
 		require.False(t, reachablePlanHasJoinType(query, planpb.Node_LEFT), query.String())
@@ -65,12 +63,11 @@ func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 
 		setPlanTestGlobalVariable(t, "", "optimizer_hints", "outerAntiPlanning=1")
 
-		preservedPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		preservedPlan := mustPlanSQL(t, `
 			select n.n_nationkey, o.o_orderkey
 			from nation n
 			left join orders o on n.n_nationkey = o.o_custkey
 			join region r on n.n_regionkey = r.r_regionkey`)
-		require.NoError(t, err)
 		require.True(t, reachableJoinHasChildTableSets(
 			preservedPlan.GetQuery(),
 			planpb.Node_INNER,
@@ -78,12 +75,11 @@ func TestOuterJoinAssociativityIsReachableFromSQL(t *testing.T) {
 			[]string{"region"},
 		), preservedPlan.GetQuery().String())
 
-		nullablePlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		nullablePlan := mustPlanSQL(t, `
 			select n.n_nationkey, c.c_custkey, o.o_orderkey
 			from nation n
 			left join customer c on n.n_nationkey = c.c_nationkey
 			join orders o on c.c_custkey = o.o_custkey`)
-		require.NoError(t, err)
 		require.True(t, reachablePlanHasJoinType(nullablePlan.GetQuery(), planpb.Node_LEFT),
 			nullablePlan.GetQuery().String())
 		require.True(t, reachableJoinHasChildTableSets(
@@ -186,10 +182,10 @@ func TestOuterJoinPreservedSideAssociativity(t *testing.T) {
 
 	t.Run("keeps local limit boundary", func(t *testing.T) {
 		builder := newOuterJoinAssociativityBuilder(t, true, false)
-		builder.qry.Nodes[3].Limit = &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_uint64)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}}},
-		}
+		builder.qry.Nodes[3].Limit = planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_uint64)},
+			&planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}},
+		)
 
 		root, changed := builder.applyOuterJoinPreservedSideRule(4)
 
@@ -278,10 +274,10 @@ func TestOuterJoinNullableSideAssociativity(t *testing.T) {
 	t.Run("keeps local limit boundary", func(t *testing.T) {
 		builder := newOuterJoinAssociativityBuilder(t, false, false)
 		builder.qry.Nodes[4].OnList = []*planpb.Expr{associativityEqExpr(2, 3)}
-		builder.qry.Nodes[3].Limit = &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_uint64)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}}},
-		}
+		builder.qry.Nodes[3].Limit = planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_uint64)},
+			&planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}},
+		)
 
 		root, changed := builder.applyOuterJoinNullableSideRule(4)
 
@@ -385,7 +381,7 @@ func newOuterJoinAssociativityBuilder(t testing.TB, uniqueInner, commuteUpper bo
 
 	return &QueryBuilder{
 		qry:     &planpb.Query{Nodes: nodes},
-		compCtx: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		compCtx: newTestCompiler(t, true),
 	}
 }
 
@@ -415,11 +411,10 @@ func associativityUnsafeCastEqExpr(
 		makePlan2Type(&targetType),
 	)
 	require.NoError(t, err)
-	equality, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{
+	equality := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{
 		castExpr,
 		GetColExpr(planpb.Type{Id: int32(types.T_int64)}, rightTag, 0),
 	})
-	require.NoError(t, err)
 	return equality
 }
 
@@ -520,10 +515,8 @@ func addStatementDiagnosticToJoin(t *testing.T, builder *QueryBuilder, id int32)
 	t.Helper()
 	condition := builder.qry.Nodes[id].OnList[0]
 	parameter := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{}}}
-	period, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "period_diff", []*planpb.Expr{parameter, MakePlan2Int64ConstExprWithType(202401)})
-	require.NoError(t, err)
-	right, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "+", []*planpb.Expr{condition.GetF().Args[1], period})
-	require.NoError(t, err)
+	period := mustBindFunction(t, builder.GetContext(), "period_diff", []*planpb.Expr{parameter, MakePlan2Int64ConstExprWithType(202401)})
+	right := mustBindFunction(t, builder.GetContext(), "+", []*planpb.Expr{condition.GetF().Args[1], period})
 	condition.GetF().Args[1] = right
 	require.True(t, builder.joinOwnsConstantDiagnostic(builder.qry.Nodes[id]))
 }

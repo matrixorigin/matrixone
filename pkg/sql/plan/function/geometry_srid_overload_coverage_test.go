@@ -27,7 +27,7 @@ import (
 
 // The SRID-aware overloads are selected through the function registry.  The
 // ordinary function test harness receives an evaluator directly and therefore
-// cannot prove that each registry entry's retType/newOp closures are wired to
+// cannot prove that each registry entry's result types and evaluators are wired to
 // the same implementation.  Keep this small test on the public resolver path.
 func TestGeometrySRIDOverloadRegistry(t *testing.T) {
 	proc := testutil.NewProcess(t)
@@ -39,8 +39,7 @@ func TestGeometrySRIDOverloadRegistry(t *testing.T) {
 
 	for _, inputType := range []types.T{types.T_varchar, types.T_blob, types.T_varbinary} {
 		t.Run("st_geomfromwkb/"+inputType.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "st_geomfromwkb", []types.Type{inputType.ToType(), types.T_int64.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "st_geomfromwkb", []types.Type{inputType.ToType(), types.T_int64.ToType()})
 			require.Equal(t, types.T_geometry, resolved.GetReturnType().Oid)
 
 			source := testutil.MakeVarlenaVector([][]byte{wkb}, nil, inputType.ToType(), mp)

@@ -108,8 +108,7 @@ func TestPhysicalIndexAndBuiltinFunctionRegistration(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fn, err := GetFunctionByName(context.Background(), tc.name, tc.args)
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, context.Background(), tc.name, tc.args)
 			id, _ := DecodeOverloadID(fn.GetEncodedOverloadID())
 			require.Equal(t, tc.id, id)
 			require.Equal(t, tc.result, fn.GetReturnType().Oid)
@@ -133,14 +132,12 @@ func TestJSONFunctionAliases(t *testing.T) {
 		{"json_group_object", "json_objectagg", []types.Type{types.T_varchar.ToType(), integer}},
 	} {
 		t.Run(tc.alias, func(t *testing.T) {
-			want, err := GetFunctionByName(t.Context(), tc.canonical, tc.args)
-			require.NoError(t, err)
-			got, err := GetFunctionByName(t.Context(), tc.alias, tc.args)
-			require.NoError(t, err)
+			want := mustResolveFunction(t, t.Context(), tc.canonical, tc.args)
+			got := mustResolveFunction(t, t.Context(), tc.alias, tc.args)
 			require.Equal(t, want.GetEncodedOverloadID(), got.GetEncodedOverloadID())
 			require.Equal(t, want.GetReturnType(), got.GetReturnType())
 			require.Equal(t, GetFunctionIsAggregateByName(tc.canonical), GetFunctionIsAggregateByName(tc.alias))
-			_, err = GetFunctionByName(t.Context(), tc.alias, nil)
+			_, err := GetFunctionByName(t.Context(), tc.alias, nil)
 			require.Error(t, err)
 		})
 	}
@@ -148,12 +145,9 @@ func TestJSONFunctionAliases(t *testing.T) {
 
 func TestMinMaxAcceptJSON(t *testing.T) {
 	for _, name := range []string{"min", "max"} {
-		fn, err := GetFunctionByName(
-			context.Background(),
+		fn := mustResolveFunction(t, context.Background(),
 			name,
-			[]types.Type{types.T_json.ToType()},
-		)
-		require.NoError(t, err, name)
+			[]types.Type{types.T_json.ToType()})
 		require.Equal(t, types.T_json, fn.GetReturnType().Oid, name)
 	}
 }
@@ -172,9 +166,8 @@ func TestMaxByJSONTypeBoundary(t *testing.T) {
 				require.EqualError(t, err, "invalid argument aggregate function "+name+", bad value "+badTypes)
 			}
 			for _, valueType := range []types.T{types.T_varchar, types.T_json} {
-				fn, err := GetFunctionByName(context.Background(), name,
+				fn := mustResolveFunction(t, context.Background(), name,
 					[]types.Type{valueType.ToType(), types.T_int64.ToType(), types.T_int64.ToType()})
-				require.NoError(t, err)
 				require.Equal(t, valueType, fn.GetReturnType().Oid, "return values do not participate in key comparison")
 			}
 		})
@@ -226,12 +219,9 @@ func TestInOverloadWireIDsRemainAppendOnly(t *testing.T) {
 		require.Equal(t, int32(want), got, oid.String())
 	}
 
-	enumResult, err := GetFunctionByName(
-		context.Background(),
+	enumResult := mustResolveFunction(t, context.Background(),
 		InFunctionName,
-		[]types.Type{types.T_enum.ToType(), types.T_enum.ToType()},
-	)
-	require.NoError(t, err)
+		[]types.Type{types.T_enum.ToType(), types.T_enum.ToType()})
 	_, enumIndex := DecodeOverloadID(enumResult.GetEncodedOverloadID())
 	require.Equal(t, int32(len(existing)), enumIndex)
 
@@ -1034,8 +1024,7 @@ func TestReleased42FunctionOverloads(t *testing.T) {
 		for i, arg := range tc.args {
 			args[i] = arg.ToType()
 		}
-		bound, err := GetFunctionByName(t.Context(), tc.name, args)
-		require.NoError(t, err, tc.name)
+		bound := mustResolveFunction(t, t.Context(), tc.name, args)
 		id := EncodeOverloadID(tc.function, tc.overload)
 		require.Equal(t, id, bound.GetEncodedOverloadID(), "%s(%v)", tc.name, tc.args)
 		registered, err := GetFunctionById(t.Context(), id)
@@ -1066,8 +1055,7 @@ func TestEWMAndTemporalFunctionRegistryCoexist(t *testing.T) {
 	}
 	seen := make(map[int32]string)
 	for _, tc := range tests {
-		result, err := GetFunctionByName(context.Background(), tc.name, tc.args)
-		require.NoError(t, err, tc.name)
+		result := mustResolveFunction(t, context.Background(), tc.name, tc.args)
 		encoded := result.GetEncodedOverloadID()
 		id, _ := DecodeOverloadID(encoded)
 		require.Equal(t, tc.id, id, tc.name)

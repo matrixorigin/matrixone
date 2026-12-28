@@ -27,7 +27,7 @@ import (
 // SHOW CREATE TABLE must print a string default so that replaying the
 // output stores the same default (#31066).
 func TestShowCreateTableStringDefaultRoundTrip(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const sourceSQL = "create table t_default_quote (" +
 		"a varchar(10) default 'it''s', " +
 		"b varchar(10) default 'x`y', " +
@@ -111,8 +111,7 @@ func TestAlterCopyDefaultUsesInternalParserMode(t *testing.T) {
 				require.NoError(t, err)
 				alter := built.GetDdl().GetAlterTable()
 				// Match the ordinary-mode parser used by the internal SQL executor.
-				replay, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
-				require.NoError(t, err, alter.CreateTmpTableSql)
+				replay := mustParseStmt(t, t.Context(), alter.CreateTmpTableSql)
 				rebuilt, err := BuildPlan(&mock.ctxt, replay, false, nil)
 				replay.Free()
 				require.NoError(t, err)

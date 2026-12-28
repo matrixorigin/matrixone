@@ -249,8 +249,7 @@ func TestJSONComparisonCoercion(t *testing.T) {
 				{types.T_json.ToType(), types.T_bool.ToType()},
 				{types.T_bool.ToType(), types.T_json.ToType()},
 			} {
-				resolved, err := GetFunctionByName(proc.Ctx, operator, inputTypes)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, operator, inputTypes)
 				_, needsCast := resolved.ShouldDoImplicitTypeCast()
 				require.False(t, needsCast, "%s %v", operator, inputTypes)
 			}
@@ -576,9 +575,7 @@ func TestCharEqualityIgnoresRepresentationPadding(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			expect := NewFunctionTestResult(types.T_bool.ToType(), false, test.want, nil)
-			testCase := NewFunctionTestCase(proc, inputs, expect, test.fn)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, test.fn, expect, inputs...)
 		})
 	}
 }
@@ -615,9 +612,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 				NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{secondFoldTimestamp, secondFoldTimestamp}, nil),
 			}
 			expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{test.want, false}, []bool{false, true})
-			testCase := NewFunctionTestCase(proc, inputs, expect, test.fn)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, test.fn, expect, inputs...)
 		})
 	}
 
@@ -628,9 +623,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 		}
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
 			[]bool{secondFoldTimestamp > datetimeAsTimestamp}, []bool{false})
-		testCase := NewFunctionTestCase(proc, inputs, expect, greatThanFn)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, greatThanFn, expect, inputs...)
 	})
 
 	t.Run("timestamp scale remains the comparison precision", func(t *testing.T) {
@@ -642,9 +635,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{millisecondTimestamp}, nil),
 		}
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil)
-		testCase := NewFunctionTestCase(proc, inputs, expect, equalFn)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, equalFn, expect, inputs...)
 	})
 }
 
@@ -871,9 +862,7 @@ func TestJsonOrderingOperatorsUseExactComparison(t *testing.T) {
 				NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, test.right)}, []bool{false}),
 			}
 			expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{test.want}, []bool{false})
-			testCase := NewFunctionTestCase(proc, inputs, expect, test.fn)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, test.fn, expect, inputs...)
 		})
 	}
 
@@ -883,9 +872,7 @@ func TestJsonOrderingOperatorsUseExactComparison(t *testing.T) {
 			NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, "1")}, []bool{false}),
 		}
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true})
-		testCase := NewFunctionTestCase(proc, inputs, expect, lessThanFn)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, lessThanFn, expect, inputs...)
 	})
 }
 
@@ -906,9 +893,7 @@ func TestJSONBinaryEqualityUsesSubtypeAndRawPayload(t *testing.T) {
 			NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, right)}, []bool{false}),
 		}
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want}, []bool{false})
-		testCase := NewFunctionTestCase(proc, inputs, expect, fn)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn, expect, inputs...)
 	}
 
 	legacyBlob := newTypedByteJson(bytejson.TpCodeBlob, "AA==")
@@ -958,9 +943,7 @@ func TestVecF32EqualityDoesNotDependOnVarlenaStorage(t *testing.T) {
 			} {
 				t.Run(fn.name, func(t *testing.T) {
 					expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{fn.want}, []bool{false})
-					testCase := NewFunctionTestCase(proc, inputs, expect, fn.eval)
-					ok, info := testCase.RunAndFree()
-					require.True(t, ok, info)
+					checkFunction(t, proc, fn.eval, expect, inputs...)
 				})
 			}
 		})
@@ -1002,9 +985,7 @@ func TestVecF64EqualityDoesNotDependOnVarlenaStorage(t *testing.T) {
 			} {
 				t.Run(fn.name, func(t *testing.T) {
 					expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{fn.want}, []bool{false})
-					testCase := NewFunctionTestCase(proc, inputs, expect, fn.eval)
-					ok, info := testCase.RunAndFree()
-					require.True(t, ok, info)
+					checkFunction(t, proc, fn.eval, expect, inputs...)
 				})
 			}
 		})
@@ -1030,9 +1011,7 @@ func TestNarrowFloatArrayEqualityUsesElementSemantics(t *testing.T) {
 		} {
 			t.Run(fn.name, func(t *testing.T) {
 				expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{fn.want}, []bool{false})
-				testCase := NewFunctionTestCase(proc, inputs, expect, fn.eval)
-				ok, info := testCase.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, fn.eval, expect, inputs...)
 			})
 		}
 	}
@@ -1069,69 +1048,43 @@ func TestOperatorOpBitAndUint64Fn(t *testing.T) {
 	// 1 & 2 = 0
 	// max uint64 & 2 = 2
 	// null & 2 = null
-	tc := tcTemp{
-		info: "& test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, 2}, []bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{0, 2, 0}, []bool{false, false, true}),
-	}
+	tc := namedCase("& test",
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 2, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2, 2, 2}, nil),
+	)
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitAndUint64Fn)
-	s, info := fcTC.RunAndFree()
-	require.True(t, s, info, tc.info)
+	checkNamedFunction(t, proc, operatorOpBitAndUint64Fn, tc.info, tc.expect, tc.inputs...)
 }
 
 func TestOperatorOpBitOrUint64Fn(t *testing.T) {
 	// 1 | 2 = 3
 	// max uint64 | 2 = max uint64
 	// null | 2 = null
-	tc := tcTemp{
-		info: "| test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, 2}, []bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{3, math.MaxUint64, 0}, []bool{false, false, true}),
-	}
+	tc := namedCase("| test",
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3, math.MaxUint64, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2, 2, 2}, nil),
+	)
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitOrUint64Fn)
-	s, info := fcTC.RunAndFree()
-	require.True(t, s, info, tc.info)
+	checkNamedFunction(t, proc, operatorOpBitOrUint64Fn, tc.info, tc.expect, tc.inputs...)
 }
 
 func TestOperatorOpBitXorUint64Fn(t *testing.T) {
 	// 1 ^ 2 = 3
 	// max uint64 ^ 2 = max uint64 - 2
 	// null ^ 2 = null
-	tc := tcTemp{
-		info: "^ test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, 2}, []bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
+	tc := namedCase("^ test",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
 			[]uint64{3, math.MaxUint64 - 2, 0}, []bool{false, false, true}),
-	}
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2, 2, 2}, nil),
+	)
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitXorUint64Fn)
-	s, info := fcTC.RunAndFree()
-	require.True(t, s, info, tc.info)
+	checkNamedFunction(t, proc, operatorOpBitXorUint64Fn, tc.info, tc.expect, tc.inputs...)
 }
 
 func TestOperatorOpBitRightShiftUint64Fn(t *testing.T) {
@@ -1139,23 +1092,17 @@ func TestOperatorOpBitRightShiftUint64Fn(t *testing.T) {
 	// (max uint64 - 4) >> 2 = 4611686018427387902
 	// 2 >> max uint64 = 0
 	// null >> 2 = null
-	tc := tcTemp{
-		info: ">> test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1024, math.MaxUint64 - 4, 2, 0}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, math.MaxUint64, 2}, []bool{false, false, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
+	tc := namedCase(">> test",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
 			[]uint64{256, (math.MaxUint64 - 4) >> 2, 0, 0}, []bool{false, false, false, true}),
-	}
+		NewFunctionTestInput(types.T_uint64.ToType(),
+			[]uint64{1024, math.MaxUint64 - 4, 2, 0}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(),
+			[]uint64{2, 2, math.MaxUint64, 2}, []bool{false, false, false, true}),
+	)
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitShiftRightUint64Fn)
-	s, info := fcTC.RunAndFree()
-	require.True(t, s, info, tc.info)
+	checkNamedFunction(t, proc, operatorOpBitShiftRightUint64Fn, tc.info, tc.expect, tc.inputs...)
 }
 
 func TestOperatorOpBitLeftShiftUint64Fn(t *testing.T) {
@@ -1163,23 +1110,17 @@ func TestOperatorOpBitLeftShiftUint64Fn(t *testing.T) {
 	// max uint64 << 2 = max uint64 - 3
 	// 2 << max uint64 = 0
 	// null << 2 = null
-	tc := tcTemp{
-		info: ">> test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 2, 0}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, math.MaxUint64, 2}, []bool{false, false, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
+	tc := namedCase(">> test",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
 			[]uint64{4, math.MaxUint64 - 3, 0, 0}, []bool{false, false, false, true}),
-	}
+		NewFunctionTestInput(types.T_uint64.ToType(),
+			[]uint64{1, math.MaxUint64, 2, 0}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(),
+			[]uint64{2, 2, math.MaxUint64, 2}, []bool{false, false, false, true}),
+	)
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitShiftLeftUint64Fn)
-	s, info := fcTC.RunAndFree()
-	require.True(t, s, info, tc.info)
+	checkNamedFunction(t, proc, operatorOpBitShiftLeftUint64Fn, tc.info, tc.expect, tc.inputs...)
 }
 
 func TestNullSafeEqualFn(t *testing.T) {
@@ -1188,17 +1129,11 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// 1 <=> null = false
 	// null <=> 1 = false
 	// null <=> null = true
-	tcInt64 := tcTemp{
-		info: "<=> int64 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(),
-				[]int64{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_int64.ToType(),
-				[]int64{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcInt64 := namedCase("<=> int64 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 
 	proc := testutil.NewProcess(t)
 	fcTCInt64 := NewFunctionTestCase(proc,
@@ -1207,51 +1142,33 @@ func TestNullSafeEqualFn(t *testing.T) {
 	require.True(t, s, info, tcInt64.info)
 
 	// Float64 Test
-	tcFloat := tcTemp{
-		info: "<=> float64 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{1.1, 1.1, 1.1, 0.0}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_float64.ToType(),
-				[]float64{1.1, 0.0, 0.0, 0.0}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcFloat := namedCase("<=> float64 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.1, 1.1, 1.1, 0.0}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{1.1, 0.0, 0.0, 0.0}, []bool{false, false, true, true}),
+	)
 	fcTCFloat := NewFunctionTestCase(proc,
 		tcFloat.inputs, tcFloat.expect, nullSafeEqualFn)
 	s, info = fcTCFloat.RunAndFree()
 	require.True(t, s, info, tcFloat.info)
 
 	// Varchar Test
-	tcStr := tcTemp{
-		info: "<=> varchar test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"a", "a", "a", ""}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"a", "b", "", ""}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcStr := namedCase("<=> varchar test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a", "a", ""}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "", ""}, []bool{false, false, true, true}),
+	)
 	fcTCStr := NewFunctionTestCase(proc,
 		tcStr.inputs, tcStr.expect, nullSafeEqualFn)
 	s, info = fcTCStr.RunAndFree()
 	require.True(t, s, info, tcStr.info)
 
 	// Bool Test
-	tcBool := tcTemp{
-		info: "<=> bool test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_bool.ToType(),
-				[]bool{true, true, true, false}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_bool.ToType(),
-				[]bool{true, false, false, false}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcBool := namedCase("<=> bool test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, true, true, false}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false, false}, []bool{false, false, true, true}),
+	)
 	fcTCBool := NewFunctionTestCase(proc,
 		tcBool.inputs, tcBool.expect, nullSafeEqualFn)
 	s, info = fcTCBool.RunAndFree()
@@ -1260,15 +1177,11 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Date Test
 	d1, _ := types.ParseDateCast("2022-01-01")
 	d2, _ := types.ParseDateCast("2022-01-02")
-	tcDate := tcTemp{
-		info: "<=> date test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_date.ToType(), []types.Date{d1, d1, d1, d2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_date.ToType(), []types.Date{d1, d2, d2, d2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcDate := namedCase("<=> date test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{d1, d1, d1, d2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_date.ToType(), []types.Date{d1, d2, d2, d2}, []bool{false, false, true, true}),
+	)
 	fcTCDate := NewFunctionTestCase(proc,
 		tcDate.inputs, tcDate.expect, nullSafeEqualFn)
 	s, info = fcTCDate.RunAndFree()
@@ -1277,15 +1190,11 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Time Test
 	t1, _ := types.ParseTime("12:00:00", 0)
 	t2, _ := types.ParseTime("13:00:00", 0)
-	tcTime := tcTemp{
-		info: "<=> time test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_time.ToType(), []types.Time{t1, t1, t1, t2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_time.ToType(), []types.Time{t1, t2, t2, t2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcTime := namedCase("<=> time test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_time.ToType(), []types.Time{t1, t1, t1, t2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_time.ToType(), []types.Time{t1, t2, t2, t2}, []bool{false, false, true, true}),
+	)
 	fcTCTime := NewFunctionTestCase(proc,
 		tcTime.inputs, tcTime.expect, nullSafeEqualFn)
 	s, info = fcTCTime.RunAndFree()
@@ -1294,15 +1203,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Timestamp Test
 	ts1, _ := types.ParseTimestamp(time.UTC, "2022-01-01 12:00:00", 6)
 	ts2, _ := types.ParseTimestamp(time.UTC, "2022-01-01 13:00:00", 6)
-	tcTimestamp := tcTemp{
-		info: "<=> timestamp test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{ts1, ts1, ts1, ts2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{ts1, ts2, ts2, ts2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcTimestamp := namedCase("<=> timestamp test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_timestamp.ToType(),
+			[]types.Timestamp{ts1, ts1, ts1, ts2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_timestamp.ToType(),
+			[]types.Timestamp{ts1, ts2, ts2, ts2}, []bool{false, false, true, true}),
+	)
 	fcTCTimestamp := NewFunctionTestCase(proc,
 		tcTimestamp.inputs, tcTimestamp.expect, nullSafeEqualFn)
 	s, info = fcTCTimestamp.RunAndFree()
@@ -1311,15 +1218,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Decimal64 Test
 	dec64_1, _ := types.ParseDecimal64("1.1", 10, 2)
 	dec64_2, _ := types.ParseDecimal64("2.2", 10, 2)
-	tcDecimal64 := tcTemp{
-		info: "<=> decimal64 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_decimal64.ToType(), []types.Decimal64{dec64_1, dec64_1, dec64_1, dec64_2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_decimal64.ToType(), []types.Decimal64{dec64_1, dec64_2, dec64_2, dec64_2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcDecimal64 := namedCase("<=> decimal64 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_decimal64.ToType(),
+			[]types.Decimal64{dec64_1, dec64_1, dec64_1, dec64_2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_decimal64.ToType(),
+			[]types.Decimal64{dec64_1, dec64_2, dec64_2, dec64_2}, []bool{false, false, true, true}),
+	)
 	fcTCDecimal64 := NewFunctionTestCase(proc,
 		tcDecimal64.inputs, tcDecimal64.expect, nullSafeEqualFn)
 	s, info = fcTCDecimal64.RunAndFree()
@@ -1328,15 +1233,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Decimal128 Test
 	dec128_1, _ := types.ParseDecimal128("1.1", 30, 2)
 	dec128_2, _ := types.ParseDecimal128("2.2", 30, 2)
-	tcDecimal128 := tcTemp{
-		info: "<=> decimal128 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{dec128_1, dec128_1, dec128_1, dec128_2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{dec128_1, dec128_2, dec128_2, dec128_2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcDecimal128 := namedCase("<=> decimal128 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_decimal128.ToType(),
+			[]types.Decimal128{dec128_1, dec128_1, dec128_1, dec128_2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_decimal128.ToType(),
+			[]types.Decimal128{dec128_1, dec128_2, dec128_2, dec128_2}, []bool{false, false, true, true}),
+	)
 	fcTCDecimal128 := NewFunctionTestCase(proc,
 		tcDecimal128.inputs, tcDecimal128.expect, nullSafeEqualFn)
 	s, info = fcTCDecimal128.RunAndFree()
@@ -1345,142 +1248,104 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// UUID Test
 	uuid1, _ := types.ParseUuid("00000000-0000-0000-0000-000000000001")
 	uuid2, _ := types.ParseUuid("00000000-0000-0000-0000-000000000002")
-	tcUuid := tcTemp{
-		info: "<=> uuid test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uuid.ToType(), []types.Uuid{uuid1, uuid1, uuid1, uuid2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_uuid.ToType(), []types.Uuid{uuid1, uuid2, uuid2, uuid2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcUuid := namedCase("<=> uuid test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_uuid.ToType(),
+			[]types.Uuid{uuid1, uuid1, uuid1, uuid2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_uuid.ToType(),
+			[]types.Uuid{uuid1, uuid2, uuid2, uuid2}, []bool{false, false, true, true}),
+	)
 	fcTCUuid := NewFunctionTestCase(proc,
 		tcUuid.inputs, tcUuid.expect, nullSafeEqualFn)
 	s, info = fcTCUuid.RunAndFree()
 	require.True(t, s, info, tcUuid.info)
 
 	// Int8 Test
-	tcInt8 := tcTemp{
-		info: "<=> int8 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_int8.ToType(), []int8{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_int8.ToType(), []int8{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcInt8 := namedCase("<=> int8 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_int8.ToType(), []int8{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_int8.ToType(), []int8{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCInt8 := NewFunctionTestCase(proc, tcInt8.inputs, tcInt8.expect, nullSafeEqualFn)
 	s, info = fcTCInt8.RunAndFree()
 	require.True(t, s, info, tcInt8.info)
 
 	// Int16 Test
-	tcInt16 := tcTemp{
-		info: "<=> int16 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_int16.ToType(), []int16{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_int16.ToType(), []int16{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcInt16 := namedCase("<=> int16 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_int16.ToType(), []int16{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_int16.ToType(), []int16{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCInt16 := NewFunctionTestCase(proc, tcInt16.inputs, tcInt16.expect, nullSafeEqualFn)
 	s, info = fcTCInt16.RunAndFree()
 	require.True(t, s, info, tcInt16.info)
 
 	// Int32 Test
-	tcInt32 := tcTemp{
-		info: "<=> int32 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcInt32 := namedCase("<=> int32 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCInt32 := NewFunctionTestCase(proc, tcInt32.inputs, tcInt32.expect, nullSafeEqualFn)
 	s, info = fcTCInt32.RunAndFree()
 	require.True(t, s, info, tcInt32.info)
 
 	// Uint8 Test
-	tcUint8 := tcTemp{
-		info: "<=> uint8 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcUint8 := namedCase("<=> uint8 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_uint8.ToType(), []uint8{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_uint8.ToType(), []uint8{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCUint8 := NewFunctionTestCase(proc, tcUint8.inputs, tcUint8.expect, nullSafeEqualFn)
 	s, info = fcTCUint8.RunAndFree()
 	require.True(t, s, info, tcUint8.info)
 
 	// Uint16 Test
-	tcUint16 := tcTemp{
-		info: "<=> uint16 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint16.ToType(), []uint16{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_uint16.ToType(), []uint16{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcUint16 := namedCase("<=> uint16 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_uint16.ToType(), []uint16{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_uint16.ToType(), []uint16{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCUint16 := NewFunctionTestCase(proc, tcUint16.inputs, tcUint16.expect, nullSafeEqualFn)
 	s, info = fcTCUint16.RunAndFree()
 	require.True(t, s, info, tcUint16.info)
 
 	// Uint32 Test
-	tcUint32 := tcTemp{
-		info: "<=> uint32 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint32.ToType(), []uint32{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_uint32.ToType(), []uint32{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcUint32 := namedCase("<=> uint32 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_uint32.ToType(), []uint32{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_uint32.ToType(), []uint32{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCUint32 := NewFunctionTestCase(proc, tcUint32.inputs, tcUint32.expect, nullSafeEqualFn)
 	s, info = fcTCUint32.RunAndFree()
 	require.True(t, s, info, tcUint32.info)
 
 	// Uint64 Test
-	tcUint64 := tcTemp{
-		info: "<=> uint64 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcUint64 := namedCase("<=> uint64 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCUint64 := NewFunctionTestCase(proc, tcUint64.inputs, tcUint64.expect, nullSafeEqualFn)
 	s, info = fcTCUint64.RunAndFree()
 	require.True(t, s, info, tcUint64.info)
 
 	// Float32 Test
-	tcFloat32 := tcTemp{
-		info: "<=> float32 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_float32.ToType(), []float32{1.1, 1.1, 1.1, 0.0}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_float32.ToType(), []float32{1.1, 0.0, 0.0, 0.0}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcFloat32 := namedCase("<=> float32 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_float32.ToType(), []float32{1.1, 1.1, 1.1, 0.0}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_float32.ToType(), []float32{1.1, 0.0, 0.0, 0.0}, []bool{false, false, true, true}),
+	)
 	fcTCFloat32 := NewFunctionTestCase(proc, tcFloat32.inputs, tcFloat32.expect, nullSafeEqualFn)
 	s, info = fcTCFloat32.RunAndFree()
 	require.True(t, s, info, tcFloat32.info)
 
 	// Enum Test
-	tcEnum := tcTemp{
-		info: "<=> enum test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcEnum := namedCase("<=> enum test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCEnum := NewFunctionTestCase(proc, tcEnum.inputs, tcEnum.expect, nullSafeEqualFn)
 	s, info = fcTCEnum.RunAndFree()
 	require.True(t, s, info, tcEnum.info)
@@ -1488,15 +1353,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Datetime Test
 	dt1, _ := types.ParseDatetime("2022-01-01 12:00:00", 6)
 	dt2, _ := types.ParseDatetime("2022-01-01 13:00:00", 6)
-	tcDatetime := tcTemp{
-		info: "<=> datetime test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{dt1, dt1, dt1, dt2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{dt1, dt2, dt2, dt2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcDatetime := namedCase("<=> datetime test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_datetime.ToType(),
+			[]types.Datetime{dt1, dt1, dt1, dt2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_datetime.ToType(),
+			[]types.Datetime{dt1, dt2, dt2, dt2}, []bool{false, false, true, true}),
+	)
 	fcTCDatetime := NewFunctionTestCase(proc, tcDatetime.inputs, tcDatetime.expect, nullSafeEqualFn)
 	s, info = fcTCDatetime.RunAndFree()
 	require.True(t, s, info, tcDatetime.info)
@@ -1504,15 +1367,11 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Year Test
 	y1 := types.MoYear(2022)
 	y2 := types.MoYear(2023)
-	tcYear := tcTemp{
-		info: "<=> year test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{y1, y1, y1, y2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{y1, y2, y2, y2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcYear := namedCase("<=> year test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{y1, y1, y1, y2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{y1, y2, y2, y2}, []bool{false, false, true, true}),
+	)
 	fcTCYear := NewFunctionTestCase(proc, tcYear.inputs, tcYear.expect, nullSafeEqualFn)
 	s, info = fcTCYear.RunAndFree()
 	require.True(t, s, info, tcYear.info)
@@ -1520,43 +1379,33 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Float32 with Scale Test
 	f32Type := types.T_float32.ToType()
 	f32Type.Scale = 2
-	tcFloat32Scale := tcTemp{
-		info: "<=> float32 scale test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(f32Type, []float32{1.111, 1.114, 1.115}, []bool{false, false, false}),
-			NewFunctionTestInput(f32Type, []float32{1.11, 1.11, 1.12}, []bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, true, true}, []bool{false, false, false}),
-	}
+	tcFloat32Scale := namedCase("<=> float32 scale test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true}, nil),
+		NewFunctionTestInput(f32Type, []float32{1.111, 1.114, 1.115}, nil),
+		NewFunctionTestInput(f32Type, []float32{1.11, 1.11, 1.12}, nil),
+	)
 	fcTCFloat32Scale := NewFunctionTestCase(proc, tcFloat32Scale.inputs, tcFloat32Scale.expect, nullSafeEqualFn)
 	s, info = fcTCFloat32Scale.RunAndFree()
 	require.True(t, s, info, tcFloat32Scale.info)
 
 	// JSON Test
-	tcJson := tcTemp{
-		info: "<=> json test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), makeJSONEncodedFromText(t, []string{`{"a":1}`, `{"a":1}`}, []bool{false, true}), []bool{false, true}),
-			NewFunctionTestInput(types.T_json.ToType(), makeJSONEncodedFromText(t, []string{`{"a":1}`, `{"a":1}`}, []bool{false, true}), []bool{false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, true}, []bool{false, false}),
-	}
+	tcJson := namedCase("<=> json test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true}, nil),
+		NewFunctionTestInput(types.T_json.ToType(),
+			makeJSONEncodedFromText(t, []string{`{"a":1}`, `{"a":1}`}, []bool{false, true}), []bool{false, true}),
+		NewFunctionTestInput(types.T_json.ToType(),
+			makeJSONEncodedFromText(t, []string{`{"a":1}`, `{"a":1}`}, []bool{false, true}), []bool{false, true}),
+	)
 	fcTCJson := NewFunctionTestCase(proc, tcJson.inputs, tcJson.expect, nullSafeEqualFn)
 	s, info = fcTCJson.RunAndFree()
 	require.True(t, s, info, tcJson.info)
 
 	// Bit Test
-	tcBit := tcTemp{
-		info: "<=> bit test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_bit.ToType(), []uint64{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(types.T_bit.ToType(), []uint64{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, false, true}, []bool{false, false, false, false, false}),
-	}
+	tcBit := namedCase("<=> bit test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
+		NewFunctionTestInput(types.T_bit.ToType(), []uint64{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(types.T_bit.ToType(), []uint64{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
+	)
 	fcTCBit := NewFunctionTestCase(proc, tcBit.inputs, tcBit.expect, nullSafeEqualFn)
 	s, info = fcTCBit.RunAndFree()
 	require.True(t, s, info, tcBit.info)
@@ -1564,15 +1413,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Rowid Test
 	rid1 := types.Rowid([24]byte{1})
 	rid2 := types.Rowid([24]byte{2})
-	tcRowid := tcTemp{
-		info: "<=> rowid test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_Rowid.ToType(), []types.Rowid{rid1, rid1, rid1, rid2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_Rowid.ToType(), []types.Rowid{rid1, rid2, rid2, rid2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcRowid := namedCase("<=> rowid test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_Rowid.ToType(),
+			[]types.Rowid{rid1, rid1, rid1, rid2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_Rowid.ToType(),
+			[]types.Rowid{rid1, rid2, rid2, rid2}, []bool{false, false, true, true}),
+	)
 	fcTCRowid := NewFunctionTestCase(proc, tcRowid.inputs, tcRowid.expect, nullSafeEqualFn)
 	s, info = fcTCRowid.RunAndFree()
 	require.True(t, s, info, tcRowid.info)
@@ -1580,15 +1427,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Array Float32 Test
 	arr1 := []float32{1.0, 2.0}
 	arr2 := []float32{3.0, 4.0}
-	tcArrF32 := tcTemp{
-		info: "<=> array float32 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{arr1, arr1, arr1, arr2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{arr1, arr2, arr2, arr2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcArrF32 := namedCase("<=> array float32 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_array_float32.ToType(),
+			[][]float32{arr1, arr1, arr1, arr2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_array_float32.ToType(),
+			[][]float32{arr1, arr2, arr2, arr2}, []bool{false, false, true, true}),
+	)
 	fcTCArrF32 := NewFunctionTestCase(proc, tcArrF32.inputs, tcArrF32.expect, nullSafeEqualFn)
 	s, info = fcTCArrF32.RunAndFree()
 	require.True(t, s, info, tcArrF32.info)
@@ -1596,15 +1441,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	// Array Float64 Test
 	arrD1 := []float64{1.0, 2.0}
 	arrD2 := []float64{3.0, 4.0}
-	tcArrF64 := tcTemp{
-		info: "<=> array float64 test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{arrD1, arrD1, arrD1, arrD2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{arrD1, arrD2, arrD2, arrD2}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false, true}, []bool{false, false, false, false}),
-	}
+	tcArrF64 := namedCase("<=> array float64 test",
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+		NewFunctionTestInput(types.T_array_float64.ToType(),
+			[][]float64{arrD1, arrD1, arrD1, arrD2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_array_float64.ToType(),
+			[][]float64{arrD1, arrD2, arrD2, arrD2}, []bool{false, false, true, true}),
+	)
 	fcTCArrF64 := NewFunctionTestCase(proc, tcArrF64.inputs, tcArrF64.expect, nullSafeEqualFn)
 	s, info = fcTCArrF64.RunAndFree()
 	require.True(t, s, info, tcArrF64.info)
@@ -1613,15 +1456,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	{
 		bf1 := types.Float32ToBF16Slice([]float32{1, 2})
 		bf2 := types.Float32ToBF16Slice([]float32{3, 4})
-		tc := tcTemp{
-			info: "<=> array bf16 test",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_bf16.ToType(), [][]types.BF16{bf1, bf1, bf1, bf2}, []bool{false, false, false, true}),
-				NewFunctionTestInput(types.T_array_bf16.ToType(), [][]types.BF16{bf1, bf2, bf2, bf2}, []bool{false, false, true, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true}, []bool{false, false, false, false}),
-		}
+		tc := namedCase("<=> array bf16 test",
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+			NewFunctionTestInput(types.T_array_bf16.ToType(),
+				[][]types.BF16{bf1, bf1, bf1, bf2}, []bool{false, false, false, true}),
+			NewFunctionTestInput(types.T_array_bf16.ToType(),
+				[][]types.BF16{bf1, bf2, bf2, bf2}, []bool{false, false, true, true}),
+		)
 		fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, nullSafeEqualFn)
 		s, info = fc.RunAndFree()
 		require.True(t, s, info, tc.info)
@@ -1629,15 +1470,13 @@ func TestNullSafeEqualFn(t *testing.T) {
 	{
 		f1 := types.Float32ToFloat16Slice([]float32{1, 2})
 		f2 := types.Float32ToFloat16Slice([]float32{3, 4})
-		tc := tcTemp{
-			info: "<=> array f16 test",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_float16.ToType(), [][]types.Float16{f1, f1, f1, f2}, []bool{false, false, false, true}),
-				NewFunctionTestInput(types.T_array_float16.ToType(), [][]types.Float16{f1, f2, f2, f2}, []bool{false, false, true, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true}, []bool{false, false, false, false}),
-		}
+		tc := namedCase("<=> array f16 test",
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+			NewFunctionTestInput(types.T_array_float16.ToType(),
+				[][]types.Float16{f1, f1, f1, f2}, []bool{false, false, false, true}),
+			NewFunctionTestInput(types.T_array_float16.ToType(),
+				[][]types.Float16{f1, f2, f2, f2}, []bool{false, false, true, true}),
+		)
 		fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, nullSafeEqualFn)
 		s, info = fc.RunAndFree()
 		require.True(t, s, info, tc.info)
@@ -1645,15 +1484,11 @@ func TestNullSafeEqualFn(t *testing.T) {
 	{
 		i1 := []int8{1, 2}
 		i2 := []int8{3, 4}
-		tc := tcTemp{
-			info: "<=> array int8 test",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{i1, i1, i1, i2}, []bool{false, false, false, true}),
-				NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{i1, i2, i2, i2}, []bool{false, false, true, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true}, []bool{false, false, false, false}),
-		}
+		tc := namedCase("<=> array int8 test",
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+			NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{i1, i1, i1, i2}, []bool{false, false, false, true}),
+			NewFunctionTestInput(types.T_array_int8.ToType(), [][]int8{i1, i2, i2, i2}, []bool{false, false, true, true}),
+		)
 		fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, nullSafeEqualFn)
 		s, info = fc.RunAndFree()
 		require.True(t, s, info, tc.info)
@@ -1661,15 +1496,11 @@ func TestNullSafeEqualFn(t *testing.T) {
 	{
 		u1 := []uint8{1, 2}
 		u2 := []uint8{3, 4}
-		tc := tcTemp{
-			info: "<=> array uint8 test",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{u1, u1, u1, u2}, []bool{false, false, false, true}),
-				NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{u1, u2, u2, u2}, []bool{false, false, true, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true}, []bool{false, false, false, false}),
-		}
+		tc := namedCase("<=> array uint8 test",
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
+			NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{u1, u1, u1, u2}, []bool{false, false, false, true}),
+			NewFunctionTestInput(types.T_array_uint8.ToType(), [][]uint8{u1, u2, u2, u2}, []bool{false, false, true, true}),
+		)
 		fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, nullSafeEqualFn)
 		s, info = fc.RunAndFree()
 		require.True(t, s, info, tc.info)

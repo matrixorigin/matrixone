@@ -63,8 +63,7 @@ func TestReview6095BareEndIntervalAndIncludeReferences(t *testing.T) {
 	// through the canonical render on the same table shape.
 	renderOf := func(t *testing.T, sql string) string {
 		t.Helper()
-		stmt, perr := ParseOne(ctx, sql, 1)
-		require.NoError(t, perr)
+		stmt := mustParseStatement(t, ctx, sql)
 		return tree.String(stmt.(*tree.Select), dialect.MYSQL)
 	}
 	fragBare := renderOf(t, "select _wstart(end), id, sum(v) from t_tb group by id interval(end, 1, minute)")
@@ -77,8 +76,7 @@ func TestReview6095BareEndIntervalAndIncludeReferences(t *testing.T) {
 	// name through the canonical render on the same table shape.
 	renderStmt := func(t *testing.T, sql string) string {
 		t.Helper()
-		stmt, perr := ParseOne(ctx, sql, 1)
-		require.NoError(t, perr)
+		stmt := mustParseStatement(t, ctx, sql)
 		return tree.String(stmt, dialect.MYSQL)
 	}
 	incBare := renderStmt(t, "create index idx_tw on t_tb (v) include (end)")

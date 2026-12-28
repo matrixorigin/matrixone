@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 func TestSetParentRejectsJoinGraphCycle(t *testing.T) {
@@ -172,13 +173,10 @@ func TestJoinGraphOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
 			Stats: &plan.Stats{Cost: 73_049, Outcnt: 365, Selectivity: 0.005}},
 	}
 	joinCondition := func(leftTag, leftCol, rightTag, rightCol int32) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
-			},
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
+		})
 	}
 
 	vertices := builder.getJoinGraph(builder.qry.Nodes, []*plan.Expr{
@@ -220,13 +218,10 @@ func TestSemiJoinPushdownUsesFactKeyActiveDomain(t *testing.T) {
 	builder.tag2Table[1] = itemTable
 	builder.tag2Table[2] = dateTable
 	joinCondition := func(leftTag, leftCol, rightTag, rightCol int32) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
-				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
-			},
-		}}}
+		return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: leftCol}}},
+			{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rightTag, ColPos: rightCol}}},
+		})
 	}
 	builder.qry.Nodes = []*plan.Node{
 		{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{0}, TableDef: factTable,
@@ -271,7 +266,7 @@ func TestSemiJoinPushdownUsesFactKeyActiveDomain(t *testing.T) {
 }
 
 func TestBoundPlanOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
-	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
+	mock := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
 	registerTable := func(tableID uint64, name string, columns ...string) *plan.TableDef {
 		defs := make([]*plan.ColDef, len(columns))
@@ -315,8 +310,7 @@ func TestBoundPlanOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	built, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmts[0])
 
 	var firstDimension string
 	var scanTables func(int32) []string
@@ -361,8 +355,7 @@ func TestEqualDimensionsAlwaysGetTheSamePlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			plans := map[string]int{}
 			for range 50 {
-				logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-				require.NoError(t, err)
+				logicPlan := mustPlanSQL(t, sql)
 				plans[logicPlan.GetQuery().String()]++
 			}
 			require.Len(t, plans, 1, "different plans of 50")
@@ -389,15 +382,14 @@ func makeJoinVertices(n int) []*joinVertex {
 }
 
 func TestOrderedJoinInstallsOnlyAvailableCrossingPredicates(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	typ := plan.Type{Id: int32(types.T_int64)}
 	for i := int32(0); i < 3; i++ {
 		builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{NodeId: i, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{i + 1}, Stats: &plan.Stats{Outcnt: 10, Cost: 10, Selectivity: 1}})
 	}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		e, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, ctx.GetContext(), name, args)
 		return e
 	}
 	a, b, c := GetColExpr(typ, 1, 0), GetColExpr(typ, 2, 0), GetColExpr(typ, 3, 0)
@@ -438,7 +430,7 @@ func TestJoinOrderPrefersAvailablePredicates(t *testing.T) {
 		{"disconnected inputs", false, false, false, false, 2, []int32{2, 3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 			for i, rows := range []float64{1000, 10, 20} {
 				builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{
@@ -447,8 +439,7 @@ func TestJoinOrderPrefersAvailablePredicates(t *testing.T) {
 				})
 			}
 			bind := func(name string, args ...*plan.Expr) *plan.Expr {
-				expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-				require.NoError(t, err)
+				expr := mustBindFunction(t, ctx.GetContext(), name, args)
 				return expr
 			}
 			typ := plan.Type{Id: int32(types.T_int64)}
@@ -548,8 +539,7 @@ func TestEquiJoinConditionChecksAllOperands(t *testing.T) {
 		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rel}}}
 	}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), name, args)
 		return expr
 	}
 	key := bind("=", col(1), col(0))
@@ -567,7 +557,7 @@ func TestEquiJoinConditionChecksAllOperands(t *testing.T) {
 // A flattened scalar subquery joins on `col = f(subquery result)`. The one-row
 // input must still become a dimension of the table it filters.
 func TestJoinGraphOneRowExpressionDimension(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	builder.qry.Nodes = []*plan.Node{
 		{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{0},
@@ -616,11 +606,10 @@ func TestJoinGraphOneRowExpressionDimension(t *testing.T) {
 // The scalar subquery's single row must reach orders before orders is joined
 // with customer, so the primary key lookup filters orders first.
 func TestBoundPlanJoinsScalarSubqueryExpressionFirst(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select o_orderkey, c_name from orders, customer
 		where o_custkey = c_custkey
 		  and o_orderkey = (select coalesce(min(l_orderkey), 5) from lineitem where l_partkey = 3)`)
-	require.NoError(t, err)
 	nodes := logicPlan.GetQuery().Nodes
 	isOrdersScan := func(id int32) bool {
 		return nodes[id].NodeType == plan.Node_TABLE_SCAN && nodes[id].TableDef.Name == "orders"

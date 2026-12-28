@@ -19,7 +19,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +36,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion118)
 	for _, state := range []string{"between_requests", "finished_request", "active_request"} {
 		t.Run(state, func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			defer ses.Close()
 			tenant := *ses.GetTenantInfo()
 			tenant.TenantID = 7
@@ -60,8 +59,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 				}
 				compiler.execCtx.reqCtx = request
 			}
-			base := &backgroundExecTest{}
-			base.init()
+			base := newBackgroundExecTest()
 			const query = "select cast(dd.collation_id as varchar(10)), cast(dd.collation_revision as varchar(10)), cast(dd.version as varchar(20)) from mo_catalog.mo_database db join mo_catalog.mo_database_defaults dd on dd.account_id=db.account_id and dd.database_id=db.dat_id where db.account_id=7 and db.datname='migration_defaults'"
 			base.sql2result[query] = defaultsRestoreRows([][]interface{}{{"10", "1", "3"}})
 			background := &defaultsMigrationBackground{accountRecordingBackgroundExec: &accountRecordingBackgroundExec{backgroundExecTest: base}}
@@ -133,7 +131,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 
 func TestDatabaseDefaultsGetterWithoutRequestContext(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion118)
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{ses: ses}
 	for _, database := range []string{"", "information_schema"} {

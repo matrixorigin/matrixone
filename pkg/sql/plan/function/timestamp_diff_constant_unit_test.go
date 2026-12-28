@@ -41,18 +41,12 @@ func TestTimestampDiffConstantUnitDispatch(t *testing.T) {
 				require.NoError(t, err)
 			}
 			proc := testutil.NewProcess(t)
-			caseData := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{strings.ToUpper(unit)}, nil),
-					NewFunctionTestInput(types.T_datetime.ToType(), firsts, nil),
-					NewFunctionTestInput(types.T_datetime.ToType(), seconds, nil),
-				},
+			checkFunction(t, proc, TimestampDiff,
 				NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
-				TimestampDiff,
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{strings.ToUpper(unit)}, nil),
+				NewFunctionTestInput(types.T_datetime.ToType(), firsts, nil),
+				NewFunctionTestInput(types.T_datetime.ToType(), seconds, nil),
 			)
-			succeed, info := caseData.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -71,18 +65,12 @@ func TestTimestampDiffDynamicUnitDispatch(t *testing.T) {
 	}
 
 	proc := testutil.NewProcess(t)
-	caseData := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), units, nil),
-			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{first, first, first}, nil),
-			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{second, second, second}, nil),
-		},
+	checkFunction(t, proc, TimestampDiff,
 		NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
-		TimestampDiff,
+		NewFunctionTestInput(types.T_varchar.ToType(), units, nil),
+		NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{first, first, first}, nil),
+		NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{second, second, second}, nil),
 	)
-	succeed, info := caseData.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestTimestampDiffInvalidUnitSemantics(t *testing.T) {
@@ -103,18 +91,12 @@ func TestTimestampDiffInvalidUnitSemantics(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			caseData := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					test.unit,
-					NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{test.first}, nil),
-					NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{test.second}, nil),
-				},
+			checkFunction(t, proc, TimestampDiff,
 				NewFunctionTestResult(types.T_int64.ToType(), test.wantErr, []int64{0}, []bool{test.wantNull}),
-				TimestampDiff,
+				test.unit,
+				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{test.first}, nil),
+				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{test.second}, nil),
 			)
-			succeed, info := caseData.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }

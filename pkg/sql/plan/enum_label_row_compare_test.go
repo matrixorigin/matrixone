@@ -87,7 +87,7 @@ func TestRowOrderingComparisonEnumLabelKeepsOtherVolatileInputs(t *testing.T) {
 // SQL binding supplies the column's own declaration. Build mismatched calls
 // directly and exercise the guard on a repeated subquery projection.
 func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	ctx := builder.GetContext()
 	check := func(field *Expr, unsafe bool) {
 		t.Helper()
@@ -112,9 +112,8 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 		{"1", true},
 		{"9,1", true},
 	} {
-		display, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastIndexToValueFun,
+		display := mustBindFunction(t, ctx, moEnumCastIndexToValueFun,
 			[]*Expr{makePlan2StringConstExprWithType(tc.domain), column})
-		require.NoError(t, err)
 		require.True(t, containsVolatileFunction(display), "folding/pushdown admission stays conservative")
 		check(display, tc.unsafe)
 	}
@@ -122,9 +121,8 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 	framed := &Expr{Typ: planpb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:11:9", Charset: types.EnumEncodingFramed},
 		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1}}}
 	for _, tag := range []int64{int64(types.EnumEncodingFramed), int64(types.EnumEncodingLegacy)} {
-		display, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastIndexToValueFun,
+		display := mustBindFunction(t, ctx, moEnumCastIndexToValueFun,
 			[]*Expr{makePlan2StringConstExprWithType(framed.Typ.Enumvalues), framed, makePlan2Int64ConstExprWithType(tag)})
-		require.NoError(t, err)
 		check(display, tag != int64(types.EnumEncodingFramed))
 	}
 
@@ -137,9 +135,8 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 		{"a,b", false},
 		{"a", true},
 	} {
-		display, err := BindFuncExprImplByPlanExpr(ctx, moSetCastIndexToValueFun,
+		display := mustBindFunction(t, ctx, moSetCastIndexToValueFun,
 			[]*Expr{makePlan2StringConstExprWithType(tc.domain), setColumn})
-		require.NoError(t, err)
 		check(display, tc.unsafe)
 	}
 
@@ -161,12 +158,11 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 // label (#35439). A row admitted for a label must not compare such a value,
 // whichever field or side holds it.
 func TestRowOrderingLabelRowRejectsOrdinalAsText(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	ctx := builder.GetContext()
 	bind := func(name string, args ...*Expr) *Expr {
 		t.Helper()
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	castTo := func(expr *Expr, oid types.T) *Expr {

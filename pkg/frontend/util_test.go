@@ -676,10 +676,10 @@ func TestGetSimpleExprValue(t *testing.T) {
 			{"set @@x=-null", false, nil},
 			{"set @@x=-x", true, nil},
 		}
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		//ses := NewSession(&FakeProtocol{}, testutil.NewProc().Mp(), config.NewParameterUnit(nil, mock_frontend.NewMockEngine(ctrl), mock_frontend.NewMockTxnClient(ctrl), nil), GSysVariables, false, nil, nil)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.proc = testutil.NewProc(t)
 		ec.ses = ses
 		ses.txnCompileCtx.execCtx = ec
@@ -716,10 +716,10 @@ func TestGetSimpleExprValue(t *testing.T) {
 			{"set @@x=-1.0", false, fmt.Sprintf("%v", dec2.Format(1))},
 			{"set @@x=-1.2345670", false, fmt.Sprintf("%v", dec3.Format(7))},
 		}
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		//ses := NewSession(&FakeProtocol{}, testutil.NewProc().Mp(), config.NewParameterUnit(nil, mock_frontend.NewMockEngine(ctrl), mock_frontend.NewMockTxnClient(ctrl), nil), GSysVariables, false, nil, nil)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.proc = testutil.NewProc(t)
 		ec.ses = ses
 		ses.txnCompileCtx.execCtx = ec
@@ -770,10 +770,10 @@ func TestBindSetVariableResultExprUsesPreparedModeForDecimalParam(t *testing.T) 
 	selectStmt := stmt.(*tree.Select)
 	expr := selectStmt.Select.(*tree.SelectClause).Exprs[0].Expr
 
-	_, err = plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), false)
+	_, err = plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), false)
 	require.ErrorContains(t, err, "only prepare statement can use ? expr")
 
-	bound, err := plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), true)
+	bound, err := plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), true)
 	require.NoError(t, err)
 	require.NotNil(t, bound)
 }
@@ -924,7 +924,7 @@ func TestGetExprValue(t *testing.T) {
 		setPu("", pu)
 		ses := NewSession(ctx, "", &testMysqlWriter{}, testutil.NewProc(t).Mp())
 		ses.SetDatabaseName("db")
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.proc = testutil.NewProc(t)
 		ec.ses = ses
 		ses.txnCompileCtx.execCtx = ec
@@ -1060,7 +1060,7 @@ func TestGetExprValue(t *testing.T) {
 		pu := config.NewParameterUnit(sv, eng, txnClient, nil)
 		setPu("", pu)
 		ses := NewSession(ctx, "", &testMysqlWriter{}, testutil.NewProc(t).Mp())
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.reqCtx = ctx
 		ses.txnCompileCtx.execCtx = ec
 		for _, kase := range kases {
@@ -2405,7 +2405,7 @@ func TestJdbcResultMetadataForTextTemporalAndYear(t *testing.T) {
 }
 
 func TestResultColumnMetadataDistinguishesBlobFromText(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	queryPlan, err := buildSingleSql(mock, t,
 		"select partition_info, aes_encrypt(rel_createsql, 'key'), rel_createsql, relname from mo_catalog.mo_tables")
 	require.NoError(t, err)
@@ -2689,7 +2689,7 @@ func TestComputedBooleanResultUsesNumericWireMetadata(t *testing.T) {
 }
 
 func TestAggregateBooleanResultUsesNumericWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, sql := range []string{
 		"select min(n_nationkey is null) as p from nation",
 		"select max(n_nationkey is null) as p from nation",
@@ -2710,7 +2710,7 @@ func TestAggregateBooleanResultUsesNumericWireMetadata(t *testing.T) {
 }
 
 func TestWindowBooleanResultUsesNumericWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, tc := range []struct {
 		name   string
 		sql    string
@@ -2770,7 +2770,7 @@ func TestWindowBooleanResultUsesNumericWireMetadata(t *testing.T) {
 }
 
 func TestWindowBooleanResultKeepsStoredBooleanSiblingWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	queryPlan, err := buildSingleSql(mock, t,
 		"select with_grant_option, max(with_grant_option is null) over () as p from mo_catalog.mo_role_privs")
 	require.NoError(t, err)
@@ -2789,7 +2789,7 @@ func TestWindowBooleanResultKeepsStoredBooleanSiblingWireMetadata(t *testing.T) 
 }
 
 func TestStackedWindowBooleanResultsKeepWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	queryPlan, err := buildSingleSql(mock, t,
 		"select first_value(with_grant_option) over (order by role_id), "+
 			"max(with_grant_option is null) over (), "+
@@ -2816,7 +2816,7 @@ func TestStackedWindowBooleanResultsKeepWireMetadata(t *testing.T) {
 }
 
 func TestStackedWindowBooleanResultsKeepMixedOutputOrder(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -2869,7 +2869,7 @@ func TestStackedWindowBooleanResultsKeepMixedOutputOrder(t *testing.T) {
 }
 
 func TestJoinedBooleanResultsKeepWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -3418,18 +3418,15 @@ func Test_BuildTableDefFromMoColumns(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		bhStub := gostub.StubFunc(&NewShareTxnBackgroundExec, bh)
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
+		pu := newTestParameterUnit()
 		setPu("", pu)
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(0))
@@ -3438,14 +3435,7 @@ func Test_BuildTableDefFromMoColumns(t *testing.T) {
 		assert.Nil(t, err)
 		ses.rm = rm
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
@@ -3501,33 +3491,19 @@ func Test_BuildTableDefFromMoColumns(t *testing.T) {
 func newMrsForTableColumnDef(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("attname")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col1 := resultColumn("attname", defines.MYSQL_TYPE_VARCHAR)
 
-	col2 := &MysqlColumn{}
-	col2.SetName("atttyp")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col2 := resultColumn("atttyp", defines.MYSQL_TYPE_VARCHAR)
 
-	col3 := &MysqlColumn{}
-	col3.SetName("attnum")
-	col3.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col3 := resultColumn("attnum", defines.MYSQL_TYPE_LONGLONG)
 
-	col4 := &MysqlColumn{}
-	col4.SetName("attnotnull")
-	col4.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col4 := resultColumn("attnotnull", defines.MYSQL_TYPE_LONGLONG)
 
-	col5 := &MysqlColumn{}
-	col5.SetName("att_default")
-	col5.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col5 := resultColumn("att_default", defines.MYSQL_TYPE_VARCHAR)
 
-	col6 := &MysqlColumn{}
-	col6.SetName("att_is_auto_increment")
-	col6.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col6 := resultColumn("att_is_auto_increment", defines.MYSQL_TYPE_LONGLONG)
 
-	col7 := &MysqlColumn{}
-	col7.SetName("att_is_hidden")
-	col7.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	col7 := resultColumn("att_is_hidden", defines.MYSQL_TYPE_LONGLONG)
 
 	mrs.AddColumn(col1)
 	mrs.AddColumn(col2)
@@ -3536,15 +3512,9 @@ func newMrsForTableColumnDef(rows [][]interface{}) *MysqlResultSet {
 	mrs.AddColumn(col5)
 	mrs.AddColumn(col6)
 	mrs.AddColumn(col7)
-	kind := &MysqlColumn{}
-	kind.SetName("relkind")
-	kind.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(kind)
+	mrs.AddColumn(resultColumn("relkind", defines.MYSQL_TYPE_VARCHAR))
 	for _, name := range []string{"rel_id", "rel_version", "reldatabase_id"} {
-		column := &MysqlColumn{}
-		column.SetName(name)
-		column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-		mrs.AddColumn(column)
+		mrs.AddColumn(resultColumn(name, defines.MYSQL_TYPE_LONGLONG))
 	}
 
 	for _, row := range rows {

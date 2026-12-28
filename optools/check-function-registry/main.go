@@ -105,7 +105,12 @@ type treeSource struct {
 	constants *types.Package
 	decls     map[string]ast.Node
 	lists     map[string]*ast.CompositeLit
+	functions map[string]*ast.FuncDecl
 	ids       *ast.File
+}
+
+func evaluatorField(name string) bool {
+	return name == "eval" || name == "newOp"
 }
 
 // Load a single Git subtree. Reading the package together also finds overload
@@ -119,7 +124,7 @@ func loadRegistry(ref string) (registry, error) {
 	if err != nil {
 		return registry{}, fmt.Errorf("read function registry at %s: %w", ref, err)
 	}
-	src := treeSource{decls: make(map[string]ast.Node), lists: make(map[string]*ast.CompositeLit)}
+	src := treeSource{decls: make(map[string]ast.Node), lists: make(map[string]*ast.CompositeLit), functions: make(map[string]*ast.FuncDecl)}
 	fset := token.NewFileSet()
 	var constFiles []*ast.File
 	files := tar.NewReader(bytes.NewReader(data))
@@ -139,15 +144,25 @@ func loadRegistry(ref string) (registry, error) {
 			return registry{}, err
 		}
 		for n := range ast.Preorder(f) {
-			if lit, ok := n.(*ast.CompositeLit); ok {
+			switch lit := n.(type) {
+			case *ast.CompositeLit:
 				lit.Elts = slices.DeleteFunc(lit.Elts, func(e ast.Expr) bool {
 					pair, ok := e.(*ast.KeyValueExpr)
 					if !ok {
 						return false
 					}
 					key, ok := pair.Key.(*ast.Ident)
-					return ok && (key.Name == "newOp" || key.Name == "checkFn")
+					return ok && (evaluatorField(key.Name) || key.Name == "checkFn")
 				})
+			case *ast.AssignStmt:
+				// A factory may rebind an evaluator after copying a slot.
+				// Preserve the target and index in the signature, not the implementation.
+				if lit.Tok == token.ASSIGN && len(lit.Lhs) == 1 && len(lit.Rhs) == 1 {
+					if dst, ok := lit.Lhs[0].(*ast.SelectorExpr); ok && evaluatorField(dst.Sel.Name) {
+						dst.Sel = ast.NewIdent("eval")
+						lit.Rhs[0] = ast.NewIdent("_")
+					}
+				}
 			}
 		}
 		if path.Base(entry.Name) == "function_id.go" {
@@ -159,6 +174,7 @@ func loadRegistry(ref string) (registry, error) {
 			case *ast.FuncDecl:
 				if d.Recv == nil {
 					src.decls[d.Name.Name] = d.Body
+					src.functions[d.Name.Name] = d
 				}
 			case *ast.GenDecl:
 				if d.Tok == token.CONST {
@@ -216,7 +232,7 @@ func loadRegistry(ref string) (registry, error) {
 			if err != nil {
 				return registry{}, fmt.Errorf("%s: %w", ref, err)
 			}
-			// Runtime assignment is ordered. The last JSON_LENGTH entry wins.
+			// Historical trees can contain shadowed entries. Match their last assignment.
 			r.calls[fn] = calls
 		}
 	}
@@ -310,6 +326,87 @@ func (s *treeSource) ordinal(expr ast.Expr) string {
 	return s.fingerprint(expr)
 }
 
+func singleReturn(body *ast.BlockStmt) ast.Expr {
+	if body != nil && len(body.List) == 1 {
+		if ret, ok := body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+			return ret.Results[0]
+		}
+	}
+	return nil
+}
+
+// Read transparent overload constructors from the inspected revision. Only
+// inline a direct field-for-parameter copy. Keep anything computed opaque.
+func (s *treeSource) slotLiteral(e ast.Expr) *ast.CompositeLit {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		lit, _ := e.(*ast.CompositeLit)
+		return lit
+	}
+	name, ok := call.Fun.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	fn := s.functions[name.Name]
+	if fn == nil || len(fn.Type.Params.List) != len(call.Args) {
+		return nil
+	}
+	lit, ok := singleReturn(fn.Body).(*ast.CompositeLit)
+	if !ok || printed(lit.Type) != "overload" {
+		return nil
+	}
+	values := make(map[string]ast.Expr, len(call.Args))
+	for i, param := range fn.Type.Params.List {
+		if len(param.Names) != 1 {
+			return nil
+		}
+		values[param.Names[0].Name] = call.Args[i]
+	}
+	out := &ast.CompositeLit{}
+	for _, item := range lit.Elts {
+		kv, ok := item.(*ast.KeyValueExpr)
+		if !ok {
+			return nil
+		}
+		id, ok := kv.Value.(*ast.Ident)
+		if !ok || values[id.Name] == nil {
+			return nil
+		}
+		out.Elts = append(out.Elts, &ast.KeyValueExpr{Key: kv.Key, Value: values[id.Name]})
+	}
+	return out
+}
+
+func (s *treeSource) resultExpr(e ast.Expr) ast.Expr {
+	switch fn := e.(type) {
+	case *ast.FuncLit:
+		if result := singleReturn(fn.Body); result != nil {
+			// A direct forwarding closure adds no binding rule. Hash the
+			// resolver itself, including its body and dependencies.
+			call, ok := result.(*ast.CallExpr)
+			if ok && len(call.Args) == 1 && !call.Ellipsis.IsValid() && len(fn.Type.Params.List) == 1 {
+				names := fn.Type.Params.List[0].Names
+				target, ok := call.Fun.(*ast.Ident)
+				input, isID := call.Args[0].(*ast.Ident)
+				if ok && isID && len(names) == 1 && input.Name == names[0].Name && s.functions[target.Name] != nil {
+					return s.resultExpr(target)
+				}
+			}
+			return result
+		}
+	case *ast.Ident:
+		// Only a resolver with an unnamed input can be substituted here.
+		// Keep parameter-dependent named resolvers in the dependency hash.
+		decl := s.functions[fn.Name]
+		if decl != nil && len(decl.Type.Params.List) == 1 && len(decl.Type.Params.List[0].Names) == 0 {
+			if result := singleReturn(decl.Body); result != nil {
+				return result
+			}
+		}
+	}
+	return e
+}
+
 func (s *treeSource) overloads(node ast.Expr) []signature {
 	lit, ok := node.(*ast.CompositeLit)
 	if !ok {
@@ -326,18 +423,13 @@ func (s *treeSource) overloads(node ast.Expr) []signature {
 	}
 	calls := make([]signature, 0, len(lit.Elts))
 	for _, e := range lit.Elts {
-		ov, ok := e.(*ast.CompositeLit)
-		if !ok {
+		ov := s.slotLiteral(e)
+		if ov == nil {
 			calls = append(calls, signature{args: s.fingerprint(e)})
 			continue
 		}
 		ordinal := s.ordinal(field(ov, "overloadId"))
-		ret := field(ov, "retType")
-		if fn, ok := ret.(*ast.FuncLit); ok && len(fn.Body.List) == 1 {
-			if r, ok := fn.Body.List[0].(*ast.ReturnStmt); ok && len(r.Results) == 1 {
-				ret = r.Results[0]
-			}
-		}
+		ret := s.resultExpr(field(ov, "retType"))
 		calls = append(calls, signature{ordinal, s.fingerprint(field(ov, "args")), s.fingerprint(ret)})
 	}
 	return calls

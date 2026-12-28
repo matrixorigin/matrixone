@@ -57,13 +57,7 @@ func foreignQueryTestNode(physicalCols ...string) *plan.Node {
 }
 
 func foreignQueryFn(name string, id int64, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name, Obj: id},
-			Args: args,
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: name, Obj: id}, args)
 }
 
 func foreignQueryExprList(items ...*plan.Expr) *plan.Expr {
@@ -143,10 +137,7 @@ func TestDeriveForeignQueryList(t *testing.T) {
 	require.Empty(t, got)
 
 	// NULL literal is skipped (NULL never equals anything)
-	nullLit := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
+	nullLit := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.Literal{Isnull: true})
 	node.FilterList = []*plan.Expr{eq(queryCol, nullLit)}
 	got, err = DeriveForeignQueryList(ctx, node, proc)
 	require.NoError(t, err)
@@ -210,10 +201,7 @@ func TestEvalQueryTextsRejectsNonString(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	node := foreignQueryTestNode("id")
 	queryCol := filePruningColumn(1, catalog.ExternalQuery)
-	intLit := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 7}}},
-	}
+	intLit := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 7}})
 	node.FilterList = []*plan.Expr{
 		foreignQueryFn("=", int64(function.EQUAL)<<32, queryCol, intLit),
 	}

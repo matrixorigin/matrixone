@@ -75,7 +75,7 @@ func FuzzBackgroundRestoreAnnotationLanguage(f *testing.F) {
 
 func TestBackgroundRestoreClassificationUsesParsedStatement(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	fs := getPu(ses.GetService()).FileService
 	t.Cleanup(func() { ses.Close(); fs.Close(context.Background()) })
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)

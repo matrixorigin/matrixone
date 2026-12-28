@@ -28,20 +28,9 @@ import (
 func TestRemapAggToTimeWindowResultAggUsesRegularSumForPartialSums(t *testing.T) {
 	for _, typ := range []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()} {
 		t.Run(typ.Oid.String(), func(t *testing.T) {
-			expr := &plan.Expr{
+			expr := plan.NewFunctionExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, &plan.ObjectRef{Obj: function.AggSumOverloadID, ObjName: "sum"}, []*plan.Expr{{
 				Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							Obj:     function.AggSumOverloadID,
-							ObjName: "sum",
-						},
-						Args: []*plan.Expr{{
-							Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-						}},
-					},
-				},
-			}
+			}})
 
 			got, err := (&HavingBinder{baseBinder: baseBinder{sysCtx: context.Background()}}).remapAggToTimeWindowResultAgg(expr)
 			require.NoError(t, err)
@@ -63,10 +52,7 @@ func TestGroupConcatOrderKeyUsesEnumAndSetStorageValue(t *testing.T) {
 		{"set", plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := &plan.Expr{
-				Typ:  tc.typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 2}},
-			}
+			raw := GetColExpr(tc.typ, 1, 2)
 			display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
 			require.NoError(t, err)
 
@@ -84,20 +70,9 @@ func TestRemapAggToTimeWindowResultAggUsesRegularSumForCountCache(t *testing.T) 
 			countFn, err := function.GetFunctionByName(context.Background(), name, []types.Type{types.T_int64.ToType()})
 			require.NoError(t, err)
 
-			expr := &plan.Expr{
+			expr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int64), Width: 64}, &plan.ObjectRef{Obj: countFn.GetEncodedOverloadID(), ObjName: name}, []*plan.Expr{{
 				Typ: plan.Type{Id: int32(types.T_int64), Width: 64},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							Obj:     countFn.GetEncodedOverloadID(),
-							ObjName: name,
-						},
-						Args: []*plan.Expr{{
-							Typ: plan.Type{Id: int32(types.T_int64), Width: 64},
-						}},
-					},
-				},
-			}
+			}})
 
 			got, err := (&HavingBinder{baseBinder: baseBinder{sysCtx: context.Background()}}).remapAggToTimeWindowResultAgg(expr)
 			require.NoError(t, err)
@@ -118,13 +93,11 @@ func TestRemapMaxByToTimeWindowIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			valueType := types.New(types.T_varchar, 42, 0)
-			expr := &plan.Expr{
-				Typ: makePlan2Type(&valueType),
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(tc.id, 0), ObjName: tc.name},
-					Args: []*plan.Expr{{Typ: makePlan2Type(&valueType)}},
-				}},
-			}
+			expr := plan.NewFunctionExpr(
+				makePlan2Type(&valueType),
+				&plan.ObjectRef{Obj: function.EncodeOverloadID(tc.id, 0), ObjName: tc.name},
+				[]*plan.Expr{{Typ: makePlan2Type(&valueType)}},
+			)
 
 			got, err := (&HavingBinder{baseBinder: baseBinder{sysCtx: context.Background()}}).remapAggToTimeWindowResultAgg(expr)
 			require.NoError(t, err)
@@ -180,20 +153,11 @@ func TestBindTimeWindowFuncRemapsMaxByTumblingWindowIdentity(t *testing.T) {
 			ctx := NewBindContext(nil, nil)
 			ctx.aggregateTag = 1
 			ctx.timeTag = 2
-			ctx.aggregates = []*plan.Expr{{
-				Typ: makePlan2Type(&valueType),
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{
-						Obj:     function.EncodeOverloadID(tc.id, 0),
-						ObjName: tc.name,
-					},
-					Args: []*plan.Expr{
-						{Typ: makePlan2Type(&valueType)},
-						{Typ: makePlan2Type(&orderType)},
-						{Typ: makePlan2Type(&tieType)},
-					},
-				}},
-			}}
+			ctx.aggregates = []*plan.Expr{plan.NewFunctionExpr(makePlan2Type(&valueType), &plan.ObjectRef{Obj: function.EncodeOverloadID(tc.id, 0), ObjName: tc.name}, []*plan.Expr{
+				{Typ: makePlan2Type(&valueType)},
+				{Typ: makePlan2Type(&orderType)},
+				{Typ: makePlan2Type(&tieType)},
+			})}
 
 			binder := &HavingBinder{
 				baseBinder: baseBinder{sysCtx: context.Background(), ctx: ctx},
@@ -335,7 +299,7 @@ func TestHavingAggregateAliasResolution(t *testing.T) {
 		{"equivalent duplicate aliases", "ONLY_FULL_GROUP_BY", "select n_regionkey,sum(n_nationkey) as n_name,sum(n_nationkey) as n_name from nation group by n_regionkey having n_name>0", "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.mode)
 			p, err := runOneStmt(mock, t, tc.query)
 			if tc.wantErr != "" {

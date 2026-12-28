@@ -17,7 +17,6 @@ package frontend
 import (
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -27,7 +26,7 @@ import (
 )
 
 func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
-	source := newTestSession(t, gomock.NewController(t))
+	source := newTestSession(t)
 	t.Cleanup(source.Close)
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(source)
@@ -53,7 +52,7 @@ func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(47), restored["id"].Value)
 	require.False(t, restored["id"].Replayable)
-	dst := newTestSession(t, gomock.NewController(t))
+	dst := newTestSession(t)
 	t.Cleanup(dst.Close)
 	otherRole := *resp.Principal
 	otherRole.PrimaryRoleID++

@@ -20,10 +20,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,14 +78,10 @@ func TestStageCredentialFormatBoundary(t *testing.T) {
 func TestAlterStageLaterUpdateFailureRollsBack(t *testing.T) {
 	for _, badInput := range []bool{false, true} {
 		t.Run(fmt.Sprint(badInput), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-			ses := newSes(&privilege{}, ctrl)
-			defer ses.Close()
+
+			ses := newPrivilegeSession(t, &privilege{})
 			ctx := ses.GetTxnHandler().GetTxnCtx()
-			bh := &backgroundExecTest{}
-			bh.init()
-			stub := gostub.StubFunc(&NewBackgroundExec, bh)
+			bh, stub := stubBackgroundExec()
 			defer stub.Reset()
 			credentials := []string{"AWS_SECRET_KEY", "quoted'value=pad"}
 			if badInput {

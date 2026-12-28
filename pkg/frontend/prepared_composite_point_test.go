@@ -28,12 +28,13 @@ import (
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func preparedCompositePointTable(t *testing.T) (*plan2.MockCompilerContext, *plan.TableDef) {
 	t.Helper()
-	base := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	base := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	_, table, err := base.Resolve("tpch", "partsupp", nil, nil)
 	require.NoError(t, err)
 	keys := []string{"ps_partkey", "ps_suppkey", "ps_comment"}
@@ -204,17 +205,17 @@ func TestPreparedCompositePointValueDependentAdmission(t *testing.T) {
 			key := preparedTemporalBindingKey(preparedFieldBindingKey(preparedExecutionBindingKey(retry.bindings, retry.paramVals), retry.fieldTypes), retry.temporalTypes)
 			if tc.value == nil {
 				nullKey = key
-				require.Same(t, prepared, cw.runtimeCacheTarget)
+				require.Same(t, prepared, cw.pendingRuntime.owner)
 				nullPlan = result
 				runtimeCompile := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-				require.True(t, cw.installRuntimeCacheCandidate(runtimeCompile))
+				require.True(t, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
 			} else if nonNullKey == "" {
 				nonNullKey = key
 			} else {
 				require.Equal(t, nonNullKey, key, "small and large strings must exercise the same cache key")
 			}
 			if tc.value != nil {
-				require.Nil(t, cw.runtimeCacheTarget, "value-dependent admission must not cache either plan")
+				require.Nil(t, cw.pendingRuntime.owner, "value-dependent admission must not cache either plan")
 				if nullPlan != nil {
 					require.NotSame(t, nullPlan, result, "a cached NULL plan must not hide a later point candidate")
 				}
@@ -291,13 +292,13 @@ func testPreparedCompositePointEliminatedByIndexReusesCache(t *testing.T, hint s
 	}
 	require.Equal(t, "uk_part_supp", indexName)
 	require.Empty(t, preparedCompositePointPositions(t, first))
-	require.Same(t, prepared, cw.runtimeCacheTarget)
-	require.Same(t, first, cw.runtimeCachePlan)
+	require.Same(t, prepared, cw.pendingRuntime.owner)
+	require.Same(t, first, cw.pendingRuntime.plan)
 	runtimeCompile := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-	require.True(t, cw.installRuntimeCacheCandidate(runtimeCompile))
+	require.True(t, cw.completeRuntimeCacheCandidate(runtimeCompile, nil))
 	setPreparedCompositePointParams(t, prepared, cw, "u", "s", "r2", "s", "r3")
 	require.Same(t, first, executePreparedCompositePoint(t, ses, prepared, cw, execCtx, ctx), "a same-type execution should reuse the admitted plan")
-	require.Nil(t, cw.runtimeCacheTarget)
+	require.Nil(t, cw.pendingRuntime.owner)
 	value, err := cw.proc.GetPrepareParamsAt(2)
 	require.NoError(t, err)
 	require.Equal(t, "r2", string(value), "the reused plan must see the new binding")
@@ -354,12 +355,12 @@ func TestPreparedDatetimeRangeAfterZeroDate(t *testing.T) {
 	require.NotContains(t, execute(zero, zero), ">")
 	// Follow normal execution: install a candidate if one was offered.
 	// Rebuilding the plan unconditionally would hide a stale cache hit.
-	if cw.runtimeCacheTarget != nil {
+	if cw.pendingRuntime.owner != nil {
 		c := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
-		require.True(t, cw.installRuntimeCacheCandidate(c))
+		require.True(t, cw.completeRuntimeCacheCandidate(c, nil))
 	}
 	bounds := execute("2026-05-01 10:00:00", "2026-05-01 11:40:00")
 	require.Contains(t, bounds, ">")
 	require.Contains(t, bounds, "<=")
-	require.Nil(t, cw.runtimeCacheTarget)
+	require.Nil(t, cw.pendingRuntime.owner)
 }

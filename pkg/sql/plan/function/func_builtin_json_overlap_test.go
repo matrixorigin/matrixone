@@ -576,60 +576,44 @@ func jsonOverlapIntegerArray(start, count int) string {
 
 func TestJSONOverlapsSQL(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`[1,3,5,7]`, `{"a":1}`, `null`, ``, `[{"a":1}]`},
-				[]bool{false, false, false, true, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`[2,5,7]`, `{"a":2}`, `null`, `invalid`, `{"a":1}`},
-				[]bool{false, false, false, false, false}),
-		},
+	checkFunction(t, proc, jsonOverlaps,
 		NewFunctionTestResult(types.T_int64.ToType(), false,
 			[]int64{1, 0, 1, 0, 1}, []bool{false, false, false, true, false}),
-		jsonOverlaps,
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{`[1,3,5,7]`, `{"a":1}`, `null`, ``, `[{"a":1}]`}, []bool{false, false, false, true, false}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`[2,5,7]`, `{"a":2}`, `null`, `invalid`, `{"a":1}`}, nil),
 	)
-	succeed, message := testCase.RunAndFree()
-	require.True(t, succeed, message)
 }
 
 func TestJSONOverlapsMySQLDocumentCases(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{
-					`6`,
-					`{"a":1}`,
-					`{"a":null}`,
-					`{"a":1,"a":2}`,
-					`[]`,
-					`true`,
-					`"1"`,
-					`[[1,2]]`,
-					`"x"`,
-				}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{
-					`[4,5,6,7]`,
-					`[{"a":1}]`,
-					`{"a":null}`,
-					`{"a":2}`,
-					`[]`,
-					`1`,
-					`1`,
-					`[[1,2]]`,
-					`"x"`,
-				}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false,
-			[]int64{1, 1, 1, 1, 0, 0, 0, 1, 1}, nil),
-		jsonOverlaps,
+	checkFunction(t, proc, jsonOverlaps,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 1, 1, 1, 0, 0, 0, 1, 1}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{
+				`6`,
+				`{"a":1}`,
+				`{"a":null}`,
+				`{"a":1,"a":2}`,
+				`[]`,
+				`true`,
+				`"1"`,
+				`[[1,2]]`,
+				`"x"`,
+			}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{
+				`[4,5,6,7]`,
+				`[{"a":1}]`,
+				`{"a":null}`,
+				`{"a":2}`,
+				`[]`,
+				`1`,
+				`1`,
+				`[[1,2]]`,
+				`"x"`,
+			}, nil),
 	)
-	succeed, message := testCase.RunAndFree()
-	require.True(t, succeed, message)
 }
 
 func TestJSONOverlapsTypedJSON(t *testing.T) {
@@ -792,19 +776,12 @@ func TestJSONOverlapsMySQLBinaryStringTypes(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, oid := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
 		t.Run(oid.String(), func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(oid.ToType(), []string{`[1,2]`, `{"a":1}`, `null`, `invalid`},
-						[]bool{false, false, false, true}),
-					NewFunctionTestInput(oid.ToType(), []string{`[2,3]`, `{"a":2}`, `null`, `[1]`}, nil),
-				},
-				NewFunctionTestResult(types.T_int64.ToType(), false,
-					[]int64{1, 0, 1, 0}, []bool{false, false, false, true}),
-				jsonOverlaps,
+			checkFunction(t, proc, jsonOverlaps,
+				NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0, 1, 0}, []bool{false, false, false, true}),
+				NewFunctionTestInput(oid.ToType(),
+					[]string{`[1,2]`, `{"a":1}`, `null`, `invalid`}, []bool{false, false, false, true}),
+				NewFunctionTestInput(oid.ToType(), []string{`[2,3]`, `{"a":2}`, `null`, `[1]`}, nil),
 			)
-			succeed, message := testCase.RunAndFree()
-			require.True(t, succeed, message)
 		})
 	}
 }

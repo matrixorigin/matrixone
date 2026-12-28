@@ -45,28 +45,28 @@ func cagraMTI(algoParams string) *MultiTableIndex {
 }
 
 func TestPrepareCagraIndexContext_NilVecCtx(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	r, err := b.prepareCagraIndexContext(nil, &MultiTableIndex{})
 	assert.NoError(t, err)
 	assert.Nil(t, r)
 }
 
 func TestPrepareCagraIndexContext_NilMultiTableIndex(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	r, err := b.prepareCagraIndexContext(&vectorSortContext{}, nil)
 	assert.NoError(t, err)
 	assert.Nil(t, r)
 }
 
 func TestPrepareCagraIndexContext_NilDistFnExpr(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	r, err := b.prepareCagraIndexContext(&vectorSortContext{distFnExpr: nil}, &MultiTableIndex{})
 	assert.NoError(t, err)
 	assert.Nil(t, r)
 }
 
 func TestPrepareCagraIndexContext_ForceMode(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{
 		distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}},
 		rankOption: &plan.RankOption{Mode: "force"},
@@ -78,7 +78,7 @@ func TestPrepareCagraIndexContext_ForceMode(t *testing.T) {
 
 func TestPrepareCagraIndexContext_DescBlocksRewrite(t *testing.T) {
 	// validateVectorIndexSortRewrite returns false for DESC.
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{
 		distFnExpr:    &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}},
 		sortDirection: plan.OrderBySpec_DESC,
@@ -89,7 +89,7 @@ func TestPrepareCagraIndexContext_DescBlocksRewrite(t *testing.T) {
 }
 
 func TestPrepareCagraIndexContext_NilMetaDef(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := &MultiTableIndex{
 		IndexDefs: map[string]*plan.IndexDef{
@@ -103,7 +103,7 @@ func TestPrepareCagraIndexContext_NilMetaDef(t *testing.T) {
 }
 
 func TestPrepareCagraIndexContext_NilIdxDef(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := &MultiTableIndex{
 		IndexDefs: map[string]*plan.IndexDef{
@@ -117,7 +117,7 @@ func TestPrepareCagraIndexContext_NilIdxDef(t *testing.T) {
 }
 
 func TestPrepareCagraIndexContext_InvalidAlgoParamsJSON(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := cagraMTI("not valid json")
 	r, err := b.prepareCagraIndexContext(v, mti)
@@ -126,7 +126,7 @@ func TestPrepareCagraIndexContext_InvalidAlgoParamsJSON(t *testing.T) {
 }
 
 func TestPrepareCagraIndexContext_OpTypeMismatch(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := cagraMTI(`{"op_type": "vector_cosine_ops"}`)
 	r, err := b.prepareCagraIndexContext(v, mti)
@@ -137,7 +137,7 @@ func TestPrepareCagraIndexContext_OpTypeMismatch(t *testing.T) {
 // op_type present but not a string → StrictString fails and the function
 // returns (nil, nil).
 func TestPrepareCagraIndexContext_OpTypeNotString(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := cagraMTI(`{"op_type": 123}`)
 	r, err := b.prepareCagraIndexContext(v, mti)
@@ -146,7 +146,7 @@ func TestPrepareCagraIndexContext_OpTypeNotString(t *testing.T) {
 }
 
 func TestPrepareCagraIndexContext_ArgsNotFound(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	scan := vectorProviderScanNode()
 	// Both args are literals → getArgsFromDistFn returns found=false.
 	v := &vectorSortContext{
@@ -167,7 +167,7 @@ func TestPrepareCagraIndexContext_ArgsNotFound(t *testing.T) {
 
 func TestPrepareCagraIndexContext_ResolveThreadsError(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			if name == "cagra_threads_search" {
 				return nil, moerr.NewInternalError(context.Background(), "threads error")
@@ -185,7 +185,7 @@ func TestPrepareCagraIndexContext_ResolveThreadsError(t *testing.T) {
 
 func TestPrepareCagraIndexContext_ResolveBatchWindowError(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			if name == "cagra_threads_search" {
 				return int64(4), nil
@@ -206,7 +206,7 @@ func TestPrepareCagraIndexContext_ResolveBatchWindowError(t *testing.T) {
 
 func TestPrepareCagraIndexContext_Success(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			switch name {
 			case "cagra_threads_search":
@@ -236,7 +236,7 @@ func TestPrepareCagraIndexContext_Success(t *testing.T) {
 // inner sortNode/scanNode are nil; cover those guard paths. The full success
 // path is exercised through the higher-level tests in apply_indices_test.go.
 func TestApplyIndicesForSortUsingCagra_NilGuards(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 
 	got, err := b.applyIndicesForSortUsingCagra(7, nil, &MultiTableIndex{}, nil)
 	assert.NoError(t, err)
@@ -254,7 +254,7 @@ func TestApplyIndicesForSortUsingCagra_NilGuards(t *testing.T) {
 // When prepareCagraIndexContext returns nil (e.g. force mode), the wrapper
 // returns nodeID unchanged with no error.
 func TestApplyIndicesForSortUsingCagra_PrepareReturnsNil(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	// applyIndicesForSortUsingCagra indexes builder.ctxByNode[nodeID] before
 	// calling prepare, so we must seed at least one slot.
 	b.ctxByNode = append(b.ctxByNode, NewBindContext(b, nil))
@@ -274,7 +274,7 @@ func TestApplyIndicesForSortUsingCagra_PrepareReturnsNil(t *testing.T) {
 // chain with the expected node types.
 func TestApplyIndicesForSortUsingCagra_Success(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			switch name {
 			case "cagra_threads_search":
@@ -329,11 +329,8 @@ func TestApplyIndicesForSortUsingCagra_Success(t *testing.T) {
 				{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanNode.BindingTags[0], ColPos: 1}}},
 			},
 		},
-		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		distFnExpr:  distFnExpr,
+		orderExpr:   GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		limit:       &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}}},
 		resultLimit: makePlan2Uint64ConstExprWithType(10),
 		rankOption:  &plan.RankOption{Mode: "post"},
@@ -392,7 +389,7 @@ func TestApplyIndicesForSortUsingCagra_Success(t *testing.T) {
 //   - vecCtx.childNode set so the projMap rewrite runs
 func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			switch name {
 			case "cagra_threads_search":
@@ -421,38 +418,20 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 	vecTyp := plan.Type{Id: int32(types.T_array_float32)}
 
 	// Filter "price < 10" — peelable into predsJSON (price is in INCLUDE list).
-	priceFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "price"}}},
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 10}}}},
-			},
-		}},
-	}
+	priceFilter := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: "<"}, []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "price"}}},
+		{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 10}}}},
+	})
 
 	// Distance filter "l2_distance(v, [1,1,1]) < 0.5" — peelable onto the
 	// table function FilterList by peelAndRewriteDistFnFilters.
-	distFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &ObjectRef{ObjName: "l2_distance"},
-						Args: []*plan.Expr{
-							{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
-							{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
-						},
-					}},
-				},
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 0.5}}}},
-			},
-		}},
-	}
+	distFilter := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: "<"}, []*plan.Expr{
+		plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+			{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
+			{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
+		}),
+		{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 0.5}}}},
+	})
 
 	// Residual filter that survives both peels.
 	residual := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}}}
@@ -483,16 +462,10 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 		BindingTags: []int32{childTag},
 		ProjectList: []*plan.Expr{
 			// One slot for the order-by distance, one passthrough.
-			{
-				Typ: plan.Type{Id: int32(types.T_float64)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &ObjectRef{ObjName: "l2_distance"},
-					Args: []*plan.Expr{
-						{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
-						{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
-					},
-				}},
-			},
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"}, []*plan.Expr{
+				{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
+				{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
+			}),
 			{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 0}}},
 		},
 	}
@@ -515,10 +488,7 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 		projNode:   projNode,
 		childNode:  childNode,
 		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		orderExpr:  GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		// Constant limit + non-empty FilterList.
 		limit:       &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 5}}}},
 		resultLimit: makePlan2Uint64ConstExprWithType(5),
@@ -570,7 +540,7 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 // branches.
 func TestApplyIndicesForSortUsingCagra_Success_WithFiltersAsksForLimit(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			switch name {
 			case "cagra_threads_search":
@@ -627,10 +597,7 @@ func TestApplyIndicesForSortUsingCagra_Success_WithFiltersAsksForLimit(t *testin
 			},
 		},
 		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		orderExpr:  GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		// Non-Lit limit forces the "DeepCopyExpr(limit)" branch.
 		limit:       &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
 		resultLimit: &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},

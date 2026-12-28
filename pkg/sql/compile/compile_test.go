@@ -88,7 +88,7 @@ import (
 )
 
 func TestBroadcastJoinUsesHashAfterPreparedDiagnosticProof(t *testing.T) {
-	ctx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	proc := ctx.GetProcess()
 	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -396,7 +396,7 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 				}
 				return "STRICT_TRANS_TABLES", nil
 			})
-			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			compilerCtx.SetContext(ctx)
 			stmts, err := mysql.Parse(ctx, "select ?", 1)
 			require.NoError(t, err)
@@ -473,7 +473,7 @@ func TestCompileRunPartialAnalysisPreparedReuse(t *testing.T) {
 	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 
 	const sql = "select 1"
@@ -548,7 +548,7 @@ func TestCompileRunPartialAnalysisRetryGeneration(t *testing.T) {
 			proc.Base.TxnClient, proc.Base.TxnOperator = newTier2AutocommitRCTxn(t)
 			proc.Ctx = ctx
 			proc.ReplaceTopCtx(ctx)
-			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			compilerCtx.SetContext(ctx)
 			const sql = "select 1"
 			stmts, err := mysql.Parse(ctx, sql, 1)
@@ -622,7 +622,7 @@ func TestSQLSelectLimitIsResolvedForEachExecution(t *testing.T) {
 		return "STRICT_TRANS_TABLES", nil
 	})
 
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	const sql = "select 1 union all select 2"
 	stmts, err := mysql.Parse(ctx, sql, 1)
@@ -730,7 +730,7 @@ func TestSQLSelectLimitOperatorSelection(t *testing.T) {
 				return "STRICT_TRANS_TABLES", nil
 			})
 
-			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			compilerCtx.SetContext(ctx)
 			const sql = "select 1 union all select 2"
 			stmts, err := mysql.Parse(ctx, sql, 1)
@@ -1183,7 +1183,7 @@ func TestCompileResultSinkDiscardsRetriedGenerations(t *testing.T) {
 		}
 		return "STRICT_TRANS_TABLES", nil
 	})
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, "select 1", 1)
 	require.NoError(t, err)
@@ -2420,14 +2420,7 @@ func TestFrozenResultMetadataAcceptsEquivalentVectorAccessPath(t *testing.T) {
 	}
 	scoreType := plan.Type{Id: int32(types.T_float64), Width: 8}
 	colExpr := func(tag, pos int32, typ plan.Type, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: tag,
-				ColPos: pos,
-				Name:   name,
-			}},
-		}
+		return plan.NewColExpr(typ, tag, pos, name)
 	}
 	makeTablePlan := func() *plan.Plan {
 		const scanTag = int32(20)
@@ -3166,10 +3159,7 @@ func TestCompilePreparedApproxPercentilePreflightsBeforeChildScope(t *testing.T)
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := newCompileForShuffleGroupTest(t)
-			value := &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			}
+			value := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 			percentile := &plan.Expr{
 				Typ:  plan.Type{Id: int32(types.T_text)},
 				Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
@@ -3511,18 +3501,10 @@ func TestCompileOrderedSetPercentileUsesSingleStageForNonShuffleMerge(t *testing
 	c := newCompileForShuffleGroupTest(t)
 	aggNode, nodes := newShuffleGroupTestNodes(16)
 	aggNode.Stats.HashmapStats = nil
-	aggNode.AggList = []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				ObjName: plan2.NamePercentileCont,
-				Obj:     aggexec.AggIdOfPercentileCont,
-			},
-			Args: []*plan.Expr{
-				aggNode.GroupBy[0],
-				plan2.MakePlan2Float64ConstExprWithType(0.5),
-			},
-		}},
-	}}
+	aggNode.AggList = []*plan.Expr{plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{ObjName: plan2.NamePercentileCont, Obj: aggexec.AggIdOfPercentileCont}, []*plan.Expr{
+		aggNode.GroupBy[0],
+		plan2.MakePlan2Float64ConstExprWithType(0.5),
+	})}
 	scope1 := newShuffleGroupInputScope(t, 1)
 	scope2 := newShuffleGroupInputScope(t, 1)
 
@@ -4009,13 +3991,7 @@ func TestCompileMergeGroupDistinctTopology(t *testing.T) {
 		if distinct {
 			encoded = int64(uint64(encoded) | uint64(function.Distinct))
 		}
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: encoded, ObjName: name},
-				Args: []*plan.Expr{arg},
-			}},
-		}
+		return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int64)}, &plan.ObjectRef{Obj: encoded, ObjName: name}, []*plan.Expr{arg})
 	}
 
 	t.Run("mixed count distinct uses local parallel groups", func(t *testing.T) {
@@ -4070,9 +4046,7 @@ func TestCompileLocalPreAggregationKeepsEveryInputScope(t *testing.T) {
 	c := newCompileForShuffleGroupTest(t)
 	local, nodes := newShuffleGroupTestNodes(4)
 	local.Stats.HashmapStats.Shuffle = false
-	local.ProjectList = []*plan.Expr{{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}},
-	}}
+	local.ProjectList = []*plan.Expr{plan.NewColExpr(plan.Type{}, -1, 0, "")}
 	final := &plan.Node{
 		NodeType: plan.Node_AGG,
 		Stats: &plan.Stats{Dop: 4, HashmapStats: &plan.HashMapStats{
@@ -4081,9 +4055,7 @@ func TestCompileLocalPreAggregationKeepsEveryInputScope(t *testing.T) {
 			ShuffleType:   plan.ShuffleType_Hash,
 		}},
 		Children: []int32{1},
-		GroupBy: []*plan.Expr{{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-		}},
+		GroupBy:  []*plan.Expr{plan.NewColExpr(plan.Type{}, 0, 0, "")},
 	}
 	require.True(t, isLocalPreAggregationGroup(final, local))
 	final.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Reuse
@@ -4144,9 +4116,7 @@ func newLocalPreAggregationTestNodes() (*plan.Node, *plan.Node, []*plan.Node) {
 	}
 	local.NodeId = 1
 	local.GroupBy = []*plan.Expr{key}
-	local.ProjectList = []*plan.Expr{{
-		Typ: key.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}},
-	}}
+	local.ProjectList = []*plan.Expr{plan.NewColExpr(key.Typ, -1, 0, "")}
 	local.Stats.Outcnt = 2_000_000
 	local.Stats.HashmapStats.Shuffle = false
 	final := &plan.Node{
@@ -4154,9 +4124,7 @@ func newLocalPreAggregationTestNodes() (*plan.Node, *plan.Node, []*plan.Node) {
 		Stats: &plan.Stats{Dop: 4, HashmapStats: &plan.HashMapStats{
 			Shuffle: true, ShuffleColIdx: 0, ShuffleType: plan.ShuffleType_Hash,
 		}},
-		GroupBy: []*plan.Expr{{
-			Typ: key.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		}},
+		GroupBy: []*plan.Expr{plan.NewColExpr(key.Typ, 0, 0, "")},
 	}
 	return local, final, append(nodes, local)
 }
@@ -4370,12 +4338,8 @@ func (c *distinctPreAggregationCompilerContext) GetStatsCache() *plan2.StatsCach
 }
 
 func newDistinctPreAggregationCompilerContext(t *testing.T) *distinctPreAggregationCompilerContext {
-	base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	base.SetContext(context.Background())
-	_, tableDef, err := base.Resolve("tpch", "lineitem", nil, nil)
-	require.NoError(t, err)
-	require.NotNil(t, tableDef)
-
 	stats := plan2.NewStatsInfo()
 	stats.TableCnt = 6_000_000
 	stats.BlockNumber = 1_000
@@ -4383,7 +4347,12 @@ func newDistinctPreAggregationCompilerContext(t *testing.T) *distinctPreAggregat
 	stats.NdvMap["l_orderkey"] = 1_500_000
 	stats.NdvMap["l_suppkey"] = 10_000
 	cache := plan2.NewStatsCache()
-	cache.Set(tableDef.TblId, stats)
+	for _, name := range []string{"lineitem", "returning_bool"} {
+		_, tableDef, err := base.Resolve("tpch", name, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, tableDef)
+		cache.Set(tableDef.TblId, stats)
+	}
 	return &distinctPreAggregationCompilerContext{
 		MockCompilerContext: base,
 		stats:               stats,
@@ -4532,12 +4501,14 @@ func TestLocalPreAggregationCompileShapeIsReachableFromSQL(t *testing.T) {
 	}{
 		{name: "grouped fallback", sql: "select l_returnflag, count(distinct l_orderkey) from lineitem group by l_returnflag", ndv: 1_500_000},
 		{name: "large global key", sql: "select count(distinct l_orderkey) from lineitem", ndv: 5_000_000, wantOmit: true},
+		{name: "filtered nullable key", sql: "select count(distinct n) from returning_bool where n is not null", ndv: 5_000_000, wantOmit: true},
 		{name: "grouped tuple", sql: "select l_returnflag, count(distinct l_suppkey,l_orderkey) from lineitem group by l_returnflag", ndv: 1_500_000},
 		{name: "global tuple spelling", sql: "select count(distinct (l_orderkey,l_suppkey)) from lineitem", ndv: 1_500_000},
 		{name: "nested distinct preserves complete owner", sql: "select distinct l_orderkey from (select distinct l_orderkey from lineitem) q", ndv: 5_000_000, reuse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stats.NdvMap["l_orderkey"] = tc.ndv
+			stats.NdvMap["n"] = tc.ndv
 			statements, err := mysql.Parse(context.Background(), tc.sql, 1)
 			require.NoError(t, err)
 			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(statements[0], false, nil)
@@ -4672,12 +4643,7 @@ func TestCompilePreInsertUkMergesParallelOrderedArbitrationInput(t *testing.T) {
 }
 
 func newShuffleGroupTestNodes(dop int32) (*plan.Node, []*plan.Node) {
-	col := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0},
-		},
-	}
+	col := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	child := &plan.Node{
 		NodeId:   3,
 		NodeType: plan.Node_SORT,
@@ -4820,20 +4786,8 @@ func newShuffleJoinTestScope(t *testing.T, node engine.Node, mcpu int) *Scope {
 }
 
 func newShuffleJoinTestNode(dop int32) *plan.Node {
-	leftCol := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
-	rightCol := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
-			ColPos: 0,
-		}},
-	}
+	leftCol := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
+	rightCol := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0, "")
 	return &plan.Node{
 		NodeType: plan.Node_JOIN,
 		JoinType: plan.Node_INNER,
@@ -4847,13 +4801,11 @@ func newShuffleJoinTestNode(dop int32) *plan.Node {
 				ShuffleMethod: plan.ShuffleMethod_Reuse,
 			},
 		},
-		OnList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
-				Args: []*plan.Expr{leftCol, rightCol},
-			}},
-		}},
+		OnList: []*plan.Expr{plan.NewFunctionExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
+			[]*plan.Expr{leftCol, rightCol},
+		)},
 		SendMsgList: []plan.MsgHeader{{
 			MsgType: int32(message.MsgJoinMap),
 			MsgTag:  1,

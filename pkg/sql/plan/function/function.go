@@ -59,35 +59,42 @@ func resultMPool(result vector.FunctionResultWrapper, proc *process.Process) *mp
 	return proc.Mp()
 }
 
+func registerFunction(fn FuncNew) {
+	if allSupportedFunctions[fn.functionId].Overloads != nil {
+		panic(fmt.Sprintf("duplicate SQL function ID %d", fn.functionId))
+	}
+	allSupportedFunctions[fn.functionId] = fn
+}
+
 // register all supported functions.
 func initAllSupportedFunctions() {
 	for _, fn := range supportedOperators {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedStringBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedDateAndTimeBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedMathBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedArrayOperations {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedControlBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedOthersBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 
 	for _, fn := range supportedWindowInNewFramework {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedAggInNewFramework {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 }
 
@@ -1525,6 +1532,43 @@ type CallableOp interface {
 	Strict() bool
 }
 
+// scalarOverload declares a stateless slot. Keep its persisted ordinal and
+// argument types explicit, even when adjacent slots share an evaluator.
+func scalarOverload(id int, args []types.T, result func([]types.Type) types.Type, eval executeLogicOfOverload) overload {
+	return overload{overloadId: id, args: args, retType: result, eval: eval}
+}
+
+// These resolvers return the default type without capturing per-slot state.
+// Parameter-dependent metadata belongs in a dedicated resolver.
+func returnsBlob([]types.Type) types.Type      { return types.T_blob.ToType() }
+func returnsBool([]types.Type) types.Type      { return types.T_bool.ToType() }
+func returnsDate([]types.Type) types.Type      { return types.T_date.ToType() }
+func returnsEnum([]types.Type) types.Type      { return types.T_enum.ToType() }
+func returnsFloat32([]types.Type) types.Type   { return types.T_float32.ToType() }
+func returnsFloat64([]types.Type) types.Type   { return types.T_float64.ToType() }
+func returnsGeometry([]types.Type) types.Type  { return types.T_geometry.ToType() }
+func returnsInt32([]types.Type) types.Type     { return types.T_int32.ToType() }
+func returnsInt64([]types.Type) types.Type     { return types.T_int64.ToType() }
+func returnsJSON([]types.Type) types.Type      { return types.T_json.ToType() }
+func returnsText([]types.Type) types.Type      { return types.T_text.ToType() }
+func returnsTime([]types.Type) types.Type      { return types.T_time.ToType() }
+func returnsTimestamp([]types.Type) types.Type { return types.T_timestamp.ToType() }
+func returnsUUID([]types.Type) types.Type      { return types.T_uuid.ToType() }
+func returnsUint32([]types.Type) types.Type    { return types.T_uint32.ToType() }
+func returnsUint64([]types.Type) types.Type    { return types.T_uint64.ToType() }
+func returnsUint8([]types.Type) types.Type     { return types.T_uint8.ToType() }
+func returnsVarbinary([]types.Type) types.Type { return types.T_varbinary.ToType() }
+func returnsVarchar([]types.Type) types.Type   { return types.T_varchar.ToType() }
+
+// scalarOp binds only the callbacks returned by GetExecuteMethod.
+// Output borrowing and row admission belong to the plan-level Execution.
+type scalarOp struct {
+	Eval     executeLogicOfOverload
+	Reset    executeResetOfOverload
+	Free     executeFreeOfOverload
+	Retained executeRetainedBytesOfOverload
+}
+
 // an overload of a function.
 // stores all information about execution logic.
 type overload struct {
@@ -1543,20 +1587,12 @@ type overload struct {
 	// parameters are the params actually received when the overload is executed.
 	retType func(parameters []types.Type) types.Type
 
-	// the execution logic.
-	newOp func() executeLogicOfOverload
+	// Use eval for a stateless function or newOp for expression-local state.
+	// The factory binds the evaluator and its lifecycle hooks to one instance.
+	eval  executeLogicOfOverload
+	newOp func() scalarOp
 
-	// the execution logic and free logic.
-	// NOTE: use either newOp or newOpWithFree.
-	newOpWithFree func() (
-		executeLogicOfOverload,
-		executeResetOfOverload,
-		executeFreeOfOverload,
-		executeRetainedBytesOfOverload,
-	)
-
-	// newCallableOp is the execution logic of a function that calls an
-	// xcall.Callable. NOTE: use one of newOp, newOpWithFree and newCallableOp.
+	// A callable also offers borrowed output for whole-batch evaluation.
 	newCallableOp func() CallableOp
 
 	// newMultiOp is the execution logic of a function that returns several
@@ -1626,16 +1662,15 @@ func (ov *overload) GetExecuteMethod() (
 	executeFreeOfOverload,
 	executeRetainedBytesOfOverload,
 ) {
-	if ov.newOpWithFree != nil {
-		return ov.newOpWithFree()
+	if ov.eval != nil {
+		return ov.eval, nil, nil, nil
 	}
 	if ov.newCallableOp != nil {
 		op := ov.newCallableOp()
 		return op.Eval, op.Reset, op.Free, op.RetainedBytes
 	}
-
-	fn := ov.newOp()
-	return fn, nil, nil, nil
+	e := ov.newOp()
+	return e.Eval, e.Reset, e.Free, e.Retained
 }
 
 // Execution is how an executor runs one bound call. Output is set only for

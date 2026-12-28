@@ -18,7 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 type frontendJSONMergeWarningSink struct {
@@ -76,7 +76,7 @@ func TestBuildPlanWithPrepareModeReusesJSONMergeWarningLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			sink := new(frontendJSONMergeWarningSink)
-			compilerCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			originalContext := plan.WithJSONMergeWarningContext(ctx, sink, plan.JSONMergeWarningUser)
 			compilerCtx.SetContext(originalContext)
 			_, err = buildPlanWithPrepareMode(ctx, nil, compilerCtx, stmt, false, nil, nil)
@@ -96,8 +96,8 @@ func TestBuildPlanWithPrepareModeReusesJSONMergeWarningLifecycle(t *testing.T) {
 
 func TestJSONMergeWarningProductionEntrySurvivesCompileRetry(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
@@ -106,7 +106,7 @@ func TestJSONMergeWarningProductionEntrySurvivesCompileRetry(t *testing.T) {
 	defer stmt.Free()
 
 	input := &UserInput{sql: "select json_merge('[1]', '[2]')"}
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.proc = ses.GetProc()
 	execCtx.input = input
@@ -127,14 +127,14 @@ func TestJSONMergeWarningProductionEntrySurvivesCompileRetry(t *testing.T) {
 
 func TestCTASPrivilegePlanningDoesNotReplayJSONMergeWarning(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
 		"create table warning_t as select json_merge('[1]', '[2]') as doc", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.proc = ses.GetProc()
 	execCtx.stmt = stmt
@@ -146,7 +146,7 @@ func TestCTASPrivilegePlanningDoesNotReplayJSONMergeWarning(t *testing.T) {
 		if !before {
 			// The private source bind emits the user's warning; the real session
 			// compiler below is used only for the privilege-only source rebind.
-			sourceCompiler := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+			sourceCompiler := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			sourceCompiler.SetContext(originalContext)
 			_, err = buildPlanWithPrepareMode(ctx, ses, sourceCompiler, stmt.(*tree.CreateTable).AsSource, false, nil, nil)
 			require.NoError(t, err)

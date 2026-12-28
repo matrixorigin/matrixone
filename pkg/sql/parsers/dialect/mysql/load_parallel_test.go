@@ -36,9 +36,8 @@ func TestLoadParallelOptionPreservesExplicitFalse(t *testing.T) {
 		{name: "false", clause: " parallel 'false'", parallel: false, specified: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(),
-				"load data infile {'filepath'='input.parquet', 'compression'='auto'} into table t"+test.clause, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(),
+				"load data infile {'filepath'='input.parquet', 'compression'='auto'} into table t"+test.clause)
 			load, ok := stmt.(*tree.Load)
 			require.True(t, ok)
 			require.Equal(t, test.parallel, load.Param.Parallel)
@@ -47,8 +46,7 @@ func TestLoadParallelOptionPreservesExplicitFalse(t *testing.T) {
 			formatted := tree.String(load, dialect.MYSQL)
 			if test.specified {
 				require.Contains(t, formatted, "parallel '"+test.name+"'")
-				roundTrip, err := ParseOne(context.Background(), formatted, 1)
-				require.NoError(t, err)
+				roundTrip := mustParseStatement(t, context.Background(), formatted)
 				roundTripLoad, ok := roundTrip.(*tree.Load)
 				require.True(t, ok)
 				require.Equal(t, test.parallel, roundTripLoad.Param.Parallel)
@@ -77,15 +75,13 @@ func TestLoadFormatRoundTripsParallelAndStrictOptions(t *testing.T) {
 		{name: "parallel_false_strict_false", parallel: "false", strict: "false"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(),
-				"load data infile 'input.parquet' into table t parallel '"+test.parallel+"' strict '"+test.strict+"'", 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(),
+				"load data infile 'input.parquet' into table t parallel '"+test.parallel+"' strict '"+test.strict+"'")
 			load, ok := stmt.(*tree.Load)
 			require.True(t, ok)
 
 			formatted := tree.String(load, dialect.MYSQL)
-			roundTrip, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			roundTrip := mustParseStatement(t, context.Background(), formatted)
 			roundTripLoad, ok := roundTrip.(*tree.Load)
 			require.True(t, ok)
 			require.Equal(t, load.Param.Parallel, roundTripLoad.Param.Parallel)
@@ -97,25 +93,22 @@ func TestLoadFormatRoundTripsParallelAndStrictOptions(t *testing.T) {
 
 func TestLoadFormatRoundTripsEscapedFilepath(t *testing.T) {
 	const filepath = "C:\\tmp\\it's.parquet"
-	stmt, err := ParseOne(context.Background(),
-		"load data infile 'C:\\\\tmp\\\\it''s.parquet' into table t parallel 'false'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"load data infile 'C:\\\\tmp\\\\it''s.parquet' into table t parallel 'false'")
 	load, ok := stmt.(*tree.Load)
 	require.True(t, ok)
 	require.Equal(t, filepath, load.Param.Filepath)
 
 	formatted := tree.String(load, dialect.MYSQL)
 	require.Contains(t, formatted, "infile 'C:\\\\tmp\\\\it''s.parquet'")
-	roundTrip, err := ParseOne(context.Background(), formatted, 1)
-	require.NoError(t, err)
+	roundTrip := mustParseStatement(t, context.Background(), formatted)
 	roundTripLoad, ok := roundTrip.(*tree.Load)
 	require.True(t, ok)
 	require.Equal(t, filepath, roundTripLoad.Param.Filepath)
 }
 
 func TestLoadFormatFilepathNoBackslashEscape(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "load data infile 'input.parquet' into table t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "load data infile 'input.parquet' into table t")
 	load, ok := stmt.(*tree.Load)
 	require.True(t, ok)
 	load.Param.Filepath = "C:\\tmp\\it's.parquet"
@@ -159,8 +152,7 @@ func TestLoadOptionValues(t *testing.T) {
 		{"both_false", " parallel 'false' strict 'false'", false, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), "load data infile 'input.csv' into table t"+test.clause, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), "load data infile 'input.csv' into table t"+test.clause)
 			require.NotNil(t, stmt)
 			defer stmt.Free()
 			load, ok := stmt.(*tree.Load)
@@ -188,8 +180,7 @@ func TestLoadOptionDiagnosticsWithAdjacentOptions(t *testing.T) {
 			require.NotContains(t, err.Error(), "error "+test.other+" flag")
 
 			// A failed parse must not poison the next parse in the same process.
-			stmt, err = ParseOne(context.Background(), "load data infile 'input.csv' into table t parallel 'false' strict 'true'", 1)
-			require.NoError(t, err)
+			stmt = mustParseStatement(t, context.Background(), "load data infile 'input.csv' into table t parallel 'false' strict 'true'")
 			require.NotNil(t, stmt)
 			defer stmt.Free()
 			load, ok := stmt.(*tree.Load)

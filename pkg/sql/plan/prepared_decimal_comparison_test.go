@@ -27,13 +27,7 @@ import (
 )
 
 func makePreparedDecimalComparisonColumn(typ types.Type) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: makePlan2Type(&typ),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
+	return GetColExpr(makePlan2Type(&typ), 0, 0)
 }
 
 func makePreparedDecimalComparisonParam(pos int32) *planpb.Expr {
@@ -88,8 +82,7 @@ func TestPreparedDecimalBinaryComparisonsDeriveParamType(t *testing.T) {
 						paramPos = 0
 					}
 
-					expr, err := BindFuncExprImplByPlanExpr(ctx, operator, args)
-					require.NoError(t, err)
+					expr := mustBindFunction(t, ctx, operator, args)
 					requirePreparedDecimalComparisonArgs(t, expr, decimalType, paramPos)
 				})
 			}
@@ -123,8 +116,7 @@ func TestDecimalStringLiteralComparisonsUseExactCoercion(t *testing.T) {
 						args[0], args[1] = args[1], args[0]
 					}
 
-					expr, err := BindFuncExprImplByPlanExpr(ctx, operator, args)
-					require.NoError(t, err)
+					expr := mustBindFunction(t, ctx, operator, args)
 					require.NotNil(t, expr.GetF())
 					for _, arg := range expr.GetF().Args {
 						require.True(t, types.T(arg.Typ.Id).IsDecimal(), "type: %+v", arg.Typ)
@@ -137,15 +129,14 @@ func TestDecimalStringLiteralComparisonsUseExactCoercion(t *testing.T) {
 }
 
 func TestFoldableDecimalStringComparisonUsesExactCoercion(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	decimalType := types.New(types.T_decimal128, 20, 4)
 	makeConcat := func(parts ...string) *planpb.Expr {
 		args := make([]*planpb.Expr, len(parts))
 		for i, part := range parts {
 			args[i] = makePlan2StringConstExprWithType(part)
 		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "concat", args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), "concat", args)
 		return expr
 	}
 
@@ -194,15 +185,11 @@ func TestFoldableDecimalStringComparisonUsesExactCoercion(t *testing.T) {
 	}
 
 	t.Run("runtime varchar", func(t *testing.T) {
-		varcharColumn := &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
-		}
-		concat, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "concat", []*planpb.Expr{
+		varcharColumn := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 1)
+		concat := mustBindFunction(t, ctx.GetContext(), "concat", []*planpb.Expr{
 			varcharColumn,
 			makePlan2StringConstExprWithType(""),
 		})
-		require.NoError(t, err)
 		expr, err := bindFuncExprAndConstFold(ctx.GetContext(), ctx.GetProcess(), "=", []*planpb.Expr{
 			makePreparedDecimalComparisonColumn(decimalType),
 			concat,
@@ -214,10 +201,9 @@ func TestFoldableDecimalStringComparisonUsesExactCoercion(t *testing.T) {
 	})
 
 	t.Run("real-time function", func(t *testing.T) {
-		realTime, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "charset", []*planpb.Expr{
+		realTime := mustBindFunction(t, ctx.GetContext(), "charset", []*planpb.Expr{
 			makePlan2StringConstExprWithType("100"),
 		})
-		require.NoError(t, err)
 		expr, err := bindFuncExprAndConstFold(ctx.GetContext(), ctx.GetProcess(), "=", []*planpb.Expr{
 			makePreparedDecimalComparisonColumn(decimalType),
 			realTime,
@@ -245,11 +231,10 @@ func TestFoldableDecimalStringComparisonUsesExactCoercion(t *testing.T) {
 
 func TestDecimalStringLiteralComparisonPreservesNaturalScale(t *testing.T) {
 	ctx := context.Background()
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "<", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx, "<", []*planpb.Expr{
 		makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 20, 4)),
 		makePlan2StringConstExprWithType("1.23456"),
 	})
-	require.NoError(t, err)
 	require.NotNil(t, expr.GetF())
 	require.Len(t, expr.GetF().Args, 2)
 	for _, arg := range expr.GetF().Args {
@@ -261,11 +246,10 @@ func TestDecimalStringLiteralComparisonPreservesNaturalScale(t *testing.T) {
 func TestDecimalStringLiteralPromotesPeerToDecimal256(t *testing.T) {
 	ctx := context.Background()
 	value := "12345678.0000000000000000000000000000001"
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "<", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx, "<", []*planpb.Expr{
 		makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 38, 30)),
 		makePlan2StringConstExprWithType(value),
 	})
-	require.NoError(t, err)
 	require.NotNil(t, expr.GetF())
 	for _, arg := range expr.GetF().Args {
 		require.Equal(t, int32(types.T_decimal256), arg.Typ.Id, "type: %+v", arg.Typ)
@@ -285,11 +269,10 @@ func TestDecimalStringSingleInUsesExactCoercion(t *testing.T) {
 				if literalLeft {
 					left, right = literal, decimal
 				}
-				expr, err := BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{
+				expr := mustBindFunction(t, ctx, name, []*planpb.Expr{
 					left,
 					{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{right}}}},
 				})
-				require.NoError(t, err)
 				operator := "="
 				if name == "not_in" {
 					operator = "!="
@@ -309,14 +292,13 @@ func TestDecimalStringMultiInKeepsRealCoercion(t *testing.T) {
 	decimalType := types.New(types.T_decimal128, 20, 4)
 	for _, name := range []string{"in", "not_in"} {
 		t.Run(name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, name, []*planpb.Expr{
+			expr := mustBindFunction(t, ctx, name, []*planpb.Expr{
 				makePreparedDecimalComparisonColumn(decimalType),
 				{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
 					makePlan2StringConstExprWithType("9007199254740992.0001"),
 					makePlan2StringConstExprWithType("9007199254740992.9999"),
 				}}}},
 			})
-			require.NoError(t, err)
 			operator := "="
 			if name == "not_in" {
 				operator = "!="
@@ -331,7 +313,7 @@ func TestDecimalStringMultiInKeepsRealCoercion(t *testing.T) {
 }
 
 func TestDecimalBinaryStringDomainsKeepRealCoercion(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	decimalType := types.New(types.T_decimal128, 20, 4)
 	value := "9007199254740992.0001"
 
@@ -369,11 +351,10 @@ func TestDecimalBinaryStringDomainsKeepRealCoercion(t *testing.T) {
 	}
 	for _, tc := range controls {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<=>", []*planpb.Expr{
+			expr := mustBindFunction(t, ctx.GetContext(), "<=>", []*planpb.Expr{
 				makePreparedDecimalComparisonColumn(decimalType),
 				DeepCopyExpr(tc.expr),
 			})
-			require.NoError(t, err)
 			for _, arg := range expr.GetF().Args {
 				require.Equal(t, int32(types.T_float64), arg.Typ.Id)
 			}
@@ -381,11 +362,10 @@ func TestDecimalBinaryStringDomainsKeepRealCoercion(t *testing.T) {
 	}
 
 	t.Run("folded binary expression", func(t *testing.T) {
-		concat, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "concat", []*planpb.Expr{
+		concat := mustBindFunction(t, ctx.GetContext(), "concat", []*planpb.Expr{
 			makePlan2StringConstExprWithType("9007199254740992."),
 			makePlan2StringConstExprWithType("0001"),
 		})
-		require.NoError(t, err)
 		target := types.New(types.T_varbinary, int32(len(value)), 0)
 		binaryExpr, err := appendExplicitCastBeforeExpr(ctx.GetContext(), concat, makePlan2Type(&target))
 		require.NoError(t, err)
@@ -409,11 +389,10 @@ func TestDecimalBinaryStringDomainsKeepRealCoercion(t *testing.T) {
 	t.Run("text override on binary static type", func(t *testing.T) {
 		textOverride := makePlan2VarBinaryConstExprWithType(value)
 		textOverride.GetLit().LiteralForm = planpb.StringLiteralForm_STRING_LITERAL_TEXT
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<=>", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx.GetContext(), "<=>", []*planpb.Expr{
 			makePreparedDecimalComparisonColumn(decimalType),
 			textOverride,
 		})
-		require.NoError(t, err)
 		for _, arg := range expr.GetF().Args {
 			require.True(t, types.T(arg.Typ.Id).IsDecimal(), "type: %+v", arg.Typ)
 		}
@@ -421,7 +400,7 @@ func TestDecimalBinaryStringDomainsKeepRealCoercion(t *testing.T) {
 }
 
 func TestDecimalStringComparisonUsesFinalTextCastValue(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	decimalType := types.New(types.T_decimal128, 20, 4)
 	const finalValue = "9007199254740992.0001"
 	const sourceValue = finalValue + "x"
@@ -433,11 +412,10 @@ func TestDecimalStringComparisonUsesFinalTextCastValue(t *testing.T) {
 				ctx.GetContext(), makePlan2StringConstExprWithType(sourceValue), makePlan2Type(&target))
 			require.NoError(t, err)
 
-			unfolded, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<=>", []*planpb.Expr{
+			unfolded := mustBindFunction(t, ctx.GetContext(), "<=>", []*planpb.Expr{
 				makePreparedDecimalComparisonColumn(decimalType),
 				DeepCopyExpr(stringCast),
 			})
-			require.NoError(t, err)
 			for _, arg := range unfolded.GetF().Args {
 				require.Equal(t, int32(types.T_float64), arg.Typ.Id)
 			}
@@ -496,7 +474,7 @@ func containsExplicitDecimalComparisonStringCast(expr *planpb.Expr) bool {
 }
 
 func TestDecimalStringLiteralCastUsesExactCoercion(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	target := types.T_varchar.ToType()
 	target.Width = 21
 	stringCast, err := appendExplicitCastBeforeExpr(
@@ -537,11 +515,10 @@ func TestDecimalStringPrefixKeepsOriginalCoercion(t *testing.T) {
 	ctx := context.Background()
 	for _, value := range []string{"1e2suffix", "0x10", "0x10foo", "\u00a01\u00a0"} {
 		t.Run(value, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
+			expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{
 				makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 20, 4)),
 				makePlan2StringConstExprWithType(value),
 			})
-			require.NoError(t, err)
 			for _, arg := range expr.GetF().Args {
 				require.Equal(t, int32(types.T_float64), arg.Typ.Id)
 			}
@@ -611,11 +588,10 @@ func TestDecimalStringLiteralOutOfExactDomainKeepsRealCoercion(t *testing.T) {
 		"0." + strings.Repeat("0", 79) + "1",
 	} {
 		t.Run(value, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
+			expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{
 				makePreparedDecimalComparisonColumn(decimalType),
 				makePlan2StringConstExprWithType(value),
 			})
-			require.NoError(t, err)
 			for _, arg := range expr.GetF().Args {
 				require.Equal(t, int32(types.T_float64), arg.Typ.Id)
 			}
@@ -626,11 +602,10 @@ func TestDecimalStringLiteralOutOfExactDomainKeepsRealCoercion(t *testing.T) {
 func TestDecimalStringLiteralWithoutCommonExactDomainKeepsRealCoercion(t *testing.T) {
 	ctx := context.Background()
 	value := "0." + strings.Repeat("0", 75) + "1"
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
+	expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{
 		makePreparedDecimalComparisonColumn(types.New(types.T_decimal256, 76, 0)),
 		makePlan2StringConstExprWithType(value),
 	})
-	require.NoError(t, err)
 	for _, arg := range expr.GetF().Args {
 		require.Equal(t, int32(types.T_float64), arg.Typ.Id)
 	}
@@ -646,19 +621,15 @@ func TestDecimalRuntimeStringComparisonsKeepRealCoercion(t *testing.T) {
 		{name: "non-numeric literal", expr: makePlan2StringConstExprWithType("not-a-number")},
 		{name: "null literal", expr: MakePlan2NullTextConstExprWithType("")},
 		{name: "raw binary literal", expr: makePlan2StringConstExprWithType("9007199254740992.0001", true)},
-		{name: "varchar column", expr: &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1}},
-		}},
+		{name: "varchar column", expr: GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 1)},
 	}
 
 	for _, tc := range controls {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*planpb.Expr{
+			expr := mustBindFunction(t, ctx, "<=>", []*planpb.Expr{
 				makePreparedDecimalComparisonColumn(decimalType),
 				DeepCopyExpr(tc.expr),
 			})
-			require.NoError(t, err)
 			for _, arg := range expr.GetF().Args {
 				require.Equal(t, int32(types.T_float64), arg.Typ.Id)
 			}
@@ -741,16 +712,11 @@ func firstPreparedDecimalComparisonLiteral(expr *planpb.Expr) *planpb.Literal {
 }
 
 func TestPreparedDecimalComparisonPlannerReplacementAndReuse(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	decimalType := types.New(types.T_decimal128, 20, 4)
 	mock.ctxt.tables["part"].Cols[7].Typ = makePlan2Type(&decimalType)
 
-	logicPlan, err := runOneStmt(
-		mock,
-		t,
-		"prepare decimal_cmp from 'select p_partkey from part where p_retailprice <=> ?'",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "prepare decimal_cmp from 'select p_partkey from part where p_retailprice <=> ?'")
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	original := findPreparedDecimalComparisonInPlan(prepare.Plan, "<=>")

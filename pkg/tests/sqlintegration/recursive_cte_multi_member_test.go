@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
@@ -35,26 +35,21 @@ func TestRecursiveCTEMultiMemberCancellationAndPreparedReuse(t *testing.T) {
 }
 
 func testRecursiveCTEMultiMemberCancellationAndPreparedReuse(t *testing.T, cluster embed.Cluster) {
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
 	port := cn.GetServiceConfig().CN.Frontend.Port
 
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	observer, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	observer := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	observer.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, observer.Close()) })
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	_, err = conn.ExecContext(ctx, "SET cte_max_recursion_depth = 4294967295")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "SET cte_max_recursion_depth = 4294967295")
 	var connectionID uint64
 	require.NoError(t, conn.QueryRowContext(ctx, "SELECT connection_id()").Scan(&connectionID))
 
@@ -84,7 +79,7 @@ func testRecursiveCTEMultiMemberCancellationAndPreparedReuse(t *testing.T, clust
 
 	// The second member is empty for the anchor, then emits (1,1); this pins
 	// the next frontier after the first member has already advanced to n=2.
-	stmt, err := conn.PrepareContext(ctx, `WITH RECURSIVE r(n, member_id) AS (
+	stmt := testutils.RequirePrepare(t, ctx, conn, `WITH RECURSIVE r(n, member_id) AS (
   SELECT 0, 0
   UNION DISTINCT
   SELECT n + 1 + COALESCE(CASE WHEN n = 2 THEN trigger_fault_point(?) ELSE 0 END, 0), 0
@@ -93,7 +88,6 @@ func testRecursiveCTEMultiMemberCancellationAndPreparedReuse(t *testing.T, clust
   SELECT 1, 1 FROM r WHERE n = 1
 )
 SELECT COUNT(*) FROM r`)
-	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, stmt.Close()) })
 
 	queryCtx, queryCancel := context.WithCancel(context.Background())
@@ -169,9 +163,8 @@ SELECT COUNT(*) FROM r`)
 		}
 	}
 
-	_, err = observer.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", connectionID))
-	require.NoError(t, err)
-	_, err = fault.RemoveFaultPoint(ctx, waiters)
+	testutils.RequireExec(t, ctx, observer, fmt.Sprintf("KILL QUERY %d", connectionID))
+	_, err := fault.RemoveFaultPoint(ctx, waiters)
 	require.NoError(t, err)
 	_, err = fault.RemoveFaultPoint(ctx, barrier)
 	require.NoError(t, err)

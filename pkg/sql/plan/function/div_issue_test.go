@@ -44,16 +44,11 @@ func TestDecimal128IntDivCorrectness(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tcc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal128{tc.left}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal128{tc.right}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{tc.expected}, []bool{false}),
-			integerDivFn,
+		checkNamedFunction(t, proc, integerDivFn, tc.info,
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{tc.expected}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{tc.left}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{tc.right}, nil),
 		)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
 	}
 }
 

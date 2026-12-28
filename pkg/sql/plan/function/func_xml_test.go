@@ -153,8 +153,7 @@ func TestXMLRegistration(t *testing.T) {
 				args[i] = typ.ToType()
 				exprs[i] = &plan.Expr{Typ: plan.Type{Id: int32(typ), NotNullable: true}}
 			}
-			r, err := GetFunctionByName(context.Background(), tc.name, args)
-			require.NoError(t, err)
+			r := mustResolveFunction(t, context.Background(), tc.name, args)
 			require.Equal(t, tc.id, r.fid)
 			require.Equal(t, types.T_text, r.retType.Oid)
 			require.Equal(t, int32(types.MaxLongTextLen), r.retType.Width)
@@ -187,12 +186,11 @@ func TestXMLScalarPublicEntrypoints(t *testing.T) {
 		{"<a>\v2</a>", `sum(/a)`, `2`},
 	} {
 		t.Run(tc.path+"/"+tc.xml, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, ExtractValue,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.xml}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.path}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil), ExtractValue)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 }
@@ -223,13 +221,12 @@ func TestXMLUpdateOracle(t *testing.T) {
 		{`<a k="7">t<b k="8">u</b></a>`, `/a//@k//.`, `z`, `<a k="7">t<b k="8">u</b></a>`},
 	} {
 		t.Run(tc.path+tc.xml, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, UpdateXML,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.xml}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.path}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.replacement}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil), UpdateXML)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 }
@@ -255,13 +252,12 @@ func TestXMLUpdateTextTargets(t *testing.T) {
 		{"attribute context", `<a k="7"/>`, "/a/@k/text()", `<a q/>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+			checkFunction(t, proc, UpdateXML,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.xml}, nil),
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.path}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{"q"}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil), UpdateXML)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			)
 		})
 	}
 	doc := vector.NewConstNull(types.T_varchar.ToType(), 1, proc.Mp())

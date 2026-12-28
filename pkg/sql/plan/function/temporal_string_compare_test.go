@@ -64,16 +64,14 @@ func TestTimeStringComparisonOperatorsRequestDefaultTimeCasts(t *testing.T) {
 
 	for _, operator := range []string{"=", "<=>", "!=", ">", ">=", "<", "<="} {
 		t.Run(operator, func(t *testing.T) {
-			get, err := GetFunctionByName(ctx, operator, []types.Type{timeType, varcharType})
-			require.NoError(t, err)
+			get := mustResolveFunction(t, ctx, operator, []types.Type{timeType, varcharType})
 			targets, shouldCast := get.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, []types.Type{timeType, timeType}, targets)
 		})
 	}
 
-	get, err := GetFunctionByName(ctx, "between", []types.Type{timeType, varcharType, varcharType})
-	require.NoError(t, err)
+	get := mustResolveFunction(t, ctx, "between", []types.Type{timeType, varcharType, varcharType})
 	targets, shouldCast := get.ShouldDoImplicitTypeCast()
 	require.True(t, shouldCast)
 	require.Equal(t, []types.Type{timeType, timeType, timeType}, targets)
@@ -84,8 +82,7 @@ func TestTimeStringBetweenUsesDefaultTimeType(t *testing.T) {
 	timeType := types.T_time.ToTypeWithScale(6)
 	varcharType := types.T_varchar.ToType()
 
-	get, err := GetFunctionByName(ctx, "between", []types.Type{timeType, varcharType, varcharType})
-	require.NoError(t, err)
+	get := mustResolveFunction(t, ctx, "between", []types.Type{timeType, varcharType, varcharType})
 	targets, shouldCast := get.ShouldDoImplicitTypeCast()
 	require.True(t, shouldCast)
 	require.Equal(t, []types.Type{timeType, timeType, timeType}, targets)

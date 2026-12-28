@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -37,8 +38,7 @@ import (
 // first failure so a failed cell cannot contaminate another cell's fixture.
 func TestInventoryCASBasic(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
@@ -77,12 +77,10 @@ func TestInventoryCASOrdinaryPublicRC(t *testing.T) {
 	// Match package/coverage execution, where an earlier scenario leaves the
 	// canonical fixture idle but still owning the process-wide cluster lease.
 	shared := func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		var one int
 		require.NoError(t, db.QueryRowContext(ctx, "select 1").Scan(&one))
@@ -137,8 +135,7 @@ func testInventoryCASOrder(t *testing.T, table string, public bool, isolation pb
 func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.TxnIsolation, first int, restart, interfere bool) func(embed.Cluster) {
 	t.Helper()
 	return func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		require.Zero(t, cn.GetServiceConfig().CN.Engine.CNTransferTxnLifespanThreshold)
@@ -173,8 +170,7 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 			require.NoError(t, e)
 			r.Close()
 		}
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxIdleConns(0)
 		exec("create database nr_cas_probe")
@@ -202,8 +198,7 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 		read := func(ctx context.Context, label string) [][3]uint64 {
 			t.Helper()
 			// A fresh session and autocommit read, not either writer's workspace.
-			conn, e := db.Conn(ctx)
-			require.NoError(t, e)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 			rows, e := conn.QueryContext(ctx, "select account_id,database_id,epoch from "+table+" order by account_id,database_id,epoch")
 			require.NoError(t, e)
@@ -240,8 +235,7 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 			var otherConnID uint32
 			var otherTxnID string
 			for i := range 2 {
-				conn, e := db.Conn(ctx)
-				require.NoError(t, e)
+				conn := testutils.RequireConn(t, ctx, db)
 				defer conn.Close()
 				require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connIDs[i]))
 				require.NotZero(t, connIDs[i])
@@ -252,10 +246,10 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 				if isolation == pbtxn.TxnIsolation_RC {
 					level = "read committed"
 				}
-				_, e = conn.ExecContext(ctx, "set session transaction isolation level "+level)
-				require.NoError(t, e)
+				testutils.RequireExec(t, ctx, conn, "set session transaction isolation level "+level)
 				previous := testContext.SetTxnModeTestConfig(mode)
 				defer testContext.SetTxnModeTestConfig(previous)
+				var e error
 				transactions[i], e = conn.BeginTx(ctx, nil)
 				require.NoError(t, e)
 				defer transactions[i].Rollback()
@@ -268,11 +262,11 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 				if interfere && i == 0 {
 					// Keep an unrelated SQL user transaction active while both
 					// writers are identified, as background tasks can be in CI.
-					otherConn, otherErr := db.Conn(ctx)
-					require.NoError(t, otherErr)
+					otherConn := testutils.RequireConn(t, ctx, db)
 					defer otherConn.Close()
 					require.NoError(t, otherConn.QueryRowContext(ctx, "select connection_id()").Scan(&otherConnID))
 					require.NotZero(t, otherConnID)
+					var otherErr error
 					otherTxn, otherErr = otherConn.BeginTx(ctx, nil)
 					require.NoError(t, otherErr)
 					defer otherTxn.Rollback()
@@ -368,7 +362,7 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 		}
 		t.Logf("CAS_COMMIT first=%v second=%v", commits[0], commits[1])
 		service := cn.RawService().(cnservice.Service)
-		_, err = service.GetTxnClient().WaitLogTailAppliedAt(ctx, service.GetTxnClient().GetLatestCommitTS())
+		_, err := service.GetTxnClient().WaitLogTailAppliedAt(ctx, service.GetTxnClient().GetLatestCommitTS())
 		require.NoError(t, err)
 		final := read(ctx, "committed")
 		require.Equal(t, final, read(ctx, "fresh-session-reread"))
@@ -441,12 +435,10 @@ func withInventoryCASClusterThreshold(t *testing.T, threshold time.Duration, fn 
 // logical epoch update, and transfer must remain enabled.
 func TestInventoryCASRCTransfer(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		exec := func(q string) { t.Helper(); _, e := db.ExecContext(ctx, q); require.NoError(t, e) }
 		exec("create database nr_transfer_probe")
@@ -456,11 +448,9 @@ func TestInventoryCASRCTransfer(t *testing.T) {
 		tc := moruntime.MustGetTestingContext(cn.ServiceID())
 		previous := tc.SetTxnModeTestConfig(moruntime.TxnModeTestConfig{AccountID: 0, Mode: pbtxn.TxnMode_Optimistic, Enabled: true})
 		defer tc.SetTxnModeTestConfig(previous)
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "set session transaction isolation level read committed")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set session transaction isolation level read committed")
 		tx, err := conn.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
@@ -515,12 +505,10 @@ func TestInventoryCASRCTransfer(t *testing.T) {
 
 func TestInventoryCASPessimisticRC(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		exec := func(q string) { t.Helper(); _, e := db.ExecContext(ctx, q); require.NoError(t, e) }
 		exec("create database nr_pess_probe")
@@ -528,12 +516,11 @@ func TestInventoryCASPessimisticRC(t *testing.T) {
 		exec("create table nr_pess_probe.inventory(id int primary key,epoch int)")
 		exec("insert into nr_pess_probe.inventory values(1,1)")
 		// Keep a legitimate SI transaction active across both writer checks.
-		other, err := db.Conn(ctx)
-		require.NoError(t, err)
+		other := testutils.RequireConn(t, ctx, db)
 		defer other.Close()
 		var otherConnID uint32
 		require.NoError(t, other.QueryRowContext(ctx, "select connection_id()").Scan(&otherConnID))
-		_, err = other.ExecContext(ctx, "set session transaction isolation level repeatable read")
+		_, err := other.ExecContext(ctx, "set session transaction isolation level repeatable read")
 		require.NoError(t, err)
 		otherTxn, err := other.BeginTx(ctx, nil)
 		require.NoError(t, err)
@@ -546,8 +533,7 @@ func TestInventoryCASPessimisticRC(t *testing.T) {
 		var writerIDs [2]string
 		var txs [2]*sql.Tx
 		for i := range 2 {
-			conn, e := db.Conn(ctx)
-			require.NoError(t, e)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 			require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connIDs[i]))
 			require.NotZero(t, connIDs[i])
@@ -555,8 +541,8 @@ func TestInventoryCASPessimisticRC(t *testing.T) {
 			if i > 0 {
 				require.NotEqual(t, connIDs[0], connIDs[i])
 			}
-			_, e = conn.ExecContext(ctx, "set session transaction isolation level read committed")
-			require.NoError(t, e)
+			testutils.RequireExec(t, ctx, conn, "set session transaction isolation level read committed")
+			var e error
 			txs[i], e = conn.BeginTx(ctx, nil)
 			require.NoError(t, e)
 			defer txs[i].Rollback()
@@ -596,8 +582,7 @@ func TestInventoryCASPessimisticRC(t *testing.T) {
 // revalidation the sole guard after the deliberately failed explicit advance.
 func TestInventoryCASFailedValidationCommit(t *testing.T) {
 	withInventoryCASClusterThreshold(t, time.Hour, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		value, ok := moruntime.ServiceRuntime(cn.ServiceID()).GetGlobalVariables(moruntime.InternalSQLExecutor)
@@ -607,8 +592,7 @@ func TestInventoryCASFailedValidationCommit(t *testing.T) {
 		exec := func(q string) { t.Helper(); r, e := sqlExec.Exec(ctx, q, opts); require.NoError(t, e); r.Close() }
 		exec("create database cas_failed_validation")
 		defer exec("drop database cas_failed_validation")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		for _, cancelled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("cancelled=%v", cancelled), func(t *testing.T) {

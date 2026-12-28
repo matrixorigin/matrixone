@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"math"
 	"net"
@@ -29,6 +28,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 // issue26725BitTypeConn rewrites one prepared execute packet after the driver
@@ -109,8 +109,7 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		var connMu sync.Mutex
 		var bitConn *issue26725BitTypeConn
@@ -125,9 +124,8 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 			connMu.Unlock()
 			return wrapped, nil
 		})
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@issue26725bit(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		defer db.Close()
@@ -139,15 +137,15 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db,
 			"create table "+dbName+".t64(id bigint primary key, b bit(64))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table "+dbName+".sql_prepare_t64(id bigint primary key, b bit(64))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"prepare issue26725_sql_prepare from 'insert into "+dbName+".sql_prepare_t64 values (?, ?)' ")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 9, @issue26725_bit = 5.0")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 9, @issue26725_bit = 5.0")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_sql_prepare using @issue26725_id, @issue26725_bit")
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue26725_sql_prepare")
 		var sqlPrepareBitValue string
@@ -155,11 +153,9 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 			"select cast(b as unsigned) from "+dbName+".sql_prepare_t64 where id = 9").Scan(&sqlPrepareBitValue))
 		require.Equal(t, "5", sqlPrepareBitValue)
 
-		stmt, err := db.PrepareContext(ctx,
-			"insert into "+dbName+".t64(id, b) values (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "insert into "+dbName+".t64(id, b) values (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)")
 		defer stmt.Close()
-		_, err = stmt.ExecContext(ctx,
+		_, err := stmt.ExecContext(ctx,
 			int64(1), int64(-6109877384019645241),
 			int64(2), int64(-1),
 			int64(3), int64(5),
@@ -182,9 +178,7 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		require.False(t, rows.Next())
 		require.NoError(t, rows.Err())
 
-		singleStmt, err := db.PrepareContext(ctx,
-			"insert into "+dbName+".t64(id, b) values (?, ?)")
-		require.NoError(t, err)
+		singleStmt := testutils.RequirePrepare(t, ctx, db, "insert into "+dbName+".t64(id, b) values (?, ?)")
 		defer singleStmt.Close()
 		_, err = singleStmt.ExecContext(ctx, int64(6), "5")
 		require.NoError(t, err)
@@ -234,27 +228,27 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		require.Equal(t, "5", floatValue)
 
 		// SQL PREPARE/EXECUTE must preserve the numeric type of user variables too.
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"prepare issue26725_sql from 'insert into "+dbName+".t64(id, b) values (?, ?)'")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 9, @issue26725_bit = 5.0")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 9, @issue26725_bit = 5.0")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_sql using @issue26725_id, @issue26725_bit")
 		var sqlPrepareValue string
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select cast(b as unsigned) from "+dbName+".t64 where id = 9").Scan(&sqlPrepareValue))
 		require.Equal(t, "5", sqlPrepareValue)
 
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 10, @issue26725_bit = 5")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 10, @issue26725_bit = 5")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_sql using @issue26725_id, @issue26725_bit")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 11, @issue26725_bit = '5'")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 11, @issue26725_bit = '5'")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_sql using @issue26725_id, @issue26725_bit")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 12, @issue26725_bit = true")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 12, @issue26725_bit = true")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_sql using @issue26725_id, @issue26725_bit")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 13, @issue26725_bit = b'101'")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 13, @issue26725_bit = b'101'")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_sql using @issue26725_id, @issue26725_bit")
 		rows, err = db.QueryContext(ctx,
 			"select cast(b as unsigned) from "+dbName+".t64 where id between 10 and 13 order by id")
@@ -269,18 +263,18 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		require.False(t, rows.Next())
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
-		execSQLRequire(t, ctx, db, "deallocate prepare issue26725_sql")
+		testutils.RequireExec(t, ctx, db, "deallocate prepare issue26725_sql")
 
 		// Direct user-variable expressions use a different executor from
 		// EXECUTE USING and must preserve the same source conversion semantics.
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 14, @issue26725_bit = 5.0")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 14, @issue26725_bit = 5.0")
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) values (@issue26725_id, @issue26725_bit)")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 15, @issue26725_bit = '5'")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 15, @issue26725_bit = '5'")
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) values (@issue26725_id, @issue26725_bit)")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 16, @issue26725_bit = true")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 16, @issue26725_bit = true")
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) values (@issue26725_id, @issue26725_bit)")
 		rows, err = db.QueryContext(ctx,
 			"select cast(b as unsigned) from "+dbName+".t64 where id between 14 and 16 order by id")
@@ -299,25 +293,22 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		// Prepared multi-assignment SET uses an evaluate/apply transaction in the
 		// frontend. Each assignment must retain its own source category across that
 		// staging step, including when the same statement is rebound to text.
-		setStmt, err := db.PrepareContext(ctx, "set @issue26725_id = ?, @issue26725_bit = ?")
-		require.NoError(t, err)
+		setStmt := testutils.RequirePrepare(t, ctx, db, "set @issue26725_id = ?, @issue26725_bit = ?")
 		defer setStmt.Close()
 		_, err = setStmt.ExecContext(ctx, int64(17), float64(5))
 		require.NoError(t, err)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) values (@issue26725_id, @issue26725_bit)")
-		rollbackStmt, err := db.PrepareContext(ctx,
-			"set @issue26725_bit = ?, @issue26725_failure = "+
-				"(select id from "+dbName+".t64 where id in (1, 2))")
-		require.NoError(t, err)
+		rollbackStmt := testutils.RequirePrepare(t, ctx, db, "set @issue26725_bit = ?, @issue26725_failure = "+
+			"(select id from "+dbName+".t64 where id in (1, 2))")
 		defer rollbackStmt.Close()
 		_, err = rollbackStmt.ExecContext(ctx, "5")
 		require.Error(t, err)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) values (19, @issue26725_bit)")
 		_, err = setStmt.ExecContext(ctx, int64(18), "5")
 		require.NoError(t, err)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) values (@issue26725_id, @issue26725_bit)")
 		rows, err = db.QueryContext(ctx,
 			"select cast(b as unsigned) from "+dbName+".t64 where id between 17 and 19 order by id")
@@ -335,29 +326,25 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 
 		// Transparent SELECT/derived-table shapes must not erase provenance, while
 		// an explicit cast to CHAR must deliberately switch back to byte semantics.
-		derivedStmt, err := db.PrepareContext(ctx,
-			"insert into "+dbName+".t64(id, b) select ?, x from (select ? as x) d")
-		require.NoError(t, err)
+		derivedStmt := testutils.RequirePrepare(t, ctx, db, "insert into "+dbName+".t64(id, b) select ?, x from (select ? as x) d")
 		defer derivedStmt.Close()
 		_, err = derivedStmt.ExecContext(ctx, int64(20), float64(5))
 		require.NoError(t, err)
 		_, err = derivedStmt.ExecContext(ctx, int64(21), "5")
 		require.NoError(t, err)
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 22, @issue26725_bit = 5.0")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 22, @issue26725_bit = 5.0")
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) select id, x from "+
 				"(select @issue26725_id as id, @issue26725_bit as x) d")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 23, @issue26725_bit = '5'")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 23, @issue26725_bit = '5'")
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) select id, x from "+
 				"(select @issue26725_id as id, @issue26725_bit as x) d")
-		castSetStmt, err := db.PrepareContext(ctx,
-			"set @issue26725_id = ?, @issue26725_bit = cast(? as char)")
-		require.NoError(t, err)
+		castSetStmt := testutils.RequirePrepare(t, ctx, db, "set @issue26725_id = ?, @issue26725_bit = cast(? as char)")
 		defer castSetStmt.Close()
 		_, err = castSetStmt.ExecContext(ctx, int64(24), float64(5))
 		require.NoError(t, err)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) values (@issue26725_id, @issue26725_bit)")
 		rows, err = db.QueryContext(ctx,
 			"select cast(b as unsigned) from "+dbName+".t64 where id between 20 and 24 order by id")
@@ -376,7 +363,7 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		// Derived VALUES and ON DUPLICATE KEY UPDATE bind assignment markers
 		// through separate numeric-context entry points. Reusing each statement
 		// across source domains must keep the same BIT assignment semantics.
-		execSQLRequire(t, ctx, db, "insert into "+dbName+".t64(id, b) values (933, 0)")
+		testutils.RequireExec(t, ctx, db, "insert into "+dbName+".t64(id, b) values (933, 0)")
 		upsertStmt, err := db.PrepareContext(ctx,
 			"insert into "+dbName+".t64(id, b) values (?, 0) on duplicate key update b = ?")
 		require.NoError(t, err)
@@ -420,36 +407,32 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		// Aggregates materialize a new result vector. Aggregates that return an
 		// unchanged input value must preserve numeric-vs-string source semantics
 		// across that boundary for both protocol and SQL prepared statements.
-		materializedStmt, err := db.PrepareContext(ctx,
-			"insert into "+dbName+".t64(id, b) select ?, min(?) from "+dbName+".t64")
-		require.NoError(t, err)
+		materializedStmt := testutils.RequirePrepare(t, ctx, db, "insert into "+dbName+".t64(id, b) select ?, min(?) from "+dbName+".t64")
 		defer materializedStmt.Close()
 		_, err = materializedStmt.ExecContext(ctx, int64(25), float64(5))
 		require.NoError(t, err)
 		_, err = materializedStmt.ExecContext(ctx, int64(26), "5")
 		require.NoError(t, err)
-		windowStmt, err := db.PrepareContext(ctx,
-			"insert into "+dbName+".t64(id, b) select ?, min(?) over() from "+dbName+".t64 limit 1")
-		require.NoError(t, err)
+		windowStmt := testutils.RequirePrepare(t, ctx, db, "insert into "+dbName+".t64(id, b) select ?, min(?) over() from "+dbName+".t64 limit 1")
 		defer windowStmt.Close()
 		_, err = windowStmt.ExecContext(ctx, int64(27), float64(5))
 		require.NoError(t, err)
 		_, err = windowStmt.ExecContext(ctx, int64(28), "5")
 		require.NoError(t, err)
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"prepare issue26725_agg from 'insert into "+dbName+
 				".t64(id, b) select ?, min(?) from "+dbName+".t64'")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 29, @issue26725_bit = 5.0")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 29, @issue26725_bit = 5.0")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_agg using @issue26725_id, @issue26725_bit")
-		execSQLRequire(t, ctx, db, "set @issue26725_id = 30, @issue26725_bit = '5'")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "set @issue26725_id = 30, @issue26725_bit = '5'")
+		testutils.RequireExec(t, ctx, db,
 			"execute issue26725_agg using @issue26725_id, @issue26725_bit")
-		execSQLRequire(t, ctx, db, "deallocate prepare issue26725_agg")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "deallocate prepare issue26725_agg")
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) select 31, min(5.0) from "+dbName+".t64")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t64(id, b) select 32, min('5') from "+dbName+".t64")
 
 		rows, err = db.QueryContext(ctx,
@@ -467,7 +450,7 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		require.NoError(t, rows.Close())
 		// Stored-procedure locals are string-backed at runtime for DECIMAL and
 		// YEAR, so EXECUTE USING must use the declaration from the same scope.
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create procedure "+dbName+".issue26725_local_types() 'begin "+
 				"declare d decimal(10,2) default 5.00; "+
 				"declare y year default 2024; "+
@@ -476,7 +459,7 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 				".t64(id, b) values (33, ?), (34, ?), (35, ?)''; "+
 				"execute issue26725_local using @d, @y, @s; "+
 				"deallocate prepare issue26725_local; end'")
-		execSQLRequire(t, ctx, db, "call "+dbName+".issue26725_local_types()")
+		testutils.RequireExec(t, ctx, db, "call "+dbName+".issue26725_local_types()")
 		rows, err = db.QueryContext(ctx,
 			"select cast(b as unsigned) from "+dbName+".t64 where id between 33 and 35 order by id")
 		require.NoError(t, err)
@@ -491,20 +474,16 @@ func TestIssue26725PreparedBit64Numeric(t *testing.T) {
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table "+dbName+".t63(id bigint primary key, b bit(63))")
-		narrowStmt, err := db.PrepareContext(ctx,
-			"insert into "+dbName+".t63(id, b) values (?, ?)")
-		require.NoError(t, err)
+		narrowStmt := testutils.RequirePrepare(t, ctx, db, "insert into "+dbName+".t63(id, b) values (?, ?)")
 		defer narrowStmt.Close()
 		_, err = narrowStmt.ExecContext(ctx, int64(1), int64(-1))
 		require.ErrorContains(t, err, "data out of range")
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table "+dbName+".t3(id bigint primary key, b bit(3))")
-		ignoreStmt, err := db.PrepareContext(ctx,
-			"insert ignore into "+dbName+".t3(id, b) values (?, ?), (?, ?)")
-		require.NoError(t, err)
+		ignoreStmt := testutils.RequirePrepare(t, ctx, db, "insert ignore into "+dbName+".t3(id, b) values (?, ?), (?, ?)")
 		defer ignoreStmt.Close()
 		_, err = ignoreStmt.ExecContext(ctx,
 			int64(1), int64(8),

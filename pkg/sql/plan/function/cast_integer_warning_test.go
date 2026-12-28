@@ -43,14 +43,11 @@ func TestExplicitCastTextToIntegerWarnsInteger(t *testing.T) {
 		} else {
 			targetInput = NewFunctionTestInput(target.ToType(), []uint64{}, nil)
 		}
-		testCase := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"42tail"}, nil),
-				targetInput,
-			},
-			expect, NewExplicitCast)
-		succeed, info := testCase.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewExplicitCast,
+			expect,
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"42tail"}, nil),
+			targetInput,
+		)
 
 		require.NotEmpty(t, session.warnings, target.String())
 		for _, w := range session.warnings {

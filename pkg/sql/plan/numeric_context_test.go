@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -61,7 +60,7 @@ func TestPreparedNumericContextParameterTypes(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -85,12 +84,11 @@ func TestNumericContextLeavesOrdinaryArithmeticOnOriginalPath(t *testing.T) {
 	}
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, optimizer.CurrentContext(), stmts[0])
 		})
 	}
 }
@@ -115,7 +113,7 @@ func TestIssue28396StringFunctionNumericPrefixArguments(t *testing.T) {
 		"select left('abcdef', n_name) from nation",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			_, err := runOneExprStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 		})
 	}
@@ -146,13 +144,12 @@ func TestIssue28396StringFunctionNumericPrefixResults(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			pl, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			pl, err := runOneExprStmt(newTestOptimizer(t), t, test.sql)
 			require.NoError(t, err)
 			proc := testutil.NewProc(t)
 			defer proc.Free()
 			expr := pl.GetQuery().Nodes[1].ProjectList[0]
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, nil, nil)
 			require.NoError(t, err)
@@ -162,7 +159,7 @@ func TestIssue28396StringFunctionNumericPrefixResults(t *testing.T) {
 }
 
 func TestNumericContextModWithoutParametersInPrepareMode(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), "select mod(2024, 4)", 1)
 	require.NoError(t, err)
 
@@ -172,7 +169,7 @@ func TestNumericContextModWithoutParametersInPrepareMode(t *testing.T) {
 }
 
 func TestNumericContextUsesFunctionSpecificPreparedDomain(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), "select ? + abs(?)", 1)
 	require.NoError(t, err)
 
@@ -213,7 +210,7 @@ func TestPreparedNumericContextUsesColumnSiblingType(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -273,7 +270,7 @@ func TestPreparedNumericContextTreatsBitColumnAsUnsignedBigint(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			optimizer.ctxt.tables["nation"].Cols[2].Typ = makePlan2Type(typePtrForPlanTest(
 				types.New(types.T_bit, 64, 0),
 			))
@@ -335,7 +332,7 @@ func TestPreparedNumericContextCoversUnaryAndModFunction(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -363,7 +360,7 @@ func TestPreparedNumericContextCoversBinaryOperators(t *testing.T) {
 
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
@@ -398,7 +395,7 @@ func TestNumericContextDoesNotCrossComparisonOrTemporalBoundary(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -419,7 +416,7 @@ func TestPreparedNumericContextPreservesTemporalSubtraction(t *testing.T) {
 
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
@@ -430,7 +427,7 @@ func TestPreparedNumericContextPreservesTemporalSubtraction(t *testing.T) {
 }
 
 func TestPreparedNumericInspectionPreservesGroupAndAliasState(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := mysql.Parse(
 		optimizer.CurrentContext().GetContext(),
 		"select (? + ?) + N_REGIONKEY as numeric_alias from nation group by N_REGIONKEY order by numeric_alias",
@@ -485,7 +482,7 @@ func TestPreparedNumericContextMergesExactSiblingTypes(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -510,7 +507,7 @@ func TestPreparedNumericContextUsesCorrelatedColumnType(t *testing.T) {
 		"select (select ? + N_REGIONKEY) from nation",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), sql, 1)
 			require.NoError(t, err)
 
@@ -526,7 +523,7 @@ func TestPreparedNumericContextUsesCorrelatedColumnType(t *testing.T) {
 }
 
 func TestNumericColumnTypeScopeLookup(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	parent := NewBindContext(builder, nil)
 	parent.binder = NewWhereBinder(builder, parent)
 	parentBinding := numericTestBinding("scope_table", "scope_col", types.T_int64.ToType())
@@ -589,7 +586,7 @@ func TestPreparedDirectCastKeepsOriginalParameterPath(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -614,7 +611,7 @@ func TestPreparedCastPropagatesContextOnlyIntoArithmetic(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
@@ -697,7 +694,7 @@ func TestPreparedNumericLiteralStrength(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := mysql.Parse(optimizer.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 

@@ -20,7 +20,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -43,8 +42,7 @@ func TestCRC32DefaultPreserveRejectsConvertedInput(t *testing.T) {
 			Expr:         legacyCRC32Expr(),
 		},
 	}
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 
@@ -78,8 +76,7 @@ func TestCRC32DefaultPreserveKeepsMatchingInput(t *testing.T) {
 			Expr:         legacyCRC32Expr(),
 		},
 	}
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t(c bigint unsigned default (crc32(j)))")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	matching := []*planpb.ColDef{
@@ -100,7 +97,7 @@ func TestCRC32DefaultAlterRejectsConvertedInput(t *testing.T) {
 		"alter table constraint_test.t_on_update_gen change column val val varchar(32), algorithm=copy",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			base.Indexes = nil
 			base.Name2ColIndex = make(map[string]int32, len(base.Cols))
@@ -148,8 +145,7 @@ func TestCRC32UnchangedDefaultClauseRejectsConvertedSiblingInput(t *testing.T) {
 			Expr:         legacyCRC32Expr(),
 		},
 	}
-	stmt, err := mysql.ParseOne(proc.Ctx, "create table t(c bigint unsigned not null default (crc32(j)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "create table t(c bigint unsigned not null default (crc32(j)))")
 	defer stmt.Free()
 	col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	preserved, err := unchangedCRC32ColumnClauses(proc.Ctx, source, col, typ, proc)
@@ -168,7 +164,7 @@ func TestCRC32UnchangedDefaultClauseRejectsConvertedSiblingInput(t *testing.T) {
 // default binding. A JSON-to-BIGINT conversion on the hashed input must
 // fail that rebuild instead of publishing stale overload-0 metadata.
 func TestCRC32DefaultCopyRebuildRejectsConvertedInput(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	built, err := runOneStmt(mock, t,
 		"create table t_on_update_gen(j json, c bigint unsigned default (crc32(j)))")
 	require.NoError(t, err)
