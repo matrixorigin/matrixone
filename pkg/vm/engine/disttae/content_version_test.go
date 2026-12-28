@@ -150,7 +150,17 @@ func TestContentVersionsFollowPublishedRowsAndObjects(t *testing.T) {
 	require.NoError(t, updatePartitionOfPush(ctx, e, &logtail.TableLogtail{Table: table, Ts: &stamp}, true, time.Now(), false, stamp))
 	read(after[:])
 	require.Equal(t, before, after)
-	for _, kind := range []api.Entry_EntryType{api.Entry_Insert, api.Entry_DataObject, api.Entry_TombstoneObject} {
+	for _, tc := range []struct {
+		kind         api.Entry_EntryType
+		physicalOnly bool
+	}{
+		{api.Entry_Insert, false},
+		{api.Entry_DataObject, true},
+		{api.Entry_TombstoneObject, true},
+		{api.Entry_DataObject, false},
+		{api.Entry_TombstoneObject, false},
+	} {
+		kind := tc.kind
 		stamp.PhysicalTime++
 		commit := types.TimestampToTS(stamp)
 		var bat *batch.Batch
@@ -183,11 +193,16 @@ func TestContentVersionsFollowPublishedRowsAndObjects(t *testing.T) {
 		}
 		proto, err := batch.BatchToProtoBatch(bat)
 		require.NoError(t, err)
-		tail := &logtail.TableLogtail{Table: table, Ts: &stamp, Commands: []api.Entry{{DatabaseId: 10, TableId: 42, DatabaseName: "app", TableName: "t", EntryType: kind, Bat: proto}}}
+		tail := &logtail.TableLogtail{Table: table, Ts: &stamp, PhysicalOnly: tc.physicalOnly, Commands: []api.Entry{{DatabaseId: 10, TableId: 42, DatabaseName: "app", TableName: "t", EntryType: kind, Bat: proto}}}
 		require.NoError(t, updatePartitionOfPush(ctx, e, tail, true, time.Now(), false, stamp))
 		bat.Clean(pool)
 		read(after[:])
-		require.NotEqual(t, before, after)
+		if tc.physicalOnly {
+			require.Equal(t, before, after, "a scan started before compaction is still valid")
+			require.True(t, e.ReadTableContentVersions(ctx, stamp, deps, after[:]))
+		} else {
+			require.NotEqual(t, before, after)
+		}
 		state := e.GetOrCreateLatestPart(ctx, 0, 10, 42).Snapshot()
 		if kind == api.Entry_Insert {
 			it := state.NewRowsIter(commit, nil, false)
