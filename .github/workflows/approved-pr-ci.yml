@@ -26,7 +26,7 @@ jobs:
       checks: write
       actions: read
       pull-requests: read
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     env:
       PHASE: start
@@ -72,7 +72,7 @@ jobs:
     # Close the check even when the whole workflow was cancelled during tests.
     if: always() && needs.start.outputs.check_id != ''
     permissions: *publish
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     env:
       PHASE: finish
