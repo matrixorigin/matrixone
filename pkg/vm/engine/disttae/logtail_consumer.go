@@ -1035,14 +1035,7 @@ func (c *PushClient) completeFirstConnect(e *Engine) {
 	// Serialize readiness with pause and stream failure. A failed first
 	// connection must recover through connect's existing reconnect branch
 	// before admitting transactions.
-	needsPause := false
-	if !c.mu.paused {
-		if c.subscriber.isClientBroken() {
-			needsPause = true
-		} else {
-			e.setPushClientStatus(true)
-		}
-	}
+	needsPause := !c.mu.paused && !e.setPushClientStatus(true)
 	close(c.connector.firstReplayDone)
 	c.mu.Unlock()
 	if needsPause {
@@ -1056,13 +1049,27 @@ func (c *PushClient) completeReconnect(e *Engine) bool {
 		c.mu.Unlock()
 		return false
 	}
-	if c.subscriber.isClientBroken() {
-		c.mu.Unlock()
+	ready := e.setPushClientStatus(true)
+	c.mu.Unlock()
+	if !ready {
 		c.pause(true)
+	}
+	return ready
+}
+
+// publishReady commits both flags before subscribers can observe readiness. The
+// connector serializes stream replacement, but the receiver can mark the
+// current stream broken while completion is waiting for the engine lock.
+func (c *PushClient) publishReady() bool {
+	s := c.subscriber
+	if s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	if c.closed.Load() || (s != nil && !s.setReadyLocked()) {
 		return false
 	}
-	e.setPushClientStatus(true)
-	c.mu.Unlock()
+	c.receivedLogTailTime.ready.Store(true)
 	return true
 }
 
@@ -2377,15 +2384,6 @@ func (s *logTailSubscriber) isClientBrokenLocked(client *service.LogtailClient) 
 	return client != nil && (client == s.mu.brokenClient || client.IsStreamBroken())
 }
 
-func (s *logTailSubscriber) isClientBroken() bool {
-	if s == nil {
-		return false
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.isClientBrokenLocked(s.logTailClient)
-}
-
 func (s *logTailSubscriber) markClientBroken(failed *service.LogtailClient) {
 	if s == nil || failed == nil {
 		return
@@ -2457,18 +2455,17 @@ func (s *logTailSubscriber) breakoutReceive() {
 	}
 }
 
-func (s *logTailSubscriber) setReady() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *logTailSubscriber) setReadyLocked() bool {
 	if s.isClientBrokenLocked(s.logTailClient) {
 		s.mu.brokenClient = s.logTailClient
 		s.mu.ready = false
-		return
+		return false
 	}
 	s.mu.ready = true
 	if s.mu.cond != nil {
 		s.mu.cond.Broadcast()
 	}
+	return true
 }
 
 func (s *logTailSubscriber) setNotReady() {
