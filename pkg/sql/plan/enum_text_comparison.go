@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // bindEnumVariableTypes resolves the comparison collation for session values
@@ -1200,7 +1201,11 @@ func validateBinaryTextExpr(ctx context.Context, expr *Expr, domain stringCollat
 		castIdentity = uint32(types.CharsetUTF8)
 	}
 	(stringCollation{identity: castIdentity, rank: domain.rank}).apply(&target)
-	castExpr, err := appendCastBeforeExpr(ctx, source, target)
+	// A computed VARCHAR can contain more characters than its declared
+	// width. Retain its VARCHAR carrier for the existing string/key
+	// overloads, but use a lossless validation cast rather than a
+	// potentially truncating SQL width conversion.
+	castExpr, err := appendCastBeforeExprWithOverload(ctx, source, target, function.CollationValidationCastOverload)
 	if err != nil {
 		return nil, err
 	}

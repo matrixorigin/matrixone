@@ -147,7 +147,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if exprImpl.ExplicitCollation != "" {
 			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
 			if err == nil {
-				expr, err = applyExplicitCollation(b.GetContext(), b.ctx, expr, exprImpl.ExplicitCollation)
+				expr, err = applyExplicitCollation(b.GetContext(), b.builder, b.ctx, expr, exprImpl.ExplicitCollation)
 			}
 		} else {
 			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, isRoot)
@@ -206,7 +206,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			plain.ExplicitCollation = ""
 			expr, err = b.impl.BindExpr(&plain, depth, false)
 			if err == nil {
-				expr, err = applyExplicitCollation(b.GetContext(), b.ctx, expr, exprImpl.ExplicitCollation)
+				expr, err = applyExplicitCollation(b.GetContext(), b.builder, b.ctx, expr, exprImpl.ExplicitCollation)
 			}
 			break
 		}
@@ -7624,7 +7624,7 @@ func unwrapCollateAndParenExpr(expr tree.Expr) (tree.Expr, []string) {
 	}
 }
 
-func applyExplicitCollation(ctx context.Context, bc *BindContext, expr *Expr, collation string) (*Expr, error) {
+func applyExplicitCollation(ctx context.Context, builder *QueryBuilder, bc *BindContext, expr *Expr, collation string) (*Expr, error) {
 	id, ok := explicitCollationIdentity(collation)
 	if !ok {
 		return expr, nil
@@ -7633,16 +7633,18 @@ func applyExplicitCollation(ctx context.Context, bc *BindContext, expr *Expr, co
 	// DISTINCT keys). Resolve pending binary provenance of a composed text
 	// value before stamping rank 0, while retaining the established behavior
 	// of a value whose own domain is binary.
-	if bc != nil && isCollatedTextIdentity(id) && (expr.GetCol() != nil || expr.GetCorr() != nil || expr.GetSub() != nil || expr.GetF() != nil) {
-		if owner, ok := bc.binder.(interface{ getBuilder() *QueryBuilder }); ok && owner.getBuilder() != nil {
-			walk := &likeCollationWalk{ctx: ctx, builder: owner.getBuilder()}
-			res := walk.resolveExpr(expr, bc)
-			if res.hasBinary && !res.col.colIdentityIsBinary() {
-				var err error
-				expr, err = walk.coerceWeakerBinaryExpr(expr, stringCollation{identity: id, rank: 0}, bc)
-				if err != nil {
-					return nil, err
-				}
+	if builder != nil && isCollatedTextIdentity(id) && (expr.GetCol() != nil || expr.GetCorr() != nil || expr.GetSub() != nil || expr.GetF() != nil) {
+		walk := &likeCollationWalk{ctx: ctx, builder: builder}
+		res := walk.resolveExpr(expr, bc)
+		if walk.sawUserVar {
+			walk = &likeCollationWalk{ctx: ctx, builder: builder, resolveVars: true}
+			res = walk.resolveExpr(expr, bc)
+		}
+		if res.hasBinary && !res.col.colIdentityIsBinary() {
+			var err error
+			expr, err = walk.coerceWeakerBinaryExpr(expr, stringCollation{identity: id, rank: 0}, bc)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -7672,10 +7674,10 @@ func applyExplicitCollation(ctx context.Context, bc *BindContext, expr *Expr, co
 	return expr, nil
 }
 
-func applyExplicitCollationChain(ctx context.Context, bc *BindContext, expr *Expr, collations []string) (*Expr, error) {
+func applyExplicitCollationChain(ctx context.Context, builder *QueryBuilder, bc *BindContext, expr *Expr, collations []string) (*Expr, error) {
 	var err error
 	for _, collation := range collations {
-		expr, err = applyExplicitCollation(ctx, bc, expr, collation)
+		expr, err = applyExplicitCollation(ctx, builder, bc, expr, collation)
 		if err != nil {
 			return nil, err
 		}
@@ -7688,7 +7690,7 @@ func (b *baseBinder) bindCollateExpr(astExpr *tree.CollateExpr, depth int32) (*E
 	if err != nil {
 		return nil, err
 	}
-	return applyExplicitCollation(b.GetContext(), b.ctx, expr, astExpr.Collation)
+	return applyExplicitCollation(b.GetContext(), b.builder, b.ctx, expr, astExpr.Collation)
 }
 
 func isInternalCollationFunction(name string) bool {

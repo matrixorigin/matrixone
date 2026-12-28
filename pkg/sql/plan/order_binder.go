@@ -559,7 +559,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 
 			expr := makeProjectColRef(b.ctx, selectItem.idx)
 			if len(explicitCollations) > 0 {
-				return applyExplicitCollationChain(b.GetContext(), b.ctx, expr, explicitCollations)
+				return applyExplicitCollationChain(b.GetContext(), b.builder, b.ctx, expr, explicitCollations)
 			}
 			return expr, nil
 		} else if len(explicitCollations) == 0 {

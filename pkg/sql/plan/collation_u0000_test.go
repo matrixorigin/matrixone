@@ -7270,3 +7270,83 @@ func TestR31PendingBinaryConsumption(t *testing.T) {
 		require.ErrorContains(t, err, "Illegal mix of collations")
 	})
 }
+
+func TestR32ExplicitCollationConsumption(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	const ddl = "CREATE TABLE r32_t (id INT PRIMARY KEY, x VARCHAR(12), v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci)"
+	p, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	td := p.GetDdl().GetCreateTable().TableDef
+	td.Createsql = ddl
+	td.TblId = 9320
+	mock.ctxt.objects["r32_t"] = &planpb.ObjectRef{Obj: 9320, SchemaName: "tpch", ObjName: "r32_t"}
+	mock.ctxt.tables["r32_t"] = td
+
+	const source = " FROM r32_t CROSS JOIN (SELECT 0xff AS y) d"
+	uvCtx := &mockUserVarValueCompilerCtx{
+		mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+			CompilerContext: mock.CurrentContext(),
+			vars: map[string]struct {
+				kind     vector.PrepareParamKind
+				identity uint8
+			}{
+				"r32_text": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+			},
+		},
+	}
+	const set = "SELECT CONCAT(x,d.y) AS s" + source + " UNION ALL SELECT x FROM r32_t"
+	for _, tc := range []struct {
+		name, query         string
+		validate, unbounded bool
+	}{
+		{"width_ascii", "SELECT LENGTH(z.s COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CONCAT(REPEAT(x,65535),d.y) AS s FROM r32_t CROSS JOIN (SELECT 0x62 AS y) d) z", true, true},
+		{"width_utf8", "SELECT LENGTH(z.s COLLATE utf8mb4_unicode_ci) FROM (SELECT CONCAT(REPEAT(x,32767),REPEAT(x,32767),d.y) AS s FROM r32_t CROSS JOIN (SELECT 0xc3a9 AS y) d) z", true, true},
+		{"union_order", set + " ORDER BY s COLLATE utf8mb4_0900_ai_ci", true, false},
+		{"union_order_like", set + " ORDER BY (s COLLATE utf8mb4_0900_ai_ci) LIKE '__'", true, false},
+		{"derived_equal", "SELECT (d.y COLLATE utf8mb4_0900_ai_ci) = 'a'" + source, true, false},
+		{"derived_like", "SELECT (d.y COLLATE utf8mb4_0900_ai_ci) LIKE '_'" + source, true, false},
+		{"derived_concat", "SELECT CONCAT(v,d.y COLLATE utf8mb4_0900_ai_ci)" + source, true, false},
+		{"scalar_equal", "SELECT ((SELECT 0xff) COLLATE utf8mb4_0900_ai_ci) = 'a'", true, false},
+		{"user_var_pass2", "SELECT LENGTH(z.s COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CONCAT(@r32_text,d.y) AS s" + source + ") z", true, false},
+		{"raw_control", "SELECT HEX(d.y)" + source, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.query, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(uvCtx, stmt, false)
+			require.NoError(t, err, tc.query)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			validated, unbounded := false, false
+			for _, n := range p.GetQuery().Nodes {
+				exprs := append([]*Expr(nil), n.ProjectList...)
+				exprs = append(exprs, n.GroupBy...)
+				for _, ob := range n.OrderBy {
+					exprs = append(exprs, ob.Expr)
+				}
+				for _, expr := range exprs {
+					require.NoError(t, visitPlanExprTree(expr, func(e *Expr) error {
+						f := e.GetF()
+						if f != nil && f.Func != nil && f.Func.ObjName == "cast" && len(f.Args) == 2 &&
+							isCharacterPlanOID(types.T(e.Typ.Id)) && f.Args[1].Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+							src := types.T(f.Args[0].Typ.Id)
+							if src == types.T_blob || src == types.T_binary || src == types.T_varbinary ||
+								(f.Args[0].GetLit() != nil && f.Args[0].GetLit().IsBin) {
+								validated = true
+								// Slot 13 is the lossless collation-validation CAST.
+								// Keep VARCHAR metadata so downstream overloads and keys do not narrow TEXT back to VARCHAR.
+								_, slot := function.DecodeOverloadID(f.Func.Obj)
+								unbounded = unbounded || (slot == 13 && types.T(f.Args[1].Typ.Id) == types.T_varchar && f.Args[1].Typ.Width == types.MaxVarcharLen)
+							}
+						}
+						return nil
+					}))
+				}
+			}
+			require.Equal(t, tc.validate, validated, tc.query)
+			if tc.unbounded {
+				require.True(t, unbounded, "validating cast must preserve unbounded computed text")
+			}
+		})
+	}
+}

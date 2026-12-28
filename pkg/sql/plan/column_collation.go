@@ -1421,6 +1421,21 @@ func (w *likeCollationWalk) resolveExprUncached(expr *Expr, bindCtx *BindContext
 	}
 	if base.rank == 0 {
 		childHasBinary := false
+		// COLLATE changes the result domain before the consumer examines it.
+		// Follow materialized references with a neutral fallback so the
+		// explicit metadata cannot hide pending binary bytes or manufacture
+		// provenance if the slot cannot be resolved.
+		fallback := stringCollation{identity: types.EnumCollationLegacy, rank: 2}
+		if !baseBin {
+			if col := expr.GetCol(); col != nil {
+				childHasBinary = w.resolveColOrCorr(col.RelPos, col.ColPos, fallback, bindCtx).hasBinary
+			} else if corr := expr.GetCorr(); corr != nil {
+				childHasBinary = w.resolveColOrCorr(corr.RelPos, corr.ColPos, fallback, bindCtx).hasBinary
+			} else if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 &&
+				w.builder != nil && w.builder.qry != nil {
+				childHasBinary = w.resolveNodeOutput(sub.NodeId, w.nodeDefaultTag(sub.NodeId), 0, fallback).hasBinary
+			}
+		}
 		if fn := expr.GetF(); fn != nil && fn.Func != nil {
 			fnName := strings.ToLower(fn.Func.ObjName)
 			if fnName == "cast" && !fn.SyntaxExplicitCast && len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1] != nil &&

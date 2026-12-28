@@ -3076,6 +3076,75 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 									})
 								})
 
+								t.Run("R32_explicit_collation_consumption_wire", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+									exec("CREATE TABLE r32_t (id INT PRIMARY KEY, x VARCHAR(12), v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci)")
+									exec("INSERT INTO r32_t VALUES (1,'a','a'),(2,'é','a')")
+									exec("SET @r32_text = 'a' COLLATE utf8mb4_general_ci")
+									const source = " FROM r32_t CROSS JOIN (SELECT 0xff AS y) d WHERE id=1"
+									const set = "SELECT CONCAT(x,d.y) AS s" + source + " UNION ALL SELECT x FROM r32_t"
+									for _, tc := range []struct{ name, query string }{
+										{"union_order", set + " ORDER BY s COLLATE utf8mb4_0900_ai_ci"},
+										{"union_order_like", set + " ORDER BY (s COLLATE utf8mb4_0900_ai_ci) LIKE '__'"},
+										{"derived_equal", "SELECT (d.y COLLATE utf8mb4_0900_ai_ci) = 'a'" + source},
+										{"derived_like", "SELECT (d.y COLLATE utf8mb4_0900_ai_ci) LIKE '_'" + source},
+										{"derived_concat", "SELECT CONCAT(v,d.y COLLATE utf8mb4_0900_ai_ci)" + source},
+										{"scalar_equal", "SELECT ((SELECT 0xff) COLLATE utf8mb4_0900_ai_ci) = 'a'"},
+										{"user_var_pass2", "SELECT LENGTH(z.s COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CONCAT(@r32_text,d.y) AS s" + source + ") z"},
+										{"invalid_long", "SELECT LENGTH(z.s COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CONCAT(REPEAT(x,65535),d.y) AS s" + source + ") z"},
+									} {
+										t.Run(tc.name, func(t *testing.T) {
+											err := queryExpectErr(t, tc.query)
+											var mysqlErr *mysql.MySQLError
+											require.ErrorAs(t, err, &mysqlErr)
+											require.Equal(t, uint16(3854), mysqlErr.Number, tc.query)
+										})
+									}
+									for _, tc := range []struct {
+										name, expression string
+										id               int
+										want             string
+									}{
+										{"ascii_65534", "CONCAT(REPEAT(x,65533),d.y)", 1, strings.Repeat("a", 65533) + "b"},
+										{"ascii_65535", "CONCAT(REPEAT(x,65534),d.y)", 1, strings.Repeat("a", 65534) + "b"},
+										{"ascii_65536", "CONCAT(REPEAT(x,65535),d.y)", 1, strings.Repeat("a", 65535) + "b"},
+										{"utf8_65534", "CONCAT(REPEAT(x,32766),d.y,'c')", 2, strings.Repeat("é", 32766) + "bc"},
+										{"utf8_65535", "CONCAT(REPEAT(x,32767),d.y)", 2, strings.Repeat("é", 32767) + "b"},
+										{"utf8_65536", "CONCAT(REPEAT(x,32767),d.y,'c')", 2, strings.Repeat("é", 32767) + "bc"},
+										{"utf8_over_rune_limit", "CONCAT(REPEAT(x,32767),REPEAT(x,32767),x,x,d.y)", 2, strings.Repeat("é", 65536) + "b"},
+									} {
+										for _, collation := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
+											t.Run(tc.name+"/"+collation, func(t *testing.T) {
+												q := fmt.Sprintf("SELECT LENGTH(z.s), LENGTH(z.s COLLATE %s), z.s COLLATE %s FROM (SELECT %s AS s FROM r32_t CROSS JOIN (SELECT 0x62 AS y) d WHERE id=%d) z", collation, collation, tc.expression, tc.id)
+												var rawLen, convertedLen int
+												var converted string
+												require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&rawLen, &convertedLen, &converted), q)
+												require.Equal(t, len(tc.want), rawLen)
+												require.Equal(t, rawLen, convertedLen)
+												require.True(t, converted == tc.want, "validated text content changed")
+											})
+										}
+									}
+									t.Run("long_key", func(t *testing.T) {
+										for _, collation := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
+											q := "SELECT (z.s COLLATE " + collation + ") = z.other FROM (SELECT CONCAT(REPEAT(x,65535),d.y) AS s, CONCAT(REPEAT(x,65535),'c') AS other FROM r32_t CROSS JOIN (SELECT 0x62 AS y) d WHERE id=1) z"
+											require.Equal(t, 0, queryInt(q), q)
+											q = strings.Replace(q, "z.other FROM", "z.s FROM", 1)
+											require.Equal(t, 1, queryInt(q), q)
+										}
+									})
+									t.Run("null_and_lazy", func(t *testing.T) {
+										for _, q := range []string{
+											"SELECT LENGTH(z.s COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CASE WHEN id=1 THEN NULL ELSE CONCAT(x,d.y) END AS s" + source + ") z",
+											"SELECT IF(z.id=2,LENGTH(z.s COLLATE utf8mb4_0900_ai_ci),NULL) FROM (SELECT id,CONCAT(x,d.y) AS s" + source + ") z",
+										} {
+											var result sql.NullInt64
+											require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&result), q)
+											require.False(t, result.Valid, q)
+										}
+									})
+								})
+
 								// R30 / C18: Dual-review surgical closures (slotMemo user-var, Pass-1/2 set-op cache, hasBinary, legacy drill-down).
 								t.Run("R30_dual_review_closure_wire", func(t *testing.T) {
 									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")

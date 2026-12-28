@@ -5793,7 +5793,7 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// Refer to the projected slot rather than evaluating the alias twice.
 		value := GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
 		if len(havingBinder.rowAliasCollations) > 0 {
-			value, err = applyExplicitCollationChain(builder.GetContext(), ctx, value, havingBinder.rowAliasCollations)
+			value, err = applyExplicitCollationChain(builder.GetContext(), builder, ctx, value, havingBinder.rowAliasCollations)
 			if err != nil {
 				return
 			}
