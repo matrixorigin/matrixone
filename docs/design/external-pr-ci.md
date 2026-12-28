@@ -20,7 +20,8 @@ Changes to admission, company runner access and required checks are R3.
 | Event on main | Decision |
 | --- | --- |
 | Writer submits their own fork or a trusted repository branch | Run automatically, including on subsequent writer pushes. |
-| Contributor opens or pushes, or a maintainer updates someone else's fork | Wait for approval of the new head. Start no test jobs. |
+| Another writer merges main into a writer's own fork using GitHub | Verify the signed clean merge and writer lineage, then run automatically. |
+| Contributor opens or pushes, or a maintainer updates an outside fork or pushes other changes to a writer's fork | Wait for approval of the new head. Start no test jobs. |
 | Writer authorizes the current outside revision | Start the normal workflow even if the contributor's original event never ran. |
 | Mergify merges main into an admitted head | Verify the update and rerun on the new head. |
 | Evidence is missing, expired, revoked or does not match | Stop before accessing company test resources. Show the reason and recovery. |
@@ -116,9 +117,23 @@ Keep the existing proof code only where it supports the following decisions.
   owner must be the same current writer. Keep the trusted repository branch
   case. Verify the original submission for ready, reopen and bot events.
   Rerunning a workflow cannot change the source identity.
+- For a second writer's update, require a synchronize event and a GitHub
+  web-flow signature matching the human updater. Verify both writers' access,
+  the original writer submission and the clean merge of the exact previous
+  head and event main, in that order. Record the updater separately from the
+  owner and check the issuing actor. A helper push needs fresh approval
+  after a manual update. Stop waiting when the previous external receipt
+  or the original helper submission establishes this. A signed merge by
+  another writer may still be awaiting its own receipt. If the previous
+  controller or its receipt job explicitly skipped, request approval for
+  the new SHA immediately. Missing job details can be temporary. Only a
+  verified receipt permits inheritance.
 - Bind the receipt to repository, PR, source and target, immutable head and
   base, original approver, command identity and admission run. Verify the
-  successful controller run and its receipt before consumption. Accept
+  successful controller run and its receipt before consumption. If job
+  details lag behind run success, retry twice at three-second intervals.
+  Require the same check, unchanged contents and exact successful confirmation.
+  Reject mismatched digests or failed steps immediately. Accept
   only a proven fast-forward of main across issuance, ready/reopen, scope,
   retries and final publication. Preserve each event's original base and
   reject any change to the tested head, PR identity or target. When the
@@ -127,6 +142,25 @@ Keep the existing proof code only where it supports the following decisions.
   with incomplete evidence. Keep inactive and release behavior unchanged. For outside code, re-read the original command and
   writer permission and enforce the original 24-hour deadline. An edit,
   deletion, close, retarget, draft conversion or force push invalidates it.
+- When the predecessor has no receipt and the source belongs to a writer,
+  recover a pre-activation submission from matching GitHub runs.
+  The skipped main admission workflow identifies an open or push. The
+  successful legacy ALL CI run corroborates it. Require one first attempt
+  of each on the same PR, repository, source branch, head and human actor.
+  If the owner's legacy suite was cancelled, require a skipped admission
+  and successful legacy suite on the first signed Mergify merge instead.
+  Both runs must be unique first attempts by Mergify on that same source.
+  A commit author, a green check alone or a ready event cannot prove submission.
+  Verify current writer permission and source ownership. Trace at most eight
+  signed Mergify updates including the current one. Verify the ordered parents,
+  advancing main ancestry and clean tree at every hop in one bounded Git proof.
+  Preserve any receipts found on intermediate merges and recheck them after
+  the Git proof. Whether published before or during recovery, each receipt
+  must confirm the same writer and verified merge chain. Allow up to two
+  minutes total for confirmation.
+  Reject changed or conflicting evidence. Link the current receipt to the
+  latest confirmed hop or, if none appeared, the original submission run.
+  Keep the existing wait for concurrent controllers when recovery is unavailable.
 - For Mergify, require the verified app event, prior receipt, two parents in
   order, advancement of the protected base and the exact clean merge tree.
   Preserve the original route and expiry, up to eight updates. Use the bounded

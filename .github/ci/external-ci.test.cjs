@@ -70,7 +70,8 @@ function fixture() {
     actions: {
       listWorkflowRuns: ({ workflow_id, event, head_sha }) => {
         assert.equal(event, 'pull_request_target');
-        if (workflow_id === 'entrypoint.yaml') return { data: { total_count: 0, workflow_runs: [] } };
+        if (workflow_id === 'entrypoint.yaml' || workflow_id === 'external-ci-admission.yml')
+          return { data: { total_count: 0, workflow_runs: [] } };
         assert.equal(workflow_id, 'approved-pr-ci.yml');
         const runs = signals.filter(s => s.head_sha === head_sha).map(s => ({
           event, head_sha, id: s.id - 11, run_attempt: 1, status: s.status,
@@ -204,13 +205,14 @@ test('a comment cannot start a second pipeline for the writer’s own revision',
 });
 
 function forkUpdate(f, change = {}) {
+  const ref = f.pr.head.sha;
   const list = f.api.actions.listWorkflowRuns;
   f.api.actions.listWorkflowRuns = args => {
     const { data } = list(args);
-    if (args.workflow_id === 'entrypoint.yaml' && args.head_sha === head) {
+    if (args.workflow_id === 'entrypoint.yaml' && args.head_sha === ref) {
       data.workflow_runs.push({ id: 80, event: 'pull_request_target', path: '.github/workflows/entrypoint.yaml',
         repository: f.pr.base.repo, head_repository: f.pr.head.repo, head_branch: f.pr.head.ref,
-        head_sha: head, display_title: 'PR #2 synchronize · reviewed change', actor: contributor,
+        head_sha: ref, display_title: 'PR #2 synchronize · reviewed change', actor: contributor,
         status: 'completed', run_attempt: 1, ...change });
       data.total_count++;
     }
@@ -728,6 +730,501 @@ for (const action of ['reopened', 'ready_for_review']) {
     await assert.rejects(g.route(), /write access/);
   });
 }
+
+function existingWriter(depth = 1, options) {
+  const f = writerPR(options);
+  const common = { event: 'pull_request_target', status: 'completed', run_attempt: 1,
+    head_sha: head, head_branch: f.pr.head.ref, head_repository: f.pr.head.repo,
+    repository: f.pr.base.repo, actor: user, created_at: created };
+  const submission = { ...common, id: 11, path: '.github/workflows/external-ci-admission.yml',
+    display_title: 'CI admission PR 2', conclusion: 'skipped' };
+  const suite = { ...common, id: 12, path: '.github/workflows/entrypoint.yaml',
+    display_title: 'PR 2 existing change', conclusion: 'success' };
+  const runs = [submission, suite];
+  f.api.actions.listWorkflowRuns = ({ workflow_id, head_sha }) => {
+    const rows = runs.filter(r => r.path === '.github/workflows/' + workflow_id && r.head_sha === head_sha);
+    return { data: { total_count: rows.length, workflow_runs: rows } };
+  };
+  const commits = new Map([[head, { sha: head, author: user }]]);
+  for (let i = 0; i < depth; i++) {
+    const before = f.pr.head.sha;
+    f.pr.base.sha = (i + 1).toString(16).repeat(40);
+    f.sync((i + 20).toString(16).repeat(20));
+    const ref = f.pr.head.sha;
+    commits.set(ref, { ...f.api.repos.getCommit({ ref }).data, parents: [{ sha: before }, { sha: f.pr.base.sha }] });
+  }
+  f.api.repos.getCommit = ({ ref }) => ({ data: commits.get(ref) });
+  f.options.wait = async () => {};
+  return { ...f, submission, suite, runs, commits };
+}
+
+test('a skipped writer submission and matching successful suite recover only the current sync', async () => {
+  for (const depth of [1, 3, 8]) {
+    const f = existingWriter(depth);
+    f.options.wait = async () => assert.fail('the historical submission is already complete');
+    f.options.proof = (_, prior, current) => {
+      assert.equal(prior.head, head);
+      assert.equal(prior.merges.length, depth - 1);
+      let parent = head;
+      for (const rev of [...prior.merges, current]) {
+        assert.deepEqual(f.commits.get(rev.head).parents, [{ sha: parent }, { sha: rev.base }]);
+        parent = rev.head;
+      }
+      return 'merge';
+    };
+    await f.run();
+    assert.equal(f.checks.length, 1);
+    const grant = JSON.parse(f.checks[0].output.summary);
+    assert.equal(grant.depth, depth);
+    assert.equal(grant.original, head);
+    assert.equal(grant.predecessor, f.submission.id);
+    assert.equal(grant.merges, undefined);
+    assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  }
+});
+
+for (const [name, change] of Object.entries({
+  'another PR': f => { f.submission.display_title += '0'; },
+  'another source': f => { f.suite.head_repository = { id: 9 }; },
+  'another branch': f => { f.submission.head_branch = 'other'; },
+  'another actor': f => { f.suite.actor = contributor; },
+  'helper push': f => { f.suite.actor = f.submission.actor = contributor; },
+  'wrong event': f => { f.submission.event = 'issue_comment'; },
+  'partial receipt': f => { f.submission.conclusion = 'failure'; },
+  'rerun': f => { f.submission.run_attempt = 2; },
+  'failed suite': f => { f.suite.conclusion = 'failure'; },
+  'duplicate submission': f => { f.runs.push({ ...f.submission, id: 44 }); },
+  'revoked permission': f => { f.access.permission = 'read'; },
+  'unsigned intermediate': f => { f.commits.get(f.context.payload.before).commit.verification.verified = false; },
+  'intermediate rebase': f => { f.commits.get(f.context.payload.before).parents.pop(); },
+})) test('writer recovery rejects ' + name, async () => {
+  const f = existingWriter(3);
+  change(f);
+  f.options.proof = () => assert.fail('unverified history reached the Git proof');
+  await assert.rejects(f.run(), /No prior grant/);
+  assert.equal(f.checks.length, 0);
+});
+
+test('a long sync chain or outside submission cannot use writer recovery', async () => {
+  for (const f of [existingWriter(9), existingWriter(2, { author: contributor, owner: contributor })]) {
+    await assert.rejects(f.run(), /No prior grant/);
+    assert.equal(f.checks.length, 0);
+  }
+});
+
+function updateByWriter(f) {
+  const updater = { id: 51, login: 'updater', type: 'User' };
+  const access = { user: updater, permission: 'write' };
+  const { payload, runId } = f.context;
+  payload.sender = updater;
+  f.options.env.GITHUB_ACTOR_ID = String(updater.id);
+  const getPermission = f.api.repos.getCollaboratorPermissionLevel;
+  f.api.repos.getCollaboratorPermissionLevel = args =>
+    args.username === updater.login ? { data: access } : getPermission(args);
+  const getCommit = f.api.repos.getCommit;
+  const commit = { ...getCommit({ ref: payload.after }).data, author: updater,
+    parents: [{ sha: payload.before }, { sha: payload.pull_request.base.sha }] };
+  f.api.repos.getCommit = args => args.ref === payload.after ? { data: commit } : getCommit(args);
+  const getRun = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => {
+    const result = getRun(args);
+    if (args.run_id === runId) result.data.actor = updater;
+    return result;
+  };
+  return { commit, access };
+}
+
+test('a second writer update reaches the controller with a bounded proof filesystem', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const f = existingWriter();
+  updateByWriter(f);
+  const github = { event: f.context.payload, event_name: 'pull_request_target', run_attempt: 1,
+    ref: 'refs/heads/main', repository_id: f.pr.base.repo.id };
+  const enabled = section => runInNewContext('(' + yaml.split(section)[1].split('if: >-')[1]
+    .split(/\n +(?:runs-on|run):/)[0] + ')', { github, vars: { FORK_CI_REPOSITORY: github.repository_id } });
+  assert.equal(enabled('  decide:'), true);
+  assert.equal(enabled('Bound the proof filesystem'), true);
+  github.event.sender = user;
+  assert.equal(enabled('Bound the proof filesystem'), false);
+});
+
+for (const reviewed of [false, true]) {
+  test('a manual update of ' + (reviewed ? 'a reviewed' : 'an unreviewed') + ' helper push needs a new command', async () => {
+    const f = fixture();
+    const command = structuredClone(f.context);
+    f.pr.user = f.pr.head.repo.owner = user;
+    forkUpdate(f);
+    if (reviewed) {
+      await f.run();
+      assert.equal(await f.label(), 'external:' + head);
+    }
+    f.sync();
+    updateByWriter(f);
+    forkUpdate(f, { actor: f.context.payload.sender });
+    f.options.proof = () => assert.fail('a helper push cannot supply writer provenance');
+    f.options.wait = async () => assert.fail('no writer receipt will be issued');
+    await f.run();
+    assert.equal(f.checks.length, Number(reviewed));
+    assert.equal(await admit(f.options), '');
+
+    f.options.wait = async () => {};
+    renew(f, command, created);
+    await f.run();
+    assert.equal(await f.label(reviewed ? 91 : 90), 'external:' + after);
+  });
+}
+
+for (const check of ['controller', 'preflight']) {
+  for (const evidence of ['submission', 'approval']) {
+    test(check + ' stops waiting when the previous helper ' + evidence + ' appears', async () => {
+      const f = fixture();
+      f.pr.user = f.pr.head.repo.owner = user;
+      const hidden = f.api.actions.listWorkflowRuns;
+      forkUpdate(f);
+      const visible = f.api.actions.listWorkflowRuns;
+      if (evidence === 'approval') await f.run();
+      const prior = f.checks.pop();
+      f.api.actions.listWorkflowRuns = hidden;
+      f.sync();
+      updateByWriter(f);
+      let waits = 0;
+      f.options.wait = async () => {
+        assert.equal(++waits, 1);
+        if (prior) f.checks.push(prior);
+        else f.api.actions.listWorkflowRuns = visible;
+      };
+      if (check === 'controller') await f.run();
+      else assert.equal(await admit(f.options), '');
+      assert.equal(waits, 1);
+      assert.deepEqual(f.checks, prior ? [prior] : []);
+    });
+  }
+}
+
+function nextWriterUpdate(f, conclusion) {
+  const { payload, runId } = f.context;
+  forkUpdate(f, { actor: payload.sender });
+  if (conclusion !== undefined) {
+    f.runs.push({ ...f.submission, id: runId, actor: payload.sender, head_sha: f.pr.head.sha,
+      status: conclusion ? 'completed' : 'in_progress', conclusion });
+  }
+  f.commits.set(after, { ...f.commits.get(f.pr.head.sha), sha: after });
+  f.pr.base.sha = base;
+  f.sync(after);
+  updateByWriter(f);
+}
+
+for (const outcome of ['skipped controller', 'skipped receipt']) {
+  test('a second update needs approval without polling after a ' + outcome, async () => {
+    const f = existingWriter();
+    updateByWriter(f);
+    nextWriterUpdate(f, outcome === 'skipped controller' ? 'skipped' : 'success');
+    f.api.actions.listJobsForWorkflowRun = () =>
+      ({ data: { jobs: [{ name: 'Admission receipt', conclusion: 'skipped' }] } });
+    f.options.wait = async () => assert.fail('the previous controller finished without a receipt');
+    await f.run();
+    assert.equal(await f.route(), '');
+    assert.equal(f.checks.length, 0);
+  });
+}
+
+for (const [state, conclusion] of [['not visible', undefined], ['running', null], ['successful', 'success']]) {
+  test('a second update waits for a late receipt when the previous controller is ' + state, async () => {
+    const f = existingWriter();
+    updateByWriter(f);
+    await f.run();
+    const prior = f.checks.pop();
+    nextWriterUpdate(f, conclusion);
+    const list = f.api.actions.listJobsForWorkflowRun;
+    let waits = 0;
+    f.api.actions.listJobsForWorkflowRun = args => waits ? list(args) : { data: { jobs: [] } };
+    f.options.wait = async () => {
+      assert.equal(++waits, 1);
+      f.checks.push(prior);
+    };
+    await f.run();
+    assert.equal(waits, 1);
+    assert.equal(JSON.parse(f.checks.at(-1).output.summary).predecessor, Number(prior.external_id));
+    assert.equal(await admit(f.options), 'writer:' + after);
+  });
+}
+
+for (const [conclusion, waits] of [['failure', 0], ['cancelled', 1], ['timed_out', 1]]) {
+  test('writer update stops waiting when the prior controller ends with ' + conclusion, async () => {
+    const f = writerPR();
+    await f.run();
+    const prior = f.context.runId;
+    f.sync();
+    updateByWriter(f);
+    const get = f.api.actions.getWorkflowRun;
+    let polls = 0;
+    f.api.actions.getWorkflowRun = args => {
+      assert.equal(args.run_id, prior);
+      const { data } = get(args);
+      if (polls < waits) return { data: { ...data, status: 'in_progress', conclusion: null } };
+      return { data: { ...data, conclusion } };
+    };
+    f.options.wait = async () => assert.ok(++polls <= waits, 'the prior controller already stopped');
+    assert.equal(await f.route(), '');
+    assert.equal(polls, waits);
+    await assert.rejects(f.run(), /Untrusted grant origin/);
+    assert.equal(f.checks.length, 1);
+  });
+}
+
+test('another writer can update main and the next Mergify sync inherits the owner', async () => {
+  const f = writerPR();
+  await f.run();
+  f.sync();
+  const { access } = updateByWriter(f);
+  f.options.wait = async () => f.run();
+  assert.equal(await f.route(), 'writer:' + after);
+  const grant = JSON.parse(f.checks.at(-1).output.summary);
+  assert.equal(grant.user, user.id);
+  assert.equal(grant.updater.id, access.user.id);
+  assert.equal(grant.predecessor, 31);
+  f.options.env.GITHUB_RUN_ATTEMPT = '2';
+  assert.equal(await f.route(), 'writer:' + after);
+  access.permission = 'read';
+  assert.equal(await f.route(), '');
+  access.permission = 'write';
+  f.options.env.GITHUB_RUN_ATTEMPT = '1';
+  f.sync('d'.repeat(40));
+  await f.run();
+  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  assert.equal(JSON.parse(f.checks.at(-1).output.summary).updater, undefined);
+});
+
+for (const [name, change] of Object.entries({
+  'ordinary push': c => c.parents.pop(),
+  'another author': c => { c.author = user; },
+  'different main': c => { c.parents[1].sha = head; },
+  'wrong predecessor': c => { c.parents[0].sha = base; },
+  'unsigned merge': c => { c.commit.verification.verified = false; },
+  'non-GitHub merge': c => { c.committer.id = user.id; },
+})) test('a second writer cannot automatically submit ' + name, async () => {
+  const f = existingWriter();
+  change(updateByWriter(f).commit);
+  await f.run();
+  assert.equal(f.checks.length, 0);
+  assert.equal(await f.route(), '');
+});
+
+test('both writers must retain permission through the merge proof', async () => {
+  for (const owner of [true, false]) {
+    const f = existingWriter();
+    const { access } = updateByWriter(f);
+    f.options.proof = () => {
+      (owner ? f.access : access).permission = 'read';
+      return 'merge';
+    };
+    await assert.rejects(f.run(), /write access/);
+    assert.equal(f.checks.length, 0);
+  }
+});
+
+function cancelledSubmission() {
+  const f = existingWriter(2);
+  updateByWriter(f);
+  f.suite.conclusion = 'cancelled';
+  const sync = { actor: bot, head_sha: f.context.payload.before };
+  f.runs.push({ ...f.submission, ...sync, id: 13 }, { ...f.suite, ...sync, id: 14, conclusion: 'success' });
+  return f;
+}
+
+test('first verified legacy sync corroborates a cancelled owner run for a writer update', async () => {
+  const f = cancelledSubmission();
+  await f.run();
+  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  assert.equal(JSON.parse(f.checks[0].output.summary).depth, 2);
+});
+
+for (const [name, change] of Object.entries({
+  'failed owner suite': f => { f.suite.conclusion = 'failure'; },
+  'missing sync admission': f => f.runs.splice(2, 1),
+  'another actor': f => { f.runs[3].actor = user; },
+  'another SHA': f => { f.runs[3].head_sha = f.pr.head.sha; },
+  'retried suite': f => { f.runs[3].run_attempt = 2; },
+  'duplicate suite': f => f.runs.push({ ...f.runs[3], id: 15 }),
+})) test('legacy writer update rejects ' + name, async () => {
+  const f = cancelledSubmission();
+  change(f);
+  await assert.rejects(f.run(), /No prior grant/);
+  assert.equal(f.checks.length, 0);
+});
+
+test('a successful controller can precede visibility of its receipt job and step', async () => {
+  const f = existingWriter(3);
+  await f.run();
+  const list = f.api.actions.listJobsForWorkflowRun;
+  let polls = 0;
+  f.api.actions.listJobsForWorkflowRun = args => {
+    const result = list(args);
+    if (polls === 0) result.data.jobs = [];
+    if (polls === 1) result.data.jobs[0].steps = [];
+    return result;
+  };
+  f.options.wait = async ms => {
+    assert.equal(ms, 3000);
+    polls++;
+  };
+  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  assert.equal(polls, 2);
+});
+
+for (const [name, retries] of [['missing', 2], ['replaced', 1], ['mismatched', 0], ['failed', 0]]) {
+  test('receipt confirmation stops on a ' + name + ' proof', async () => {
+    const f = existingWriter();
+    await f.run();
+    const list = f.api.actions.listJobsForWorkflowRun;
+    f.api.actions.listJobsForWorkflowRun = args => {
+      const result = list(args);
+      const step = result.data.jobs[0].steps[0];
+      if (name === 'mismatched') step.name += 'x';
+      else if (name === 'failed') step.conclusion = 'failure';
+      else result.data.jobs = [];
+      return result;
+    };
+    let polls = 0;
+    f.options.wait = async () => {
+      if (name === 'replaced') f.checks[0].id++;
+      polls++;
+    };
+    await assert.rejects(f.route(), /Missing controller receipt/);
+    assert.equal(polls, retries);
+  });
+}
+
+async function overlappingWriterSyncs(depth = 2, timing = 'during') {
+  const first = existingWriter(1);
+  const next = existingWriter(depth);
+  await first.run();
+  if (depth === 2) assert.equal(first.pr.head.sha, next.context.payload.before);
+  const publish = () => {
+    next.checks.push(first.checks[0]);
+    next.receipts.set(first.context.runId, first.receipts.get(first.context.runId));
+  };
+  if (timing === 'before') publish();
+  else next.options.proof = () => {
+    publish();
+    return 'merge';
+  };
+  return { first, next };
+}
+
+for (const pending of [false, true]) {
+  test('writer recovery reuses a late ' + (pending ? 'pending' : 'completed') + ' predecessor', async () => {
+    const { first, next } = await overlappingWriterSyncs();
+    let polls = 0;
+    const get = next.api.actions.getWorkflowRun;
+    next.api.actions.getWorkflowRun = args => pending && !polls ?
+      { data: { ...get(args).data, status: 'in_progress', conclusion: null } } : get(args);
+    next.options.wait = async ms => {
+      assert.equal(ms, 10000);
+      polls++;
+    };
+    await next.run();
+    assert.equal(polls, pending ? 1 : 0);
+    const grant = JSON.parse(next.checks.at(-1).output.summary);
+    assert.equal(grant.predecessor, first.context.runId);
+    assert.equal(grant.depth, 2);
+    assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
+  });
+}
+
+test('a late receipt cannot change the verified merge base', async () => {
+  const { first, next } = await overlappingWriterSyncs();
+  const output = first.checks[0].output;
+  output.summary = JSON.stringify({ ...JSON.parse(output.summary), base: head });
+  await assert.rejects(next.run(), /Conflicting writer history/);
+  assert.equal(next.checks.length, 1);
+});
+
+test('a late predecessor must have a confirmed receipt', async () => {
+  const { first, next } = await overlappingWriterSyncs();
+  first.receipts.clear();
+  await assert.rejects(next.run(), /Missing controller receipt/);
+  assert.equal(next.checks.length, 1);
+});
+
+for (const [name, error] of [
+  ['timeout', /Unconfirmed writer receipt/],
+  ['removed receipt', /history changed/],
+  ['revoked access', /write access/],
+]) test('writer recovery stops on ' + name + ' while confirming a late receipt', async () => {
+  const { next } = await overlappingWriterSyncs();
+  const get = next.api.actions.getWorkflowRun;
+  next.api.actions.getWorkflowRun = args =>
+    ({ data: { ...get(args).data, status: 'queued', conclusion: null } });
+  let elapsed = 0;
+  next.options.wait = async ms => {
+    elapsed += ms;
+    if (name === 'removed receipt') next.checks.pop();
+    if (name === 'revoked access') {
+      next.access.permission = 'read';
+      next.api.actions.getWorkflowRun = get;
+    }
+  };
+  await assert.rejects(next.run(), error);
+  assert.equal(elapsed, name === 'timeout' ? 120000 : 10000);
+  assert.equal(next.receipts.has(next.context.runId), false);
+});
+
+for (const timing of ['before', 'during']) {
+  test('a receipt published ' + timing + ' recovery bridges a missing middle sync', async () => {
+    const { first, next } = await overlappingWriterSyncs(3, timing);
+    next.options.wait = async () => assert.fail('the earlier receipt is confirmed');
+    await next.run();
+    const grant = JSON.parse(next.checks.at(-1).output.summary);
+    assert.equal(grant.predecessor, first.context.runId);
+    assert.equal(grant.depth, 3);
+    assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
+  });
+}
+
+test('writer recovery links the closest confirmed receipt across a missing sync', async () => {
+  const { first, next } = await overlappingWriterSyncs(4, 'before');
+  const second = existingWriter(2);
+  second.checks.push(first.checks[0]);
+  second.receipts.set(first.context.runId, first.receipts.get(first.context.runId));
+  await second.run();
+  next.options.proof = () => {
+    next.checks.push(second.checks.at(-1));
+    next.receipts.set(second.context.runId, second.receipts.get(second.context.runId));
+    return 'merge';
+  };
+  await next.run();
+  const grant = JSON.parse(next.checks.at(-1).output.summary);
+  assert.equal(grant.predecessor, second.context.runId);
+  assert.equal(grant.depth, 4);
+  assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
+});
+
+for (const change of ['removed', 'replaced', 'edited']) {
+  test('an earlier receipt cannot be ' + change + ' during the Git proof', async () => {
+    const { next } = await overlappingWriterSyncs(3, 'before');
+    next.options.proof = () => {
+      if (change === 'removed') next.checks.pop();
+      if (change === 'replaced') next.checks[0].id++;
+      if (change === 'edited') next.checks[0].output.summary += ' ';
+      return 'merge';
+    };
+    await assert.rejects(next.run(), /history changed/);
+    assert.equal(next.receipts.has(next.context.runId), false);
+  });
+}
+
+test('an intervening receipt takes precedence over historical evidence', async () => {
+  const f = existingWriter(3);
+  const original = writerPR();
+  await original.run();
+  f.options.proof = () => {
+    f.checks.push(original.checks[0]);
+    return 'merge';
+  };
+  await assert.rejects(f.run(), /history changed/);
+  assert.equal(f.receipts.size, 0);
+});
 
 test('a bot sync on a writer fork can wait for the authenticated admission without requesting approval', async () => {
   const f = writerPR();
@@ -1375,6 +1872,13 @@ test('real clean merge succeeds, wrong parents, changed content, conflicts and r
   const tip = git('rev-parse','HEAD');
   assert.throws(() => proveSync(cwd, { head: old.head, base: null }, { base, head: tip }), /Invalid revision/);
   git('checkout','-q','main');
+  const advanced = commit('more', 'advanced');
+  git('checkout', '-q', '--detach', merged);
+  git('merge', '--no-edit', advanced);
+  const latest = { base: advanced, head: git('rev-parse', 'HEAD') };
+  assert.equal(proveSync(cwd, { head: old.head, merges: [{ base, head: merged }] }, latest), 'merge');
+  assert.throws(() => proveSync(cwd, { head: old.head, merges: [{ base, head: tip }] }, latest), /parents/);
+  git('checkout', '-q', 'main');
   const conflict = commit('shared','conflict');
   assert.throws(() => proveSync(cwd,old,{ base: conflict,head: forged(old.head,conflict) }));
 });
