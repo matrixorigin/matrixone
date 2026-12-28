@@ -172,7 +172,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			projMap[ref] = expr
 		}
 
-	case plan.Node_AGG, plan.Node_PROJECT, plan.Node_TIME_WINDOW, plan.Node_FILL:
+	case plan.Node_AGG, plan.Node_PROJECT, plan.Node_WINDOW, plan.Node_TIME_WINDOW, plan.Node_FILL:
 		childMatchAbove := node.NodeType == plan.Node_PROJECT &&
 			(exprListCallsFullTextMatch(node.ProjectList) || (matchAbove && isColumnPassThroughProject(node)))
 		for i, childID := range node.Children {
@@ -210,8 +210,6 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		}
 
 	default:
-		// WINDOW passes through child columns. Propagate the null-extension
-		// flag through it to keep computations below the join.
 		childParentType := node.NodeType
 		if isSetOperation(parentType) && isSetOperationInputWrapper(node) {
 			// Keep the operand's positional schema boundary through identity wrappers.

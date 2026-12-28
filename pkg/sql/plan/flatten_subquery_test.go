@@ -445,18 +445,31 @@ func TestCorrelatedLimitPreservesNullExtendedProjection(t *testing.T) {
 			require.NotEmpty(t, nodes)
 			require.Len(t, nodes[0].ProjectList, 2)
 			scalar := nodes[0].ProjectList[1]
-			require.NotNil(t, scalar.GetCol(), "COALESCE must run before null extension")
 			require.False(t, scalar.Typ.NotNullable)
-			for _, node := range nodes[1:] {
-				for _, expr := range node.ProjectList {
-					if exprCallsFunc(expr, "coalesce") {
-						return
-					}
-				}
-			}
-			t.Fatal("missing scalar computation in the subquery")
+			guard := scalar.GetF()
+			require.NotNil(t, guard)
+			require.Equal(t, "case", guard.Func.ObjName)
+			require.Len(t, guard.Args, 3)
+			require.True(t, exprCallsFunc(guard.Args[0], "isnotnull"))
+			require.True(t, exprCallsFunc(guard.Args[1], "coalesce"))
+			require.False(t, guard.Args[2].Typ.NotNullable)
 		})
 	}
+}
+
+func TestCorrelatedLimitDefersUnmatchedProjection(t *testing.T) {
+	query := mustPlanSQL(t, `
+		SELECT n1.n_nationkey,
+		       (SELECT ABS(n2.n_nationkey)
+		          FROM nation n2
+		         WHERE n2.n_nationkey = n1.n_nationkey LIMIT 1)
+		  FROM nation n1`).GetQuery()
+
+	nodes := reachableFlattenSubqueryNodes(query)
+	require.NotEmpty(t, nodes)
+	require.Len(t, nodes[0].ProjectList, 2)
+	require.True(t, exprCallsFunc(nodes[0].ProjectList[1], "abs"),
+		"evaluating ABS before matching can overflow on an unrelated inner row")
 }
 
 func TestCorrelatedLimitKeepsNonPartitionableRelation(t *testing.T) {

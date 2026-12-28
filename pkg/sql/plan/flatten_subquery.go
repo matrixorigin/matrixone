@@ -813,6 +813,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	// decorrelation. An independent aggregate elsewhere in the subquery must
 	// not turn a previously supported scalar expression into NYI.
 	var crossedAggregate bool
+	originalSubID := subID
 	subID, preds, err := builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, &crossedAggregate)
 	if err != nil {
 		return 0, nil, err
@@ -1128,6 +1129,22 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		} else if retExpr == nil {
 			retExpr = GetColExpr(subCtx.results[0].Typ, subCtx.topTag(), 0)
 			retExpr.Typ.NotNullable = false // the scalar join can have no matching row
+		}
+		// Correlated pagination numbers every surviving inner row. A missing
+		// row loses that number at the LEFT join, even when the projection
+		// itself can turn NULL into a value. Guard the result here so simple
+		// projections can still be inlined and evaluated after the join.
+		if window := builder.qry.Nodes[subID]; joinType == plan.Node_LEFT &&
+			subID > originalSubID && window.NodeType == plan.Node_WINDOW &&
+			!finalizeProjection && len(scalarOuterResults) == 0 {
+			rowNumber := GetColExpr(window.WinSpecList[0].Typ, window.BindingTags[0], 0)
+			rowNumber.Typ.NotNullable = false
+			matched, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{rowNumber})
+			if err != nil {
+				return 0, nil, err
+			}
+			scalarOuterResults = []*plan.Expr{retExpr}
+			retExpr = matched
 		}
 		if len(scalarOuterResults) > 0 && scalarOuterResults[0] != nil {
 			retExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
