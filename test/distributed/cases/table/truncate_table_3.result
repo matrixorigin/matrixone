@@ -76,3 +76,28 @@ count(*)
 select count(*) from t2;
 count(*)
 6
+set @saved_sql_mode = @@sql_mode;
+set sql_mode = 'MATRIXONE_NATIVE';
+insert into t1 values (7);
+prepare tr from 'truncate table t1';
+begin;
+insert into t2 values (7,7);
+execute tr;
+insert into t1 values (8);
+rollback;
+select a from t1;
+a
+7
+select count(*) from t2;
+count(*)
+6
+deallocate prepare tr;
+begin;
+insert into t2 values (8,8);
+truncate table missing_target;
+no such table truncate_table_3.missing_target
+rollback;
+select count(*) from t2;
+count(*)
+6
+set sql_mode = @saved_sql_mode;

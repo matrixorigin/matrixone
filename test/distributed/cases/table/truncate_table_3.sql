@@ -50,3 +50,23 @@ commit;
 show tables;
 select count(*) from t1;
 select count(*) from t2;
+
+-- Native reloads must preserve both the old data and the transaction boundary.
+set @saved_sql_mode = @@sql_mode;
+set sql_mode = 'MATRIXONE_NATIVE';
+insert into t1 values (7);
+prepare tr from 'truncate table t1';
+begin;
+insert into t2 values (7,7);
+execute tr;
+insert into t1 values (8);
+rollback;
+select a from t1;
+select count(*) from t2;
+deallocate prepare tr;
+begin;
+insert into t2 values (8,8);
+truncate table missing_target;
+rollback;
+select count(*) from t2;
+set sql_mode = @saved_sql_mode;
