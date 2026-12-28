@@ -1042,3 +1042,34 @@ func TestHnswFloatIPRankBeforeLimit(t *testing.T) {
 	require.Equal(t, []usearch.Key{2}, keys)
 	require.Equal(t, []float32{1}, scores)
 }
+
+func TestHnswSearchF64IPBlockCancellation(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	for _, n := range []int{16, 17, 24, 31, 32, 65} {
+		q, v, other := make([]float64, n), make([]float64, n), make([]float64, n)
+		for i := range q {
+			q[i] = 1
+		}
+		// Sequential summation loses the first tiny term and leaves a false negative score.
+		v[0], v[8], v[9], v[10] = 1, -1e-17, -1, 1e-17
+		other[0] = -1e-17
+		if n%8 != 0 {
+			v[n-1] = 1e-18 // Keep a real nonzero tail, even below the cancellation error.
+		}
+		want, err := metric.InnerProductUnrolled(v, q)
+		require.NoError(t, err)
+		s := scoreTestSearch(t, usearch.F64, usearch.InnerProduct, [][]float64{v}, [][]float64{other})
+		f := scoreMembership(t, 1, 2)
+		for _, rt := range []vectorindex.RuntimeConfig{
+			{},
+			{Membership: f, MembershipCount: 2, ExactThreshold: 2},
+			{Membership: f, MembershipCount: 2, Iterative: true},
+		} {
+			rt.Limit, rt.ResultLimit, rt.OrigFuncName = 1, 1, metric.DistFn_InnerProduct
+			keys, scores, err := s.Search(proc, q, rt)
+			require.NoError(t, err)
+			require.Equal(t, []int64{1}, keys)
+			require.Equal(t, []float64{metric.RoundDistanceToElemDomain(want)}, scores, "dimension %d", n)
+		}
+	}
+}
