@@ -18,7 +18,6 @@ import (
 	"bytes"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -34,27 +33,7 @@ func (valueScan *ValueScan) String(buf *bytes.Buffer) {
 	buf.WriteString(thisOperator + ": value_scan")
 }
 
-func evalRowsetData(proc *process.Process, rowsetExpr []*plan.RowsetExpr, vec *vector.Vector, exprExecs []colexec.ExpressionExecutor,
-) error {
-	bats := []*batch.Batch{batch.EmptyForConstFoldBatch}
-	previousOffset := proc.WarningRowOffset
-	defer func() { proc.WarningRowOffset = previousOffset }()
-	for i, expr := range exprExecs {
-		proc.WarningRowOffset = uint64(rowsetExpr[i].RowPos)
-		val, err := expr.Eval(proc, bats, nil)
-		if err != nil {
-			return err
-		}
-		if err := vec.Copy(val, int64(rowsetExpr[i].RowPos), 0, proc.Mp()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (valueScan *ValueScan) makeValueScanBatch(proc *process.Process) (err error) {
-	var exprList []colexec.ExpressionExecutor
-
 	if valueScan.RowsetData == nil { // select 1,2
 		valueScan.Batchs = append(valueScan.Batchs, batch.EmptyForConstFoldBatch)
 		valueScan.Batchs = append(valueScan.Batchs, nil)
@@ -70,14 +49,38 @@ func (valueScan *ValueScan) makeValueScanBatch(proc *process.Process) (err error
 	// select * from (values row(1,1), row(2,2), row(3,3)) a;
 	bat := valueScan.Batchs[0]
 
-	for i := 0; i < valueScan.ColCount; i++ {
-		exprList = valueScan.ExprExecLists[i]
-		if len(exprList) == 0 {
-			continue
+	// The constant loader records dynamic cells in ascending RowPos per
+	// column. Consume them in offered row order so retained diagnostics
+	// describe the earlier rows first, including mixed constant cells.
+	var active []int
+	for i, list := range valueScan.ExprExecLists {
+		if len(list) > 0 {
+			active = append(active, i)
 		}
-		vec := bat.Vecs[i]
-		if err := evalRowsetData(proc, valueScan.RowsetData.Cols[i].Data, vec, exprList); err != nil {
-			return err
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	positions := make([]int, valueScan.ColCount)
+	bats := []*batch.Batch{batch.EmptyForConstFoldBatch}
+	previousOffset := proc.WarningRowOffset
+	defer func() { proc.WarningRowOffset = previousOffset }()
+	for row := 0; row < bat.RowCount(); row++ {
+		proc.WarningRowOffset = uint64(row)
+		for _, col := range active {
+			pos := positions[col]
+			data := valueScan.RowsetData.Cols[col].Data
+			if pos == len(data) || int(data[pos].RowPos) != row {
+				continue
+			}
+			val, err := valueScan.ExprExecLists[col][pos].Eval(proc, bats, nil)
+			if err != nil {
+				return err
+			}
+			if err := bat.Vecs[col].Copy(val, int64(row), 0, proc.Mp()); err != nil {
+				return err
+			}
+			positions[col]++
 		}
 	}
 

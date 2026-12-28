@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -96,10 +97,10 @@ func TestIntegerAssignment15345ExactNumericSources(t *testing.T) {
 		count        uint64
 	}{
 		{"string", types.T_varchar.ToType(), func(t *testing.T, src *vector.Vector, proc *process.Process) {
-			for _, v := range []string{"18446744073709551615", "18446744073709551616", "-1", "18446744073709551614.6", "1e20", "1.4e1"} {
+			for _, v := range []string{"18446744073709551615", "18446744073709551616", "-1", "18446744073709551614", "0x10000000000000000", "14"} {
 				require.NoError(t, vector.AppendBytes(src, []byte(v), false, proc.Mp()))
 			}
-		}, []uint64{math.MaxUint64, math.MaxUint64, 0, math.MaxUint64, math.MaxUint64, 14}, 3},
+		}, []uint64{math.MaxUint64, math.MaxUint64, 0, math.MaxUint64 - 1, math.MaxUint64, 14}, 3},
 		{"decimal", types.New(types.T_decimal128, 30, 0), func(t *testing.T, src *vector.Vector, proc *process.Process) {
 			for _, v := range []string{"18446744073709551615", "18446744073709551616", "-1"} {
 				d, err := types.ParseDecimal128(v, 30, 0)
@@ -190,4 +191,200 @@ func TestIntegerAssignment15345LegacyControls(t *testing.T) {
 		require.NoError(t, rs.PreExtendAndReset(1))
 		require.ErrorContains(t, NewAssignIgnoreCast([]*vector.Vector{src, dst}, rs, proc, 1, nil), "cast to int, bad value invalid")
 	})
+}
+
+func TestIntegerAssignment15345PreparedKindsAndLexical(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		text      string
+		kind      vector.PrepareParamKind
+		binary    bool
+		want      uint64
+		wantError bool
+	}{
+		{"float64", "1.844674407370955e+19", vector.PrepareParamFloat, false, math.MaxUint64 - 2047, false},
+		{"float32", "1.0000001e+08", vector.PrepareParamFloat32, false, 100000008, false},
+		{"decimal", "18446744073709551614.6", vector.PrepareParamDecimal, false, math.MaxUint64, false},
+		{"decimal exponent", "1.4e1", vector.PrepareParamDecimal, false, 14, false},
+		{"decimal huge exponent", "1e99999999", vector.PrepareParamDecimal, false, math.MaxUint64, false},
+		{"decimal tiny exponent", "1e-99999999", vector.PrepareParamDecimal, false, 0, false},
+		{"decimal zero exponent", "0e99999999", vector.PrepareParamDecimal, false, 0, false},
+		{"nan", "NaN", vector.PrepareParamFloat, false, 0, false},
+		{"fraction", "1.5", vector.PrepareParamNone, false, 0, true},
+		{"scientific", "1e2", vector.PrepareParamNone, false, 0, true},
+		{"hex suffix", "0x10000000000000000Z", vector.PrepareParamNone, false, 0, true},
+		{"hex early suffix", "0xZ10000000000000000", vector.PrepareParamNone, false, 0, true},
+		{"octal suffix", "0o2000000000000000000000Z", vector.PrepareParamNone, false, 0, true},
+		{"binary suffix", "0b1" + strings.Repeat("0", 64) + "2", vector.PrepareParamNone, false, 0, true},
+		{"valid hex overflow", "0x10000000000000000", vector.PrepareParamNone, false, math.MaxUint64, false},
+		{"empty binary", "", vector.PrepareParamNone, true, 0, true},
+		{"binary", "\x01\x02", vector.PrepareParamNone, true, 258, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			src := vector.NewVec(types.T_varchar.ToType())
+			defer src.Free(proc.Mp())
+			src.SetPrepareParamKind(tc.kind)
+			src.SetIsBin(tc.binary)
+			require.NoError(t, vector.AppendBytes(src, []byte(tc.text), false, proc.Mp()))
+			dst := vector.NewVec(types.T_uint64.ToType())
+			defer dst.Free(proc.Mp())
+			rs := vector.NewFunctionResultWrapper(types.T_uint64.ToType(), proc.Mp())
+			defer rs.Free()
+			require.NoError(t, rs.PreExtendAndReset(1))
+			err := NewAssignIgnoreCast([]*vector.Vector{src, dst}, rs, proc, 1, nil)
+			if tc.wantError {
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[uint64](rs.GetResultVector(), 0))
+		})
+	}
+}
+
+func TestIntegerAssignment15345AdditionalSourceKinds(t *testing.T) {
+	check := func(t *testing.T, src *vector.Vector, proc *process.Process, want uint8) {
+		t.Helper()
+		dst := vector.NewVec(types.T_uint8.ToType())
+		defer dst.Free(proc.Mp())
+		rs := vector.NewFunctionResultWrapper(types.T_uint8.ToType(), proc.Mp())
+		defer rs.Free()
+		require.NoError(t, rs.PreExtendAndReset(1))
+		require.NoError(t, NewAssignIgnoreCast([]*vector.Vector{src, dst}, rs, proc, 1, nil))
+		require.Equal(t, want, vector.GetFixedAtNoTypeCheck[uint8](rs.GetResultVector(), 0))
+	}
+	t.Run("nil process", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_int64.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, int64(300), false, proc.Mp()))
+		dst := vector.NewVec(types.T_uint8.ToType())
+		defer dst.Free(proc.Mp())
+		rs := vector.NewFunctionResultWrapper(types.T_uint8.ToType(), proc.Mp())
+		defer rs.Free()
+		require.NoError(t, rs.PreExtendAndReset(1))
+		require.NoError(t, NewAssignIgnoreCast([]*vector.Vector{src, dst}, rs, nil, 1, nil))
+		require.EqualValues(t, 255, vector.GetFixedAtNoTypeCheck[uint8](rs.GetResultVector(), 0))
+	})
+	t.Run("int8", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_int8.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, int8(-1), false, proc.Mp()))
+		check(t, src, proc, 0)
+	})
+	t.Run("int16", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_int16.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, int16(300), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("int32", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_int32.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, int32(300), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("uint8", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_uint8.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, uint8(255), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("uint16", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_uint16.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, uint16(300), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("uint32", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_uint32.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, uint32(300), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("year", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_year.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, types.MoYear(2026), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("enum", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_enum.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, types.Enum(300), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("nan", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_float64.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, math.NaN(), false, proc.Mp()))
+		check(t, src, proc, 0)
+	})
+	t.Run("decimal64", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_decimal64.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, types.Decimal64(300), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+	t.Run("decimal256", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		src := vector.NewVec(types.T_decimal256.ToType())
+		defer src.Free(proc.Mp())
+		require.NoError(t, vector.AppendFixed(src, types.Decimal256FromInt64(300), false, proc.Mp()))
+		check(t, src, proc, 255)
+	})
+}
+
+func TestIntegerAssignment15345StrictPreparedNumeric(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		kind       vector.PrepareParamKind
+		want       uint64
+		rangeError bool
+	}{
+		{"float32", "1.0000001e+08", vector.PrepareParamFloat32, 100000008, false},
+		{"float64", "1.844674407370955e+19", vector.PrepareParamFloat, math.MaxUint64 - 2047, false},
+		{"negative integer", "-1", vector.PrepareParamInteger, 0, true},
+		{"negative float", "-1.5", vector.PrepareParamFloat, 0, true},
+		{"positive overflow", "1.8446744073709552e+19", vector.PrepareParamFloat, 0, true},
+		{"decimal", "18446744073709551614.6", vector.PrepareParamDecimal, math.MaxUint64, false},
+		{"decimal overflow", "18446744073709551615.5", vector.PrepareParamDecimal, 0, true},
+		{"nan", "NaN", vector.PrepareParamFloat, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_ALL_TABLES", nil })
+			src := vector.NewVec(types.T_varchar.ToType())
+			defer src.Free(proc.Mp())
+			src.SetPrepareParamKind(tc.kind)
+			require.NoError(t, vector.AppendBytes(src, []byte(tc.text), false, proc.Mp()))
+			dst := vector.NewVec(types.T_uint64.ToType())
+			defer dst.Free(proc.Mp())
+			rs := vector.NewFunctionResultWrapper(types.T_uint64.ToType(), proc.Mp())
+			defer rs.Free()
+			require.NoError(t, rs.PreExtendAndReset(1))
+			err := NewAssignCast([]*vector.Vector{src, dst}, rs, proc, 1, nil)
+			if tc.rangeError {
+				var diagnostic *moerr.Error
+				require.ErrorAs(t, err, &diagnostic)
+				require.EqualValues(t, 1264, diagnostic.MySQLCode())
+				require.Equal(t, "22003", diagnostic.SqlState())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[uint64](rs.GetResultVector(), 0))
+		})
+	}
 }

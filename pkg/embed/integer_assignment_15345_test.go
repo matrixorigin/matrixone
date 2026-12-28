@@ -19,8 +19,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
@@ -180,6 +183,246 @@ func TestIntegerAssignment15345Wire(t *testing.T) {
 			exec(t, "INSERT INTO typed_stock SELECT 10,s FROM src")
 			warningCount(t, 1)
 			value(t, "SELECT GROUP_CONCAT(CAST(qty AS CHAR) ORDER BY id) FROM typed_stock", "255,0,255,255")
+		})
+	})
+}
+
+func TestIntegerAssignment15345R2Wire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, cn ServiceOperator, database string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		scalar := func(t *testing.T, q, want string) {
+			t.Helper()
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&got))
+			require.Equal(t, want, got, q)
+		}
+		warningsAt := func(t *testing.T, rows ...int) {
+			t.Helper()
+			require.EqualValues(t, len(rows), wire.LastWarningCount(t))
+			warnings := readShowWarnings(t, ctx, conn)
+			require.Len(t, warnings, len(rows))
+			for i, row := range rows {
+				require.EqualValues(t, 1264, warnings[i].Code)
+				require.True(t, strings.HasSuffix(warnings[i].Message, fmt.Sprintf("at row %d", row)), "%+v", warnings)
+			}
+		}
+		t.Run("strict BVT", func(t *testing.T) {
+			exec(t, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+			exec(t, "CREATE TABLE strict_src(v DECIMAL(21,0))")
+			for i, tc := range []struct{ dtype, oid, high, low string }{
+				{"TINYINT", "int8", "128", "-129"},
+				{"TINYINT(1)", "int8", "128", "-129"},
+				{"SMALLINT", "int16", "32768", "-32769"},
+				{"INT", "int32", "2147483648", "-2147483649"},
+				{"BIGINT", "int64", "9223372036854775808", "-9223372036854775809"},
+				{"TINYINT UNSIGNED", "uint8", "256", "-1"},
+				{"SMALLINT UNSIGNED", "uint16", "65536", "-1"},
+				{"INT UNSIGNED", "uint32", "4294967296", "-1"},
+				{"BIGINT UNSIGNED", "uint64", "18446744073709551616", "-1"},
+			} {
+				t.Run(tc.dtype, func(t *testing.T) {
+					table := fmt.Sprintf("strict_bvt%d", i)
+					exec(t, "CREATE TABLE "+table+" (v "+tc.dtype+")")
+					for _, v := range []string{tc.high, tc.low} {
+						exec(t, "DELETE FROM strict_src")
+						exec(t, "INSERT INTO strict_src VALUES ("+v+")")
+						for _, q := range []string{"INSERT INTO " + table + " VALUES (" + v + ")", "INSERT INTO " + table + " SELECT v FROM strict_src"} {
+							_, err := conn.ExecContext(ctx, q)
+							var me *mysql.MySQLError
+							require.ErrorAs(t, err, &me, q)
+							require.EqualValues(t, 1264, me.Number, q)
+							require.Equal(t, "22003", string(me.SQLState[:]), q)
+							require.Equal(t, fmt.Sprintf("data out of range: data type %s, value '%s'", tc.oid, v), me.Message, q)
+						}
+					}
+					scalar(t, "SELECT COUNT(*) FROM "+table, "0")
+				})
+			}
+			for i, tc := range []struct{ source, target, oid, value string }{
+				{"TINYINT UNSIGNED", "TINYINT", "int8", "128"},
+				{"SMALLINT UNSIGNED", "SMALLINT", "int16", "32768"},
+				{"INT UNSIGNED", "INT", "int32", "2147483648"},
+				{"BIGINT UNSIGNED", "BIGINT", "int64", "9223372036854775808"},
+			} {
+				t.Run("typed_"+tc.target, func(t *testing.T) {
+					src, dst := fmt.Sprintf("typed_strict_src%d", i), fmt.Sprintf("typed_strict_dst%d", i)
+					exec(t, "CREATE TABLE "+src+"(a "+tc.source+")")
+					exec(t, "CREATE TABLE "+dst+"(a "+tc.target+")")
+					exec(t, "INSERT INTO "+src+" VALUES ("+tc.value+")")
+					_, err := conn.ExecContext(ctx, "INSERT INTO "+dst+" SELECT a FROM "+src)
+					var me *mysql.MySQLError
+					require.ErrorAs(t, err, &me)
+					require.EqualValues(t, 1264, me.Number)
+					require.Equal(t, "22003", string(me.SQLState[:]))
+					require.Equal(t, fmt.Sprintf("data out of range: data type %s, value '%s'", tc.oid, tc.value), me.Message)
+					scalar(t, "SELECT COUNT(*) FROM "+dst, "0")
+				})
+			}
+			exec(t, "CREATE TABLE strict_tinyone(v TINYINT(1))")
+			for _, v := range []string{"127.5", "-128.5"} {
+				_, err := conn.ExecContext(ctx, "INSERT INTO strict_tinyone VALUES ("+v+")")
+				var me *mysql.MySQLError
+				require.ErrorAs(t, err, &me)
+				require.EqualValues(t, 1264, me.Number)
+				require.Contains(t, me.Message, "data type tinyint, "+v)
+			}
+		})
+		t.Run("lexical", func(t *testing.T) {
+			exec(t, "CREATE TABLE lexical_r2(v BIGINT UNSIGNED)")
+			for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
+				exec(t, "SET SESSION sql_mode='"+mode+"'")
+				for _, prefix := range []string{"INSERT", "INSERT IGNORE"} {
+					for _, v := range []string{"1.5", "1e2", "0x10000000000000000Z", "0o2000000000000000000000Z", "0b1" + strings.Repeat("0", 64) + "2"} {
+						_, err := conn.ExecContext(ctx, prefix+" INTO lexical_r2 VALUES ('"+v+"')")
+						require.Error(t, err, "%s %s %s", mode, prefix, v)
+					}
+				}
+			}
+			scalar(t, "SELECT COUNT(*) FROM lexical_r2", "0")
+			exec(t, "INSERT IGNORE INTO lexical_r2 VALUES ('0x10000000000000000')")
+			warningsAt(t, 1)
+			scalar(t, "SELECT CAST(v AS CHAR) FROM lexical_r2", "18446744073709551615")
+			exec(t, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+		})
+		t.Run("prepared projections", func(t *testing.T) {
+			exec(t, "CREATE TABLE floats_r2(v BIGINT UNSIGNED)")
+			for i, q := range []string{"INSERT IGNORE INTO floats_r2 VALUES (?)", "INSERT IGNORE INTO floats_r2 SELECT ?", "INSERT IGNORE INTO floats_r2 VALUES ROW(?)", "INSERT IGNORE INTO floats_r2 (VALUES ROW(?))", "INSERT INTO floats_r2 VALUES (?)", "INSERT INTO floats_r2 SELECT ?", "UPDATE IGNORE floats_r2 SET v=?"} {
+				t.Run(fmt.Sprint(i), func(t *testing.T) {
+					exec(t, "DELETE FROM floats_r2")
+					if strings.HasPrefix(q, "UPDATE") {
+						exec(t, "INSERT INTO floats_r2 VALUES (1)")
+					}
+					stmt, err := conn.PrepareContext(ctx, q)
+					require.NoError(t, err, q)
+					defer stmt.Close()
+					_, err = stmt.ExecContext(ctx, math.Nextafter(math.Exp2(64), 0))
+					require.NoError(t, err, q)
+					warningsAt(t)
+					scalar(t, "SELECT CAST(v AS CHAR) FROM floats_r2", "18446744073709549568")
+
+					if !strings.HasPrefix(q, "UPDATE") {
+						exec(t, "DELETE FROM floats_r2")
+					}
+					_, err = stmt.ExecContext(ctx, "18446744073709551616")
+					if strings.Contains(q, "IGNORE") {
+						require.NoError(t, err)
+						warningsAt(t, 1)
+						scalar(t, "SELECT CAST(v AS CHAR) FROM floats_r2", "18446744073709551615")
+					} else {
+						var me *mysql.MySQLError
+						require.ErrorAs(t, err, &me)
+						require.EqualValues(t, 1264, me.Number)
+						require.Equal(t, "22003", string(me.SQLState[:]))
+						scalar(t, "SELECT COUNT(*) FROM floats_r2", "0")
+					}
+				})
+			}
+		})
+		t.Run("float32 wire", func(t *testing.T) {
+			exec(t, "CREATE TABLE float32_r2(a INT,b INT,c INT,v BIGINT UNSIGNED)")
+			network := fmt.Sprintf("integer-assignment-float32-%d", time.Now().UnixNano())
+			mysql.RegisterDialContext(network, func(ctx context.Context, addr string) (net.Conn, error) {
+				raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+				if err != nil {
+					return nil, err
+				}
+				return jsonArrayInsertFloatConn{raw}, nil
+			})
+			defer mysql.DeregisterDialContext(network)
+			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@%s(127.0.0.1:%d)/%s?interpolateParams=false", network, cn.GetServiceConfig().CN.Frontend.Port, database))
+			require.NoError(t, err)
+			defer db.Close()
+			c, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer c.Close()
+			stmt, err := c.PrepareContext(ctx, "INSERT IGNORE INTO float32_r2 VALUES (?,?,?,?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			_, err = stmt.ExecContext(ctx, 1, 2, 3, float64(100000008))
+			require.NoError(t, err)
+			require.Empty(t, readShowWarnings(t, ctx, c))
+			scalar(t, "SELECT CAST(v AS CHAR) FROM float32_r2", "100000008")
+		})
+		t.Run("mixed literal row order", func(t *testing.T) {
+			exec(t, "CREATE TABLE row_order_r2(id INT PRIMARY KEY,a TINYINT UNSIGNED,b TINYINT UNSIGNED)")
+			exec(t, "INSERT IGNORE INTO row_order_r2 VALUES (1,0x100,1),(2,1,b'100000000'),(3,300,400)")
+			warningsAt(t, 1, 2, 3, 3)
+			scalar(t, "SELECT SUM(a)+SUM(b) FROM row_order_r2", "1022")
+		})
+		t.Run("prepared SQL numeric kinds", func(t *testing.T) {
+			exec(t, "CREATE TABLE sql_param_r2(v BIGINT UNSIGNED)")
+			exec(t, "PREPARE p_r2 FROM 'INSERT IGNORE INTO sql_param_r2 VALUES (?)'")
+			defer exec(t, "DEALLOCATE PREPARE p_r2")
+			exec(t, "SET @p_r2=CAST(100000008 AS FLOAT)")
+			exec(t, "EXECUTE p_r2 USING @p_r2")
+			warningsAt(t)
+			scalar(t, "SELECT CAST(v AS CHAR) FROM sql_param_r2", "100000008")
+			exec(t, "SET @p_r2='1e2'")
+			_, err := conn.ExecContext(ctx, "EXECUTE p_r2 USING @p_r2")
+			require.Error(t, err)
+			scalar(t, "SELECT COUNT(*) FROM sql_param_r2", "1")
+		})
+		t.Run("generated columns", func(t *testing.T) {
+			for _, storage := range []string{"STORED", "VIRTUAL"} {
+				t.Run(storage, func(t *testing.T) {
+					table := "gen_" + storage
+					exec(t, "CREATE TABLE "+table+"(id INT PRIMARY KEY, n INT, g TINYINT UNSIGNED GENERATED ALWAYS AS (n) "+storage+")")
+					_, err := conn.ExecContext(ctx, "INSERT INTO "+table+"(id,n) VALUES (1,300)")
+					require.Error(t, err)
+					exec(t, "INSERT IGNORE INTO "+table+"(id,n) VALUES (1,300)")
+					warningsAt(t, 1)
+					scalar(t, "SELECT g FROM "+table, "255")
+					exec(t, "UPDATE IGNORE "+table+" SET n=-1")
+					warningsAt(t, 1)
+					scalar(t, "SELECT g FROM "+table, "0")
+					exec(t, "SET SESSION sql_mode=''")
+					defer exec(t, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+					exec(t, "INSERT INTO "+table+"(id,n) VALUES (2,300)")
+					warningsAt(t, 1)
+					scalar(t, "SELECT g FROM "+table+" WHERE id=2", "255")
+				})
+			}
+		})
+		t.Run("odku ordinals", func(t *testing.T) {
+			exec(t, "CREATE TABLE odku_r2(id INT PRIMARY KEY,v TINYINT UNSIGNED)")
+			exec(t, "INSERT INTO odku_r2 VALUES (1,1),(2,1)")
+			exec(t, "SET SESSION sql_mode=''")
+			defer exec(t, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+			exec(t, "INSERT INTO odku_r2 VALUES (1,1),(2,1) ON DUPLICATE KEY UPDATE v=300")
+			warningsAt(t, 1, 2)
+			scalar(t, "SELECT SUM(v) FROM odku_r2", "510")
+		})
+		t.Run("multi batch select", func(t *testing.T) {
+			exec(t, "CREATE TABLE batches_r2(id INT PRIMARY KEY,v TINYINT UNSIGNED)")
+			exec(t, "INSERT IGNORE INTO batches_r2 SELECT result,CASE WHEN result>=8192 THEN 300 ELSE 1 END FROM generate_series(1,8193) g")
+			warningsAt(t, 8192, 8193)
+			scalar(t, "SELECT SUM(v) FROM batches_r2", "8701")
+		})
+		t.Run("multi batch odku", func(t *testing.T) {
+			exec(t, "CREATE TABLE odku_batches_r2(id INT PRIMARY KEY,v TINYINT UNSIGNED)")
+			exec(t, "INSERT INTO odku_batches_r2 SELECT result,1 FROM generate_series(1,8193) g ORDER BY result")
+			exec(t, "SET SESSION sql_mode=''")
+			defer exec(t, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+			exec(t, "INSERT INTO odku_batches_r2 SELECT result,1 FROM generate_series(1,8193) g ORDER BY result ON DUPLICATE KEY UPDATE v=CASE WHEN id>=8192 THEN 300 ELSE 1 END")
+			warningsAt(t, 8192, 8193)
+			scalar(t, "SELECT SUM(v) FROM odku_batches_r2", "8701")
+		})
+		t.Run("multi batch update", func(t *testing.T) {
+			exec(t, "CREATE TABLE update_r2(id INT PRIMARY KEY,v TINYINT UNSIGNED)")
+			exec(t, "INSERT INTO update_r2 SELECT result,1 FROM generate_series(1,8192) g")
+			exec(t, "INSERT INTO update_r2 VALUES (8193,1)")
+			exec(t, "SELECT mo_ctl('dn','flush','"+database+".update_r2')")
+			// NEXTVAL measures the actual input consumption order independently
+			// of block scheduling. Sorting here would combine small batches.
+			exec(t, "CREATE SEQUENCE update_ord START WITH 1")
+			exec(t, "UPDATE IGNORE update_r2 SET v=CASE WHEN CAST(NEXTVAL('update_ord') AS UNSIGNED)>=8192 THEN 300 ELSE 1 END")
+			warningsAt(t, 8192, 8193)
+			scalar(t, "SELECT CURRVAL('update_ord')", "8193")
+			scalar(t, "SELECT SUM(v) FROM update_r2", "8701")
 		})
 	})
 }

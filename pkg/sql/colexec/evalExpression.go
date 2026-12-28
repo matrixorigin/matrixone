@@ -1155,6 +1155,7 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 				selected.Reset(*parameter.GetType())
 			}
 			selected.SetIsBin(parameter.GetIsBin())
+			selected.SetPrepareParamKind(parameter.GetPrepareParamKind())
 			if err := selected.Union(parameter, expr.selectedRows, proc.Mp()); err != nil {
 				return nil, err
 			}
@@ -1180,6 +1181,11 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	expr.resetResultType(expr.selectedResult)
 	if err := expr.selectedResult.PreExtendAndReset(selectedCount); err != nil {
 		return nil, err
+	}
+	if (expr.fid == function.CAST_ASSIGN || expr.fid == function.CAST_IGNORE) && expr.resultType.Oid.IsInteger() {
+		previousSelection := proc.WarningRowSelection
+		proc.WarningRowSelection = expr.selectedRows
+		defer func() { proc.WarningRowSelection = previousSelection }()
 	}
 	if err := expr.evalFn(
 		expr.selectedParameterResults, expr.selectedResult, proc, selectedCount, nil); err != nil {

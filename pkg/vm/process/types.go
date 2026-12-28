@@ -542,11 +542,21 @@ type Process struct {
 	// Compile owns its publication and closes it before a retry can begin.
 	warningBatch atomic.Pointer[WarningDiagnosticBatch]
 
-	// WarningRowOffset identifies a scalar VALUES cell within its logical rows.
+	// WarningRowOffset identifies the first logical row of the current assignment evaluation.
 	WarningRowOffset uint64
+	// WarningRowSelection maps compacted expression rows back to the input
+	// batch. It is borrowed only during synchronous expression evaluation.
+	WarningRowSelection []int64
 
 	// Set only on a synchronous child evaluating a mixed sequence projection.
 	holdsSequenceGate bool
+}
+
+func (proc *Process) WarningRowNumber(row uint64) uint64 {
+	if proc.WarningRowSelection != nil {
+		row = uint64(proc.WarningRowSelection[row])
+	}
+	return proc.WarningRowOffset + row + 1
 }
 
 func (proc *Process) GetWarningDiagnosticBatch() *WarningDiagnosticBatch {

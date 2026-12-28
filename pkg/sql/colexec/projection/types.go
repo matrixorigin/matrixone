@@ -17,6 +17,7 @@ package projection
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -65,12 +66,36 @@ func (projection *Projection) Release() {
 }
 
 type container struct {
-	buf           *batch.Batch
-	sequence      *colexec.SequenceProjection
-	projExecutors []colexec.ExpressionExecutor
+	buf              *batch.Batch
+	sequence         *colexec.SequenceProjection
+	projExecutors    []colexec.ExpressionExecutor
+	warningRows      bool
+	warningRowOffset uint64
+}
+
+// HasIntegerAssignments identifies the diagnostic-producing write projection.
+// The compiler places this projection on a single consumer so its input row
+// ordinal is defined even when several producers feed it concurrently.
+func HasIntegerAssignments(exprs []*plan.Expr, includeNormal bool) bool {
+	for _, expr := range exprs {
+		if f := expr.GetF(); f != nil {
+			if types.T(expr.Typ.Id).IsInteger() && f.Func != nil &&
+				(f.Func.ObjName == "cast_ignore" || (includeNormal && f.Func.ObjName == "cast_assign")) {
+				return true
+			}
+			if HasIntegerAssignments(f.Args, includeNormal) {
+				return true
+			}
+		}
+		if list := expr.GetList(); list != nil && HasIntegerAssignments(list.List, includeNormal) {
+			return true
+		}
+	}
+	return false
 }
 
 func (projection *Projection) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	projection.ctr.warningRowOffset = 0
 	for i := range projection.ctr.projExecutors {
 		if projection.ctr.projExecutors[i] != nil {
 			projection.ctr.projExecutors[i].ResetForNextQuery()

@@ -2304,3 +2304,49 @@ func TestGetExprZoneMapConstantFold(t *testing.T) {
 	}
 	proc.Free()
 }
+
+func TestIntegerAssignment15345SelectedRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	source, target := types.T_int64.ToType(), types.T_uint8.ToType()
+	fn, err := function.GetFunctionByName(proc.Ctx, "cast_ignore", []types.Type{source, target})
+	require.NoError(t, err)
+	targetType := plan.Type{Id: int32(target.Oid)}
+	expr := &plan.Expr{Typ: targetType, Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast_ignore"},
+		Args: []*plan.Expr{
+			{Typ: plan.Type{Id: int32(source.Oid)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
+			{Typ: targetType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		},
+	}}}
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(source)
+	defer bat.Clean(proc.Mp())
+	for _, v := range []int64{1, 300, 300, 1, 300} {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], v, false, proc.Mp()))
+	}
+	bat.SetRowCount(5)
+	executor, err := NewExpressionExecutor(proc, expr)
+	require.NoError(t, err)
+	defer executor.Free()
+	warnings := process.NewWarningDiagnosticBatch(10, true, process.NewWarningDiagnosticBudget(4096))
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	proc.WarningRowOffset = 10
+	out, err := executor.Eval(proc, []*batch.Batch{bat}, []bool{false, true, false, false, true})
+	require.NoError(t, err)
+	for _, row := range []uint64{0, 2, 3} {
+		require.True(t, out.IsNull(row))
+	}
+	for _, row := range []uint64{1, 4} {
+		require.False(t, out.IsNull(row))
+		require.EqualValues(t, 255, vector.GetFixedAtNoTypeCheck[uint8](out, int(row)))
+	}
+	total, records, budget, charge, _ := warnings.Take()
+	defer budget.Release(charge)
+	require.EqualValues(t, 2, total)
+	require.Len(t, records, 2)
+	require.Contains(t, records[0].Message, "at row 12")
+	require.Contains(t, records[1].Message, "at row 15")
+	require.EqualValues(t, 10, proc.WarningRowOffset)
+}

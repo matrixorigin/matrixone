@@ -15,6 +15,7 @@
 package function
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -38,9 +39,10 @@ func StrictSqlModeForAssignment(proc *process.Process) bool {
 // Represent the rounded source as a sign and an exact unsigned magnitude.
 // The overflow bit distinguishes UINT64_MAX from larger values.
 type integerAssignmentValue struct {
-	negative  bool
-	magnitude uint64
-	overflow  bool
+	negative     bool
+	magnitude    uint64
+	overflow     bool
+	invalidFloat bool
 }
 
 type integerAssignmentReader func(uint64) (integerAssignmentValue, bool, error)
@@ -55,7 +57,10 @@ func integerAssignmentFromNumber[S constraints.Integer](value S) integerAssignme
 func integerAssignmentFromFloat[F constraints.Float](value F) integerAssignmentValue {
 	rounded := math.Round(float64(value))
 	magnitude := math.Abs(rounded)
-	if magnitude >= math.Exp2(64) || math.IsNaN(magnitude) {
+	if math.IsNaN(magnitude) {
+		return integerAssignmentValue{invalidFloat: true}
+	}
+	if magnitude >= math.Exp2(64) {
 		return integerAssignmentValue{negative: rounded < 0, overflow: true}
 	}
 	return integerAssignmentValue{negative: rounded < 0, magnitude: uint64(magnitude)}
@@ -72,19 +77,57 @@ func integerAssignmentFixedReader[S types.FixedSizeTExceptStrType](source *vecto
 	}
 }
 
-// Parse complete numeric text in the decimal domain, including exponents,
-// without allocating a potentially enormous power of ten. Keep the existing
-// radix grammar for integer text and never use FLOAT64 for decimal bounds.
-func parseIntegerAssignmentText(text string) (integerAssignmentValue, error) {
+// Ordinary strings use the integer grammar. Only prepared numeric values
+// may carry fractional or exponent notation in their transport text.
+func parseIntegerAssignmentText(text string, kind vector.PrepareParamKind) (integerAssignmentValue, error) {
 	text = strings.TrimSpace(text)
+	switch kind {
+	case vector.PrepareParamFloat, vector.PrepareParamFloat32:
+		value, err := parsePreparedFloat(text, kind)
+		if err != nil {
+			return integerAssignmentValue{}, err
+		}
+		return integerAssignmentFromFloat(value), nil
+	case vector.PrepareParamDecimal:
+		return parseIntegerAssignmentDecimal(text)
+	case vector.PrepareParamBoolean:
+		if boolean, err := strconv.ParseBool(text); err == nil {
+			if boolean {
+				return integerAssignmentValue{magnitude: 1}, nil
+			}
+			return integerAssignmentValue{}, nil
+		}
+	}
 	token, err := parseCastNumericToken(text)
 	if err != nil {
 		return integerAssignmentValue{}, err
 	}
-	if token.base != 10 {
-		magnitude, err := strconv.ParseUint(token.digits, token.base, 64)
-		return integerAssignmentValue{token.negative, magnitude, errors.Is(err, strconv.ErrRange)}, ignoreIntegerAssignmentRange(err)
+	// ParseUint can report range before examining the suffix. Validate the
+	// complete token independently before classifying numeric overflow.
+	for _, c := range token.digits {
+		var digit int
+		switch {
+		case c >= '0' && c <= '9':
+			digit = int(c - '0')
+		case c >= 'a' && c <= 'f':
+			digit = int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			digit = int(c-'A') + 10
+		default:
+			return integerAssignmentValue{}, strconv.ErrSyntax
+		}
+		if digit >= token.base {
+			return integerAssignmentValue{}, strconv.ErrSyntax
+		}
 	}
+	magnitude, err := strconv.ParseUint(token.digits, token.base, 64)
+	overflow := errors.Is(err, strconv.ErrRange)
+	return integerAssignmentValue{negative: token.negative && (magnitude != 0 || overflow), magnitude: magnitude, overflow: overflow}, ignoreIntegerAssignmentRange(err)
+}
+
+// Round exact prepared decimal text without allocating an unbounded power of
+// ten or converting through FLOAT64.
+func parseIntegerAssignmentDecimal(text string) (integerAssignmentValue, error) {
 	prefix, _, ok := scanDecimalFloatPrefix(text)
 	if !ok || len(prefix) != len(text) {
 		return integerAssignmentValue{}, strconv.ErrSyntax
@@ -138,7 +181,7 @@ func integerAssignmentStringReader(proc *process.Process, source *vector.Vector,
 		if null {
 			return integerAssignmentValue{}, true, nil
 		}
-		if binary {
+		if binary && len(raw) != 0 {
 			var magnitude uint64
 			for _, b := range raw {
 				if magnitude > math.MaxUint64>>8 {
@@ -149,7 +192,7 @@ func integerAssignmentStringReader(proc *process.Process, source *vector.Vector,
 			return integerAssignmentValue{magnitude: magnitude}, false, nil
 		}
 		text := string(raw)
-		value, err := parseIntegerAssignmentText(text)
+		value, err := parseIntegerAssignmentText(text, source.GetPrepareParamKind())
 		if err != nil {
 			// Preserve the existing lexical-conversion error for malformed
 			// numeric text. Range errors alone participate in adjustment.
@@ -157,7 +200,7 @@ func integerAssignmentStringReader(proc *process.Process, source *vector.Vector,
 			if target.IsUnsignedInt() {
 				name = fmt.Sprintf("cast to uint%d", target.ToType().Size*8)
 			}
-			return value, false, moerr.NewInvalidArg(proc.Ctx, name, strings.TrimSpace(text))
+			return value, false, moerr.NewInvalidArg(integerAssignmentContext(proc), name, strings.TrimSpace(text))
 		}
 		return value, false, nil
 	}
@@ -173,11 +216,11 @@ func integerAssignmentDecimalReader[D types.Decimal64 | types.Decimal128 | types
 		}
 		rounded := round(value, scale)
 		magnitude, err := strconv.ParseUint(strings.TrimPrefix(rounded, "-"), 10, 64)
-		return integerAssignmentValue{strings.HasPrefix(rounded, "-") && rounded != "-0", magnitude, errors.Is(err, strconv.ErrRange)}, false, ignoreIntegerAssignmentRange(err)
+		return integerAssignmentValue{negative: strings.HasPrefix(rounded, "-") && rounded != "-0", magnitude: magnitude, overflow: errors.Is(err, strconv.ErrRange)}, false, ignoreIntegerAssignmentRange(err)
 	}
 }
 
-func castIntegerAssignment(proc *process.Process, source *vector.Vector, target types.T, result vector.FunctionResultWrapper, length int, selection *FunctionSelectList, strict bool) (bool, error) {
+func castIntegerAssignment(proc *process.Process, source *vector.Vector, target types.T, result vector.FunctionResultWrapper, length int, selection *FunctionSelectList) (bool, error) {
 	var read integerAssignmentReader
 	switch source.GetType().Oid {
 	case types.T_int8:
@@ -196,6 +239,10 @@ func castIntegerAssignment(proc *process.Process, source *vector.Vector, target 
 		read = integerAssignmentFixedReader(source, integerAssignmentFromNumber[uint32])
 	case types.T_uint64, types.T_bit:
 		read = integerAssignmentFixedReader(source, integerAssignmentFromNumber[uint64])
+	case types.T_year:
+		read = integerAssignmentFixedReader(source, integerAssignmentFromNumber[types.MoYear])
+	case types.T_enum:
+		read = integerAssignmentFixedReader(source, integerAssignmentFromNumber[types.Enum])
 	case types.T_float32:
 		read = integerAssignmentFixedReader(source, integerAssignmentFromFloat[float32])
 	case types.T_float64:
@@ -213,26 +260,26 @@ func castIntegerAssignment(proc *process.Process, source *vector.Vector, target 
 	}
 	switch target {
 	case types.T_int8:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int8](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int8](result), length, selection)
 	case types.T_int16:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int16](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int16](result), length, selection)
 	case types.T_int32:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int32](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int32](result), length, selection)
 	case types.T_int64:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int64](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int64](result), length, selection)
 	case types.T_uint8:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint8](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint8](result), length, selection)
 	case types.T_uint16:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint16](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint16](result), length, selection)
 	case types.T_uint32:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint32](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint32](result), length, selection)
 	case types.T_uint64:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint64](result), length, selection, strict)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint64](result), length, selection)
 	}
 	return false, nil
 }
 
-func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read integerAssignmentReader, result *vector.FunctionResult[D], length int, selection *FunctionSelectList, strict bool) error {
+func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read integerAssignmentReader, result *vector.FunctionResult[D], length int, selection *FunctionSelectList) error {
 	var zero D
 	bits := int(unsafe.Sizeof(zero) * 8)
 	signed := ^zero < zero
@@ -255,7 +302,7 @@ func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read 
 			if moerr.IsMoErrCode(err, moerr.ErrInvalidArg) {
 				return err
 			}
-			return moerr.NewInvalidArg(proc.Ctx, "integer assignment", err.Error())
+			return moerr.NewInvalidArg(integerAssignmentContext(proc), "integer assignment", err.Error())
 		}
 		if null {
 			if err := result.Append(zero, true); err != nil {
@@ -267,18 +314,17 @@ func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read 
 		if value.negative {
 			limit = minimumMagnitude
 		}
-		clipped := value.overflow || value.magnitude > limit
+		clipped := value.invalidFloat || value.overflow || value.magnitude > limit
 		if clipped {
-			if strict {
-				err := moerr.NewOutOfRange(proc.Ctx, result.GetType().Oid.String(), "integer assignment")
-				return moerr.WithMySQLDiagnostic(err, moerr.ER_WARN_DATA_OUT_OF_RANGE, "22003")
-			}
 			if warnings != nil {
 				warnings.AddWarning(moerr.ER_WARN_DATA_OUT_OF_RANGE, func() string {
-					return fmt.Sprintf("Out of range value for %s assignment at row %d", result.GetType().Oid.String(), proc.WarningRowOffset+row+1)
+					return fmt.Sprintf("Out of range value for %s assignment at row %d", result.GetType().Oid.String(), proc.WarningRowNumber(row))
 				})
 			}
 			value.magnitude = limit
+			if value.invalidFloat {
+				value.magnitude = 0
+			}
 		}
 		converted := D(value.magnitude)
 		if value.negative {
@@ -289,4 +335,50 @@ func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read 
 		}
 	}
 	return nil
+}
+
+func integerAssignmentContext(proc *process.Process) context.Context {
+	if proc == nil {
+		return context.Background()
+	}
+	return proc.Ctx
+}
+
+// Decode numeric parameter transport before using the legacy strict string
+// conversion. Genuine strings must retain their original lexical grammar.
+func strictIntegerAssignmentText(text string, kind vector.PrepareParamKind) (string, error) {
+	switch kind {
+	case vector.PrepareParamFloat, vector.PrepareParamFloat32:
+		value, err := parsePreparedFloat(text, kind)
+		if err != nil {
+			return text, err
+		}
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return text, strconv.ErrRange
+		}
+		return strconv.FormatFloat(math.Round(value), 'f', 0, 64), nil
+	case vector.PrepareParamDecimal:
+		value, err := parseIntegerAssignmentDecimal(text)
+		if err != nil {
+			return text, err
+		}
+		if value.overflow {
+			return text, strconv.ErrRange
+		}
+		rounded := strconv.FormatUint(value.magnitude, 10)
+		if value.negative {
+			rounded = "-" + rounded
+		}
+		return rounded, nil
+	case vector.PrepareParamBoolean:
+		if boolean, err := strconv.ParseBool(text); err == nil {
+			if boolean {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		return text, nil
+	default:
+		return text, nil
+	}
 }

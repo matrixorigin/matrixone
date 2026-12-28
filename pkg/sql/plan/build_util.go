@@ -1399,8 +1399,11 @@ func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr,
 	}
 	f := expr.GetF()
 	if f == nil || f.Func == nil ||
-		(f.Func.ObjName != "cast_assign" && f.Func.ObjName != "cast_strict") ||
 		len(f.Args) == 0 {
+		return expr
+	}
+	if f.Func.ObjName != "cast_assign" && f.Func.ObjName != "cast_strict" &&
+		!(f.Func.ObjName == "cast" && !f.GetSyntaxExplicitCast() && types.T(expr.Typ.Id).IsInteger()) {
 		return expr
 	}
 	funcName := assignmentCastFunctionName(expr.Typ, isIgnore, builder.compCtx.GetProcess())

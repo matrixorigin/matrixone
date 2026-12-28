@@ -602,6 +602,11 @@ func odkuKeyInputsChanged(e *plan.Expr, before, after *batch.Batch) bool {
 
 func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
+	// SourceOrdinal is the one-based ordinal carried through duplicate
+	// resolution. The action evaluates single-row scratch images.
+	previousOffset := proc.WarningRowOffset
+	proc.WarningRowOffset = uint64(odkuSourceOrdinalAt(a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow) - 1)
+	defer func() { proc.WarningRowOffset = previousOffset }()
 	owner := a.target
 	freshOriginal := owner == odkuSnapshotTarget
 	insert := owner == odkuInsertTarget

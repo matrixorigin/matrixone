@@ -1102,8 +1102,8 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	// Internal INSERTs (for example ALTER COPY) retain their existing
 	// conversion and error contracts, even in an adjusting session mode.
 	internalInsert := allowTrailingSpaceTrim && proc != nil && executor.InternalInsertFromContext(proc.Ctx) != nil
-	if allowTrailingSpaceTrim && !internalInsert && toType.Oid.IsInteger() {
-		if handled, err := castIntegerAssignment(proc, from, toType.Oid, result, length, selectList, mode == castModeStrictStringWidth); handled {
+	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) && !internalInsert && toType.Oid.IsInteger() {
+		if handled, err := castIntegerAssignment(proc, from, toType.Oid, result, length, selectList); handled {
 			return err
 		}
 	}
@@ -1209,6 +1209,9 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	default:
 		// XXX we set the function here to adapt to the BVT cases.
 		err = formatCastError(proc.Ctx, from, *toType, "")
+	}
+	if allowTrailingSpaceTrim && !internalInsert && toType.Oid.IsInteger() && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+		return moerr.WithMySQLDiagnostic(err, moerr.ER_WARN_DATA_OUT_OF_RANGE, "22003")
 	}
 	return err
 }
@@ -6145,7 +6148,13 @@ func strToSigned[T constraints.Signed](
 				if explicit {
 					r, err = parseSignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
-					r, err = parseSignedCastString(s, bitSize)
+					text := s
+					if mode == castModeStrictStringWidth {
+						text, err = strictIntegerAssignmentText(s, from.GetSourceVector().GetPrepareParamKind())
+					}
+					if err == nil {
+						r, err = parseSignedCastString(text, bitSize)
+					}
 				}
 				if err != nil {
 					if moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue) {
@@ -6693,7 +6702,23 @@ func strToUnsigned[T constraints.Unsigned](
 				if explicit {
 					val, tErr = parseUnsignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
-					val, tErr = parseUnsignedCastString(s, bitSize)
+					text := s
+					tErr = nil
+					if mode == castModeStrictStringWidth {
+						kind := from.GetSourceVector().GetPrepareParamKind()
+						text, tErr = strictIntegerAssignmentText(s, kind)
+						if tErr == nil && !kind.IsString() && strings.HasPrefix(text, "-") {
+							// A negative numeric parameter is a range failure;
+							// an ordinary negative string retains its grammar.
+							magnitude, parseErr := strconv.ParseUint(text[1:], 10, 64)
+							if (parseErr == nil && magnitude != 0) || errors.Is(parseErr, strconv.ErrRange) {
+								tErr = strconv.ErrRange
+							}
+						}
+					}
+					if tErr == nil {
+						val, tErr = parseUnsignedCastString(text, bitSize)
+					}
 				}
 			}
 			if tErr != nil {

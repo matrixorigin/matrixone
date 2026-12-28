@@ -4296,6 +4296,21 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 
+	// Assign row ordinals at the write projection's consumption boundary.
+	// A merged stream has a single ordinal even when its upstream producers
+	// run concurrently on different CNs. Keep this projection standalone to
+	// avoid losing the counter in a fused upstream operator. Prepared
+	// statements may later execute in an adjusting session mode.
+	if projection.HasIntegerAssignments(node.ProjectList, true) &&
+		(c.isPrepare || !function.StrictSqlModeForAssignment(c.proc) || projection.HasIntegerAssignments(node.ProjectList, false)) {
+		if !c.scopesRunOnCoordinator(ss) {
+			ss = []*Scope{c.newMergeScope(ss)}
+		}
+		c.setProjection(node, ss[0])
+		c.anal.isFirst = false
+		return ss
+	}
+
 	for i := range ss {
 		rootOp := ss[i].RootOp
 		if rootOp == nil {

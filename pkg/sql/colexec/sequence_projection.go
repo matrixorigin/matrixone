@@ -131,6 +131,7 @@ func (p *SequenceProjection) Eval(proc *process.Process, input *batch.Batch, exe
 		if p != nil && pos < len(p.columns) && i == p.columns[pos] {
 			if pos == 0 {
 				err := proc.WithSequenceGate(func(child *process.Process) error {
+					child.WarningRowOffset = proc.WarningRowOffset
 					return p.evalRows(child, input, execs)
 				})
 				if err != nil {
@@ -165,7 +166,10 @@ func dynamicTemporalScale(exec ExpressionExecutor) bool {
 }
 
 func (p *SequenceProjection) evalRows(proc *process.Process, input *batch.Batch, execs []ExpressionExecutor) error {
+	offset := proc.WarningRowOffset
+	defer func() { proc.WarningRowOffset = offset }()
 	for row := 0; row < input.RowCount(); row++ {
+		proc.WarningRowOffset = offset + uint64(row)
 		window, err := input.Window(row, row+1)
 		if err != nil {
 			return err

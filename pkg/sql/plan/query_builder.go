@@ -9973,6 +9973,9 @@ func (builder *QueryBuilder) bindValues(
 				if (builder.qry.StmtType == plan.Query_INSERT || builder.qry.StmtType == plan.Query_UPDATE) &&
 					builder.isPreparedSpecialAssignmentParam(target, valuesClause.Rows[j][i]) {
 					planExpr, err = valuesBinder.BindExpr(valuesClause.Rows[j][i], 0, true)
+					if err == nil && types.T(target.Id).IsInteger() {
+						planExpr, err = builder.forceAssignmentCastExpr(planExpr, target, builder.isInsertIgnore)
+					}
 				} else {
 					planExpr, err = valuesBinder.bindNumericExprWithContext(valuesClause.Rows[j][i], 0, &target)
 				}

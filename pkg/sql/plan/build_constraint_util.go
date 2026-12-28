@@ -1192,7 +1192,7 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	targetType Type,
 	isIgnore bool,
 ) (*Expr, error) {
-	if builder.isPrepareStatement && isEnumOrSetPlanType(&targetType) {
+	if builder.isPrepareStatement && (isEnumOrSetPlanType(&targetType) || types.T(targetType.Id).IsInteger()) {
 		// A projection can drop a parameter's runtime numeric kind. The
 		// projected value must still supply NULLs introduced by an outer join.
 		var param *Expr
@@ -1211,6 +1211,23 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 			return param.GetP().Pos == ref.Pos && param.Typ.Id == source.Typ.Id
 		}, true, nil, nil)
 		if forwardsParam && param != nil {
+			if types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) {
+				// Preserve the NULLs supplied by the projected row (for
+				// example an outer join). Evaluate the original marker at
+				// the assignment boundary, where its numeric kind is known.
+				condition, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*Expr{expr})
+				if err != nil {
+					return nil, err
+				}
+				converted, err := builder.forceAssignmentCastExpr(DeepCopyExpr(param), targetType, isIgnore)
+				if err != nil {
+					return nil, err
+				}
+				null := makePlan2NullConstExprWithType()
+				null.Typ = targetType
+				null.Typ.NotNullable = false
+				return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*Expr{condition, null, converted})
+			}
 			return builder.forceProjectedParamAssignment(expr, param, targetType, isIgnore)
 		}
 	}
@@ -1823,9 +1840,11 @@ func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal
 		if rounded, ok := tinyIntOneLiteral(numVal); ok {
 			return MakePlan2Int8ConstExprWithType(rounded), nil
 		}
+		if strict && !isIgnore {
+			return nil, moerr.NewOutOfRange(proc.Ctx, "tinyint", numVal.String())
+		}
 	}
-	if colType.Oid.IsInteger() && (isIgnore || !strict ||
-		numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
+	if colType.Oid.IsInteger() && (isIgnore || !strict) {
 		switch numVal.ValType {
 		case tree.P_null, tree.P_nulltext, tree.P_int64, tree.P_uint64, tree.P_bool, tree.P_hexnum, tree.P_bit:
 			expr, err := makeInsertValueConstExprLegacy(proc, numVal, colType, isIgnore)

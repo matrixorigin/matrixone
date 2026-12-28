@@ -3486,3 +3486,49 @@ func TestPreparedGroupConcatFloorM4A(t *testing.T) {
 		require.Equal(t, aggexec.EncodeGroupConcatConfig(":", tc.want), arg.Aggs[0].GetExtraConfig())
 	}
 }
+
+func TestIntegerAssignment15345ProjectionPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode      string
+		id              int32
+		prepared, merge bool
+	}{
+		{"ignore in strict mode", "STRICT_TRANS_TABLES", function.CAST_IGNORE, false, true},
+		{"non-strict assignment", "", function.CAST_ASSIGN, false, true},
+		{"prepared assignment", "STRICT_TRANS_TABLES", function.CAST_ASSIGN, true, true},
+		{"strict assignment", "STRICT_TRANS_TABLES", function.CAST_ASSIGN, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewMockCompile(t)
+			c.addr = "cn1:6001"
+			c.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
+			c.SetIsPrepare(tc.prepared)
+			c.proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.mode, nil })
+			name := "cast_assign"
+			if tc.id == function.CAST_IGNORE {
+				name = "cast_ignore"
+			}
+			node := &plan.Node{ProjectList: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_uint8)},
+				Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{
+					Obj: function.EncodeOverloadID(tc.id, 0), ObjName: name,
+				}}},
+			}}}
+			scans := []*Scope{
+				{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "cn2:6001", Mcpu: 1}, RootOp: table_scan.NewArgument()},
+				{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "cn3:6001", Mcpu: 1}, RootOp: table_scan.NewArgument()},
+			}
+			out := c.compileProjection(node, scans)
+			if !tc.merge {
+				require.Len(t, out, 2)
+				for _, s := range out {
+					require.IsType(t, &table_scan.TableScan{}, s.RootOp)
+				}
+				return
+			}
+			require.Len(t, out, 1)
+			require.True(t, c.scopesRunOnCoordinator(out))
+			require.IsType(t, &projection.Projection{}, out[0].RootOp)
+			require.IsType(t, &merge.Merge{}, out[0].RootOp.GetOperatorBase().GetChildren(0))
+		})
+	}
+}

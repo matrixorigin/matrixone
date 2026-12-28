@@ -75,3 +75,32 @@ func TestIntegerAssignment15345ValuesModeSnapshot(t *testing.T) {
 		require.Equal(t, "cast_assign", cell.Expr.GetF().GetFunc().GetObjName())
 	}
 }
+
+func TestIntegerAssignment15345ValuesRowPrepared(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), true, true)
+	builder.isInsertIgnore = true
+	ctx := NewBindContext(builder, nil)
+	typ := types.T_uint64.ToType()
+	ctx.numericProjectionTypes = []Type{makePlan2Type(&typ)}
+	values := &tree.ValuesClause{Rows: []tree.Exprs{{tree.NewParamExpr(0)}}}
+	node, _, err := builder.bindValues(ctx, values)
+	require.NoError(t, err)
+	expr := builder.qry.Nodes[node].RowsetData.Cols[0].Data[0].Expr
+	require.Equal(t, "cast_ignore", expr.GetF().GetFunc().GetObjName())
+	require.NotNil(t, expr.GetF().Args[0].GetP())
+	require.Equal(t, int32(types.T_uint64), expr.Typ.Id)
+}
+
+func TestIntegerAssignment15345GeneratedCastCompatibility(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
+	target := Type{Id: int32(types.T_uint8)}
+	source := &Expr{Typ: Type{Id: int32(types.T_int64)}}
+	stored, err := forceCastExprWithName(builder.GetContext(), source, target, "cast")
+	require.NoError(t, err)
+	require.Equal(t, "cast_assign", builder.applyGeneratedColumnAssignmentCast(stored, false).GetF().GetFunc().GetObjName())
+	require.Equal(t, "cast_ignore", builder.applyGeneratedColumnAssignmentCast(stored, true).GetF().GetFunc().GetObjName())
+	stored.GetF().SyntaxExplicitCast = true
+	require.Same(t, stored, builder.applyGeneratedColumnAssignmentCast(stored, true))
+}
