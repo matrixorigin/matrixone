@@ -690,12 +690,11 @@ func formatValIntoStringWithFloatCast(
 	case types.T_timestamp:
 		// Two instants can share one local time during a DST fold. Preserve
 		// the stored instant in both ancestor probes and staged apply SQL.
-		ts := val.(types.Timestamp)
-		buf.WriteString("bit_cast(unhex('")
-		buf.Write(hex.AppendEncode(scratch[:0], types.EncodeTimestamp(&ts)))
-		buf.WriteString("') as timestamp(")
-		writeInt(int64(t.Scale))
-		buf.WriteString("))")
+		literal, err := types.AppendMOSQLLiteral(scratch[:0], t, val)
+		if err != nil {
+			return err
+		}
+		buf.Write(literal)
 	case types.T_datetime:
 		buf.WriteString("'")
 		buf.WriteString(val.(types.Datetime).String2(t.Scale))

@@ -2637,18 +2637,19 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 			wantErr := moerr.NewInternalErrorNoCtx("stop after sql capture")
 			bh := mock_frontend.NewMockBackgroundExec(ctrl)
 			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sql string) error {
-				expectedCast := tc.cast
+				wantLiteral := "'" + tc.literal + "'"
+				if ts, ok := tc.value.(types.Timestamp); ok {
+					wantLiteral = fmt.Sprintf("bit_cast(unhex('%x') AS %s)", types.EncodeTimestamp(&ts), tc.cast)
+				}
 				if composite {
-					require.Contains(t, sql, "values row(0,'"+tc.literal+"', 7)")
-					require.Contains(t, sql,
-						"lca.`id` = cast(pks.`__mo_data_branch_pk_0` as "+expectedCast+")")
+					require.Contains(t, sql, "values row(0,"+wantLiteral+", 7)")
 					require.Contains(t, sql,
 						"lca.`name` = cast(pks.`__mo_data_branch_pk_1` as BIGINT)")
 				} else {
-					require.Contains(t, sql, "values row(0,'"+tc.literal+"')")
-					require.Contains(t, sql,
-						"lca.`id` = cast(pks.`__mo_data_branch_pk_0` as "+expectedCast+")")
+					require.Contains(t, sql, "values row(0,"+wantLiteral+")")
 				}
+				require.Contains(t, sql,
+					"lca.`id` = cast(pks.`__mo_data_branch_pk_0` as "+tc.cast+")")
 				return wantErr
 			}).Times(1)
 
@@ -2695,6 +2696,9 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 		}
 		t.Run("datetime(6) first column of composite primary key", func(t *testing.T) {
 			runProbe(t, tests[0], true)
+		})
+		t.Run("timestamp(6) first column of composite primary key", func(t *testing.T) {
+			runProbe(t, tests[1], true)
 		})
 	})
 
