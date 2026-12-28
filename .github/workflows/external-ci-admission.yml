@@ -9,8 +9,8 @@ on:
 
 permissions: {}
 
-# A command and a push for the same PR head share a lock through the receipt
-# job. A different head must be able to finish while its successor waits.
+# Serialize a command and a push for the same PR head through confirmation.
+# A different head must be able to finish while its successor waits.
 concurrency:
   group: >-
     ${{ github.event.pull_request &&
@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   decide:
+    name: Admission receipt
     if: >-
       vars.FORK_CI_REPOSITORY == github.repository_id &&
       github.run_attempt == 1 &&
@@ -34,8 +35,8 @@ jobs:
         (github.event.sender.id == 37929162 ||
          (github.event.sender.type == 'User' &&
           (github.event.pull_request.head.repo.id == github.repository_id ||
-           (github.event.sender.id == github.event.pull_request.user.id &&
-            github.event.sender.id == github.event.pull_request.head.repo.owner.id))))))
+           (github.event.pull_request.user.id == github.event.pull_request.head.repo.owner.id &&
+            (github.event.action == 'synchronize' || github.event.sender.id == github.event.pull_request.user.id)))))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -44,8 +45,6 @@ jobs:
       issues: read
       pull-requests: read
       checks: write
-    outputs:
-      receipt: ${{ steps.admit.outputs.receipt }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -53,7 +52,11 @@ jobs:
           sparse-checkout: .github/ci
           persist-credentials: false
       - name: Bound the proof filesystem
-        if: github.event_name == 'pull_request_target' && github.event.sender.id == 37929162
+        if: >-
+          github.event_name == 'pull_request_target' && github.event.action == 'synchronize' &&
+          (github.event.sender.id == 37929162 ||
+           (github.event.pull_request.head.repo.id != github.repository_id &&
+            github.event.sender.id != github.event.pull_request.user.id))
         run: |
           scratch=$(mktemp -d "$RUNNER_TEMP/proof.XXXXXXXX")
           sudo mount -t tmpfs -o "size=2G,nosuid,nodev,noexec,uid=$(id -u),mode=0700" tmpfs "$scratch"
@@ -84,12 +87,6 @@ jobs:
         run: |
           sudo umount "$CI_PROOF_TMP"
           rmdir "$CI_PROOF_TMP"
-  receipt:
-    needs: decide
-    if: needs.decide.outputs.receipt != ''
-    name: Admission receipt
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - name: Confirm ${{ needs.decide.outputs.receipt }}
+      - name: Confirm ${{ steps.admit.outputs.receipt || 'admission' }}
+        if: steps.admit.outputs.receipt != ''
         run: echo 'Admission recorded. No PR code executed in this workflow.'
