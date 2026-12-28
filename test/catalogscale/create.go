@@ -37,7 +37,7 @@ func (c *config) connect(ctx context.Context, user, password string, seq int) (*
 	mc := mysql.NewConfig()
 	mc.User, mc.Passwd = user, password
 	mc.Net, mc.Addr = "tcp", c.addrs[seq%len(c.addrs)]
-	connector, err := mysql.NewConnector(mc)
+	connector, err := c.connector(mc)
 	if err != nil {
 		return nil, err
 	}

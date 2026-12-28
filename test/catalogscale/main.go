@@ -18,12 +18,16 @@ package main
 
 import (
 	"context"
+	"database/sql/driver"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 type config struct {
@@ -44,6 +48,9 @@ type config struct {
 
 	processes []process
 	limits    limits
+
+	// connector is mysql.NewConnector, or the fake database of a test.
+	connector func(*mysql.Config) (driver.Connector, error)
 }
 
 // printf writes a line of the report.
@@ -52,19 +59,19 @@ func printf(format string, args ...any) {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:], mysql.NewConnector); err != nil {
 		fmt.Fprintln(os.Stderr, "catalogscale:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	if len(os.Args) < 2 || (os.Args[1] != "create" && os.Args[1] != "run") {
+func run(args []string, connector func(*mysql.Config) (driver.Connector, error)) error {
+	if len(args) == 0 || (args[0] != "create" && args[0] != "run") {
 		return fmt.Errorf("usage: catalogscale create|run [flags]")
 	}
-	var cfg config
+	cfg := config{connector: connector}
 	var addrs, processes string
-	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
+	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.StringVar(&addrs, "addr", "127.0.0.1:6001", "comma-separated SQL addresses; sessions are spread over them")
 	fs.StringVar(&cfg.sysUser, "sys-user", "dump", "user of the sys account, used to create accounts")
 	fs.StringVar(&cfg.sysPassword, "sys-password", "111", "password of -sys-user")
@@ -85,7 +92,9 @@ func run() error {
 	fs.DurationVar(&cfg.limits.firstQuery, "max-first-query-p99", 500*time.Millisecond, "limit for connect plus first query; 0 disables")
 	fs.DurationVar(&cfg.limits.coldP50, "max-cold-open-p50", 10*time.Millisecond, "limit for the time a cold open adds at p50; 0 disables")
 	fs.DurationVar(&cfg.limits.coldP99, "max-cold-open-p99", 50*time.Millisecond, "limit for the time a cold open adds at p99; 0 disables")
-	if err := fs.Parse(os.Args[2:]); err != nil {
+	if err := fs.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
@@ -103,7 +112,7 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if os.Args[1] == "create" {
+	if args[0] == "create" {
 		return create(ctx, &cfg)
 	}
 	return runWorkload(ctx, &cfg)

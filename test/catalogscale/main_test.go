@@ -182,7 +182,7 @@ func TestPassIsTheLastWord(t *testing.T) {
 }
 
 func TestInterruptedRunFails(t *testing.T) {
-	c := &config{accounts: 1, databases: 1, tables: 1, sessions: 1, tablesPerVisit: 1, rounds: 1,
+	c := &config{connector: sqldriver.NewConnector, accounts: 1, databases: 1, tables: 1, sessions: 1, tablesPerVisit: 1, rounds: 1,
 		addrs: []string{"127.0.0.1:1"}, duration: time.Minute, timeout: time.Second}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
