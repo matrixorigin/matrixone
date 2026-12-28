@@ -79,3 +79,11 @@ func TestOrderedRowSelection(t *testing.T) {
 		mustPlanSQL(t, sql)
 	}
 }
+
+func TestOrderedRowsRejectGroupingSets(t *testing.T) {
+	for _, group := range []string{"n_regionkey with rollup", "cube(n_regionkey)", "grouping sets ((n_regionkey),(n_name))"} {
+		sql := "select top_n(n_nationkey,1 rows) from nation group by " + group
+		_, err := buildSingleStmt(newTestOptimizer(t), t, sql)
+		require.ErrorContains(t, err, "ordered row selection with grouping sets")
+	}
+}

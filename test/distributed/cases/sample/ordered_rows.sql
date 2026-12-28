@@ -41,4 +41,9 @@ select payload from (select top_n(s,payload,2 rows) from special_keys) d order b
 select payload from (select top_n(s,payload,1 rows) from (select top_n(s,payload,2 rows) from special_keys) d) x;
 select payload from (select top_n(s,payload,2 rows) from special_keys) d order by cast(s as char) desc limit 1;
 select payload from (select top_n(cast(s as char),payload,1 rows) from (select top_n(s,payload,2 rows) from special_keys) d) x;
+select g, top_n(a,1 rows) from t group by g with rollup;
+create table native_keys (k set('','z','a'), p int);
+insert into native_keys values ('z',10),('a',20);
+select p from (select top_n(k,p,2 rows) from native_keys order by 1 limit 1) x;
+select p from (select top_n(k,p,2 rows) from native_keys order by cast(k as char) limit 1) x;
 drop database ordered_rows_12643;
