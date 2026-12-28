@@ -96,9 +96,7 @@ func appendRepeatedCandidate(
 		if err != nil {
 			return -1, nil, nil, 0, err
 		}
-		assert, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "_check_constraint_assert", []*planpb.Expr{
-			pass, makePlan2StringConstExprWithType(fmt.Sprintf("Check constraint '%s' is violated", check.Name)),
-		})
+		assert, err := bindCheckAssertion(builder, pass, makePlan2StringConstExprWithType(fmt.Sprintf("Check constraint '%s' is violated", check.Name)), isIgnore)
 		if err != nil {
 			return -1, nil, nil, 0, err
 		}

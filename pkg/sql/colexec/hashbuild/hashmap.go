@@ -504,18 +504,14 @@ func (hb *HashmapBuilder) buildHashmap(
 			}
 		}()
 	}
-	recordDuplicate := func(row int) {
+	recordDuplicate := func(batchIdx, row int) {
 		if !warn {
 			return
 		}
 		if warnings == nil {
 			warnings = parent.NewWarningDiagnosticBatch()
 		}
-		var key *vector.Vector
-		if len(hb.curVecs) > 0 {
-			key = hb.curVecs[0]
-		}
-		colexec.RecordDuplicateWarning(warnings, key, row, hb.DedupColName, hb.DedupColTypes)
+		colexec.RecordDuplicateWarningForBatch(warnings, hb.Batches.Buf[batchIdx], row, hb.keyExprs, hb.DedupColName, hb.DedupColTypes, hb.curVecs...)
 	}
 
 	if err := checkHashBuildCanceled(proc); err != nil {
@@ -865,13 +861,13 @@ buildUnits:
 							previousRow := ignoreSurvivorRows[v]
 							if previousRow > 0 {
 								hb.IgnoreRows.Add(uint64(previousRow - 1))
-								recordDuplicate(vecIdx2 + k)
+								recordDuplicate(vecIdx1, vecIdx2+k)
 							}
 							ignoreSurvivorRows[v] = int64(i+k) + 1
 							ignoreSurvivorOwnsKey[v] = true
 						} else {
 							hb.IgnoreRows.Add(uint64(i + k))
-							recordDuplicate(vecIdx2 + k)
+							recordDuplicate(vecIdx1, vecIdx2+k)
 						}
 					}
 				} else {

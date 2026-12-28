@@ -176,6 +176,72 @@ func TestIgnoreConstraintWarningsWire(t *testing.T) {
 			exec(t, "INSERT IGNORE INTO composite_uq VALUES(3,3,4),(4,3,4)", 1)
 			diagnostics(t, 1062, 1, 1, "(3,4)", "(a,b)")
 		})
+		t.Run("cascade_check_strict", func(t *testing.T) {
+			exec(t, "CREATE TABLE parent(id INT PRIMARY KEY)", -1)
+			exec(t, "CREATE TABLE child(id INT PRIMARY KEY,pid INT,allow_null INT,CONSTRAINT ck_child CHECK(pid IS NOT NULL OR allow_null=1),FOREIGN KEY(pid) REFERENCES parent(id) ON DELETE SET NULL)", -1)
+			exec(t, "INSERT INTO parent VALUES(1),(2)", 2)
+			exec(t, "INSERT INTO child VALUES(10,1,0),(20,2,1)", 2)
+			for _, statement := range []string{"DELETE FROM parent WHERE id=1", "DELETE IGNORE FROM parent WHERE id=1"} {
+				_, err := conn.ExecContext(ctx, statement)
+				var mysqlErr *mysql.MySQLError
+				require.ErrorAs(t, err, &mysqlErr)
+				require.EqualValues(t, 3819, mysqlErr.Number)
+				var count int
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM child JOIN parent ON child.pid=parent.id WHERE child.id=10").Scan(&count))
+				require.Equal(t, 1, count)
+			}
+			exec(t, "DELETE IGNORE FROM parent WHERE id=2", 1)
+			diagnostics(t, 0, 0, 0)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM child WHERE id=20 AND pid IS NULL").Scan(&count))
+			require.Equal(t, 1, count)
+		})
+		for _, tc := range []struct{ name, schema, old, incoming, snippet string }{
+			{"unicode", "s VARCHAR(20) COLLATE utf8mb4_unicode_ci, UNIQUE KEY uk(s)", "'Cafe'", "'CAFE'", "CAFE"},
+			{"enum", "s ENUM('red','blue'), UNIQUE KEY uk(s)", "'red'", "'red'", "red"},
+			{"prefix", "s VARCHAR(20), UNIQUE KEY uk(s(3))", "'abc-old'", "'abc-new'", "abc"},
+			{"composite_prefix", "s VARCHAR(20), n INT, UNIQUE KEY uk(s(3),n)", "'abc-old',1", "'abc-new',1", "abc"},
+			{"composite_enum", "s ENUM('red','blue'), n INT, UNIQUE KEY uk(s,n)", "'red',1", "'red',1", "red"},
+			{"binary_prefix", "s VARBINARY(20), UNIQUE KEY uk(s(3))", "'abc-old'", "'abc-new'", "abc"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "CREATE TABLE d_"+tc.name+"("+tc.schema+")", -1)
+				exec(t, "CREATE TABLE src_"+tc.name+" LIKE d_"+tc.name, -1)
+				exec(t, "INSERT INTO d_"+tc.name+" VALUES("+tc.old+")", 1)
+				exec(t, "INSERT INTO src_"+tc.name+" VALUES("+tc.incoming+")", 1)
+				exec(t, "INSERT IGNORE INTO d_"+tc.name+" SELECT * FROM src_"+tc.name, 0)
+				diagnostics(t, 1062, 1, 1, tc.snippet)
+				exec(t, "INSERT IGNORE INTO d_"+tc.name+" VALUES("+tc.incoming+"),("+tc.incoming+")", 0)
+				diagnostics(t, 1062, 2, 2)
+			})
+		}
+		t.Run("multi_key_update", func(t *testing.T) {
+			exec(t, "CREATE TABLE multi_update_uq(id INT PRIMARY KEY,u INT UNIQUE,x INT,y INT,CONSTRAINT ck_x CHECK(x>0),CONSTRAINT ck_y CHECK(y>0))", -1)
+			exec(t, "INSERT INTO multi_update_uq VALUES(1,10,1,1),(2,20,2,2),(3,30,3,3),(4,40,4,4)", 4)
+			exec(t, "UPDATE IGNORE multi_update_uq SET id=1,u=10 WHERE id IN (2,3)", 0)
+			diagnostics(t, 1062, 2, 2)
+			exec(t, "UPDATE IGNORE multi_update_uq a JOIN multi_update_uq b ON a.id=b.id SET a.x=-1,a.y=-1,a.id=1,a.u=10,b.x=5 WHERE a.id=2", 1)
+			diagnostics(t, 3819, 1, 1, "ck_x")
+			exec(t, "UPDATE IGNORE multi_update_uq a JOIN multi_update_uq b ON a.id=2 AND b.id=3 SET a.id=1,a.u=10,b.id=1,b.u=10", 0)
+			diagnostics(t, 1062, 2, 2)
+			_, err := conn.ExecContext(ctx, "UPDATE multi_update_uq a JOIN multi_update_uq b ON a.id=b.id SET a.x=-1,b.y=6 WHERE a.id=2")
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 3819, mysqlErr.Number)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM multi_update_uq WHERE id=2 AND u=20 AND x=5 AND y=2").Scan(&count))
+			require.Equal(t, 1, count)
+		})
+		t.Run("multi_check_and_nullable_unique", func(t *testing.T) {
+			exec(t, "CREATE TABLE nullable_uq(id INT PRIMARY KEY,a INT,b INT,x INT,y INT, UNIQUE KEY uk(a,b), CONSTRAINT ck_a CHECK(x>0),CONSTRAINT ck_b CHECK(y>0))", -1)
+			exec(t, "INSERT INTO nullable_uq VALUES(1,1,2,1,1)", 1)
+			exec(t, "INSERT IGNORE INTO nullable_uq VALUES(2,1,2,1,1),(3,NULL,2,2,2),(4,NULL,2,2,2)", 2)
+			diagnostics(t, 1062, 1, 1, "(1,2)")
+			exec(t, "INSERT IGNORE INTO nullable_uq VALUES(5,NULL,2,1,1),(6,NULL,2,NULL,NULL)", 2)
+			diagnostics(t, 0, 0, 0)
+			exec(t, "INSERT IGNORE INTO nullable_uq VALUES(7,3,4,-1,-1),(8,4,5,1,-1),(9,5,6,1,1)", 1)
+			diagnostics(t, 3819, 2, 2, "ck_a", "ck_b")
+		})
 		t.Run("bounded", func(t *testing.T) {
 			exec(t, "SET max_error_count=1024", -1)
 			exec(t, "INSERT IGNORE INTO stock VALUES "+strings.TrimSuffix(strings.Repeat("(2,1),", 70), ","), 0)

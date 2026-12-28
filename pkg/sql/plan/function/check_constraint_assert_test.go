@@ -99,9 +99,12 @@ func TestCheckConstraintAssertIgnoreWarnings(t *testing.T) {
 	message, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("Check constraint 'ck_never' is violated"), 3, proc.Mp())
 	require.NoError(t, err)
 	defer message.Free(proc.Mp())
-	fn, err := GetFunctionByName(proc.Ctx, "_check_constraint_assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
+	fn, err := GetFunctionByName(proc.Ctx, "_check_constraint_assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType(), types.T_bool.ToType()})
 	require.NoError(t, err)
-	out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{flags, message}, 3)
+	mode, err := vector.NewConstFixed(types.T_bool.ToType(), true, 3, proc.Mp())
+	require.NoError(t, err)
+	defer mode.Free(proc.Mp())
+	out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{flags, message, mode}, 3)
 	if out != nil {
 		defer out.Free(proc.Mp())
 	}
@@ -116,4 +119,23 @@ func TestCheckConstraintAssertIgnoreWarnings(t *testing.T) {
 		require.Equal(t, "Warning", record.Level)
 		require.Contains(t, record.Message, "ck_never")
 	}
+}
+
+func TestCheckConstraintAssertStrictUnderIgnore(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Delete", "DML", true)
+	flags, err := vector.NewConstFixed(types.T_bool.ToType(), false, 1, proc.Mp())
+	require.NoError(t, err)
+	defer flags.Free(proc.Mp())
+	message, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("ck_child"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer message.Free(proc.Mp())
+	fn, err := GetFunctionByName(proc.Ctx, "_check_constraint_assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{flags, message}, 1)
+	if out != nil {
+		defer out.Free(proc.Mp())
+	}
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation), err)
 }

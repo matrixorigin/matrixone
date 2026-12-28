@@ -713,11 +713,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			}
 
 			if ctr.probeLeftAnti && !residual && hashJoin.DuplicateWarningName != "" && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() {
-				var key *vector.Vector
-				if len(ctr.eqCondVecs) > 0 {
-					key = ctr.eqCondVecs[0]
-				}
-				colexec.RecordDuplicateWarning(proc.GetWarningDiagnosticBatch(), key, int(row), hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes)
+				colexec.RecordDuplicateWarningForBatch(proc.GetWarningDiagnosticBatch(), ctr.leftBat, int(row), hashJoin.EqConds[0], hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes, ctr.eqCondVecs...)
 			}
 			if ctr.probeHashOnPK {
 				idx1, idx2 := ctr.locateBuildRow(idx)

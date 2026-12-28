@@ -15,15 +15,22 @@
 package compile
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -239,10 +246,21 @@ func TestIgnoreCheckProtocolPlacement(t *testing.T) {
 	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
 	rt := runtime.ServiceRuntime(proc.GetService())
 	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-	fn, err := function.GetFunctionByName(proc.Ctx, "_check_constraint_assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
+	fn, err := function.GetFunctionByName(proc.Ctx, "_check_constraint_assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType(), types.T_bool.ToType()})
 	require.NoError(t, err)
 	node := &plan.Node{FilterList: []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID()}}}}}}
 	scope := newShuffleGroupInputScope(t, 2)
+	old, found := rt.GetGlobalVariables(runtime.ClusterService)
+	cluster := &schedulerTestCluster{cns: []metadata.CNService{{ServiceID: "worker", PipelineServiceAddress: scope.NodeInfo.Addr, QueryAddress: "worker:6002"}}}
+	rt.SetGlobalVariables(runtime.ClusterService, cluster)
+	defer func() {
+		if found {
+			rt.SetGlobalVariables(runtime.ClusterService, old)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.ClusterService, cluster)
+		}
+	}()
+	proc.Base.QueryClient = &warningVersionClient{version: 15}
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, int64(15))
 	wireScope := &Scope{Proc: proc, RootOp: constructRestrict(node, node.FilterList)}
 	_, err = encodeScope(wireScope)
@@ -256,7 +274,199 @@ func TestIgnoreCheckProtocolPlacement(t *testing.T) {
 	require.NotSame(t, scope, merged[0])
 	require.Equal(t, Merge, merged[0].Magic)
 	require.Same(t, scope, merged[0].PreScopes[0])
-	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	strict, err := function.GetFunctionByName(proc.Ctx, "_check_constraint_assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	node.FilterList[0].GetF().Func.Obj = strict.GetEncodedOverloadID()
+	wireScope.RootOp = constructRestrict(node, node.FilterList)
 	_, err = encodeScope(wireScope)
 	require.NoError(t, err)
+}
+
+type warningVersionClient struct {
+	fakeQueryClient
+	version int64
+}
+
+func (c *warningVersionClient) SendMessage(_ context.Context, _ string, _ *query.Request) (*query.Response, error) {
+	return &query.Response{GetProtocolVersion: &query.GetProtocolVersionResponse{Version: c.version}}, nil
+}
+
+func TestIgnoreWarningMixedProtocol(t *testing.T) {
+	c := newCompileForShuffleGroupTest(t)
+	proc := c.proc
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	rt := runtime.ServiceRuntime(proc.GetService())
+	old, found := rt.GetGlobalVariables(runtime.ClusterService)
+	cluster := &schedulerTestCluster{cns: []metadata.CNService{{ServiceID: "worker", PipelineServiceAddress: "worker:6001", QueryAddress: "worker:6002"}}}
+	rt.SetGlobalVariables(runtime.ClusterService, cluster)
+	defer func() {
+		if found {
+			rt.SetGlobalVariables(runtime.ClusterService, old)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.ClusterService, cluster)
+		}
+	}()
+	rt.SetGlobalVariables(runtime.MOProtocolVersion, int64(15))
+	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
+	qc := &warningVersionClient{version: 14}
+	proc.Base.QueryClient = qc
+	// Overload 1 is the explicit IGNORE assertion on R2.
+	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: int64(function.CHECK_CONSTRAINT_ASSERT)<<32 | 1}}}}
+	node := &plan.Node{FilterList: []*plan.Expr{expr}}
+	scope := newShuffleGroupInputScope(t, 2)
+	scope.NodeInfo = engine.Node{Id: "worker", Addr: "worker:6001", Mcpu: 2}
+	c.cnList = engine.Nodes{scope.NodeInfo}
+	t.Run("placement", func(t *testing.T) {
+		merged := c.ensureCoordinatorOnlyFunctions(node, []*Scope{scope})
+		require.NotSame(t, scope, merged[0])
+	})
+	for i, ins := range []*pipeline.Instruction{
+		{TableScan: &pipeline.TableScan{FilterExprs: []*plan.Expr{expr}}},
+		{HashJoin: &pipeline.HashJoin{DuplicateWarningName: "uk"}},
+		{DedupJoin: &pipeline.DedupJoin{OnDuplicateAction: plan.Node_IGNORE}},
+		{HashBuild: &pipeline.HashBuild{IsDedup: true, OnDuplicateAction: plan.Node_IGNORE}},
+		{HashJoin: &pipeline.HashJoin{NonEqCond: expr}},
+		{ExternalScan: &pipeline.ExternalScan{Filter: expr}},
+		{LoopJoin: &pipeline.LoopJoin{NonEqCond: expr}},
+		{RuntimeFilters: []*plan.Expr{expr}},
+		{Filters: []*plan.Expr{expr}},
+		{ProjectList: []*plan.Expr{expr}},
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			p := &pipeline.Pipeline{Children: []*pipeline.Pipeline{{InstructionList: []*pipeline.Instruction{ins}}}}
+			qc.version = 14
+			require.ErrorContains(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p), "MORPC protocol version 15")
+			qc.version = 15
+			require.NoError(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p))
+		})
+	}
+	qc.version = 15
+	require.Same(t, scope, c.ensureCoordinatorOnlyFunctions(node, []*Scope{scope})[0])
+	t.Run("unknown_target", func(t *testing.T) {
+		p := &pipeline.Pipeline{Node: &pipeline.NodeInfo{Addr: "unregistered:6001"}, DataSource: &pipeline.Source{Expr: expr}}
+		require.ErrorContains(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p), "MORPC protocol version 15")
+		p.Node.Addr = "worker:6001"
+		require.NoError(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p))
+		qc.version = 14
+		require.ErrorContains(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p), "MORPC protocol version 15")
+	})
+}
+
+func TestIgnoreHashJoinWarningRoundTrip(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	rt := runtime.ServiceRuntime(proc.GetService())
+	old, found := rt.GetGlobalVariables(runtime.ClusterService)
+	cluster := &schedulerTestCluster{cns: []metadata.CNService{{ServiceID: "worker", PipelineServiceAddress: "worker:6001", QueryAddress: "worker:6002"}}}
+	rt.SetGlobalVariables(runtime.ClusterService, cluster)
+	defer func() {
+		if found {
+			rt.SetGlobalVariables(runtime.ClusterService, old)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.ClusterService, cluster)
+		}
+	}()
+	proc.Base.QueryClient = &warningVersionClient{version: 15}
+	arg := hashjoin.NewArgument()
+	defer arg.Release()
+	arg.JoinType = plan.Node_ANTI
+	col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+	arg.EqConds = [][]*plan.Expr{{col}, {col}}
+	arg.LeftTypes = []types.Type{types.T_int32.ToType()}
+	arg.RightTypes = []types.Type{types.T_int32.ToType()}
+	arg.DuplicateWarningName = "uk"
+	arg.DuplicateWarningTypes = []plan.Type{{Id: int32(types.T_int32)}}
+	clone := dupOperatorWithContext(arg, 0, 1, newOperatorDupContext()).(*hashjoin.HashJoin)
+	defer clone.Release()
+	require.Equal(t, arg.DuplicateWarningName, clone.DuplicateWarningName)
+	require.Equal(t, arg.DuplicateWarningTypes, clone.DuplicateWarningTypes)
+	data, err := encodeScope(&Scope{Proc: proc, NodeInfo: engine.Node{Addr: "worker:6001"}, RootOp: clone})
+	require.NoError(t, err)
+	decoded, err := decodeScope(data, proc, true, nil)
+	require.NoError(t, err)
+	restored := decoded.RootOp.(*hashjoin.HashJoin)
+	defer decoded.release()
+	require.Equal(t, arg.DuplicateWarningName, restored.DuplicateWarningName)
+	require.Equal(t, arg.DuplicateWarningTypes, restored.DuplicateWarningTypes)
+}
+
+func TestIgnoreJoinMixedProtocolPlacement(t *testing.T) {
+	local := engine.Node{Id: "coordinator", Addr: "local:6001", Mcpu: 2}
+	worker := engine.Node{Id: "worker", Addr: "worker:6001", Mcpu: 2}
+	for _, joinType := range []plan.Node_JoinType{plan.Node_ANTI, plan.Node_DEDUP} {
+		t.Run(joinType.String(), func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, engine.Nodes{worker})
+			c.addr = local.Addr
+			rt := runtime.ServiceRuntime(c.proc.GetService())
+			old, found := rt.GetGlobalVariables(runtime.ClusterService)
+			cluster := &schedulerTestCluster{cns: []metadata.CNService{{ServiceID: worker.Id, PipelineServiceAddress: worker.Addr, QueryAddress: "worker:6002"}}}
+			rt.SetGlobalVariables(runtime.ClusterService, cluster)
+			defer func() {
+				if found {
+					rt.SetGlobalVariables(runtime.ClusterService, old)
+				} else {
+					rt.CompareAndDeleteGlobalVariables(runtime.ClusterService, cluster)
+				}
+			}()
+			c.proc.Base.QueryClient = &warningVersionClient{version: 14}
+			c.proc.SetStmtProfile(&process.StmtProfile{})
+			c.proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+			node := newShuffleJoinTestNode(2)
+			node.JoinType = joinType
+			node.DedupColName = "uk"
+			node.DedupColTypes = []plan.Type{{Id: int32(types.T_int64)}}
+			node.OnDuplicateAction = plan.Node_IGNORE
+			node.Stats.HashmapStats.Shuffle = joinType == plan.Node_ANTI
+			col := node.OnList[0].GetF().Args[0]
+			left := &plan.Node{Stats: &plan.Stats{Dop: 2}, ProjectList: []*plan.Expr{col}}
+			right := &plan.Node{Stats: &plan.Stats{Dop: 2}, ProjectList: []*plan.Expr{col}}
+			probe := newShuffleJoinTestScope(t, worker, 2)
+			build := newShuffleJoinTestScope(t, worker, 2)
+			result := c.compileJoin(node, left, right, []*Scope{probe}, []*Scope{build})
+			for _, root := range result {
+				defer root.release()
+			}
+			require.False(t, node.Stats.HashmapStats.Shuffle)
+			require.Len(t, result, 1)
+			require.True(t, sameExecutionAddr(result[0].NodeInfo.Addr, local.Addr))
+		})
+	}
+}
+
+func TestIgnoreWarningLateRemoteTerminalAfterRetry(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	parent := process.NewWarningDiagnosticBatch(64, false, budget)
+	defer parent.Discard()
+	proc.SetWarningDiagnosticBatch(parent)
+	first := &Compile{proc: proc}
+	old := first.ensureWarningBatch()
+	require.NotNil(t, old)
+	first.bindWarningBatch(old)
+	sender := &messageSenderOnClient{warningBatch: old}
+	encoded, err := json.Marshal(remoteTerminalEnvelope{WarningTotal: 1, WarningRecords: []process.WarningDiagnostic{{Level: "Warning", Code: 3819, Message: "old worker"}}})
+	require.NoError(t, err)
+	ready, proceed, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		close(ready)
+		<-proceed
+		finished <- sender.dealRemoteTerminal(encoded, true)
+	}()
+	<-ready
+	first.finishRunWarnings(false)
+	first.restoreWarningBindings()
+	second := &Compile{proc: proc}
+	current := second.ensureWarningBatch()
+	second.bindWarningBatch(current)
+	current.AddWarning(1062, func() string { return "retry worker" })
+	close(proceed)
+	require.NoError(t, <-finished)
+	second.finishRunWarnings(true)
+	second.restoreWarningBindings()
+	total, records, owner, charge, _ := parent.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1062, Message: "retry worker"}}, records)
 }

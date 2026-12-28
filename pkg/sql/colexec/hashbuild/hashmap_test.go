@@ -1985,3 +1985,56 @@ func TestDedupBuildIgnoreWarnings(t *testing.T) {
 		require.Equal(t, "Duplicate entry '1' for key 'id'", record.Message)
 	}
 }
+
+// Reject the first physical allocation after a duplicate warning was retained.
+// This reaches the post-match rebuild failure rather than an earlier setup error.
+type warningBuildCapacity struct {
+	budget *process.WarningDiagnosticBudget
+	used   uint64
+	denied bool
+}
+
+func (c *warningBuildCapacity) AcquireAllocationCapacity(size uint64) error {
+	if c.budget.Used() > 0 {
+		c.denied = true
+		return mpool.ErrAllocationAccountCapacity
+	}
+	c.used += size
+	return nil
+}
+func (c *warningBuildCapacity) ReleaseAllocationCapacity(size uint64) {
+	c.used -= size
+}
+
+func TestDedupBuildIgnoreWarningDiscardOnRebuildFailure(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	budget := process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes)
+	warnings := process.NewWarningDiagnosticBatch(64, false, budget)
+	defer warnings.Discard()
+	proc.SetWarningDiagnosticBatch(warnings)
+	controller := &warningBuildCapacity{budget: budget}
+	registry, err := mpool.NewAllocationAccountRegistry(1, 4096)
+	require.NoError(t, err)
+	account, err := registry.OpenWithController(1<<60, controller)
+	require.NoError(t, err)
+	hb := &HashmapBuilder{IsDedup: true, OnDuplicateAction: plan.Node_IGNORE, DedupColName: "id", DedupColTypes: []plan.Type{{Id: int32(types.T_int32)}}}
+	require.NoError(t, hb.SetAllocationAccount(account))
+	defer func() {
+		hb.Reset(proc, true)
+		hb.Free(proc)
+		require.Zero(t, controller.used)
+		require.Zero(t, proc.Mp().CurrNB())
+	}()
+	require.NoError(t, hb.Prepare([]*plan.Expr{newExpr(0, types.T_int32.ToType())}, -1, -1, nil, proc))
+	bat := makeIntKeyValueBatch(proc, []int32{1, 1, 2}, []int32{10, 20, 30})
+	defer bat.Clean(proc.Mp())
+	require.NoError(t, hb.CopyBuildBatch(bat, proc))
+	hb.InputBatchRowCount = bat.RowCount()
+	require.Error(t, hb.BuildHashmap(false, false, false, proc))
+	require.True(t, controller.denied, "failure follows a retained diagnostic")
+	require.False(t, warnings.Warned())
+	require.Zero(t, budget.Used())
+}

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"time"
 	"unsafe"
 
@@ -103,21 +104,8 @@ func encodeScope(s *Scope) ([]byte, error) {
 // after compilation. Inspect executable expressions, not the full logical query
 // attached to the scope (which may also describe coordinator-only operators).
 func validateRemoteIgnoreCheckPipelineProtocol(proc *process.Process, p *pipeline.Pipeline) error {
-	if !statementIgnoreEnabled(proc) || supportsRemoteIgnoreCheck(proc.GetService()) || p == nil {
-		return nil
-	}
-	if ExprHasFunction(p.GetDataSource().GetExpr(), isCheckConstraintFunction) {
-		return moerr.NewNotSupportedNoCtxf("INSERT IGNORE CHECK semantics require MORPC protocol version %d", defines.MORPCVersion15)
-	}
-	for _, ins := range p.InstructionList {
-		if exprsHaveFunction(ins.GetFilters(), isCheckConstraintFunction) || exprsHaveFunction(ins.GetProjectList(), isCheckConstraintFunction) {
-			return moerr.NewNotSupportedNoCtxf("INSERT IGNORE CHECK semantics require MORPC protocol version %d", defines.MORPCVersion15)
-		}
-	}
-	for _, child := range p.Children {
-		if err := validateRemoteIgnoreCheckPipelineProtocol(proc, child); err != nil {
-			return err
-		}
+	if pipelineRequiresIgnoreWarnings(reflect.ValueOf(p)) && !supportsRemoteIgnoreWarnings(proc, p.GetNode().GetAddr()) {
+		return moerr.NewNotSupportedNoCtxf("IGNORE constraint diagnostics require MORPC protocol version %d", defines.MORPCVersion15)
 	}
 	return nil
 }
