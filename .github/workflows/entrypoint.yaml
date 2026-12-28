@@ -27,7 +27,8 @@ permissions:
   contents: read
 
 jobs:
-  # Keep preflight in the receipt pool to limit time spent waiting across queues.
+  # Reopening or marking a PR ready can replace a sync on the same SHA
+  # while its merge proof is still queued on a GitHub-hosted runner.
   preflight:
     name: CI preflight
     if: >-
@@ -42,10 +43,11 @@ jobs:
         github.event.sender.login == 'mergify[bot]'))
     runs-on: >-
       ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
-          github.event_name == 'pull_request_target' && github.event.action == 'synchronize' &&
-          (github.event.sender.id == 37929162 ||
-           (github.event.pull_request.head.repo.id != github.repository_id &&
-            github.event.sender.id != github.event.pull_request.user.id)) &&
+          (github.event.action == 'reopened' || github.event.action == 'ready_for_review' ||
+           (github.event.action == 'synchronize' &&
+            (github.event.sender.id == 37929162 ||
+             (github.event.pull_request.head.repo.id != github.repository_id &&
+              github.event.sender.id != github.event.pull_request.user.id)))) &&
           'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions: &read-admission

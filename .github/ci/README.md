@@ -98,9 +98,10 @@ same branch.
   falling back to `ubuntu-latest` if no label is set. A writer's own tests
   can start without waiting for the receipt. For Mergify syncs and updates
   to someone else's fork, preflight and admission both use GitHub-hosted
-  runners. Admission needs a bounded filesystem for the merge proof and
-  preflight waits for that proof. Runner selection grants no permission
-  to test PR code.
+  runners. Admission needs a bounded filesystem for the merge proof.
+  Reopening a PR or marking it ready for review also uses a GitHub-hosted
+  preflight because the same commit may still be waiting for that proof.
+  Runner selection grants no permission to test PR code.
 - A writer who submitted a PR before activation need not push again
   when GitHub can still confirm the original submission and successful CI.
   The next Mergify update verifies the entire chain of up to eight clean

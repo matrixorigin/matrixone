@@ -879,11 +879,17 @@ test('preflight and admission select the same pool for merge proofs and direct s
     }
   }
   const vars = { FORK_CI_REPOSITORY: '8', CI_CONTROL_RUNNER_LABEL: 'control' };
-  for (const [base_ref, repository_id, action] of [
-    ['4.2-dev', '8', 'synchronize'], ['main', '9', 'synchronize'], ['main', '8', 'labeled'],
+  for (const [action, sender, activeRunner] of [
+    ['synchronize', bot, 'ubuntu-latest'],
+    ['reopened', user, 'ubuntu-latest'],
+    ['ready_for_review', user, 'ubuntu-latest'],
+    ['labeled', bot, 'control'],
   ]) {
-    const github = { event: { sender: bot, action }, event_name: 'pull_request_target', base_ref, repository_id };
-    assert.equal(runInNewContext(preflight, { github, vars }), 'control');
+    const github = { event: { sender, action }, event_name: 'pull_request_target', base_ref: 'main', repository_id: '8' };
+    const select = overrides => runInNewContext(preflight, { github: { ...github, ...overrides }, vars });
+    assert.equal(select({}), activeRunner, action);
+    assert.equal(select({ base_ref: '4.2-dev' }), 'control', action);
+    assert.equal(select({ repository_id: '9' }), 'control', action);
   }
   assert.match(yaml, /timeout-minutes: 5/);
   assert.match(yaml, /size=2G,nosuid,nodev,noexec,uid=\$\(id -u\),mode=0700/);
