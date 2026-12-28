@@ -84,10 +84,17 @@ type witnessReader struct {
 
 // WrapWitnessReaders creates a generation after all local readers are built.
 // Its last EOF claims the edges. An early EOF never waits for another lane.
-func WrapWitnessReaders(readers []engine.Reader, spec plan.WitnessPlan, proc *process.Process) {
+// The attempt owner calls the returned function after workers quiesce,
+// including on failure to start some of the workers.
+func WrapWitnessReaders(readers []engine.Reader, spec plan.WitnessPlan, proc *process.Process) func() {
 	set := &witnessSet{remaining: len(readers), active: len(readers), witnessSpill: witnessSpill{proc: proc}}
 	for i, r := range readers {
 		readers[i] = &witnessReader{Reader: r, spec: spec, set: set}
+	}
+	return func() {
+		for _, reader := range readers {
+			_ = reader.Close()
+		}
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -74,7 +75,8 @@ func sortWitnessRows(rows []witnessRow) {
 }
 
 // Called with the set locked, or exclusively after the last EOF.
-func (s *witnessSet) flush(ctx context.Context) error {
+func (s *witnessSet) flush(ctx context.Context) (err error) {
+	defer func() { err = hashbuild.TerminalBudgetErrorForOperator(ctx, "shared scan", err) }()
 	if s.file == nil {
 		if err := s.open(ctx); err != nil {
 			return err

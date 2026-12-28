@@ -28,6 +28,15 @@ func TestWitnessPlans(t *testing.T) {
 	require.Equal(t, "l_orderkey", q.Nodes[spec.Scan].TableDef.Cols[spec.Key].Name)
 	require.Equal(t, "l_suppkey", q.Nodes[spec.Scan].TableDef.Cols[spec.Value].Name)
 	for name, change := range map[string]func(*pb.Query){
+		"remaining join reuses shuffle": func(q *pb.Query) {
+			for _, n := range q.Nodes {
+				if n.NodeType == pb.Node_JOIN && n.JoinType == pb.Node_INNER {
+					n.Stats.Dop = 8
+					n.Stats.HashmapStats = &pb.HashMapStats{Shuffle: true, ShuffleMethod: pb.ShuffleMethod_Reuse}
+					return
+				}
+			}
+		},
 		"outer": func(q *pb.Query) {
 			for _, n := range q.Nodes {
 				if n.NodeType == pb.Node_JOIN && n.JoinType == pb.Node_INNER {

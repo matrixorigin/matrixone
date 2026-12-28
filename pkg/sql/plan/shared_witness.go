@@ -82,7 +82,9 @@ func ChooseWitness(q *pb.Query) *WitnessPlan {
 		if n.ScanSnapshot != nil || n.NullAwareList || n.NullAwareOuter || len(n.PhysicalEqualityKeyList) > 0 {
 			return false
 		}
-		if n.NodeType == pb.Node_AGG && n.Stats.GetHashmapStats().GetShuffleMethod() == pb.ShuffleMethod_Reuse {
+		// A removed join may have supplied the partitioning. Preserve
+		// the ordinary plan whenever a surviving operator relies on it.
+		if (n.NodeType == pb.Node_AGG || n.NodeType == pb.Node_JOIN && n.JoinType == pb.Node_INNER) && n.Stats.GetHashmapStats().GetShuffleMethod() == pb.ShuffleMethod_Reuse {
 			return false
 		}
 		if n.NodeType == pb.Node_JOIN {

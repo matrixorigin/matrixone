@@ -23,6 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
@@ -51,22 +53,40 @@ type keyRange struct {
 // largest one. Their rows are in key order, so all rows of any other value lie
 // next to each other. It uses only what is visible at the snapshot, never an
 // estimate, and returns nil when it cannot be sure.
-func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scanBlocks int) map[types.Objectid]struct{} {
+func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scanBlocks int, proof *engine.KeyRunProof) map[types.Objectid]struct{} {
+	if proof != nil {
+		// Newer logtail rows can change the approximate in-memory count
+		// without changing the visible snapshot. Keep the original proof
+		// only for that same table, snapshot and read-only statement.
+		return snapshotKeyRuns(proof, tbl.tableId, tbl.db.op.SnapshotTS(), tbl.getTxn().hasWrites())
+	}
 	return tbl.markKeyRuns(part, scanBlocks, false)
 }
 
-// HasOrderedKeyRuns is a cost check for a full local scan. Recheck the
-// snapshot even for a cached plan. Never use this as a completeness proof
-// at read time: only the per-batch KeyRunReader contract supplies that.
-func (tbl *txnTableDelegate) HasOrderedKeyRuns(ctx context.Context) bool {
+func snapshotKeyRuns(proof *engine.KeyRunProof, id uint64, ts timestamp.Timestamp, writes bool) map[types.Objectid]struct{} {
+	if writes || proof.TableID != id || !proof.Snapshot.Equal(ts) {
+		return nil
+	}
+	return proof.Objects
+}
+
+// OrderedKeyRuns certifies a full local scan at the statement snapshot.
+// Readers still require the actual block mark and check row order.
+func (tbl *txnTableDelegate) OrderedKeyRuns(ctx context.Context) *engine.KeyRunProof {
 	if tbl.combined.is || tbl.shard.is || tbl.origin == nil {
-		return false
+		return nil
 	}
-	part, err := tbl.origin.getPartitionState(ctx)
+	t := tbl.origin
+	ts := t.db.op.SnapshotTS()
+	part, err := t.getPartitionState(ctx)
 	if err != nil {
-		return false
+		return nil
 	}
-	return len(tbl.origin.markKeyRuns(part, keyRunMaxObjects, true)) != 0
+	whole := t.markKeyRuns(part, keyRunMaxObjects, true)
+	if len(whole) == 0 || !ts.Equal(t.db.op.SnapshotTS()) {
+		return nil
+	}
+	return &engine.KeyRunProof{TableID: t.tableId, Snapshot: ts, Objects: whole}
 }
 
 func (tbl *txnTable) markKeyRuns(part *logtailreplay.PartitionState, scanBlocks int, requireAll bool) map[types.Objectid]struct{} {

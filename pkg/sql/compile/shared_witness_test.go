@@ -54,8 +54,11 @@ func TestWitnessMemory(t *testing.T) {
 	require.True(t, c.reserveWitnessMemory())
 	require.Equal(t, before+table_scan.WitnessSortBytes, g.Used())
 	require.False(t, c.reserveWitnessMemory())
-	c.releaseWitnessMemory()
-	c.releaseWitnessMemory()
+	closed := 0
+	c.closeWitnessReaders = func() { closed++ }
+	c.releaseWitness()
+	c.releaseWitness()
+	require.Equal(t, 1, closed)
 	require.Equal(t, before, g.Used())
 	for _, left := range []uint64{0, table_scan.WitnessSortBytes} {
 		pressure, err := g.ReserveTransientMemory(g.Cap() - left)

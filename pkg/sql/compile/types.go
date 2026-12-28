@@ -320,8 +320,10 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
-	witness       *plan2.WitnessPlan // local physical choice, cleared after compileQuery
-	witnessMemory *process.ExecutionTransientMemoryReservation
+	witness             *plan2.WitnessPlan // local physical choice, cleared after compileQuery
+	witnessMemory       *process.ExecutionTransientMemoryReservation
+	witnessProof        *engine.KeyRunProof
+	closeWitnessReaders func()
 	// Consumer decisions for this compilation only. The cached query retains
 	// its null-aware facts even while physical operators are being built.
 	nullAwarePlain map[*plan.Node]struct{}

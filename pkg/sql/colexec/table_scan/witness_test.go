@@ -19,6 +19,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -247,6 +249,59 @@ func TestWitnessWidths(t *testing.T) {
 			require.Equal(t, 1, b.RowCount())
 			require.Equal(t, expected, r.key.read(b.Vecs[0], 0))
 			require.Equal(t, expectedValue, r.value.read(b.Vecs[1], 0))
+		})
+	}
+}
+
+func TestWitnessSpillOwnership(t *testing.T) {
+	for _, mode := range []string{"unstarted", "spill disk", "spill file descriptor"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewLocalFS(ctx, defines.LocalFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			proc := testutil.NewProcess(t, testutil.WithFileService(fs))
+			budget, err := process.NewExecutionResourceBudget(64<<20, 64<<20)
+			require.NoError(t, err)
+			disk := uint64(1024)
+			if mode == "spill disk" {
+				disk = 1
+			}
+			require.NoError(t, budget.SetSpillCaps(disk, 1))
+			g, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer g.Close()
+			require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
+			if mode == "spill file descriptor" {
+				fd, err := g.ReserveSpillFD(1)
+				require.NoError(t, err)
+				defer fd.Release()
+			}
+			before := g.SpillFDUsed()
+			readers := []engine.Reader{&witnessInput{}, &witnessInput{}}
+			cleanup := WrapWitnessReaders(readers, witnessSpec, proc)
+			defer cleanup()
+			s := readers[0].(*witnessReader).set
+			s.rows = []witnessRow{{key: 1}}
+			err = s.flush(ctx)
+			if mode == "unstarted" {
+				require.NoError(t, err)
+				require.Positive(t, g.SpillDiskUsed())
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM), "%v", err)
+				require.ErrorContains(t, err, mode)
+			}
+			f := s.file
+			require.NoError(t, readers[0].Close())
+			// The second lane never enters RunWithReader.
+			cleanup()
+			if f != nil {
+				_, err = f.Stat()
+				require.Error(t, err)
+			}
+			require.Equal(t, before, g.SpillFDUsed())
+			require.Zero(t, g.SpillDiskUsed())
+			require.Nil(t, s.rows)
 		})
 	}
 }

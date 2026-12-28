@@ -2417,7 +2417,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		readers = newReaders
 	}
 	if w := s.DataSource.witness; w != nil {
-		table_scan.WrapWitnessReaders(readers, *w, s.Proc)
+		c.closeWitnessReaders = table_scan.WrapWitnessReaders(readers, *w, s.Proc)
 	}
 	if !emptyScan && s.DataSource.markGuard != nil {
 		s.applyMarkScanGuard(c)

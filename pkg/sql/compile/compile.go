@@ -245,7 +245,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
-	c.releaseWitnessMemory()
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.discardLoadPromotionRanges()
 	if c.preflightPending {
@@ -343,7 +343,7 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
-	c.releaseWitnessMemory()
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.queryNCPU = 0
 	c.discardLoadPromotionRanges()
@@ -540,7 +540,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 }
 
 func (c *Compile) clear() {
-	c.releaseWitnessMemory()
+	c.releaseWitness()
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -1018,7 +1018,7 @@ func closeMaterializedSourceGenerations(sources []*materialized.Source) {
 // after it returns, all submitted scope goroutines have quiesced and the
 // attempt closes both executed and statically planned-but-unstarted owners.
 func (c *Compile) runPipelineAttempt(run func() error) (err error) {
-	defer c.releaseWitnessMemory()
+	defer c.releaseWitness()
 	// Logical window arguments remain execution-time errors when LIMIT 0
 	// removes their physical operator. Check each retry before sources start.
 	if err = window.ValidateIntervalFrameBounds(c.proc, c.pn); err != nil {
@@ -2353,11 +2353,6 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		// Pagination identifies its owner by the logical node pointer. Only
 		// join operators (including recursive lookup) take the physical copy.
 		physical := c.physicalAntiJoin(node)
-		// A removed existence join can no longer supply shuffle buckets.
-		if c.witness != nil && physical.Stats.GetHashmapStats().GetShuffleMethod() == plan.ShuffleMethod_Reuse {
-			physical = plan2.DeepCopyNode(physical)
-			physical.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Normal
-		}
 		if lookedUp, err := c.compileRecursiveLookupJoin(physical, nodes, curNodeIdx, left); err != nil {
 			return nil, err
 		} else if lookedUp {
@@ -6080,13 +6075,21 @@ func (c *Compile) reserveWitnessMemory() bool {
 	// Leave room for scan output and the remaining joins, at both the
 	// statement and CN limits. No pipeline has been issued yet.
 	if !budget.HalfMemoryFree() {
-		c.releaseWitnessMemory()
+		c.releaseWitness()
 		return false
 	}
 	return true
 }
 
-func (c *Compile) releaseWitnessMemory() {
+func (c *Compile) releaseWitness() {
+	// The single local scan owns one set. After workers quiesce, close
+	// even lanes that never reached Pipeline.RunWithReader. Closing a
+	// witness reader again does nothing.
+	if c.closeWitnessReaders != nil {
+		c.closeWitnessReaders()
+		c.closeWitnessReaders = nil
+	}
+	c.witnessProof = nil
 	if c.witnessMemory != nil {
 		c.witnessMemory.Release()
 		c.witnessMemory = nil
@@ -6115,10 +6118,17 @@ func (c *Compile) localWitness(q *plan.Query) *plan2.WitnessPlan {
 		}
 	}
 	rel, _, ctx, err := c.handleDbRelContext(q.Nodes[w.Scan], false)
-	layout, ok := rel.(interface{ HasOrderedKeyRuns(context.Context) bool })
-	if err != nil || !ok || !layout.HasOrderedKeyRuns(ctx) || !c.reserveWitnessMemory() {
+	layout, ok := rel.(interface {
+		OrderedKeyRuns(context.Context) *engine.KeyRunProof
+	})
+	if err != nil || !ok {
 		return nil
 	}
+	proof := layout.OrderedKeyRuns(ctx)
+	if proof == nil || !c.reserveWitnessMemory() {
+		return nil
+	}
+	c.witnessProof = proof
 	return w
 }
 
@@ -11156,6 +11166,9 @@ func (c *Compile) expandRanges(
 		Rsp:                rsp,
 		DontSupportRelData: false,
 		MarkKeyRuns:        markKeyRuns,
+	}
+	if markKeyRuns {
+		rangesParam.KeyRunProof = c.witnessProof
 	}
 	relData, err := rel.Ranges(newCtx, rangesParam)
 	if err != nil {
