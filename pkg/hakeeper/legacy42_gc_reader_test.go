@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	sm "github.com/lni/dragonboat/v4/statemachine"
@@ -82,7 +83,7 @@ func TestLegacy42GCReaderReplay(t *testing.T) {
 
 	// Check every log boundary using target snapshots, including when the
 	// prefix ends with live readers after a restart.
-	log := append(commands, restarted...)
+	log := slices.Concat(commands, restarted)
 	counts := []uint32{1, 2, 1, 0, 1, 2, 1, 0}
 	for cut := 0; cut <= len(log); cut++ {
 		s := NewStateMachine(0, 1).(*stateMachine)
