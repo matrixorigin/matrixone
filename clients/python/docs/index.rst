@@ -128,8 +128,9 @@ Quick Start
 .. code-block:: python
 
    from matrixone import Client
-   from matrixone.orm import Base, Column, Integer, String
    from sqlalchemy import select, insert, update, delete
+   from sqlalchemy import Column, Integer, String
+   from matrixone.orm import declarative_base
 
    # Define ORM model
    Base = declarative_base()
@@ -140,6 +141,7 @@ Quick Start
        name = Column(String(100))
        email = Column(String(255))
        age = Column(Integer)
+       status = Column(String(20))
 
    client = Client()
    client.connect(database='test')
