@@ -5517,6 +5517,14 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 		if astLimit != nil && lockNode != nil {
 			if lockNode.ExtraOptions == LockSkipLocked {
+				// An accepted lock is a result row only for row-preserving
+				// projections. Never count input rows toward a group or DISTINCT limit.
+				if ctx.isDistinct || ctx.isGroupingSet || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 ||
+					len(ctx.windows) > 0 || len(ctx.times) > 0 || ctx.sampleFunc.hasSampleFunc ||
+					len(boundHavingList) > 0 || (havingBinder != nil && havingBinder.rowAlias != nil) ||
+					builder.sqlCalcFoundRows || astTimeWindow != nil {
+					return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED LIMIT requires a row-preserving projection")
+				}
 				// Order candidates before probing. A top-N here would lose
 				// later candidates when one of the first N rows is busy.
 				if _, literal := getLiteralUint64(boundCountExpr); !literal || boundOffsetExpr != nil || rankOption != nil {

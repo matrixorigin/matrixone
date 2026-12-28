@@ -7559,3 +7559,16 @@ func TestInsertRowAliasValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestSkipLockedLimitProjection(t *testing.T) {
+	for _, q := range []string{
+		"select count(*) from nation limit 1 for update skip locked",
+		"select distinct n_regionkey from nation limit 2 for update skip locked",
+		"select n_regionkey from nation group by n_regionkey limit 2 for update skip locked",
+	} {
+		_, err := runOneStmt(NewMockOptimizer(false), t, q)
+		require.Error(t, err, q)
+	}
+	_, err := runOneStmt(NewMockOptimizer(false), t, "select n_nationkey from nation order by n_nationkey limit 1 for update skip locked")
+	require.NoError(t, err)
+}
