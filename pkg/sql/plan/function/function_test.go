@@ -40,6 +40,34 @@ func TestGetFunctionByIdWithoutErrorRejectsInvalidOverload(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestWidenFloatCast(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	src, dst := types.New(types.T_float32, 20, 18), types.New(types.T_float64, 22, 18)
+	ordinary, err := GetFunctionByName(proc.Ctx, "cast", []types.Type{src, dst})
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 0), ordinary.GetEncodedOverloadID())
+
+	values := []float32{-1e-18, 1e-18, 0, 0.1}
+	input := testutil.NewVector(len(values), src, proc.Mp(), false, values)
+	defer input.Free(proc.Mp())
+	input.GetNulls().Add(2)
+	target := vector.NewConstNull(dst, 1, proc.Mp())
+	defer target.Free(proc.Mp())
+	out, err := RunFunctionDirectly(proc, EncodeOverloadID(CAST, WidenFloatCastOverload),
+		[]*vector.Vector{input, target}, len(values))
+	require.NoError(t, err)
+	defer out.Free(proc.Mp())
+	require.Equal(t, dst, *out.GetType())
+	got := vector.MustFixedColWithTypeCheck[float64](out)
+	for i, v := range values {
+		require.Equal(t, i == 2, out.GetNulls().Contains(uint64(i)))
+		if i != 2 {
+			require.Equal(t, float64(v), got[i])
+		}
+	}
+}
+
 func TestBitwiseAggregateCastOverloadRegistration(t *testing.T) {
 	ctx := context.Background()
 	args := []types.Type{types.T_float64.ToType(), types.T_int64.ToType()}
