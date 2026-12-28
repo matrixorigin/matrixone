@@ -4517,6 +4517,10 @@ func validatePreparedWindowFrameBound(
 		if number, ok := windowFrameDecimal(v); ok {
 			negative = number.Sign() < 0
 			integer = number.IsInt() && number.Num().IsUint64()
+		} else if window.Frame.Type == plan.FrameClause_RANGE && strings.HasPrefix(strings.TrimSpace(v), "-") {
+			// Fractions beyond Decimal256 can lose their sign in the target
+			// cast. Check the original digits before probing the plan cache.
+			negative = negative || function.DecimalAssignmentLosesScale(v, 0)
 		}
 	}
 	switch window.Frame.Type {

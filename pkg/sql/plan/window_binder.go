@@ -1285,42 +1285,36 @@ func (round rangeRounding) reduce(ctx context.Context, proc *process.Process, e 
 		scale = target.Scale
 	}
 	src := types.T(e.Typ.Id)
-	var decimal types.Type
-	if src.IsMySQLString() && e.GetP() != nil {
-		// A text marker retains the exact domain of this execution's spelling.
-		if raw, present := preparedConfigurationValue(ctx, e); present {
-			var ok bool
-			text := preparedNumericValueSpelling(raw)
-			decimal, _, ok = PreparedDecimalRuntimeTypes(text)
-			if !ok {
-				return round.reduceWideText(ctx, proc, e, text, scale)
-			}
-		}
-	} else if src.IsFloat() && scale > 0 {
-		// Scaling DOUBLE and dividing it back in FLOOR/CEILING can move
-		// even 12.125 off an exact boundary. Convert to decimal first,
-		// unless the target cast itself already preserves the value.
+	var conversion rangeConversion
+	if e.GetP() != nil && (src.IsMySQLString() || src.IsFloat() && scale > 0) {
 		var ok bool
-		if e.GetP() != nil {
-			decimal, ok = bindPreparedRangeFloat(ctx, e, scale)
-		} else if lit := e.GetLit(); lit != nil {
-			value := lit.GetDval()
-			if src == types.T_float32 {
-				value = float64(lit.GetFval())
-			}
-			decimal, _, ok = PreparedDecimalRuntimeTypes(preparedNumericValueSpelling(value))
-		}
-		if ok && decimal.Scale <= scale {
+		conversion, ok = round.bindPreparedRange(ctx, e, scale)
+		if ok && !conversion.domain.IsDecimal() {
 			return e, nil
 		}
+	} else if lit := e.GetLit(); src.IsFloat() && scale > 0 && lit != nil {
+		// Scaling DOUBLE and dividing it back can move 12.125 off an
+		// exact boundary. Convert to decimal before directed rounding.
+		value := lit.GetDval()
+		if src == types.T_float32 {
+			value = float64(lit.GetFval())
+		}
+		domain, _, ok := PreparedDecimalRuntimeTypes(preparedNumericValueSpelling(value))
+		if ok && domain.Scale <= scale {
+			return e, nil
+		}
+		conversion.domain = domain
 	}
-	if decimal.IsDecimal() {
+	if conversion.domain.IsDecimal() {
 		var err error
-		e, err = appendCastBeforeExpr(ctx, e, makePlan2Type(&decimal))
+		e, err = appendCastBeforeExpr(ctx, e, makePlan2Type(&conversion.domain))
 		if err != nil {
 			return nil, err
 		}
-		src = decimal.Oid
+		if conversion.adjust != 0 {
+			return adjustRangeUnit(ctx, proc, e, conversion.adjust)
+		}
+		src = conversion.domain.Oid
 	}
 	if src.IsInteger() || src.IsDecimal() && e.Typ.Scale <= scale {
 		return e, nil
@@ -1343,30 +1337,14 @@ func (round rangeRounding) reduce(ctx context.Context, proc *process.Process, e 
 		[]*plan.Expr{negative, makePlan2Int64ConstExprWithType(-1), ceiling}, true, nil, nil, false, nil)
 }
 
-// Text can have more significant or fractional digits than Decimal256.
-// A cast to the key scale rounds to nearest. Correct it by one unit only
-// when it disagrees with the directed bound. The text binding depends on
-// the current execution, and the cast still reads the original marker.
-func (round rangeRounding) reduceWideText(ctx context.Context, proc *process.Process, e *plan.Expr, text string, scale int32) (*plan.Expr, error) {
-	inexact, up := function.DecimalScaleRounding(text, scale)
-	if !inexact {
-		return e, nil // Preserve the target cast's diagnostics for invalid text.
-	}
-	if strings.HasPrefix(strings.TrimSpace(text), "-") {
-		return nil, moerr.NewInvalidInput(ctx, "window RANGE frame bound must be a finite non-negative numeric value")
-	}
-	wide := types.New(types.T_decimal256, types.T_decimal256.ToType().Width, scale)
-	value, err := appendCastBeforeExpr(ctx, e, makePlan2Type(&wide))
-	if err != nil || up == (round == rangeCeil) {
-		return value, err
-	}
-	unit := types.Decimal256{B0_63: 1}.Format(scale)
+func adjustRangeUnit(ctx context.Context, proc *process.Process, value *plan.Expr, adjustment int8) (*plan.Expr, error) {
+	unit := types.Decimal256{B0_63: 1}.Format(value.Typ.Scale)
 	step, err := makePlan2DecimalExprWithType(ctx, unit)
 	if err != nil {
 		return nil, err
 	}
 	op := "+"
-	if up {
+	if adjustment < 0 {
 		op = "-"
 	}
 	return bindFuncExprImplByPlanExpr(ctx, proc, op, []*plan.Expr{value, step}, true, nil, nil, false, nil)

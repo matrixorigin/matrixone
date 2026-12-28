@@ -2598,26 +2598,27 @@ func TestPreparedWindowRangeValidatesBothDistances(t *testing.T) {
 	require.NoError(t, check(1, 0.001))
 	require.ErrorContains(t, check(-0.001, 0), "finite non-negative")
 	require.ErrorContains(t, check(1, -0.001), "finite non-negative")
+	require.ErrorContains(t, check(1, "-1e-77"), "finite non-negative")
+	require.NoError(t, check("-0e-100", 0))
 	require.ErrorContains(t, check(1, nil), "cannot be NULL")
 	require.NoError(t, check(1.001, 0))
 }
 
-func TestPreparedWindowRangeTextUsesCurrentScale(t *testing.T) {
+func TestPreparedWindowRangeConversion(t *testing.T) {
 	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select count(*) over (order by cast(n_nationkey as decimal(6,2)) range ? preceding) from nation", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	for _, tc := range []struct {
-		source    types.T
-		value     any
-		dependent bool
+		source types.T
+		value  any
 	}{
-		{types.T_text, "0.00999999999999999999", true},
-		{types.T_text, "0.01", true},
-		{types.T_int64, "1", false},
-		{types.T_float64, 0.29, false},
-		{types.T_float64, 0.2899999999999999, false},
+		{types.T_text, "0.00999999999999999999"},
+		{types.T_text, "0.01"},
+		{types.T_int64, "1"},
+		{types.T_float64, 0.29},
+		{types.T_float64, 0.2899999999999999},
 	} {
 		spelling := preparedNumericValueSpelling(tc.value)
 		t.Run(spelling, func(t *testing.T) {
@@ -2631,18 +2632,21 @@ func TestPreparedWindowRangeTextUsesCurrentScale(t *testing.T) {
 				[]any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
 			require.NoError(t, err)
 			if tc.source.IsFloat() {
-				require.Len(t, bound.DecimalFloatProofs, 1)
+				require.Len(t, bound.RangeProofs, 1)
 				bindings := []PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}}
 				for _, next := range []any{0.375, 1.5, 0.2899999999999999} {
-					require.True(t, MatchPreparedDecimalFloatProofs(bound.DecimalFloatProofs, bindings, []any{next}))
+					require.True(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{next}))
 				}
 				for _, next := range []any{1e-20, -0.01, nil, "0.29"} {
-					require.False(t, MatchPreparedDecimalFloatProofs(bound.DecimalFloatProofs, bindings, []any{next}))
+					require.False(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{next}))
 				}
 				bindings[0].Type = types.T_float32.ToType()
-				require.False(t, MatchPreparedDecimalFloatProofs(bound.DecimalFloatProofs, bindings, []any{0.29}))
+				require.False(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{0.29}))
 			}
-			require.Equal(t, tc.dependent, bound.ValueDependent)
+			require.False(t, bound.ValueDependent)
+			if tc.source.IsMySQLString() {
+				require.Len(t, bound.RangeProofs, 1)
+			}
 			value := firstWindowSpec(t, bound.Plan).Frame.Start.Val
 			require.True(t, function.ContainsParameter(value))
 			require.Equal(t, int32(2), value.Typ.Scale)
@@ -2672,20 +2676,52 @@ func TestPreparedWindowRangeFloatDomainReuse(t *testing.T) {
 			Typ:  bindings[0].Type.PlanType(),
 			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
 		}
-		domain, ok := bindPreparedRangeFloat(ctx, e, tc.scale)
+		conversion, ok := rangeFloor.bindPreparedRange(ctx, e, tc.scale)
 		require.True(t, ok)
 		if tc.first >= 1<<53 {
-			require.Equal(t, types.Type{}, domain)
+			require.Equal(t, types.Type{}, conversion.domain)
 		}
 		require.False(t, state.valueDependent)
-		require.Len(t, state.decimalFloatProofs, 1)
+		require.Len(t, state.rangeProofs, 1)
 		match := func(value any) bool {
-			return MatchPreparedDecimalFloatProofs(state.decimalFloatProofs, bindings,
+			return MatchPreparedRangeProofs(state.rangeProofs, bindings,
 				[]any{ParamValue{IsBinaryProtocol: true, Value: value}})
 		}
 		require.True(t, match(tc.same))
 		require.False(t, match(tc.different))
 		require.False(t, match(1e-100))
 		require.False(t, match(nil))
+	}
+}
+
+func TestPreparedWindowRangeTextReuse(t *testing.T) {
+	bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_text.ToType()}}
+	below := "0.00" + strings.Repeat("9", 80)
+	above := "0.01" + strings.Repeat("0", 80) + "1"
+	for _, tc := range []struct {
+		first, same, different string
+	}{
+		{"0.01", "1.009", "1e-67"},
+		{"1e-67", "9e-67", "1e-77"},
+		{below, "1.00" + strings.Repeat("9", 80), above},
+		{above, "1e-77", below},
+	} {
+		for _, round := range []rangeRounding{rangeFloor, rangeCeil} {
+			ctx := withPreparedSourceBindings(context.Background(), bindings, []any{tc.first})
+			state := preparedBindingState(ctx)
+			state.selectStatement = true
+			e := &planpb.Expr{Typ: bindings[0].Type.PlanType(), Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+			_, ok := round.bindPreparedRange(ctx, e, 2)
+			require.True(t, ok)
+			require.False(t, state.valueDependent)
+			require.Len(t, state.rangeProofs, 1)
+			match := func(value any) bool {
+				return MatchPreparedRangeProofs(state.rangeProofs, bindings, []any{ParamValue{Value: value, IsBinaryProtocol: true}})
+			}
+			require.True(t, match([]byte(tc.same)), tc.first)
+			for _, v := range []any{tc.different, nil, "invalid", "-1e-77", "-0.1", 0.01} {
+				require.False(t, match(v), "%s -> %v", tc.first, v)
+			}
+		}
 	}
 }
