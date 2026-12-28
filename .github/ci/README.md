@@ -94,11 +94,22 @@ the exact head and post one new PR comment containing only
 the commit page. This permits CI only. The contributor can keep using the
 same branch.
 
+- Direct submissions by the PR author from this repository or their own
+  fork can use the configured control runner for preflight and the receipt.
+  Fork placement requires GitHub to report owner, member or collaborator
+  status. Both jobs check live write access independently. The writer's
+  tests do not wait for the receipt used by later merges. Without a control
+  label, or for a merge by Mergify or another writer, both jobs use GitHub
+  hosted runners.
 - A writer who submitted a PR before activation need not push again
   when GitHub can still confirm the original submission and successful CI.
   The next Mergify update verifies the entire chain of up to eight clean
   merges. If the evidence is missing, push a fresh commit as the writer.
-- If someone else pushes to a writer's personal fork, review the new
+- A second writer can use GitHub's **Update branch** to merge main into
+  a writer's own fork. A verified clean merge of an admitted writer revision
+  runs automatically. After updating a helper's push or an outside fork,
+  review and authorize the new SHA even if the previous SHA was never approved.
+- For other pushes by someone else to a writer's personal fork, review the new
   commit and use the same approval command. GitHub must confirm the push
   came from someone other than the owner. If that record is unavailable,
   the owner can push a new commit to resume automatic CI. If Mergify
@@ -122,6 +133,11 @@ same branch.
   If Mergify syncs while an approval is being recorded, CI waits for the
   receipt for that PR and commit. An ordinary outside push with no approval
   request or receipt skips the wait.
+- If preflight reports that admission is still queued or running after
+  a sync, follow the linked run. No tests start and `CI Required` stays
+  outstanding. After the receipt succeeds, choose **Re-run all jobs** on
+  the original **MatrixOne ALL CI** run for the current head. A new push
+  or approval is unnecessary. If admission failed, inspect that run first.
 - On main, separate submissions by PR and commit. Before cancelling
   obsolete tests, check the live head even if the new run already finished.
   Keep the selected run for the same commit and leave other PRs alone.
