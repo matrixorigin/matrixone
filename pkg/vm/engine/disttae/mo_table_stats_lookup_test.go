@@ -63,7 +63,7 @@ func newStatsLookupEngine(t *testing.T) *Engine {
 	return eng
 }
 
-func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
+func TestBuildTablePairsPreservesOrderAndMetadata(t *testing.T) {
 	eng := newStatsLookupEngine(t)
 	accs := []uint64{2, 1, 1, 1, 1, 1, 1, 1}
 	dbs := []uint64{10, 20, 10, 10, 10, 10, 0, 10}
@@ -77,7 +77,7 @@ func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
 		{valid: true, acc: 1, db: 10, tbl: 101, dbName: "db1", tblName: "a", relKind: "r", pkSequence: 7, snapshot: snapshot, onlyUpdateTS: true},
 	}
 	build := func(accs, dbs, ids []uint64, onlyUpdateTS bool) []tablePair {
-		pairs, err := buildTablePairsFromCache(t.Context(), eng, accs, dbs, ids, snapshot, onlyUpdateTS)
+		pairs, err := buildTablePairs(t.Context(), eng, accs, dbs, ids, snapshot, onlyUpdateTS)
 		require.NoError(t, err)
 		return pairs
 	}
