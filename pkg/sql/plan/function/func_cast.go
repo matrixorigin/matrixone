@@ -934,7 +934,14 @@ func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrap
 	if isStrictSqlMode(proc) {
 		mode = castModeStrictStringWidth
 	}
-	return newCast(parameters, result, proc, length, selectList, mode, true)
+	err := newCast(parameters, result, proc, length, selectList, mode, true)
+	if err != nil {
+		target := parameters[1].GetType()
+		if target.Oid == types.T_int8 && target.Width == 1 && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			return moerr.WithMySQLDiagnostic(err, moerr.ER_WARN_DATA_OUT_OF_RANGE, "22003")
+		}
+	}
+	return err
 }
 
 func NewAssignIgnoreCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

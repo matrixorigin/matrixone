@@ -4066,7 +4066,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		// the unsigned magnitude until validation so a large literal cannot wrap.
 		if len(astArgs) == 5 || len(astArgs) == 6 {
 			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
-				return nil, moerr.NewWrongArguments(b.GetContext(), name)
+				return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
 			}
 		}
 	case "nullif":

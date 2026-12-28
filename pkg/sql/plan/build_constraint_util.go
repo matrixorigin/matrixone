@@ -994,8 +994,10 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		}
 		return "cast_assign"
 	}
+	// Keep TINYINT(1) overflow checks on the assignment path, after filtering.
+	tinyTarget := !isIgnore && targetType.Id == int32(types.T_int8) && targetType.Width == 1
 	binaryTarget := targetType.Id == int32(types.T_binary) || targetType.Id == int32(types.T_varbinary)
-	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) && !binaryTarget {
+	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) && !binaryTarget && !tinyTarget {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"
 		}
@@ -1006,7 +1008,7 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		protocolVersion, valid := version.(int64)
 		if !ok || !valid || protocolVersion < defines.MORPCVersion5 {
 			// cast_strict has no BINARY or VARBINARY target overload.
-			if isIgnore || binaryTarget {
+			if isIgnore || binaryTarget || tinyTarget {
 				return "cast"
 			}
 			return "cast_strict"
