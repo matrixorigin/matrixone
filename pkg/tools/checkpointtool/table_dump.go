@@ -154,18 +154,19 @@ type TableForeignKey struct {
 
 // TableSchema holds the decoded schema for one user table.
 type TableSchema struct {
-	TableName    string
-	DatabaseName string
-	AccountID    uint32
-	Columns      []TableColumn // sorted by Position
-	CreateSQL    string        // raw CREATE TABLE from mo_tables.rel_createsql
-	ExtraInfo    string        `json:"-"` // raw mo_tables schema-extra protobuf
-	Comment      string
-	UniqueKeys   []TableUniqueKey
-	PrimaryKey   []string
-	ForeignKeys  []TableForeignKey
-	Partition    string
-	ClusterBy    []string
+	TableName        string
+	DatabaseName     string
+	AccountID        uint32
+	Columns          []TableColumn // sorted by Position
+	CreateSQL        string        // display-filtered catalog SQL
+	catalogCreateSQL string        // unfiltered rel_createsql for option parsing only
+	ExtraInfo        string        `json:"-"` // raw mo_tables schema-extra protobuf
+	Comment          string
+	UniqueKeys       []TableUniqueKey
+	PrimaryKey       []string
+	ForeignKeys      []TableForeignKey
+	Partition        string
+	ClusterBy        []string
 }
 
 type TableCatalogEntry struct {
@@ -492,15 +493,22 @@ type ddlTableOptions struct {
 func catalogDDLOptions(schema *TableSchema) (ddlTableOptions, error) {
 	defaults, err := TableDefaultClause(schema)
 	opts := ddlTableOptions{defaults: defaults}
-	if err != nil || schema == nil || !strings.Contains(strings.ToLower(schema.CreateSQL), "auto_increment") {
+	if err != nil || schema == nil {
 		return opts, err
 	}
-	stmt := parsers.ParseCatalogDDL(context.Background(), schema.CreateSQL)
+	ddl := schema.catalogCreateSQL
+	if ddl == "" {
+		ddl = schema.CreateSQL
+	}
+	if !strings.Contains(strings.ToLower(ddl), "auto_increment") {
+		return opts, err
+	}
+	stmt := parsers.ParseCatalogDDL(context.Background(), ddl)
 	if stmt != nil {
 		defer stmt.Free()
 		if ct, ok := stmt.(*tree.CreateTable); ok {
 			for _, opt := range ct.Options {
-				if ai, ok := opt.(*tree.TableOptionAutoIncrement); ok {
+				if ai, ok := opt.(*tree.TableOptionAutoIncrement); ok && ai.Value != 0 {
 					opts.seed = ai.Value
 				}
 			}
@@ -1699,13 +1707,14 @@ func cloneTableSchema(schema *TableSchema) *TableSchema {
 		return nil
 	}
 	clone := &TableSchema{
-		TableName:    strings.Clone(schema.TableName),
-		DatabaseName: strings.Clone(schema.DatabaseName),
-		AccountID:    schema.AccountID,
-		CreateSQL:    strings.Clone(schema.CreateSQL),
-		ExtraInfo:    strings.Clone(schema.ExtraInfo),
-		Comment:      strings.Clone(schema.Comment),
-		Partition:    strings.Clone(schema.Partition),
+		TableName:        strings.Clone(schema.TableName),
+		DatabaseName:     strings.Clone(schema.DatabaseName),
+		AccountID:        schema.AccountID,
+		CreateSQL:        strings.Clone(schema.CreateSQL),
+		catalogCreateSQL: schema.catalogCreateSQL,
+		ExtraInfo:        strings.Clone(schema.ExtraInfo),
+		Comment:          strings.Clone(schema.Comment),
+		Partition:        strings.Clone(schema.Partition),
 	}
 	if len(schema.PrimaryKey) > 0 {
 		clone.PrimaryKey = make([]string, len(schema.PrimaryKey))
@@ -3468,8 +3477,9 @@ func buildSchemaFromMoTablesRowAt(
 	}
 
 	if createSQLIdx >= 0 && createSQLIdx < len(dataRow) {
+		schema.catalogCreateSQL = strings.Clone(dataRow[createSQLIdx])
 		if isPrintableCreateTableSQL(dataRow[createSQLIdx]) || isPrintableExternalParamJSON(dataRow[createSQLIdx]) {
-			schema.CreateSQL = strings.Clone(dataRow[createSQLIdx])
+			schema.CreateSQL = schema.catalogCreateSQL
 		}
 	}
 	if commentIdx >= 0 && commentIdx < len(dataRow) && isPrintableSQLText(dataRow[commentIdx]) {
