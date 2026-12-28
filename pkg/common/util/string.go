@@ -14,6 +14,8 @@
 
 package util
 
+import "unicode/utf8"
+
 // Abbreviate truncates a string from the beginning to the specified length.
 // Parameters:
 //   - str: the input string
@@ -35,4 +37,27 @@ func Abbreviate(str string, length int) string {
 		return str[:l] + "..."
 	}
 	return str[:l]
+}
+
+// UTF8PrefixLen returns the longest complete UTF-8 prefix within a byte budget.
+// It inspects only the cut boundary; malformed input is not repaired.
+func UTF8PrefixLen(s string, budget int) int {
+	if budget <= 0 {
+		return 0
+	}
+	if budget >= len(s) {
+		return len(s)
+	}
+	if utf8.RuneStart(s[budget]) {
+		return budget
+	}
+	start := budget
+	for start > 0 && budget-start < utf8.UTFMax-1 && !utf8.RuneStart(s[start]) {
+		start--
+	}
+	_, width := utf8.DecodeRuneInString(s[start:])
+	if width > 1 && start+width > budget {
+		return start
+	}
+	return budget
 }
