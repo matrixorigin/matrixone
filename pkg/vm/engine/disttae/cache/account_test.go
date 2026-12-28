@@ -335,12 +335,11 @@ func TestAccountsOnDemandMatchWholeCatalog(t *testing.T) {
 		t.Error(err)
 	}
 	require.Greater(t, m.loads.Load(), int64(2*modelAccounts), "accounts must have been unloaded and loaded again")
-	stats := m.lazy.AccountCacheStats()
-	require.Less(t, stats.Accounts, modelAccounts)
+	requireWithinBudget(t, m.lazy)
+	require.Less(t, m.lazy.AccountCacheStats().Accounts, modelAccounts)
 
 	// Unloading everything leaves nothing behind.
-	m.lazy.accounts.limit = 1
-	m.lazy.evictAccounts()
+	unloadAll(m.lazy)
 	require.Equal(t, AccountCacheStats{}, m.lazy.AccountCacheStats())
 	require.Zero(t, m.lazy.tables.data.Len())
 	require.Zero(t, m.lazy.tables.idIndex.Len())
@@ -372,20 +371,107 @@ func TestAccountIsVisibleAfterQueuedChanges(t *testing.T) {
 	require.True(t, applied)
 }
 
-func TestAccountPinPreventsUnload(t *testing.T) {
-	m := newAccountModel(t, 1)
-	m.createDatabase(1, 1, modelDatabaseID(1), "db")
-	m.createTable(1, 1, modelDatabaseID(1), "db", 100, "t0", 0)
+func requireWithinBudget(t *testing.T, cc *CatalogCache) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return !cc.accounts.over.Load() && !cc.accounts.evicting.Load()
+	}, 10*time.Second, time.Millisecond)
+	require.LessOrEqual(t, cc.AccountCacheStats().Bytes, cc.accounts.limit)
+}
+
+func unloadAll(cc *CatalogCache) {
+	cc.accounts.states.Range(func(_, v any) bool {
+		if s := v.(*accountState); s.users.CompareAndSwap(0, accountEvicting) {
+			cc.unloadAccount(s)
+		}
+		return true
+	})
+}
+
+// The cache returns to its budget by itself when accounts are released.
+func TestAccountReleaseUnloads(t *testing.T) {
+	m := newAccountModel(t, 4<<10)
+	const accounts = 5
+	for account := uint32(1); account <= accounts; account++ {
+		m.createDatabase(1, account, modelDatabaseID(account), "db")
+		m.createTable(1, account, modelDatabaseID(account), "db", uint64(100+account), "t0", 0)
+	}
 	m.applied.Store(1)
-	first, err := m.lazy.AcquireAccount(t.Context(), 1)
-	require.NoError(t, err)
-	other, err := m.lazy.AcquireAccount(t.Context(), 2)
-	require.NoError(t, err)
-	require.NotNil(t, m.lazy.GetTableById(1, 0, 100))
-	first.Release()
-	other.Release()
-	m.lazy.evictAccounts()
+	var pins []AccountPin
+	for account := uint32(1); account <= accounts; account++ {
+		pin, err := m.lazy.AcquireAccount(t.Context(), account)
+		require.NoError(t, err)
+		pins = append(pins, pin)
+	}
+	require.Eventually(t, func() bool { return !m.lazy.accounts.evicting.Load() }, 10*time.Second, time.Millisecond)
+	require.Greater(t, m.lazy.AccountCacheStats().Bytes, m.lazy.accounts.limit)
+	for account := uint32(1); account <= accounts; account++ {
+		require.NotNil(t, m.lazy.GetTableById(account, 0, uint64(100+account)), "a pinned account was unloaded")
+	}
+	for _, pin := range pins {
+		pin.Release()
+	}
+	requireWithinBudget(t, m.lazy)
+	require.Nil(t, m.lazy.GetTableById(1, 0, 101), "the oldest account must be unloaded first")
+	require.NotNil(t, m.lazy.GetTableById(accounts, 0, 100+accounts))
+}
+
+// Changes to loaded accounts also make the cache return to its budget.
+func TestAccountGrowthUnloads(t *testing.T) {
+	m := newAccountModel(t, 1<<20)
+	for account := uint32(1); account <= 2; account++ {
+		m.createDatabase(1, account, modelDatabaseID(account), "db")
+	}
+	for i := range uint64(4) {
+		m.createTable(1, 1, modelDatabaseID(1), "db", 100+i, fmt.Sprintf("t%d", i), 0)
+	}
+	m.applied.Store(1)
+	for account := uint32(1); account <= 2; account++ {
+		pin, err := m.lazy.AcquireAccount(t.Context(), account)
+		require.NoError(t, err)
+		pin.Release()
+	}
+	m.lazy.accounts.limit = m.lazy.AccountCacheStats().Bytes
+	m.createTable(2, 2, modelDatabaseID(2), "db", 200, "t", 0)
+	requireWithinBudget(t, m.lazy)
 	require.Nil(t, m.lazy.GetTableById(1, 0, 100))
+	require.NotNil(t, m.lazy.GetTableById(2, 0, 200))
+
+	// The last account stays, even if it does not fit.
+	for i := range uint64(7) {
+		m.createTable(int64(20+i), 2, modelDatabaseID(2), "db", 300+i, fmt.Sprintf("u%d", i), 0)
+	}
+	require.Eventually(t, func() bool { return !m.lazy.accounts.evicting.Load() }, 10*time.Second, time.Millisecond)
+	require.NotNil(t, m.lazy.GetTableById(2, 0, 300))
+}
+
+func TestAccountLoadsAreBounded(t *testing.T) {
+	m := newAccountModel(t, 0)
+	var loading, most atomic.Int64
+	m.lazy.accounts.load = func(ctx context.Context, account uint32, after timestamp.Timestamp) (AccountRows, error) {
+		n := loading.Add(1)
+		defer loading.Add(-1)
+		for old := most.Load(); n > old && !most.CompareAndSwap(old, n); old = most.Load() {
+		}
+		time.Sleep(time.Millisecond)
+		return m.load(ctx, account, after)
+	}
+	var wg sync.WaitGroup
+	for account := range uint32(4 * maxAccountsLoading) {
+		for range 2 {
+			wg.Go(func() {
+				pin, err := m.lazy.AcquireAccount(t.Context(), 1+account)
+				if err != nil {
+					t.Error(err)
+				}
+				pin.Release()
+			})
+		}
+	}
+	wg.Wait()
+	require.LessOrEqual(t, most.Load(), int64(maxAccountsLoading))
+	require.EqualValues(t, 4*maxAccountsLoading, m.loads.Load(), "an account was loaded twice")
+	require.Zero(t, m.lazy.AccountCacheStats().Loading)
 }
 
 func TestAccountLoadFailureDoesNotAffectOthers(t *testing.T) {

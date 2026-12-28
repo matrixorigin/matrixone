@@ -771,26 +771,27 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 	txn := op.GetWorkspace().(*Transaction)
 	dbName, tableName, deleted := txn.tableOps.queryNameByTid(tableId)
 	latestCatalogFallback := false
-	var found *cache.TableItem // the table in the catalog at the snapshot
+	// readFound returns the version that the catalog has at the snapshot.
+	var readFound func() (*cache.TableItem, error)
 	if tableName == "" && deleted {
 		return "", "", nil, moerr.NewNoSuchTablef(ctx, "can not find table by id %d: accountId: %d. Deleted in txn", tableId, accountId)
 	}
 
 	// not found in tableOps, try cache
 	if tableName == "" {
-		cache, pin, err := e.acquireCatalog(ctx, accountId)
+		catalogCache, pin, err := e.acquireCatalog(ctx, accountId)
 		if err != nil {
 			return "", "", nil, err
 		}
 		defer pin.Release()
-		if found, err = cache.GetTableByIDWithSchema(ctx, accountId, tableId, txn.op.SnapshotTS()); err != nil {
-			return "", "", nil, err
-		}
-		cacheItem := found
-		if cacheItem == nil {
-			latest := cache.GetTableById(accountId, 0, tableId)
+		snapshot := txn.op.SnapshotTS()
+		cacheItem := catalogCache.FindTableByID(accountId, tableId, snapshot)
+		if found := cacheItem; found != nil {
+			readFound = func() (*cache.TableItem, error) { return catalogCache.ReadTable(ctx, found, snapshot) }
+		} else {
+			latest := catalogCache.GetTableById(accountId, 0, tableId)
 			if latest != nil && isSessionTemporaryCatalogItem(
-				cache, latest, accountId, latest.DatabaseId, latest.DatabaseName,
+				catalogCache, latest, accountId, latest.DatabaseId, latest.DatabaseName,
 			) {
 				cacheItem = latest
 				latestCatalogFallback = true
@@ -808,7 +809,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 				zap.String("snapshot-ts", types.TimestampToTS(op.SnapshotTS()).ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
-		} else if !cache.CanServeAccount(pin, types.TimestampToTS(op.SnapshotTS())) {
+		} else if !catalogCache.CanServeAccount(pin, types.TimestampToTS(op.SnapshotTS())) {
 			// not found in cache, try storage
 			logutil.Info(
 				"engine.relation.load.from.storage",
@@ -858,7 +859,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 		return "", "", nil, err
 	}
 
-	txnTable, err := txnDb.(*txnDatabase).openRelation(ctx, tableName, nil, found)
+	txnTable, err := txnDb.(*txnDatabase).openRelation(ctx, tableName, nil, readFound)
 	if err == nil && txnTable == nil {
 		err = moerr.NewNoSuchTable(ctx, dbName, tableName)
 	}

@@ -75,8 +75,17 @@ type accountSet struct {
 	limit  int64 // 0 means no limit
 	clock  atomic.Int64
 	states sync.Map // uint32 -> *accountState
+	// loads has a slot for each account that may be loading. The rows being
+	// loaded are not part of weight, so this bounds them.
+	loads chan struct{}
 
-	// Protected by CatalogCache.tableChange.
+	// over tells that weight exceeds limit. An account that is released then
+	// wakes the evictor, because it may be the one that can be unloaded.
+	over              atomic.Bool
+	evicting, evictMe atomic.Bool
+
+	// Protected by CatalogCache.tableChange. The weight covers the loaded
+	// accounts. Decoded definitions are accounted by schemaResidency.
 	weight int64
 	// changed holds the timestamp of the newest database or table change of the
 	// accounts in each bucket, loaded or not. A collision can only make an
@@ -84,7 +93,10 @@ type accountSet struct {
 	changed [tableChangeBucketCount]timestamp.Timestamp
 }
 
-const accountEvicting = math.MinInt32
+const (
+	accountEvicting    = math.MinInt32
+	maxAccountsLoading = 64
+)
 
 type accountState struct {
 	id uint32
@@ -112,19 +124,20 @@ type accountChange struct {
 // AccountPin keeps an account loaded until Release. The zero value is valid and
 // pins nothing.
 type AccountPin struct {
+	cc    *CatalogCache
 	state *accountState
 }
 
 func (p AccountPin) Release() {
-	if p.state != nil {
-		p.state.users.Add(-1)
+	if p.state != nil && p.state.users.Add(-1) == 0 && p.cc.accounts.over.Load() {
+		p.cc.wakeEvictor()
 	}
 }
 
 // LoadAccountsOnDemand makes cc hold only the accounts in use. It must be called
 // before cc is shared.
 func (cc *CatalogCache) LoadAccountsOnDemand(load AccountLoader) {
-	cc.accounts = &accountSet{load: load, limit: cc.accountBudget}
+	cc.accounts = &accountSet{load: load, limit: cc.accountBudget, loads: make(chan struct{}, maxAccountsLoading)}
 }
 
 // AcquireAccount returns when the account is loaded. Until the pin is released,
@@ -135,9 +148,15 @@ func (cc *CatalogCache) AcquireAccount(ctx context.Context, account uint32) (Acc
 	if set == nil {
 		return AccountPin{}, nil
 	}
+	slot := false
+	defer func() {
+		if slot {
+			<-set.loads
+		}
+	}()
 	for {
 		if s := set.pin(account); s != nil {
-			return AccountPin{s}, nil
+			return AccountPin{cc, s}, nil
 		}
 		cc.tableChange.Lock()
 		var wait chan struct{}
@@ -148,6 +167,16 @@ func (cc *CatalogCache) AcquireAccount(ctx context.Context, account uint32) (Acc
 				wait = s.done
 			}
 		}
+		if wait == nil && !slot {
+			cc.tableChange.Unlock()
+			select {
+			case set.loads <- struct{}{}:
+				slot = true
+			case <-ctx.Done():
+				return AccountPin{}, context.Cause(ctx)
+			}
+			continue
+		}
 		if wait == nil {
 			s := &accountState{id: account, done: make(chan struct{}), gone: make(chan struct{})}
 			s.users.Store(1)
@@ -157,10 +186,13 @@ func (cc *CatalogCache) AcquireAccount(ctx context.Context, account uint32) (Acc
 			if err := cc.loadAccount(ctx, s, after); err != nil {
 				return AccountPin{}, err
 			}
-			cc.evictAccounts()
-			return AccountPin{s}, nil
+			return AccountPin{cc, s}, nil
 		}
 		cc.tableChange.Unlock()
+		if slot { // another caller has started to load this account
+			<-set.loads
+			slot = false
+		}
 		// If the load of another caller fails, for example because it was
 		// canceled, try again with this context.
 		select {
@@ -272,7 +304,7 @@ func (cc *CatalogCache) loadAccount(ctx context.Context, s *accountState, after 
 		}
 	}
 	s.queued = nil
-	set.weight += s.weight
+	cc.addTotalWeightLocked(s.weight)
 	s.lastUsed.Store(set.clock.Add(1))
 	// Readers check loaded without a lock, so everything must be in place.
 	s.loaded.Store(true)
@@ -316,30 +348,61 @@ func (cc *CatalogCache) wantsAccountLocked(account uint32) bool {
 	return ok
 }
 
-// evictAccounts unloads the least recently used accounts until the cache is
-// within its budget.
-func (cc *CatalogCache) evictAccounts() {
+// addTotalWeightLocked changes the weight of the cache. The caller holds
+// tableChange.
+func (cc *CatalogCache) addTotalWeightLocked(n int64) {
 	set := cc.accounts
-	if set.limit == 0 {
+	set.weight += n
+	over := set.limit > 0 && set.weight > set.limit
+	set.over.Store(over)
+	if over && n > 0 {
+		cc.wakeEvictor()
+	}
+}
+
+// wakeEvictor makes sure that evictAccounts runs after this call. At most one
+// goroutine does this work.
+func (cc *CatalogCache) wakeEvictor() {
+	set := cc.accounts
+	set.evictMe.Store(true)
+	if !set.evicting.CompareAndSwap(false, true) {
 		return
 	}
-	for {
-		cc.tableChange.RLock()
-		over := set.weight > set.limit
-		cc.tableChange.RUnlock()
-		if !over {
-			return
+	go func() {
+		for {
+			for set.evictMe.Swap(false) {
+				cc.evictAccounts()
+			}
+			set.evicting.Store(false)
+			// A call that came before the last line relies on this goroutine.
+			if !set.evictMe.Load() || !set.evicting.CompareAndSwap(false, true) {
+				return
+			}
 		}
+	}()
+}
+
+// evictAccounts unloads the least recently used accounts until the cache is
+// within its budget, or the others are all in use. It keeps the last account:
+// if that alone exceeds the budget, unloading it would only make every use of
+// it load it again.
+func (cc *CatalogCache) evictAccounts() {
+	set := cc.accounts
+	for set.over.Load() {
 		var victim *accountState
-		oldest := int64(math.MaxInt64)
+		oldest, loaded := int64(math.MaxInt64), 0
 		set.states.Range(func(_, v any) bool {
 			s := v.(*accountState)
-			if used := s.lastUsed.Load(); s.loaded.Load() && s.users.Load() == 0 && used < oldest {
+			if !s.loaded.Load() {
+				return true
+			}
+			loaded++
+			if used := s.lastUsed.Load(); s.users.Load() == 0 && used < oldest {
 				victim, oldest = s, used
 			}
 			return true
 		})
-		if victim == nil {
+		if victim == nil || loaded == 1 {
 			return
 		}
 		if victim.users.CompareAndSwap(0, accountEvicting) {
@@ -389,7 +452,7 @@ func (cc *CatalogCache) unloadAccount(s *accountState) {
 		cc.databases.data.Delete(item)
 		cc.databases.cpkeyIndex.Delete(item)
 	}
-	cc.accounts.weight -= s.weight
+	cc.addTotalWeightLocked(-s.weight)
 	cc.accounts.states.Delete(s.id)
 	close(s.gone)
 }
@@ -404,7 +467,7 @@ func (cc *CatalogCache) addWeightLocked(account uint32, n int64) {
 		s := v.(*accountState)
 		s.weight += n
 		if s.loaded.Load() {
-			cc.accounts.weight += n
+			cc.addTotalWeightLocked(n)
 		}
 	}
 }
@@ -445,8 +508,9 @@ func (cc *CatalogCache) CanServeAccount(pin AccountPin, ts types.TS) bool {
 
 // AccountCacheStats describes the accounts that are loaded.
 type AccountCacheStats struct {
-	Accounts int
-	Bytes    int64
+	Accounts int   // loaded or being loaded
+	Loading  int   // admitted to load
+	Bytes    int64 // of the loaded accounts, without decoded definitions
 }
 
 func (cc *CatalogCache) AccountCacheStats() (stats AccountCacheStats) {
@@ -455,7 +519,7 @@ func (cc *CatalogCache) AccountCacheStats() (stats AccountCacheStats) {
 	}
 	cc.tableChange.RLock()
 	defer cc.tableChange.RUnlock()
-	stats.Bytes = cc.accounts.weight
+	stats.Bytes, stats.Loading = cc.accounts.weight, len(cc.accounts.loads)
 	cc.accounts.states.Range(func(_, _ any) bool { stats.Accounts++; return true })
 	return
 }
