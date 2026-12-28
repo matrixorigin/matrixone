@@ -25,7 +25,47 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
+
+// Resolve declared defaults once at CREATE time. Session collation controls
+// literals, not stored columns. An explicit charset starts a new default.
+func createTextDefault(ctx CompilerContext, db string, stmt *tree.CreateTable) string {
+	d := enumCreateTableDefault(stmt.Options)
+	if d.collation != "" || d.charset != "" || db == "" || stmt.InheritedTableDefault != nil || stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
+		return strings.ToLower(d.collation)
+	}
+	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
+		if sql, err := getter.GetDatabaseCreateSql(db, nil); err == nil && strings.Contains(strings.ToLower(sql), "collate") {
+			_, name, valid := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), sql)
+			if valid {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) {
+	if !supportsColumnCharset(typ) {
+		return
+	}
+	name := columnCollationAttribute(attrs)
+	for _, attr := range attrs {
+		if cs, ok := attr.(*tree.AttributeCharset); ok {
+			if !strings.EqualFold(cs.Charset, "utf8mb4") || name == "" {
+				return
+			}
+		}
+	}
+	if name == "" {
+		name = fallback
+	}
+	switch name {
+	case "utf8mb4_general_ci", "utf8mb4_bin":
+		typ.EnumEncoding = uint32(types.TextCollationForName(name))
+	}
+}
 
 // Bind from the catalog once, keeping the logical Unicode comparison
 // separate from the vector encoding shared with general_ci. A raw primary
@@ -36,7 +76,21 @@ func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bo
 	var declared map[string]string
 	checked := false
 	for i, col := range table.Cols {
-		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) {
+		if !supportsColumnCharset(&col.Typ) {
+			continue
+		}
+		if col.Typ.EnumEncoding == types.EnumCollationUTF8Bin {
+			if hasRawTextKey(table, col.Name, false) {
+				if bound == table {
+					bound = CloneTableDefForPlan(table, true)
+				}
+				key := *col
+				key.Typ.EnumEncoding = types.EnumCollationLegacy
+				bound.Cols[i] = &key
+			}
+			continue
+		}
+		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI {
 			continue
 		}
 		// A marked weight index is authoritative even without the source DDL.

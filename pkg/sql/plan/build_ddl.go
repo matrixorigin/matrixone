@@ -1653,6 +1653,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	if fallbackErr != nil {
 		return fallbackErr
 	}
+	textDefault := createTextDefault(ctx, createTable.Database, stmt)
 	stmt, lowerKeys := lowerIndexColumns(stmt)
 	// Pre-scan all column definitions so that generated columns can reference
 	// base columns defined later in the CREATE TABLE statement (forward reference).
@@ -1673,6 +1674,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Keep CREATE's historical acceptance of other charset declarations.
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&cType, def.Attributes)
+			applyTextDefault(&cType, def.Attributes, textDefault)
 			if inherited := stmt.InheritedTableDefault; inherited != nil && inherited.LegacyTextColumns[def.Name.ColName()] &&
 				columnCollationAttribute(def.Attributes) == "utf8mb4_unicode_ci" {
 				cType.EnumEncoding = types.EnumCollationLegacy
