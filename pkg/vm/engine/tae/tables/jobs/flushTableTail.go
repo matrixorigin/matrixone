@@ -57,7 +57,7 @@ var FlushTableTailTaskFactory = func(
 	metas, tombstones []*catalog.ObjectEntry, rt *dbutils.Runtime,
 ) tasks.TxnTaskFactory {
 	return func(ctx *tasks.Context, txn txnif.AsyncTxn) (tasks.Task, error) {
-		txn.GetMemo().IsFlushOrMerge = true
+		txn.GetMemo().Compaction = txnif.TNCompaction
 		return NewFlushTableTailTask(ctx, txn, metas, tombstones, rt)
 	}
 }
