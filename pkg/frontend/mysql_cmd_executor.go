@@ -3301,6 +3301,12 @@ func createPrepareStmtInSession(
 	originSQL string,
 	stmt tree.Statement,
 	saveStmt tree.Statement) (*PrepareStmt, error) {
+	// Check the parsed payload of both protocol and SQL PREPARE before planning.
+	if owner != nil && executionSes == owner {
+		if err := owner.checkExecutionAccountStatement(execCtx.reqCtx, saveStmt); err != nil {
+			return nil, err
+		}
+	}
 	// A prepared executable explain cannot own the client LOCAL transfer
 	// either: every later EXECUTE would run the wrapped load without the pipe
 	// and upload goroutine that only a plain tree.Load admission creates
@@ -7353,6 +7359,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		)
 		diagnosticStmt := stmt
 		if resolveErr == nil {
+			if isTopLevelClientStatement(ses, execCtx, currentInput) {
+				if err = ses.checkExecutionAccountStatement(execCtx.reqCtx, effectiveStmt); err != nil {
+					return err
+				}
+			}
 			diagnosticStmt = effectiveStmt
 			if effectiveDefaultDatabase == "" {
 				effectiveDefaultDatabase = execCtx.effectiveTxnDefaultDatabase

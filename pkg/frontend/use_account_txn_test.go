@@ -243,3 +243,24 @@ type accountWriteWorkspace struct{ *testWorkspace }
 
 func (w *accountWriter) GetWorkspace() client.Workspace { return accountWriteWorkspace{w.wp} }
 func (accountWriteWorkspace) Readonly() bool            { return false }
+
+func TestExecutionAccountStatementScope(t *testing.T) {
+	ctx := context.Background()
+	ses := &Session{}
+	global := &tree.SetVar{Assignments: []*tree.VarAssignmentExpr{{}, {Global: true}}}
+	require.NoError(t, ses.checkExecutionAccountStatement(ctx, global))
+	ses.executionAccount.Store(&executionAccount{id: 42, name: "a"})
+	for _, stmt := range []tree.Statement{
+		global, &tree.Use{SecondaryRole: true}, &tree.CreateTable{}, &tree.DropTable{},
+		&tree.CreateSnapShot{}, &tree.CreatePitr{},
+	} {
+		require.Errorf(t, ses.checkExecutionAccountStatement(ctx, stmt), "%T", stmt)
+	}
+	for _, stmt := range []tree.Statement{
+		&tree.Use{Account: "sys"}, &tree.SetVar{Assignments: []*tree.VarAssignmentExpr{{}}},
+		&tree.CreateTable{Temporary: true}, &tree.DropTable{Temporary: true},
+		&tree.RollbackTransaction{}, &tree.Insert{},
+	} {
+		require.NoErrorf(t, ses.checkExecutionAccountStatement(ctx, stmt), "%T", stmt)
+	}
+}
