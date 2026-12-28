@@ -474,6 +474,10 @@ func (c *clientConn) bindAuthenticatedTenant() error {
 
 // SendErrToClient implements the ClientConn interface.
 func (c *clientConn) SendErrToClient(err error) {
+	// Admission errors and ordinary failures share the same terminal write.
+	if isClientNotified(err) {
+		return
+	}
 	errorCode, sqlState, msg := rewriteProxyError(err)
 	p := c.mysqlProto.MakeErrPayload(errorCode, sqlState, msg)
 	if err := c.mysqlProto.WritePacket(p); err != nil {
@@ -557,6 +561,11 @@ func (c *clientConn) BuildConnWithServer(ctx context.Context, source transferSou
 	}
 	if cause := operationContextCause(ctx); cause != nil {
 		_ = conn.Close()
+		// Both fresh and cached logins have already sent OK. Transfers do
+		// not write a login response to the client.
+		if prevAddr == "" {
+			return nil, markClientNotified(cause)
+		}
 		return nil, cause
 	}
 	if prevAddr != "" && transientLease != nil {
@@ -599,7 +608,34 @@ func (c *clientConn) HandleEvent(ctx context.Context, e IEvent, resp chan<- []by
 	return nil
 }
 
+func backendHandshakeErrPayload(err error) []byte {
+	var rejected *backendHandshakeRejectedErr
+	if errors.As(err, &rejected) && len(rejected.info.payload) > 0 {
+		return rejected.info.payload
+	}
+	var ce *connectErr
+	if errors.As(err, &ce) && ce.backendErr != nil && len(ce.backendErr.payload) > 0 {
+		return ce.backendErr.payload
+	}
+	return nil
+}
+
+func isCandidateExhaustionRouteErr(err error) bool {
+	return errors.Is(err, noCNServerErr) ||
+		errors.Is(err, allCNServersBusyErr) ||
+		errors.Is(err, ErrNoAvailableCNServers) ||
+		moerr.IsMoErrCode(err, moerr.ErrAllCNServersBusy) ||
+		moerr.IsMoErrCode(err, moerr.ErrNoAvailableBackend)
+}
+
 func (c *clientConn) sendErr(ctx context.Context, err error, resp chan<- []byte) {
+	if resp == nil {
+		return
+	}
+	if payload := backendHandshakeErrPayload(err); len(payload) > 0 {
+		sendRespContext(ctx, packetToBytes(&frontend.Packet{SequenceID: 1, Payload: payload}), resp)
+		return
+	}
 	errCode, sqlState, errMsg := frontend.RewriteError(err, "")
 	payload := c.mysqlProto.MakeErrPayload(
 		errCode, sqlState, errMsg)
@@ -1145,6 +1181,8 @@ skipConnCache:
 	var err error
 	var cn *CNServer
 	var r []byte
+	var lastUnavailableErr *backendHandshakeInfo
+	var lastUnavailableCN string
 	for {
 		if err := operationContextCause(ctx); err != nil {
 			return nil, err
@@ -1170,6 +1208,18 @@ skipConnCache:
 			v2.ProxyConnectRouteFailCounter.Inc()
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause
+			}
+			if prevAdd == "" && lastUnavailableErr != nil && isCandidateExhaustionRouteErr(err) {
+				c.log.Error("all candidate CN servers returned transient handshake error",
+					zap.String("last_cn_uuid", lastUnavailableCN),
+					zap.Uint16("mysql_err_code", lastUnavailableErr.errCode),
+					zap.String("sql_state", lastUnavailableErr.sqlState),
+					zap.String("mysql_err_msg", lastUnavailableErr.message),
+					zap.Error(err))
+				if writeErr := c.sendPacketToClient(lastUnavailableErr.payload, nil); writeErr != nil {
+					return nil, writeErr
+				}
+				return nil, markClientNotified(withCode(lastUnavailableErr.asError(), codeServerUnavailable))
 			}
 			// Check if all failed CN servers were due to timeout.
 			// If so, return a more specific error message.
@@ -1198,9 +1248,11 @@ skipConnCache:
 		// Route-selected new-session connects should feed timeout/overload
 		// feedback into the CN health breaker; internal/admin connects use
 		// plain Router.Connect and intentionally do not.
+		capFlags := uint32(frontend.CLIENT_PROTOCOL_41)
 		if prevAdd == "" {
 			sc, r, err = c.connectWithHandshakePack(
 				func(pack *frontend.Packet) (ServerConn, []byte, error) {
+					capFlags = handshakePacketCapability(pack)
 					return connectRouterWithContext(ctx, c.router, cn, pack, c.tun, true)
 				},
 			)
@@ -1210,6 +1262,7 @@ skipConnCache:
 			// Route-selected new-session connect.
 			sc, r, err = c.connectWithHandshakePack(
 				func(pack *frontend.Packet) (ServerConn, []byte, error) {
+					capFlags = handshakePacketCapability(pack)
 					return connectRouterWithContext(ctx, c.router, cn, pack, c.tun, false)
 				},
 			)
@@ -1218,10 +1271,23 @@ skipConnCache:
 			if cn.reservation != nil {
 				cn.reservation.cancelSelection(cn)
 			}
+			// Release any half-open probe reserved by Route if connect returned
+			// early (e.g. context canceled before router.connect or closed
+			// handshakePack). releaseProbe is idempotent when router.connect
+			// already reported success/failure/release.
+			if prevAdd == "" {
+				releaseRouterProbe(c.router, cn)
+			}
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause
 			}
 			if isRetryableErr(err) {
+				var ce *connectErr
+				if errors.As(err, &ce) && ce.backendErr != nil {
+					infoCopy := *ce.backendErr
+					lastUnavailableErr = &infoCopy
+					lastUnavailableCN = cn.uuid
+				}
 				v2.ProxyConnectRetryCounter.Inc()
 				greetingRetry.record(cn.addr, err)
 				badCNServers[cn.addr] = struct{}{}
@@ -1240,84 +1306,158 @@ skipConnCache:
 					zap.Error(err),
 				)
 				continue
-			} else {
-				v2.ProxyConnectCommonFailCounter.Inc()
-				c.log.Error("failed to connect to CN server, cannot retry", zap.Error(err))
-				return nil, err
 			}
+			var rejected *backendHandshakeRejectedErr
+			if errors.As(err, &rejected) {
+				c.log.Error("backend handshake rejected",
+					zap.String("cn_uuid", cn.uuid),
+					zap.String("cn_addr", cn.addr),
+					zap.Uint16("mysql_err_code", rejected.info.errCode),
+					zap.String("sql_state", rejected.info.sqlState),
+					zap.String("mysql_err_msg", rejected.info.message),
+				)
+				return c.finishRejectedBackendHandshake(prevAdd, rejected.info)
+			}
+			v2.ProxyConnectCommonFailCounter.Inc()
+			c.log.Error("failed to connect to CN server, cannot retry",
+				zap.String("cn_uuid", cn.uuid),
+				zap.String("cn_addr", cn.addr),
+				zap.Error(err))
+			return nil, err
 		}
 
-		if prevAdd == "" {
-			if len(r) < 5 {
-				c.log.Error("the response from cn server is not correct",
-					zap.Int("length", len(r)))
-				if sc != nil {
-					closeErr := sc.Close()
-					if closeErr != nil {
-						c.log.Error("failed to close server connection", zap.Error(closeErr))
-					}
-				}
-				v2.ProxyConnectCommonFailCounter.Inc()
-				return nil, moerr.NewInternalErrorNoCtx("the response from cn server is not correct")
-			}
-			// The tenant name parsed from the login packet is only a claim until
-			// the backend accepts the credentials. Bind its quota after that
-			// authentication boundary, but before exposing the OK packet to the
-			// client. Global admission already bounds this pre-auth work.
-			if isOKPacket(r) {
+		info := classifyBackendHandshakeWithCap(r, capFlags)
+		switch info.class {
+		case backendHandshakeAccepted:
+			if prevAdd == "" {
+				// The tenant name parsed from the login packet is only a claim until
+				// the backend accepts the credentials. Bind its quota after that
+				// authentication boundary, but before exposing the OK packet to the
+				// client. Global admission already bounds this pre-auth work.
 				if err := c.bindAuthenticatedTenant(); err != nil {
-					_ = sc.Close()
+					if sc != nil {
+						_ = sc.Close()
+					}
 					return nil, err
 				}
+				if err := c.sendPacketToClient(r[4:], sc); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := c.migrateConnContext(ctx, prevAdd, sc); err != nil {
+					if sc != nil {
+						closeErr := sc.Close()
+						if closeErr != nil {
+							c.log.Error("failed to close server connection", zap.Error(closeErr))
+						}
+					}
+					if cause := operationContextCause(ctx); cause != nil {
+						return nil, cause
+					}
+					c.log.Error("failed to migrate connection to cn, will retry",
+						zap.Uint32("conn ID", c.connID),
+						zap.String("current uuid", cn.uuid),
+						zap.String("current addr", cn.addr),
+						zap.Any("bad backend servers", badCNServers),
+						zap.Int64("goId", goid.Get()),
+						zap.Error(err),
+					)
+					badCNServers[cn.addr] = struct{}{}
+					continue
+				}
 			}
+			v2.ProxyConnectSuccessCounter.Inc()
+			return sc, nil
 
-			// whatever the response is, we always send it to client.
-			if err := c.sendPacketToClient(r[4:], sc); err != nil {
-				return nil, err
+		case backendHandshakeUnavailable:
+			if sc != nil {
+				if closeErr := sc.Close(); closeErr != nil {
+					c.log.Error("failed to close server connection", zap.Error(closeErr))
+				}
 			}
-		} else {
-			// The connection has been transferred to a new server, but migration fails,
-			// but we don't return error, which will cause unknown issue.
-			if err := c.migrateConnContext(ctx, prevAdd, sc); err != nil {
+			if cn.reservation != nil {
+				cn.reservation.cancelSelection(cn)
+			}
+			if prevAdd == "" {
+				releaseRouterProbe(c.router, cn)
+			}
+			infoCopy := info
+			lastUnavailableErr = &infoCopy
+			lastUnavailableCN = cn.uuid
+			v2.ProxyConnectRetryCounter.Inc()
+			greetingRetry.record(cn.addr, nil)
+			badCNServers[cn.addr] = struct{}{}
+			c.log.Warn("backend CN returned transient handshake error, will retry",
+				zap.String("cn_uuid", cn.uuid),
+				zap.String("cn_addr", cn.addr),
+				zap.Uint16("mysql_err_code", info.errCode),
+				zap.String("sql_state", info.sqlState),
+				zap.String("mysql_err_msg", info.message),
+			)
+			continue
+
+		case backendHandshakeRejected:
+			if sc != nil {
+				if closeErr := sc.Close(); closeErr != nil {
+					c.log.Error("failed to close server connection", zap.Error(closeErr))
+				}
+			}
+			if cn.reservation != nil {
+				cn.reservation.cancelSelection(cn)
+			}
+			if prevAdd == "" {
+				releaseRouterProbe(c.router, cn)
+			}
+			c.log.Error("backend handshake rejected",
+				zap.String("cn_uuid", cn.uuid),
+				zap.String("cn_addr", cn.addr),
+				zap.Uint16("mysql_err_code", info.errCode),
+				zap.String("sql_state", info.sqlState),
+				zap.String("mysql_err_msg", info.message),
+			)
+			return c.finishRejectedBackendHandshake(prevAdd, info)
+
+		default:
+			c.log.Error("the response from cn server is not correct",
+				zap.String("cn_uuid", cn.uuid),
+				zap.String("cn_addr", cn.addr),
+				zap.Int("length", len(r)),
+				zap.Bool("auth_switch", info.authSwitch))
+			if sc != nil {
 				closeErr := sc.Close()
 				if closeErr != nil {
 					c.log.Error("failed to close server connection", zap.Error(closeErr))
 				}
-				if cause := operationContextCause(ctx); cause != nil {
-					return nil, cause
-				}
-				c.log.Error("failed to migrate connection to cn, will retry",
-					zap.Uint32("conn ID", c.connID),
-					zap.String("current uuid", cn.uuid),
-					zap.String("current addr", cn.addr),
-					zap.Any("bad backend servers", badCNServers),
-					zap.Int64("goId", goid.Get()),
-					zap.Error(err),
-				)
-				badCNServers[cn.addr] = struct{}{}
-				continue
 			}
+			if cn.reservation != nil {
+				cn.reservation.cancelSelection(cn)
+			}
+			if prevAdd == "" {
+				releaseRouterProbe(c.router, cn)
+			}
+			v2.ProxyConnectCommonFailCounter.Inc()
+			return nil, moerr.NewInternalErrorNoCtx("the response from cn server is not correct")
 		}
-
-		// connection to cn server successfully.
-		break
 	}
+}
 
-	if !isOKPacket(r) {
-		c.log.Error("response is not OK", zap.Any("packet", err))
-		// If we do not close here, there will be a lot of unused connections
-		// in connManager.
-		if sc != nil {
-			if closeErr := sc.Close(); closeErr != nil {
-				c.log.Error("failed to close server connection", zap.Error(closeErr))
-			}
-		}
+func (c *clientConn) finishRejectedBackendHandshake(
+	prevAdd string,
+	info backendHandshakeInfo,
+) (ServerConn, error) {
+	err := info.asError()
+	if info.errCode == moerr.ER_ACCESS_DENIED_ERROR {
+		err = withCode(err, codeAuthFailed)
+	}
+	if prevAdd != "" {
 		v2.ProxyConnectCommonFailCounter.Inc()
-		return nil, withCode(moerr.NewInternalErrorNoCtx("access error"),
-			codeAuthFailed)
+		return nil, err
 	}
-	v2.ProxyConnectSuccessCounter.Inc()
-	return sc, nil
+	if writeErr := c.sendPacketToClient(info.payload, nil); writeErr != nil {
+		return nil, writeErr
+	}
+	v2.ProxyConnectCommonFailCounter.Inc()
+	return nil, markClientNotified(err)
 }
 
 func (c *clientConn) sendPacketToClient(r []byte, sc ServerConn) error {
@@ -1325,11 +1465,13 @@ func (c *clientConn) sendPacketToClient(r []byte, sc ServerConn) error {
 	if err := c.mysqlProto.WritePacket(r); err != nil {
 		c.log.Error("failed to write packet to client", zap.Error(err))
 		v2.ProxyConnectCommonFailCounter.Inc()
-		closeErr := sc.Close()
-		if closeErr != nil {
-			c.log.Error("failed to close server connection", zap.Error(closeErr))
+		if sc != nil {
+			closeErr := sc.Close()
+			if closeErr != nil {
+				c.log.Error("failed to close server connection", zap.Error(closeErr))
+			}
 		}
-		return err
+		return markClientNotified(err)
 	}
 	return nil
 }
