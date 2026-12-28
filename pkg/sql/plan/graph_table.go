@@ -345,6 +345,22 @@ func (s graphScope) property(ctx context.Context, name *tree.UnresolvedName) (tr
 	return &graphPropertyNull{UnresolvedName: name, typ: typ}, nil
 }
 
+// searchUsesOnlyKey follows startKeyColumns for a search over one vertex
+// table. Path lengths use no vertex columns. Require the destination, too,
+// to use only the key so that a vertex build retains no payload.
+func (p *graphPatternPlanner) searchUsesOnlyKey(table *GraphElementTable) bool {
+	if len(table.key) != 1 {
+		return false
+	}
+	for _, col := range p.pattern.Columns {
+		if e, ok := unwrapParenExpr(col.Expr).(*tree.UnresolvedName); ok &&
+			table.properties[strings.ToLower(e.ColName())] != table.key[0] {
+			return false
+		}
+	}
+	return true
+}
+
 // startKeyColumns maps the departure key to the columns of a single search.
 // Both anchors read it from the start vertex, and every step copies it.
 // bindGraphElementTable checked the complete primary key and SQL equality

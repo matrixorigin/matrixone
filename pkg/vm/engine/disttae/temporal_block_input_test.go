@@ -233,6 +233,22 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 	f.full.Cols[1].Typ.Scale = 6
 	f.full.Cols[0].Typ.Scale = -1
 	f.stats.TableCnt, f.stats.BlockNumber = 4, 2
+	t.Run("non-null bounds require current cached objects", func(t *testing.T) {
+		txn := f.read.Workspace.(*Transaction)
+		typ := types.New(types.T_datetime, 0, 6)
+		rows, total, ts := txn.NonNullRowBounds(f.ctx, 10, 98, 1, typ)
+		require.EqualValues(t, 4, rows)
+		require.EqualValues(t, 4, total)
+		require.Equal(t, types.TimestampToTS(f.read.Snapshot), ts)
+		_, total, _ = txn.NonNullRowBounds(f.ctx, 10, 98, 1, types.T_int64.ToType())
+		require.Zero(t, total, "mismatched column type")
+		_, total, _ = txn.NonNullRowBounds(f.ctx, 10, 98, 2, typ)
+		require.Zero(t, total, "missing column")
+		ctx, cancel := context.WithCancel(f.ctx)
+		cancel()
+		_, total, _ = txn.NonNullRowBounds(ctx, 10, 98, 1, typ)
+		require.Zero(t, total, "canceled metadata observation")
+	})
 	t.Run("hidden index prefix overflow requires cached blocks", func(t *testing.T) {
 		hidden := f.hidden
 		def := f.hiddenFull

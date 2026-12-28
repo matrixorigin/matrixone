@@ -75,3 +75,12 @@ func checkedColumnBlock(data []byte, seq uint16, block bool) (ColumnBlockMeta, b
 	}
 	return out, true
 }
+
+// ObjectNullCount reads the object-wide count from the same checked
+// column slot as Object. A zero view represents a cache miss.
+func (m CachedColumnMeta) ObjectNullCount() (uint32, bool) {
+	if m.blocks.count == 0 {
+		return 0, false
+	}
+	return GetObjectColumnMeta(m.seq, m.blocks.data[headerLen:]).NullCnt(), true
+}
