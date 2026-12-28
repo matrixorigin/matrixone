@@ -16,6 +16,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -264,6 +265,19 @@ func (task *mergeObjectsTask) GetMPool() *mpool.MPool {
 
 func (task *mergeObjectsTask) HostHintName() string { return "TN" }
 
+// checkMergeTarget is only valid before HandleMergeEntryInTxn takes ownership
+// of the transfer table. The merge snapshot may predate a committed DROP.
+func (task *mergeObjectsTask) checkMergeTarget() error {
+	if task.tableEntry.IsActive() {
+		return nil
+	}
+	if task.transferTable != nil {
+		task.transferTable.Release()
+		task.transferTable = nil
+	}
+	return mergesort.ErrMergeTargetDropped
+}
+
 func (task *mergeObjectsTask) LoadNextBatch(
 	ctx context.Context, objIdx uint32, reuseBatch *batch.Batch,
 ) (*batch.Batch, *nulls.Nulls, func(), error) {
@@ -272,6 +286,9 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	}
 	if task.nMergedBlk[objIdx] >= task.blkCnt[objIdx] {
 		return nil, nil, nil, mergesort.ErrNoMoreBlocks
+	}
+	if err := task.checkMergeTarget(); err != nil {
+		return nil, nil, nil, err
 	}
 	var err error
 	var data *containers.Batch
@@ -484,7 +501,9 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 				task.tnDataBats[i] = nil
 			}
 		}
-		if err != nil {
+		if errors.Is(err, mergesort.ErrMergeTargetDropped) {
+			logutil.Info("[MERGE-STOP]", zap.String("task", task.Name()), zap.Error(err))
+		} else if err != nil {
 			logutil.Error("[MERGE-ERR]",
 				zap.String("task", task.Name()),
 				zap.String("phase", phaseDesc),
@@ -525,6 +544,10 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 	}
 
 	phaseDesc = "2-HandleMergeEntryInTxn"
+	// A DROP may also commit while the final batch is being written.
+	if err = task.checkMergeTarget(); err != nil {
+		return err
+	}
 	if task.createdBObjs, err = HandleMergeEntryInTxn(
 		ctx,
 		task.txn,
