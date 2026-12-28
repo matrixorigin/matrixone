@@ -1043,6 +1043,35 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: JSON_NUMERIC_COMPARE,
+		class:      plan.Function_PRODUCE_NULL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonNumericCompareCheck,
+		Overloads: []overload{{
+			overloadId: 0,
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return jsonNumericCompare },
+		}},
+	},
+
+	{
+		functionId: JSON_NUMERIC_KEY,
+		class:      plan.Function_PRODUCE_NULL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonNumericKeyCheck,
+		Overloads: []overload{{
+			overloadId: 0,
+			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
+			newOp:      func() executeLogicOfOverload { return jsonNumericKey },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_json},
+			retType:    func([]types.Type) types.Type { return types.New(types.T_decimal128, 20, 0) },
+			newOp:      func() executeLogicOfOverload { return jsonIntegerKey },
+		}},
+	},
+
 	// internal normalization for prepared JSON ordering parameters
 	{
 		functionId: INTERNAL_JSON_ORDERING_PARAM,
