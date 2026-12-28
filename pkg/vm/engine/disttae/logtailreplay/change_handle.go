@@ -1058,7 +1058,7 @@ func prepareRangeNetEffectSpill(
 	config engine.ChangeRangeSpillConfig,
 	mp *mpool.MPool,
 	chunkRows, chunkBytes int,
-) (dataHandle, tombstoneHandle replayRowHandle, err error) {
+) (replayRowHandle, replayRowHandle, error) {
 	dataFile, dataRun, _, err := spillBaseHandleByPrimaryKey(
 		ctx, dataSource, primaryIdx, false, config, mp, chunkRows, chunkBytes,
 	)
@@ -1111,20 +1111,8 @@ func prepareRangeNetEffectSpill(
 	defer dataPacker.Close()
 	defer tombstonePacker.Close()
 	dataOutput, tombstoneOutput := &rangeNetEffectOutput{}, &rangeNetEffectOutput{}
-	defer func() {
-		if err != nil {
-			dataOutput.close(mp)
-			tombstoneOutput.close(mp)
-			if dataHandle != nil {
-				dataHandle.Close()
-				dataHandle = nil
-			}
-			if tombstoneHandle != nil {
-				tombstoneHandle.Close()
-				tombstoneHandle = nil
-			}
-		}
-	}()
+	defer dataOutput.close(mp)
+	defer tombstoneOutput.close(mp)
 	var first, last *rangeNetEffectRow
 	defer func() {
 		first.clean(mp)
@@ -1225,10 +1213,15 @@ func prepareRangeNetEffectSpill(
 		}
 		return newSpilledBatchHandle(merged, output.rows, chunkRows, chunkBytes, mp)
 	}
-	if dataHandle, err = makeHandle(dataOutput); err != nil {
+	dataHandle, err := makeHandle(dataOutput)
+	if err != nil {
 		return nil, nil, err
 	}
-	if tombstoneHandle, err = makeHandle(tombstoneOutput); err != nil {
+	// makeHandle moved the file out of dataOutput. Keep ownership here
+	// until both handles can be returned to the caller.
+	tombstoneHandle, err := makeHandle(tombstoneOutput)
+	if err != nil {
+		dataHandle.Close()
 		return nil, nil, err
 	}
 	return dataHandle, tombstoneHandle, nil

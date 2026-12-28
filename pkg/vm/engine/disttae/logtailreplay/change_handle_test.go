@@ -4092,3 +4092,46 @@ func TestRangeInterleavedEnumRowsStayInOneSpillBatch(t *testing.T) {
 		require.Equal(t, types.Enum(1+i%2), v)
 	}
 }
+
+func TestRangeNetEffectSpillReleasesPartialOutputs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failFile int
+	}{
+		{"data", 3}, {"tombstone", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			config, tracker := newTestChangeRangeSpillConfig(t)
+			// One run per source, followed by the data and tombstone outputs.
+			// Let both outputs flush, but fail the first read of the chosen one.
+			open := config.FileFactory
+			config.FileFactory = func(ctx context.Context, name string) (*os.File, error) {
+				if len(tracker.fileReservations) == tc.failFile {
+					return os.OpenFile(t.TempDir()+"/write-only", os.O_CREATE|os.O_WRONLY, 0600)
+				}
+				return open(ctx, name)
+			}
+			source := func(pk int64) *baseHandle {
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+				bat.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], pk, false, mp))
+				require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(pk, 0), false, mp))
+				bat.SetRowCount(1)
+				return &baseHandle{
+					changesHandle:  &ChangeHandler{coarseMaxRow: 1},
+					inMemoryHandle: &failingReplayOutput{bat: bat, err: moerr.GetOkExpectedEOF()},
+				}
+			}
+			data, tombstones, err := prepareRangeNetEffectSpill(
+				t.Context(), source(1), source(2), 0, false, false, config, mp, 1, 0)
+			require.ErrorContains(t, err, "write-only")
+			require.Nil(t, data)
+			require.Nil(t, tombstones)
+			require.Zero(t, mp.CurrNB())
+			tracker.requireReleased(t, true)
+		})
+	}
+}
