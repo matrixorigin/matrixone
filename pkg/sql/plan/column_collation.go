@@ -49,6 +49,19 @@ func createTextDefault(ctx CompilerContext, db string, stmt *tree.CreateTable) s
 	return ""
 }
 
+// ALTER uses the original table declaration, not the current database.
+// The legacy catalog also reports utf8mb4_bin for undeclared defaults.
+func applyAlterTextDefault(ctx context.Context, table *TableDef, typ *Type, attrs []tree.ColumnAttribute) {
+	if !supportsColumnCharset(typ) {
+		return
+	}
+	_, d := declaredColumnCollations(ctx, table)
+	if d.collation == "" && d.charset == "" && table.DefaultCharset == types.EnumCollationGeneralCI {
+		d.collation = "utf8mb4_general_ci"
+	}
+	applyTextDefault(typ, attrs, d.collation)
+}
+
 func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) {
 	if !supportsColumnCharset(typ) {
 		return

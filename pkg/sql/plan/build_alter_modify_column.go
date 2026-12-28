@@ -47,6 +47,7 @@ func updateNewColumnInTableDef(
 		return moerr.NewNotSupported(ctx, "only utf8mb4 and utf8mb4_bin are supported on CHAR, VARCHAR and TEXT columns")
 	}
 
+	applyAlterTextDefault(ctx, tableDef, &nTy, nColSpec.Attributes)
 	if err = checkTypeCapSize(ctx, &nTy, nColSpec.Name.ColName()); err != nil {
 		return err
 	}

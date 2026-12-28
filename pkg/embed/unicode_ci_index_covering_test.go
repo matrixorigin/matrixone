@@ -107,5 +107,10 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		exec("insert into u values(5,'café ')")
 		require.NoError(t, conn.QueryRowContext(ctx, "select id from u where v='CAFE'").Scan(&n))
 		require.Equal(t, 5, n)
+		exec("create table bin_t(v varchar(10) unique) collate utf8mb4_bin")
+		exec("insert into bin_t values('A '),('a')")
+		exec("alter table bin_t modify v varchar(20)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from bin_t where v='A'").Scan(&n))
+		require.Equal(t, 1, n)
 	})
 }
