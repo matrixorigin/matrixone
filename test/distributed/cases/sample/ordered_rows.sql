@@ -57,4 +57,6 @@ select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d or
 select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d order by cast(k as char),p limit 1;
 select p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded order by k limit 1;
 select p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded order by cast(k as char) limit 1;
+select p from (select k,p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded) forwarded_again order by k limit 1;
+select p from (select k,p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded) forwarded_again order by cast(k as char) limit 1;
 drop database ordered_rows_12643;

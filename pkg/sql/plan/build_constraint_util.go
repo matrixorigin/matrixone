@@ -1992,12 +1992,10 @@ func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID, sourceTag in
 		return false
 	}
 	node := builder.qry.Nodes[nodeID]
-	// Stop at the referenced selector boundary. The caller recursively proves
-	// the exact source slot, including DISTINCT and retained-key checks.
-	if sourceTag > 0 && node.NodeType == plan.Node_PROJECT && int(nodeID) < len(builder.ctxByNode) {
-		owner := builder.ctxByNode[nodeID]
-		if owner != nil && owner.sampleFunc.direction != tree.DefaultDirection &&
-			(sourceTag == owner.projectTag || sourceTag == owner.resultTag) && builder.tag2NodeID[sourceTag] == nodeID {
+	// Check one projection hop at a time. The caller proves the referenced
+	// slot recursively, including DISTINCT, grouping and retained keys.
+	if sourceTag > 0 && node.NodeType == plan.Node_PROJECT {
+		if sourceID, ok := builder.tag2NodeID[sourceTag]; ok && sourceID == nodeID {
 			return true
 		}
 	}

@@ -112,6 +112,7 @@ func TestOrderedRowsNestedKeys(t *testing.T) {
 		"select (select top_n(k,1 rows) from native_keys)",
 		"select top_n(k,1 rows) from native_keys union all select k from native_keys",
 		"select p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by id order by p limit 2) w) d order by k limit 1",
+		"select p from (select k,p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by id order by p limit 2) w) f) d order by k limit 1",
 		"select p from (select top_n(k,p,1 rows) from native_keys group by id order by p limit 2) d order by k",
 	} {
 		require.Len(t, GetResultColumnsFromPlan(mustPlan(t, mock, sql)), 1)
