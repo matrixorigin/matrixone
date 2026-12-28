@@ -210,6 +210,7 @@ func TestBlockedFilterShrinkEqualsDirectBuild(t *testing.T) {
 
 func TestBlockedFilterVectorForms(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	typ := types.T_int64.ToType()
 	f := newTestBlockedFilter(t, 1<<20)
 
@@ -236,6 +237,19 @@ func TestBlockedFilterVectorForms(t *testing.T) {
 	require.Equal(t, []uint8{0, 0, 0, 9}, result)
 
 	require.False(t, f.TestFixedVectorInto(present, make([]uint8, 2)), "a short result is refused")
+
+	// Even across the scratch boundary a constant has just one physical key.
+	for _, n := range []int{7, 8, 9, 15, 16, 17, 63, 64, 65} {
+		present.SetLength(n)
+		null.SetLength(n)
+		result = make([]uint8, n+1)
+		result[n] = 9
+		require.True(t, f.TestFixedVectorInto(present, result))
+		require.Equal(t, slices.Repeat([]uint8{1}, n), result[:n])
+		require.True(t, f.TestFixedVectorInto(null, result))
+		require.Equal(t, make([]uint8, n), result[:n])
+		require.Equal(t, uint8(9), result[n])
+	}
 
 	empty := vector.NewVec(typ, mp)
 	t.Cleanup(func() { empty.Free(mp) })
@@ -278,6 +292,28 @@ func TestBlockedFilterSizing(t *testing.T) {
 	require.False(t, ok)
 }
 
+// Check the multipliers loaded by ARM64 probes against the scalar build
+// hash even when the test runs without SIMD.
+func TestBlockedFilterProbeHashMatchesBuild(t *testing.T) {
+	m1, m2 := blockedFilterHashMul[0], blockedFilterHashMul[1]
+	for _, key := range []uint64{1, 1 << 32, 1 << 63, math.MaxUint64} {
+		require.Equal(t, blockedFilterHash(key), blockedFilterHashWith(key, m1, m2), "key %x", key)
+	}
+}
+
+func TestBlockedFilterScalarRequiresEveryWord(t *testing.T) {
+	const key = 73
+	var blocks [1][8]uint32
+	blockedFilterAddScalar(blocks[:], []int32{key}, nil)
+	h := uint32(blockedFilterHash(key))
+	require.Equal(t, uint8(1), blockedFilterTestBlockScalar(&blocks[0], h))
+	for j := range blocks[0] {
+		block := blocks[0]
+		block[j] = 0
+		require.Equal(t, uint8(0), blockedFilterTestBlockScalar(&block, h), "missing word %d", j)
+	}
+}
+
 // The add and probe kernels in use (SIMD where the build has it) agree with
 // the scalar loops for every key width, on random keys, sorted keys and runs
 // of repeated keys that cross the probe's chunks, including the absent keys
@@ -316,14 +352,14 @@ func TestBlockedFilterProbeMatchesScalar(t *testing.T) {
 	}
 }
 
-// The one-pass loop gives the scalar loop's answers for every batch length
-// around its hand-over from the first chunk, and for the limits of each width.
+// Compare with the scalar loop around the run expansion and chunk
+// boundaries, including a large filter and the limits of each key width.
 func TestBlockedFilterTestKeysMatchesScalar(t *testing.T) {
-	lengths := []int{0, 1, 2, 7, 8, 9, 15, 16, 17, 33, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193}
+	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 20, 31, 32, 33, 63, 64, 65, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193}
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	require.Len(t, newTestBlockedFilter(t, 1).blocks, 1)
-	for _, size := range []int64{1, 20_000} {
+	for _, size := range []int64{1, 20_000, 2_000_000} {
 		f := newTestBlockedFilter(t, size)
 		blockedFilterAddScalar(f.blocks, []int64{math.MinInt64, math.MaxInt64, math.MinInt32, math.MaxInt32,
 			math.MinInt16, math.MaxInt16, math.MinInt8, math.MaxInt8, -1, 0}, nil)
@@ -332,6 +368,81 @@ func TestBlockedFilterTestKeysMatchesScalar(t *testing.T) {
 			checkTestKeysMatchesScalar[int32](t, mp, f, types.T_int32, n, math.MinInt32, math.MaxInt32)
 			checkTestKeysMatchesScalar[int16](t, mp, f, types.T_int16, n, math.MinInt16, math.MaxInt16)
 			checkTestKeysMatchesScalar[int8](t, mp, f, types.T_int8, n, math.MinInt8, math.MaxInt8)
+		}
+	}
+}
+
+// Cover mixtures within and across the chunk that selects direct probes.
+func TestBlockedFilterProbeChangingRuns(t *testing.T) {
+	f := newTestBlockedFilter(t, 2_000_000)
+	keys := make([]int64, 4*blockedFilterProbeChunk+3)
+	for i := range keys {
+		keys[i] = int64(i)
+		if i%5 == 0 {
+			blockedFilterAddScalar(f.blocks, keys[i:i+1], nil)
+		}
+	}
+	clear(keys[:64])
+	checkProbeMatchesScalar(t, f.blocks, keys)
+	slices.Reverse(keys)
+	checkProbeMatchesScalar(t, f.blocks, keys)
+
+	for _, prefix := range []int{64, blockedFilterProbeChunk} {
+		for _, width := range []int{8, 32} {
+			for i := range keys {
+				k := i
+				if i >= prefix {
+					k = prefix + (i-prefix)/width
+				}
+				keys[i] = int64(k)
+			}
+			checkProbeMatchesScalar(t, f.blocks, keys)
+		}
+	}
+
+	// Cross run 255 inside a SIMD group and keep enough repeats for
+	// the final, short chunk to use the same scratch as the first.
+	for i := range keys {
+		keys[i] = int64((i + 1) / 3)
+	}
+	for _, tail := range []int{1, 7, 8, 9, 15, 16, 17, 20, 63, 64, 65} {
+		checkProbeMatchesScalar(t, f.blocks, keys[:blockedFilterProbeChunk+tail])
+	}
+
+	// A small set of non-adjacent keys can stay hot in a large filter.
+	for i := range keys {
+		keys[i] = int64(i % 128)
+	}
+	checkProbeMatchesScalar(t, f.blocks, keys)
+}
+
+// Force the run path even on distinct keys. A single repeat shifts each
+// 256-run boundary into a lookup table. With no repeats, the last lookup
+// ends exactly at the end of the result scratch.
+func TestBlockedFilterRunExpansion(t *testing.T) {
+	f := newTestBlockedFilter(t, 2000)
+	keys := make([]int64, blockedFilterProbeChunk)
+	for i := range keys {
+		keys[i] = int64(i - 500)
+		if i%3 == 0 {
+			blockedFilterAddScalar(f.blocks, keys[i:i+1], nil)
+		}
+	}
+	for _, repeats := range []int{0, 1, 7, 15, len(keys) - 1} {
+		for i := 1; i <= repeats; i++ {
+			keys[i] = keys[0]
+		}
+		want := make([]uint8, len(keys))
+		blockedFilterTestKeysScalar(f.blocks, keys, want)
+		for _, size := range []int{blockedFilterShortProbe, blockedFilterProbeChunk} {
+			for tail := range 16 {
+				n := size - tail
+				got := make([]uint8, n+1)
+				got[n] = 9
+				blockedFilterTest(f.blocks, keys[:n], got[:n])
+				require.Equal(t, want[:n], got[:n])
+				require.Equal(t, uint8(9), got[n])
+			}
 		}
 	}
 }
@@ -346,7 +457,7 @@ func checkTestKeysMatchesScalar[T blockedFilterInt](t *testing.T, mp *mpool.MPoo
 			mixed[i] = all[i]
 		}
 	}
-	for _, keys := range [][]T{mixed, all} {
+	for _, keys := range [][]T{mixed, all, make([]T, n)} {
 		want, got := make([]uint8, n), make([]uint8, n)
 		unset := func() []uint8 { // every answer must be written
 			for i := range got {
@@ -380,7 +491,7 @@ func convertKeys[T blockedFilterInt](keys []int64) []T {
 func checkProbeMatchesScalar[T blockedFilterInt](t *testing.T, blocks [][8]uint32, keys []T) {
 	t.Helper()
 	want, got := make([]uint8, len(keys)), make([]uint8, len(keys))
-	blockedFilterTestReference(blocks, keys, want)
+	blockedFilterTestKeysScalar(blocks, keys, want)
 	blockedFilterTest(blocks, keys, got)
 	require.Equal(t, want, got)
 	hits := 0
@@ -393,13 +504,54 @@ func checkProbeMatchesScalar[T blockedFilterInt](t *testing.T, blocks [][8]uint3
 	}
 }
 
-// blockedFilterTestReference tests one key at a time.
-func blockedFilterTestReference[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	hashes := make([]uint64, len(keys))
-	for i, k := range keys {
-		hashes[i] = blockedFilterHash(uint64(int64(k)))
+// A filtered batch can contain a single run of equal keys without being
+// a constant vector. Cover the direct probe and both scratch sizes.
+func BenchmarkBlockedFilterShortRun(b *testing.B) {
+	var blocks [1][8]uint32
+	const short = blockedFilterShortProbe
+	var keys [short + 1]int64
+	for i := range keys {
+		keys[i] = -73
 	}
-	blockedFilterTestHashesScalar(blocks, hashes, result)
+	blockedFilterAdd(blocks[:], keys[:1], nil)
+	for _, n := range []int{1, 4, 7, 8, 9, 15, 16, 17, 20, short - 1, short, short + 1} {
+		b.Run(fmt.Sprintf("rows=%d", n), func(b *testing.B) {
+			var result [len(keys)]uint8
+			for b.Loop() {
+				blockedFilterTest(blocks[:], keys[:n], result[:n])
+			}
+		})
+	}
+}
+
+// A random mix of hits and misses exposes branches on the probe result.
+// Run with SIMD disabled to measure the portable kernel.
+func BenchmarkBlockedFilterHalfHits(b *testing.B) {
+	const size, batch = 2_000_000, 8192
+	f, ok := NewBlockedFilter(size)
+	if !ok {
+		b.Fatal("alloc")
+	}
+	defer f.Free()
+	var keys [batch]int32
+	for start := 0; start < size; start += batch {
+		for i := range keys {
+			keys[i] = int32(start + i)
+		}
+		blockedFilterAdd(f.blocks, keys[:min(batch, size-start)], nil)
+	}
+
+	rng := rand.New(rand.NewPCG(1, 1))
+	probe := make([]int32, 128*batch)
+	for i := range probe {
+		probe[i] = rng.Int32N(2 * size)
+	}
+	var result [batch]uint8
+	start := 0
+	for b.Loop() {
+		blockedFilterTest(f.blocks, probe[start:start+batch], result[:])
+		start = (start + batch) % len(probe)
+	}
 }
 
 // BenchmarkBlockedFilterTest probes filters of the sizes TPC-H Q21 builds

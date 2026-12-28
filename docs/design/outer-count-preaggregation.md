@@ -16,9 +16,10 @@ Retain input filters. Right-only ON predicates may move below aggregation only
 when total and deterministic. A local proof may admit canonical two-argument
 LIKE/NOT LIKE over a direct bounded CHAR/VARCHAR column and literal pattern in
 legacy/general-ci text domains; dynamic/ESCAPE/Unicode-ci/fallible shapes reject.
-Reject COUNT(*), DISTINCT/configured/mixed aggregates, unproven uniqueness,
-cross-side residuals, shared nodes, barriers, grouping sets and aggregate-local
-HAVING/LIMIT/OFFSET. Keep ancestor filters/order/limits above the replacement.
+Reject `COUNT(*)` above the join, DISTINCT/configured/mixed aggregates,
+unproven uniqueness, cross-side residuals, shared nodes, barriers, grouping
+sets and aggregate-local HAVING/LIMIT/OFFSET. Keep ancestor filters/order/limits
+above the replacement.
 
 Use finite positive estimates N (facts), G (filtered key NDV), L (preserved rows).
 Require N>=4*UnitLimit, N>=4*G and G<=L. Construct and bind the full proposal
@@ -26,6 +27,29 @@ before publication, assign fresh tags, remap names/references, clear stale
 physical orientation and recalculate statistics before distribution planning.
 Honor the existing aggregate-pushdown disable hint. Existing executors own
 admission/spill/cancellation/cleanup. No new API, runtime state or wire format.
+
+## Counting rows below the join
+
+For a key with no matches, `COUNT(*)` above a LEFT JOIN counts the single
+NULL-extended row. `COUNT(right_column)` returns zero. Below the join, the
+partial aggregate sees only filtered facts. If the scan declares the counted
+column `NOT NULL`, every surviving row contributes one, including duplicates.
+The LEFT JOIN and `COALESCE` still restore zero for a missing group.
+
+Once [`pushOuterCount`](../../pkg/sql/plan/outer_count_pushdown.go) selects
+this pushdown for a read query, it can use `starcount(1)` for the partial
+count. It keeps the column count if the source column is nullable or if
+[`bindJoinStarcount`](../../pkg/sql/plan/left_join_count.go) cannot bind a
+row count with the same result type and nullability.
+
+Write plans keep the column count. A multi-table DELETE can plan its source
+as a SELECT and revisit the original sort-key position during shuffle
+planning after column pruning.
+
+In TPC-H Q13, only the count needs `o_orderkey`, so the orders scan can drop
+it. The [Q13 plan test](../../pkg/sql/plan/outer_count_pushdown_test.go)
+checks that the scan still reads `o_comment` for the filter and sends only
+`o_custkey` to the shuffle.
 
 ## Validation
 

@@ -2290,9 +2290,13 @@ func TestBindFuncExprImplByPlanExpr_NonConstantTemporalComparisonUsesCommonKeyTy
 	require.NotNil(t, cast)
 	require.Equal(t, "cast", cast.Func.ObjName)
 	require.Equal(t, int32(types.T_timestamp), comparison.GetF().Args[0].Typ.Id)
-	require.Equal(t, int32(3), comparison.GetF().Args[0].Typ.Scale)
-	require.NotNil(t, comparison.GetF().Args[1].GetCol())
-	require.Equal(t, int32(types.T_timestamp), comparison.GetF().Args[1].Typ.Id)
+	require.Equal(t, int32(6), comparison.GetF().Args[0].Typ.Scale)
+	require.Same(t, timestampColumn, comparison.GetF().Args[1])
+	require.Equal(t, int32(3), comparison.GetF().Args[1].Typ.Scale)
+
+	reverse := mustBindFunction(t, context.Background(), "=", []*plan.Expr{timestampColumn, datetimeColumn})
+	require.Same(t, timestampColumn, reverse.GetF().Args[0])
+	require.Equal(t, int32(6), reverse.GetF().Args[1].Typ.Scale)
 }
 
 func TestBuildPlan_DatetimeTimestampComparisonIsZonemappable(t *testing.T) {

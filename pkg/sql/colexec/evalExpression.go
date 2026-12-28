@@ -760,7 +760,7 @@ func newExpressionExecutorWithAllocation(
 			childScope.joinOwner = nil
 			childScope.temporalMode = temporalDeferredJoin
 		}
-		conditional := executor.fid == function.IFF || executor.fid == function.CASE || executor.fid == function.COALESCE
+		conditional := executor.fid == function.JSON_SEARCH || executor.fid == function.IFF || executor.fid == function.CASE || executor.fid == function.COALESCE
 		if !deferDiagnostic && (conditional || executor.fid == function.ELT && int32(executor.overloadID) == 1) {
 			childScope.conditionalJoin = true
 		}
@@ -1873,6 +1873,131 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 	return nil
 }
 
+// jsonSearchArgumentNeedsPrefixCheck identifies arguments whose evaluation
+// can fail or emit diagnostics. Reading a column or a literal is safe.
+func jsonSearchArgumentNeedsPrefixCheck(executor ExpressionExecutor) bool {
+	switch source := executor.(type) {
+	case *ColumnExpressionExecutor, *FixedVectorExpressionExecutor:
+		return false
+	case *memoExpressionExecutor:
+		return jsonSearchArgumentNeedsPrefixCheck(source.state.executor)
+	case *memoRootExpressionExecutor:
+		return jsonSearchArgumentNeedsPrefixCheck(source.executor)
+	default:
+		return true
+	}
+}
+
+func (expr *FunctionExpressionExecutor) evalJSONSearchArguments(
+	proc *process.Process, batches []*batch.Batch, selected *bitmap.Bitmap, rowCount int,
+) (*bitmap.Bitmap, error) {
+	document, err := expr.parameterExecutor[0].Eval(proc, batches, selected)
+	if err != nil {
+		return nil, err
+	}
+	expr.parameterResults[0] = document
+	outerSelection := selected
+	if document.IsConstNull() || !document.GetNulls().IsEmpty() {
+		rows := &expr.branchRows
+		if err := expr.initSelected(rows, selected, rowCount); err != nil {
+			return nil, err
+		}
+		if document.IsConstNull() {
+			rows.Clear()
+		} else {
+			for row := 0; row < rowCount; row++ {
+				if err := function.CheckJSONExtractRow(proc.Ctx, row); err != nil {
+					return nil, err
+				}
+				if document.IsNull(uint64(row)) {
+					rows.Remove(uint64(row))
+				}
+			}
+		}
+		selected = rows
+	}
+	if rowCount == 0 {
+		return selected, nil
+	}
+	// The escape remains row-independent and its diagnostics belong to the
+	// enclosing expression, including calls with a NULL document.
+	evalEscape := func() error {
+		if len(expr.parameterExecutor) <= 3 {
+			return nil
+		}
+		value, err := expr.parameterExecutor[3].Eval(proc, batches, outerSelection)
+		expr.parameterResults[3] = value
+		return err
+	}
+	if noRowsSelected(selected, rowCount) {
+		return selected, evalEscape()
+	}
+
+	// Use MySQL's document, mode, paths, then pattern evaluation order.
+	// Values that are read without executing an expression need no prefix
+	// check: the kernel validates their contents in the same order.
+	lastComputed := -1
+	if jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[2]) {
+		lastComputed = len(expr.parameterExecutor)
+	} else {
+		for i := 4; i < len(expr.parameterExecutor); i++ {
+			if jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[i]) {
+				lastComputed = i
+			}
+		}
+		if lastComputed < 0 && jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[1]) {
+			lastComputed = 1
+		}
+	}
+	if lastComputed >= 0 {
+		isBin := isBinaryLiteralResult(expr.parameterExecutor[0], document)
+		if err := function.ValidateJSONSearchDocuments(proc, document, isBin, rowCount, selected); err != nil {
+			return nil, err
+		}
+	}
+	if lastComputed > 1 && selected != &expr.branchRows {
+		if err := expr.initSelected(&expr.branchRows, selected, rowCount); err != nil {
+			return nil, err
+		}
+		selected = &expr.branchRows
+	}
+
+	eval := func(i int) error {
+		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, selected)
+		if err != nil {
+			return err
+		}
+		if i == 1 {
+			if err := evalEscape(); err != nil {
+				return err
+			}
+		}
+		if i != 2 && i < lastComputed {
+			value := expr.parameterResults[i]
+			isBin := isBinaryLiteralResult(expr.parameterExecutor[i], value)
+			return function.AdvanceJSONSearchRows(proc, value, isBin, rowCount, selected, i, expr.m)
+		}
+		return nil
+	}
+	if err := eval(1); err != nil {
+		return nil, err
+	}
+	for i := 4; i < len(expr.parameterExecutor); i++ {
+		if noRowsSelected(selected, rowCount) {
+			return selected, nil
+		}
+		if err := eval(i); err != nil {
+			return nil, err
+		}
+	}
+	if !noRowsSelected(selected, rowCount) {
+		if err := eval(2); err != nil {
+			return nil, err
+		}
+	}
+	return selected, nil
+}
+
 // selectedRowCount returns how many of the first rowCount rows sel selects;
 // a nil sel selects every row.
 func selectedRowCount(sel *bitmap.Bitmap, rowCount int) int {
@@ -2156,7 +2281,7 @@ func (expr *FunctionExpressionExecutor) removeNullRows(selectList *bitmap.Bitmap
 // Eval's dispatch below.
 func (expr *FunctionExpressionExecutor) evaluatesArgumentsOnSubsets() bool {
 	switch expr.fid {
-	case function.IFF, function.CASE, function.COALESCE:
+	case function.IFF, function.CASE, function.COALESCE, function.JSON_SEARCH:
 		return true
 	case function.ELT:
 		return int32(expr.overloadID) == 1
@@ -2175,6 +2300,11 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	rowCount := expressionRowCount(batches)
 	if expr.textRows != nil && !expr.folded.canFold {
 		expr.textRows.rows = textRows{}
+	}
+	if expr.fid == function.JSON_SEARCH {
+		if err := proc.Ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	selectedCount := -1
 	if expr.fid == function.JSON_EXTRACT && selectList != nil && !expr.folded.canFold {
@@ -2222,6 +2352,17 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		err = expr.EvalCoalesce(proc, batches, selectList)
 		if err != nil {
 			return nil, err
+		}
+	} else if expr.fid == function.JSON_SEARCH {
+		selectList, err = expr.evalJSONSearchArguments(proc, batches, selectList, rowCount)
+		if err != nil {
+			return nil, err
+		}
+		if rowCount == 0 || noRowsSelected(selectList, rowCount) {
+			if err := proc.Ctx.Err(); err != nil {
+				return nil, err
+			}
+			return expr.makeNullResult(rowCount)
 		}
 	} else if expr.canSkipAndRHS() {
 		if err = expr.evalAbsorbingAnd(proc, batches, selectList); err != nil {
@@ -4118,12 +4259,8 @@ func temporalZoneMapComparison(
 		return false, false
 	}
 
-	timestampScale := lhs.GetScale()
-	if rhs.GetType() == types.T_timestamp {
-		timestampScale = rhs.GetScale()
-	}
-	lhsTimestamp, lhsOK := temporalZoneMapAsTimestampRange(lhs, zone, timestampScale)
-	rhsTimestamp, rhsOK := temporalZoneMapAsTimestampRange(rhs, zone, timestampScale)
+	lhsTimestamp, lhsOK := temporalZoneMapAsTimestampRange(lhs, zone)
+	rhsTimestamp, rhsOK := temporalZoneMapAsTimestampRange(rhs, zone)
 	if !lhsOK || !rhsOK {
 		return false, false
 	}
@@ -4179,21 +4316,6 @@ func foldTemporalBetweenZoneMap(
 	valueZM := zms[args[0].AuxId]
 	lowerZM := zms[args[1].AuxId]
 	upperZM := zms[args[2].AuxId]
-	if valueZM.GetType() == types.T_datetime &&
-		lowerZM.GetType() == types.T_timestamp &&
-		upperZM.GetType() == types.T_timestamp {
-		timestampScale := lowerZM.GetScale()
-		valueRange, valueOK := temporalZoneMapAsTimestampRange(valueZM, zone, timestampScale)
-		lowerRange, lowerOK := temporalZoneMapAsTimestampRange(lowerZM, zone, timestampScale)
-		upperRange, upperOK := temporalZoneMapAsTimestampRange(upperZM, zone, timestampScale)
-		if !valueOK || !lowerOK || !upperOK {
-			zms[auxID].Reset()
-		} else {
-			result := valueRange.max >= lowerRange.min && valueRange.min <= upperRange.max
-			zms[auxID] = index.SetBool(zms[auxID], result)
-		}
-		return true
-	}
 
 	lowerResult, lowerOK := temporalZoneMapComparison(
 		valueZM, lowerZM, zone, ">=",
@@ -4224,14 +4346,13 @@ type temporalTimestampRange struct {
 func temporalZoneMapAsTimestampRange(
 	zm objectio.ZoneMap,
 	zone *time.Location,
-	timestampScale int32,
 ) (temporalTimestampRange, bool) {
 	if zm.GetType() == types.T_timestamp {
 		minValue, minOK := zm.GetMin().(types.Timestamp)
 		maxValue, maxOK := zm.GetMax().(types.Timestamp)
 		return temporalTimestampRange{min: minValue, max: maxValue}, minOK && maxOK
 	}
-	if zm.GetType() != types.T_datetime {
+	if zm.GetType() != types.T_datetime || zone == nil {
 		return temporalTimestampRange{}, false
 	}
 
@@ -4243,16 +4364,19 @@ func temporalZoneMapAsTimestampRange(
 
 	var minTimestamp, maxTimestamp types.Timestamp
 	if isSingleValueZoneMap(zm) {
-		minTimestamp = minValue.ToTimestamp(zone).TruncateToScale(timestampScale)
+		minTimestamp = minValue.ToTimestamp(zone)
 		maxTimestamp = minTimestamp
 	} else {
+		// The calendar conversion cannot bound a range containing physical
+		// DATETIME tails or the zero sentinel.
+		if minValue < 0 || maxValue > types.DatetimeFromClock(9999, 12, 31, 23, 59, 59, 999999) {
+			return temporalTimestampRange{}, false
+		}
 		var ok bool
 		minTimestamp, maxTimestamp, ok = types.DatetimeRangeToTimestampRange(minValue, maxValue, zone)
 		if !ok {
 			return temporalTimestampRange{}, false
 		}
-		minTimestamp = minTimestamp.TruncateToScale(timestampScale)
-		maxTimestamp = maxTimestamp.TruncateToScale(timestampScale)
 	}
 	return temporalTimestampRange{min: minTimestamp, max: maxTimestamp}, true
 }

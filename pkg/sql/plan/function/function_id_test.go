@@ -960,7 +960,8 @@ var predefinedFunids = map[int]int{
 	MO_ENUM_IGNORE_FILL:      664,
 	STATEMENT_DIGEST_TEXT:    665,
 	STATEMENT_DIGEST:         666,
-	FUNCTION_END_NUMBER:      667,
+	JSON_SEARCH:              669,
+	FUNCTION_END_NUMBER:      670,
 }
 
 func Test_funids(t *testing.T) {
