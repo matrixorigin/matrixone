@@ -53,6 +53,7 @@ type moveKey struct{}
 type loadMove struct {
 	hash                 LabelHash
 	sequence             uint64
+	sample               uint64
 	active               bool
 	cooldown             time.Time
 	pool, source, target string
@@ -92,6 +93,7 @@ type loadSession struct {
 	label              labelInfo
 	username, source   string
 	sequence, requests uint64
+	sample             uint64
 }
 
 // Use the same registration boundary as the ordinary per-label pass.
@@ -106,7 +108,10 @@ func (m *connManager) loadSessions(cutoff uint64) []loadSession {
 				if reg.sequence == 0 || reg.sequence > cutoff || reg.origin != routeOriginBuiltin || t.connCacheEnabled || t.rebalancePolicy != RebalancePolicyActive {
 					continue
 				}
-				sessions = append(sessions, loadSession{t, h, ci.label, reg.username, source, reg.sequence, t.completed.Swap(0)})
+				// Invalidate queued count moves before clearing evidence of
+				// activity. A new pass can reserve the same gap on other tunnels.
+				sample := t.loadSample.Add(1)
+				sessions = append(sessions, loadSession{t, h, ci.label, reg.username, source, reg.sequence, t.completed.Swap(0), sample})
 			}
 		}
 	}
@@ -364,7 +369,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 }
 
 func (r *rebalancer) scheduleMove(s loadSession, id, target string, now time.Time, active bool) bool {
-	plan := &loadMove{hash: s.hash, sequence: s.sequence, active: active, pool: id, source: s.source, target: target, until: now.Add(r.interval), cooldown: now.Add(2 * r.interval)}
+	plan := &loadMove{hash: s.hash, sequence: s.sequence, sample: s.sample, active: active, pool: id, source: s.source, target: target, until: now.Add(r.interval), cooldown: now.Add(2 * r.interval)}
 	return r.tunnelDeliver.deliver(transferRequest{tunnel: s.t, source: s.source, sequence: s.sequence, typ: transferByRebalance, move: plan})
 }
 
@@ -424,7 +429,13 @@ func (t *tunnel) claimActiveMove() *loadMove {
 	return move
 }
 
+func (t *tunnel) freshCountMove(plan *loadMove) bool {
+	// Read in this order so observing a reset also observes the new sample.
+	return t.completed.Load() == 0 && t.loadSample.Load() == plan.sample
+}
+
 // Called under the transfer reservation, which keeps the source stable.
 func (t *tunnel) validMove(plan *loadMove) bool {
-	return !time.Now().After(plan.until) && t.rebalancer.connManager.hasRegistration(plan.hash, plan.source, t, plan.sequence)
+	return (plan.active || t.freshCountMove(plan)) && !time.Now().After(plan.until) &&
+		t.rebalancer.connManager.hasRegistration(plan.hash, plan.source, t, plan.sequence)
 }

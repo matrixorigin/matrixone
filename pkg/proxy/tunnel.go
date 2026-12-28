@@ -139,6 +139,7 @@ type tunnel struct {
 	// next safe response boundary. Passive rebalance reserves this for drains.
 	transferIntent atomic.Uint32
 	completed      atomic.Uint64
+	loadSample     atomic.Uint64
 	activeMove     atomic.Pointer[loadMove]
 	nextMove       time.Time // protected by mu
 	// A zero deadline waits for client activity. A nonzero deadline rate
@@ -837,7 +838,7 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
 
 // transfer transfers the serverConn of tunnel to a new one.
 func (t *tunnel) transfer(ctx context.Context, typ transferType) error {
-	if move := plannedMove(ctx); move != nil && (time.Now().After(move.until) || t.completed.Load() != 0) {
+	if move := plannedMove(ctx); move != nil && (time.Now().After(move.until) || !t.freshCountMove(move)) {
 		t.finishTransferAttempt(noTransferIntent, false)
 		return nil
 	}

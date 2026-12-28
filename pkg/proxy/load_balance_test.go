@@ -156,6 +156,42 @@ func TestLoadAwareLowRateRecovery(t *testing.T) {
 	}
 }
 
+func TestLoadAwareCountMoveAcrossSamples(t *testing.T) {
+	m := newConnManager()
+	q := make(chan transferRequest, 6)
+	r := &rebalancer{connManager: m, interval: 10 * time.Second, tolerance: .3}
+	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+	withLoadBalancing(nil)(r)
+	ids := []string{"a", "b"}
+	for i := range 6 {
+		addLoadAwareTestSession(t, r, "a", LabelHash(fmt.Sprint(i)), 1)
+	}
+	sample := func() {
+		p := newPoolLoad(ids)
+		for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+			p.add(s, 10)
+		}
+		r.balancePool(poolKey(ids), p, poolHistory{}, 10)
+	}
+	sample()
+	require.Len(t, q, 3)
+	var pending []transferRequest
+	for range 3 {
+		req := <-q
+		req.tunnel.completed.Add(1)
+		pending = append(pending, req)
+	}
+	sample()
+	require.Len(t, q, 3)
+	for _, req := range pending {
+		require.False(t, req.tunnel.validMove(req.move))
+		ctx := context.WithValue(t.Context(), moveKey{}, req.move)
+		require.NoError(t, req.tunnel.transfer(ctx, req.typ))
+		require.False(t, req.tunnel.mu.inTransfer)
+		require.False(t, req.tunnel.hasTransferIntent())
+	}
+}
+
 func TestLoadAwareHotSessions(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
