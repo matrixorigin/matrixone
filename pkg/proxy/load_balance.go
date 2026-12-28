@@ -207,7 +207,7 @@ func loadSources(p *poolLoad, counts map[string]int, minRequests uint64, now tim
 	groupsBySource := make(map[string]map[LabelHash]struct{})
 	var sources []string
 	for _, s := range p.sessions {
-		if counts[s.source]-floor < 2 || (active && s.requests < minRequests) || (!active && s.requests != 0) ||
+		if counts[s.source]-floor < 2 || (s.requests >= minRequests) != active ||
 			!s.t.loadMoveEligible(now, active) {
 			continue
 		}
@@ -244,7 +244,7 @@ func rankLoadDestinations(counts map[string]int) []string {
 	return destinations
 }
 
-// Idle moves take the first feasible target. Active moves record every
+// Count moves take the first feasible target. Active moves record every
 // feasible target and select the highest ranked one also seen last tick.
 func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, counts map[string]int, source string, groups map[LabelHash]struct{}, active bool, destinations []string, previous moveTargets) (string, moveTargets) {
 	var observed moveTargets
@@ -329,8 +329,9 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	if next := r.balanceActivePool(id, p, limits, prev, minRequests, now); len(next.destinations) != 0 || !next.cooldown.IsZero() {
 		return next
 	}
-	// Idle moves must strictly improve pool counts without increasing
-	// per-label skew. Account for each reservation before picking the next.
+	// Below-threshold sessions can correct count skew between requests.
+	// The sample describes the previous interval. Transfer still requires
+	// a quiescent session and no new completions since sampling.
 	const maxMoves = 8
 	sources, groups := loadSources(p, p.total, minRequests, now, false)
 	if len(sources) == 0 {
@@ -348,7 +349,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 				break
 			}
 			g := p.groups[s.hash]
-			if s.source != hot || s.requests != 0 || g[hot] <= g[cold] {
+			if s.source != hot || s.requests >= minRequests || g[hot] <= g[cold] {
 				continue
 			}
 			if r.scheduleMove(s, id, cold, now, false) {
@@ -402,7 +403,7 @@ func (t *tunnel) loadMoveReadyLocked(now time.Time, active bool) bool {
 		return false
 	}
 	// Active hints can wait for an in-flight response to reach a safe
-	// synchronous transfer boundary. Idle moves require a quiescent session.
+	// synchronous transfer boundary. Count moves require a quiescent session.
 	return active || !t.requestBoundary.inFlight &&
 		!scp.mu.lastCmdTime.Before(csp.mu.lastCmdTime) && t.completed.Load() == 0
 }

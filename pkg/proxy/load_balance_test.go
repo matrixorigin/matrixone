@@ -106,6 +106,56 @@ func TestLoadAwareRegistration(t *testing.T) {
 	require.Nil(t, tu.activeMove.Load())
 }
 
+func TestLoadAwareLowRateRecovery(t *testing.T) {
+	const threshold = 10
+	for _, source := range []string{"a", "b"} {
+		for _, requests := range []uint64{0, 1, 2, 3, threshold - 1, threshold} {
+			t.Run(fmt.Sprintf("source=%s/requests=%d", source, requests), func(t *testing.T) {
+				m := newConnManager()
+				q := make(chan transferRequest, 32)
+				r := &rebalancer{connManager: m, interval: 10 * time.Second, tolerance: .3}
+				r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+				withLoadBalancing(nil)(r)
+				ids := []string{"a", "b"}
+				id := poolKey(ids)
+				// All labels are within their individual limits after the other
+				// CN returns. Only the aggregate connection count is skewed.
+				for i := range 32 {
+					addLoadAwareTestSession(t, r, source, LabelHash(fmt.Sprint(i)), requests)
+				}
+				p := newPoolLoad(ids)
+				for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+					p.add(s, threshold)
+				}
+				history := r.balancePool(id, p, poolHistory{}, threshold)
+				if requests == threshold {
+					require.Equal(t, 32, p.active[source])
+					require.NotEmpty(t, history, "active moves require confirmation")
+					require.Empty(t, q)
+					return
+				}
+				require.Zero(t, p.active[source])
+				require.Empty(t, history)
+				require.Len(t, q, 8)
+				for len(q) > 0 {
+					req := <-q
+					require.False(t, req.move.active)
+					require.Equal(t, source, req.move.source)
+					require.Contains(t, ids, req.move.target)
+					require.NotEqual(t, source, req.move.target)
+					require.True(t, req.tunnel.validMove(req.move))
+					// A new completion after sampling cancels the queued move.
+					req.tunnel.completed.Add(1)
+					ctx := context.WithValue(t.Context(), moveKey{}, req.move)
+					require.NoError(t, req.tunnel.transfer(ctx, req.typ))
+					require.False(t, req.tunnel.mu.inTransfer)
+					require.False(t, req.tunnel.hasTransferIntent())
+				}
+			})
+		}
+	}
+}
+
 func TestLoadAwareHotSessions(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -224,9 +274,12 @@ func TestLoadAwareTiedSources(t *testing.T) {
 			})
 		})
 		t.Run("idle eligible "+eligible, func(t *testing.T) {
-			// Both sources have two connections, but blocked's occasional
-			// requests qualify for neither active nor idle migration.
-			testLoadAwareSources(t, false, eligible, "", nil, []loadAwareTestGroup{
+			// Both sources have two connections, but only one is out of cooldown.
+			testLoadAwareSources(t, false, eligible, "", func(tu *tunnel, g loadAwareTestGroup) {
+				if g.node == blocked {
+					tu.nextMove = time.Now().Add(time.Minute)
+				}
+			}, []loadAwareTestGroup{
 				{blocked, "g", 2, 1}, {eligible, "g", 2, 0},
 			})
 		})
@@ -248,8 +301,10 @@ func TestLoadAwareTiedSources(t *testing.T) {
 			{"c", "g1", 2, 0}, {"c", "g2", 2, 0},
 		})
 	})
-	t.Run("no idle source", func(t *testing.T) {
-		testLoadAwareSources(t, false, "", "", nil, []loadAwareTestGroup{
+	t.Run("all low-rate sessions in transactions", func(t *testing.T) {
+		testLoadAwareSources(t, false, "", "", func(tu *tunnel, _ loadAwareTestGroup) {
+			tu.mu.scp.mu.inTxn = true
+		}, []loadAwareTestGroup{
 			{"a", "g", 2, 1}, {"b", "g", 2, 1},
 		})
 	})
@@ -273,16 +328,21 @@ func TestLoadAwareRankedSources(t *testing.T) {
 		},
 		{
 			name: "idle",
-			// Total counts are 3/2/0, but a has no idle sessions.
+			// Total counts are 3/2/0, but a is still in cooldown.
 			groups: []loadAwareTestGroup{{"a", "g", 3, 1}, {"b", "g", 2, 0}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			configure := func(tu *tunnel, g loadAwareTestGroup) {
+				if !tc.active && g.node == "a" {
+					tu.nextMove = time.Now().Add(time.Minute)
+				}
+			}
 			t.Run("fallback to feasible source", func(t *testing.T) {
-				testLoadAwareSources(t, tc.active, "b", "", nil, tc.groups)
+				testLoadAwareSources(t, tc.active, "b", "", configure, tc.groups)
 			})
 			t.Run("destination unavailable", func(t *testing.T) {
-				testLoadAwareSources(t, tc.active, "", "c", nil, tc.groups)
+				testLoadAwareSources(t, tc.active, "", "c", configure, tc.groups)
 			})
 		})
 	}
@@ -296,6 +356,26 @@ func TestLoadAwareRankedSources(t *testing.T) {
 			{"a", "g", 2, 0}, {"b", "g", 3, 0},
 		})
 	})
+}
+
+// Keep totals at 3/2/0. In the count case only one session on a is
+// outside cooldown, so its state determines whether a can be used.
+func testLoadAwareSourceState(t *testing.T, active bool, source, unavailable string, setState func(*tunnel)) {
+	t.Helper()
+	groups := []loadAwareTestGroup{{"a", "g", 2, 0}, {"a", "g", 1, 1}, {"b", "g", 2, 0}}
+	if active {
+		groups = []loadAwareTestGroup{{"a", "g", 3, 10}, {"b", "g", 2, 10}}
+	}
+	testLoadAwareSources(t, active, source, unavailable, func(tu *tunnel, g loadAwareTestGroup) {
+		if g.node != "a" {
+			return
+		}
+		if g.requests == 0 {
+			tu.nextMove = time.Now().Add(time.Minute)
+			return
+		}
+		setState(tu)
+	}, groups)
 }
 
 func TestLoadAwareDeferredSources(t *testing.T) {
@@ -327,17 +407,7 @@ func TestLoadAwareDeferredSources(t *testing.T) {
 		{name: "active pending drain", active: true, source: "b", setState: pendDrain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Total counts are 3/2/0. In the idle case only one of a's
-			// three sessions could move before imposing the deferral.
-			groups := []loadAwareTestGroup{{"a", "g", 2, 1}, {"a", "g", 1, 0}, {"b", "g", 2, 0}}
-			if tc.active {
-				groups = []loadAwareTestGroup{{"a", "g", 3, 10}, {"b", "g", 2, 10}}
-			}
-			testLoadAwareSources(t, tc.active, tc.source, tc.unavailable, func(tu *tunnel, g loadAwareTestGroup) {
-				if g.node == "a" && (tc.active || g.requests == 0) {
-					tc.setState(tu)
-				}
-			}, groups)
+			testLoadAwareSourceState(t, tc.active, tc.source, tc.unavailable, tc.setState)
 		})
 	}
 }
@@ -349,18 +419,14 @@ func TestLoadAwareTransactionSources(t *testing.T) {
 	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
 	withLoadBalancing(nil)(r)
 	a := addLoadAwareTestSession(t, r, "a", "g", 0)
-	probes := []*tunnel{
-		addLoadAwareTestSession(t, r, "a", "g", 1),
-		addLoadAwareTestSession(t, r, "a", "g", 1),
+	for range 2 {
+		addLoadAwareTestSession(t, r, "a", "g", 1).nextMove = time.Now().Add(time.Minute)
 	}
 	addLoadAwareTestSession(t, r, "b", "g", 0)
 	addLoadAwareTestSession(t, r, "b", "g", 0)
 	ids := []string{"a", "b", "c"}
 	id := poolKey(ids)
 	balance := func(source string) transferRequest {
-		for _, probe := range probes {
-			probe.completed.Store(1)
-		}
 		p := newPoolLoad(ids)
 		for _, s := range m.loadSessions(m.rebalanceCutoff()) {
 			p.add(s, 2)
@@ -418,15 +484,7 @@ func TestLoadAwareUnavailableSources(t *testing.T) {
 		{name: "active ambiguous request", active: true, source: "b", setState: func(tu *tunnel) { tu.requestBoundary.ambiguous = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			groups := []loadAwareTestGroup{{"a", "g", 2, 1}, {"a", "g", 1, 0}, {"b", "g", 2, 0}}
-			if tc.active {
-				groups = []loadAwareTestGroup{{"a", "g", 3, 10}, {"b", "g", 2, 10}}
-			}
-			testLoadAwareSources(t, tc.active, tc.source, tc.unavailable, func(tu *tunnel, g loadAwareTestGroup) {
-				if g.node == "a" && (tc.active || g.requests == 0) {
-					tc.setState(tu)
-				}
-			}, groups)
+			testLoadAwareSourceState(t, tc.active, tc.source, tc.unavailable, tc.setState)
 		})
 	}
 }
@@ -589,6 +647,8 @@ func TestLoadAwareActiveConfirmation(t *testing.T) {
 					requests := uint64(20)
 					if obs.transientSkew && j != 0 && j != 3 {
 						requests = 1
+						// Isolate active confirmation from independent count moves.
+						tu.mu.scp.mu.inTxn = true
 					}
 					tu.completed.Store(requests)
 				}
@@ -816,10 +876,11 @@ func TestLoadAwareIdleDestinationFairness(t *testing.T) {
 			r := &rebalancer{connManager: m, interval: time.Minute, tolerance: .3}
 			r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
 			withLoadBalancing(nil)(r)
-			// Only the g2 session on a is idle. Its group is already balanced
+			// Only the g2 session on a is outside cooldown. Its group is already balanced
 			// between a and blocked, but can move to eligible.
-			addLoadAwareTestSession(t, r, "a", "g1", 1)
-			addLoadAwareTestSession(t, r, "a", "g1", 1)
+			for range 2 {
+				addLoadAwareTestSession(t, r, "a", "g1", 1).nextMove = time.Now().Add(time.Minute)
+			}
 			addLoadAwareTestSession(t, r, "a", "g2", 0)
 			addLoadAwareTestSession(t, r, tc.blocked, "g2", 0)
 			addLoadAwareTestSession(t, r, tc.eligible, "g1", 0)
