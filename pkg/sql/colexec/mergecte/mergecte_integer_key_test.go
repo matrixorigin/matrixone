@@ -21,12 +21,50 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+// collideIntHashes ignores the input pointer and maps every key to zero.
+func collideIntHashes[P any](_ P, hashes *uint64, n int) {
+	clear(util.UnsafeSlice[uint64](util.UnsafePointer(hashes), n))
+}
+
+func TestMergeCTEIntHashCollision(t *testing.T) {
+	hash, exact := hashtable.Int64BatchHash, hashtable.Int64BatchHashExact
+	t.Cleanup(func() {
+		hashtable.Int64BatchHash, hashtable.Int64BatchHashExact = hash, exact
+	})
+	hashtable.Int64BatchHashExact = false
+	hashtable.Int64BatchHash = collideIntHashes
+
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := &MergeCTE{NodeCnt: 1, Distinct: true}
+	t.Cleanup(func() {
+		freeMergeCTEChildren(arg, proc, true)
+		arg.Free(proc, true, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+		makeMergeCTEDepthBatch(t, proc, []int64{1}, false),
+	}))
+	arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+		makeMergeCTEDepthBatch(t, proc, []int64{2, 1}, false),
+		makeMergeCTEDepthBatch(t, proc, []int64{0}, true),
+	}))
+
+	require.NoError(t, arg.Prepare(proc))
+	rows, err := runMergeCTEDepth(t, arg, proc)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2}, rows)
+}
 
 // The rows of a single integer column are kept once each, NULL included, in
 // the order they come in.
