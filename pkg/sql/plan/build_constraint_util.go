@@ -1956,7 +1956,11 @@ func (builder *QueryBuilder) proveTransparentMySQLSpecialValue(expr *Expr, visit
 		if owner != nil && len(owner.aggregates) != 0 {
 			return false
 		}
-		if !builder.mysqlSpecialRowPreservingInput(nodeID, make(map[int32]bool)) {
+		sourceTag := int32(-1)
+		if source := node.ProjectList[col.ColPos].GetCol(); source != nil {
+			sourceTag = source.RelPos
+		}
+		if !builder.mysqlSpecialRowPreservingInput(nodeID, sourceTag, make(map[int32]bool)) {
 			return false
 		}
 	}
@@ -1983,11 +1987,20 @@ func (builder *QueryBuilder) mysqlSpecialGroupInput(nodeID, groupTag int32, visi
 	return builder.mysqlSpecialGroupInput(node.Children[0], groupTag, visiting)
 }
 
-func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID int32, visiting map[int32]bool) bool {
+func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID, sourceTag int32, visiting map[int32]bool) bool {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) || visiting[nodeID] {
 		return false
 	}
 	node := builder.qry.Nodes[nodeID]
+	// Stop at the referenced selector boundary. The caller recursively proves
+	// the exact source slot, including DISTINCT and retained-key checks.
+	if sourceTag > 0 && node.NodeType == plan.Node_PROJECT && int(nodeID) < len(builder.ctxByNode) {
+		owner := builder.ctxByNode[nodeID]
+		if owner != nil && owner.sampleFunc.direction != tree.DefaultDirection &&
+			(sourceTag == owner.projectTag || sourceTag == owner.resultTag) && builder.tag2NodeID[sourceTag] == nodeID {
+			return true
+		}
+	}
 	switch node.NodeType {
 	case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_VALUE_SCAN:
 		return true
@@ -1997,7 +2010,7 @@ func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID int32, visiti
 		}
 		visiting[nodeID] = true
 		defer delete(visiting, nodeID)
-		return builder.mysqlSpecialRowPreservingInput(node.Children[0], visiting)
+		return builder.mysqlSpecialRowPreservingInput(node.Children[0], sourceTag, visiting)
 	default:
 		return false
 	}
