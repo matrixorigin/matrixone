@@ -62,6 +62,8 @@ $(TARGET_LIB): $(OBJS) $(CUDA_OBJS)
 # A clean recursive make -n enters xcall before thirdparties installs pbitmap.h.
 # Track the installed header for pbitmap.c and for usearch_search.c via membership.h.
 pbitmap.o usearch_search.o: $(wildcard $(THIRDPARTY_DIR)/include/pbitmap.h)
+# Preserve subnormals and IEEE comparisons in the exact membership heap.
+usearch_search.o: override CFLAGS += -fno-fast-math -ffp-contract=off
 
 %.o: %.c xcall_include/xcall_sdk.h xcall_include/xcall_types.h l2distance.h xcall_cuda.h xcall_usearch.h ../membership.h
 	$(XC_CC) $(CFLAGS) -c $< -o $@

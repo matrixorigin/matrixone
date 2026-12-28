@@ -1148,7 +1148,7 @@ func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership 
 }
 
 // A shard fills just one result buffer. The public model API still exposes
-// USearch's float32 slots. SQL merges wide byte inner products before any cast.
+// USearch's float32 slots. SQL merges wide scores before any cast.
 type shardScores struct {
 	native []float32
 	wide   []float64
@@ -1161,7 +1161,7 @@ func (s shardScores) at(i int) float64 {
 	return float64(s.native[i])
 }
 
-func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter.MembershipFilter, exact, wideIP bool) (keys []usearch.Key, scores shardScores, err error) {
+func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter.MembershipFilter, exact, wide bool) (keys []usearch.Key, scores shardScores, err error) {
 	if idx.Index == nil {
 		return nil, shardScores{}, moerr.NewInternalErrorNoCtx("usearch index is nil")
 	}
@@ -1198,10 +1198,10 @@ func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter
 		membership = nil
 	}
 	switch {
-	case wideIP:
+	case wide:
 		// IP indexes over native bytes have the identity mapping. A trained
 		// quantizer would require different score units.
-		if !storedAsIs(query, kind, idx.Bounds) {
+		if (kind == usearch.I8 || kind == usearch.U8) && !storedAsIs(query, kind, idx.Bounds) {
 			return nil, shardScores{}, moerr.NewInternalErrorNoCtx("hnsw integer inner product requires native byte storage")
 		}
 		keys, scores.wide, err = usearchex.FilteredSearch64(idx.Index, ptr, limit, membership, exact)
@@ -1219,7 +1219,7 @@ func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter
 		}
 		keys[0] = ^usearch.Key(0)
 	}
-	if !wideIP {
+	if !wide {
 		RescaleDistances(scores.native, kind, idx.Bounds)
 		if err := metric.CheckFiniteDists(scores.native, "vector index search"); err != nil {
 			return nil, shardScores{}, err

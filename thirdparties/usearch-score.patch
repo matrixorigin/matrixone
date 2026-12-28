@@ -1,0 +1,146 @@
+--- a/include/usearch/index.hpp
++++ b/include/usearch/index.hpp
+@@ -2519,2 +2519,3 @@
+         queues_gt<std::int32_t> integer{};
++        queues_gt<double> wide{};
+         template <typename score_at> queues_gt<score_at>& queues() noexcept {
+@@ -2522,2 +2523,4 @@
+                 return *this;
++            else if constexpr (std::is_same<score_at, double>::value)
++                return wide;
+             else
+@@ -3055,2 +3058,3 @@
+         typename queues_gt<std::int32_t>::top_t const* integer_{};
++        typename queues_gt<double>::top_t const* wide_{};
+
+@@ -3061,2 +3065,4 @@
+                 top_ = &queues.top_candidates;
++            else if constexpr (std::is_same<score_at, double>::value)
++                wide_ = &queues.top_candidates;
+             else
+@@ -3101,2 +3107,6 @@
+         inline match_t at(std::size_t i) const noexcept {
++            if (wide_) {
++                auto candidate = wide_->data()[i];
++                return {member_cref_t{nodes_[candidate.slot].ckey(), candidate.slot}, candidate.distance};
++            }
+             if (integer_) {
+@@ -3183,3 +3193,7 @@
+                 keys[i] = result.member.key;
+-                distances[i] = result.distance;
++                // Only the legacy float API reports floating IP as 1 - dot.
++                if constexpr (std::is_same<output_at, float>::value)
++                    distances[i] = wide_ ? result.distance + distance_offset : result.distance;
++                else
++                    distances[i] = result.distance;
+             }
+--- a/include/usearch/index_dense.hpp
++++ b/include/usearch/index_dense.hpp
+@@ -2275,2 +2275,10 @@
+         metric_proxy_t metric{*this};
++        if (auto score = metric_.wide_score()) {
++            auto rank = [score, metric, dim = dimensions()](byte_t const* a, member_citerator_t b) noexcept {
++                return score(a, metric.v(b), dim);
++            };
++            auto result = typed_->template search<double>(vector_data, wanted, rank, search_config, allow);
++            result.distance_offset = metric_kind() == metric_kind_t::ip_k ? 1 : 0;
++            return search_result_t{std::move(result), std::move(lock)};
++        }
+         if (auto dot = metric_.byte_dot()) {
+--- a/include/usearch/index_plugins.hpp
++++ b/include/usearch/index_plugins.hpp
+@@ -2943,2 +2943,3 @@
+     using byte_dot_t = std::int64_t (*)(byte_t const*, byte_t const*, std::size_t);
++    using wide_score_t = double (*)(byte_t const*, byte_t const*, std::size_t);
+     using result_t = distance_punned_t;
+@@ -2957,2 +2958,3 @@
+
++    wide_score_t wide_score_ = nullptr;
+     byte_dot_t byte_dot_ = nullptr;
+@@ -2980,2 +2982,3 @@
+
++    inline wide_score_t wide_score() const noexcept { return wide_score_; }
+     inline byte_dot_t byte_dot() const noexcept { return byte_dot_; }
+@@ -3014,2 +3017,13 @@
+
++        // Keep search scores independent of the float graph construction metric.
++        if (metric_kind == metric_kind_t::ip_k) {
++            switch (scalar_kind) {
++            case scalar_kind_t::f64_k: metric.wide_score_ = &negative_dot<f64_t>; break;
++            case scalar_kind_t::f32_k: metric.wide_score_ = &negative_dot<f32_t>; break;
++            case scalar_kind_t::f16_k: metric.wide_score_ = &negative_dot<f16_t>; break;
++            case scalar_kind_t::bf16_k: metric.wide_score_ = &negative_dot<bf16_t>; break;
++            default: break;
++            }
++        } else if (metric_kind == metric_kind_t::l2sq_k && scalar_kind == scalar_kind_t::f64_k)
++            metric.wide_score_ = &square_distance;
+         // Only built-in metrics have native byte semantics. The accumulator
+@@ -3329,2 +3343,19 @@
+
++    template <typename element_at>
++    static double negative_dot(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
++        double sum = 0;
++        for (std::size_t i = 0; i != n; ++i)
++            sum += double(((element_at const*)a)[i]) * double(((element_at const*)b)[i]);
++        return -sum;
++    }
++
++    static double square_distance(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
++        double sum = 0;
++        for (std::size_t i = 0; i != n; ++i) {
++            double delta = ((double const*)a)[i] - ((double const*)b)[i];
++            sum += delta * delta;
++        }
++        return sum;
++    }
++
+     template <typename element_at, typename sum_at>
+--- a/c/lib.cpp
++++ b/c/lib.cpp
+@@ -480,3 +480,3 @@
+
+-USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
++USEARCH_EXPORT size_t usearch_ranked_search_f64(                                 //
+     usearch_index_t index,                                                     //
+@@ -516,3 +516,3 @@
+
+-USEARCH_EXPORT double usearch_distance_f64(       //
++USEARCH_EXPORT double usearch_rank_score_f64(       //
+     void const* vector_first, void const* vector_second,  //
+@@ -523,2 +523,4 @@
+     metric_punned_t metric(dimensions, metric_kind_to_cpp(metric_kind), scalar_kind_to_cpp(scalar_kind));
++    if (auto score = metric.wide_score())
++        return score((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
+     if (auto dot = metric.byte_dot())
+@@ -532,3 +534,6 @@
+     usearch_metric_kind_t metric_kind, usearch_error_t* error) {
+-    return (usearch_distance_t)usearch_distance_f64(vector_first, vector_second, scalar_kind, dimensions, metric_kind, error);
++    metric_punned_t metric(dimensions, metric_kind_to_cpp(metric_kind), scalar_kind_to_cpp(scalar_kind));
++    if (metric.wide_score() && metric.metric_kind() == metric_kind_t::ip_k)
++        return 1.0 + metric.wide_score()((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
++    return (usearch_distance_t)usearch_rank_score_f64(vector_first, vector_second, scalar_kind, dimensions, metric_kind, error);
+ }
+--- a/c/CMakeLists.txt
++++ b/c/CMakeLists.txt
+@@ -31,2 +31,5 @@
+     setup_target(usearch_static_c)
++    foreach(target usearch_c usearch_static_c)
++        target_compile_options(${target} PRIVATE -fno-fast-math -ffp-contract=off)
++    endforeach()
+
+--- a/c/usearch.h
++++ b/c/usearch.h
+@@ -417,4 +417,4 @@
+
+-// Preserve byte inner products through shard merging.
+-USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
++// Floating IP returns -dot, integer IP returns 1-dot. F64 L2 returns the full square.
++USEARCH_EXPORT size_t usearch_ranked_search_f64(                                 //
+     usearch_index_t index,                                                     //
+@@ -473,4 +473,4 @@
+
+-// Preserve byte inner products through shard merging.
+-USEARCH_EXPORT double usearch_distance_f64(       //
++// Floating IP returns -dot, integer IP returns 1-dot. F64 L2 returns the full square.
++USEARCH_EXPORT double usearch_rank_score_f64(       //
+     void const* vector_first, void const* vector_second,  //

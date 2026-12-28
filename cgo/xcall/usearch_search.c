@@ -95,7 +95,7 @@ static int32_t filtered_search(XCUsearchSearch *s, uint64_t size, const void *qu
         s->found = exact_search_by_keys(s->index, query, kind, (usearch_metric_kind_t)s->metric_kind,
                 (size_t)s->count, (void *)s->filter, m.kind, keys, distances, wide, &error);
     } else if (wide) {
-        s->found = usearch_filtered_search_f64(s->index, query, kind, (size_t)s->count,
+        s->found = usearch_ranked_search_f64(s->index, query, kind, (size_t)s->count,
                 filtered_search_membership_cb, &m, s->exact != 0, keys, wide, &error);
     } else {
         s->found = usearch_filtered_search(s->index, query, kind, (size_t)s->count,
@@ -110,7 +110,7 @@ XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, co
     return filtered_search(s, size, query, keys, distances, NULL);
 }
 
-XC_EXPORT int32_t XCUsearch_FilteredSearch64(XCUsearchSearch *s, uint64_t size, const void *query,
+XC_EXPORT int32_t XCUsearch_RankedSearch64(XCUsearchSearch *s, uint64_t size, const void *query,
                                            usearch_key_t *keys, double *distances) {
     return filtered_search(s, size, query, keys, NULL, distances);
 }
@@ -257,7 +257,7 @@ static bool exact_keys_visit(uint64_t key, void *data) {
         return true;
     }
     double d = s->wide
-        ? usearch_distance_f64(s->query, s->vector, s->kind, s->dims, s->metric, s->error)
+        ? usearch_rank_score_f64(s->query, s->vector, s->kind, s->dims, s->metric, s->error)
         : usearch_distance(s->query, s->vector, s->kind, s->dims, s->metric, s->error);
     if (*s->error) {
         return false;

@@ -925,3 +925,89 @@ func TestHnswSearchNearZeroQuantizedIP(t *testing.T) {
 		require.Equal(t, []float64{-0x1p-26}, scores)
 	}
 }
+
+func scoreMembership(t *testing.T, ids ...int64) docfilter.MembershipFilter {
+	t.Helper()
+	m := mpool.MustNewZero()
+	members := vector.NewVec(types.T_int64.ToType(), m)
+	t.Cleanup(func() { members.Free(m) })
+	for _, id := range ids {
+		require.NoError(t, vector.AppendFixed(members, id, false, m))
+	}
+	f, err := docfilter.NewForC(members, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { f.Free() })
+	return f
+}
+
+func TestHnswSearchWideRanking(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	for _, shards := range []int{1, 2} {
+		rows := make([][][]float64, shards)
+		for i := 0; i < 64; i++ {
+			rows[i%shards] = append(rows[i%shards], []float64{math.Ldexp(1, -75-i%15), 0})
+		}
+		s := scoreTestSearch(t, usearch.F64, usearch.L2sq, rows...)
+		idx := s.Indexes[shards-1]
+		require.NoError(t, idx.Index.Reserve(65))
+		require.NoError(t, idx.Add(0, []float64{0, 0}))
+		keys, scores, err := s.Search(proc, []float64{0, 0}, vectorindex.RuntimeConfig{Limit: 4, OrigFuncName: metric.DistFn_L2sqDistance})
+		require.NoError(t, err)
+		require.Equal(t, int64(0), keys.([]int64)[0])
+		require.Equal(t, []float64{0, 0x1p-178, 0x1p-178, 0x1p-178}, scores)
+	}
+	f := scoreMembership(t, 1, 2)
+	rt := vectorindex.RuntimeConfig{Limit: 1, Membership: f, MembershipCount: 2, ExactThreshold: 2, OrigFuncName: metric.DistFn_L2sqDistance}
+	s := scoreTestSearch(t, usearch.F64, usearch.L2sq, [][]float64{{0x1p-80, 0}, {0, 0}})
+	keys, _, err := s.Search(proc, []float64{0, 0}, rt)
+	require.NoError(t, err)
+	require.Equal(t, []int64{2}, keys)
+	rt.OrigFuncName = metric.DistFn_InnerProduct
+	for _, x := range []float64{1e-7, 1e-6, 1e-5, math.SmallestNonzeroFloat64} {
+		ip := scoreTestSearch(t, usearch.F64, usearch.InnerProduct, [][]float64{{0, 0}, {x, 0}})
+		for _, config := range []vectorindex.RuntimeConfig{rt, {Limit: 1, OrigFuncName: rt.OrigFuncName}} {
+			keys, scores, err := ip.Search(proc, []float64{1, 0}, config)
+			require.NoError(t, err)
+			require.Equal(t, []int64{2}, keys)
+			require.Equal(t, []float64{-x}, scores)
+		}
+	}
+}
+
+func TestHnswSearchWideSingleton(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	f := scoreMembership(t, -1, 0)
+	for _, op := range []usearch.Metric{usearch.InnerProduct, usearch.L2sq} {
+		cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2)}
+		cfg.Usearch.Metric, cfg.Usearch.Quantization = op, usearch.F64
+		s := NewHnswSearch[float64](cfg, vectorindex.IndexTableConfig{})
+		for _, key := range []int64{-1, 0} {
+			idx, err := usearch.NewIndex(cfg.Usearch)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, idx.Destroy()) })
+			require.NoError(t, idx.Reserve(1))
+			model := &HnswModel[float64]{Index: idx}
+			if key == -1 {
+				model.Id = "test" + minusOneSuffix
+			}
+			require.NoError(t, model.Add(key, []float64{-float64(key + 1), 0}))
+			path := t.TempDir() + "/index"
+			require.NoError(t, idx.Save(path))
+			require.NoError(t, idx.Load(path))
+			s.Indexes = append(s.Indexes, model)
+		}
+		for _, rt := range []vectorindex.RuntimeConfig{{}, {Membership: f, MembershipCount: 2, ExactThreshold: 2}, {Membership: f, MembershipCount: 2, Iterative: true}} {
+			rt.Limit, rt.ResultLimit = 2, 2
+			query := []float64{1, 0}
+			rt.OrigFuncName = metric.DistFn_InnerProduct
+			if op == usearch.L2sq {
+				query[0] = 0
+				rt.OrigFuncName = metric.DistFn_L2Distance
+			}
+			keys, scores, err := s.Search(proc, query, rt)
+			require.NoError(t, err)
+			require.Equal(t, []int64{-1, 0}, keys)
+			require.Equal(t, []float64{0, 1}, scores)
+		}
+	}
+}

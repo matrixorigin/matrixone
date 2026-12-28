@@ -95,7 +95,7 @@ func TestUsearchWideResultsRequireWideSDK(t *testing.T) {
 		var s UsearchSearch
 		scores := []float64{123}
 		_, err := UsearchFilteredSearch64(&s, nil, make([]uint64, 1), scores)
-		require.ErrorContains(t, err, "has no XCUsearch_FilteredSearch64")
+		require.ErrorContains(t, err, "has no XCUsearch_RankedSearch64")
 		require.Equal(t, 123.0, scores[0])
 		_, err = UsearchFilteredSearch64(&s, nil, make([]uint64, 2), scores)
 		require.ErrorContains(t, err, "needs result slots")

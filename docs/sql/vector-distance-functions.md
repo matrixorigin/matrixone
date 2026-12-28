@@ -204,13 +204,15 @@ returned score.
 | Index | `op_type`s | Internal metric | Value returned to SQL |
 |---|---|---|---|
 | IVF-FLAT | `l2`, `l2sq`, `ip`, `cosine`, `l1` | Ranks the probed entries with the SQL distance functions: `l2_distance_sq` for `l2`/`l2sq`, `inner_product`, `cosine_distance`, `l1_distance` (`ivfflat/search.go`) | Without `QUANTIZATION`, the scalar function's value in the float32 domain; for `l2_distance`, the square root of the squared L2. With `QUANTIZATION`, the distance between the quantized entry and the quantized query (see Notes) |
-| HNSW (usearch) | `l2`, `l2sq`, `ip`, `cosine` | usearch `L2sq`, `InnerProduct`, `Cosine` (`OpTypeToUsearchMetric`) | Squared L2, or its square root for `l2_distance`; for `ip`, usearch's score minus 1, which is `-dot` (`DistanceTransformHnsw`); cosine distance |
+| HNSW (usearch) | `l2`, `l2sq`, `ip`, `cosine` | usearch `L2sq`, `InnerProduct`, `Cosine` (`OpTypeToUsearchMetric`) | Squared L2, or its square root for `l2_distance`; for `ip`, the negative dot product; cosine distance |
 | CAGRA (cuVS, GPU) | `l2`, `l2sq`, `ip`, `cosine` | cuVS `L2Expanded`, `InnerProduct`, `CosineExpanded` (`metric/gpu.go`); the inner-product score is negated in `cgo/cuvs` (`transform_distance`) | Squared L2, or its square root for `l2_distance`; `-dot`; cosine distance |
 | IVF-PQ (cuVS, GPU) | `l2`, `l2sq`, `ip`, `cosine` | As CAGRA, on product-quantized codes | cuVS's distance from the compressed codes, transformed as for CAGRA and not re-ranked with the exact vectors (`ivfpq/search_gpu.go`): an **approximate** distance, which can differ from the scalar function, and so can the order |
 
 Notes:
 
-- **Precision.** HNSW and CAGRA return their own float32 score rather than recomputing the
+- **Precision.** HNSW ranks floating inner products directly by `-dot` and keeps float64 squared L2
+  for float64 indexes during traversal and shard merging. Other HNSW metrics and CAGRA
+  can return a float32 score rather than recomputing the
   scalar function. It agrees with the scalar function in the float32 domain but not always
   bitwise: in one test HNSW returned `1.940000057220459` where `l2_distance_sq` returns
   `1.9399999380111694`. A CAGRA cosine distance near 0 carries float32 rounding, so it can

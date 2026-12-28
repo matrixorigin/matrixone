@@ -496,7 +496,7 @@ func Load(path string) (err error) {
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
 	}
-	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch64"); err == nil {
+	if p, err := purego.Dlsym(h, "XCUsearch_RankedSearch64"); err == nil {
 		f.usearchSearch64 = p
 	}
 	if p, err := purego.Dlsym(h, "XCPBitmap_V1"); err == nil {
@@ -919,7 +919,7 @@ func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.P
 	if _, wide := any(distances).([]float64); wide {
 		entry = f.usearchSearch64
 		if entry == 0 {
-			return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch64")
+			return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_RankedSearch64")
 		}
 	} else if entry == 0 {
 		return 0, errNoUsearchSearch()
