@@ -175,6 +175,15 @@ func TestCatalogSchemaInitialPublication(t *testing.T) {
 					t.Errorf("observed partially initialized columns")
 					return
 				}
+				item, err := cc.ReadTable(t.Context(), cc.FindTableByID(7, 19, q.Ts), q.Ts)
+				if err != nil || item.Id != 19 || item.ref != nil {
+					t.Errorf("bad initial publication by ID: err=%v", err)
+					return
+				}
+				if def := item.ReadPlanTableDef(); def != nil && len(def.Cols) != len(cols) {
+					t.Errorf("observed partially initialized columns by ID")
+					return
+				}
 			}
 		})
 	}

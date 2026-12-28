@@ -517,7 +517,7 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 			}
 			return latest.Greater(qry.Ts)
 		}
-		defer AccountPin{s}.Release()
+		defer AccountPin{cc, s}.Release()
 		before = s.start
 	}
 	if qry.DatabaseName != "" {
