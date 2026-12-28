@@ -922,3 +922,28 @@ func TestAutomaticUpgradeRejectsNewerReadyCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeRecoveryCompetingCNBeforeRetainedLock(t *testing.T) {
+	runtime.RunTest("", func(runtime.Runtime) {
+		s, db := newRecoveryTestService(t, versions.StateReady)
+		db.state.oldState = versions.StateReady
+		s.exec = executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
+			result, err := db.exec(sql)
+			if sql == versions.LatestVersionSQL && db.state.routes == 0 {
+				// Another CN commits our still-pending route after we chose the
+				// retained version but before we lock its ready row.
+				db.state.routes, db.state.steps = 1, 1
+			}
+			return result, err
+		}, &testTxnOperator{})
+		pass := s.newUpgradePass(t.Context())
+		completed, err := pass()
+		require.NoError(t, err)
+		require.False(t, completed)
+		require.False(t, s.upgrade.finalVersionCompleted.Load())
+		require.Equal(t, 1, db.state.routes)
+		completed, err = pass()
+		require.NoError(t, err)
+		require.True(t, completed)
+	})
+}

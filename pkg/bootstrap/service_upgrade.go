@@ -733,6 +733,12 @@ func (s *service) performUpgrade(
 		zap.Int32("state", state))
 
 	if state == versions.StateReady {
+		// A retained target only completes its own route. Another CN may
+		// already have created our route. newUpgradePass rechecks it under
+		// the version table lock after releasing this row lock.
+		if final.Version != s.getFinalVersionHandle().Metadata().Version {
+			return true, false, nil, nil
+		}
 		latest, err := versions.GetLatestVersion(txn)
 		if err != nil {
 			return false, false, nil, err
