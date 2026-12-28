@@ -938,8 +938,9 @@ read_disk_cache:
 		readMode = s3ReadMinimal
 	}
 
-merge_read:
 	if mayReadMemoryCache || mayReadDiskCache {
+		waitDuration := maxIOWaitDuration
+	merge_read:
 		var mergeKey IOMergeKey
 		if readMode == s3ReadMinimal {
 			var ok bool
@@ -957,7 +958,6 @@ merge_read:
 		}
 		LogEvent(ctx, str_ioMerger_Merge_begin)
 		startLock := time.Now()
-		waitDuration := maxIOWaitDuration
 		if mergeKey.FullObject {
 			waitDuration = shortIOWaitDuration
 		}
@@ -983,38 +983,10 @@ merge_read:
 				return waitErr
 			}
 			if !completed && mergeKey.FullObject {
-				batch := planReadBatch(vector.Entries, true)
-				logicalBytes, expensive := batch.expensiveSpan()
-				if mergeKey.CacheFill && expensive {
-					LogEvent(ctx, str_ioMerger_Merge_wait_expensive_range,
-						logicalBytes, *batch.end-*batch.start)
-					waitStart := time.Now()
-					remainingWaitDuration := maxIOWaitDuration - waitDuration
-					if remainingWaitDuration > 0 {
-						completed, waitErr = waitForIOGeneration(
-							ctx,
-							mergeKey,
-							generation,
-							remainingWaitDuration,
-						)
-					}
-					waitTime := time.Since(waitStart)
-					stats.AddS3FSReadIOMergerTimeConsumption(waitTime)
-					metric.FSReadDurationIOMerger.Observe(waitTime.Seconds())
-					if waitErr != nil {
-						return waitErr
-					}
-					if !completed {
-						readMode = s3ReadMinimal
-					}
-					if mayReadMemoryCache {
-						goto read_memory_cache
-					}
-					goto read_disk_cache
-				}
-				// The full-object generation is still busy. Join at most one
-				// exact range generation, as for a declined download.
+				// Join at most one matching range fetch, even for sparse reads.
+				// Give it time to publish without starting another minute-long wait.
 				readMode = s3ReadMinimal
+				waitDuration = min(maxIOWaitDuration, maxFallbackRangeWait)
 				goto merge_read
 			}
 			if completed {
@@ -1108,6 +1080,7 @@ const (
 	s3ReadMinimal
 	s3ReadAfterSkippedFill
 )
+const maxFallbackRangeWait = time.Second
 const errFullObjectFillSkipped = errorStr("full-object fill did not supply requested entries")
 
 const (
