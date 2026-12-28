@@ -428,6 +428,39 @@ func TestCorrelatedLimitIsPartitionedByCorrelationKey(t *testing.T) {
 	assertReachablePlanHasNoCorrelatedExpr(t, query)
 }
 
+func TestCorrelatedLimitPreservesNullExtendedProjection(t *testing.T) {
+	for _, tc := range []struct{ name, limit string }{
+		{"left", "LIMIT 1"},
+		{"offset", "LIMIT 1 OFFSET 1"},
+		{"single", "LIMIT 2"},
+		{"unlimited", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := mustPlanSQL(t, `
+				SELECT n1.n_nationkey,
+				       (SELECT COALESCE(n2.n_nationkey, 0)
+				          FROM nation n2
+				         WHERE n2.n_regionkey = n1.n_regionkey `+tc.limit+`)
+				  FROM nation n1`).GetQuery()
+
+			nodes := reachableFlattenSubqueryNodes(query)
+			require.NotEmpty(t, nodes)
+			require.Len(t, nodes[0].ProjectList, 2)
+			scalar := nodes[0].ProjectList[1]
+			require.NotNil(t, scalar.GetCol(), "COALESCE must run before null extension")
+			require.False(t, scalar.Typ.NotNullable)
+			for _, node := range nodes[1:] {
+				for _, expr := range node.ProjectList {
+					if exprCallsFunc(expr, "coalesce") {
+						return
+					}
+				}
+			}
+			t.Fatal("missing scalar computation in the subquery")
+		})
+	}
+}
+
 func TestCorrelatedLimitKeepsNonPartitionableRelation(t *testing.T) {
 	p := mustPlanSQL(t, `
 		SELECT n1.N_NATIONKEY,

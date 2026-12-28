@@ -145,9 +145,8 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 
 	switch node.NodeType {
 	case plan.Node_JOIN:
-		leftFlag := flag || node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_OUTER
-		rightFlag := flag || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_OUTER ||
-			node.JoinType == plan.Node_ASOF_LEFT
+		leftFlag := flag || nodeNullExtendsChild(node, 0)
+		rightFlag := flag || nodeNullExtendsChild(node, 1)
 
 		newChildID, childProjMap := builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_JOIN, false, leftFlag, colRefCnt)
 		node.Children[0] = newChildID
@@ -172,7 +171,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			projMap[ref] = expr
 		}
 
-	case plan.Node_AGG, plan.Node_PROJECT, plan.Node_WINDOW, plan.Node_TIME_WINDOW, plan.Node_FILL:
+	case plan.Node_AGG, plan.Node_PROJECT, plan.Node_TIME_WINDOW, plan.Node_FILL:
 		childMatchAbove := node.NodeType == plan.Node_PROJECT &&
 			(exprListCallsFullTextMatch(node.ProjectList) || (matchAbove && isColumnPassThroughProject(node)))
 		for i, childID := range node.Children {
@@ -210,6 +209,8 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		}
 
 	default:
+		// WINDOW passes through child columns. Propagate the null-extension
+		// flag through it to keep computations below the join.
 		childParentType := node.NodeType
 		if isSetOperation(parentType) && isSetOperationInputWrapper(node) {
 			// Keep the operand's positional schema boundary through identity wrappers.

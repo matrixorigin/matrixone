@@ -479,7 +479,13 @@ func TestTextRowsSingletonGroup(t *testing.T) {
 		q := bound.GetQuery()
 		require.Equal(t, !tc.single, planSubtreeHasNodeType(q, q.Steps[0], planpb.Node_AGG), sub)
 		if tc.single {
-			require.NotNil(t, findConsumer(root, "coalesce"))
+			// The scalar join null-extends a projected COALESCE. LEFT must
+			// still receive its per-row text domain through the column.
+			left := findConsumer(root, "left")
+			require.Len(t, left.GetF().GetArgs(), 2)
+			source := left.GetF().Args[0]
+			require.NotNil(t, source.GetCol())
+			require.NotNil(t, source.GetPreparedNumeric().GetStringDomainSource().GetCol())
 			require.Equal(t, int32(8), root.Typ.Width)
 		} else {
 			require.Nil(t, findConsumer(root, "coalesce"))
