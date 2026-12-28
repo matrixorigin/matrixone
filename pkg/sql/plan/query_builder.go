@@ -15521,7 +15521,14 @@ func (builder *QueryBuilder) appendSampleNode(
 	nodeID int32,
 	boundHavingList []*plan.Expr,
 ) (newNodeID int32, err error) {
-	nodeID = builder.appendNode(generateSamplePlanNode(ctx, nodeID), ctx)
+	if ctx.sampleFunc.direction != tree.DefaultDirection {
+		nodeID, err = builder.appendOrderedRows(ctx, nodeID, boundHavingList)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		nodeID = builder.appendNode(generateSamplePlanNode(ctx, nodeID), ctx)
+	}
 
 	if len(boundHavingList) > 0 {
 		var newFilterList []*plan.Expr

@@ -27,6 +27,7 @@ const (
 
 type SampleFuncCtx struct {
 	hasSampleFunc bool
+	direction     tree.Direction
 
 	sRows    bool // if true, sample rows.
 	rows     int32
@@ -50,6 +51,7 @@ func (s *SampleFuncCtx) GenerateSampleFunc(se *tree.SampleExpr) error {
 		return moerr.NewSyntaxErrorNoCtx("cannot use more than one sample function at select clause.")
 	}
 	s.hasSampleFunc = true
+	s.direction = se.Direction
 	s.sRows, s.sampleUsingRow, s.rows, s.percents = se.GetSampleDetail()
 
 	return nil
@@ -78,10 +80,19 @@ func (s *SampleFuncCtx) BindSampleColumn(ctx *BindContext, binder *ProjectionBin
 			return nil, err
 		}
 		colPos := int32(len(s.columns))
-		ctx.sampleByAst[astStr] = colPos
+		if s.direction == tree.DefaultDirection {
+			ctx.sampleByAst[astStr] = colPos
+		}
 		s.columns = append(s.columns, expr)
 
 		pList = append(pList, GetColExpr(ctx.sampleFunc.columns[colPos].Typ, ctx.sampleTag, colPos))
+	}
+	// Publish ordered keys only after binding all of them against the input.
+	// Otherwise a later expression such as a+1 can refer to the output of a.
+	if s.direction != tree.DefaultDirection {
+		for i, se := range sampleList {
+			ctx.sampleByAst[semanticAstKey(se.Expr)] = int32(i)
+		}
 	}
 	return pList, nil
 }
@@ -129,4 +140,83 @@ func generateSamplePlanNode(ctx *BindContext, childNodeID int32) *plan.Node {
 		sampleNode.SampleFunc.UsingRow = true
 	}
 	return sampleNode
+}
+
+// appendOrderedRows keeps the selector's ordering and bound independent of
+// the outer query's presentation order, HAVING, DISTINCT and pagination.
+func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, having []*plan.Expr) (int32, error) {
+	tag := builder.genNewBindTag()
+	slots := make(map[[2]int32]*plan.Expr)
+	var inputs []*plan.Expr
+	project := func(key [2]int32, expr *plan.Expr) *plan.Expr {
+		ref := GetColExpr(expr.Typ, tag, int32(len(inputs)))
+		inputs = append(inputs, expr)
+		slots[key] = ref
+		return ref
+	}
+	partition := make([]*plan.Expr, len(ctx.groups))
+	for i, key := range ctx.groups {
+		partition[i] = project([2]int32{ctx.groupTag, int32(i)}, key)
+	}
+	flag := plan.OrderBySpec_INTERNAL | plan.OrderBySpec_ASC
+	if ctx.sampleFunc.direction == tree.Descending {
+		flag = plan.OrderBySpec_INTERNAL | plan.OrderBySpec_DESC
+	}
+	order := make([]*plan.OrderBySpec, len(ctx.sampleFunc.columns))
+	for i, key := range ctx.sampleFunc.columns {
+		key = DeepCopyExpr(key)
+		// An expression can contain a group key already resolved by the binder.
+		if err := visitExecutablePlanExprTree(key, func(e *plan.Expr) error {
+			if c := e.GetCol(); c != nil && c.RelPos == ctx.groupTag {
+				*e = *DeepCopyExpr(ctx.groups[c.ColPos])
+			}
+			if e.GetSub() != nil || e.GetDependent() != nil {
+				return moerr.NewNYI(builder.GetContext(), "subquery in ordered row selection")
+			}
+			return nil
+		}); err != nil {
+			return 0, err
+		}
+		ref := project([2]int32{ctx.sampleTag, int32(i)}, key)
+		if raw, ok := storedMySQLSpecialTypeExpr(key); ok {
+			ref = GetColExpr(raw.Typ, tag, int32(len(inputs)))
+			inputs = append(inputs, DeepCopyExpr(raw))
+		}
+		order[i] = &plan.OrderBySpec{Expr: ref, Flag: flag}
+	}
+
+	// Carry bare input columns used by other projections (including hidden
+	// ORDER BY slots) without evaluating those expressions before selection.
+	for _, list := range [][]*plan.Expr{ctx.projects, having} {
+		for _, expr := range list {
+			if err := visitExecutablePlanExprTree(expr, func(e *plan.Expr) error {
+				if e.GetSub() != nil || e.GetDependent() != nil {
+					return moerr.NewNYI(builder.GetContext(), "subquery above ordered row selection")
+				}
+				if col := e.GetCol(); col != nil {
+					key := [2]int32{col.RelPos, col.ColPos}
+					if _, ok := slots[key]; !ok {
+						project(key, DeepCopyExpr(e))
+					}
+				}
+				return nil
+			}); err != nil {
+				return 0, err
+			}
+		}
+		replaceColumnsForExprList(list, slots)
+	}
+	child = builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{child},
+		ProjectList: inputs,
+		BindingTags: []int32{tag},
+	}, ctx)
+	rows := ctx.sampleFunc.rows
+	if len(partition) == 0 {
+		sort := builder.appendSortNode(ctx, child, order)
+		builder.qry.Nodes[sort].Limit = makePlan2Uint64ConstExprWithType(uint64(rows))
+		return sort, nil
+	}
+	return builder.appendPartitionRowLimit(child, ctx, partition, order, int64(rows))
 }
