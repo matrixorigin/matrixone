@@ -471,6 +471,7 @@ func (d *DiskCache) read(
 		openedFullFile = true
 	}
 
+	var downloadWait downloadReadWait
 	fillEntry := func(entry *IOEntry) (diskErr, prepareErr error) {
 		LogEvent(ctx, str_disk_cache_fill_entry_begin)
 		defer LogEvent(ctx, str_disk_cache_fill_entry_end)
@@ -515,7 +516,7 @@ func (d *DiskCache) read(
 			// try full file
 			diskPath = fullPath
 			if !fullFileOnly {
-				downloading, filled, diskErr, prepareErr := d.readFromDownload(ctx, diskPath, entry, beforeFullFileRead)
+				downloading, filled, diskErr, prepareErr := d.readFromDownload(ctx, diskPath, entry, &downloadWait, beforeFullFileRead)
 				if diskErr != nil || prepareErr != nil {
 					return diskErr, prepareErr
 				}

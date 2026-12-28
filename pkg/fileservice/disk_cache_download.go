@@ -213,11 +213,37 @@ func (d *DiskCache) download(diskPath string) *objectDownload {
 	return d.downloads.m[diskPath]
 }
 
+// A vector can miss several ranges of the same download. Measure their
+// individual budgets from the first wait, not from each successive miss.
+type downloadReadWait struct {
+	download *objectDownload
+	started  time.Time
+}
+
+func (w *downloadReadWait) waitFor(ctx context.Context, o *objectDownload, end int64, budget time.Duration) bool {
+	if w.download != o {
+		w.download, w.started = o, time.Now()
+	} else {
+		budget -= time.Since(w.started)
+		if budget <= 0 {
+			return false
+		}
+	}
+	_, ok := o.waitFor(ctx, end, budget)
+	return ok
+}
+
 // readFromDownload fills entry from the download of the object at diskPath when its bytes
 // are written, or will be no more than the max extra wait later than a range read could
 // fetch them, or are more than an eighth of what the download writes before them. It reports whether
 // a download covers the object, and whether it filled entry.
-func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry *IOEntry, beforeRead func(context.Context, *IOEntry, string) error) (downloading, filled bool, diskErr, prepareErr error) {
+func (d *DiskCache) readFromDownload(
+	ctx context.Context,
+	diskPath string,
+	entry *IOEntry,
+	waits *downloadReadWait,
+	beforeRead func(context.Context, *IOEntry, string) error,
+) (downloading, filled bool, diskErr, prepareErr error) {
 	if d.pathRetired(diskPath) {
 		return false, false, nil, nil
 	}
@@ -256,7 +282,7 @@ func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry
 			}
 			budget += wait
 		}
-		if _, ok := o.waitFor(ctx, end, budget); !ok {
+		if !waits.waitFor(ctx, o, end, budget) {
 			metric.FSDiskCacheDownloadReadTimedOutCounter.Inc()
 			return true, false, nil, nil
 		}
