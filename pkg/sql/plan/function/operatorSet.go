@@ -76,7 +76,8 @@ func mixedConditionalStringType(source []types.Type) (types.Type, bool) {
 		switch {
 		case typ.Oid == types.T_any:
 			// Untyped NULL has no value domain.
-		case isTemporalContextSource(typ.Oid):
+		case typ.Oid.IsDateRelate():
+			// YEAR formats as text here even though numeric coercion treats it separately.
 			hasTemporal = true
 		case isCollatedTextType(typ.Oid) && types.StaticStringDomain(typ) == types.StringDomainText:
 			hasText = true

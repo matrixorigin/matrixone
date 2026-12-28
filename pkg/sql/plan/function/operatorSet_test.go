@@ -2854,7 +2854,7 @@ func TestConditionalTemporalTextBranchResolution(t *testing.T) {
 	}{{"mysql", true}, {"native", false}} {
 		for _, name := range []string{"if", "case"} {
 			for _, temporal := range []types.Type{
-				types.T_date.ToType(), types.New(types.T_datetime, 6, 6),
+				types.T_year.ToType(), types.T_date.ToType(), types.New(types.T_datetime, 6, 6),
 				types.New(types.T_timestamp, 6, 6), types.New(types.T_time, 6, 6),
 			} {
 				t.Run(mode.name+"/"+name+"/"+temporal.Oid.String(), func(t *testing.T) {
@@ -2864,7 +2864,12 @@ func TestConditionalTemporalTextBranchResolution(t *testing.T) {
 						require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
 					}
 					temporalOnly := mustResolveFunction(t, ctx, name, []types.Type{boolType, temporal, temporal})
-					require.Equal(t, temporal.Oid, temporalOnly.GetReturnType().Oid)
+					// Without a string branch, YEAR keeps its existing integer promotion.
+					want := temporal.Oid
+					if want == types.T_year {
+						want = types.T_int64
+					}
+					require.Equal(t, want, temporalOnly.GetReturnType().Oid)
 					require.Equal(t, temporal.Scale, temporalOnly.GetReturnType().Scale)
 				})
 			}
@@ -2877,6 +2882,8 @@ func TestCoalesceTemporalVarcharWidth(t *testing.T) {
 		temporal    types.Type
 		width, want int32
 	}{
+		{types.T_year.ToType(), 1, 4},
+		{types.T_year.ToType(), 12, 12},
 		{types.T_date.ToType(), 3, 10},
 		{types.T_time.ToTypeWithScale(6), 3, 17},
 		{types.T_datetime.ToType(), 48, 48},
@@ -2908,6 +2915,7 @@ func TestConditionalTemporalTextBoundaries(t *testing.T) {
 		{"empty literal", "case", []types.Type{b, types.New(types.T_char, 0, 0), d}, types.T_varchar},
 		{"wide text", "if", []types.Type{b, txt, types.T_time.ToType()}, types.T_text},
 		{"untyped null", "case", []types.Type{b, d, b, types.T_any.ToType(), txt}, types.T_text},
+		{"year with wide text", "coalesce", []types.Type{types.T_year.ToType(), txt}, types.T_text},
 		{"coalesce temporal first", "coalesce", []types.Type{d, txt}, types.T_text},
 		{"coalesce text first", "coalesce", []types.Type{txt, types.T_any.ToType(), types.T_timestamp.ToType()}, types.T_text},
 	} {

@@ -294,31 +294,24 @@ func insertStringReturnType(parameters []types.Type) types.Type {
 // Their checkers may rebuild CHAR/VARCHAR/TEXT with ToType while aligning
 // branches, so this helper is used both for cast targets and return callbacks.
 func commonConditionalStringType(result types.Type, source []types.Type) types.Type {
-	switch result.Oid {
-	case types.T_char, types.T_varchar, types.T_text:
-		result = types.MergeStringCollationMetadata(result, source)
-	default:
+	if !isCollatedTextType(result.Oid) {
 		return result
 	}
+	result = types.MergeStringCollationMetadata(result, source)
 
 	var hasText bool
 	var bound stringResultBound
 	maxWidth := int32(-1)
 	for _, typ := range source {
-		switch typ.Oid {
-		case types.T_any:
+		switch {
+		case typ.Oid == types.T_any:
 			continue
-		case types.T_char, types.T_varchar, types.T_text:
+		case isCollatedTextType(typ.Oid):
 			hasText = true
-		case types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
-			// Mixed temporal and TEXT branches already have a byte capacity
-			// selected by mixedConditionalStringType. VARCHAR needs the
-			// formatted character width before set operations insert casts.
-			if result.Oid != types.T_varchar {
-				return result
-			}
+		case typ.Oid.IsDateRelate() && result.Oid == types.T_varchar:
+			// Temporal TEXT already has its byte capacity from mixedConditionalStringType.
 			typ = formattedScalarStringType(typ)
-		case types.T_uuid:
+		case typ.Oid == types.T_uuid:
 			// A UUID contributes its formatted width only alongside text.
 		default:
 			return result
