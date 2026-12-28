@@ -6249,11 +6249,13 @@ func (s *Scope) CreateCDC(c *Compile) error {
 	}
 
 	// 5. Add CDC task
-	_, err = taskService.AddCDCTask(
+	n, err := taskService.AddCDCTask(
 		ctx, opts.BuildTaskMetadata(), details, createTaskJob,
 	)
-
-	return err
+	if err != nil || n == 0 {
+		return err
+	}
+	return c.waitForCDCCommit()
 }
 
 func (s *Scope) DropCDC(c *Compile) error {
@@ -6272,13 +6274,17 @@ func (s *Scope) DropCDC(c *Compile) error {
 	if err != nil || n == 0 {
 		return err
 	}
+	return c.waitForCDCCommit()
+}
+
+func (c *Compile) waitForCDCCommit() error {
 	// INTERNAL has no frontend session on which to record a minimum timestamp.
 	frontier, err := engine.CommittedReadFrontier(c.proc.Ctx, c.proc.GetService(), c.e)
 	if err == nil {
 		_, err = c.proc.Base.TxnClient.WaitLogTailAppliedAt(c.proc.Ctx, frontier)
 	}
 	if err != nil {
-		return moerr.NewInternalErrorf(c.proc.Ctx, "CDC control committed but could not confirm local visibility: %v", err)
+		return moerr.NewInternalErrorf(c.proc.Ctx, "CDC operation committed but could not confirm local visibility: %v", err)
 	}
 	return nil
 }

@@ -451,6 +451,25 @@ func TestCloneTxnIntermediateGCKeepsTxnLocalSharedObjects(t *testing.T) {
 	require.True(t, objectExistsInFS(ctx, fs, txnLocalName))
 }
 
+func TestEngineClosePreservesRollbackProtection(t *testing.T) {
+	op, release := client.NewTestTxnOperator(context.Background())
+	defer release()
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	e := &Engine{cloneTxnCache: newCloneTxnCache(), gcPool: pool}
+	txn := &Transaction{engine: e, op: op}
+	txn.SetCloneTxn(1)
+	e.cloneTxnCache.AddSharedFile(op.Txn().ID, "committed")
+
+	// A replay rollback can overlap shutdown. A committed source must never
+	// reach the delete pool, even after that pool stops accepting work.
+	done := make(chan error, 1)
+	go func() { done <- gcFiles(txn, cloneGCTxnRollback, "committed") }()
+	require.NoError(t, e.Close())
+	require.NoError(t, <-done)
+	require.NoError(t, gcFiles(txn, cloneGCTxnRollback, "committed"))
+}
+
 func TestCloneTxnRollbackGCDeletesTxnLocalSharedObjects(t *testing.T) {
 	ctx := context.Background()
 	fs := newCleanFS(t)
