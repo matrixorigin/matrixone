@@ -47,11 +47,19 @@ func legacyCollationSlot(id int64) bool {
 	}
 }
 
-func legacyCollationCast(expr *Expr) *plan.Function {
+func legacyCollationCastShape(expr *Expr) *plan.Function {
 	fn := expr.GetF()
 	if fn == nil || fn.SyntaxExplicitCast || len(fn.Args) != 2 ||
 		expr.Typ.Id != int32(types.T_varchar) || expr.Typ.Width != types.MaxVarcharLen ||
 		fn.Args[0] == nil || fn.Args[1].GetT() == nil || fn.Args[1].Typ.Id != expr.Typ.Id || fn.Args[1].Typ.Width != expr.Typ.Width {
+		return nil
+	}
+	return fn
+}
+
+func legacyCollationCast(expr *Expr) *plan.Function {
+	fn := legacyCollationCastShape(expr)
+	if fn == nil {
 		return nil
 	}
 	id := fn.GetFunc().GetObj()
@@ -74,10 +82,28 @@ func legacyCollationCast(expr *Expr) *plan.Function {
 	return nil
 }
 
+// The old Unicode LIKE subject explicitly carried the matcher charset in
+// CAST0. Native character overloads now stamp the subject directly.
+// Accept the published UTF-8 marker too for a subsequent COPY of that table.
+func legacyUnicodeLikeSubjectCast(expr *Expr) *plan.Function {
+	fn := legacyCollationCastShape(expr)
+	if fn == nil || fn.GetFunc().GetObj() != function.EncodeOverloadID(function.CAST, 0) ||
+		persistedTextCollation(expr.Typ.EnumEncoding) != uint32(types.CharsetUTF8) ||
+		fn.Args[1].Typ.EnumEncoding != expr.Typ.EnumEncoding {
+		return nil
+	}
+	source := fn.Args[0]
+	if !isCharacterPlanOID(types.T(source.Typ.Id)) ||
+		(source.Typ.EnumEncoding != 0 && persistedTextCollation(source.Typ.EnumEncoding) != uint32(types.CharsetUTF8)) {
+		return nil
+	}
+	return fn
+}
+
 // Mark only historical calls that actually used one of the old carriers.
 func hasLegacyCollationBinding(fn *plan.Function) bool {
+	fid, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
 	if !legacyCollationSlot(fn.GetFunc().GetObj()) {
-		fid, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
 		switch fid {
 		case function.LIKE, function.REG_MATCH, function.NOT_REG_MATCH,
 			function.REGEXP_LIKE, function.REGEXP_INSTR, function.REGEXP_SUBSTR, function.REGEXP_REPLACE:
@@ -86,8 +112,9 @@ func hasLegacyCollationBinding(fn *plan.Function) bool {
 			return false
 		}
 	}
-	for _, arg := range fn.Args {
-		if legacyCollationCast(arg) != nil {
+	for i, arg := range fn.Args {
+		if legacyCollationCast(arg) != nil ||
+			(fid == function.UNICODE_CI_LIKE && i == 0 && legacyUnicodeLikeSubjectCast(arg) != nil) {
 			return true
 		}
 	}
@@ -134,25 +161,38 @@ func restoreCollationSubtree(ctx context.Context, old *Expr, rebound **Expr) {
 func restoreLegacyCollationCall(ctx context.Context, old, rebound *plan.Function) {
 	args := append([]*Expr(nil), rebound.Args...)
 	restored := false
+	oldFID, _ := function.DecodeOverloadID(old.GetFunc().GetObj())
 	for i, saved := range old.Args {
 		if saved == nil || args[i] == nil {
 			return
 		}
-		if cast := legacyCollationCast(saved); cast != nil {
-			if arg := restoreLegacyCollationCast(saved, cast, args[i]); arg != nil {
-				args[i] = arg
-				restored = true
+		var arg *Expr
+		if oldFID == function.UNICODE_CI_LIKE && i == 0 {
+			if cast := legacyUnicodeLikeSubjectCast(saved); cast != nil {
+				arg = restoreLegacyUnicodeLikeSubject(saved, cast, args[i])
 			}
+		}
+		if arg == nil {
+			if cast := legacyCollationCast(saved); cast != nil {
+				arg = restoreLegacyCollationCast(saved, cast, args[i])
+			}
+		}
+		if arg != nil {
+			args[i] = arg
+			restored = true
 		}
 		if saved.Typ.Id != args[i].Typ.Id {
 			return
 		}
 		// The pinned producer persisted the Unicode planner marker on
-		// literals too. Preserve it for the saved declaration proof before
-		// final plan sanitation maps it to the wire charset.
+		// literals and explicitly collated LIKE patterns. Preserve it for
+		// the declaration proof before publication sanitizes the marker.
 		if saved.Typ.EnumEncoding == unicodeCILiteralCollation &&
 			args[i].Typ.EnumEncoding == uint32(types.CharsetUTF8) &&
-			saved.GetLit() != nil && proto.Equal(saved.GetLit(), args[i].GetLit()) {
+			(saved.GetLit() != nil && proto.Equal(saved.GetLit(), args[i].GetLit()) ||
+				oldFID == function.UNICODE_CI_LIKE && i == 1 &&
+					isCharacterPlanOID(types.T(saved.Typ.Id)) && hasExplicitCollation(saved) &&
+					hasExplicitCollation(args[i]) && !schemaExprColumnTypeIDChanged(saved, args[i])) {
 			args[i] = DeepCopyExpr(args[i])
 			args[i].Typ.EnumEncoding = saved.Typ.EnumEncoding
 		}
@@ -190,6 +230,28 @@ func unwrapCollationValidationBlobBridge(expr *plan.Expr) *plan.Expr {
 		return fn.Args[0]
 	}
 	return expr
+}
+
+func restoreLegacyUnicodeLikeSubject(saved *Expr, cast *plan.Function, rebound *Expr) *Expr {
+	source := cast.Args[0]
+	// The native overload registry still coerces CHAR to VARCHAR. Only
+	// unwrap that exact implicit coercion to reach the directly stamped input.
+	if source.Typ.Id == int32(types.T_char) {
+		if coercion := legacyCollationCastShape(rebound); coercion != nil &&
+			coercion.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) &&
+			rebound.Typ.EnumEncoding == 0 && coercion.Args[1].Typ.EnumEncoding == 0 {
+			rebound = coercion.Args[0]
+		}
+	}
+	fid, _ := function.DecodeOverloadID(rebound.GetF().GetFunc().GetObj())
+	if fid == function.CAST || fid == function.CAST_STRICT || rebound.Typ.Id != source.Typ.Id ||
+		persistedTextCollation(rebound.Typ.EnumEncoding) != uint32(types.CharsetUTF8) ||
+		schemaExprColumnTypeIDChanged(source, rebound) {
+		return nil
+	}
+	input := DeepCopyExpr(rebound)
+	input.Typ.EnumEncoding = source.Typ.EnumEncoding
+	return wrapSavedCollationCast(saved, input)
 }
 
 func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr) *Expr {
@@ -242,6 +304,10 @@ func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr)
 		schemaExprColumnTypeIDChanged(cast.Args[0], input) {
 		return nil
 	}
+	return wrapSavedCollationCast(saved, input)
+}
+
+func wrapSavedCollationCast(saved, input *Expr) *Expr {
 	// Reuse only the saved cast contract. The freshly bound input carries the
 	// target column ordinal, width and any other retyped dependencies.
 	restored := DeepCopyExpr(saved)
