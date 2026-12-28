@@ -43,9 +43,35 @@ func databaseDefaultSystemVariable(ses FeSession, name string) (any, bool, error
 }
 
 func databaseDefaultSystemVariableWithContext(ctx context.Context, ses FeSession, name string) (any, bool, error) {
+	var snapshot databaseDefaultsSnapshot
+	return snapshot.systemVariable(ctx, ses, name)
+}
+
+// A migration exports both variables. Read their shared catalog row once so
+// they cannot describe different ALTER DATABASE revisions. Never retain the
+// snapshot across exports or ordinary variable reads.
+type databaseDefaultsSnapshot struct {
+	defaults *plan.DatabaseDefaults
+}
+
+func (s *databaseDefaultsSnapshot) systemVariable(ctx context.Context, ses FeSession, name string) (any, bool, error) {
 	if name != "character_set_database" && name != "collation_database" || !plan2.DatabaseDefaultsEnabled(ses.GetService()) {
 		return nil, false, nil
 	}
+	if s.defaults == nil {
+		defaults, err := resolveSessionDatabaseDefaults(ctx, ses)
+		if err != nil {
+			return nil, true, err
+		}
+		s.defaults = defaults
+	}
+	if name == "character_set_database" {
+		return s.defaults.CharacterSet, true, nil
+	}
+	return s.defaults.Collation, true, nil
+}
+
+func resolveSessionDatabaseDefaults(ctx context.Context, ses FeSession) (*plan.DatabaseDefaults, error) {
 	compiler := ses.GetTxnCompileCtx()
 	database := ses.GetDatabaseName()
 	if compiler != nil && compiler.execCtx != nil {
@@ -59,11 +85,11 @@ func databaseDefaultSystemVariableWithContext(ctx context.Context, ses FeSession
 				// Migration runs between requests. Its operation context owns
 				// cancellation; the session, not the RPC caller, owns the tenant.
 				if err = context.Cause(ctx); err != nil {
-					return nil, true, err
+					return nil, err
 				}
 				tenant := ses.GetTenantInfo()
 				if tenant == nil {
-					return nil, true, moerr.NewInternalError(ctx, "missing session tenant for database defaults")
+					return nil, moerr.NewInternalError(ctx, "missing session tenant for database defaults")
 				}
 				accountID := tenant.GetTenantID()
 				ctx = defines.AttachAccountId(ctx, accountID)
@@ -72,36 +98,26 @@ func databaseDefaultSystemVariableWithContext(ctx context.Context, ses FeSession
 				defaults, err = readDatabaseDefaultsForRestore(ctx, bh, database, accountID, timestamp.Timestamp{})
 			}
 			if err != nil {
-				return nil, true, err
+				return nil, err
 			}
 			if defaults != nil && defaults.Version != 0 {
-				if name == "character_set_database" {
-					return defaults.CharacterSet, true, nil
-				}
-				return defaults.Collation, true, nil
+				return defaults, nil
 			}
 		}
 	}
 	value, err := ses.GetSessionSysVar("collation_server")
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	fallback := "utf8mb4_general_ci"
 	if value != nil {
 		var ok bool
 		fallback, ok = value.(string)
 		if !ok {
-			return nil, true, moerr.NewInternalError(ctx, "collation_server is not a string")
+			return nil, moerr.NewInternalError(ctx, "collation_server is not a string")
 		}
 	}
-	defaults, err := plan2.NormalizeDatabaseDefaults(ctx, nil, fallback)
-	if err != nil {
-		return nil, true, err
-	}
-	if name == "character_set_database" {
-		return defaults.CharacterSet, true, nil
-	}
-	return defaults.Collation, true, nil
+	return plan2.NormalizeDatabaseDefaults(ctx, nil, fallback)
 }
 
 // Restore reads identity and defaults at the same source snapshot. A historical
