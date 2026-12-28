@@ -384,7 +384,7 @@ func resolveNumericBinaryTypesMode(op numericBinaryOp, left, right types.Type, o
 			cast, castLeft, castRight = integerDivTypeCastRule(left, right)
 		}
 	case numericOpDiv:
-		cast, castLeft, castRight = fixedTypeCastRule2(left, right)
+		cast, castLeft, castRight = divTypeCastRule(left, right)
 	default:
 		cast, castLeft, castRight = arithmeticTypeCastRule1(left, right)
 	}
@@ -400,6 +400,20 @@ func resolveNumericBinaryTypesMode(op numericBinaryOp, left, right types.Type, o
 		result = DecimalModReturnType(original, result)
 	}
 	return numericTypeResolution{left: left, right: right, result: result}, true
+}
+
+func divTypeCastRule(left, right types.Type) (bool, types.Type, types.Type) {
+	// A cast to DOUBLE can round FLOAT(M,D) again or reject its stored
+	// value. Only use this path for floats without a fixed scale.
+	unscaledFloat := func(t types.Type) bool {
+		return t.IsFloat() && (t.Width == 0 || t.Scale < 0)
+	}
+	// DIV shares fixedTypeCastRule2 but cannot truncate a DOUBLE quotient
+	// reliably, e.g. 7 DIV 0.07e0.
+	if (left.Oid == types.T_bit && unscaledFloat(right)) || (right.Oid == types.T_bit && unscaledFloat(left)) {
+		return true, types.T_float64.ToType(), types.T_float64.ToType()
+	}
+	return fixedTypeCastRule2(left, right)
 }
 
 func resolveUnknownNumericOperands(left, right types.Type, outer *types.Type) (types.Type, types.Type, bool) {
