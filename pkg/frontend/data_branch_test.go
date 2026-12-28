@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 
@@ -3080,4 +3081,16 @@ func TestLCAStartFromVisibility(t *testing.T) {
 		require.Equal(t, transition, info.lcaStartFromVisibility(endpoint, endpoint, transition, earlyFork))
 		require.Equal(t, types.TS{}, info.lcaStartFromVisibility(endpoint, endpoint, types.TS{}, earlyFork))
 	})
+}
+
+func TestFormatValIntoString_TimestampIdentity(t *testing.T) {
+	ses := &Session{}
+	typ := types.New(types.T_timestamp, 0, 6)
+	ts := types.FromClockUTC(2024, 11, 3, 6, 30, 0, 123456)
+	var probe, apply bytes.Buffer
+	ses.SetTimeZone(time.UTC)
+	require.NoError(t, formatValIntoStringWithFloatCast(ses, ts, typ, &probe, true))
+	ses.SetTimeZone(time.FixedZone("EST", -5*3600))
+	require.NoError(t, formatValIntoString(ses, ts, typ, &apply))
+	require.Equal(t, probe.String(), apply.String())
 }
