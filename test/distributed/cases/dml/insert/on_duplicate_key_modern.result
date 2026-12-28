@@ -906,6 +906,17 @@ select * from t_odku_nested order by k;
 2  ¦  20
 deallocate prepare od_nested;
 drop table t_odku_nested;
+drop table if exists t_odku_text;
+set @od_short = @@map_short_char_type;
+set map_short_char_type = on;
+create table t_odku_text (id int primary key, w varchar(20) default '中 ', c char(4), v varchar(4), n int);
+set map_short_char_type = @od_short;
+insert into t_odku_text values (1, 'old', 'a', 'b', 0);
+insert into t_odku_text(id) values (1) on duplicate key update c = values(w), v = values(w), n = (select 1);
+select w, hex(c), hex(v), n from t_odku_text;
+➤ w[12,20,0]  ¦  hex(c)[12,32,0]  ¦  hex(v)[12,32,0]  ¦  n[4,32,0]  𝄀
+old  ¦  E4B8AD  ¦  E4B8AD20  ¦  1
+drop table t_odku_text;
 drop table if exists t_odku_source_order;
 create table t_odku_source_order(id int primary key,u1 int,u2 int,payload int,unique(u1),unique(u2));
 insert into t_odku_source_order values (1,10,100,0),(4,40,400,0),(5,50,500,0);

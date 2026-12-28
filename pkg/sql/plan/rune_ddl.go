@@ -336,7 +336,7 @@ func castChangedColumnRefs(ctx context.Context, expr *Expr, changes map[int32]re
 	return nil
 }
 
-// promoteRuneArguments casts every RuneX argument of a function that does not
+// promoteRuneArguments casts every RuneX value of a function that does not
 // take RuneX natively (function.TakesRuneAs) to the CHAR / VARCHAR it
 // stands for. It runs before any function-specific binding, so the binding of
 // every other function sees the string type a CHAR(N) / VARCHAR(N) column
@@ -356,7 +356,8 @@ func promoteRuneArguments(ctx context.Context, name string, args []*Expr) ([]*Ex
 	}
 	var promoted []*Expr
 	for i, arg := range args {
-		if arg == nil || !types.T(arg.Typ.Id).IsRune() {
+		// A cast's target type must retain its storage representation on rebind.
+		if arg == nil || !types.T(arg.Typ.Id).IsRune() || arg.GetT() != nil {
 			continue
 		}
 		if promoted == nil {
