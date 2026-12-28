@@ -15,10 +15,6 @@
 package disttae
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-
 	"context"
 	"fmt"
 	"runtime"
@@ -29,7 +25,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -395,6 +394,8 @@ func TestTransferTombstoneBlocks(t *testing.T) {
 	require.NoError(t, err)
 	defer fs.Close(ctx)
 	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
 	seg := objectio.NewSegmentid()
 	id := func(n uint16) *objectio.ObjectId {
 		return objectio.NewObjectidWithSegmentIDAndNum(seg, n)
