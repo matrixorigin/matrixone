@@ -264,6 +264,20 @@ func (r *BlockReader) LoadObjectMeta(ctx context.Context, m *mpool.MPool) (objec
 	return meta.MustDataMeta(), nil
 }
 
+// LoadFileHeader also primes the metadata extent so LoadAllBlocks can
+// reuse this header read.
+func (r *BlockReader) LoadFileHeader(ctx context.Context, m *mpool.MPool) (objectio.Header, error) {
+	header, err := r.reader.ReadHeader(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	if r.reader.GetMetaExtent() == nil {
+		extent := header.Extent()
+		r.reader.CacheMetaExtent(&extent)
+	}
+	return header, nil
+}
+
 func (r *BlockReader) LoadAllBlocks(ctx context.Context, m *mpool.MPool) ([]objectio.BlockObject, error) {
 	meta, err := r.reader.ReadAllMeta(ctx, m)
 	if err != nil {

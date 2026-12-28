@@ -123,7 +123,7 @@ func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
 	defer data.Close()
 	delta := containers.BuildBatch(objectInfoSchemaAttr, objectInfoSchemaTypes, containers.Options{Allocator: mp})
 	defer delta.Close()
-	_, err = writeSnapshotBatches("legacy.snap", fs, data, delta)
+	_, err = writeSnapshotBatches("legacy.snap", fs, 0, data, delta)
 	require.NoError(t, err)
 	_, err = NewSnapshotMeta().SaveTableInfo("legacy.acct", fs)
 	require.NoError(t, err)
@@ -131,6 +131,72 @@ func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
 	recovered, err := LoadScanMeta(ctx, "legacy.snap", "legacy.acct", fs)
 	require.NoError(t, err)
 	require.Nil(t, recovered)
+	// The first implementation persisted pending state in four unversioned blocks.
+	_, err = writeSnapshotBatches("prior.snap", fs, 0, data, delta, data, delta)
+	require.NoError(t, err)
+	recovered, err = LoadScanMeta(ctx, "prior.snap", "legacy.acct", fs)
+	require.NoError(t, err)
+	require.NotNil(t, recovered)
+
+	_, err = writeSnapshotBatches("future.snap", fs, catalogSnapshotVersion+1, data)
+	require.NoError(t, err)
+	_, err = LoadScanMeta(ctx, "future.snap", "legacy.acct", fs)
+	require.ErrorContains(t, err, "unsupported snapshot metadata version")
+}
+
+func TestScanMetaCompactLayout(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("compact-snapshot", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	sm := NewSnapshotMeta()
+	roundTrip := func(name string, snapBlocks, accountBlocks int) *SnapshotMeta {
+		t.Helper()
+		snap, acct := name+".snap", name+".acct"
+		_, err := sm.SaveMeta(snap, fs)
+		require.NoError(t, err)
+		_, err = sm.SaveTableInfo(acct, fs)
+		require.NoError(t, err)
+		for path, count := range map[string]int{snap: snapBlocks, acct: accountBlocks} {
+			reader, err := ioutil.NewFileReaderNoCache(fs, path)
+			require.NoError(t, err)
+			blocks, err := reader.LoadAllBlocks(ctx, mp)
+			require.NoError(t, err)
+			require.Len(t, blocks, count, path)
+		}
+		loaded, err := LoadScanMeta(ctx, snap, acct, fs)
+		require.NoError(t, err)
+		require.NotNil(t, loaded)
+		return loaded
+	}
+	empty := roundTrip("empty", 1, 1)
+	require.Empty(t, empty.GetAllTableIDs())
+	_, err = LoadScanMeta(ctx, "empty.snap", "missing.acct", fs)
+	require.Error(t, err)
+
+	// Interior empty blocks must not shift the delete index or special tables.
+	ts := types.BuildTS(42, 0)
+	sm.aobjDelTsMap[ts] = struct{}{}
+	require.Contains(t, roundTrip("deletes", 1, 3).aobjDelTsMap, ts)
+	sm.iscp.tid = 1001
+	sm.tables[0] = map[uint64]*tableInfo{1001: {tid: 1001, pk: "iscp"}}
+	id := objectio.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+	segment := stats.ObjectName().SegmentId()
+	sm.iscp.tombstones[segment] = &objectInfo{stats: *stats, createAt: ts}
+	restored := roundTrip("iscp", 2, 5)
+	require.Equal(t, sm.iscp.tid, restored.iscp.tid)
+	require.Contains(t, restored.iscp.tombstones, segment)
+	require.Empty(t, restored.pitr.tombstones)
+
+	sm.pendingCatalog.objects[segment] = &objectInfo{stats: *stats, createAt: ts}
+	pending := roundTrip("pending", 4, 5)
+	require.Contains(t, pending.pendingCatalog.objects, segment)
+	require.NoError(t, pending.ReadMeta(ctx, "empty.snap", fs))
+	require.Empty(t, pending.pendingCatalog.objects)
+
 }
 
 func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {

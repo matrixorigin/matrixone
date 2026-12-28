@@ -1488,13 +1488,19 @@ func appendSnapshotObjects(
 	return nil
 }
 
+// Version 1 tracks pending mo_tables rows. With no pending rows only the
+// original data and optional delta blocks are needed. Unversioned snapshots
+// certify catalog coverage only when both pending blocks are present.
+const catalogSnapshotVersion uint32 = 1
+
 // The caller owns the batches and finishes constructing all of them before
 // submitting the first block. A failed append can leave columns uneven.
-func writeSnapshotBatches(name string, fs fileservice.FileService, batches ...*containers.Batch) (uint32, error) {
+func writeSnapshotBatches(name string, fs fileservice.FileService, version uint32, batches ...*containers.Batch) (uint32, error) {
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
 	if err != nil {
 		return 0, err
 	}
+	writer.SetSchemaVersion(version)
 	for _, bat := range batches {
 		if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
 			return 0, err
@@ -1542,8 +1548,12 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 		return 0, err
 	}
 
-	// Empty pending blocks distinguish a fully drained scan from a legacy
-	// snapshot that never tracked cross-checkpoint catalog references.
+	if len(sm.pendingCatalog.objects) == 0 && len(sm.pendingCatalog.tombstones) == 0 {
+		if delta.Length() == 0 {
+			return writeSnapshotBatches(name, fs, catalogSnapshotVersion, data)
+		}
+		return writeSnapshotBatches(name, fs, catalogSnapshotVersion, data, delta)
+	}
 	pending := newObjectBatch()
 	defer pending.Close()
 	if err := appendSnapshotObjects(pending, catalog2.MO_TABLES_ID, sm.pendingCatalog.objects, mp); err != nil {
@@ -1554,7 +1564,7 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 	if err := appendSnapshotObjects(pendingDelta, catalog2.MO_TABLES_ID, sm.pendingCatalog.tombstones, mp); err != nil {
 		return 0, err
 	}
-	return writeSnapshotBatches(name, fs, data, delta, pending, pendingDelta)
+	return writeSnapshotBatches(name, fs, catalogSnapshotVersion, data, delta, pending, pendingDelta)
 }
 
 func appendSnapshotTable(bat *containers.Batch, table *tableInfo, mp *mpool.MPool) error {
@@ -1628,7 +1638,13 @@ func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, m
 			return 0, err
 		}
 	}
-	return writeSnapshotBatches(name, fs, tables, snapshots, deletes, pitr, iscp)
+	// Block positions identify the indexes. Only omit trailing empty blocks,
+	// retaining block zero even for an explicitly empty table index.
+	blocks := []*containers.Batch{tables, snapshots, deletes, pitr, iscp}
+	for len(blocks) > 1 && blocks[len(blocks)-1].Length() == 0 {
+		blocks = blocks[:len(blocks)-1]
+	}
+	return writeSnapshotBatches(name, fs, 0, blocks...)
 }
 
 // General special table rebuild functions
@@ -1814,19 +1830,25 @@ func (sm *SnapshotMeta) Rebuild(
 	}
 }
 
+type snapshotFile struct {
+	reader     *ioutil.BlockReader
+	blocks     []objectio.BlockObject
+	hasCatalog bool
+}
+
 func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservice.FileService) error {
-	reader, blocks, err := openSnapshot(ctx, name, fs)
+	file, err := openSnapshot(ctx, name, fs)
 	if err != nil {
 		return err
 	}
-	return sm.readSnapshotBlocks(ctx, reader, blocks)
+	return sm.readSnapshotBlocks(ctx, file)
 }
 
 // LoadScanMeta returns a complete scan or nil for a legacy snapshot that
 // cannot certify the catalog. Never publish a partially restored table index.
 func LoadScanMeta(ctx context.Context, snap, acct string, fs fileservice.FileService) (*SnapshotMeta, error) {
-	reader, blocks, err := openSnapshot(ctx, snap, fs)
-	if err != nil || len(blocks) != 4 {
+	file, err := openSnapshot(ctx, snap, fs)
+	if err != nil || !file.hasCatalog {
 		return nil, err
 	}
 	// Resolve special table IDs before interpreting the snapshot blocks.
@@ -1834,84 +1856,82 @@ func LoadScanMeta(ctx context.Context, snap, acct string, fs fileservice.FileSer
 	if err := sm.ReadTableInfo(ctx, acct, fs); err != nil {
 		return nil, err
 	}
-	if err := sm.readSnapshotBlocks(ctx, reader, blocks); err != nil {
+	if err := sm.readSnapshotBlocks(ctx, file); err != nil {
 		return nil, err
 	}
 	return sm, nil
 }
 
-func openSnapshot(ctx context.Context, name string, fs fileservice.FileService) (*ioutil.BlockReader, []objectio.BlockObject, error) {
-	select {
-	case <-ctx.Done():
-		return nil, nil, context.Cause(ctx)
-	default:
+func openSnapshot(ctx context.Context, name string, fs fileservice.FileService) (*snapshotFile, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
-
 	reader, err := ioutil.NewFileReaderNoCache(fs, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	bs, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
+	header, err := reader.LoadFileHeader(ctx, common.DebugAllocator)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if len(bs) != 1 && len(bs) != 2 && len(bs) != 4 {
-		return nil, nil, moerr.NewInternalErrorf(ctx, "unexpected snapshot metadata block count %d", len(bs))
+	version := header.SchemaVersion()
+	if version > catalogSnapshotVersion {
+		return nil, moerr.NewInternalErrorf(ctx, "unsupported snapshot metadata version %d", version)
 	}
-	return reader, bs, nil
+	blocks, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
+	if err != nil {
+		return nil, err
+	}
+	if len(blocks) != 1 && len(blocks) != 2 && len(blocks) != 4 {
+		return nil, moerr.NewInternalErrorf(ctx, "unexpected snapshot metadata block count %d", len(blocks))
+	}
+	return &snapshotFile{
+		reader:     reader,
+		blocks:     blocks,
+		hasCatalog: version == catalogSnapshotVersion || len(blocks) == 4,
+	}, nil
 }
 
-func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, reader *ioutil.BlockReader, bs []objectio.BlockObject) error {
+func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFile) error {
+	reader, bs := file.reader, file.blocks
 	idxes := make([]uint16, len(objectInfoSchemaAttr))
 	for i := range objectInfoSchemaAttr {
 		idxes[i] = uint16(i)
 	}
-	mobat, release, err := reader.LoadColumns(ctx, idxes, nil, bs[0].GetID(), common.DebugAllocator)
-	if err != nil {
-		return err
-	}
-	defer release()
-	bat := containers.NewBatch()
-	defer bat.Close()
-	for i := range objectInfoSchemaAttr {
-		pkgVec := mobat.Vecs[i]
-		var vec containers.Vector
-		if pkgVec.Length() == 0 {
-			vec = containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator)
-		} else {
-			vec = containers.ToTNVector(pkgVec, common.DebugAllocator)
+	for i, block := range bs[:min(2, len(bs))] {
+		if block.GetRows() == 0 {
+			continue
 		}
-		bat.AddVector(objectInfoSchemaAttr[i], vec)
-	}
-	sm.Rebuild(bat, &sm.objects, &sm.pitr.objects, &sm.iscp.objects)
-
-	if len(bs) == 1 {
-		return nil
-	}
-
-	idxes = make([]uint16, len(objectInfoSchemaAttr))
-	for i := range objectInfoSchemaAttr {
-		idxes[i] = uint16(i)
-	}
-	moDeltaBat, releaseDelta, err := reader.LoadColumns(ctx, idxes, nil, bs[1].GetID(), common.DebugAllocator)
-	if err != nil {
-		return err
-	}
-	defer releaseDelta()
-	deltaBat := containers.NewBatch()
-	defer deltaBat.Close()
-	for i := range objectInfoSchemaAttr {
-		pkgVec := moDeltaBat.Vecs[i]
-		var vec containers.Vector
-		if pkgVec.Length() == 0 {
-			vec = containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator)
-		} else {
-			vec = containers.ToTNVector(pkgVec, common.DebugAllocator)
+		mobat, release, err := reader.LoadColumns(ctx, idxes, nil, block.GetID(), common.DebugAllocator)
+		if err != nil {
+			return err
 		}
-		deltaBat.AddVector(objectInfoSchemaAttr[i], vec)
+		defer release()
+		bat := containers.NewBatch()
+		defer bat.Close()
+		for i := range objectInfoSchemaAttr {
+			pkgVec := mobat.Vecs[i]
+			var vec containers.Vector
+			if pkgVec.Length() == 0 {
+				vec = containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator)
+			} else {
+				vec = containers.ToTNVector(pkgVec, common.DebugAllocator)
+			}
+			bat.AddVector(objectInfoSchemaAttr[i], vec)
+		}
+		if i == 0 {
+			sm.Rebuild(bat, &sm.objects, &sm.pitr.objects, &sm.iscp.objects)
+		} else {
+			sm.Rebuild(bat, &sm.tombstones, &sm.pitr.tombstones, &sm.iscp.tombstones)
+		}
 	}
-	sm.Rebuild(deltaBat, &sm.tombstones, &sm.pitr.tombstones, &sm.pitr.tombstones)
-	if len(bs) == 2 {
+	if len(bs) < 4 {
+		if file.hasCatalog {
+			sm.Lock()
+			clear(sm.pendingCatalog.objects)
+			clear(sm.pendingCatalog.tombstones)
+			sm.Unlock()
+		}
 		return nil
 	}
 	var pending specialTableInfo
