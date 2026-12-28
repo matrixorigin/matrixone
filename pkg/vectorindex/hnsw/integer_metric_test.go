@@ -89,9 +89,9 @@ func TestIntegerCosineTopK(t *testing.T) {
 	})
 }
 
-// Keep the last term separate from the common prefix. Each pair is one
-// integer apart, even when both public float32 scores have the same bits.
-func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe T) {
+// Moving one unit between the last two coordinates changes the dot product
+// by exactly one, even at the first dimension that can exceed float32 precision.
+func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe, high T) {
 	t.Helper()
 	mp := mpool.MustNewZero()
 	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", mp))
@@ -107,7 +107,8 @@ func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe T
 	for i := range q {
 		q[i], row[i] = probe, base
 	}
-	q[n-1] = 1
+	q[n-2], q[n-1] = high, high-1
+	var dots [5]int64
 	// Each shard's local best must survive LIMIT 1. The global best is
 	// in the second shard and has the largest key, to challenge key ties.
 	for _, ids := range [][]int64{{1, 3}, {2, 4}} {
@@ -116,11 +117,13 @@ func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe T
 		search.Indexes = append(search.Indexes, idx)
 		idx.Bounds = BaseBounds(int32(typ))
 		for _, id := range ids {
-			row[n-1] = T(id)
+			row[n-2], row[n-1] = high-4+T(id), high-T(id)
+			for i, x := range row {
+				dots[id] += int64(x) * int64(q[i])
+			}
 			require.NoError(t, idx.Add(id, row))
 		}
 	}
-	prefix := int64(n-1) * int64(base) * int64(probe)
 	check := func(rt vectorindex.RuntimeConfig, want ...int64) {
 		t.Helper()
 		keys, scores, err := search.Search(proc, q, rt)
@@ -128,7 +131,7 @@ func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe T
 		require.Equal(t, want, keys)
 		require.Len(t, scores, len(want))
 		for i, id := range want {
-			require.Equal(t, float64(-prefix-id), scores[i])
+			require.Equal(t, -float64(dots[id]), scores[i])
 		}
 	}
 	check(vectorindex.RuntimeConfig{Limit: 1}, 4)
@@ -155,10 +158,10 @@ func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe T
 }
 
 func TestWideIntegerInnerProduct(t *testing.T) {
-	t.Run("uint8", func(t *testing.T) { checkWideIP[uint8](t, types.T_array_uint8, 2048, 255, 255) })
-	t.Run("positive int8", func(t *testing.T) { checkWideIP[int8](t, types.T_array_int8, 2048, 127, 127) })
-	t.Run("negative int8", func(t *testing.T) { checkWideIP[int8](t, types.T_array_int8, 2048, -128, 127) })
-	t.Run("maximum dimension", func(t *testing.T) { checkWideIP[uint8](t, types.T_array_uint8, types.MaxArrayDimension, 255, 255) })
+	t.Run("first wide uint8", func(t *testing.T) { checkWideIP[uint8](t, types.T_array_uint8, 259, 255, 255, 255) })
+	t.Run("first wide int8", func(t *testing.T) { checkWideIP[int8](t, types.T_array_int8, 1025, -128, -128, 127) })
+	t.Run("negative int8", func(t *testing.T) { checkWideIP[int8](t, types.T_array_int8, 2048, -128, 127, 127) })
+	t.Run("maximum dimension", func(t *testing.T) { checkWideIP[uint8](t, types.T_array_uint8, types.MaxArrayDimension, 255, 255, 255) })
 }
 
 func TestIntegerIPDistanceWidth(t *testing.T) {
