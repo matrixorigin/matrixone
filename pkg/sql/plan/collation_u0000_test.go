@@ -6804,3 +6804,391 @@ func TestR28UnifiedCollationInvariants(t *testing.T) {
 		require.LessOrEqual(t, visits, int64(4*64), "depth-64 LOWER chain performed %d uncached visits (expected O(k) <= %d)", visits, 4*64)
 	})
 }
+
+func TestR30DualReviewClosureFixes(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	registerDDL := func(name, ddl string, tblID uint64) {
+		t.Helper()
+		p, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		td := p.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = tblID
+		mock.ctxt.objects[name] = &planpb.ObjectRef{Obj: int64(tblID), SchemaName: "tpch", ObjName: name}
+		mock.ctxt.tables[name] = td
+	}
+
+	buildWithCtx := func(compCtx CompilerContext, sql string) (*planpb.Plan, error) {
+		t.Helper()
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		defer stmt.Free()
+		return BuildPlan(compCtx, stmt, false)
+	}
+
+	rootProjectLikeMatchers := func(p *planpb.Plan) []string {
+		qry := p.GetQuery()
+		root := qry.Nodes[qry.Steps[len(qry.Steps)-1]]
+		var out []string
+		for _, expr := range root.ProjectList {
+			_ = visitPlanExprTree(expr, func(e *planpb.Expr) error {
+				if fn := e.GetF(); fn != nil && fn.Func != nil {
+					switch strings.ToLower(fn.Func.ObjName) {
+					case "like":
+						if len(fn.Args) >= 1 && fn.Args[0].Typ.EnumEncoding == types.EnumCollationGeneralCI {
+							out = append(out, "like:general_ci")
+						} else {
+							out = append(out, "like:raw")
+						}
+					case "_uca0900_ai_ci_like":
+						out = append(out, "_uca0900_ai_ci_like")
+					case "_unicode_ci_like":
+						if len(fn.Args) == 4 {
+							out = append(out, "_unicode_ci_like:as_cs")
+						} else {
+							out = append(out, "_unicode_ci_like:uni")
+						}
+					}
+				}
+				return nil
+			})
+		}
+		return out
+	}
+
+	exprHasGeneralCILike := func(root *planpb.Expr) bool {
+		found := false
+		_ = visitPlanExprTree(root, func(e *planpb.Expr) error {
+			if fn := e.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "like") &&
+				len(fn.Args) >= 1 && fn.Args[0].Typ.EnumEncoding == types.EnumCollationGeneralCI {
+				found = true
+			}
+			return nil
+		})
+		return found
+	}
+
+	exprHasValidatingUTF8Cast := func(root *planpb.Expr) bool {
+		found := false
+		_ = visitPlanExprTree(root, func(e *planpb.Expr) error {
+			fn := e.GetF()
+			if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.ObjName, "cast") || len(fn.Args) < 2 {
+				return nil
+			}
+			srcOID := types.T(fn.Args[0].Typ.Id)
+			dstOID := types.T(e.Typ.Id)
+			if isCharacterPlanOID(dstOID) && fn.Args[1].Typ.EnumEncoding == uint32(types.CharsetUTF8) &&
+				(srcOID == types.T_binary || srcOID == types.T_varbinary || srcOID == types.T_blob ||
+					(fn.Args[0].GetLit() != nil && fn.Args[0].GetLit().IsBin)) {
+				found = true
+			}
+			return nil
+		})
+		return found
+	}
+
+	planHasValidatingUTF8Cast := func(p *planpb.Plan) bool {
+		for _, n := range p.GetQuery().GetNodes() {
+			for _, e := range n.ProjectList {
+				if exprHasValidatingUTF8Cast(e) {
+					return true
+				}
+			}
+			for _, e := range n.FilterList {
+				if exprHasValidatingUTF8Cast(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	registerDDL("r30_ai",
+		"CREATE TABLE r30_ai ("+
+			"id INT PRIMARY KEY, "+
+			"v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci"+
+			") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+		9301)
+	registerDDL("r30_g",
+		"CREATE TABLE r30_g ("+
+			"id INT PRIMARY KEY, "+
+			"g VARCHAR(12) COLLATE utf8mb4_general_ci"+
+			") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci",
+		9302)
+	registerDDL("r30_k",
+		"CREATE TABLE r30_k ("+
+			"id INT PRIMARY KEY, "+
+			"k VARBINARY(12)"+
+			")",
+		9303)
+	registerDDL("r30_plain",
+		"CREATE TABLE r30_plain ("+
+			"id INT PRIMARY KEY, "+
+			"x VARCHAR(12)"+
+			")",
+		9304)
+
+	// Fix 1: slotMemo, adoptWalkResult, and lookupSetOpCache preserve hasUserVar so
+	// shared derived-column subtrees never poison query-level likeExprMemo.
+	t.Run("Fix1_SlotMemoUserVarPropagation", func(t *testing.T) {
+		genCtx := &mockUserVarValueCompilerCtx{
+			mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+				CompilerContext: mock.CurrentContext(),
+				vars: map[string]struct {
+					kind     vector.PrepareParamKind
+					identity uint8
+				}{
+					"r30_g": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+				},
+			},
+		}
+		_, err := buildWithCtx(genCtx,
+			"SELECT CONCAT(d2.c1, d2.c2), v LIKE d2.c2, v = d2.c2 "+
+				"FROM r30_ai CROSS JOIN (SELECT d1.s AS c1, d1.s AS c2 FROM (SELECT @r30_g AS s UNION ALL SELECT '') d1) d2")
+		require.ErrorContains(t, err, "Illegal mix of collations")
+
+		binCtx := &mockUserVarValueCompilerCtx{
+			mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+				CompilerContext: mock.CurrentContext(),
+				vars: map[string]struct {
+					kind     vector.PrepareParamKind
+					identity uint8
+				}{
+					"r30_b": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationUTF8Bin)},
+				},
+			},
+		}
+		pBin, err := buildWithCtx(binCtx,
+			"SELECT CONCAT(d2.c1, d2.c2), v LIKE d2.c2, v = d2.c2 "+
+				"FROM r30_ai CROSS JOIN (SELECT d1.s AS c1, d1.s AS c2 FROM (SELECT CONCAT(@r30_b, '') AS s) d1) d2")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pBin)
+		require.Equal(t, []string{"like:raw"}, rootProjectLikeMatchers(pBin))
+		require.False(t, planHasFunc(pBin, "_uca0900_ai_ci_key"))
+	})
+
+	// Fix 2: Separate Pass-1 vs Pass-2 set-op caches so Pass-2 resolution never mutates
+	// Pass-1 results or makes cold/warm resolveExpr(resolveVars=false) column-order dependent.
+	t.Run("Fix2_SeparatePass1Pass2SetOpCache", func(t *testing.T) {
+		genCtx := &mockUserVarValueCompilerCtx{
+			mockUserVarCompilerCtx: &mockUserVarCompilerCtx{
+				CompilerContext: mock.CurrentContext(),
+				vars: map[string]struct {
+					kind     vector.PrepareParamKind
+					identity uint8
+				}{
+					"r30_g": {kind: vector.PrepareParamNone, identity: uint8(types.EnumCollationGeneralCI)},
+				},
+			},
+		}
+
+		pA, err := buildWithCtx(genCtx,
+			"SELECT d.s LIKE 'a', g LIKE d.s FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pA)
+		require.Equal(t, []string{"like:raw", "like:general_ci"}, rootProjectLikeMatchers(pA))
+
+		pB, err := buildWithCtx(genCtx,
+			"SELECT g LIKE d.s, d.s LIKE 'a' FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pB)
+		require.Equal(t, []string{"like:general_ci", "like:raw"}, rootProjectLikeMatchers(pB))
+
+		// Verify equality, IN, and BETWEEN are equally column-order independent.
+		for _, pair := range [][2]string{
+			{
+				"SELECT d.s = 'a', g = d.s FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d",
+				"SELECT g = d.s, d.s = 'a' FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d",
+			},
+			{
+				"SELECT d.s IN ('a', 'z'), g IN (d.s, 'z') FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d",
+				"SELECT g IN (d.s, 'z'), d.s IN ('a', 'z') FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d",
+			},
+			{
+				"SELECT d.s BETWEEN 'a' AND 'a', g BETWEEN d.s AND d.s FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d",
+				"SELECT g BETWEEN d.s AND d.s, d.s BETWEEN 'a' AND 'a' FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d",
+			},
+		} {
+			p1, e1 := buildWithCtx(genCtx, pair[0])
+			require.NoError(t, e1, pair[0])
+			assertNoPlannerOnlyCollationInPlan(t, p1)
+			r1 := p1.GetQuery().Nodes[p1.GetQuery().Steps[len(p1.GetQuery().Steps)-1]]
+			require.False(t, exprHasFuncName(r1.ProjectList[0], "_enum_general_ci_key") || exprHasFuncName(r1.ProjectList[0], "_enum_general_ci_compare"), pair[0])
+			require.True(t, exprHasFuncName(r1.ProjectList[1], "_enum_general_ci_key") || exprHasFuncName(r1.ProjectList[1], "_enum_general_ci_compare"), pair[0])
+
+			p2, e2 := buildWithCtx(genCtx, pair[1])
+			require.NoError(t, e2, pair[1])
+			assertNoPlannerOnlyCollationInPlan(t, p2)
+			r2 := p2.GetQuery().Nodes[p2.GetQuery().Steps[len(p2.GetQuery().Steps)-1]]
+			require.True(t, exprHasFuncName(r2.ProjectList[0], "_enum_general_ci_key") || exprHasFuncName(r2.ProjectList[0], "_enum_general_ci_compare"), pair[1])
+			require.False(t, exprHasFuncName(r2.ProjectList[1], "_enum_general_ci_key") || exprHasFuncName(r2.ProjectList[1], "_enum_general_ci_compare"), pair[1])
+		}
+
+		// ORDER BY on UNION ALL evaluates two fresh ColRef pointers directly against
+		// the Node_UNION_ALL slot: key-order must not leak Pass-2 general_ci into s = 'a'.
+		for _, pair := range [][2]string{
+			{
+				"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+					"ORDER BY (s = ('a' COLLATE utf8mb4_general_ci)) DESC, (s = 'a') DESC, id ASC",
+				"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+					"ORDER BY (s = 'a') DESC, (s = ('a' COLLATE utf8mb4_general_ci)) DESC, id ASC",
+			},
+			{
+				"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+					"ORDER BY (s LIKE ('a' COLLATE utf8mb4_general_ci)) DESC, (s LIKE 'a') DESC, id ASC",
+				"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+					"ORDER BY (s LIKE 'a') DESC, (s LIKE ('a' COLLATE utf8mb4_general_ci)) DESC, id ASC",
+			},
+		} {
+			pFirst, eFirst := buildWithCtx(genCtx, pair[0])
+			require.NoError(t, eFirst, pair[0])
+			assertNoPlannerOnlyCollationInPlan(t, pFirst)
+			var pFirstProj *planpb.Node
+			for _, n := range pFirst.GetQuery().Nodes {
+				if n != nil && n.NodeType == planpb.Node_PROJECT && len(n.ProjectList) >= 4 {
+					pFirstProj = n
+					break
+				}
+			}
+			require.NotNil(t, pFirstProj, pair[0])
+			// ProjectList[2] is the collated key; ProjectList[3] is the uncollated key (s = 'a' / s LIKE 'a').
+			require.False(t,
+				exprHasFuncName(pFirstProj.ProjectList[3], "_enum_general_ci_key") ||
+					exprHasFuncName(pFirstProj.ProjectList[3], "_enum_general_ci_compare") ||
+					exprHasGeneralCILike(pFirstProj.ProjectList[3]),
+				pair[0])
+
+			pSecond, eSecond := buildWithCtx(genCtx, pair[1])
+			require.NoError(t, eSecond, pair[1])
+			assertNoPlannerOnlyCollationInPlan(t, pSecond)
+			var pSecondProj *planpb.Node
+			for _, n := range pSecond.GetQuery().Nodes {
+				if n != nil && n.NodeType == planpb.Node_PROJECT && len(n.ProjectList) >= 4 {
+					pSecondProj = n
+					break
+				}
+			}
+			require.NotNil(t, pSecondProj, pair[1])
+			// ProjectList[2] is the uncollated key; ProjectList[3] is the collated key.
+			require.False(t,
+				exprHasFuncName(pSecondProj.ProjectList[2], "_enum_general_ci_key") ||
+					exprHasFuncName(pSecondProj.ProjectList[2], "_enum_general_ci_compare") ||
+					exprHasGeneralCILike(pSecondProj.ProjectList[2]),
+				pair[1])
+		}
+
+		// Direct cold/warm unit check against the Node_UNION_ALL slot itself:
+		// E1 (Pass-1) -> E1 (Pass-2) -> E1 (Pass-1) & cold clone E2 (Pass-1) must
+		// agree on provisional legacy/4 with hasUserVar=true, varsResolved=false.
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+			"SELECT @r30_g AS s UNION ALL SELECT ''", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		builder := NewQueryBuilder(planpb.Query_SELECT, genCtx, false, true)
+		rootID, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
+		require.NoError(t, err)
+		rootCtx := builder.ctxByNode[rootID]
+		// ProjectList[0] of the UNION's top Node_PROJECT is a ColRef pointing directly at Node_UNION_ALL.
+		e1 := builder.qry.Nodes[rootID].ProjectList[0]
+		e2 := DeepCopyExpr(e1)
+		wPass1Cold := &likeCollationWalk{ctx: t.Context(), builder: builder, resolveVars: false}
+		res1Before := wPass1Cold.resolveExpr(e1, rootCtx)
+		require.Equal(t, uint32(types.EnumCollationLegacy), res1Before.col.identity)
+		require.True(t, res1Before.hasUserVar)
+		require.False(t, res1Before.varsResolved)
+
+		wPass2 := &likeCollationWalk{ctx: t.Context(), builder: builder, resolveVars: true}
+		res1Resolved := wPass2.resolveExpr(e1, rootCtx)
+		require.Equal(t, uint32(types.EnumCollationGeneralCI), res1Resolved.col.identity)
+		require.Equal(t, uint32(2), res1Resolved.col.rank)
+		require.True(t, res1Resolved.hasUserVar)
+		require.True(t, res1Resolved.varsResolved)
+
+		wPass1After := &likeCollationWalk{ctx: t.Context(), builder: builder, resolveVars: false}
+		res1After := wPass1After.resolveExpr(e1, rootCtx)
+		res2After := wPass1After.resolveExpr(e2, rootCtx)
+		require.Equal(t, res1Before.col, res1After.col)
+		require.Equal(t, res1After.col, res2After.col)
+		require.Equal(t, uint32(types.EnumCollationLegacy), res2After.col.identity)
+		require.True(t, res2After.hasUserVar)
+		require.False(t, res2After.varsResolved)
+	})
+
+	// Fix 3: Complete hasBinary propagation across TABLE_SCAN, fallbacks, and rank-0 functions.
+	t.Run("Fix3_CompleteHasBinaryPropagation", func(t *testing.T) {
+		pConcat, err := buildSingleStmt(mock, t,
+			"SELECT CONCAT('A' COLLATE utf8mb4_0900_ai_ci, k) = 'Aa' FROM r30_k")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pConcat)
+		require.True(t, planHasFunc(pConcat, "_uca0900_ai_ci_key"))
+		require.True(t, planHasValidatingUTF8Cast(pConcat))
+
+		pCase1, err := buildSingleStmt(mock, t,
+			"SELECT CASE WHEN id = 1 THEN k ELSE 'a' COLLATE utf8mb4_0900_ai_ci END FROM r30_k")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pCase1)
+		case1Root := pCase1.GetQuery().Nodes[pCase1.GetQuery().Steps[len(pCase1.GetQuery().Steps)-1]]
+		require.True(t, isCharacterPlanOID(types.T(case1Root.ProjectList[0].Typ.Id)))
+		require.True(t, exprHasValidatingUTF8Cast(case1Root.ProjectList[0]))
+
+		pCase2, err := buildSingleStmt(mock, t,
+			"SELECT CASE WHEN id = 2 THEN 'a' COLLATE utf8mb4_0900_ai_ci ELSE k END FROM r30_k")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pCase2)
+		case2Root := pCase2.GetQuery().Nodes[pCase2.GetQuery().Steps[len(pCase2.GetQuery().Steps)-1]]
+		require.True(t, isCharacterPlanOID(types.T(case2Root.ProjectList[0].Typ.Id)))
+		case2Fn := case2Root.ProjectList[0].GetF()
+		require.NotNil(t, case2Fn)
+		require.False(t, exprHasValidatingUTF8Cast(case2Fn.Args[1]))
+		require.True(t, exprHasValidatingUTF8Cast(case2Fn.Args[2]))
+
+		// Rank-0 explicit COLLATE wrapping a character function with a binary child arm.
+		pRank0Fn, err := buildSingleStmt(mock, t,
+			"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) = (CONCAT(x, d.y) COLLATE utf8mb4_0900_ai_ci) "+
+				"FROM r30_plain CROSS JOIN (SELECT 0xff AS y) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pRank0Fn)
+		require.True(t, planHasValidatingUTF8Cast(pRank0Fn))
+
+		// Equal-rank implicit 0900_ai_ci column + VARBINARY k keeps binary winning.
+		pEqRank, err := buildSingleStmt(mock, t,
+			"SELECT CASE WHEN r30_k.id = 2 THEN v ELSE k END, v = k FROM r30_ai CROSS JOIN r30_k")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pEqRank)
+		eqRoot := pEqRank.GetQuery().Nodes[pEqRank.GetQuery().Steps[len(pEqRank.GetQuery().Steps)-1]]
+		require.False(t, isCharacterPlanOID(types.T(eqRoot.ProjectList[0].Typ.Id)))
+		require.False(t, planHasFunc(pEqRank, "_uca0900_ai_ci_key"))
+		require.False(t, planHasValidatingUTF8Cast(pEqRank))
+	})
+
+	// Fix 4: coerceWeakerBinaryExpr drills into rank-2 EnumCollationLegacy functions
+	// when an enclosing explicit rank-0 collation wins.
+	t.Run("Fix4_DrillLegacyFuncUnderExplicitRank0", func(t *testing.T) {
+		pConcat, err := buildSingleStmt(mock, t,
+			"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) = CONCAT(x, d.y) "+
+				"FROM r30_plain CROSS JOIN (SELECT 0xff AS y) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pConcat)
+		require.True(t, planHasFunc(pConcat, "_uca0900_ai_ci_key"))
+		require.True(t, planHasValidatingUTF8Cast(pConcat))
+
+		pIf, err := buildSingleStmt(mock, t,
+			"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) = IF(id = 2, x, d.y) "+
+				"FROM r30_plain CROSS JOIN (SELECT 0xff AS y) d")
+		require.NoError(t, err)
+		assertNoPlannerOnlyCollationInPlan(t, pIf)
+		require.True(t, planHasFunc(pIf, "_uca0900_ai_ci_key"))
+		// Validating cast must live lazily on arm 2 (d.y), NOT on arm 1 (x).
+		ifRoot := pIf.GetQuery().Nodes[pIf.GetQuery().Steps[len(pIf.GetQuery().Steps)-1]]
+		var ifFn *planpb.Function
+		_ = visitPlanExprTree(ifRoot.ProjectList[0], func(e *planpb.Expr) error {
+			if fn := e.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "if") {
+				ifFn = fn
+			}
+			return nil
+		})
+		require.NotNil(t, ifFn)
+		require.False(t, exprHasValidatingUTF8Cast(ifFn.Args[1]))
+		require.True(t, exprHasValidatingUTF8Cast(ifFn.Args[2]))
+	})
+}

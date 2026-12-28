@@ -348,14 +348,15 @@ type QueryBuilder struct {
 	equalityRowBounds                map[*plan.Expr]float64
 
 	// Domain metadata is reused only while this statement is being planned.
-	enumDomains               map[enumDomainKey]*enumDomainInfo
-	lastEnumDomain            *enumDomainInfo
-	setOpLikeCollations       map[[2]int32]likeWalkResult
-	setOpFlatBranches         map[[2]int32][]setOpBranchExpr
-	likeTableDeclCache        map[*TableDef]likeTableDeclCache
-	likeExprMemo              map[likeExprMemoKey]likeWalkResult
-	boundEnumVarExprs         map[*plan.Expr]struct{}
-	likeResolveUncachedVisits int
+	enumDomains                 map[enumDomainKey]*enumDomainInfo
+	lastEnumDomain              *enumDomainInfo
+	setOpLikeCollations         map[[2]int32]likeWalkResult
+	setOpLikeCollationsResolved map[[2]int32]likeWalkResult
+	setOpFlatBranches           map[[2]int32][]setOpBranchExpr
+	likeTableDeclCache          map[*TableDef]likeTableDeclCache
+	likeExprMemo                map[likeExprMemoKey]likeWalkResult
+	boundEnumVarExprs           map[*plan.Expr]struct{}
+	likeResolveUncachedVisits   int
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32

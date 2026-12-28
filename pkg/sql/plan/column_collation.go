@@ -1014,28 +1014,53 @@ func (w *likeCollationWalk) nodeDefaultTag(nodeID int32) int32 {
 
 func adoptWalkResult(res likeWalkResult) likeWalkResult {
 	if !res.ok {
-		return likeWalkResult{}
+		return likeWalkResult{hasUserVar: res.hasUserVar, varsResolved: res.varsResolved}
 	}
 	if res.col.hasConflict() {
-		return likeWalkResult{col: res.col, ok: true}
+		return likeWalkResult{
+			col:          res.col,
+			ok:           true,
+			hasUserVar:   res.hasUserVar,
+			varsResolved: res.varsResolved,
+		}
 	}
 	isBin := res.col.identity == uint32(types.CharsetBinary)
 	if res.weak && res.col.rank > 2 {
-		return likeWalkResult{col: res.col, ok: true, weak: true, hasBinary: isBin}
+		return likeWalkResult{
+			col:          res.col,
+			ok:           true,
+			weak:         true,
+			hasBinary:    isBin,
+			hasUserVar:   res.hasUserVar,
+			varsResolved: res.varsResolved,
+		}
 	}
-	return likeWalkResult{col: stringCollation{identity: res.col.identity, rank: 2}, ok: true, hasBinary: isBin}
+	return likeWalkResult{
+		col:          stringCollation{identity: res.col.identity, rank: 2},
+		ok:           true,
+		hasBinary:    isBin,
+		hasUserVar:   res.hasUserVar,
+		varsResolved: res.varsResolved,
+	}
 }
 
 func (w *likeCollationWalk) adopt(src *Expr, srcCtx *BindContext, base stringCollation) likeWalkResult {
+	baseBin := base.colIdentityIsBinary()
 	if src == nil {
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	}
 	res := w.resolveExpr(src, srcCtx)
 	if !res.ok {
 		if exprIsUnknownString(src) {
-			return likeWalkResult{}
+			return likeWalkResult{hasUserVar: res.hasUserVar, varsResolved: res.varsResolved}
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{
+			col:          base,
+			ok:           true,
+			hasBinary:    baseBin,
+			hasUserVar:   res.hasUserVar,
+			varsResolved: res.varsResolved,
+		}
 	}
 	return adoptWalkResult(res)
 }
@@ -1044,34 +1069,43 @@ func (w *likeCollationWalk) resolveNodeOutput(
 	nodeID, relPos, colPos int32,
 	base stringCollation,
 ) likeWalkResult {
+	baseBin := base.colIdentityIsBinary()
 	if nodeID < 0 || int(nodeID) >= len(w.builder.qry.Nodes) || colPos < 0 {
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	}
 	node := w.builder.qry.Nodes[nodeID]
 	if node == nil {
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	}
 
 	key := likeNodeSlotKey{nodeID: nodeID, relPos: relPos, colPos: colPos, identity: base.identity, rank: base.rank}
 	if cached, ok := w.slotMemo[key]; ok {
+		if cached.hasUserVar {
+			w.sawUserVar = true
+		}
 		return cached
 	}
 	if w.inStack[key] {
 		w.hitCycle = true
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	}
 	if w.inStack == nil {
 		w.inStack = make(map[likeNodeSlotKey]bool)
 	}
 	w.inStack[key] = true
 	prevCycle := w.hitCycle
+	prevUserVar := w.sawUserVar
 	w.hitCycle = false
+	w.sawUserVar = false
 
 	res := w.resolveNodeOutputUncached(node, nodeID, relPos, colPos, base)
 
 	subtreeHitCycle := w.hitCycle
+	subtreeUserVar := w.sawUserVar
 	delete(w.inStack, key)
 	w.hitCycle = prevCycle || subtreeHitCycle
+	w.sawUserVar = prevUserVar || subtreeUserVar
+	res.hasUserVar = res.hasUserVar || subtreeUserVar
 	if !subtreeHitCycle {
 		if w.slotMemo == nil {
 			w.slotMemo = make(map[likeNodeSlotKey]likeWalkResult)
@@ -1086,13 +1120,20 @@ func (w *likeCollationWalk) resolveSetBranch(nodeID, colPos int32, base stringCo
 		if cur := w.builder.qry.Nodes[nodeID]; cur != nil &&
 			cur.NodeType == plan.Node_PROJECT && colPos >= 0 && int(colPos) < len(cur.ProjectList) && cur.ProjectList[colPos] != nil {
 			src := cur.ProjectList[colPos]
-			if res := w.resolveExpr(src, likeNodeBindCtx(w.builder, nodeID)); res.ok {
+			res := w.resolveExpr(src, likeNodeBindCtx(w.builder, nodeID))
+			if res.ok {
 				return res
 			}
 			if exprIsUnknownString(src) {
-				return likeWalkResult{}
+				return likeWalkResult{hasUserVar: res.hasUserVar, varsResolved: res.varsResolved}
 			}
-			return likeWalkResult{col: base, ok: true}
+			return likeWalkResult{
+				col:          base,
+				ok:           true,
+				hasBinary:    base.colIdentityIsBinary(),
+				hasUserVar:   res.hasUserVar,
+				varsResolved: res.varsResolved,
+			}
 		}
 	}
 	return w.resolveNodeOutput(nodeID, w.nodeDefaultTag(nodeID), colPos, base)
@@ -1100,6 +1141,14 @@ func (w *likeCollationWalk) resolveSetBranch(nodeID, colPos int32, base stringCo
 
 func (w *likeCollationWalk) lookupSetOpCache(nodeID, colPos int32) (likeWalkResult, bool) {
 	key := [2]int32{nodeID, colPos}
+	if w.resolveVars {
+		if resolved, ok := w.builder.setOpLikeCollationsResolved[key]; ok {
+			if resolved.hasUserVar {
+				w.sawUserVar = true
+			}
+			return resolved, true
+		}
+	}
 	cached, ok := w.builder.setOpLikeCollations[key]
 	if !ok {
 		return likeWalkResult{}, false
@@ -1112,7 +1161,10 @@ func (w *likeCollationWalk) lookupSetOpCache(nodeID, colPos int32) (likeWalkResu
 			if !cached.ok {
 				return likeWalkResult{hasUserVar: true}, true
 			}
-			return adoptWalkResult(cached), true
+			out := adoptWalkResult(cached)
+			out.hasUserVar = true
+			out.varsResolved = false
+			return out, true
 		}
 		if flat, hasFlat := w.builder.setOpFlatBranches[key]; hasFlat && len(flat) > 0 {
 			var acc stringCollationAccumulator
@@ -1134,7 +1186,10 @@ func (w *likeCollationWalk) lookupSetOpCache(nodeID, colPos int32) (likeWalkResu
 			}
 			resolved.hasUserVar = true
 			resolved.varsResolved = true
-			w.builder.setOpLikeCollations[key] = resolved
+			if w.builder.setOpLikeCollationsResolved == nil {
+				w.builder.setOpLikeCollationsResolved = make(map[[2]int32]likeWalkResult)
+			}
+			w.builder.setOpLikeCollationsResolved[key] = resolved
 			return resolved, true
 		}
 		return likeWalkResult{}, false
@@ -1153,12 +1208,17 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 	nodeID, relPos, colPos int32,
 	base stringCollation,
 ) likeWalkResult {
+	baseBin := base.colIdentityIsBinary()
 	switch node.NodeType {
 	case plan.Node_TABLE_SCAN:
 		if id, ok := w.resolveTableCollation(node.TableDef, colPos); ok {
-			return likeWalkResult{col: stringCollation{identity: id, rank: base.rank}, ok: true}
+			return likeWalkResult{
+				col:       stringCollation{identity: id, rank: base.rank},
+				ok:        true,
+				hasBinary: id == uint32(types.CharsetBinary),
+			}
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	case plan.Node_PROJECT:
 		if cached, ok := w.lookupSetOpCache(nodeID, colPos); ok {
 			return cached
@@ -1166,7 +1226,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		if int(colPos) < len(node.ProjectList) {
 			return w.adopt(node.ProjectList[colPos], likeNodeBindCtx(w.builder, nodeID), base)
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	case plan.Node_AGG:
 		if len(node.BindingTags) >= 1 && node.BindingTags[0] == relPos && int(colPos) < len(node.GroupBy) {
 			return w.adopt(node.GroupBy[colPos], likeNodeBindCtx(w.builder, nodeID), base)
@@ -1174,7 +1234,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		if len(node.BindingTags) >= 2 && node.BindingTags[1] == relPos && int(colPos) < len(node.AggList) {
 			return w.adopt(node.AggList[colPos], likeNodeBindCtx(w.builder, nodeID), base)
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	case plan.Node_WINDOW:
 		// All Node_WINDOW nodes in one SELECT share windowTag and record their
 		// global column slot in WindowIdx (with optional Node_PARTITION nodes in between).
@@ -1192,7 +1252,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 					if win := cur.WinSpecList[0].GetW(); win != nil && win.WindowFunc != nil {
 						return w.adopt(win.WindowFunc, likeNodeBindCtx(w.builder, curID), base)
 					}
-					return likeWalkResult{col: base, ok: true}
+					return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 				}
 				if len(cur.Children) == 1 {
 					curID = cur.Children[0]
@@ -1211,7 +1271,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 				return w.adopt(win.WindowFunc, subCtx, base)
 			}
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	case plan.Node_DISTINCT, plan.Node_SORT, plan.Node_FILTER, plan.Node_SINK:
 		if len(node.Children) == 1 {
 			childID := node.Children[0]
@@ -1221,7 +1281,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 			}
 			return w.resolveNodeOutput(childID, childRel, colPos, base)
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	case plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
 		// SINK_SCAN reads its materialized sink step; recursive CTEs fix column
 		// types and collations from their non-recursive anchor (SourceStep[0]).
@@ -1232,7 +1292,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 				return w.resolveNodeOutput(srcRootID, w.nodeDefaultTag(srcRootID), colPos, base)
 			}
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	case plan.Node_UNION, plan.Node_UNION_ALL,
 		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
 		plan.Node_MINUS, plan.Node_MINUS_ALL:
@@ -1261,12 +1321,12 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		if sawUnknown {
 			return likeWalkResult{}
 		}
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	default:
 		// Table-backed scans (FUNCTION_SCAN/JSON_TABLE/UNNEST, EXTERNAL_SCAN,
 		// VALUE_SCAN, MATERIAL_SCAN) and other operators must never fall through
 		// to an enclosing BindContext.projects slice.
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 	}
 }
 
@@ -1284,9 +1344,9 @@ func (w *likeCollationWalk) resolveUserVariable(
 			}
 			if err != nil {
 				if expr.Typ.EnumEncoding != types.EnumCollationLegacy {
-					return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
+					return likeWalkResult{col: base, ok: true, weak: base.rank > 2, hasBinary: base.colIdentityIsBinary(), hasUserVar: true}
 				}
-				return likeWalkResult{}
+				return likeWalkResult{hasUserVar: true}
 			}
 			if variable.ValueKindBound {
 				kind = vector.PrepareParamKind(variable.ValueKind)
@@ -1295,13 +1355,13 @@ func (w *likeCollationWalk) resolveUserVariable(
 			if !kind.IsString() {
 				domain = stringCollation{identity: uint32(w.builder.connectionStringCollation()), rank: 5}
 			}
-			return likeWalkResult{col: domain, ok: true, weak: domain.rank > 2}
+			return likeWalkResult{col: domain, ok: true, weak: domain.rank > 2, hasBinary: domain.colIdentityIsBinary(), hasUserVar: true}
 		}
 	}
 	if !variable.ValueKindBound && expr.Typ.EnumEncoding == types.EnumCollationLegacy && !expr.Typ.CollationCoercibilitySet {
-		return likeWalkResult{}
+		return likeWalkResult{hasUserVar: true}
 	}
-	return likeWalkResult{col: base, ok: true, weak: base.rank > 2}
+	return likeWalkResult{col: base, ok: true, weak: base.rank > 2, hasBinary: base.colIdentityIsBinary(), hasUserVar: true}
 }
 
 func (w *likeCollationWalk) resolveExpr(expr *Expr, bindCtx *BindContext) likeWalkResult {
@@ -1371,7 +1431,29 @@ func (w *likeCollationWalk) resolveExprUncached(expr *Expr, bindCtx *BindContext
 		return likeWalkResult{col: base, ok: true, weak: base.rank > 2, hasBinary: baseBin}
 	}
 	if base.rank == 0 {
-		return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
+		childHasBinary := false
+		if fn := expr.GetF(); fn != nil && fn.Func != nil {
+			fnName := strings.ToLower(fn.Func.ObjName)
+			if fnName == "cast" && !fn.SyntaxExplicitCast && len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1] != nil &&
+				isCharacterPlanOID(types.T(expr.Typ.Id)) &&
+				fn.Args[1].Typ.EnumEncoding == types.EnumCollationLegacy && !hasExplicitUTF8MB4Bin(&fn.Args[1].Typ) {
+				if srcOID := types.T(fn.Args[0].Typ.Id); srcOID.IsMySQLString() || srcOID == types.T_any {
+					if cand := w.resolveExpr(fn.Args[0], bindCtx); cand.hasBinary {
+						childHasBinary = true
+					}
+				}
+			} else {
+				for _, idx := range likeFuncValueIndexes(fnName, fn) {
+					if idx < 0 || idx >= len(fn.Args) || fn.Args[idx] == nil {
+						continue
+					}
+					if cand := w.resolveExpr(fn.Args[idx], bindCtx); cand.hasBinary {
+						childHasBinary = true
+					}
+				}
+			}
+		}
+		return likeWalkResult{col: base, ok: true, hasBinary: baseBin || childHasBinary}
 	}
 	if expr.GetLit() != nil {
 		return likeWalkResult{col: base, ok: true, weak: base.rank > 2, hasBinary: baseBin}
@@ -1525,10 +1607,16 @@ func (w *likeCollationWalk) coerceWeakerBinaryExpr(
 	}
 	fnSelected := selected
 	if res.ok {
-		if res.col.hasConflict() || !isCollatedTextIdentity(res.col.identity) {
+		if res.col.hasConflict() {
 			return expr, nil
 		}
-		fnSelected = res.col
+		if isCollatedTextIdentity(res.col.identity) {
+			fnSelected = res.col
+		} else if res.col.identity == types.EnumCollationLegacy && res.col.rank > selected.rank {
+			fnSelected = selected
+		} else {
+			return expr, nil
+		}
 	}
 	var copiedArgs []*Expr
 	for _, idx := range indexes {
@@ -1594,24 +1682,32 @@ func (w *likeCollationWalk) resolveBindCtxExpr(
 ) likeWalkResult {
 	key := likeNodeSlotKey{nodeID: -1, relPos: relPos, colPos: colPos, identity: base.identity, rank: base.rank}
 	if cached, ok := w.slotMemo[key]; ok {
+		if cached.hasUserVar {
+			w.sawUserVar = true
+		}
 		return cached
 	}
 	if w.inStack[key] {
 		w.hitCycle = true
-		return likeWalkResult{col: base, ok: true}
+		return likeWalkResult{col: base, ok: true, hasBinary: base.colIdentityIsBinary()}
 	}
 	if w.inStack == nil {
 		w.inStack = make(map[likeNodeSlotKey]bool)
 	}
 	w.inStack[key] = true
 	prevCycle := w.hitCycle
+	prevUserVar := w.sawUserVar
 	w.hitCycle = false
+	w.sawUserVar = false
 
 	res := w.adopt(src, srcCtx, base)
 
 	subtreeHitCycle := w.hitCycle
+	subtreeUserVar := w.sawUserVar
 	delete(w.inStack, key)
 	w.hitCycle = prevCycle || subtreeHitCycle
+	w.sawUserVar = prevUserVar || subtreeUserVar
+	res.hasUserVar = res.hasUserVar || subtreeUserVar
 	if !subtreeHitCycle {
 		if w.slotMemo == nil {
 			w.slotMemo = make(map[likeNodeSlotKey]likeWalkResult)
@@ -1657,8 +1753,8 @@ func (w *likeCollationWalk) resolveColOrCorr(
 			if win := c.windows[colPos].GetW(); win != nil && win.WindowFunc != nil {
 				return w.resolveBindCtxExpr(relPos, colPos, win.WindowFunc, c, base)
 			}
-			return likeWalkResult{col: base, ok: true}
+			return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 		}
 	}
-	return likeWalkResult{col: base, ok: true}
+	return likeWalkResult{col: base, ok: true, hasBinary: baseBin}
 }

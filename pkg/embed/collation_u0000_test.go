@@ -3024,6 +3024,186 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 											"FROM (SELECT p FROM r27_ai) t CROSS JOIN (SELECT 0xff AS x) z")
 									require.Contains(t, badDeepErr.Error(), "Cannot convert string")
 								})
+
+								// R30 / C18: Dual-review surgical closures (slotMemo user-var, Pass-1/2 set-op cache, hasBinary, legacy drill-down).
+								t.Run("R30_dual_review_closure_wire", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+									exec(`CREATE TABLE r30_g (
+										id INT PRIMARY KEY,
+										g VARCHAR(12) COLLATE utf8mb4_general_ci
+									) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci`)
+									exec("INSERT INTO r30_g VALUES (1, 'a')")
+									exec("CREATE TABLE r30_k (id INT PRIMARY KEY, k VARBINARY(12))")
+									exec("INSERT INTO r30_k VALUES (1, 0xff), (2, 0x61)")
+									exec("CREATE TABLE r30_plain (id INT PRIMARY KEY, x VARCHAR(12))")
+									exec("INSERT INTO r30_plain VALUES (1, 'a')")
+
+									// Fix 1: slotMemo preserves hasUserVar across shared derived columns.
+									t.Run("Fix1_slotMemo_user_var_propagation", func(t *testing.T) {
+										exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+										exec("SET @r30_g = 'A' COLLATE utf8mb4_general_ci")
+										mixErr := queryExpectErr(t,
+											"SELECT CONCAT(d2.c1, d2.c2), v LIKE d2.c2, v = d2.c2 "+
+												"FROM r27_ai CROSS JOIN (SELECT d1.s AS c1, d1.s AS c2 FROM (SELECT @r30_g AS s UNION ALL SELECT '') d1) d2")
+										require.Contains(t, mixErr.Error(), "Illegal mix of collations")
+
+										exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+										exec("SET @r30_b = 'a'")
+										rows, qErr := conn.QueryContext(ctx,
+											"SELECT CONCAT(d2.c1, d2.c2), v LIKE d2.c2, v = d2.c2 "+
+												"FROM r27_ai CROSS JOIN (SELECT d1.s AS c1, d1.s AS c2 FROM (SELECT CONCAT(@r30_b, '') AS s) d1) d2")
+										require.NoError(t, qErr)
+										defer rows.Close()
+										require.True(t, rows.Next())
+										var concatOut string
+										var likeRes, eqRes int
+										require.NoError(t, rows.Scan(&concatOut, &likeRes, &eqRes))
+										require.Equal(t, "aa", concatOut)
+										require.Equal(t, 0, likeRes)
+										require.Equal(t, 0, eqRes)
+										require.False(t, rows.Next())
+										require.NoError(t, rows.Err())
+									})
+
+									// Fix 2: Separate Pass-1 vs Pass-2 set-op cache (column-order independent).
+									t.Run("Fix2_separate_pass1_pass2_set_op_cache", func(t *testing.T) {
+										exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+										exec("SET @r30_g = 'A' COLLATE utf8mb4_general_ci")
+
+										require.Equal(t, []int{0, 1}, queryIntTupleT(t,
+											"SELECT d.s LIKE 'a', g LIKE d.s "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+										require.Equal(t, []int{1, 0}, queryIntTupleT(t,
+											"SELECT g LIKE d.s, d.s LIKE 'a' "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+
+										require.Equal(t, []int{0, 1}, queryIntTupleT(t,
+											"SELECT d.s = 'a', g = d.s "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+										require.Equal(t, []int{1, 0}, queryIntTupleT(t,
+											"SELECT g = d.s, d.s = 'a' "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+
+										require.Equal(t, []int{0, 1}, queryIntTupleT(t,
+											"SELECT d.s IN ('a', 'z'), g IN (d.s, 'z') "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+										require.Equal(t, []int{1, 0}, queryIntTupleT(t,
+											"SELECT g IN (d.s, 'z'), d.s IN ('a', 'z') "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+
+										require.Equal(t, []int{0, 1}, queryIntTupleT(t,
+											"SELECT d.s BETWEEN 'a' AND 'a', g BETWEEN d.s AND d.s "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+										require.Equal(t, []int{1, 0}, queryIntTupleT(t,
+											"SELECT g BETWEEN d.s AND d.s, d.s BETWEEN 'a' AND 'a' "+
+												"FROM r30_g CROSS JOIN (SELECT @r30_g AS s UNION ALL SELECT '') d "+
+												"ORDER BY d.s DESC LIMIT 1", 2))
+
+										// Direct UNION ALL ORDER BY hits Node_UNION_ALL via distinct ColRef clones:
+										// Pass-2 general_ci in key 1 must never poison uncollated s = 'a' / s LIKE 'a' in key 2.
+										for _, q := range []string{
+											"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+												"ORDER BY (s = ('a' COLLATE utf8mb4_general_ci)) DESC, (s = 'a') DESC, id ASC",
+											"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+												"ORDER BY (s = 'a') DESC, (s = ('a' COLLATE utf8mb4_general_ci)) DESC, id ASC",
+											"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+												"ORDER BY (s LIKE ('a' COLLATE utf8mb4_general_ci)) DESC, (s LIKE 'a') DESC, id ASC",
+											"SELECT 1 AS id, @r30_g AS s UNION ALL SELECT 2 AS id, 'a' AS s " +
+												"ORDER BY (s LIKE 'a') DESC, (s LIKE ('a' COLLATE utf8mb4_general_ci)) DESC, id ASC",
+										} {
+											func() {
+												rows, qErr := conn.QueryContext(ctx, q)
+												require.NoError(t, qErr, q)
+												defer rows.Close()
+												var ids []int
+												for rows.Next() {
+													var id int
+													var s string
+													require.NoError(t, rows.Scan(&id, &s), q)
+													ids = append(ids, id)
+												}
+												require.NoError(t, rows.Err(), q)
+												require.Equal(t, []int{2, 1}, ids, q)
+											}()
+										}
+									})
+
+									// Fix 3: Complete hasBinary propagation on VARBINARY columns under explicit rank-0 COLLATE.
+									t.Run("Fix3_complete_hasBinary_propagation", func(t *testing.T) {
+										exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+
+										err1 := queryExpectErr(t,
+											"SELECT CONCAT('A' COLLATE utf8mb4_0900_ai_ci, k) = 'Aa' FROM r30_k WHERE id = 1")
+										require.Contains(t, err1.Error(), "Cannot convert string")
+										require.Equal(t, []int{1}, queryIntTupleT(t,
+											"SELECT CONCAT('A' COLLATE utf8mb4_0900_ai_ci, k) = 'Aa' FROM r30_k WHERE id = 2", 1))
+
+										err2 := queryExpectErr(t,
+											"SELECT CASE WHEN id = 1 THEN k ELSE 'a' COLLATE utf8mb4_0900_ai_ci END FROM r30_k WHERE id = 1")
+										require.Contains(t, err2.Error(), "Cannot convert string")
+
+										// CASE with explicit rank-0 collation returns VARCHAR (not VARBINARY) and stays lazy on untaken 0xff arm.
+										for _, q := range []string{
+											"SELECT CASE WHEN id = 2 THEN 'a' COLLATE utf8mb4_0900_ai_ci ELSE k END FROM r30_k WHERE id = 2",
+											"SELECT CASE WHEN id = 1 THEN 'a' COLLATE utf8mb4_0900_ai_ci ELSE k END FROM r30_k WHERE id = 1",
+										} {
+											func() {
+												rows, qErr := conn.QueryContext(ctx, q)
+												require.NoError(t, qErr, q)
+												defer rows.Close()
+												colTypes, ctErr := rows.ColumnTypes()
+												require.NoError(t, ctErr, q)
+												require.Len(t, colTypes, 1)
+												require.Equal(t, "VARCHAR", strings.ToUpper(colTypes[0].DatabaseTypeName()), q)
+												require.True(t, rows.Next(), q)
+												var val string
+												require.NoError(t, rows.Scan(&val), q)
+												require.Equal(t, "a", val, q)
+												require.False(t, rows.Next(), q)
+												require.NoError(t, rows.Err(), q)
+											}()
+										}
+
+										// Rank-0 explicit COLLATE wrapping CONCAT(x, 0xff) validates weak binary arm.
+										err3 := queryExpectErr(t,
+											"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) = (CONCAT(x, d.y) COLLATE utf8mb4_0900_ai_ci) "+
+												"FROM r30_plain CROSS JOIN (SELECT 0xff AS y) d")
+										require.Contains(t, err3.Error(), "Cannot convert string")
+
+										// Equal-rank implicit 0900_ai_ci column + VARBINARY k keeps binary winning.
+										require.Equal(t, []int{0}, queryIntTupleT(t,
+											"SELECT v = k FROM r27_ai CROSS JOIN r30_k WHERE r30_k.id = 2", 1))
+									})
+
+									// Fix 4: Drill into rank-2 EnumCollationLegacy functions under explicit rank-0 COLLATE.
+									t.Run("Fix4_drill_legacy_func_under_explicit_rank0", func(t *testing.T) {
+										exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+
+										err1 := queryExpectErr(t,
+											"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) = CONCAT(x, d.y) "+
+												"FROM r30_plain CROSS JOIN (SELECT 0xff AS y) d")
+										require.Contains(t, err1.Error(), "Cannot convert string")
+
+										err2 := queryExpectErr(t,
+											"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) = IF(id = 2, x, d.y) "+
+												"FROM r30_plain CROSS JOIN (SELECT 0xff AS y) d")
+										require.Contains(t, err2.Error(), "Cannot convert string")
+
+										// Lazy untaken 0xff arm & valid 0x61 controls succeed cleanly.
+										require.Equal(t, []int{1, 1, 1}, queryIntTupleT(t,
+											"SELECT ('A' COLLATE utf8mb4_0900_ai_ci) = IF(id = 1, x, d_bad.y), "+
+												"('A' COLLATE utf8mb4_0900_ai_ci) = IF(id = 2, x, d_ok.y), "+
+												"('AA' COLLATE utf8mb4_0900_ai_ci) = CONCAT(x, d_ok.y) "+
+												"FROM r30_plain CROSS JOIN (SELECT 0xff AS y) d_bad CROSS JOIN (SELECT 0x61 AS y) d_ok", 3))
+									})
+								})
 							})
 						})
 					})
