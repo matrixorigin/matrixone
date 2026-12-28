@@ -3813,6 +3813,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
 	var unicodeOutputs []int
+	var literalOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -3886,6 +3887,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					branches[i] = branch.results[columnIdx]
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
+				// Legacy literals need no physical conversion. Preserve their
+				// resolved rank on the set output, even when casts wrap a branch.
+				if !hasSetCollation && setCollation.identity == types.EnumCollationLegacy && setCollation.rank == 4 {
+					literalOutputs = append(literalOutputs, columnIdx)
+				}
 				if hasSetCollation {
 					setCollation.apply(&targetType)
 					// Resolve the logical domain in each branch before casts
@@ -3965,6 +3971,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			if i < len(ctx.headings) {
 				builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
 			}
+		}
+		for _, idx := range literalOutputs {
+			(stringCollation{identity: types.EnumCollationLegacy, rank: 4}).apply(&projectList[idx].Typ)
 		}
 		// Keep the resolved identity on intermediate set outputs too. A
 		// repeated UNION may also become a DISTINCT on this projection.
@@ -4478,7 +4487,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if builder.qry.Nodes[lastNodeID].NodeType != plan.Node_PROJECT {
 		for i := 0; i < resultLen; i++ {
 			ctx.results = append(ctx.results, &plan.Expr{
-				Typ: ctx.projects[i].Typ,
+				Typ: *projectedColumnType(ctx.projects[i]),
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
 						RelPos: resultSourceTag,
@@ -5381,8 +5390,8 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			return
 		}
 		if effectiveSelectLockInfo != nil && effectiveSelectLockInfo.LockType == tree.SelectLockForUpdateSkipLocked {
-			if lockNode == nil || len(lockNode.LockTargets) != 1 || astLimit != nil || lockNode.LockTargets[0].HasPartitionCol {
-				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target without LIMIT")
+			if lockNode == nil || len(lockNode.LockTargets) != 1 || lockNode.LockTargets[0].HasPartitionCol {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target")
 			}
 			lockNode.ExtraOptions = LockSkipLocked
 			lockNode.LockTargets[0].RequireExactRows = true
@@ -5507,6 +5516,33 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 
 		if astLimit != nil && lockNode != nil {
+			if lockNode.ExtraOptions == LockSkipLocked {
+				// An accepted lock is a result row only for row-preserving
+				// projections. Never count input rows toward a group or DISTINCT limit.
+				if ctx.isDistinct || ctx.isGroupingSet || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 ||
+					len(ctx.windows) > 0 || len(ctx.times) > 0 || ctx.sampleFunc.hasSampleFunc ||
+					len(boundHavingList) > 0 || (havingBinder != nil && havingBinder.rowAlias != nil) ||
+					builder.sqlCalcFoundRows || astTimeWindow != nil {
+					return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED LIMIT requires a row-preserving projection")
+				}
+				// Order candidates before probing. A top-N here would lose
+				// later candidates when one of the first N rows is busy.
+				if _, literal := getLiteralUint64(boundCountExpr); !literal || boundOffsetExpr != nil || rankOption != nil {
+					return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a literal LIMIT without OFFSET")
+				}
+				if len(boundOrderBys) != 0 {
+					keys := make([]*plan.OrderBySpec, len(boundOrderBys))
+					for i, order := range boundOrderBys {
+						col := order.Expr.GetCol()
+						if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) || ctx.projects[col.ColPos].GetCol() == nil {
+							return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED LIMIT requires column order keys")
+						}
+						keys[i] = &plan.OrderBySpec{Expr: DeepCopyExpr(ctx.projects[col.ColPos]), Flag: order.Flag}
+					}
+					nodeID = builder.appendSortNode(ctx, nodeID, keys)
+				}
+				lockNode.Limit = DeepCopyExpr(boundCountExpr)
+			}
 			lockNode.Children[0] = nodeID
 			nodeID = builder.appendNode(lockNode, ctx)
 		}
@@ -7511,7 +7547,7 @@ func (builder *QueryBuilder) bindSelectClause(
 
 	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
 	// A columns-only descriptor lacks the relation identity used by the reader.
-	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
+	if !builder.sqlCalcFoundRows && !builder.isForUpdate && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {
@@ -10626,7 +10662,9 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
 			pos = raw
 		}
-		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
+		// The transparent result slot after ORDER BY or DISTINCT must
+		// retain the original expression's collation precedence.
+		ref := GetColExpr(*projectedColumnType(ctx.projects[pos]), sourceTag, pos)
 		// HAVING read the shared, unrounded slot. Apply its visible type in
 		// the existing result projection without re-evaluating the alias.
 		if display, ok := ctx.quotients.columns[pos]; ok && !ctx.division.working {

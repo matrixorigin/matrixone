@@ -87,6 +87,59 @@ func TestEncodeAndDecodeWithChecksum(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestExpiredDeadlineDoesNotCorruptBatch(t *testing.T) {
+	codec := NewMessageCodec("", func() Message { return &codecBodyMessage{} }, WithCodecEnableChecksum())
+	out := buf.NewByteBuf(1024)
+	defer out.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Unix(1, 0))
+	defer cancelExpired()
+
+	encode := func(ctx context.Context, id uint64) error {
+		msg := &codecBodyMessage{id: id, body: make([]byte, 256)}
+		return codec.Encode(RPCMessage{Ctx: ctx, Message: msg}, out, nil)
+	}
+	// Reuse the connection buffer as after a previous successful flush.
+	require.NoError(t, encode(ctx, 4))
+	require.NoError(t, encode(ctx, 5))
+	out.Reset()
+
+	// A request may expire between the backend's initial check and header
+	// encoding. The writer still flushes the other requests in the batch.
+	require.NoError(t, encode(ctx, 1))
+	require.ErrorContains(t, encode(expired, 2), "timeout has invalid deadline")
+	require.NoError(t, encode(ctx, 3))
+
+	for _, id := range []uint64{1, 3} {
+		value, ok, err := codec.Decode(out)
+		require.NoError(t, err)
+		require.True(t, ok)
+		msg := value.(RPCMessage)
+		msg.Cancel()
+		require.Equal(t, id, msg.Message.GetID())
+	}
+	require.Zero(t, out.Readable())
+}
+
+func TestHeaderEncodeFailureRestoresBufferAndPayload(t *testing.T) {
+	codec := newTestCodec().(*messageCodec)
+	codec.AddHeaderCodec(&failingContextHeaderCodec{})
+	out := buf.NewByteBuf(64)
+	defer out.Close()
+	_, err := out.Write([]byte("prior frame"))
+	require.NoError(t, err)
+	offset := out.GetWriteOffset()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	msg := newTestMessage(1)
+	msg.SetPayloadField([]byte("payload"))
+	err = codec.Encode(RPCMessage{Ctx: ctx, Message: msg}, out, io.Discard)
+	require.Error(t, err)
+	require.Equal(t, offset, out.GetWriteOffset())
+	require.Equal(t, []byte("payload"), msg.GetPayloadField())
+}
+
 func TestEncodeAndDecodeWithCompress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.TODO(), time.Hour*10)
 	defer cancel()

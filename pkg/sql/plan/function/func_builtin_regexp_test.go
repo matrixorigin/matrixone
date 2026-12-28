@@ -1051,7 +1051,7 @@ func Test_BuiltIn_RegexpSubstrMatchType(t *testing.T) {
 		{name: "null_match_type_skips_bad_pattern", subject: "", pattern: "[", pos: 1, occ: 1, nullSubj: true, nullMT: true, wantNull: true},
 		{name: "invalid_pattern", subject: "abc", pattern: "[", pos: 1, occ: 1, mt: "i", wantErr: true},
 		{name: "bad_pos", subject: "abc", pattern: "a", pos: 5, occ: 1, mt: "i", wantErr: true},
-		{name: "bad_occurrence", subject: "abc", pattern: "a", pos: 1, occ: 0, mt: "i", wantErr: true},
+		{name: "zero_occurrence", subject: "abc", pattern: "a", pos: 1, occ: 0, mt: "i", want: "a"},
 		{name: "huge_occurrence_no_oom", subject: "abc", pattern: "a", pos: 1, occ: 1 << 40, mt: "i", wantNull: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2084,14 +2084,13 @@ func Test_BuiltIn_RegexpR3CRLFExtendedAndPrecedence(t *testing.T) {
 		require.Contains(t, err.Error(), "missing closing ]")
 		require.NotContains(t, err.Error(), "Index out of bounds")
 
-		// 5-arg valid pattern + bad pos/occ still returns Index out of bounds.
+		// A bad position errors, while occurrence zero selects the first match.
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("abc", false), mkI64(0), mkI64(1), mkStr("i", false)})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "Index out of bounds")
 
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("abc", false), mkI64(1), mkI64(0), mkStr("i", false)})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "Index out of bounds")
+		require.NoError(t, err)
 
 		// Legacy 4-arg control: invalid pos still precedes pattern compile.
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("[", false), mkI64(0), mkI64(1)})
@@ -2457,9 +2456,15 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 			ok, info = cReplace.RunAndFree()
 			require.True(t, ok, "replace: %s", info)
 
+			// Test flag precedence with compatible operand domains. Mixed
+			// binary/text operands fail before flag processing (3995).
+			patternType := str
+			if tc.charset == types.CharsetBinary {
+				patternType.Charset = types.CharsetBinary
+			}
 			cLike := NewFunctionTestCase(proc, []FunctionTestInput{
 				NewFunctionTestInput(subjType, []string{"Abc"}, nil),
-				NewFunctionTestConstInput(str, []string{"abc"}, nil),
+				NewFunctionTestConstInput(patternType, []string{"abc"}, nil),
 				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
 			}, NewFunctionTestResult(boolType, false, []bool{wantLikeAbc}, nil),
 				newOpBuiltInRegexp().builtInRegexpLike)
@@ -2706,4 +2711,29 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 		ok, info = cReplace.RunAndFree()
 		require.True(t, ok, info)
 	})
+}
+
+func TestRegexpArgumentWireDiagnostics(t *testing.T) {
+	op := newOpBuiltInRegexp()
+	check := func(err error, code uint16, state string) {
+		t.Helper()
+		var e *moerr.Error
+		require.ErrorAs(t, err, &e)
+		require.Equal(t, code, e.MySQLCode())
+		require.Equal(t, state, e.SqlState())
+	}
+	_, err := op.regMap.regularInstr("abc", "abc", 0, 1, 0)
+	check(err, 3686, "HY000")
+	_, err = op.regMap.regularInstr("abc", "abc", 1, 1, 2)
+	check(err, 1210, "HY000")
+	_, err = op.regMap.regularInstr("", "abc", 1, 1, 0)
+	check(err, 3685, "HY000")
+	_, err = op.regMap.regularReplace("abc", "abc", "x", 0, 1)
+	check(err, 1583, "42000")
+	_, err = getPureMatchType("4", false)
+	check(err, 1210, "HY000")
+	found, value, err := op.regMap.regularSubstr("abc", "abc abc", 1, 0)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "abc", value)
 }

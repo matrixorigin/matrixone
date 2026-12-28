@@ -17,6 +17,9 @@ package plan
 import (
 	"context"
 	"fmt"
+	"math"
+	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -1680,6 +1683,79 @@ func forceCastExprWithName(ctx context.Context, expr *Expr, targetType Type, fun
 	}, nil
 }
 
+// The parser keeps a leading minus outside fractional literals. Fold
+// only that sign for TINYINT(1), leaving general expressions to the binder.
+func insertNumericLiteral(expr tree.Expr, typ *types.Type) *tree.NumVal {
+	if n, ok := expr.(*tree.NumVal); ok {
+		return n
+	}
+	if typ.Oid != types.T_int8 || typ.Width != 1 {
+		return nil
+	}
+	expr = unwrapParenExpr(expr)
+	neg := false
+	for {
+		u, ok := expr.(*tree.UnaryExpr)
+		if !ok {
+			break
+		}
+		switch u.Op {
+		case tree.UNARY_MINUS:
+			neg = !neg
+		case tree.UNARY_PLUS:
+		default:
+			return nil
+		}
+		expr = unwrapParenExpr(u.Expr)
+	}
+	n, ok := expr.(*tree.NumVal)
+	if !ok || (n.ValType != tree.P_float64 && n.ValType != tree.P_decimal) {
+		return nil
+	}
+	if !neg {
+		return n
+	}
+	if n.ValType == tree.P_decimal {
+		return tree.NewNumVal("-"+n.String(), "-"+n.String(), true, tree.P_decimal)
+	}
+	v, _ := n.Float64()
+	return tree.NewNumVal(-v, "-"+n.String(), true, tree.P_float64)
+}
+
+// Round exact decimal tokens at the first fractional digit. Converting
+// 0.49999999999999999 to float64 first would turn it into a tie.
+func tinyIntOneLiteral(n *tree.NumVal) (int8, bool) {
+	token := n.String()
+	if token == "" || strings.ContainsAny(token, "eE") {
+		v, ok := n.Float64()
+		rounded := math.Round(v)
+		if !ok || rounded < math.MinInt8 || rounded > math.MaxInt8 {
+			return 0, false
+		}
+		return int8(rounded), true
+	}
+	magnitude, negative := strings.CutPrefix(token, "-")
+	whole, fraction, _ := strings.Cut(magnitude, ".")
+	if whole == "" {
+		whole = "0"
+	}
+	v, err := strconv.ParseUint(whole, 10, 8)
+	if err != nil {
+		return 0, false
+	}
+	if len(fraction) > 0 && fraction[0] >= '5' {
+		v++
+	}
+	signed := int64(v)
+	if negative {
+		signed = -signed
+	}
+	if signed < math.MinInt8 || signed > math.MaxInt8 {
+		return 0, false
+	}
+	return int8(signed), true
+}
+
 func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool) (*plan.Expr, error) {
 	if numVal.ValType == tree.P_null || numVal.ValType == tree.P_nulltext {
 		return makePlan2NullConstExprWithType(), nil
@@ -1699,6 +1775,15 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		return MakePlan2Uint64ConstExprWithType(num), err
 	case types.T_int8:
+		// For the MySQL alias, round fractional literals before the
+		// range check. Ordinary TINYINT keeps its existing conversion.
+		if colType.Width == 1 && (numVal.ValType == tree.P_float64 || numVal.ValType == tree.P_decimal) {
+			rounded, ok := tinyIntOneLiteral(numVal)
+			if !ok {
+				return nil, moerr.NewOutOfRange(proc.Ctx, "tinyint", numVal.String())
+			}
+			return MakePlan2Int8ConstExprWithType(rounded), nil
+		}
 		canInsert, num, err := util.SetInsertValueNumber[int8](proc, numVal, colType)
 		if err != nil || !canInsert {
 			return nil, err
@@ -1930,7 +2015,7 @@ func buildValueScan(
 						continue
 					}
 				}
-				if nv, ok := r[i].(*tree.NumVal); ok && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
+				if nv := insertNumericLiteral(r[i], &colTyp); nv != nil && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
 					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
 					if err != nil {
 						return err

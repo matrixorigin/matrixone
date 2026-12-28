@@ -16,6 +16,7 @@ package mergesort
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"runtime"
@@ -205,6 +206,9 @@ func GetTransferMap(rowCnt int) []api.TransferDestPos {
 
 var ErrNoMoreBlocks = moerr.NewInternalErrorNoCtx("no more blocks")
 
+// ErrMergeTargetDropped aborts all inputs, unlike ErrNoMoreBlocks.
+var ErrMergeTargetDropped = moerr.NewInternalErrorNoCtx("merge target table or database dropped")
+
 // TransferTable holds the block-to-block row mapping produced by a merge or flush.
 // It supports two formats:
 //   - Slab-based (from merger): a single contiguous allocation indexed by
@@ -325,7 +329,7 @@ func DoMergeAndWrite(
 		int8(commitEntry.Level),
 	)
 	defer func() {
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrMergeTargetDropped) {
 			logutil.Error(
 				"[MERGE-ERROR]",
 				zap.String("task", mergehost.Name()),

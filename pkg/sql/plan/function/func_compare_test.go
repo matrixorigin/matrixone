@@ -21,7 +21,9 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -806,5 +808,172 @@ func TestNullSafeEqualFn(t *testing.T) {
 		fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, nullSafeEqualFn)
 		s, info = fc.Run()
 		require.True(t, s, info, tc.info)
+	}
+}
+
+func TestJSONNumericComparison(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	docs := []string{"1", "1.5", "\"1\"", "true", "false", "[1]", "{}", "null", "null", "1", "9007199254740993", "0.123456789123456789"}
+	for i, doc := range docs {
+		data, err := encodeJsonOrderingParam([]byte(doc))
+		require.NoError(t, err)
+		docs[i] = string(data)
+	}
+	for _, mode := range []int64{JSONCompareEquality, JSONCompareOrdering, JSONCompareNullSafe} {
+		modes := make([]int64, len(docs))
+		for i := range modes {
+			modes[i] = mode
+		}
+		inputs := []FunctionTestInput{
+			NewFunctionTestInput(types.T_json.ToType(), docs, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 9007199254740992, 1}, []bool{false, false, false, false, false, false, false, false, true, true, false, false}),
+			NewFunctionTestInput(types.T_int64.ToType(), modes, nil),
+		}
+		null := mode != JSONCompareNullSafe
+		want := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, -1}, []bool{false, false, false, false, false, false, false, null, null, null, false, false})
+		tc := NewFunctionTestCase(proc, inputs, want, jsonNumericCompare)
+		ok, info := tc.RunAndFree()
+		require.True(t, ok, info)
+	}
+}
+
+func TestJSONNumericEqualityKeys(t *testing.T) {
+	// Equality used for a join must agree with the same comparison against
+	// a constant, including scale changes and the approximate SQL domain.
+	for _, tc := range []struct {
+		doc    string
+		peer   any
+		domain types.T
+		equal  bool
+	}{
+		{"1.5", int64(1), types.T_int64, false},
+		{"1.0", int64(1), types.T_int64, true},
+		{"-1e2", int64(-100), types.T_int64, true},
+		{"1e3", uint64(1000), types.T_uint64, true},
+		{"-0.0", int64(0), types.T_int64, true},
+		{"-0.0", float64(0), types.T_float64, true},
+		{"0.1", float64(float32(0.1)), types.T_float32, true},
+		{"0.1", float64(float32(0.1)), types.T_float64, false},
+		{"1e100", float64(math.MaxFloat32), types.T_float32, false},
+		{"9007199254740993", int64(9007199254740992), types.T_int64, false},
+		{"18446744073709551615", uint64(math.MaxUint64), types.T_uint64, true},
+		{"1.0", newTypedByteJson(bytejson.TpCodeDecimal, "1.000"), types.T_decimal64, true},
+		{"1e-100", newTypedByteJson(bytejson.TpCodeDecimal, "0.000"), types.T_decimal128, false},
+		{"true", int64(1), types.T_int64, false},
+		{`"1"`, int64(1), types.T_int64, false},
+	} {
+		doc, err := types.ParseStringToByteJson(tc.doc)
+		require.NoError(t, err)
+		peer, err := bytejson.CreateByteJSON(tc.peer)
+		require.NoError(t, err)
+		cmp, err := compareJSONNumber(doc, peer, tc.domain == types.T_float32)
+		require.NoError(t, err)
+		require.Equal(t, tc.equal, cmp == 0, tc.doc)
+		if tc.domain.IsInteger() {
+			require.Equal(t, tc.equal, jsonIntegerValue(doc) == jsonIntegerValue(peer), tc.doc)
+			continue
+		}
+		left, err := appendJSONNumericKey(nil, doc, tc.domain)
+		require.NoError(t, err)
+		right, err := appendJSONNumericKey(nil, peer, tc.domain)
+		require.NoError(t, err)
+		require.Equal(t, tc.equal, string(left) == string(right), tc.doc)
+	}
+}
+
+func TestJSONNumericParameterTypes(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	data, err := encodeJsonOrderingParam([]byte(`"1"`))
+	require.NoError(t, err)
+	doc, err := vector.NewConstBytes(types.T_json.ToType(), data, 1, proc.Mp())
+	require.NoError(t, err)
+	defer doc.Free(proc.Mp())
+	arg, err := vector.NewConstBytes(types.T_text.ToType(), []byte("1"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer arg.Free(proc.Mp())
+	mode, err := vector.NewConstFixed(types.T_int64.ToType(), JSONCompareEquality, 1, proc.Mp())
+	require.NoError(t, err)
+	defer mode.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+	defer result.Free()
+	for _, tc := range []struct {
+		kind vector.PrepareParamKind
+		want int64
+	}{
+		{vector.PrepareParamInteger, 1},
+		{vector.PrepareParamNone, 0},
+		{vector.PrepareParamDecimal, 1},
+		{vector.PrepareParamFloat, 1},
+	} {
+		arg.SetPrepareParamKind(tc.kind)
+		require.NoError(t, result.PreExtendAndReset(1))
+		require.NoError(t, jsonNumericCompare([]*vector.Vector{doc, arg, mode}, result, proc, 1, nil))
+		require.False(t, result.GetResultVector().IsNull(0))
+		require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[int64](result.GetResultVector(), 0))
+	}
+}
+
+func TestJSONIntegerKeyDecimalZero(t *testing.T) {
+	for _, v := range []string{"-0", "0.00", "0e-5", "0e20", "-0.00e-5"} {
+		require.Equal(t, types.Decimal128{}, jsonIntegerValue(newTypedByteJson(bytejson.TpCodeDecimal, v)), v)
+	}
+}
+
+func TestJSONIntegralDoubleAgainstExactPeers(t *testing.T) {
+	// The shortest decimal that round-trips to 2^60 is 24 larger than
+	// its exact value. Use the stored binary value as the independent oracle.
+	for _, tc := range []struct {
+		value float64
+		peer  any
+		want  int
+	}{
+		{1 << 60, int64(1 << 60), 0},
+		{1 << 60, int64(1<<60 - 1), 1},
+		{1 << 60, int64(1<<60 + 1), -1},
+		{1 << 60, int64(1152921504606847000), -1},
+		{-1 << 60, int64(-1 << 60), 0},
+		{-1 << 60, int64(-1152921504606847000), 1},
+		{-1 << 63, int64(math.MinInt64), 0},
+		{1 << 63, int64(math.MaxInt64), 1},
+		{1 << 63, uint64(1 << 63), 0},
+		{1 << 63, uint64(9223372036854776000), -1},
+		{1 << 64, uint64(math.MaxUint64), 1},
+		{1 << 60, "1152921504606846976.00", 0},
+		{1 << 60, "1152921504606846976.01", -1},
+		{1 << 64, "18446744073709551616", 0},
+		{-1 << 64, "-18446744073709551616", 0},
+		{1 << 80, "1208925819614629174706176", 0},
+		{1 << 80, "1208925819614629200000000", -1},
+		{0.1, "0.10", 0},
+		{1 << 60, float64(1152921504606847000), 0},
+	} {
+		doc, err := bytejson.CreateByteJSON(tc.value)
+		require.NoError(t, err)
+		peer, err := bytejson.CreateByteJSON(tc.peer)
+		require.NoError(t, err)
+		domain := types.T_int64
+		switch n := tc.peer.(type) {
+		case string:
+			domain = types.T_decimal128
+			peer = newTypedByteJson(bytejson.TpCodeDecimal, n)
+		case float64:
+			domain = types.T_float64
+		case uint64:
+			domain = types.T_uint64
+		}
+		cmp, err := compareJSONNumber(doc, peer, false)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, cmp, "comparison of %v with %v", tc.value, tc.peer)
+		if domain.IsInteger() {
+			assert.Equal(t, tc.want == 0, jsonIntegerValue(doc) == jsonIntegerValue(peer), "integer key for %v and %v", tc.value, tc.peer)
+			continue
+		}
+		a, err := appendJSONNumericKey(nil, doc, domain)
+		require.NoError(t, err)
+		b, err := appendJSONNumericKey(nil, peer, domain)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want == 0, string(a) == string(b), "key for %v and %v", tc.value, tc.peer)
 	}
 }
