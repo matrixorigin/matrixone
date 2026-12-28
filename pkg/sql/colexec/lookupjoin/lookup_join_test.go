@@ -458,7 +458,8 @@ func TestLookupJoinFinalRound(t *testing.T) {
 	}{
 		{"last round", 2, 1, true},
 		{"later reuse", 3, 1, false},
-		{"selective", 2, 5, true},
+		{"half the forecast", 2, 4, true},
+		{"similar estimate", 2, 5, false},
 		{"too many rows", 2, 6, false},
 		{"same estimate", 2, 8, false},
 		{"no estimate", 2, 0, false},

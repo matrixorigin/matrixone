@@ -131,14 +131,15 @@ func (op *LookupJoin) shouldBuildFull(count, limit int) bool {
 
 	// A few high-fanout keys can greatly overestimate a larger round.
 	// In the last round there is no later use of a full build. Allow a
-	// selective IN filter at the planner's usual limits when the table
-	// average predicts fewer rows. Count all previous work and leave
+	// selective IN filter only if the table average cuts the forecast
+	// at least in half. A smaller disagreement is weak evidence of
+	// skew in the earlier rounds. Count all previous work and leave
 	// room to collect the next (normally empty) round under both caps.
 	if int64(ctr.rounds)+1 == op.LastRound && op.RowsPerKey > 0 &&
 		count > ctr.lookedUp && count <= plan2.InFilterCardLimitNonPK &&
 		hashed < float64(limit) && ctr.rounds+1 < maxLookupRounds && ctr.blocks < (lookupScans-1)*op.TableBlocks {
 		planned := op.RowsPerKey * float64(count)
-		if planned < estimate && hashed+planned < float64(op.TableRows)*plan2.InFilterSelectivityLimit {
+		if 2*planned <= estimate && hashed+planned < float64(op.TableRows)*plan2.InFilterSelectivityLimit {
 			ctr.finalLookup = true
 			return false
 		}
