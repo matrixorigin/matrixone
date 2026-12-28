@@ -236,6 +236,10 @@ async function issuingRun(api, repo, grant) {
   return run;
 }
 
+function pending(run) {
+  return ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(run.status);
+}
+
 function failed(run) {
   return run.status === 'completed' && ['failure', 'cancelled', 'timed_out'].includes(run.conclusion);
 }
@@ -252,14 +256,14 @@ async function committedGrant(api, repo, { id, grant, text }, wait) {
   const proof = 'Confirm ' + receipt(text);
   for (let attempt = 0; ; attempt++) {
     const run = await issuingRun(api, repo, grant);
-    if (['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(run.status)) return null;
+    if (pending(run)) return null;
     if (run.status !== 'completed' || run.conclusion !== 'success') throw Error('Untrusted grant origin');
     const { job, step } = await receiptEvidence(api, repo, run);
     if (job?.conclusion === 'success' && step?.name === proof && step.conclusion === 'success') return grant;
 
     // GitHub can report run success before the jobs endpoint shows its last step.
     // Retry incomplete results only, never a different digest or a failed step.
-    if (attempt >= 2 || (job?.conclusion && job.conclusion !== 'success') ||
+    if (!wait || attempt >= 2 || (job?.conclusion && job.conclusion !== 'success') ||
         (step && step.name !== proof) || (step?.conclusion && step.conclusion !== 'success')) break;
     await wait(3000);
     const [current] = await records(api, repo, grant.head, grant.key, grant.repository);
@@ -584,9 +588,20 @@ async function livePull(api, repo, repository, number) {
   return pr;
 }
 
+// Only diagnose a timeout. A matching workflow can never replace a receipt.
+async function syncAdmission(api, repo, pr, sender) {
+  let match;
+  for await (const run of workflowHistory(api, repo, pr, admissionWorkflow, pr.head.sha)) {
+    if (run.display_title !== 'CI admission PR ' + pr.number || run.actor?.id !== sender.id) continue;
+    if (match) throw Error('Multiple admission runs for this revision. Inspect External CI admission.');
+    match = run;
+  }
+  return match?.run_attempt === 1 ? match : undefined;
+}
+
 // The caller uses the same decision before shared jobs and at CI Required.
 // An empty decision never selects a test job or publishes a required result.
-async function admit({ github, context, env = process.env, wait = sleep, now = Date.now }) {
+async function admit({ github, context, env = process.env, wait = sleep, now = Date.now, onPending }) {
   const { payload, repo, eventName } = context;
   const { pull_request: pr, repository, action, sender } = payload;
   const api = github.rest;
@@ -622,8 +637,12 @@ async function admit({ github, context, env = process.env, wait = sleep, now = D
   // wait for a test runner. Failed, unrelated or superseded receipts stop.
   let checkSource = update || (sync && !isWriter);
   const deadline = now() + 240000;
+  let finalRead;
   for (let poll = 0; ; poll++) {
     const [record] = await records(api, repo, expected.head, expected.key, repository.id);
+    if (finalRead && record?.grant.run !== finalRead.run) break;
+    if (finalRead?.record && (record.id !== finalRead.record.id || record.text !== finalRead.record.text))
+      throw Error('Admission receipt changed during verification');
     if (record) {
       const { grant } = record;
       // A reviewed helper push and its verified merges remain external
@@ -639,7 +658,7 @@ async function admit({ github, context, env = process.env, wait = sleep, now = D
         if (grant.historyOnly !== false) return '';
         if (sync && grant.before !== payload.before) return '';
         if (wake && (grant.event !== 'issue_comment' || grant.depth !== 0)) return '';
-        if (await committedGrant(api, repo, record, wait)) {
+        if (await committedGrant(api, repo, record, finalRead ? undefined : wait)) {
           await verifyBase(api, repo, grant.base, expected.base);
           await verifyEvidence({ github, repo, pr: live, grant });
           const latest = await current();
@@ -657,12 +676,30 @@ async function admit({ github, context, env = process.env, wait = sleep, now = D
       if (run && failed(run)) return '';
       checkSource = update && run?.status !== 'completed';
     }
-    if (poll >= 24 || now() + 10000 > deadline)
-      throw Error(isWriter ? 'Missing writer submission receipt. Ask the writer to push a new commit.' :
-        'No matching approval. Review the current head and post /ok-to-test with its full SHA.');
-    await wait(10000);
-    await current();
+    if (finalRead) break;
+    if (poll < 24 && now() + 10000 <= deadline) {
+      await wait(10000);
+      await current();
+      continue;
+    }
+
+    if (!sync) break;
+    const run = await syncAdmission(api, repo, live, sender);
+    if (!run || (record && record.grant.run !== run.id)) break;
+    const url = 'https://github.com/' + repository.full_name + '/actions/runs/' + run.id;
+    if (pending(run) && !run.conclusion) {
+      onPending?.('CI admission is still ' + run.status.replace('_', ' ') + '. See ' + url +
+        ' for progress. Once the receipt succeeds, select Re-run all jobs on this MatrixOne ALL CI run.');
+      return '';
+    }
+    if (failed(run)) throw Error('CI admission ended with ' + run.conclusion + '. Inspect ' + url);
+    if (run.status !== 'completed' || run.conclusion !== 'success') break;
+    // Admission may have finished since the last read. Recheck the same
+    // run once through the normal verification path without sleeping.
+    finalRead = { run: run.id, record };
   }
+  throw Error(isWriter ? 'Missing writer submission receipt. Check External CI admission for this commit.' :
+    'No matching approval. Review the current head and post /ok-to-test with its full SHA.');
 }
 
 // Only the protected label caller publishes a check explicitly. Native
