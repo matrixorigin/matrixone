@@ -14345,7 +14345,9 @@ func TestShowWhereConditionIsPredicate(t *testing.T) {
 
 func TestNativeTruncateCommitBoundary(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	oldPu := getPuIfPresent("")
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	defer setPu("", oldPu)
 	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
 	defer ses.Close()
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))

@@ -60,6 +60,10 @@ begin;
 insert into t2 values (7,7);
 execute tr;
 insert into t1 values (8);
+-- A different connection must not see the write preceding the prepared TRUNCATE.
+-- @session:id=2&user=sys:dump&password=111
+select count(*) from truncate_table_3.t2 where a = 7;
+-- @session
 rollback;
 select a from t1;
 select count(*) from t2;

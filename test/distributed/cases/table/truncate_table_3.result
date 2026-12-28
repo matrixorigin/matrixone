@@ -84,6 +84,9 @@ begin;
 insert into t2 values (7,7);
 execute tr;
 insert into t1 values (8);
+select count(*) from truncate_table_3.t2 where a = 7;
+count(*)
+0
 rollback;
 select a from t1;
 a
