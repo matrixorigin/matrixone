@@ -42,11 +42,12 @@ type memoryCacheBacking interface {
 }
 
 type MemCache struct {
-	reads       cacheReads
-	cache       memoryCacheBacking
-	counterSets []*perfcounter.CounterSet
-	callbacksMu [256]sync.Mutex
-	postGet     []CacheCallbackFunc
+	reads         cacheReads
+	cache         memoryCacheBacking
+	counterSets   []*perfcounter.CounterSet
+	callbacks     [256]memCacheCallbackState
+	postGet       []CacheCallbackFunc
+	postEvictOnly bool
 
 	// allocator is dedicated to this cache. Do not use DefaultCacheDataAllocator
 	// here: that would merge unrelated FileService caches into one allocator
@@ -273,8 +274,159 @@ func recomputeMemoryCachePressureTargetLocked(now int64) (int64, int64) {
 	return percent, deadline
 }
 
+type memCacheNotification struct {
+	key       fscache.CacheKey
+	value     s3fifo.DataValue
+	callbacks []CacheCallbackFunc
+	seq       uint64
+	postSet   bool
+}
+
+type memCacheCallbackState struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
+	notifying bool
+	// Only removals wait here. Insertions wait on cond instead, so a stalled
+	// callback cannot let repeated completed Sets grow an unbounded backlog.
+	pending []memCacheNotification
+}
+
+func (m *MemCache) callbackState(key fscache.CacheKey) *memCacheCallbackState {
+	return &m.callbacks[maphash.Comparable(memCacheCallbackSeed, key)%uint64(len(m.callbacks))]
+}
+
 func (m *MemCache) callbacksLock(key fscache.CacheKey) *sync.Mutex {
-	return &m.callbacksMu[maphash.Comparable(memCacheCallbackSeed, key)%uint64(len(m.callbacksMu))]
+	return &m.callbackState(key).mu
+}
+
+// waitForDrain applies insertion backpressure without making the caller a drainer.
+// The active callback and every removal it accepted finish before insertion returns.
+func (s *memCacheCallbackState) waitForDrain() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.notifying {
+		s.cond.Wait()
+	}
+}
+
+// notify serializes a shard's callbacks without holding its mutex while caller code runs.
+// Insertions preserve the cache's backpressure. A removal during a callback retains its
+// value and returns early, allowing DeletePaths to reenter the shard's active callback.
+func (s *memCacheCallbackState) notify(cache *s3fifo.DataCache, n memCacheNotification) {
+	if s.startOrQueue(n) {
+		s.drain(cache, n)
+	}
+}
+
+func (s *memCacheCallbackState) startOrQueue(n memCacheNotification) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n.postSet {
+		for s.notifying {
+			s.cond.Wait()
+		}
+	} else if s.notifying {
+		n.value.Retain()
+		s.pending = append(s.pending, n)
+		return false
+	}
+	s.notifying = true
+	return true
+}
+
+func (s *memCacheCallbackState) deliver(cache *s3fifo.DataCache, n memCacheNotification) {
+	currentSeq, cached := cache.CurrentSeq(n.key)
+	deliver := currentSeq == n.seq
+	if n.postSet {
+		deliver = deliver && cached
+	} else {
+		deliver = deliver || !cached
+	}
+	if deliver {
+		for _, fn := range n.callbacks {
+			fn(n.key, n.value.Data)
+		}
+	}
+}
+
+// drainPending delivers removals accepted during an active callback. Cleanup
+// takes the recursive path only when a callback or release panics; successful
+// notifications remain iterative, and unwinding continues after all cleanup.
+// The empty decision, idle transition and wakeup share one critical section:
+// a later removal becomes the next drainer instead of being stranded.
+func (s *memCacheCallbackState) drainPending(cache *s3fifo.DataCache) {
+	for {
+		s.mu.Lock()
+		if len(s.pending) == 0 {
+			s.notifying = false
+			s.cond.Broadcast()
+			s.mu.Unlock()
+			return
+		}
+		n := s.pending[0]
+		s.pending[0] = memCacheNotification{}
+		s.pending = s.pending[1:]
+		s.mu.Unlock()
+
+		completed := false
+		released := false
+		func() {
+			defer func() {
+				if !completed {
+					s.drainPending(cache)
+				}
+			}()
+			defer func() {
+				if !released {
+					released = true
+					n.value.Release()
+				}
+			}()
+			s.deliver(cache, n)
+			released = true
+			n.value.Release()
+			completed = true
+		}()
+	}
+}
+
+func (s *memCacheCallbackState) drain(cache *s3fifo.DataCache, n memCacheNotification) {
+	retained := false
+	finished := false
+	// Separate defers ensure that a release or callback panic cannot skip the
+	// remaining accepted removals or leave inserting goroutines blocked.
+	defer func() {
+		if !finished {
+			s.drainPending(cache)
+		}
+	}()
+	defer func() {
+		if !finished && retained {
+			n.value.Release()
+		}
+	}()
+
+	for {
+		s.deliver(cache, n)
+		if retained {
+			retained = false
+			n.value.Release()
+		}
+
+		s.mu.Lock()
+		if len(s.pending) == 0 {
+			s.notifying = false
+			s.cond.Broadcast()
+			finished = true
+			s.mu.Unlock()
+			return
+		}
+		n = s.pending[0]
+		s.pending[0] = memCacheNotification{}
+		s.pending = s.pending[1:]
+		s.mu.Unlock()
+		retained = true
+	}
 }
 
 func NewMemCache(
@@ -315,11 +467,15 @@ func newMemCacheWithMetricScope(
 	cacheAllocator, arenaAllocator := newMemoryCacheDataAllocator()
 	ret = &MemCache{
 		counterSets:       counterSets,
+		postEvictOnly:     callbacks != nil && len(callbacks.PostSet) == 0 && len(callbacks.PostEvict) > 0,
 		allocator:         cacheAllocator,
 		uncachedAllocator: newBytesAllocator(ioAllocator()),
 		arenaAllocator:    arenaAllocator,
 		allocatorGauges:   allocatorGauges,
 		metricKey:         memoryCacheMetricKey{scope: metricScope, name: name},
+	}
+	for i := range ret.callbacks {
+		ret.callbacks[i].cond = sync.NewCond(&ret.callbacks[i].mu)
 	}
 	ret.transientDecoder.cache = ret
 
@@ -329,20 +485,21 @@ func newMemCacheWithMetricScope(
 		backingOverheadBytes.Add(float64(size - value.LogicalSize))
 		capacityBytes.Set(float64(capacityFunc()))
 		ret.refreshAllocatorMetrics(false)
-		if callbacks == nil || len(callbacks.PostSet) == 0 {
+		if callbacks == nil || len(callbacks.PostSet) == 0 && len(callbacks.PostEvict) == 0 {
 			return
 		}
-		// The key's notifications are serialized and given only while this value is still
-		// the cached one, so that a later removal is never notified before it.
-		callbackLock := ret.callbacksLock(key)
-		callbackLock.Lock()
-		defer callbackLock.Unlock()
-		if currentSeq, ok := dataCache.CurrentSeq(key); !ok || currentSeq != seq {
+		state := ret.callbackState(key)
+		if len(callbacks.PostSet) == 0 {
+			state.waitForDrain()
 			return
 		}
-		for _, fn := range callbacks.PostSet {
-			fn(key, value.Data)
-		}
+		state.notify(dataCache, memCacheNotification{
+			key:       key,
+			value:     value,
+			callbacks: callbacks.PostSet,
+			seq:       seq,
+			postSet:   true,
+		})
 	}
 
 	onRemove := func(key fscache.CacheKey, value s3fifo.DataValue, size int64, seq uint64, _ s3fifo.Reason) {
@@ -354,15 +511,12 @@ func newMemCacheWithMetricScope(
 		if callbacks == nil || len(callbacks.PostEvict) == 0 {
 			return
 		}
-		callbackLock := ret.callbacksLock(key)
-		callbackLock.Lock()
-		defer callbackLock.Unlock()
-		if currentSeq, ok := dataCache.CurrentSeq(key); ok && currentSeq != seq {
-			return
-		}
-		for _, fn := range callbacks.PostEvict {
-			fn(key, value.Data)
-		}
+		ret.callbackState(key).notify(dataCache, memCacheNotification{
+			key:       key,
+			value:     value,
+			callbacks: callbacks.PostEvict,
+			seq:       seq,
+		})
 	}
 
 	dataCache = s3fifo.NewDataCache(s3fifo.DataOptions{
@@ -812,6 +966,23 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 }
 
 func (m *MemCache) Update(
+	ctx context.Context,
+	vector *IOVector,
+	async bool,
+) error {
+	if !m.postEvictOnly {
+		return m.update(ctx, vector, async)
+	}
+	// A PostEvict-only insertion waits for the active callback. Mark the update
+	// as caller code so a nested read does not join this read's merge generation.
+	var err error
+	runCallerCode(ctx, func() {
+		err = m.update(ctx, vector, async)
+	})
+	return err
+}
+
+func (m *MemCache) update(
 	ctx context.Context,
 	vector *IOVector,
 	async bool,

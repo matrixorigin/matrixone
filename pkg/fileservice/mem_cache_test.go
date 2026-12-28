@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1044,6 +1045,925 @@ func TestMemCacheDeletePathsRejectsInvalidListAtomically(t *testing.T) {
 	require.Equal(t, []byte("foo"), readVector.Entries[0].CachedData.Bytes())
 }
 
+func TestMemCachePostEvictOnly(t *testing.T) {
+	ctx := context.Background()
+	var events []string
+	cache := NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+		PostEvict: []CacheCallbackFunc{func(_ fscache.CacheKey, value fscache.Data) {
+			require.Equal(t, int32(2), value.(*Bytes).refs.Load())
+			events = append(events, "evict:"+string(value.Bytes()))
+		}},
+	}, nil, "")
+	defer cache.Close(ctx)
+	v := &IOVector{FilePath: "object", Entries: []IOEntry{{
+		Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("x")),
+	}}}
+	defer v.Release()
+	require.NoError(t, cache.Update(ctx, v, false))
+	require.Empty(t, events)
+	require.NoError(t, cache.DeletePaths(ctx, []string{"object"}))
+	require.Equal(t, []string{"evict:x"}, events)
+	require.Equal(t, int32(1), v.Entries[0].CachedData.(*Bytes).refs.Load())
+}
+
+func TestMemCacheCallbackSelfDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		withPostEvict bool
+	}{
+		{name: "post_set_only"},
+		{name: "post_set_and_evict", withPostEvict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var events []string
+			var data *Bytes
+			var cache *MemCache
+			callbacks := &CacheCallbacks{
+				PostSet: []CacheCallbackFunc{func(k fscache.CacheKey, _ fscache.Data) {
+					events = append(events, "set:start")
+					require.NoError(t, cache.DeletePaths(ctx, []string{k.Path}))
+					wantRefs := int32(1)
+					if tc.withPostEvict {
+						wantRefs = 2 // the caller and the pending eviction each own a reference
+					}
+					require.Equal(t, wantRefs, data.refs.Load())
+					events = append(events, "set:end")
+				}},
+			}
+			if tc.withPostEvict {
+				callbacks.PostEvict = []CacheCallbackFunc{func(_ fscache.CacheKey, value fscache.Data) {
+					require.Same(t, data, value)
+					require.Equal(t, int32(2), data.refs.Load())
+					require.Equal(t, []byte("x"), value.Bytes())
+					events = append(events, "evict")
+				}}
+			}
+			cache = NewMemCache(fscache.ConstCapacity(1024), callbacks, nil, "")
+			defer cache.Close(ctx)
+			cachedData := cache.CopyToCacheData(ctx, []byte("x"))
+			data = cachedData.(*Bytes)
+			v := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 1, CachedData: cachedData}}}
+			released := false
+			defer func() {
+				if !released {
+					v.Release()
+				}
+			}()
+
+			require.NoError(t, cache.Update(ctx, v, false))
+			wantEvents := []string{"set:start", "set:end"}
+			if tc.withPostEvict {
+				wantEvents = append(wantEvents, "evict")
+			}
+			require.Equal(t, wantEvents, events)
+			require.Equal(t, int32(1), data.refs.Load(), "only the caller retains the value")
+			v.Release()
+			released = true
+			require.Zero(t, data.refs.Load())
+		})
+	}
+}
+
+func TestMemCacheCallbackPanicReleasesPending(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		panicInPostSet          bool
+		panicInPendingPostEvict bool
+		goexit                  bool
+	}{
+		{name: "post_set", panicInPostSet: true},
+		{name: "post_set_goexit", panicInPostSet: true, goexit: true},
+		{name: "post_evict"},
+		{name: "post_set_and_pending_post_evict", panicInPostSet: true, panicInPendingPostEvict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var cache *MemCache
+			var events []string
+			var otherPath string
+			shouldPanic := true
+			cache = NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+				PostSet: []CacheCallbackFunc{func(k fscache.CacheKey, _ fscache.Data) {
+					if k.Path != "object" || !shouldPanic {
+						return
+					}
+					require.NoError(t, cache.DeletePaths(ctx, []string{k.Path, otherPath}))
+					if tc.panicInPostSet {
+						shouldPanic = tc.panicInPendingPostEvict
+						if tc.goexit {
+							runtime.Goexit()
+						}
+						panic("post-set panic")
+					}
+				}},
+				PostEvict: []CacheCallbackFunc{func(k fscache.CacheKey, _ fscache.Data) {
+					events = append(events, "evict:"+k.Path)
+					if k.Path == "object" && shouldPanic {
+						shouldPanic = false
+						panic("post-evict panic")
+					}
+				}},
+			}, nil, "")
+			defer cache.Close(ctx)
+			newVector := func(path, text string) *IOVector {
+				return &IOVector{FilePath: path, Entries: []IOEntry{{
+					Size: int64(len(text)), CachedData: cache.CopyToCacheData(ctx, []byte(text)),
+				}}}
+			}
+			targetKey := fscache.CacheKey{Path: "object", Sz: 1, Representation: rawCacheFormat}
+			for i := 0; ; i++ {
+				path := fmt.Sprintf("other-%d", i)
+				key := fscache.CacheKey{Path: path, Sz: 1, Representation: rawCacheFormat}
+				if cache.callbacksLock(targetKey) == cache.callbacksLock(key) {
+					otherPath = path
+					break
+				}
+			}
+			other := newVector(otherPath, "o")
+			defer other.Release()
+			require.NoError(t, cache.Update(ctx, other, false))
+			first := newVector("object", "x")
+			firstReleased := false
+			defer func() {
+				if !firstReleased {
+					first.Release()
+				}
+			}()
+
+			if tc.goexit {
+				updateDone := make(chan struct{})
+				var updateReturned atomic.Bool
+				go func() {
+					defer close(updateDone)
+					_ = cache.Update(ctx, first, false)
+					updateReturned.Store(true)
+				}()
+				select {
+				case <-updateDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("post-set Goexit cleanup did not finish")
+				}
+				require.False(t, updateReturned.Load(), "the post-set goroutine must exit through Goexit")
+			} else {
+				require.Panics(t, func() { _ = cache.Update(ctx, first, false) })
+			}
+			require.Equal(t, []string{"evict:object", "evict:" + otherPath}, events,
+				"every removal accepted before the panic is delivered")
+			firstData := first.Entries[0].CachedData.(*Bytes)
+			require.Equal(t, int32(1), firstData.refs.Load(), "pending references are released during panic unwinding")
+			require.Equal(t, int32(1), other.Entries[0].CachedData.(*Bytes).refs.Load())
+			first.Release()
+			firstReleased = true
+			require.Zero(t, firstData.refs.Load())
+
+			// The same shard remains usable after either panic path.
+			second := newVector("object", "y")
+			secondReleased := false
+			defer func() {
+				if !secondReleased {
+					second.Release()
+				}
+			}()
+			require.NoError(t, cache.Update(ctx, second, false))
+			require.NoError(t, cache.DeletePaths(ctx, []string{"object"}))
+			secondData := second.Entries[0].CachedData.(*Bytes)
+			require.Equal(t, int32(1), secondData.refs.Load())
+			second.Release()
+			secondReleased = true
+			require.Zero(t, secondData.refs.Load())
+		})
+	}
+}
+
+func TestMemCacheCallbackPanicHandoffFinalRemoval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var evictions atomic.Int64
+	cache := NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+		PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {
+			evictions.Add(1)
+		}},
+	}, nil, "")
+	key := fscache.CacheKey{Path: "object", Sz: 1, Representation: rawCacheFormat}
+	state := cache.callbackState(key)
+	dataCache := cache.cache.(*s3fifo.DataCache)
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		state.mu.Lock()
+		state.notifying = false
+		state.cond.Broadcast()
+		state.mu.Unlock()
+		done := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("callback handoff workers did not finish during cleanup")
+			return
+		}
+		state.mu.Lock()
+		pending := state.pending
+		state.pending = nil
+		state.mu.Unlock()
+		for _, n := range pending {
+			n.value.Release()
+		}
+		cache.Close(ctx)
+	})
+	v := &IOVector{FilePath: key.Path, Entries: []IOEntry{{
+		Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("x")),
+	}}}
+	t.Cleanup(v.Release)
+	require.NoError(t, cache.Update(ctx, v, false))
+	data := v.Entries[0].CachedData.(*Bytes)
+
+	// Freeze the old panic-cleanup gap: drainPending has returned with no
+	// active drainer, but the separate deferred idle transition has not run.
+	// No later cache event is allowed to rescue the final removal.
+	state.mu.Lock()
+	state.notifying = true
+	state.mu.Unlock()
+	waiterStarted := make(chan struct{})
+	waiterDone := make(chan struct{})
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		close(waiterStarted)
+		for state.notifying {
+			state.cond.Wait()
+		}
+		close(waiterDone)
+	}()
+	select {
+	case <-waiterStarted:
+	case <-ctx.Done():
+		t.Fatal("callback waiter did not start")
+	}
+	state.drainPending(dataCache)
+
+	deleteDone := make(chan error, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		deleteDone <- cache.DeletePaths(ctx, []string{key.Path})
+	}()
+	select {
+	case err := <-deleteDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("final removal did not return")
+	}
+	require.Equal(t, int64(1), evictions.Load(), "the final removal is delivered exactly once")
+	require.Equal(t, int32(1), data.refs.Load(), "only the caller retains the removed value")
+	state.mu.Lock()
+	pending := len(state.pending)
+	notifying := state.notifying
+	state.mu.Unlock()
+	require.Zero(t, pending)
+	require.False(t, notifying)
+	select {
+	case <-waiterDone:
+	case <-ctx.Done():
+		t.Fatal("callback waiter was not released")
+	}
+	require.Equal(t, int64(1), evictions.Load(), "the waiter must not duplicate the callback")
+}
+
+func TestMemCacheCallbackDeleteOtherObject(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		colliding bool
+	}{
+		{name: "unrelated_callback_shard"},
+		{name: "colliding_callback_shard", colliding: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var cache *MemCache
+			var events []string
+			var otherPath string
+			cache = NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+				PostSet: []CacheCallbackFunc{func(k fscache.CacheKey, _ fscache.Data) {
+					if k.Path != "object" {
+						return
+					}
+					events = append(events, "set:start")
+					require.NoError(t, cache.DeletePaths(ctx, []string{otherPath}))
+					events = append(events, "set:end")
+				}},
+				PostEvict: []CacheCallbackFunc{func(k fscache.CacheKey, _ fscache.Data) {
+					if k.Path == otherPath {
+						events = append(events, "evict")
+					}
+				}},
+			}, nil, "")
+			defer cache.Close(ctx)
+
+			targetKey := fscache.CacheKey{Path: "object", Sz: 1, Representation: rawCacheFormat}
+			for i := 0; ; i++ {
+				path := fmt.Sprintf("other-%d", i)
+				key := fscache.CacheKey{Path: path, Sz: 1, Representation: rawCacheFormat}
+				if (cache.callbacksLock(targetKey) == cache.callbacksLock(key)) == tc.colliding {
+					otherPath = path
+					break
+				}
+			}
+			other := &IOVector{FilePath: otherPath, Entries: []IOEntry{{
+				Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("o")),
+			}}}
+			defer other.Release()
+			require.NoError(t, cache.Update(ctx, other, false))
+			object := &IOVector{FilePath: "object", Entries: []IOEntry{{
+				Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("x")),
+			}}}
+			defer object.Release()
+			require.NoError(t, cache.Update(ctx, object, false))
+
+			wantEvents := []string{"set:start", "evict", "set:end"}
+			if tc.colliding {
+				wantEvents = []string{"set:start", "set:end", "evict"}
+			}
+			require.Equal(t, wantEvents, events)
+			require.Equal(t, int32(1), other.Entries[0].CachedData.(*Bytes).refs.Load())
+		})
+	}
+}
+
+func TestMemCacheCallbackPostEvictReentrantDelete(t *testing.T) {
+	ctx := context.Background()
+	var cache *MemCache
+	var otherPath string
+	var events []string
+	cache = NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+		PostEvict: []CacheCallbackFunc{
+			func(k fscache.CacheKey, _ fscache.Data) {
+				if k.Path != "object" {
+					return
+				}
+				events = append(events, "object:first:start")
+				require.NoError(t, cache.DeletePaths(ctx, []string{otherPath}))
+				events = append(events, "object:first:end")
+			},
+			func(k fscache.CacheKey, _ fscache.Data) {
+				if k.Path == "object" {
+					events = append(events, "object:second")
+				}
+			},
+			func(k fscache.CacheKey, _ fscache.Data) {
+				if k.Path == otherPath {
+					events = append(events, "other")
+				}
+			},
+		},
+	}, nil, "")
+	defer cache.Close(ctx)
+
+	targetKey := fscache.CacheKey{Path: "object", Sz: 1, Representation: rawCacheFormat}
+	for i := 0; ; i++ {
+		path := fmt.Sprintf("other-%d", i)
+		key := fscache.CacheKey{Path: path, Sz: 1, Representation: rawCacheFormat}
+		if cache.callbacksLock(targetKey) == cache.callbacksLock(key) {
+			otherPath = path
+			break
+		}
+	}
+	for _, path := range []string{"object", otherPath} {
+		v := &IOVector{FilePath: path, Entries: []IOEntry{{
+			Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("x")),
+		}}}
+		require.NoError(t, cache.Update(ctx, v, false))
+		v.Release()
+	}
+	require.NoError(t, cache.DeletePaths(ctx, []string{"object"}))
+	require.Equal(t, []string{"object:first:start", "object:first:end", "object:second", "other"}, events)
+}
+
+func TestMemCacheCallbackBacklogBoundedByRemovedValues(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var startOnce, unblockOnce sync.Once
+	releaseCallback := func() { unblockOnce.Do(func() { close(unblock) }) }
+	var evictions atomic.Int64
+	var cache *MemCache
+	cache = NewMemCache(fscache.ConstCapacity(1<<20), &CacheCallbacks{
+		PostSet: []CacheCallbackFunc{func(k fscache.CacheKey, _ fscache.Data) {
+			if k.Path == "block" {
+				startOnce.Do(func() { close(started) })
+				<-unblock
+			}
+		}},
+		PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {
+			evictions.Add(1)
+		}},
+	}, nil, "")
+	t.Cleanup(func() { cache.Close(ctx) })
+	newVector := func(path string) *IOVector {
+		v := &IOVector{FilePath: path, Entries: []IOEntry{{
+			Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("x")),
+		}}}
+		t.Cleanup(func() { v.Release() })
+		return v
+	}
+
+	const cachedKeys = 4
+	targetKey := fscache.CacheKey{Path: "block", Sz: 1, Representation: rawCacheFormat}
+	keys := make([]fscache.CacheKey, 0, cachedKeys)
+	cachedVectors := make([]*IOVector, 0, cachedKeys+1)
+	paths := make([]string, 0, cachedKeys+1)
+	for i := 0; len(keys) < cachedKeys; i++ {
+		path := fmt.Sprintf("key-%d", i)
+		key := fscache.CacheKey{Path: path, Sz: 1, Representation: rawCacheFormat}
+		if cache.callbacksLock(targetKey) != cache.callbacksLock(key) {
+			continue
+		}
+		keys = append(keys, key)
+		paths = append(paths, path)
+		v := newVector(path)
+		cachedVectors = append(cachedVectors, v)
+		require.NoError(t, cache.Update(ctx, v, false))
+	}
+	block := newVector("block")
+	cachedVectors = append(cachedVectors, block)
+	paths = append(paths, "block")
+	replacement := newVector(keys[0].Path)
+
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseCallback()
+		done := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("backlog workers did not finish during cleanup")
+		}
+	})
+	blockerDone := make(chan error, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		blockerDone <- cache.Update(ctx, block, false)
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("blocking post-set did not start")
+	}
+
+	require.NoError(t, cache.DeletePaths(ctx, paths))
+	state := cache.callbackState(targetKey)
+	pending := func() int {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return len(state.pending)
+	}
+	require.Equal(t, cachedKeys+1, pending())
+	for _, v := range cachedVectors {
+		require.Equal(t, int32(2), v.Entries[0].CachedData.(*Bytes).refs.Load())
+	}
+	require.NoError(t, cache.DeletePaths(ctx, paths))
+	require.Equal(t, cachedKeys+1, pending(), "deleting absent values cannot grow the backlog")
+
+	replacementDone := make(chan error, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		replacementDone <- cache.Update(ctx, replacement, false)
+	}()
+	require.Eventually(t, func() bool {
+		_, cached := cache.cache.(*s3fifo.DataCache).CurrentSeq(keys[0])
+		return cached
+	}, 5*time.Second, time.Millisecond, "replacement published")
+	select {
+	case err := <-replacementDone:
+		require.NoError(t, err)
+		t.Fatal("replacement Set returned while its post-set was still blocked")
+	default:
+	}
+	require.NoError(t, cache.DeletePaths(ctx, []string{keys[0].Path}))
+	require.Equal(t, cachedKeys+2, pending(), "one blocked insertion adds exactly one retained removal")
+	require.Equal(t, int32(2), replacement.Entries[0].CachedData.(*Bytes).refs.Load())
+
+	releaseCallback()
+	for _, done := range []<-chan error{blockerDone, replacementDone} {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("callback worker did not finish")
+		}
+	}
+	require.Zero(t, pending())
+	state.mu.Lock()
+	require.False(t, state.notifying)
+	state.mu.Unlock()
+	for _, v := range append(cachedVectors, replacement) {
+		require.Equal(t, int32(1), v.Entries[0].CachedData.(*Bytes).refs.Load())
+	}
+	require.Equal(t, int64(cachedKeys+2), evictions.Load())
+}
+
+func TestMemCachePostEvictOnlyBackpressureBoundsPending(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const iterations = 4
+	key := fscache.CacheKey{Path: "object", Sz: 1, Representation: rawCacheFormat}
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var startOnce, unblockOnce sync.Once
+	releaseCallback := func() { unblockOnce.Do(func() { close(unblock) }) }
+	var evictions atomic.Int64
+	cache := NewMemCache(fscache.ConstCapacity(1<<20), &CacheCallbacks{
+		PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {
+			evictions.Add(1)
+			startOnce.Do(func() {
+				close(started)
+				<-unblock
+			})
+		}},
+	}, nil, "")
+	state := cache.callbackState(key)
+	vectors := make([]*IOVector, iterations)
+	values := make([]*Bytes, iterations)
+	released := make([]bool, iterations)
+	for i := range iterations {
+		vectors[i] = &IOVector{FilePath: key.Path, Entries: []IOEntry{{
+			Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte{byte(i)}),
+		}}}
+		values[i] = vectors[i].Entries[0].CachedData.(*Bytes)
+	}
+	seed := &IOVector{FilePath: key.Path, Entries: []IOEntry{{
+		Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("seed")),
+	}}}
+	require.NoError(t, cache.Update(ctx, seed, false))
+	seedData := seed.Entries[0].CachedData.(*Bytes)
+	seed.Release()
+
+	updateStarted := make(chan int, iterations)
+	updateReturned := make(chan int, iterations)
+	deleteAllowed := make(chan struct{})
+	iterationDone := make(chan int, iterations)
+	producerDone := make(chan error, 1)
+	firstDeleteDone := make(chan error, 1)
+	producerFinished := false
+	firstDeleteFinished := false
+	t.Cleanup(func() {
+		releaseCallback()
+		if !producerFinished {
+			done := make(chan struct{})
+			go func() {
+				for {
+					select {
+					case <-updateReturned:
+						deleteAllowed <- struct{}{}
+					case <-producerDone:
+						close(done)
+						return
+					}
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("post-evict producer did not finish during cleanup")
+				return
+			}
+		}
+		if !firstDeleteFinished {
+			select {
+			case <-firstDeleteDone:
+			case <-time.After(5 * time.Second):
+				t.Error("first post-evict did not finish during cleanup")
+				return
+			}
+		}
+		for i, v := range vectors {
+			if !released[i] {
+				v.Release()
+				released[i] = true
+			}
+		}
+		cache.Close(ctx)
+	})
+
+	go func() { firstDeleteDone <- cache.DeletePaths(ctx, []string{key.Path}) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("first post-evict did not start")
+	}
+	go func() {
+		for i := range iterations {
+			updateStarted <- i
+			if err := cache.Update(ctx, vectors[i], false); err != nil {
+				producerDone <- err
+				return
+			}
+			updateReturned <- i
+			<-deleteAllowed
+			if err := cache.DeletePaths(ctx, []string{key.Path}); err != nil {
+				producerDone <- err
+				return
+			}
+			iterationDone <- i
+		}
+		producerDone <- nil
+	}()
+
+	receive := func(ch <-chan int, want int, what string) {
+		select {
+		case got := <-ch:
+			require.Equal(t, want, got, what)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for " + what)
+		}
+	}
+	allowAfterReturn := func(i int) {
+		deleteAllowed <- struct{}{}
+		receive(iterationDone, i, "deletion")
+		vectors[i].Release()
+		released[i] = true
+	}
+	pending := func() int {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return len(state.pending)
+	}
+	refs := func() []int32 {
+		ret := make([]int32, iterations)
+		for i, data := range values {
+			ret[i] = data.refs.Load()
+		}
+		return ret
+	}
+	blocked := false
+	completed := 0
+	for i := range iterations {
+		receive(updateStarted, i, "update start")
+		require.Eventually(t, func() bool {
+			data, ok := cache.cache.Get(ctx, key)
+			if !ok {
+				return false
+			}
+			defer data.Release()
+			return len(data.Bytes()) == 1 && data.Bytes()[0] == byte(i)
+		}, 5*time.Second, time.Millisecond, "fresh value %d published", i)
+		select {
+		case got := <-updateReturned:
+			require.Equal(t, i, got)
+			allowAfterReturn(i)
+			completed++
+		default:
+			blocked = true
+		}
+		if blocked {
+			break
+		}
+	}
+	if !blocked {
+		require.Truef(t, blocked,
+			"sequential producer completed %d iterations before the first PostEvict returned; pending=%d Used=%d refs=%v evictions=%d",
+			completed, pending(), cache.cache.Used(), refs(), evictions.Load())
+	}
+	require.Zero(t, pending(), "the first insertion must wait before it can create another removal")
+	require.Positive(t, cache.cache.Used(), "the published fresh value remains admitted")
+	require.Equal(t, int32(2), values[0].refs.Load(), "caller and cache own the first fresh value; nothing is pending")
+
+	releaseCallback()
+	select {
+	case err := <-firstDeleteDone:
+		firstDeleteFinished = true
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("first post-evict did not finish")
+	}
+	for i := completed; i < iterations; i++ {
+		receive(updateReturned, i, "update return")
+		allowAfterReturn(i)
+		completed++
+	}
+	select {
+	case err := <-producerDone:
+		producerFinished = true
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("sequential producer did not finish")
+	}
+	// No further cache event is needed to drain callbacks or release references.
+	require.Zero(t, pending())
+	require.Zero(t, cache.cache.Used())
+	require.Equal(t, int64(iterations+1), evictions.Load())
+	require.Zero(t, seedData.refs.Load())
+	for i, data := range values {
+		require.Zero(t, data.refs.Load(), "value %d retained after cleanup", i)
+	}
+	state.mu.Lock()
+	require.False(t, state.notifying)
+	state.mu.Unlock()
+}
+
+func TestMemCachePostEvictOnlyReinsertDuringCallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	key := fscache.CacheKey{Path: "object", Sz: 1, Representation: rawCacheFormat}
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	releaseCallback := func() { unblockOnce.Do(func() { close(unblock) }) }
+	events := make(chan string, 4)
+	cache := NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+		PostEvict: []CacheCallbackFunc{func(_ fscache.CacheKey, value fscache.Data) {
+			text := string(value.Bytes())
+			if text == "old" {
+				close(started)
+				<-unblock
+			}
+			events <- "evict:" + text
+		}},
+	}, nil, "")
+	state := cache.callbackState(key)
+	t.Cleanup(func() { cache.Close(ctx) })
+	newVector := func(text string) *IOVector {
+		return &IOVector{FilePath: key.Path, Entries: []IOEntry{{
+			Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte(text)),
+		}}}
+	}
+	first := newVector("old")
+	second := newVector("new")
+	t.Cleanup(func() { first.Release() })
+	t.Cleanup(func() { second.Release() })
+	firstDeleteDone := make(chan error, 1)
+	secondUpdateDone := make(chan error, 1)
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseCallback()
+		done := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("post-evict reinsert workers did not finish during cleanup")
+		}
+	})
+	nextEvent := func() string {
+		select {
+		case event := <-events:
+			return event
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for post-evict")
+			return ""
+		}
+	}
+
+	require.NoError(t, cache.Update(ctx, first, false))
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		firstDeleteDone <- cache.DeletePaths(ctx, []string{key.Path})
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("old post-evict did not start")
+	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		secondUpdateDone <- cache.Update(ctx, second, false)
+	}()
+	require.Eventually(t, func() bool {
+		data, ok := cache.cache.Get(ctx, key)
+		if !ok {
+			return false
+		}
+		defer data.Release()
+		return string(data.Bytes()) == "new"
+	}, 5*time.Second, time.Millisecond, "replacement published")
+	select {
+	case err := <-secondUpdateDone:
+		require.NoError(t, err)
+		t.Fatal("post-evict-only reinsert returned before the active callback finished")
+	default:
+	}
+
+	releaseCallback()
+	select {
+	case err := <-firstDeleteDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("old post-evict did not finish")
+	}
+	select {
+	case err := <-secondUpdateDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("post-evict-only reinsert did not finish")
+	}
+	require.Equal(t, "evict:old", nextEvent())
+	select {
+	case event := <-events:
+		t.Fatalf("unexpected callback before reinsert returned: %s", event)
+	default:
+	}
+	require.Equal(t, int32(1), first.Entries[0].CachedData.(*Bytes).refs.Load())
+	require.Equal(t, int32(2), second.Entries[0].CachedData.(*Bytes).refs.Load())
+
+	readVector := &IOVector{FilePath: key.Path, Entries: []IOEntry{{Size: 1}}}
+	require.NoError(t, cache.Read(ctx, readVector))
+	require.True(t, readVector.Entries[0].done)
+	require.Equal(t, []byte("new"), readVector.Entries[0].CachedData.Bytes())
+	readVector.Release()
+	require.NoError(t, cache.DeletePaths(ctx, []string{key.Path}))
+	require.Equal(t, "evict:new", nextEvent())
+	require.Equal(t, int32(1), second.Entries[0].CachedData.(*Bytes).refs.Load())
+	state.mu.Lock()
+	require.Empty(t, state.pending)
+	require.False(t, state.notifying)
+	state.mu.Unlock()
+}
+
+func TestMemCacheCallbackReinsertAfterSelfDelete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var cache *MemCache
+	var second *IOVector
+	var events []string
+	secondDone := make(chan error, 1)
+	secondCompleted := false
+	cache = NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+		PostSet: []CacheCallbackFunc{func(k fscache.CacheKey, value fscache.Data) {
+			text := string(value.Bytes())
+			events = append(events, "set:"+text)
+			if text != "old" {
+				return
+			}
+			require.NoError(t, cache.DeletePaths(ctx, []string{k.Path}))
+			go func() { secondDone <- cache.Update(ctx, second, false) }()
+			// The replacement publishes before its PostSet waits for this callback.
+			require.Eventually(t, func() bool {
+				_, cached := cache.cache.(*s3fifo.DataCache).CurrentSeq(k)
+				return cached
+			}, 5*time.Second, time.Millisecond, "key reinserted")
+			events = append(events, "set:old:return")
+		}},
+		PostEvict: []CacheCallbackFunc{func(_ fscache.CacheKey, value fscache.Data) {
+			events = append(events, "evict:"+string(value.Bytes()))
+		}},
+	}, nil, "")
+	t.Cleanup(func() { cache.Close(ctx) })
+	first := &IOVector{FilePath: "object", Entries: []IOEntry{{
+		Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("old")),
+	}}}
+	t.Cleanup(func() { first.Release() })
+	second = &IOVector{FilePath: "object", Entries: []IOEntry{{
+		Size: 1, CachedData: cache.CopyToCacheData(ctx, []byte("new")),
+	}}}
+	t.Cleanup(func() { second.Release() })
+	t.Cleanup(func() {
+		if secondCompleted {
+			return
+		}
+		select {
+		case <-secondDone:
+		case <-time.After(5 * time.Second):
+			t.Error("reinserting update did not finish during cleanup")
+		}
+	})
+
+	require.NoError(t, cache.Update(ctx, first, false))
+	select {
+	case err := <-secondDone:
+		require.NoError(t, err)
+		secondCompleted = true
+	case <-ctx.Done():
+		t.Fatal("reinserting update did not finish")
+	}
+	require.Equal(t, []string{"set:old", "set:old:return", "set:new"}, events,
+		"the reinsertion makes the pending eviction stale")
+	require.Equal(t, int32(1), first.Entries[0].CachedData.(*Bytes).refs.Load())
+	require.Equal(t, int32(2), second.Entries[0].CachedData.(*Bytes).refs.Load())
+
+	readVector := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 1}}}
+	defer readVector.Release()
+	require.NoError(t, cache.Read(ctx, readVector))
+	require.True(t, readVector.Entries[0].done)
+	require.Equal(t, []byte("new"), readVector.Entries[0].CachedData.Bytes())
+}
+
 // A key reinserted while the eviction of its previous value is still releasing it ends with
 // its insertion notified last: an eviction is never notified after the reinsert.
 func TestMemCacheSkipsStalePostEvictAfterReinsert(t *testing.T) {
@@ -1164,80 +2084,109 @@ func TestMemCacheSuppressesStaleEvictNotice(t *testing.T) {
 }
 
 func TestMemCacheSerializesSameKeyCallbacks(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	evictStarted := make(chan struct{})
 	evictUnblock := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(evictUnblock) })
 	events := make(chan string, 4)
+	nextEvent := func() string {
+		select {
+		case event := <-events:
+			return event
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for callback event")
+			return ""
+		}
+	}
 	var evictOnce sync.Once
 	cache := NewMemCache(
-		fscache.ConstCapacity(1),
+		fscache.ConstCapacity(1<<20),
 		&CacheCallbacks{
-			PostSet: []CacheCallbackFunc{
-				func(key fscache.CacheKey, _ fscache.Data) {
-					if key.Path == "foo" {
-						events <- "set"
-					}
-				},
-			},
-			PostEvict: []CacheCallbackFunc{
-				func(key fscache.CacheKey, _ fscache.Data) {
-					if key.Path != "foo" {
-						return
-					}
-					triggered := false
+			PostSet: []CacheCallbackFunc{func(key fscache.CacheKey, _ fscache.Data) {
+				if key.Path == "foo" {
+					events <- "set"
+				}
+			}},
+			PostEvict: []CacheCallbackFunc{func(key fscache.CacheKey, _ fscache.Data) {
+				if key.Path == "foo" {
 					evictOnce.Do(func() {
-						triggered = true
 						close(evictStarted)
 						<-evictUnblock
 						events <- "evict"
 					})
-					if !triggered {
-						return
-					}
-				},
-			},
+				}
+			}},
 		},
 		nil,
 		"",
 	)
-	defer cache.Close(ctx)
+	t.Cleanup(func() { cache.Close(ctx) })
 
-	key1 := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
-	key2 := fscache.CacheKey{Path: "bar", Offset: 0, Sz: 1}
-	requireDataCacheSet(t, cache.cache, ctx, key1, staticTestData([]byte("a")))
-	assert.Equal(t, "set", <-events)
-
-	// key2, looked up more often than key1, takes key1's place.
-	for range 3 {
-		if d, ok := cache.cache.Get(ctx, key2); ok {
-			d.Release()
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		unblock()
+		done := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("callback workers did not finish during cleanup")
 		}
-	}
-	firstSetDone := make(chan error, 1)
-	go func() {
-		_, err := cache.cache.Set(ctx, key2, staticTestData([]byte("b")))
-		firstSetDone <- err
-	}()
+	})
 
-	<-evictStarted
-	secondSetDone := make(chan error, 1)
-	go func() {
-		_, err := cache.cache.Set(ctx, key1, staticTestData([]byte("c")))
-		secondSetDone <- err
-	}()
+	key := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
+	requireDataCacheSet(t, cache.cache, ctx, key, staticTestData([]byte("a")))
+	require.Equal(t, "set", nextEvent())
 
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		cache.cache.DeletePaths(ctx, []string{key.Path})
+	}()
 	select {
-	case err := <-secondSetDone:
-		assert.NoError(t, err)
-		t.Fatal("same-key post-set callback was not serialized behind post-evict")
+	case <-evictStarted:
+	case <-ctx.Done():
+		t.Fatal("post-evict did not start")
+	}
+
+	type setResult struct {
+		inserted bool
+		err      error
+	}
+	secondSetDone := make(chan setResult, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		inserted, err := cache.cache.Set(ctx, key, staticTestData([]byte("c")))
+		secondSetDone <- setResult{inserted: inserted, err: err}
+	}()
+	// With ample capacity and no competitor, publication precedes the callback wait.
+	require.Eventually(t, func() bool {
+		_, cached := cache.cache.(*s3fifo.DataCache).CurrentSeq(key)
+		return cached
+	}, 5*time.Second, time.Millisecond, "key reinserted")
+	select {
+	case result := <-secondSetDone:
+		require.NoError(t, result.err)
+		t.Fatal("same-key Set returned before the active post-evict finished")
 	default:
 	}
 
-	close(evictUnblock)
-	assert.NoError(t, <-firstSetDone)
-	assert.NoError(t, <-secondSetDone)
-	assert.Equal(t, "evict", <-events)
-	assert.Equal(t, "set", <-events)
+	unblock()
+	var result setResult
+	select {
+	case result = <-secondSetDone:
+	case <-ctx.Done():
+		t.Fatal("second Set did not finish")
+	}
+	require.NoError(t, result.err)
+	require.True(t, result.inserted, "the test exercised insertion, not admission rejection")
+	require.Equal(t, "evict", nextEvent())
+	require.Equal(t, "set", nextEvent())
 }
 
 func BenchmarkMemoryCacheUpdate(b *testing.B) {

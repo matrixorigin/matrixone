@@ -573,9 +573,16 @@ its leader's caller code ends with its own context.
   bf8b28a928, a `Read` served whole by the memory cache (4 KiB entries, 256 objects or one,
   1 to 12 CPUs, 6 runs each, Apple M2 Max) took about 1% longer. A slow read delays only
   the completion of deletes of its own object. Memory-cache callbacks (`PostSet`,
-  `PostEvict`) run under per-key callback locks, as on main: a callback that deletes an
-  object whose removal notifies under the lock it holds waits for itself. No caller in
-  the repository sets these callbacks. Not taken: `Delete` waiting for the reads (a cache
+  `PostEvict`) are serialized per callback shard. Insertions wait for the active callback;
+  removals during a callback are queued with retained values and their callers return early,
+  including a callback's deletion of its own object and a concurrent flush or close. Pending
+  removals drain in order before the next insertion, with sequence checks suppressing stale
+  notices after reinsertion. Insertion backpressure prevents repeated completed Sets from
+  growing the queue. PostEvict-only updates are caller code of their read, so a nested
+  read does not join the merge generation whose cache update is waiting. A callback must
+  not synchronously insert into its own shard: that insertion waits for the active callback,
+  so reinsertion requires another goroutine.
+  Not taken: `Delete` waiting for the reads (a cache
   callback that deletes the same object would wait for the read that runs it; reviewed
   2026-12-04), and a generation check under the memory cache's own lock (a change to
   s3fifo's insert path; reviewed 2026-12-04).
