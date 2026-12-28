@@ -1,0 +1,37 @@
+drop database if exists ordered_rows_12643;
+create database ordered_rows_12643;
+use ordered_rows_12643;
+create table t(g int, a int, b int, c int);
+select top_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]
+insert into t values (1,2,0,4),(1,1,9,8),(2,1,8,1),(1,2,0,9);
+select top_n(a,b,c,1 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+2  ¦  0  ¦  9
+select bottom_n(a,b,c,1 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  8  ¦  1
+select top_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+2  ¦  0  ¦  9  𝄀
+2  ¦  0  ¦  4
+select bottom_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  8  ¦  1  𝄀
+1  ¦  9  ¦  8
+select g, top_n(a,b,c,2 rows) from t group by g order by g,a,b,c;
+➤ g[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  2  ¦  0  ¦  4  𝄀
+1  ¦  2  ¦  0  ¦  9  𝄀
+2  ¦  1  ¦  8  ¦  1
+select g, bottom_n(a,b,c,2 rows) from t group by g order by g,a,b,c;
+➤ g[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  1  ¦  9  ¦  8  𝄀
+1  ¦  2  ¦  0  ¦  4  𝄀
+2  ¦  1  ¦  8  ¦  1
+insert into t values (1,2,0,9);
+select top_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+2  ¦  0  ¦  9  𝄀
+2  ¦  0  ¦  9
+drop database ordered_rows_12643;
