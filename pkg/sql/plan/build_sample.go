@@ -189,6 +189,13 @@ func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, ha
 		order[i] = &plan.OrderBySpec{Expr: ref, Flag: flag}
 	}
 
+	// Save native ordering before replacing selector references with project slots.
+	for i, expr := range ctx.projects {
+		if typ := ctx.mysqlSpecialOrderTypeForExpr(expr); typ != nil {
+			ctx.setMySQLSpecialOrderType(int32(i), typ)
+		}
+	}
+
 	// Carry bare input columns used by other projections (including hidden
 	// ORDER BY slots) without evaluating those expressions before selection.
 	for _, list := range [][]*plan.Expr{ctx.projects, having} {

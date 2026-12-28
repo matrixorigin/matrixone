@@ -75,4 +75,28 @@ select payload from (select bottom_n(s,payload,1 rows) from (select * from speci
 select payload from (select top_n(cast(e as char),payload,1 rows) from special_keys) x;
 ➤ payload[4,32,0]  𝄀
 10
+select payload from (select top_n(e,payload,2 rows) from special_keys) d order by e desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,1 rows) from (select top_n(e,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,2 rows) from special_keys) d order by cast(e as char) desc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(cast(e as char),payload,1 rows) from (select top_n(e,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(s,payload,2 rows) from special_keys) d order by s desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,1 rows) from (select top_n(s,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,2 rows) from special_keys) d order by cast(s as char) desc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(cast(s as char),payload,1 rows) from (select top_n(s,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+10
 drop database ordered_rows_12643;
