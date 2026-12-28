@@ -875,7 +875,7 @@ type messageReceiverOnServer struct {
 	resourceMissingMemoryDomains      uint64
 	resourcePendingAllocationGroups   []remoteAllocationGroupPending
 	resourceCompletedAllocationGroups []string
-	warningConstraintCutoff           uint64
+	warningConstraintCutoff           *process.WarningDiagnostic
 	warningConstraintCount            uint64
 	warningGroupConcatCuts            uint64
 	groupConcatCut                    uint64
@@ -1016,7 +1016,7 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 	proc.Base.SessionInfo = pHelper.sessionInfo
 	proc.Base.SessionInfo.StorageEngine = cnInfo.storeEngine
 	if pHelper.collectWarnings {
-		budget := process.NewWarningDiagnosticBudget(remoteWarningBudget(pHelper.lim, pHelper.remoteFragmentCounts))
+		budget := process.NewWarningDiagnosticBudgetWithConstraintLimit(remoteWarningBudget(pHelper.lim, pHelper.remoteFragmentCounts), remoteWarningBudget(pHelper.lim, nil))
 		warnings := process.NewWarningDiagnosticBatch(int(pHelper.warningRetentionLimit), false, budget)
 		warnings.SetExpressionCount(pHelper.warningExpressionCount)
 		proc.SetWarningDiagnosticBatch(warnings)

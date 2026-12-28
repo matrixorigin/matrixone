@@ -243,7 +243,8 @@ func TestConstraintWarningBoundsAndSaturation(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		b.AddConstraintWarning(1062, func() (string, bool) { return message, true })
 	}
-	require.LessOrEqual(t, budget.Used(), uint64(WarningDiagnosticMaxBytes))
+	// The exact cutoff key is one separately accounted bounded record.
+	require.LessOrEqual(t, budget.Used(), uint64(WarningDiagnosticMaxBytes+WarningDiagnosticMaxMessageBytes+WarningDiagnosticRecordOverhead))
 	b.AppendBatch(^uint64(0), nil)
 	b.AddConstraintWarning(1062, func() (string, bool) { t.Fatal("retention exhausted"); return "", false })
 	total, records, owner, charge, _ := b.Take()

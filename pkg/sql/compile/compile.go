@@ -4771,7 +4771,8 @@ func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scop
 }
 
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
-	if node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || scopesContainWindow(probeScopes, buildScopes)) {
+	orderedIgnoreDedup := node.JoinType == plan.Node_DEDUP && !node.IsRightJoin && node.OnDuplicateAction == plan.Node_IGNORE && node.WarningOrdinal != nil
+	if node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || !orderedIgnoreDedup && scopesContainWindow(probeScopes, buildScopes)) {
 		probeScopes = c.singleCoordinatorInput(probeScopes)
 		buildScopes = c.singleCoordinatorInput(buildScopes)
 		node.Stats.HashmapStats.Shuffle = false
@@ -4805,6 +4806,21 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 
 func (c *Compile) compileShuffleJoin(node, left, right *plan.Node, leftscopes, rightscopes []*Scope) []*Scope {
 	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
+	if scopesContainWindow(leftscopes, rightscopes) {
+		// Numbering remains serial on the coordinator. Dispatch its numbered
+		// batches into independent hash buckets, each with its own spill engine.
+		// Local receivers must include the coordinator even when it is not a
+		// scheduled query worker; never move the Window itself to a remote CN.
+		coordinator := c.materializeScheduledWorker(c.currentCNWorker())
+		found := false
+		for _, stageNode := range stageNodes {
+			found = found || sameExecutionNode(stageNode, coordinator)
+		}
+		if !found {
+			stageNodes = append(stageNodes, coordinator)
+		}
+		hasLocalDependency = true
+	}
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
 		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&

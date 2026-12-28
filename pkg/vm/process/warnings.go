@@ -43,14 +43,21 @@ type WarningDiagnostic struct {
 // WarningDiagnosticBudget accounts for retained Go-heap diagnostic payloads.
 // Ownership may move from an execution attempt to the frontend session.
 type WarningDiagnosticBudget struct {
-	mu             sync.Mutex
-	limit          uint64
-	used           uint64
-	constraintUsed uint64
+	mu              sync.Mutex
+	limit           uint64
+	used            uint64
+	constraintUsed  uint64
+	constraintLimit uint64
 }
 
 func NewWarningDiagnosticBudget(limit uint64) *WarningDiagnosticBudget {
-	return &WarningDiagnosticBudget{limit: limit}
+	return NewWarningDiagnosticBudgetWithConstraintLimit(limit, limit)
+}
+
+// Remote fragments may share the ordinary diagnostic allowance, but each
+// must retain a prefix under the full statement constraint allowance.
+func NewWarningDiagnosticBudgetWithConstraintLimit(limit, constraintLimit uint64) *WarningDiagnosticBudget {
+	return &WarningDiagnosticBudget{limit: limit, constraintLimit: constraintLimit}
 }
 
 func (b *WarningDiagnosticBudget) Used() uint64 {
@@ -126,7 +133,7 @@ type WarningDiagnosticBatch struct {
 	constraints      []WarningDiagnostic
 	constraintTotal  uint64
 	constraintBytes  uint64
-	constraintCutoff uint64
+	constraintCutoff *WarningDiagnostic
 	sealed           bool
 	closed           bool
 	expressionCount  uint32
@@ -178,7 +185,7 @@ func (b *WarningDiagnosticBatch) AddConstraintWarning(code uint16, message func(
 		row = ordinal[0]
 	}
 	limit := min(b.maxCount, 64)
-	if limit <= 0 || b.budget == nil || b.constraintCutoff != 0 && row >= b.constraintCutoff {
+	if limit <= 0 || b.budget == nil || b.budget.constraintLimit < WarningDiagnosticRecordOverhead || b.constraintCutoff != nil && row > b.constraintCutoff.Ordinal {
 		return
 	}
 	// The ordinal alone can rule out rows beyond the retained prefix.
@@ -202,36 +209,50 @@ func constraintBefore(a, b WarningDiagnostic) bool {
 	return a.Message < b.Message
 }
 
+// A prefix must stop at the first record that cannot fit. Its full ordering
+// key is retained separately from details, so a smaller record arriving later
+// can still compete. Equal keys have equal byte costs and are interchangeable.
+// A fragment's discarded suffix cannot precede the global prefix when all
+// fragments use the same limits: the fragment alone already exhausted them.
 func (b *WarningDiagnosticBatch) retainConstraintLocked(record WarningDiagnostic) {
-	if b.budget == nil || b.maxCount <= 0 || b.constraintCutoff != 0 && record.Ordinal >= b.constraintCutoff {
+	if b.budget == nil || b.maxCount <= 0 || b.budget.constraintLimit < WarningDiagnosticRecordOverhead {
 		return
 	}
 	record.Message = BoundWarningMessage(record.Message)
-	old := b.constraintBytes
+	if b.constraintCutoff != nil && constraintBefore(*b.constraintCutoff, record) {
+		return
+	}
+	old := b.constraintUsageLocked()
+	limit := min(b.maxCount, 64)
 	pos := sort.Search(len(b.constraints), func(i int) bool { return constraintBefore(record, b.constraints[i]) })
-	if pos >= min(b.maxCount, 64) {
+	if pos >= limit {
 		return
 	}
 	b.constraints = append(b.constraints, WarningDiagnostic{})
 	copy(b.constraints[pos+1:], b.constraints[pos:])
 	b.constraints[pos] = record
 	b.constraintBytes += WarningDiagnosticRecordBytes(record.Message)
-	for len(b.constraints) > min(b.maxCount, 64) {
+	for len(b.constraints) > limit {
 		b.removeLastConstraintLocked()
 	}
-	if b.constraintBytes > b.budget.limit {
-		// Stop before the first row whose diagnostic prefix cannot fit.
-		// Retaining a later, smaller message would create a hole. Drop ties
-		// at this boundary as a unit so a later fragment cannot reorder them.
-		for b.constraintBytes > b.budget.limit {
-			b.constraintCutoff = b.constraints[len(b.constraints)-1].Ordinal
-			b.removeLastConstraintLocked()
-		}
-		for len(b.constraints) != 0 && b.constraints[len(b.constraints)-1].Ordinal >= b.constraintCutoff {
-			b.removeLastConstraintLocked()
-		}
+	for b.constraintBytes > b.budget.constraintLimit {
+		last := b.constraints[len(b.constraints)-1]
+		b.constraintCutoff = &last
+		b.removeLastConstraintLocked()
 	}
-	b.budget.changeConstraintUsage(old, b.constraintBytes)
+	// Once the count bound is full, every omitted key is at or after the
+	// last retained key. The byte cutoff can no longer affect a merge.
+	if len(b.constraints) == limit {
+		b.constraintCutoff = nil
+	}
+	b.budget.changeConstraintUsage(old, b.constraintUsageLocked())
+}
+
+func (b *WarningDiagnosticBatch) constraintUsageLocked() uint64 {
+	if b.constraintCutoff != nil {
+		return b.constraintBytes + WarningDiagnosticRecordBytes(b.constraintCutoff.Message)
+	}
+	return b.constraintBytes
 }
 
 func (b *WarningDiagnosticBatch) removeLastConstraintLocked() {
@@ -241,18 +262,20 @@ func (b *WarningDiagnosticBatch) removeLastConstraintLocked() {
 	b.constraints = b.constraints[:last]
 }
 
-func (b *WarningDiagnosticBatch) applyConstraintCutoffLocked(cutoff uint64) {
-	if cutoff == 0 || b.constraintCutoff != 0 && b.constraintCutoff <= cutoff {
+func (b *WarningDiagnosticBatch) applyConstraintCutoffLocked(cutoff *WarningDiagnostic) {
+	if cutoff == nil || b.budget == nil || b.maxCount <= 0 || b.budget.constraintLimit < WarningDiagnosticRecordOverhead ||
+		b.constraintCutoff != nil && !constraintBefore(*cutoff, *b.constraintCutoff) {
 		return
 	}
+	if len(b.constraints) == min(b.maxCount, 64) && !constraintBefore(*cutoff, b.constraints[len(b.constraints)-1]) {
+		return
+	}
+	old := b.constraintUsageLocked()
 	b.constraintCutoff = cutoff
-	old := b.constraintBytes
-	for len(b.constraints) != 0 && b.constraints[len(b.constraints)-1].Ordinal >= cutoff {
+	for len(b.constraints) != 0 && constraintBefore(*cutoff, b.constraints[len(b.constraints)-1]) {
 		b.removeLastConstraintLocked()
 	}
-	if old != b.constraintBytes {
-		b.budget.changeConstraintUsage(old, b.constraintBytes)
-	}
+	b.budget.changeConstraintUsage(old, b.constraintUsageLocked())
 }
 
 func (b *WarningDiagnosticBatch) SetExpressionCount(count uint32) {
@@ -338,9 +361,16 @@ func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []Warni
 	return b.AppendRemoteWarnings(total, records, expressions, 0)
 }
 
+// WarningConstraintSummary carries the constraint subtotal and first omitted
+// ordering key independently of retained warning details.
+type WarningConstraintSummary struct {
+	Count  uint64
+	Cutoff *WarningDiagnostic
+}
+
 // AppendRemoteWarnings carries the exact number of execution-only cuts
 // even when retention or the RPC frame budget drops their messages.
-func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []WarningDiagnostic, expressions []uint64, cuts uint64, constraintCounts ...uint64) bool {
+func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []WarningDiagnostic, expressions []uint64, cuts uint64, summaries ...WarningConstraintSummary) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -361,11 +391,20 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 	if seen > total || cuts > total-seen {
 		return false
 	}
-	var retainedCuts, retainedConstraints, constraintCount, cutoff uint64
-	if len(constraintCounts) != 0 {
-		constraintCount = constraintCounts[0]
-		if len(constraintCounts) > 1 {
-			cutoff = constraintCounts[1]
+	var retainedCuts, retainedConstraints, constraintCount uint64
+	var cutoff *WarningDiagnostic
+	if len(summaries) != 0 {
+		constraintCount = summaries[0].Count
+		cutoff = summaries[0].Cutoff
+		if cutoff != nil {
+			if !cutoff.Constraint || cutoff.Ordinal == 0 || cutoff.ExpressionID != 0 ||
+				cutoff.Level != "Warning" || len(cutoff.Message) > WarningDiagnosticMaxMessageBytes ||
+				cutoff.Code != moerr.ER_DUP_ENTRY && cutoff.Code != moerr.ER_CHECK_CONSTRAINT_VIOLATED {
+				return false
+			}
+			key := *cutoff
+			key.Message = BoundWarningMessage(key.Message)
+			cutoff = &key
 		}
 	}
 	for _, record := range records {
@@ -390,12 +429,12 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 		return false
 	}
 	cuts = max(cuts, retainedCuts)
-	if len(constraintCounts) == 0 {
+	if len(summaries) == 0 {
 		constraintCount = retainedConstraints
 	} else if retainedConstraints > constraintCount {
 		return false
 	}
-	if constraintCount > total-seen-cuts || cutoff != 0 && constraintCount == 0 {
+	if constraintCount > total-seen-cuts || cutoff != nil && constraintCount == 0 {
 		return false
 	}
 	b.constraintTotal += min(constraintCount, ^uint64(0)-b.constraintTotal)
@@ -475,7 +514,7 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 		if charge != 0 {
 			source.Release(charge)
 		}
-		b.AppendRemoteWarnings(total, records, nil, cuts, constraints, cutoff)
+		b.AppendRemoteWarnings(total, records, nil, cuts, WarningConstraintSummary{Count: constraints, Cutoff: cutoff})
 		return
 	}
 	b.mu.Lock()
@@ -554,7 +593,7 @@ func (b *WarningDiagnosticBatch) TakeRemoteWithCuts() (uint64, []WarningDiagnost
 	return total, records, expressions, budget, charge, sealed, cuts
 }
 
-func (b *WarningDiagnosticBatch) TakeRemoteWithConstraints() (uint64, []WarningDiagnostic, []uint64, *WarningDiagnosticBudget, uint64, bool, uint64, uint64, uint64) {
+func (b *WarningDiagnosticBatch) TakeRemoteWithConstraints() (uint64, []WarningDiagnostic, []uint64, *WarningDiagnosticBudget, uint64, bool, uint64, uint64, *WarningDiagnostic) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	cuts := b.groupConcatCuts
@@ -563,10 +602,10 @@ func (b *WarningDiagnosticBatch) TakeRemoteWithConstraints() (uint64, []WarningD
 	expressions := b.expressions
 	records = append(records, b.constraints...)
 	constraintCount, cutoff := b.constraintTotal, b.constraintCutoff
-	if b.constraintBytes != 0 {
-		b.budget.changeConstraintUsage(b.constraintBytes, 0)
+	if usage := b.constraintUsageLocked(); usage != 0 {
+		b.budget.changeConstraintUsage(usage, 0)
 	}
-	b.constraints, b.constraintTotal, b.constraintBytes, b.constraintCutoff = nil, 0, 0, 0
+	b.constraints, b.constraintTotal, b.constraintBytes, b.constraintCutoff = nil, 0, 0, nil
 	b.expressions = nil
 	b.total, b.records, b.charge = 0, nil, 0
 	b.closed = true
@@ -588,10 +627,10 @@ func (b *WarningDiagnosticBatch) SealFailure() bool {
 	defer b.mu.Unlock()
 	b.closed = true
 	b.total -= min(b.constraintTotal, b.total)
-	if b.constraintBytes != 0 {
-		b.budget.changeConstraintUsage(b.constraintBytes, 0)
+	if usage := b.constraintUsageLocked(); usage != 0 {
+		b.budget.changeConstraintUsage(usage, 0)
 	}
-	b.constraints, b.constraintTotal, b.constraintBytes, b.constraintCutoff = nil, 0, 0, 0
+	b.constraints, b.constraintTotal, b.constraintBytes, b.constraintCutoff = nil, 0, 0, nil
 	if b.groupConcatCuts == 0 {
 		return b.total > 0
 	}
