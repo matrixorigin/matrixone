@@ -15,11 +15,10 @@
 package fill
 
 import (
-	"math"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vectorize/momath"
 )
 
 type linearCell struct {
@@ -48,9 +47,9 @@ func setLinearMidpoint(dst, left, right linearCell) error {
 	case types.T_uint64:
 		return writeMidpoint(dst, left, right, uint64Midpoint)
 	case types.T_float32:
-		return writeMidpoint(dst, left, right, floatMidpoint[float32])
+		return writeMidpoint(dst, left, right, momath.FloatMidpoint[float32])
 	case types.T_float64:
-		return writeMidpoint(dst, left, right, floatMidpoint[float64])
+		return writeMidpoint(dst, left, right, momath.FloatMidpoint[float64])
 	case types.T_decimal64:
 		return writeMidpoint(dst, left, right, func(a, b types.Decimal64) types.Decimal64 {
 			return types.Decimal64(roundedMidpoint(int64(a), int64(b)))
@@ -107,14 +106,4 @@ func roundedMidpoint[T types.Ints | uint8 | uint16 | uint32](a, b T) T {
 // unlike narrower unsigned types. Preserve that distinction for odd sums.
 func uint64Midpoint(a, b uint64) uint64 {
 	return (a & b) + ((a ^ b) >> 1)
-}
-
-func floatMidpoint[T types.Floats](a, b T) T {
-	// Keep the sum for subnormals and cancellation. Only halve the operands
-	// first when their finite sum would overflow.
-	sum := a + b
-	if math.IsInf(float64(sum), 0) {
-		return a/2 + b/2
-	}
-	return sum / 2
 }
