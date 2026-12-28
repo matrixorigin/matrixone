@@ -450,6 +450,30 @@ func (catalog *Catalog) RecurLoop(processor Processor) (err error) {
 	return err
 }
 
+// VisitTables is RecurLoop for some tables. It skips tables that no longer
+// exist, and does not call the processor for databases.
+func (catalog *Catalog) VisitTables(tables *model.Tree, processor Processor) error {
+	for _, record := range tables.Tables {
+		db, err := catalog.GetDatabaseByID(record.DbID)
+		if err == nil {
+			var table *TableEntry
+			if table, err = db.GetTableEntryByID(record.ID); err == nil {
+				err = processor.OnTable(table)
+			}
+			if err == nil {
+				err = table.RecurLoop(processor)
+			}
+			if err == nil {
+				err = processor.OnPostTable(table)
+			}
+		}
+		if err != nil && !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) && !moerr.IsMoErrCode(err, moerr.OkStopCurrRecur) {
+			return err
+		}
+	}
+	return nil
+}
+
 // MarkRestartSealedObjectBookmarks publishes the restart-time boundary for
 // recovered frozen appendable objects before normal write traffic resumes.
 func (catalog *Catalog) MarkRestartSealedObjectBookmarks(restartTS types.TS) error {

@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
 )
@@ -89,6 +90,11 @@ func (collector *BaseCollector_V2) OrphanData() *CheckpointData_V2 {
 func (collector *BaseCollector_V2) Collect(c *catalog.Catalog) (err error) {
 	err = c.RecurLoop(collector)
 	return
+}
+
+// CollectTables is Collect for a range in which only these tables changed.
+func (collector *BaseCollector_V2) CollectTables(c *catalog.Catalog, tables *model.Tree) error {
+	return c.VisitTables(tables, collector)
 }
 
 func (collector *BaseCollector_V2) visitObject(entry *catalog.ObjectEntry) error {
