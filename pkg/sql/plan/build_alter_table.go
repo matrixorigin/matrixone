@@ -266,47 +266,6 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	return buildAlterTableCopy(stmt, cctx, ref, &source, schemaName, recompute)
 }
 
-func isNewStoredColumnIndex(options []tree.AlterTableOption, idx *tree.Index) bool {
-	if len(options) != 2 {
-		return false
-	}
-	add, ok := options[0].(*tree.AlterAddCol)
-	if !ok || len(idx.KeyParts) != 1 || (idx.KeyType != tree.INDEX_TYPE_INVALID && idx.KeyType != tree.INDEX_TYPE_BTREE) {
-		return false
-	}
-	part := idx.KeyParts[0]
-	if part == nil || part.Expr != nil || part.ColName == nil || part.ColName.ColName() != add.Column.Name.ColName() {
-		return false
-	}
-	generated := extractGeneratedAttr(add.Column)
-	return generated != nil && generated.Stored
-}
-
-// Build the index in the target schema before generating COPY's CREATE TABLE.
-// It has no source index to clone and is populated by the normal backfill.
-func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index) error {
-	if err := checkCreateIndexTableType(ctx.GetContext(), target); err != nil {
-		return err
-	}
-	names := make(map[string]bool)
-	for _, existing := range target.Indexes {
-		names[sqlcompat.ToLower(existing.IndexName)] = true
-	}
-	if sameIndexName(idx.Name, PrimaryKeyName) {
-		return moerr.NewErrWrongNameForIndex(ctx.GetContext(), idx.Name)
-	}
-	if err := checkDuplicateConstraint(names, idx.Name, false, ctx.GetContext()); err != nil {
-		return err
-	}
-	spec := *idx
-	setEmptyIndexName(names, &spec)
-	cols := make(map[string]*ColDef, len(target.Cols))
-	for _, col := range target.Cols {
-		cols[col.Name] = col
-	}
-	return buildSecondaryIndexDef(&plan.CreateTable{TableDef: target}, []*tree.Index{&spec}, cols, target.Indexes, getTablePriKeyName(target.Pkey), nil, ctx)
-}
-
 // Index keys use the same equivalence as CREATE, ADD and index hints.
 // Unicode simple folding also equates distinct legal keys such as s and ſ.
 func sameIndexName(a, b string) bool {
@@ -369,9 +328,8 @@ func applyIndexRename(indexes []*plan.IndexDef, old, name string) {
 }
 
 // validateAlterTableCopyOptions keeps COPY-only execution from reaching the
-// replacement builder with an option it cannot apply. Options that mutate
-// hidden index or foreign-key relations remain INPLACE-only until COPY has a
-// complete implementation for those relations.
+// replacement builder with an option it cannot apply. New indexes and
+// foreign keys bind against the final replacement schema.
 func validateAlterTableCopyOptions(
 	cctx CompilerContext,
 	stmt *tree.AlterTable,
@@ -408,11 +366,8 @@ func validateAlterTableCopyOptions(
 			}
 			currentName = newName
 		case *tree.AlterOptionAdd:
-			switch def := option.Def.(type) {
-			case *tree.PrimaryKeyIndex:
-			case *tree.Index:
-				// Only a new stored column and its own index can be built together.
-				supported = isNewStoredColumnIndex(stmt.Options, def)
+			switch option.Def.(type) {
+			case *tree.PrimaryKeyIndex, *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex, *tree.ForeignKey:
 			default:
 				supported = false
 			}
@@ -454,6 +409,19 @@ func setAlterCopyTableProperty(tableDef *TableDef, key, value string) {
 	})
 }
 
+// alterIndexNames is the current logical index namespace, including pending
+// claims whose key parts cannot yet be bound to the COPY table.
+func alterIndexNames(indexes, pendingIndexes []*plan.IndexDef) map[string]bool {
+	names := make(map[string]bool, len(indexes)+len(pendingIndexes))
+	for _, idx := range indexes {
+		names[sqlcompat.ToLower(idx.IndexName)] = true
+	}
+	for _, idx := range pendingIndexes {
+		names[sqlcompat.ToLower(idx.IndexName)] = true
+	}
+	return names
+}
+
 func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *ObjectRef, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	tableDef, err := tableDefForSchemaReplay(cctx, tableDef)
@@ -469,17 +437,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 	alterTableCtx := initAlterTableContext(tableDef, copyTableDef, schemaName)
 	alterTableCtx.recomputeGenerated = recompute
 
-	// 3. check alter_option list
-	// set name for anonymous foreign key.
-	tmpForeignKeyId := 0
 	validAlterSpecs := stmt.Options
-	for _, spec := range validAlterSpecs {
-		if alterOpt, ok := spec.(*tree.AlterOptionAdd); ok {
-			if foreignKey, ok2 := alterOpt.Def.(*tree.ForeignKey); ok2 && foreignKey.Name == "" {
-				foreignKey.Name = fmt.Sprintf("fk_%d", tmpForeignKeyId)
-			}
-		}
-	}
 
 	// 4. traverse and handle alter options
 	alterTablePlan := &plan.AlterTable{
@@ -493,6 +451,12 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 	var autoIncrement *tree.TableOptionAutoIncrement
+	var pendingIndexes []tree.TableDef
+	// Pending indexes own their names immediately, but their key parts are
+	// bound only after all column mutations. Keep them outside CopyTableDef
+	// until then so column-alter code sees only materialized definitions.
+	var pendingIndexNames []*plan.IndexDef
+	var pendingForeignKeys []*tree.ForeignKey
 	columnCollations, tableDefault := declaredColumnCollations(ctx, tableDef)
 	if columnCollations == nil {
 		columnCollations = make(map[string]string)
@@ -504,16 +468,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			switch optionAdd := option.Def.(type) {
 			case *tree.PrimaryKeyIndex:
 				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
-			case *tree.Index:
-				// The option pair was validated before COPY. Verify the bound column too.
-				col := FindColumn(copyTableDef.Cols, optionAdd.KeyParts[0].ColName.ColName())
-				if col == nil || col.GeneratedCol == nil || !col.GeneratedCol.IsStored {
-					return nil, moerr.NewInvalidInputf(ctx, unsupportedErrorFmt, formatTreeNode(option))
+			case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
+				names := alterIndexNames(copyTableDef.Indexes, pendingIndexNames)
+				name, err := reserveAlterCopyIndexName(ctx, names, optionAdd)
+				if err != nil {
+					return nil, err
 				}
-				err = addStoredColumnIndex(cctx, copyTableDef, optionAdd)
+				pendingIndexes = append(pendingIndexes, optionAdd)
+				pendingIndexNames = append(pendingIndexNames, &plan.IndexDef{IndexName: name})
+			case *tree.ForeignKey:
+				pendingForeignKeys = append(pendingForeignKeys, optionAdd)
 			default:
 				// column adding is handled in *tree.AlterAddCol
-				// various indexes\fks adding are handled in inplace mode.
+				// Unsupported constraints still require INPLACE.
 				return nil, moerr.NewInvalidInputf(ctx,
 					unsupportedErrorFmt, formatTreeNode(option))
 			}
@@ -521,7 +488,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
 				err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx)
-				delete(columnCollations, string(option.Name))
+				delete(columnCollations, sqlcompat.ToLower(string(option.Name)))
 			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
 				if !dropLowerIndexFromTableDef(copyTableDef, string(option.Name)) {
 					return nil, moerr.NewInvalidInputf(ctx, unsupportedErrorFmt, formatTreeNode(option))
@@ -534,7 +501,15 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 					unsupportedErrorFmt, formatTreeNode(option))
 			}
 		case *tree.AlterOptionRenameIndex:
-			_, err = renameIndex(ctx, tableDef.Name, copyTableDef.Indexes, option)
+			// Resolve both existing and newly claimed names in clause order.
+			// renameIndex copies the renamed group, so copy the results back
+			// to their respective slices without publishing pending definitions.
+			indexes := append(slices.Clone(copyTableDef.Indexes), pendingIndexNames...)
+			_, err = renameIndex(ctx, tableDef.Name, indexes, option)
+			if err == nil {
+				copy(copyTableDef.Indexes, indexes)
+				copy(pendingIndexNames, indexes[len(copyTableDef.Indexes):])
+			}
 		case *tree.AlterOptionAlterCheck:
 			// COPY re-inserts all rows under the DDL lock. A newly enforced
 			// predicate must pass before the replacement can be published.
@@ -559,19 +534,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		case *tree.TableOptionAutoIncrement:
 			autoIncrement = option
 		case *tree.AlterAddCol:
-			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
+			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx, pendingIndexNames...)
 			columnCollations[option.Column.Name.ColName()] = columnCollationAttribute(option.Column.Attributes)
 			if err == nil {
 				alterTableCtx.recordGeneratedRedefinition(copyTableDef, option.Column)
 			}
 		case *tree.AlterTableModifyColumnClause:
-			err = ModifyColumn(cctx, alterTablePlan, option)
+			err = ModifyColumn(cctx, alterTablePlan, option, pendingIndexNames...)
 			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 			if err == nil {
 				alterTableCtx.recordGeneratedRedefinition(copyTableDef, option.NewColumn)
 			}
 		case *tree.AlterTableChangeColumnClause:
-			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx, pendingIndexNames...)
 			delete(columnCollations, option.OldColumnName.ColName())
 			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 			if err == nil {
@@ -646,6 +621,31 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		}
 	}
 
+	// Bind new indexes and foreign keys only after the final column definitions
+	// have been resolved. Self-references can use a UNIQUE key added in either
+	// clause order.
+	indexNames := alterIndexNames(copyTableDef.Indexes, nil)
+	for i, definition := range pendingIndexes {
+		name := pendingIndexNames[i].IndexName
+		if err := checkDuplicateConstraint(indexNames, name, false, ctx); err != nil {
+			return nil, err
+		}
+		addIndex, err := buildAlterCopyAddIndex(cctx, copyTableDef, name, schemaName, tableDef.Name, columnCollations, definition)
+		if err != nil {
+			return nil, err
+		}
+		for _, idx := range addIndex.IndexInfo.TableDef.Indexes {
+			if !idx.Visible && !slices.Contains(invisible, idx.IndexName) {
+				invisible = append(invisible, idx.IndexName)
+			}
+		}
+		copyTableDef.Indexes = append(copyTableDef.Indexes, addIndex.IndexInfo.TableDef.Indexes...)
+		alterTablePlan.Actions = append(alterTablePlan.Actions, &plan.AlterTable_Action{Action: &plan.AlterTable_Action_AddIndex{AddIndex: addIndex}})
+	}
+	if err = addAlterCopyForeignKeys(cctx, alterTablePlan, alterTableCtx, pendingForeignKeys); err != nil {
+		return nil, err
+	}
+
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
 	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithAutoIncrement(
@@ -700,6 +700,288 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 				},
 			},
 		},
+	}, nil
+}
+
+func addAlterCopyForeignKeys(
+	cctx CompilerContext,
+	alterTablePlan *plan.AlterTable,
+	alterTableCtx *AlterTableContext,
+	foreignKeys []*tree.ForeignKey,
+) error {
+	if len(foreignKeys) == 0 {
+		return nil
+	}
+	ctx := cctx.GetContext()
+	if alterTablePlan.CopyTableDef.GetIsTemporary() {
+		return moerr.NewNotSupported(ctx, "add foreign key for temporary table")
+	}
+	if IsFkBannedDatabase(alterTablePlan.Database) {
+		return moerr.NewInvalidInputf(ctx, "cannot add foreign key in %s", alterTablePlan.Database)
+	}
+
+	// Bind against a planner-owned view of the final schema. Keep the original
+	// relation name so self references are recognized even though the physical
+	// COPY target has a generated temporary name.
+	// The column-alter machinery uses one unknown-ID sentinel for newly
+	// added columns. Give them distinct statement-local IDs for FK DDL
+	// rendering after every column mutation has finished.
+	used := make(map[uint64]bool, len(alterTablePlan.CopyTableDef.Cols))
+	for _, col := range alterTablePlan.CopyTableDef.Cols {
+		used[col.ColId] = true
+	}
+	candidate := UnKnownColId - 1
+	for _, col := range alterTablePlan.CopyTableDef.Cols {
+		if col.ColId != UnKnownColId {
+			continue
+		}
+		for used[candidate] {
+			candidate--
+		}
+		col.ColId = candidate
+		used[candidate] = true
+		candidate--
+	}
+	finalTableDef := DeepCopyTableDef(alterTablePlan.CopyTableDef, true)
+	finalTableDef.Name = alterTablePlan.TableDef.Name
+	finalTableDef.DbName = alterTablePlan.Database
+
+	foreignKeyNames := make(map[string]struct{}, len(finalTableDef.Fkeys)+len(foreignKeys))
+	for _, foreignKey := range finalTableDef.Fkeys {
+		if foreignKey != nil && foreignKey.Name != "" {
+			foreignKeyNames[sqlcompat.ToLower(foreignKey.Name)] = struct{}{}
+		}
+	}
+
+	finalName := alterTablePlan.TableDef.Name
+	for _, action := range alterTablePlan.Actions {
+		if rename := action.GetAlterName(); rename != nil {
+			finalName = rename.NewName
+		}
+	}
+	for _, foreignKey := range foreignKeys {
+		if foreignKey.Refer == nil || len(foreignKey.KeyParts) == 0 || len(foreignKey.KeyParts) != len(foreignKey.Refer.KeyParts) {
+			return moerr.NewInvalidInput(ctx, "foreign key column count does not match reference")
+		}
+		if err := checkIndexKeypartSupportability(ctx, foreignKey.KeyParts); err != nil {
+			return err
+		}
+		if err := checkIndexKeypartSupportability(ctx, foreignKey.Refer.KeyParts); err != nil {
+			return err
+		}
+		if err := adjustConstraintName(ctx, foreignKey); err != nil {
+			return err
+		}
+		nameKey := sqlcompat.ToLower(foreignKey.ConstraintSymbol)
+		if _, exists := foreignKeyNames[nameKey]; exists {
+			return moerr.NewErrDuplicateKeyName(ctx, foreignKey.ConstraintSymbol)
+		}
+
+		// The temporary CREATE executes in the altered table's database.
+		// Bind unqualified REFERENCES names in that same database, without
+		// changing the parsed reference or the session's default database.
+		fkData, err := getForeignKeyDataWithReferenceDatabase(
+			cctx, alterTablePlan.Database, finalTableDef, foreignKey, alterTablePlan.Database,
+		)
+		if err != nil {
+			return err
+		}
+		if fkData.IsSelfRefer {
+			if err = checkFkColsAreValid(cctx, fkData, finalTableDef); err != nil {
+				return err
+			}
+		}
+		// Match the existing ALTER ADD FOREIGN KEY contract: unlike CREATE TABLE,
+		// ALTER does not retain an unresolved parent under foreign_key_checks=0.
+		if fkData.ForwardRefer {
+			return moerr.NewNoSuchTable(
+				ctx, fkData.ParentDbName, fkData.ParentTableName,
+			)
+		}
+
+		foreignKeyNames[nameKey] = struct{}{}
+		alterTablePlan.CopyTableDef.Fkeys = append(
+			alterTablePlan.CopyTableDef.Fkeys, fkData.Def,
+		)
+		alterTablePlan.Actions = append(alterTablePlan.Actions, &plan.AlterTable_Action{
+			Action: &plan.AlterTable_Action_AddFk{
+				AddFk: &plan.AlterTableAddFk{
+					DbName:    fkData.ParentDbName,
+					TableName: fkData.ParentTableName,
+					Cols:      slices.Clone(fkData.Cols.Cols),
+					Fkey:      fkData.Def,
+				},
+			},
+		})
+		alterTableCtx.UpdateSqls = append(alterTableCtx.UpdateSqls, fkData.UpdateSql)
+
+		if fkData.IsSelfRefer {
+			detectSQLs, err := genSqlsForCheckFKSelfRefer(
+				ctx,
+				alterTablePlan.Database,
+				finalName,
+				finalTableDef.Cols,
+				[]*plan.ForeignKeyDef{fkData.Def},
+			)
+			if err != nil {
+				return err
+			}
+			alterTablePlan.DetectSqls = append(alterTablePlan.DetectSqls, detectSQLs...)
+			continue
+		}
+
+		_, parentTableDef, err := cctx.Resolve(
+			fkData.ParentDbName, fkData.ParentTableName, nil,
+		)
+		if err != nil {
+			return err
+		}
+		if parentTableDef == nil {
+			return moerr.NewNoSuchTable(
+				ctx, fkData.ParentDbName, fkData.ParentTableName,
+			)
+		}
+		detectSQL, err := genSqlForCheckFKConstraints(
+			ctx,
+			fkData.Def,
+			alterTablePlan.Database,
+			finalName,
+			finalTableDef.Cols,
+			fkData.ParentDbName,
+			fkData.ParentTableName,
+			parentTableDef.Cols,
+		)
+		if err != nil {
+			return err
+		}
+		alterTablePlan.DetectSqls = append(alterTablePlan.DetectSqls, detectSQL)
+	}
+	return nil
+}
+
+// reserveAlterCopyIndexName applies the ordinary index namespace rules at the
+// ADD clause, using a value copy when generating an anonymous name. Planning
+// the same AST again after a transaction conflict must see its original name.
+func reserveAlterCopyIndexName(ctx context.Context, names map[string]bool, definition tree.TableDef) (string, error) {
+	var name string
+	var keyParts []*tree.KeyPart
+	switch index := definition.(type) {
+	case *tree.Index:
+		name, keyParts = index.Name, index.KeyParts
+	case *tree.UniqueIndex:
+		name, keyParts = index.GetIndexName(), index.KeyParts
+	case *tree.FullTextIndex:
+		name, keyParts = index.Name, index.KeyParts
+	default:
+		return "", moerr.NewInternalErrorf(ctx, "invalid COPY ALTER index definition: %s", formatTreeNode(definition))
+	}
+	if err := checkIndexKeypartSupportability(ctx, keyParts); err != nil {
+		return "", err
+	}
+	if sameIndexName(name, PrimaryKeyName) {
+		return "", moerr.NewErrWrongNameForIndex(ctx, name)
+	}
+	if err := checkDuplicateConstraint(names, name, false, ctx); err != nil {
+		return "", err
+	}
+	if name != "" {
+		return name, nil
+	}
+	switch index := definition.(type) {
+	case *tree.Index:
+		spec := *index
+		setEmptyIndexName(names, &spec)
+		name = spec.Name
+	case *tree.UniqueIndex:
+		spec := *index
+		setEmptyUniqueIndexName(names, &spec)
+		name = spec.Name
+	case *tree.FullTextIndex:
+		spec := *index
+		setEmptyFullTextIndexName(names, &spec)
+		name = spec.Name
+	}
+	return name, nil
+}
+
+// buildAlterCopyAddIndex applies the same index-definition builders used by
+// CREATE/INPLACE ALTER to the final COPY schema. The replacement table is
+// created with these definitions before data is inserted, so regular and
+// UNIQUE hidden tables are populated atomically by that INSERT; plugin indexes
+// are populated exactly once by the post-copy rebuild.
+func buildAlterCopyAddIndex(
+	ctx CompilerContext,
+	copyTableDef *TableDef,
+	indexName string,
+	databaseName string,
+	tableName string,
+	columnCollations map[string]string,
+	definition tree.TableDef,
+) (*plan.AlterTableAddIndex, error) {
+	if err := checkCreateIndexTableType(ctx.GetContext(), copyTableDef); err != nil {
+		return nil, err
+	}
+
+	colMap := make(map[string]*ColDef, len(copyTableDef.Cols)+1)
+	for _, col := range copyTableDef.Cols {
+		colMap[col.Name] = col
+	}
+	if copyTableDef.Pkey != nil && copyTableDef.Pkey.CompPkeyCol != nil {
+		colMap[copyTableDef.Pkey.CompPkeyCol.Name] = copyTableDef.Pkey.CompPkeyCol
+	}
+
+	primaryKeyName := getTablePriKeyName(copyTableDef.Pkey)
+	if primaryKeyName == "" && copyTableDef.TableType != catalog.SystemExternalRel {
+		// CREATE replay supplies the hidden locator after DROP PRIMARY KEY
+		// or DROP COLUMN eliminates the explicit key. Index binding needs
+		// its type now, but the replacement schema and INSERT must wait for
+		// CREATE to generate the locator.
+		primaryKeyName = catalog.FakePrimaryKeyColName
+		colMap[primaryKeyName] = &ColDef{
+			Name: primaryKeyName, Hidden: true, Primary: true, NotNull: true,
+			Typ:     Type{Id: int32(types.T_uint64), AutoIncr: true},
+			Default: &plan.Default{NullAbility: false},
+		}
+	}
+	indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
+
+	switch index := definition.(type) {
+	case *tree.UniqueIndex:
+		spec := *index
+		spec.Name = indexName
+		if err := buildUniqueIndexTable(
+			indexInfo, []*tree.UniqueIndex{&spec}, colMap, primaryKeyName, uniqueIndexEncoding{columnCollations: columnCollations}, ctx,
+		); err != nil {
+			return nil, err
+		}
+	case *tree.FullTextIndex:
+		spec := *index
+		spec.Name = indexName
+		if err := buildFullTextIndexTable(
+			indexInfo, []*tree.FullTextIndex{&spec}, colMap,
+			copyTableDef.Indexes, primaryKeyName, ctx,
+		); err != nil {
+			return nil, err
+		}
+	case *tree.Index:
+		spec := *index
+		spec.Name = indexName
+		if err := buildSecondaryIndexDef(
+			indexInfo, []*tree.Index{&spec}, colMap,
+			copyTableDef.Indexes, primaryKeyName, nil, ctx,
+		); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, moerr.NewInternalErrorf(ctx.GetContext(), "invalid COPY ALTER index definition: %s", formatTreeNode(definition))
+	}
+
+	return &plan.AlterTableAddIndex{
+		DbName:                databaseName,
+		TableName:             tableName,
+		OriginTablePrimaryKey: primaryKeyName,
+		IndexInfo:             indexInfo,
+		IndexTableExist:       true,
 	}, nil
 }
 
