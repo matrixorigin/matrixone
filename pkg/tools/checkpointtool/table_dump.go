@@ -44,6 +44,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/tools/objecttool"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -477,10 +479,37 @@ func renderCreateTableDDLFull(tableName string, cols []TableColumn, comment stri
 }
 
 func renderCreateTableDDLFullWithForeignKeys(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey) string {
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, comment, partition, primaryKey, uniqueKeys, foreignKeys, nil, "")
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, comment, partition, primaryKey, uniqueKeys, foreignKeys, nil, ddlTableOptions{})
 }
 
-func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey, clusterBy []string, defaultClause string) string {
+type ddlTableOptions struct {
+	defaults string
+	seed     uint64
+}
+
+// Recover only the declared seed, not the live allocator state. Catalog SQL
+// can predate ALTER TABLE, so the renderer still checks the current columns.
+func catalogDDLOptions(schema *TableSchema) (ddlTableOptions, error) {
+	defaults, err := TableDefaultClause(schema)
+	opts := ddlTableOptions{defaults: defaults}
+	if err != nil || schema == nil || !strings.Contains(strings.ToLower(schema.CreateSQL), "auto_increment") {
+		return opts, err
+	}
+	stmt := parsers.ParseCatalogDDL(context.Background(), schema.CreateSQL)
+	if stmt != nil {
+		defer stmt.Free()
+		if ct, ok := stmt.(*tree.CreateTable); ok {
+			for _, opt := range ct.Options {
+				if ai, ok := opt.(*tree.TableOptionAutoIncrement); ok {
+					opts.seed = ai.Value
+				}
+			}
+		}
+	}
+	return opts, nil
+}
+
+func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey, clusterBy []string, options ddlTableOptions) string {
 	if tableName == "" || len(cols) == 0 {
 		return ""
 	}
@@ -583,7 +612,15 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 		}
 	}
 	sb.WriteString(")")
-	sb.WriteString(defaultClause)
+	if options.seed > 1 {
+		for _, col := range cols {
+			if col.AutoIncrement {
+				fmt.Fprintf(&sb, " AUTO_INCREMENT=%d", options.seed)
+				break
+			}
+		}
+	}
+	sb.WriteString(options.defaults)
 	if comment != "" {
 		sb.WriteString(" COMMENT=")
 		sb.WriteString(quoteDDLString(comment))
@@ -1008,11 +1045,11 @@ func RenderCreateTableDDLFromSchema(schema *TableSchema) string {
 			return ""
 		}
 	}
-	defaultClause, err := TableDefaultClause(schema)
+	options, err := catalogDDLOptions(schema)
 	if err != nil {
 		return ""
 	}
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(schema.TableName, schema.Columns, schema.Comment, schema.Partition, schema.PrimaryKey, schema.UniqueKeys, schema.ForeignKeys, schema.ClusterBy, defaultClause)
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(schema.TableName, schema.Columns, schema.Comment, schema.Partition, schema.PrimaryKey, schema.UniqueKeys, schema.ForeignKeys, schema.ClusterBy, options)
 }
 
 // TableDefaultClause reads the table default from its authoritative catalog
@@ -3714,10 +3751,10 @@ func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView 
 	foreignKeys := []TableForeignKey(nil)
 	clusterBy := []string(nil)
 	partition := ""
-	defaultClause := ""
+	var options ddlTableOptions
 	if moTablesView != nil {
 		var err error
-		defaultClause, err = TableDefaultClause(findTableSchemaFromMoTables(moTablesView, tableID))
+		options, err = catalogDDLOptions(findTableSchemaFromMoTables(moTablesView, tableID))
 		if err != nil {
 			return "", err
 		}
@@ -3736,7 +3773,7 @@ func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView 
 		partition = buildPartitionClauseFromMetadata(partitionMetadataView[0], tableID)
 	}
 	if moColumnsView != nil {
-		if ddl := buildCreateTableFromMoColumnsWithOptions(moColumnsView, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsWithOptions(moColumnsView, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, options); ddl != "" {
 			return ddl, nil
 		}
 	}
@@ -5271,7 +5308,7 @@ func buildCreateTableFromMoColumns(view *LogicalTableView, tableID uint64, table
 	if len(tableNames) > 1 && tableNames[1] != "" {
 		tableComment = tableNames[1]
 	}
-	return buildCreateTableFromMoColumnsWithOptions(view, tableID, tableName, tableComment, "", nil, nil, nil, nil, "")
+	return buildCreateTableFromMoColumnsWithOptions(view, tableID, tableName, tableComment, "", nil, nil, nil, nil, ddlTableOptions{})
 }
 
 func buildCreateTableFromMoColumnsWithOptions(
@@ -5284,7 +5321,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 	uniqueKeys []TableUniqueKey,
 	foreignKeys []TableForeignKey,
 	clusterBy []string,
-	defaultClause string,
+	options ddlTableOptions,
 ) string {
 	if clusterBy == nil {
 		clusterBy = buildClusterByFromMoColumnsRows(view, tableID)
@@ -5296,7 +5333,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 	hiddenCol := fallbackCatalogColIndex(view, moColumnsID, "att_is_hidden")
 
 	if relnameIDCol >= 0 && nameCol >= 0 && typCol >= 0 && numCol >= 0 {
-		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, options, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
 			return ddl
 		}
 	}
@@ -5308,7 +5345,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 		typCol = catalogColIndexForLayout(match.layout, moColumnsID, "atttyp", match.offset)
 		numCol = catalogColIndexForLayout(match.layout, moColumnsID, "attnum", match.offset)
 		hiddenCol = catalogColIndexForLayout(match.layout, moColumnsID, "att_is_hidden", match.offset)
-		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, options, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
 			return ddl
 		}
 	}
@@ -5326,7 +5363,7 @@ func buildCreateTableFromMoColumnsAt(
 	uniqueKeys []TableUniqueKey,
 	foreignKeys []TableForeignKey,
 	clusterBy []string,
-	defaultClause string,
+	options ddlTableOptions,
 	relnameIDCol int,
 	nameCol int,
 	typCol int,
@@ -5338,7 +5375,7 @@ func buildCreateTableFromMoColumnsAt(
 	if len(cols) == 0 {
 		return ""
 	}
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause)
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, options)
 }
 
 func isPrintableSQLType(sqlType string) bool {

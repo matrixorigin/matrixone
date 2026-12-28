@@ -3247,3 +3247,28 @@ func TestParseCSVRowOrder(t *testing.T) {
 	_, err = ParseCSVRowOrder("unknown")
 	require.Error(t, err)
 }
+
+func TestRenderCreateTableDDLDeclaredAutoIncrement(t *testing.T) {
+	const ddl = "CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY) auto_increment = 100"
+	for _, tc := range []struct {
+		name, sql  string
+		auto, want bool
+	}{
+		{"explicit", ddl, true, true},
+		{"removed", ddl, false, false},
+		{"implicit", "CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY) COMMENT='AUTO_INCREMENT=500'", true, false},
+		{"missing", "", true, false},
+		{"invalid", "broken AUTO_INCREMENT=500", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &TableSchema{TableName: "t", CreateSQL: tc.sql, Columns: []TableColumn{{Name: "id", SQLType: "BIGINT", AutoIncrement: tc.auto}}}
+			got := RenderCreateTableDDLFromSchema(schema)
+			require.NotEmpty(t, got)
+			if tc.want {
+				require.Contains(t, got, ") AUTO_INCREMENT=100")
+			} else {
+				require.NotContains(t, got, "AUTO_INCREMENT=")
+			}
+		})
+	}
+}
