@@ -6531,7 +6531,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// the lock operator on the coordinator where that context is available.
 	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
 		((publisherSnapshotCheck || skipLocked || noWait) && (ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr))) ||
-		(noWait && ss[0].NodeInfo.Mcpu > 1) {
+		((noWait || (skipLocked && node.Limit != nil)) && ss[0].NodeInfo.Mcpu > 1) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}
@@ -6542,6 +6542,13 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 		return nil, err
 	}
 	lockOpArg.SkipLocked = skipLocked
+	if skipLocked && node.Limit != nil {
+		limit, ok := node.Limit.GetLit().GetValue().(*plan.Literal_U64Val)
+		if !ok {
+			return nil, moerr.NewNotSupported(c.proc.Ctx, "SKIP LOCKED needs a literal row limit")
+		}
+		lockOpArg.SkipLimit = &limit.U64Val
+	}
 	lockOpArg.NoWait = noWait
 	lockOpArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ss[0].doSetRootOperator(lockOpArg)

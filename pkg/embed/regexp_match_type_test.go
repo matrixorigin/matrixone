@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,6 +53,40 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 			_, _ = conn.ExecContext(ctx, "DROP DATABASE IF EXISTS "+database)
 		}()
 		exec("USE " + database)
+
+		t.Run("return_option_bounds", func(t *testing.T) {
+			for _, suffix := range []string{"", ", 'c'"} {
+				for _, subject := range []string{"'abc'", "NULL"} {
+					for _, option := range []string{
+						"0", "1", "NULL", "'0'", "'1'", "0.0", "1.0",
+						"127", "128", "256", "-129", "18446744073709551615",
+						"'128'", "'-129'", "128.0", "-129.0", "2e0",
+					} {
+						q := fmt.Sprintf("SELECT REGEXP_INSTR(%s, 'b', 1, 1, %s%s)", subject, option, suffix)
+						var pos sql.NullInt64
+						err := conn.QueryRowContext(ctx, q).Scan(&pos)
+						switch option {
+						case "0", "1", "NULL", "'0'", "'1'", "0.0", "1.0":
+							require.NoError(t, err, q)
+							if subject == "NULL" || option == "NULL" {
+								require.False(t, pos.Valid, q)
+							} else {
+								want := int64(2)
+								if option == "1" || option == "'1'" || option == "1.0" {
+									want = 3
+								}
+								require.Equal(t, sql.NullInt64{Int64: want, Valid: true}, pos, q)
+							}
+							continue
+						}
+						var serverErr *mysql.MySQLError
+						require.ErrorAs(t, err, &serverErr, q)
+						require.Equal(t, uint16(1210), serverErr.Number, q)
+						require.Equal(t, "HY000", string(serverErr.SQLState[:]), q)
+					}
+				}
+			}
+		})
 
 		t.Run("match_type_flags_and_precedence", func(t *testing.T) {
 			var iPos, cPos, icPos, ciPos, emptyPos, muLF, muCR, dotN, dotC, endOpt int64
@@ -516,8 +551,8 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 				SELECT
 					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '(?=[\\s\\S])^\\nx', 'm'),
 					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '(?=[\\s\\S])^\\nx', 'mu'),
-					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CHAR(10), '^b'), 'm'),
-					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CHAR(10), '^b'), 'mu'),
+					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CONVERT(CHAR(10) USING utf8mb4), '^b'), 'm'),
+					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CONVERT(CHAR(10) USING utf8mb4), '^b'), 'mu'),
 					REGEXP_LIKE('$z', '[[:alpha:]$](?=z)', 'm'),
 					REGEXP_LIKE('$z', '[[:alpha:]$](?=z)', 'mu')
 			`).Scan(&r2ExemptM, &r2ExemptMU, &r2XCommentM, &r2XCommentMU, &r2PosixM, &r2PosixMU))

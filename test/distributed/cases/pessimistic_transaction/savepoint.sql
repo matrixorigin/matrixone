@@ -21,7 +21,7 @@ rollback to savepoint before_second;
 release savepoint before_second;
 commit;
 select id from sp_insert_test order by id;
--- An unsupported undo must not become durable after a client catches the error.
+-- Appended tombstones can be undone while preserving pre-marker writes.
 begin;
 insert into sp_insert_test values (3);
 savepoint before_delete;

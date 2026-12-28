@@ -5511,8 +5511,8 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			return
 		}
 		if effectiveSelectLockInfo != nil && effectiveSelectLockInfo.LockType == tree.SelectLockForUpdateSkipLocked {
-			if lockNode == nil || len(lockNode.LockTargets) != 1 || astLimit != nil || lockNode.LockTargets[0].HasPartitionCol {
-				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target without LIMIT")
+			if lockNode == nil || len(lockNode.LockTargets) != 1 || lockNode.LockTargets[0].HasPartitionCol {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target")
 			}
 			lockNode.ExtraOptions = LockSkipLocked
 			lockNode.LockTargets[0].RequireExactRows = true
@@ -5637,6 +5637,33 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 
 		if astLimit != nil && lockNode != nil {
+			if lockNode.ExtraOptions == LockSkipLocked {
+				// An accepted lock is a result row only for row-preserving
+				// projections. Never count input rows toward a group or DISTINCT limit.
+				if ctx.isDistinct || ctx.isGroupingSet || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 ||
+					len(ctx.windows) > 0 || len(ctx.times) > 0 || ctx.sampleFunc.hasSampleFunc ||
+					len(boundHavingList) > 0 || (havingBinder != nil && havingBinder.rowAlias != nil) ||
+					builder.sqlCalcFoundRows || astTimeWindow != nil {
+					return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED LIMIT requires a row-preserving projection")
+				}
+				// Order candidates before probing. A top-N here would lose
+				// later candidates when one of the first N rows is busy.
+				if _, literal := getLiteralUint64(boundCountExpr); !literal || boundOffsetExpr != nil || rankOption != nil {
+					return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a literal LIMIT without OFFSET")
+				}
+				if len(boundOrderBys) != 0 {
+					keys := make([]*plan.OrderBySpec, len(boundOrderBys))
+					for i, order := range boundOrderBys {
+						col := order.Expr.GetCol()
+						if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) || ctx.projects[col.ColPos].GetCol() == nil {
+							return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED LIMIT requires column order keys")
+						}
+						keys[i] = &plan.OrderBySpec{Expr: DeepCopyExpr(ctx.projects[col.ColPos]), Flag: order.Flag}
+					}
+					nodeID = builder.appendSortNode(ctx, nodeID, keys)
+				}
+				lockNode.Limit = DeepCopyExpr(boundCountExpr)
+			}
 			lockNode.Children[0] = nodeID
 			nodeID = builder.appendNode(lockNode, ctx)
 		}
@@ -7660,7 +7687,7 @@ func (builder *QueryBuilder) bindSelectClause(
 
 	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
 	// A columns-only descriptor lacks the relation identity used by the reader.
-	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
+	if !builder.sqlCalcFoundRows && !builder.isForUpdate && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {

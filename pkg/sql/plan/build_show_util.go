@@ -1455,6 +1455,10 @@ func formatColType(colType plan.Type, replayableEnum, noBackslashEscapes bool) (
 
 	suffix := ""
 	switch types.T(colType.Id) {
+	case types.T_int8:
+		if colType.Width == 1 {
+			suffix = "(1)"
+		}
 	case types.T_enum:
 		fallthrough
 	case types.T_uint64:

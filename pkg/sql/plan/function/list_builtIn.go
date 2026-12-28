@@ -1043,6 +1043,35 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: JSON_NUMERIC_COMPARE,
+		class:      plan.Function_PRODUCE_NULL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonNumericCompareCheck,
+		Overloads: []overload{{
+			overloadId: 0,
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return jsonNumericCompare },
+		}},
+	},
+
+	{
+		functionId: JSON_NUMERIC_KEY,
+		class:      plan.Function_PRODUCE_NULL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonNumericKeyCheck,
+		Overloads: []overload{{
+			overloadId: 0,
+			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
+			newOp:      func() executeLogicOfOverload { return jsonNumericKey },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_json},
+			retType:    func([]types.Type) types.Type { return types.New(types.T_decimal128, 20, 0) },
+			newOp:      func() executeLogicOfOverload { return jsonIntegerKey },
+		}},
+	},
+
 	// internal normalization for prepared JSON ordering parameters
 	{
 		functionId: INTERNAL_JSON_ORDERING_PARAM,
@@ -2891,7 +2920,7 @@ var supportedStringBuiltIns = []FuncNew{
 			},
 			{
 				overloadId: 3,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_int8},
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -2901,7 +2930,7 @@ var supportedStringBuiltIns = []FuncNew{
 			},
 			{
 				overloadId: 4,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_int8, types.T_varchar},
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_int64, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},

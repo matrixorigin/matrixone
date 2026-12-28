@@ -4103,6 +4103,14 @@ func (b *baseBinder) bindFuncWithArgs(
 
 	// rewrite some ast Exprs before binding
 	switch name {
+	case "regexp_instr":
+		// MySQL checks a literal return option before NULL propagation. Keep
+		// the unsigned magnitude until validation so a large literal cannot wrap.
+		if len(astArgs) == 5 || len(astArgs) == 6 {
+			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
+				return nil, moerr.NewWrongArguments(b.GetContext(), name)
+			}
+		}
 	case "nullif":
 		// rewrite 'nullif(expr1, expr2)' to 'case when expr1=expr2 then null else expr1'
 		if len(astArgs) != 2 {
@@ -4301,10 +4309,28 @@ func (b *baseBinder) bindFuncWithArgs(
 		typ := types.T_text.ToType()
 		args[valueIndexes[0]].Typ = makePlan2Type(&typ)
 	}
+	// Check converted constants before a NULL subject can skip the matcher.
+	// Reuse the integer conversion for signed, decimal and quoted constants.
+	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
+		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
+			return nil, moerr.NewWrongArguments(b.GetContext(), name)
+		}
+	}
 	if err := b.bindEnumVariableTypes(args); err != nil {
 		return nil, err
 	}
 	var err error
+	// Boolean arithmetic has integer results. Preserve the native boolean
+	// domain for logical operators and predicates.
+	if (name == "unary_minus" && len(args) == 1 && args[0].Typ.Id == int32(types.T_bool)) ||
+		((name == "+" || name == "-" || name == "*") && len(args) == 2 && args[0].Typ.Id == int32(types.T_bool) && args[1].Typ.Id == int32(types.T_bool)) {
+		for i, arg := range args {
+			args[i], err = appendCastBeforeExpr(b.GetContext(), arg, Type{Id: int32(types.T_int64), NotNullable: arg.Typ.NotNullable})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	args, err = b.bindSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
 		return nil, err
@@ -5587,7 +5613,10 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		if err := convertValueIntoBool(name, args, false); err != nil {
 			return nil, err
 		}
-		if err := adjustJsonOrderingDynamicParamType(ctx, name, args); err != nil {
+		fallthrough
+	case "<=>", "!=":
+		args, err = bindJSONNumericComparison(ctx, name, args)
+		if err != nil {
 			return nil, err
 		}
 
@@ -7374,27 +7403,59 @@ func isCharacterStringType(typeID int32) bool {
 	}
 }
 
-func adjustJsonOrderingDynamicParamType(ctx context.Context, name string, args []*Expr) error {
+// Preserve both operand types. Neither a cast of the document
+// nor a hash/index lookup on its raw bytes implements mixed numeric equality.
+func bindJSONNumericComparison(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
+	if len(args) != 2 {
+		return args, nil
+	}
+	doc := 0
+	if args[0].Typ.Id != int32(types.T_json) {
+		doc = 1
+	}
+	peer := args[1-doc]
+	if args[doc].Typ.Id != int32(types.T_json) || (!function.IsJSONNumericPeer(types.T(peer.Typ.Id)) && !isDirectDynamicParam(peer)) {
+		return args, nil
+	}
+	// A single expression spanning both sides of a join would force a
+	// quadratic pairwise scan. Bind each key in the same numeric domain.
+	if (name == "=" || name == "<=>") && function.IsJSONNumericPeer(types.T(peer.Typ.Id)) &&
+		!rule.IsConstant(peer, true) && !rule.IsConstant(args[doc], true) {
+		keys := make([]*Expr, 2)
+		if types.T(peer.Typ.Id).IsInteger() {
+			key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{args[doc]})
+			if err != nil {
+				return nil, err
+			}
+			keys[doc] = key
+			keys[1-doc], err = appendCastBeforeExpr(ctx, peer, Type{Id: int32(types.T_decimal128), Width: 20})
+			return keys, err
+		}
+		for i, arg := range args {
+			key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{arg, makePlan2Int64ConstExprWithType(int64(peer.Typ.Id))})
+			if err != nil {
+				return nil, err
+			}
+			keys[i] = key
+		}
+		return keys, nil
+	}
+	mode := function.JSONCompareEquality
 	switch name {
 	case "<", "<=", ">", ">=":
-	default:
-		return nil
+		mode = function.JSONCompareOrdering
+	case "<=>":
+		mode = function.JSONCompareNullSafe
 	}
-	if len(args) != 2 {
-		return nil
+	cmp, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericCompareName, []*Expr{
+		args[doc], peer, makePlan2Int64ConstExprWithType(mode),
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if args[0].Typ.Id == int32(types.T_json) && isDirectDynamicParam(args[1]) {
-		var err error
-		args[1], err = BindFuncExprImplByPlanExpr(ctx, function.JsonOrderingParamFunctionName, []*Expr{args[1]})
-		return err
-	}
-	if args[1].Typ.Id == int32(types.T_json) && isDirectDynamicParam(args[0]) {
-		var err error
-		args[0], err = BindFuncExprImplByPlanExpr(ctx, function.JsonOrderingParamFunctionName, []*Expr{args[0]})
-		return err
-	}
-	return nil
+	out := make([]*Expr, 2)
+	out[doc], out[1-doc] = cmp, makePlan2Int64ConstExprWithType(0)
+	return out, nil
 }
 
 func isDirectDynamicParam(expr *Expr) bool {

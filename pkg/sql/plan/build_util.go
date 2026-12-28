@@ -135,7 +135,12 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 			if n.InternalType.Unsigned {
 				return plan.Type{Id: int32(types.T_uint8), Width: n.InternalType.Width, Scale: -1}, nil
 			}
-			return plan.Type{Id: int32(types.T_int8), Width: n.InternalType.Width, Scale: -1}, nil
+			// Preserve signed TINYINT(1) for MySQL clients using tinyInt1isBit.
+			width := n.InternalType.Width
+			if n.InternalType.DisplayWith == 1 {
+				width = 1
+			}
+			return plan.Type{Id: int32(types.T_int8), Width: width, Scale: -1}, nil
 		case defines.MYSQL_TYPE_SHORT:
 			if n.InternalType.Unsigned {
 				return plan.Type{Id: int32(types.T_uint16), Width: n.InternalType.Width, Scale: -1}, nil
