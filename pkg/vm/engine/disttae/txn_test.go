@@ -2538,3 +2538,67 @@ func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 	require.NotNil(t, bat)
 	require.Equal(t, []int64{7, 9}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[1]))
 }
+
+func TestTableWriteKeepsWorkspaceRowOffsetsBlockLocal(t *testing.T) {
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	const n = options.DefaultBlockMaxRows*2 + 3
+	values := make([]int64, n)
+	for i := range values {
+		values[i] = int64(i + 1)
+	}
+	input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, values)
+	input.Vecs = append(input.Vecs, vector.NewConstNull(types.T_varchar.ToType(), n, txn.proc.Mp()))
+	defer func() {
+		for _, e := range txn.writes {
+			e.bat.Clean(txn.workspaceMP())
+		}
+	}()
+	entry := Entry{typ: INSERT, bat: input, attrs: []string{"pk", "nullable"}, accountId: 1, databaseId: 7, tableId: 42, databaseName: "db", tableName: "tbl", autoIncrEpochKnown: true}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, txn.writeMultiBlockInsert(ctx, entry), context.Canceled)
+	require.Empty(t, txn.writes)
+	require.Empty(t, txn.workspaceCopies)
+	err := txn.writeMultiBlockInsert(t.Context(), entry)
+	input.Clean(txn.proc.Mp())
+	require.NoError(t, err)
+	require.Len(t, txn.writes, 3)
+	require.Equal(t, n, txn.pkCount)
+	var prev types.Blockid
+	base := 0
+	for _, e := range txn.writes {
+		require.True(t, e.autoIncrEpochKnown)
+		require.True(t, e.pkCheckReady)
+		require.Equal(t, 1, e.pkCheckPos)
+		b := e.bat
+		require.Equal(t, min(n-base, options.DefaultBlockMaxRows), b.RowCount())
+		rows := vector.MustFixedColNoTypeCheck[types.Rowid](b.Vecs[0])
+		block := *rows[0].BorrowBlockID()
+		require.NotEqual(t, prev, block)
+		prev = block
+		require.Equal(t, values[base:base+b.RowCount()], vector.MustFixedColNoTypeCheck[int64](b.Vecs[1]))
+		for i := range rows {
+			require.Equal(t, block, *rows[i].BorrowBlockID())
+			require.Equal(t, i, int(rows[i].GetRowOffset()))
+			require.True(t, b.Vecs[2].GetNulls().Contains(uint64(i)))
+		}
+		base += b.RowCount()
+	}
+}
+
+func TestTableWriteDoesNotPublishPartialBlocks(t *testing.T) {
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	// Exactly one block ID remains. Building the second block must fail
+	// without making any rows visible or retaining the temporary copies.
+	txn.currentRowId.SetObjOffset(math.MaxUint16)
+	txn.currentRowId.SetBlkOffset(math.MaxUint16 - 1)
+	input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, make([]int64, options.DefaultBlockMaxRows+1))
+	defer input.Clean(txn.proc.Mp())
+	entry := Entry{typ: INSERT, bat: input, attrs: []string{"pk"}, accountId: 1, databaseId: 7, tableId: 42, databaseName: "db", tableName: "tbl", autoIncrEpochKnown: true}
+	before := txn.workspaceMP().CurrNB()
+	require.ErrorContains(t, txn.writeMultiBlockInsert(t.Context(), entry), "rowId object offset overflow")
+	require.Empty(t, txn.writes)
+	require.Empty(t, txn.workspaceCopies)
+	require.Zero(t, txn.pkCount)
+	require.Equal(t, before, txn.workspaceMP().CurrNB())
+}
