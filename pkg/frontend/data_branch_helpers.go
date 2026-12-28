@@ -598,10 +598,10 @@ func formatValIntoString(ses *Session, val any, t types.Type, buf *bytes.Buffer)
 	return formatValIntoStringWithFloatCast(ses, val, t, buf, false)
 }
 
-// formatValIntoStringWithFloatCast can force finite FLOAT/DOUBLE values to
-// carry an explicit SQL type. This is needed by VALUES probes: without a cast
-// on every row, VALUES type inference can convert a NaN cell to its integer bit
-// pattern before the caller casts the resulting column back to FLOAT/DOUBLE.
+// formatValIntoStringWithFloatCast can render all FLOAT/DOUBLE values as typed
+// bit literals. Exact predicates and VALUES probes need the original type and
+// bits before SQL type inference. Special values and ±MaxFloat32 always use bit
+// literals because their decimal spellings cannot be safely cast back.
 func formatValIntoStringWithFloatCast(
 	ses *Session,
 	val any,
@@ -625,7 +625,8 @@ func formatValIntoStringWithFloatCast(
 	}
 
 	writeFloat := func(v float64, bits uint64, bitSize int, sqlType string) {
-		if math.IsNaN(v) || (v == 0 && math.Signbit(v)) {
+		if castFiniteFloat || math.IsNaN(v) || math.IsInf(v, 0) || (v == 0 && math.Signbit(v)) ||
+			(bitSize == 32 && math.Abs(v) == math.MaxFloat32) {
 			var raw [8]byte
 			if bitSize == 32 {
 				binary.LittleEndian.PutUint32(raw[:4], uint32(bits))
@@ -640,23 +641,7 @@ func formatValIntoStringWithFloatCast(
 			buf.WriteByte(')')
 			return
 		}
-		if math.IsInf(v, 0) {
-			buf.WriteString("cast('")
-			buf.Write(strconv.AppendFloat(scratch[:0], v, 'g', -1, bitSize))
-			buf.WriteString("' as ")
-			buf.WriteString(sqlType)
-			buf.WriteByte(')')
-			return
-		}
-		if castFiniteFloat {
-			buf.WriteString("cast(")
-		}
 		buf.Write(strconv.AppendFloat(scratch[:0], v, 'g', -1, bitSize))
-		if castFiniteFloat {
-			buf.WriteString(" as ")
-			buf.WriteString(sqlType)
-			buf.WriteByte(')')
-		}
 	}
 
 	writeBool := func(v bool) {

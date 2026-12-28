@@ -36,9 +36,14 @@ func downloading(t *testing.T, rangeLatency time.Duration) (*DiskCache, *io.Pipe
 	}
 	t.Cleanup(func() { cache.Close(ctx) })
 	pr, pw := io.Pipe()
-	t.Cleanup(func() { _ = pw.Close() })
 	filled := make(chan error, 1)
+	t.Cleanup(func() {
+		// EOF lets SetFile publish. Join it before cache.Close and TempDir cleanup.
+		_ = pw.Close()
+		requireReturns(t, filled)
+	})
 	go func() {
+		defer close(filled) // The test may already have consumed the result.
 		filled <- cache.SetFile(ctx, "obj", func(context.Context) (io.ReadCloser, error) { return pr, nil })
 	}()
 	require.Eventually(t, func() bool { return cache.download(cache.pathForFile("obj")) != nil },
