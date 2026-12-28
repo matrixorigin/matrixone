@@ -386,12 +386,14 @@ func (lockOp *LockOp) cleanNoWaitBatches(proc *process.Process) {
 func callNonBlocking(
 	proc *process.Process,
 	lockOp *LockOp) (vm.CallResult, error) {
-	if lockOp.SkipLimit != nil && lockOp.ctr.accepted >= *lockOp.SkipLimit {
-		return vm.CallResult{Status: vm.ExecStop}, lockOp.ctr.retryError
-	}
 	analyzer := lockOp.OpAnalyzer
 
 	for {
+		// A pending retry discards this batch and loops without returning
+		// to the caller. Check the budget before every child fetch.
+		if lockOp.SkipLimit != nil && lockOp.ctr.accepted >= *lockOp.SkipLimit {
+			return vm.CallResult{Status: vm.ExecStop}, lockOp.ctr.retryError
+		}
 		result, err := vm.ChildrenCall(lockOp.GetChildren(0), proc, analyzer)
 		if err != nil {
 			return result, err

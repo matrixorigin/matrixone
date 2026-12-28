@@ -70,6 +70,11 @@ func TestPHPCompatibilityLockAndTypeBoundaries(t *testing.T) {
 			require.Equal(t, 4, v)
 		}
 
+		exec("create table boundaries(id int primary key, b tinyint(1))")
+		exec("insert into boundaries values(1,0.49999999999999999),(2,127.499999999999999),(3,-128.499999999999999),(4,-0.49999999999999999)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from boundaries where (id in (1,4) and b=0) or (id=2 and b=127) or (id=3 and b=-128)").Scan(&count))
+		require.Equal(t, 4, count)
+
 		var diagnostic *mysql.MySQLError
 		err = conn.QueryRowContext(ctx, "select regexp_like(concat('a',char(10),'b'), '^b$', 'm')").Scan(&v)
 		require.ErrorAs(t, err, &diagnostic)
