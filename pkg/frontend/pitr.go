@@ -78,8 +78,8 @@ var (
 	// restores for published databases (#30607).
 	getPubInfoWithPitrFormat = `select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs {MO_TS = %d} where account_id = %d and database_name = '%s';`
 
-	// update mo_pitr object id
-	updateMoPitrAccountObjectIdFmt = `update mo_catalog.mo_pitr set pitr_status = 0, pitr_status_changed_time = %d where account_name = '%s' and pitr_status = 1 and obj_id = %d;`
+	// Mark active account-level PITR policies for the dropped account inactive.
+	updateMoPitrAccountObjectIdFmt = `update mo_catalog.mo_pitr set pitr_status = 0, pitr_status_changed_time = %d where account_name = '%s' and pitr_status = 1 and level = 'account' and obj_id = %d;`
 )
 
 type pitrRecord struct {
@@ -2779,9 +2779,8 @@ func createPubByPitr(
 	return batch.write(ctx, bh)
 }
 
-// updatePitrObjectId
-// if mo_pitr table contains the same account name create account, then update the obj_id of mo_pitr
-// otherwise, skip it
+// updatePitrObjectId marks active account-level PITR policies for the dropped
+// account inactive while preserving their recovery history window.
 func updatePitrObjectId(ctx context.Context,
 	bh BackgroundExec,
 	accountName string,
