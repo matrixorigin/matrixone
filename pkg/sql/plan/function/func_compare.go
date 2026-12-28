@@ -327,6 +327,19 @@ func fixedZoneComparisonTimestamp(value types.Datetime, zone *time.Location, off
 	return value.ToTimestamp(zone)
 }
 
+func mixedComparisonFixedZoneOffset(parameters []*vector.Vector, zone *time.Location, length int) (int64, bool) {
+	// Avoid timezone discovery on zero/single-evaluation and masked paths.
+	// Local can initialize lazily even when FLAT NULL bitmaps mask every row.
+	if zone != nil && zone != time.Local && length > 1 &&
+		!(parameters[0].IsConst() && parameters[1].IsConst()) &&
+		!parameters[0].IsConstNull() && !parameters[1].IsConstNull() {
+		if offset, ok := types.FixedZoneOffset(zone); ok && int64(offset) >= math.MinInt32 && int64(offset) <= math.MaxInt32 {
+			return int64(offset) * types.MicroSecsPerSec, true
+		}
+	}
+	return 0, false
+}
+
 func compareDatetimeAndTimestamp(
 	parameters []*vector.Vector,
 	result *vector.FunctionResult[bool],
@@ -335,35 +348,24 @@ func compareDatetimeAndTimestamp(
 	cmp func(left, right types.Timestamp) bool,
 ) error {
 	zone := proc.GetSessionInfo().TimeZone
-	fixed, offsetMicros := false, int64(0)
-	// Avoid timezone discovery on zero/single-evaluation and masked paths.
-	// Local can initialize lazily even when FLAT NULL bitmaps mask every row.
-	if zone != nil && zone != time.Local && length > 1 &&
-		!(parameters[0].IsConst() && parameters[1].IsConst()) &&
-		!parameters[0].IsConstNull() && !parameters[1].IsConstNull() {
-		if offset, ok := types.FixedZoneOffset(zone); ok && int64(offset) >= math.MinInt32 && int64(offset) <= math.MaxInt32 {
-			fixed, offsetMicros = true, int64(offset)*types.MicroSecsPerSec
-		}
-	}
+	offsetMicros, fixed := mixedComparisonFixedZoneOffset(parameters, zone, length)
 	if parameters[0].GetType().Oid == types.T_datetime {
-		timestampScale := parameters[1].GetType().Scale
 		compare := func(left types.Datetime, right types.Timestamp) bool {
-			return cmp(left.ToTimestamp(zone).TruncateToScale(timestampScale), right)
+			return cmp(left.ToTimestamp(zone), right)
 		}
 		if fixed {
 			compare = func(left types.Datetime, right types.Timestamp) bool {
-				return cmp(fixedZoneComparisonTimestamp(left, zone, offsetMicros).TruncateToScale(timestampScale), right)
+				return cmp(fixedZoneComparisonTimestamp(left, zone, offsetMicros), right)
 			}
 		}
 		return opBinaryFixedFixedToFixed[types.Datetime, types.Timestamp, bool](parameters, result, proc, length, compare)
 	}
-	timestampScale := parameters[0].GetType().Scale
 	compare := func(left types.Timestamp, right types.Datetime) bool {
-		return cmp(left, right.ToTimestamp(zone).TruncateToScale(timestampScale))
+		return cmp(left, right.ToTimestamp(zone))
 	}
 	if fixed {
 		compare = func(left types.Timestamp, right types.Datetime) bool {
-			return cmp(left, fixedZoneComparisonTimestamp(right, zone, offsetMicros).TruncateToScale(timestampScale))
+			return cmp(left, fixedZoneComparisonTimestamp(right, zone, offsetMicros))
 		}
 	}
 	return opBinaryFixedFixedToFixed[types.Timestamp, types.Datetime, bool](parameters, result, proc, length, compare)
@@ -393,17 +395,44 @@ func narrowFloatArrayEqual[T interface{ ToFloat32() float32 }](left, right []T) 
 	return true
 }
 
-func opBinaryFixedFixedToFixedNullSafe[T types.FixedSizeTExceptStrType](
+func nullSafeEqualDatetimeAndTimestamp(
+	parameters []*vector.Vector,
+	result *vector.FunctionResult[bool],
+	proc *process.Process,
+	length int,
+) error {
+	zone := proc.GetSessionInfo().TimeZone
+	toTimestamp := func(value types.Datetime) types.Timestamp {
+		return value.ToTimestamp(zone)
+	}
+	if offsetMicros, fixed := mixedComparisonFixedZoneOffset(parameters, zone, length); fixed {
+		toTimestamp = func(value types.Datetime) types.Timestamp {
+			return fixedZoneComparisonTimestamp(value, zone, offsetMicros)
+		}
+	}
+
+	// Compare the stored microseconds after converting the local DATETIME.
+	if parameters[0].GetType().Oid == types.T_datetime {
+		return opBinaryFixedFixedToFixedNullSafe(parameters, result, proc, length, func(left types.Datetime, right types.Timestamp) bool {
+			return toTimestamp(left) == right
+		})
+	}
+	return opBinaryFixedFixedToFixedNullSafe(parameters, result, proc, length, func(left types.Timestamp, right types.Datetime) bool {
+		return left == toTimestamp(right)
+	})
+}
+
+func opBinaryFixedFixedToFixedNullSafe[T, U types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	_ *process.Process,
 	length int,
-	cmpFn func(v1, v2 T) bool,
+	cmpFn func(v1 T, v2 U) bool,
 ) error {
 	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[bool](result)
 	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-	p2 := vector.OptGetParamFromWrapper[T](rs, 1, parameters[1])
+	p2 := vector.OptGetParamFromWrapper[U](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[bool](rsVec)
 
@@ -726,6 +755,10 @@ func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWr
 	}
 	if isJSONBooleanComparison(*paramType, *parameters[1].GetType()) {
 		return compareJSONBoolean(parameters, rs, proc, length, true, func(c int) bool { return c == 0 })
+	}
+
+	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
+		return nullSafeEqualDatetimeAndTimestamp(parameters, rs, proc, length)
 	}
 
 	switch paramType.Oid {

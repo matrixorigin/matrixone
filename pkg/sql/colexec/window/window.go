@@ -3597,11 +3597,11 @@ func searchLeftBound(loc *time.Location, start, end, rowIdx int, vec *vector.Vec
 		}
 	case types.T_date:
 		col := vector.MustFixedColNoTypeCheck[types.Date](vec)
-		cmpl := genericGreater[types.Date]
-		if desc {
-			cmpl = genericLess[types.Date]
-		}
 		if expr == nil {
+			cmpl := genericGreater[types.Date]
+			if desc {
+				cmpl = genericLess[types.Date]
+			}
 			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[types.Date], cmpl)
 		} else {
 			diff := expr.Expr.(*plan.Expr_List).List.List[0].Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I64Val).I64Val
@@ -3614,7 +3614,7 @@ func searchLeftBound(loc *time.Location, start, end, rowIdx int, vec *vector.Vec
 					}
 					return left, err
 				}
-				left = genericSearchLeft(start, end-1, col, fol, genericEqual[types.Date], cmpl)
+				return searchDateRange(start, end, col, fol, desc, false), nil
 			} else {
 				fol, err := doDateSub(col[rowIdx], diff, unit)
 				if err != nil {
@@ -3626,7 +3626,7 @@ func searchLeftBound(loc *time.Location, start, end, rowIdx int, vec *vector.Vec
 					}
 					return left, err
 				}
-				left = genericSearchLeft(start, end-1, col, fol, genericEqual[types.Date], cmpl)
+				return searchDateRange(start, end, col, fol, desc, false), nil
 			}
 		}
 	case types.T_datetime:
@@ -3734,7 +3734,25 @@ func searchLeftBound(loc *time.Location, start, end, rowIdx int, vec *vector.Vec
 	return left, nil
 }
 
-func doDateSub(start types.Date, diff int64, unit int64) (types.Date, error) {
+// searchDateRange returns the lower or upper insertion point. DATE keys are
+// midnights, so a later time falls after all same-day peers in ASC and before
+// them in DESC. Only exact midnight can distinguish the two frame edges.
+func searchDateRange(start, end int, col []types.Date, bound types.Datetime, desc, upper bool) int {
+	date := bound.ToDate()
+	if bound != date.ToDatetime() {
+		upper = !desc
+	}
+	cmpl := genericGreater[types.Date]
+	if desc {
+		cmpl = genericLess[types.Date]
+	}
+	if upper {
+		return genericSearchRight(start, end-1, col, date, genericEqual[types.Date], cmpl) + 1
+	}
+	return genericSearchLeft(start, end-1, col, date, genericEqual[types.Date], cmpl)
+}
+
+func doDateSub(start types.Date, diff int64, unit int64) (types.Datetime, error) {
 	err := types.JudgeIntervalNumOverflow(diff, types.IntervalType(unit))
 	if err != nil {
 		return 0, err
@@ -3750,33 +3768,14 @@ func doDateSub(start types.Date, diff int64, unit int64) (types.Date, error) {
 	}
 	dt, success := start.ToDatetime().AddInterval(-diff, types.IntervalType(unit), types.DateType)
 	if success {
-		return dt.ToDate(), nil
+		return dt, nil
 	} else {
 		return 0, moerr.NewOutOfRangeNoCtx("date", "")
 	}
 }
 
 func doTimeSub(start types.Time, diff int64, unit int64) (types.Time, error) {
-	err := types.JudgeIntervalNumOverflow(diff, types.IntervalType(unit))
-	if err != nil {
-		return 0, err
-	}
-	if !temporalRangeIntervalConversionOK(diff, types.IntervalType(unit)) {
-		return 0, moerr.NewOutOfRangeNoCtx("time", "")
-	}
-	if types.IntervalType(unit) == types.MicroSecond {
-		t, ok := checkedTimeMicrosecondInterval(start, diff, true)
-		if !ok {
-			return 0, moerr.NewOutOfRangeNoCtx("time", "")
-		}
-		return t, nil
-	}
-	t, success := start.AddInterval(-diff, types.IntervalType(unit))
-	if success {
-		return t, nil
-	} else {
-		return 0, moerr.NewOutOfRangeNoCtx("time", "")
-	}
+	return timeRangeInterval(start, diff, types.IntervalType(unit), true)
 }
 
 func doDatetimeSub(start types.Datetime, diff int64, unit int64) (types.Datetime, error) {
@@ -4119,10 +4118,6 @@ func searchRightWithLocation(loc *time.Location, start, end, rowIdx int, vec *ve
 		}
 	case types.T_date:
 		col := vector.MustFixedColNoTypeCheck[types.Date](vec)
-		cmpl := genericGreater[types.Date]
-		if desc {
-			cmpl = genericLess[types.Date]
-		}
 		if expr == nil {
 			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[types.Date])
 		} else {
@@ -4136,7 +4131,7 @@ func searchRightWithLocation(loc *time.Location, start, end, rowIdx int, vec *ve
 					}
 					return right, err
 				}
-				right = genericSearchRight(start, end-1, col, fol, genericEqual[types.Date], cmpl)
+				return searchDateRange(start, end, col, fol, desc, true), nil
 			} else {
 				fol, err := doDateAdd(col[rowIdx], diff, unit)
 				if err != nil {
@@ -4145,7 +4140,7 @@ func searchRightWithLocation(loc *time.Location, start, end, rowIdx int, vec *ve
 					}
 					return right, err
 				}
-				right = genericSearchRight(start, end-1, col, fol, genericEqual[types.Date], cmpl)
+				return searchDateRange(start, end, col, fol, desc, true), nil
 			}
 		}
 	case types.T_datetime:
@@ -4414,7 +4409,11 @@ func temporalRangeFixedUnitMicros(unit types.IntervalType) int64 {
 // wrapping while AddInterval converts them to microseconds.
 func temporalRangeIntervalConversionOK(diff int64, unit types.IntervalType) bool {
 	multiplier := temporalRangeFixedUnitMicros(unit)
-	return multiplier == 0 || (diff <= math.MaxInt64/multiplier && diff >= math.MinInt64/multiplier)
+	return multiplier == 0 || fixedIntervalFitsMicros(diff, multiplier)
+}
+
+func fixedIntervalFitsMicros(diff, multiplier int64) bool {
+	return diff <= math.MaxInt64/multiplier && diff >= math.MinInt64/multiplier
 }
 
 // MySQL can compare temporary year-zero frame bounds even though MatrixOne
@@ -4497,15 +4496,38 @@ func temporalRangeCalendarIntervalInDomain(start types.Datetime, diff int64, uni
 	return boundaryYear >= int64(types.MinDatetimeYear) && boundaryYear <= int64(types.MaxDatetimeYear)
 }
 
-func checkedTimeMicrosecondInterval(start types.Time, diff int64, subtract bool) (types.Time, bool) {
-	result, ok := checkedMicrosecondArithmetic(int64(start), diff, subtract)
-	if !ok {
-		return 0, false
+func timeRangeInterval(start types.Time, diff int64, unit types.IntervalType, subtract bool) (types.Time, error) {
+	if err := types.JudgeIntervalNumOverflow(diff, unit); err != nil {
+		return 0, err
 	}
-	return types.Time(result).AddInterval(0, types.MicroSecond)
+	// TIME has no calendar anchor. DAY and WEEK are fixed durations here.
+	multiplier := temporalRangeFixedUnitMicros(unit)
+	// Numeric literals can retain a compound duration code. Preserve the
+	// raw microsecond offset used by Time.AddInterval for these plans.
+	switch unit {
+	case types.Second_MicroSecond, types.Minute_MicroSecond, types.Minute_Second,
+		types.Hour_MicroSecond, types.Hour_Second, types.Hour_Minute,
+		types.Day_MicroSecond, types.Day_Second, types.Day_Minute, types.Day_Hour:
+		multiplier = 1
+	}
+	if multiplier == 0 {
+		return 0, moerr.NewInvalidArgNoCtx("time interval unit", unit)
+	}
+	if !fixedIntervalFitsMicros(diff, multiplier) {
+		return 0, moerr.NewOutOfRangeNoCtx("time", "")
+	}
+	result, ok := checkedMicrosecondArithmetic(int64(start), diff*multiplier, subtract)
+	if !ok {
+		return 0, moerr.NewOutOfRangeNoCtx("time", "")
+	}
+	t, ok := types.Time(result).AddInterval(0, types.MicroSecond)
+	if !ok {
+		return 0, moerr.NewOutOfRangeNoCtx("time", "")
+	}
+	return t, nil
 }
 
-func doDateAdd(start types.Date, diff int64, unit int64) (types.Date, error) {
+func doDateAdd(start types.Date, diff int64, unit int64) (types.Datetime, error) {
 	err := types.JudgeIntervalNumOverflow(diff, types.IntervalType(unit))
 	if err != nil {
 		return 0, err
@@ -4518,33 +4540,14 @@ func doDateAdd(start types.Date, diff int64, unit int64) (types.Date, error) {
 	}
 	dt, success := start.ToDatetime().AddInterval(diff, types.IntervalType(unit), types.DateType)
 	if success {
-		return dt.ToDate(), nil
+		return dt, nil
 	} else {
 		return 0, moerr.NewOutOfRangeNoCtx("date", "")
 	}
 }
 
 func doTimeAdd(start types.Time, diff int64, unit int64) (types.Time, error) {
-	err := types.JudgeIntervalNumOverflow(diff, types.IntervalType(unit))
-	if err != nil {
-		return 0, err
-	}
-	if !temporalRangeIntervalConversionOK(diff, types.IntervalType(unit)) {
-		return 0, moerr.NewOutOfRangeNoCtx("time", "")
-	}
-	if types.IntervalType(unit) == types.MicroSecond {
-		t, ok := checkedTimeMicrosecondInterval(start, diff, false)
-		if !ok {
-			return 0, moerr.NewOutOfRangeNoCtx("time", "")
-		}
-		return t, nil
-	}
-	t, success := start.AddInterval(diff, types.IntervalType(unit))
-	if success {
-		return t, nil
-	} else {
-		return 0, moerr.NewOutOfRangeNoCtx("time", "")
-	}
+	return timeRangeInterval(start, diff, types.IntervalType(unit), false)
 }
 
 func doDatetimeAdd(start types.Datetime, diff int64, unit int64) (types.Datetime, error) {

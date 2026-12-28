@@ -626,7 +626,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 		checkFunction(t, proc, greatThanFn, expect, inputs...)
 	})
 
-	t.Run("timestamp scale remains the comparison precision", func(t *testing.T) {
+	t.Run("datetime fraction is retained at a lower timestamp scale", func(t *testing.T) {
 		preciseDatetime, err := types.ParseDatetime("2024-01-10 12:00:00.123456", 6)
 		require.NoError(t, err)
 		millisecondTimestamp := preciseDatetime.ToTimestamp(zone).TruncateToScale(3)
@@ -634,7 +634,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{preciseDatetime}, nil),
 			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{millisecondTimestamp}, nil),
 		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil)
+		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil)
 		checkFunction(t, proc, equalFn, expect, inputs...)
 	})
 }
@@ -722,7 +722,7 @@ func TestDatetimeTimestampFixedKernelMatchesCalendarOracle(t *testing.T) {
 						for i, d := range dates {
 							ns[i] = dn[i] || tn[i]
 							if !ns[i] {
-								v := d.ToTimestamp(zone).TruncateToScale(scale)
+								v := d.ToTimestamp(zone)
 								if reverse {
 									want[i] = op.cmp(stamps[i], v)
 								} else {
@@ -791,7 +791,7 @@ func TestDatetimeTimestampKernelConstantSelectionAndReuse(t *testing.T) {
 					}
 					ns[i] = dn[di] || tn[ti]
 					if !ns[i] {
-						v := dates[di].ToTimestamp(zone).TruncateToScale(3)
+						v := dates[di].ToTimestamp(zone)
 						if reverse {
 							want[i] = stamps[ti] > v
 						} else {
@@ -1121,6 +1121,68 @@ func TestOperatorOpBitLeftShiftUint64Fn(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 	checkNamedFunction(t, proc, operatorOpBitShiftLeftUint64Fn, tc.info, tc.expect, tc.inputs...)
+}
+
+func TestNullSafeEqualDatetimeTimestamp(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	zone := time.FixedZone("+01:00", 3600)
+	proc.GetSessionInfo().TimeZone = zone
+
+	noon := types.DatetimeFromClock(2024, 1, 1, 12, 0, 0, 0)
+	instant, err := types.ParseTimestamp(time.UTC, "2024-01-01 11:00:00", 0)
+	require.NoError(t, err)
+
+	datetimeType := types.T_datetime.ToTypeWithScale(6)
+	timestampType := types.T_timestamp.ToTypeWithScale(0)
+	localValues := []types.Datetime{noon, noon + 100000, noon + 900000, noon, noon, types.ZeroDatetime}
+	instants := []types.Timestamp{instant, instant, instant + types.MicroSecsPerSec, instant, instant, types.ZeroTimestamp}
+
+	for _, direction := range []string{"datetime first", "timestamp first"} {
+		t.Run(direction, func(t *testing.T) {
+			check := func(want []bool, dt, ts FunctionTestInput) {
+				t.Helper()
+				if direction == "timestamp first" {
+					dt, ts = ts, dt
+				}
+				checkFunction(t, proc, nullSafeEqualFn,
+					NewFunctionTestResult(types.T_bool.ToType(), false, want, nil), dt, ts)
+			}
+			check([]bool{true, false, false, false, false, true},
+				NewFunctionTestInput(datetimeType, localValues, []bool{false, false, false, true, false, false}),
+				NewFunctionTestInput(timestampType, instants, []bool{false, false, false, false, true, false}),
+			)
+			check([]bool{true, false, false, true},
+				NewFunctionTestInput(datetimeType, []types.Datetime{noon, noon + 100000, noon, noon}, []bool{false, false, true, false}),
+				NewFunctionTestConstInput(timestampType, []types.Timestamp{instant, instant, instant, instant}, nil),
+			)
+			check([]bool{false, true},
+				NewFunctionTestConstInput(datetimeType, []types.Datetime{noon, noon}, []bool{true}),
+				NewFunctionTestInput(timestampType, []types.Timestamp{instant, instant}, []bool{false, true}),
+			)
+			check([]bool{true},
+				NewFunctionTestConstInput(datetimeType, []types.Datetime{noon}, nil),
+				NewFunctionTestConstInput(timestampType, []types.Timestamp{instant}, nil),
+			)
+		})
+	}
+
+	t.Run("named zone during fall back", func(t *testing.T) {
+		zone, err := time.LoadLocation("America/New_York")
+		require.NoError(t, err)
+		proc.GetSessionInfo().TimeZone = zone
+		local := types.DatetimeFromClock(2024, 11, 3, 1, 30, 0, 123456)
+		first, err := types.ParseTimestamp(time.UTC, "2024-11-03 05:30:00.123456", 6)
+		require.NoError(t, err)
+		second, err := types.ParseTimestamp(time.UTC, "2024-11-03 06:30:00.123456", 6)
+		require.NoError(t, err)
+		want := local.ToTimestamp(zone)
+		checkFunction(t, proc, nullSafeEqualFn,
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{first == want, second == want}, nil),
+			NewFunctionTestConstInput(datetimeType, []types.Datetime{local, local}, nil),
+			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{first, second}, nil),
+		)
+	})
 }
 
 func TestNullSafeEqualFn(t *testing.T) {
