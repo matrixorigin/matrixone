@@ -16,8 +16,10 @@ package logtailreplay
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -1709,6 +1712,197 @@ func TestCollectTombstoneStats_MergeVsMapConsistency(t *testing.T) {
 	// Both should produce same result
 	assert.Equal(t, statsMap.Rows, statsMerge.Rows, "Map and merge paths should produce identical row counts")
 	t.Logf("Map path: %d rows, Merge path: %d rows", statsMap.Rows, statsMerge.Rows)
+}
+
+type delayedTombstoneFS struct {
+	fileservice.FileService
+	active, peak atomic.Int32
+	reads        atomic.Int32
+	failAfter    atomic.Int32
+	readErr      error
+}
+
+func (fs *delayedTombstoneFS) Read(ctx context.Context, v *fileservice.IOVector) error {
+	fs.reads.Add(1)
+	n := fs.active.Add(1)
+	defer fs.active.Add(-1)
+	for old := fs.peak.Load(); old < n && !fs.peak.CompareAndSwap(old, n); old = fs.peak.Load() {
+	}
+	if fs.readErr != nil && fs.failAfter.Add(-1) == 0 {
+		return fs.readErr
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Millisecond):
+		return fs.FileService.Read(ctx, v)
+	}
+}
+
+func mergeReadFixture(t testing.TB) (*PartitionState, *delayedTombstoneFS, []objectio.ObjectEntry) {
+	t.Helper()
+	fs := &delayedTombstoneFS{FileService: testutil.NewSharedFS()}
+	state := NewPartitionState("", false, 42, false)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	var id types.Objectid
+	id[0] = 1
+	blk := objectio.NewBlockidWithObjectID(&id, 0)
+	state.rows.Set(&RowEntry{BlockID: blk, RowID: types.NewRowid(&blk, 0), Time: types.BuildTS(1, 0)})
+	const objectCount = 32
+	objects := make([]objectio.ObjectEntry, 0, objectCount)
+	for i := range objectCount {
+		w := ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_None, fs)
+		b := batch.NewWithSize(2)
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+		b.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+		for _, offset := range []int{i, i + 1} {
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], types.NewRowid(&blk, uint32(offset)), false, mp))
+			require.NoError(t, vector.AppendFixed(b.Vecs[1], int32(offset), false, mp))
+		}
+		b.SetRowCount(2)
+		_, err := w.WriteBatch(b)
+		require.NoError(t, err)
+		_, _, err = w.Sync(t.Context())
+		require.NoError(t, err)
+		b.Clean(mp)
+		objects = append(objects, objectio.ObjectEntry{ObjectStats: w.GetObjectStats(objectio.WithCNCreated())})
+	}
+	fs.peak.Store(0)
+	fs.reads.Store(0)
+	return state, fs, objects
+}
+
+func TestMergeBoundedReads(t *testing.T) {
+	state, fs, objects := mergeReadFixture(t)
+	stats, err := state.countTombstoneStatsWithMerge(t.Context(), types.BuildTS(10, 0), fs, objects, TombstoneStats{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(33), stats.Rows)
+	require.Zero(t, fs.active.Load())
+	require.Greater(t, fs.peak.Load(), int32(1))
+	require.LessOrEqual(t, fs.peak.Load(), int32(8))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = state.countTombstoneStatsWithMerge(ctx, types.BuildTS(10, 0), fs, objects, TombstoneStats{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, fs.active.Load())
+
+	// Fail after at least one worker has loaded a head. The first error
+	// must survive sibling cancellation, with no reads left in flight.
+	fs.readErr = errors.New("injected tombstone read failure")
+	fs.failAfter.Store(17)
+	_, err = state.countTombstoneStatsWithMerge(t.Context(), types.BuildTS(10, 0), fs, objects, TombstoneStats{})
+	require.ErrorContains(t, err, fs.readErr.Error())
+	require.Zero(t, fs.active.Load())
+}
+
+func TestMergeRetiredTombstoneTargets(t *testing.T) {
+	_, fs, objects := mergeReadFixture(t)
+	state := NewPartitionState("", false, 42, false)
+	id := types.Objectid{1}
+	state.dataObjectsNameIndex.Set(objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+		CreateTime:  types.BuildTS(2, 0),
+		DeleteTime:  types.BuildTS(10, 0),
+	})
+	initial := TombstoneStats{ObjectCnt: len(objects), BlockCnt: len(objects), Size: 1234}
+	for _, tc := range []struct {
+		ts   int64
+		rows uint64
+	}{{1, 0}, {2, 33}, {9, 33}, {10, 0}} {
+		fs.reads.Store(0)
+		got, err := state.countTombstoneStatsWithMerge(t.Context(), types.BuildTS(tc.ts, 0), fs, objects, initial)
+		require.NoError(t, err)
+		want := initial
+		want.Rows = tc.rows
+		require.Equal(t, want, got)
+		require.Equal(t, tc.rows > 0, fs.reads.Load() > 0, "snapshot %d", tc.ts)
+	}
+
+	// No reliable range: a real read error must not turn into a zero count.
+	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&objects[0].ObjectStats, objectio.NewZM(types.T_Rowid, 0)))
+	fs.readErr = errors.New("missing tombstone")
+	fs.failAfter.Store(1)
+	_, err := state.countTombstoneStatsWithMerge(t.Context(), types.BuildTS(10, 0), fs, objects[:1], initial)
+	require.ErrorContains(t, err, fs.readErr.Error())
+}
+
+func TestMergeTombstoneSpanningObjectIDs(t *testing.T) {
+	fs := &delayedTombstoneFS{FileService: testutil.NewSharedFS()}
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewWithSize(2)
+	b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+	b.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+	defer b.Clean(mp)
+	// File numbers straddle the point where byte order differs from RowID order.
+	base := types.Objectid{7}
+	for _, n := range []uint16{254, 255, 256, 257} {
+		id := base.Copy(n)
+		blk := objectio.NewBlockidWithObjectID(&id, 0)
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], types.NewRowid(&blk, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[1], int32(n), false, mp))
+	}
+	b.SetRowCount(4)
+	w := ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_None, fs)
+	_, err := w.WriteBatch(b)
+	require.NoError(t, err)
+	_, _, err = w.Sync(t.Context())
+	require.NoError(t, err)
+	obj := objectio.ObjectEntry{ObjectStats: w.GetObjectStats(objectio.WithCNCreated())}
+	objects := []objectio.ObjectEntry{obj, obj} // duplicate deletes must count once
+	state := NewPartitionState("", false, 42, false)
+	for _, n := range []uint16{253, 256, 258} {
+		id := base.Copy(n)
+		entry := objectio.ObjectEntry{
+			ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+			CreateTime:  types.BuildTS(1, 0),
+		}
+		if n == 256 {
+			entry.DeleteTime = types.BuildTS(5, 0)
+		}
+		state.dataObjectsNameIndex.Set(entry)
+	}
+	check := func(ts int64, rows uint64) {
+		t.Helper()
+		snapshot := types.BuildTS(ts, 0)
+		want, err := state.countTombstoneStatsWithMap(t.Context(), snapshot, fs, objects, TombstoneStats{})
+		require.NoError(t, err)
+		require.Equal(t, rows, want.Rows)
+		fs.reads.Store(0)
+		got, err := state.countTombstoneStatsWithMerge(t.Context(), snapshot, fs, objects, TombstoneStats{})
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, rows != 0, fs.reads.Load() > 0)
+	}
+	check(4, 1)
+	check(5, 0)
+	id := base.Copy(255)
+	blk := objectio.NewBlockidWithObjectID(&id, 0)
+	state.rows.Set(&RowEntry{BlockID: blk, RowID: types.NewRowid(&blk, 0), Time: types.BuildTS(1, 0)})
+	check(5, 1)
+	check(4, 2)
+}
+
+func BenchmarkMergeRemoteReads(b *testing.B) {
+	b.Run("live", func(b *testing.B) { benchmarkMergeReads(b, true) })
+	b.Run("retired", func(b *testing.B) { benchmarkMergeReads(b, false) })
+}
+
+func benchmarkMergeReads(b *testing.B, live bool) {
+	state, fs, objects := mergeReadFixture(b)
+	want := uint64(33)
+	if !live {
+		state = NewPartitionState("", false, 42, false)
+		want = 0
+	}
+	b.ResetTimer()
+	for range b.N {
+		stats, err := state.countTombstoneStatsWithMerge(b.Context(), types.BuildTS(10, 0), fs, objects, TombstoneStats{})
+		require.NoError(b, err)
+		require.Equal(b, want, stats.Rows)
+	}
+	b.ReportMetric(float64(fs.reads.Load())/float64(b.N), "reads/op")
 }
 
 func TestCountTombstoneStatsWithMergeReturnsInitialReaderError(t *testing.T) {

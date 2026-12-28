@@ -28,6 +28,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/tidwall/btree"
 
@@ -1881,7 +1882,7 @@ func (it *tombstoneBlockIterator) objectVisible(id *types.Objectid) bool {
 	return it.visible
 }
 
-func (it *tombstoneBlockIterator) loadNextBlock() bool {
+func (it *tombstoneBlockIterator) loadNextBlock(ctx context.Context) bool {
 	// Release previous block
 	if it.release != nil {
 		it.release()
@@ -1897,7 +1898,7 @@ func (it *tombstoneBlockIterator) loadNextBlock() bool {
 
 	cnCreated := it.obj.GetCNCreated()
 	if _, it.release, it.err = ioutil.ReadDeletes(
-		it.ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
+		ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
 	); it.err != nil {
 		return false
 	}
@@ -1950,7 +1951,7 @@ func (it *tombstoneBlockIterator) next() bool {
 			return true
 		}
 
-		if !it.loadNextBlock() {
+		if !it.loadNextBlock(it.ctx) {
 			return false
 		}
 	}
@@ -1991,6 +1992,94 @@ func (h *minHeap) Pop() interface{} {
 	return x
 }
 
+// The merge needs the head of every stream. Overlap independent first-block
+// reads, not visibility lookups or heap updates. Each worker owns distinct
+// vectors. Wait for all workers before the caller releases any loaded blocks.
+func loadTombstoneHeads(ctx context.Context, streams []*tombstoneBlockIterator) error {
+	const maxReaders = 8
+	if len(streams) < 4 {
+		return ctx.Err() // small merges load lazily in next
+	}
+	group, readCtx := errgroup.WithContext(ctx)
+	var next atomic.Int64
+	for range min(maxReaders, len(streams)) {
+		group.Go(func() error {
+			for {
+				if err := readCtx.Err(); err != nil {
+					return err
+				}
+				i := int(next.Add(1)) - 1
+				if i >= len(streams) {
+					return nil
+				}
+				it := streams[i]
+				if !it.loadNextBlock(readCtx) {
+					return it.err
+				}
+			}
+		})
+	}
+	return group.Wait()
+}
+
+// A visible tombstone object can outlive all the data objects it targets
+// after a rewrite. Only prune when its entire RowID interval is disjoint
+// from this snapshot. TN files still need their commit column validated.
+type tombstoneTargets struct {
+	state    *PartitionState
+	snapshot types.TS
+	visible  []types.Objectid
+}
+
+func (t *tombstoneTargets) mayOverlap(obj *objectio.ObjectEntry) bool {
+	if !obj.GetCNCreated() || obj.GetAppendable() {
+		return true
+	}
+	zm := obj.SortKeyZoneMap()
+	if !zm.IsInited() || zm.GetType() != types.T_Rowid || zm.MaxTruncated() ||
+		len(zm.GetMinBuf()) != types.RowidSize || len(zm.GetMaxBuf()) != types.RowidSize {
+		return true
+	}
+	lo, hi := types.Rowid(zm.GetMinBuf()), types.Rowid(zm.GetMaxBuf())
+	if hi.LT(&lo) {
+		return true
+	}
+	first, last := lo.BorrowObjectID(), hi.BorrowObjectID()
+	if first.EQ(last) {
+		return t.state.IsDataObjectVisible(first, t.snapshot)
+	}
+
+	// The name index uses byte order, but RowIDs compare the file offset
+	// numerically. Build the matching order once, only for multi-object ranges.
+	if t.visible == nil {
+		t.visible = make([]types.Objectid, 0, t.state.dataObjectsNameIndex.Len())
+		iter := t.state.dataObjectsNameIndex.Iter()
+		for ok := iter.First(); ok; ok = iter.Next() {
+			entry := iter.Item()
+			if entry.Visible(t.snapshot) {
+				t.visible = append(t.visible, *entry.ObjectName().ObjectId())
+			}
+		}
+		iter.Release()
+		slices.SortFunc(t.visible, compareObjectIDs)
+	}
+	i, _ := slices.BinarySearchFunc(t.visible, *first, compareObjectIDs)
+	if i < len(t.visible) && t.visible[i].LE(last) {
+		return true
+	}
+	// A CN can persist deletes before the appendable data is flushed.
+	// Any in-memory candidate suffices; next checks its actual visibility.
+	if t.state.rows.Len() == 0 {
+		return false
+	}
+	rows := t.state.rows.Iter()
+	defer rows.Release()
+	pivot := &RowEntry{BlockID: objectio.NewBlockidWithObjectID(first, 0), Time: types.MaxTs()}
+	return rows.Seek(pivot) && rows.Item().BlockID.Object().LE(last)
+}
+
+func compareObjectIDs(a, b types.Objectid) int { return a.Compare(&b) }
+
 // countTombstoneStatsWithMerge uses streaming merge-based deduplication for large datasets
 func (p *PartitionState) countTombstoneStatsWithMerge(
 	ctx context.Context,
@@ -2012,7 +2101,14 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		}
 	}()
 
+	targets := tombstoneTargets{state: p, snapshot: snapshot}
 	for _, obj := range objects {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		if !targets.mayOverlap(&obj) {
+			continue
+		}
 		cnCreated := obj.GetCNCreated()
 		isAppendable := obj.GetAppendable()
 		needCheckCommitTs := !cnCreated || isAppendable
@@ -2049,11 +2145,21 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 			p:            p,
 		}
 
-		if it.next() {
-			iterators = append(iterators, it)
-		} else if it.err != nil {
-			releaseIterator(it)
-			return stats, it.err
+		iterators = append(iterators, it)
+	}
+	// Limit prefetched heads that may turn out to be entirely invisible.
+	// next releases exhausted streams before we start another batch.
+	h := make(minHeap, 0, len(iterators))
+	for batch := range slices.Chunk(iterators, 32) {
+		if err := loadTombstoneHeads(ctx, batch); err != nil {
+			return stats, err
+		}
+		for _, it := range batch {
+			if it.next() {
+				h = append(h, heapItem{rowId: it.current(), iter: it})
+			} else if it.err != nil {
+				return stats, it.err
+			}
 		}
 	}
 
@@ -2073,13 +2179,8 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		slices.SortFunc(rows, (*types.Rowid).Compare)
 		it := &tombstoneBlockIterator{inMemRows: rows, snapshot: snapshot, p: p}
 		if it.next() {
-			iterators = append(iterators, it)
+			h = append(h, heapItem{rowId: it.current(), iter: it})
 		}
-	}
-
-	h := make(minHeap, 0, len(iterators))
-	for _, it := range iterators {
-		h = append(h, heapItem{rowId: it.current(), iter: it})
 	}
 	heap.Init(&h)
 
