@@ -180,6 +180,32 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "alter table instant_add_pr2.gap_source add column restored_only int, algorithm=instant")
 		checkColumnSequence("gap_source", "restored_only")
 
+		// Revision 6 §4 correction for PR 2b: these operations rebuild the
+		// table. Check physical identity as well as the resulting values.
+		checkCopy := func(name, columns, alter string) {
+			t.Helper()
+			table := "instant_add_pr2." + name
+			exec(cn1, "create table "+table+" (id int primary key, "+columns+")")
+			exec(cn1, "insert into "+table+" (id) values (1)")
+			exec(cn1, "alter table "+table+" add column extra int, algorithm=instant")
+			before, initial := readTable(name)
+			require.True(t, features.IsSchemaEvolved(initial.FeatureFlag))
+			exec(cn1, "alter table "+table+" "+alter)
+			after, rebuilt := readTable(name)
+			require.NotEqual(t, before, after, alter)
+			require.False(t, features.IsSchemaEvolved(rebuilt.FeatureFlag), alter)
+		}
+		checkCopy("binary_t", "s binary(2)", "modify column s binary(4)")
+		checkCopy("varbinary_t", "s varbinary(2)", "modify column s varbinary(4)")
+		checkCopy("set_t", "s int", "alter column s set default 7")
+		checkCopy("drop_t", "s int default 7", "alter column s drop default")
+		checkCopy("zero_t", "s varchar(0)", "modify column s varchar(10)")
+		exec(cn1, "insert into instant_add_pr2.zero_t values (2, 'new', 42)")
+		var countZero int
+		require.NoError(t, cn1.QueryRowContext(ctx,
+			"select count(*) from instant_add_pr2.zero_t where (id=1 and s is null and extra is null) or (id=2 and s='new' and extra=42)").Scan(&countZero))
+		require.Equal(t, 2, countZero)
+
 		// Rev 6 §5.1: ReplaceDef in-place VARCHAR/CHAR widening on an evolved table
 		// must stay INPLACE and succeed across both CN and TN write-layout validation.
 		exec(cn1, "create table instant_add_pr2.widen_t (id int primary key, s varchar(10), c char(10))")

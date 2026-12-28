@@ -677,6 +677,31 @@ func TestAlterTableAddColumnOverridesBinaryTableCharsetBeforeTypeConversion(t *t
 	}
 }
 
+func TestAlterZeroWidthVarchar(t *testing.T) {
+	for _, evolved := range []bool{false, true} {
+		mock := newTestOptimizer(t)
+		source, err := buildTestCreateTableStmt(mock, "create table zero_width(v varchar(0))")
+		require.NoError(t, err)
+		require.Zero(t, FindColumn(source.Cols, "v").Typ.Width)
+		if evolved {
+			source.FeatureFlag |= features.SchemaEvolved
+		}
+		mock.ctxt.tables["zero_width"] = source
+		mock.ctxt.objects["zero_width"] = &ObjectRef{SchemaName: "tpch", ObjName: "zero_width"}
+		for _, clause := range []string{"modify v varchar(10)", "change v v varchar(10)"} {
+			sql := "alter table zero_width " + clause
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err)
+			require.Equal(t, plan.AlterTable_COPY, p.GetDdl().GetAlterTable().AlgorithmType)
+			_, err = buildSingleStmt(mock, t, sql+", algorithm=inplace")
+			require.ErrorContains(t, err, "requires ALGORITHM=COPY")
+		}
+		p, err := buildSingleStmt(mock, t, "alter table zero_width modify v varchar(0) comment 'unchanged width', algorithm=inplace")
+		require.NoError(t, err)
+		require.Equal(t, plan.AlterTable_INPLACE, p.GetDdl().GetAlterTable().AlgorithmType)
+	}
+}
+
 func TestAlterEnumCollationRequiresCopy(t *testing.T) {
 	stmt := mustParseStmt(t, t.Context(), "create table t (e enum('a','b'))")
 	defer stmt.Free()
