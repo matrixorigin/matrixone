@@ -386,6 +386,9 @@ func (lockOp *LockOp) cleanNoWaitBatches(proc *process.Process) {
 func callNonBlocking(
 	proc *process.Process,
 	lockOp *LockOp) (vm.CallResult, error) {
+	if lockOp.SkipLimit != nil && lockOp.ctr.accepted >= *lockOp.SkipLimit {
+		return vm.CallResult{Status: vm.ExecStop}, lockOp.ctr.retryError
+	}
 	analyzer := lockOp.OpAnalyzer
 
 	for {
@@ -457,6 +460,12 @@ func lockAvailableRows(bat *batch.Batch, proc *process.Process, op *LockOp, anal
 			return err
 		}
 		keep = append(keep, int64(i))
+		if op.SkipLimit != nil {
+			op.ctr.accepted++
+			if op.ctr.accepted >= *op.SkipLimit {
+				break
+			}
+		}
 	}
 	if len(keep) != bat.RowCount() {
 		seen := make(map[*vector.Vector]bool, len(bat.Vecs))
@@ -1902,6 +1911,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 // This is used by dupOperator to avoid sharing targets slice during parallel execution.
 func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
 	lockOp.SkipLocked = src.SkipLocked
+	lockOp.SkipLimit = src.SkipLimit
 	lockOp.NoWait = src.NoWait
 	if len(src.targets) == 0 {
 		lockOp.targets = nil
@@ -2104,6 +2114,7 @@ func (lockOp *LockOp) Reset(proc *process.Process, pipelineFailed bool, err erro
 	lockOp.ctr.retryError = nil
 	lockOp.ctr.defChanged = false
 	lockOp.ctr.lockCount = 0
+	lockOp.ctr.accepted = 0
 }
 
 // Free free mem
