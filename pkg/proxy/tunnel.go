@@ -143,6 +143,7 @@ type tunnel struct {
 	// boundary. Passive rebalance only schedules deferred drains.
 	transferIntent atomic.Uint32
 	completed      atomic.Uint64
+	loadSample     atomic.Uint64
 	activeMove     atomic.Pointer[loadMove]
 	nextMove       time.Time // protected by mu
 	// expectedCacheQuit indicates this tunnel already intercepted a client QUIT
@@ -1218,7 +1219,8 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool, typ transfe
 
 // transfer transfers the serverConn of tunnel to a new one.
 func (t *tunnel) transfer(ctx context.Context, typ transferType) error {
-	if move := plannedMove(ctx); move != nil && (time.Now().After(move.until) || t.completed.Load() != 0) {
+	if move := plannedMove(ctx); move != nil && (time.Now().After(move.until) ||
+		t.completed.Load() != 0 || t.loadSample.Load() != move.sample) {
 		t.finishTransferAttempt(noTransferIntent)
 		return nil
 	}

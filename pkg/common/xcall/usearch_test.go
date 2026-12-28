@@ -89,3 +89,15 @@ func TestReady(t *testing.T) {
 	}()
 	require.ErrorContains(t, Ready(), "xcall sdk not loaded: no such file")
 }
+
+func TestUsearchWideResultsRequireWideSDK(t *testing.T) {
+	withFuncs(t, func(f *sdkFuncs) { f.usearchSearch64 = 0 }, func() {
+		var s UsearchSearch
+		scores := []float64{123}
+		_, err := UsearchFilteredSearch64(&s, nil, make([]uint64, 1), scores)
+		require.ErrorContains(t, err, "has no XCUsearch_FilteredSearch64")
+		require.Equal(t, 123.0, scores[0])
+		_, err = UsearchFilteredSearch64(&s, nil, make([]uint64, 2), scores)
+		require.ErrorContains(t, err, "needs result slots")
+	})
+}
