@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -1699,10 +1700,16 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		return MakePlan2Uint64ConstExprWithType(num), err
 	case types.T_int8:
-		// The integer fast path truncates fractional literals. Use the
-		// ordinary assignment cast for the MySQL TINYINT(1) alias.
-		if colType.Width == 1 && (numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
-			return nil, nil
+		// For the MySQL alias, round fractional literals before the
+		// range check. Ordinary TINYINT keeps its existing conversion.
+		if colType.Width == 1 && numVal.ValType == tree.P_float64 {
+			if v, ok := numVal.Float64(); ok {
+				rounded := math.Round(v)
+				if rounded < math.MinInt8 || rounded > math.MaxInt8 {
+					return nil, moerr.NewOutOfRange(proc.Ctx, "tinyint", numVal.String())
+				}
+				return MakePlan2Int8ConstExprWithType(int8(rounded)), nil
+			}
 		}
 		canInsert, num, err := util.SetInsertValueNumber[int8](proc, numVal, colType)
 		if err != nil || !canInsert {
