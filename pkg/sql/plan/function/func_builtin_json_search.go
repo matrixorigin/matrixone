@@ -22,6 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -152,6 +154,9 @@ func jsonSearchCheckArgumentType(
 		return nil
 	}
 	for row := 0; row < length; row++ {
+		if err := CheckJSONExtractRow(proc.Ctx, row); err != nil {
+			return err
+		}
 		if selected != nil && !selected.Contains(uint64(row)) {
 			continue
 		}
@@ -199,6 +204,9 @@ func jsonSearchDocumentParser(
 // ValidateJSONSearchDocuments checks the active rows before evaluating a
 // computed mode.
 func ValidateJSONSearchDocuments(proc *process.Process, input *vector.Vector, isBin bool, length int, selected *bitmap.Bitmap) error {
+	if err := proc.Ctx.Err(); err != nil {
+		return err
+	}
 	if !jsonSearchTypeSupported(*input.GetType(), 0) {
 		return moerr.NewInvalidArg(proc.Ctx, "json_search argument", 1)
 	}
@@ -209,10 +217,15 @@ func ValidateJSONSearchDocuments(proc *process.Process, input *vector.Vector, is
 		if null {
 			return nil
 		}
-		_, err := parseDocument(raw)
-		return err
+		if _, err := parseDocument(raw); err != nil {
+			return err
+		}
+		return proc.Ctx.Err()
 	}
 	for row := 0; row < length; row++ {
+		if err := CheckJSONExtractRow(proc.Ctx, row); err != nil {
+			return err
+		}
 		if selected != nil && !selected.Contains(uint64(row)) {
 			continue
 		}
@@ -222,7 +235,7 @@ func ValidateJSONSearchDocuments(proc *process.Process, input *vector.Vector, is
 			}
 		}
 	}
-	return nil
+	return proc.Ctx.Err()
 }
 
 func jsonSearchModeReader(input *vector.Vector, proc *process.Process) func(int) (bool, bool, error) {
@@ -255,39 +268,69 @@ func jsonSearchModeReader(input *vector.Vector, proc *process.Process) func(int)
 	}
 }
 
-func jsonSearchPathReader(input *vector.Vector, proc *process.Process, isBin bool) func(int) (*bytejson.Path, error) {
+type jsonSearchReadPath func(int) (*bytejson.Path, *mpool.CapacityLease, error)
+
+func jsonSearchPathReader(input *vector.Vector, proc *process.Process, isBin bool, mp *mpool.MPool) jsonSearchReadPath {
+	var textAt func(int) (string, bool, error)
 	if input.GetType().Oid == types.T_json || JSONSearchScalarStringArgument(*input.GetType()) {
-		textAt := jsonSearchScalarTextReader(input, proc)
-		return func(row int) (*bytejson.Path, error) {
-			text, null, err := textAt(row)
-			if err != nil || null {
-				return nil, err
+		textAt = jsonSearchScalarTextReader(input, proc)
+	} else {
+		values := vector.GenerateFunctionStrParameter(input)
+		binaryPath := isBinaryStringVector(input, isBin)
+		textAt = func(row int) (string, bool, error) {
+			raw, null := values.GetStrValue(uint64(row))
+			if null {
+				return "", true, nil
 			}
-			path, err := bytejson.ParseSearchPath(text)
-			return &path, err
+			if binaryPath {
+				return "", false, moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
+			}
+			if !utf8.Valid(raw) {
+				return "", false, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid path expression")
+			}
+			// The input vector outlives the search of this row.
+			return util.UnsafeBytesToString(raw), false, nil
 		}
 	}
-	values := vector.GenerateFunctionStrParameter(input)
-	binaryPath := isBinaryStringVector(input, isBin)
-	return func(row int) (*bytejson.Path, error) {
-		raw, null := values.GetStrValue(uint64(row))
-		if null {
-			return nil, nil
+	return func(row int) (*bytejson.Path, *mpool.CapacityLease, error) {
+		if err := proc.Ctx.Err(); err != nil {
+			return nil, nil, err
 		}
-		if binaryPath {
-			return nil, moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
+		// JSON is the only variable-width scalar cast. Admit its text
+		// conversion before rendering (a control byte can expand to six).
+		if mp.IsView() && input.GetType().Oid == types.T_json && !input.IsNull(uint64(row)) {
+			scratch, err := mp.ReservePinnedCapacity(16 * uint64(len(input.GetBytesAt(row))))
+			if err != nil {
+				return nil, nil, err
+			}
+			defer scratch.Release()
 		}
-		if !utf8.Valid(raw) {
-			return nil, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid path expression")
+		text, null, err := textAt(row)
+		if err != nil || null {
+			return nil, nil, err
 		}
-		path, err := bytejson.ParseSearchPath(string(raw))
-		return &path, err
+		var lease *mpool.CapacityLease
+		if mp.IsView() {
+			lease, err = mp.ReservePinnedCapacity(bytejson.SearchPathCapacity(text))
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		path, err := bytejson.ParseSearchPath(proc.Ctx, text)
+		if err != nil {
+			lease.Release()
+			return nil, nil, err
+		}
+		return &path, lease, nil
 	}
 }
 
 // AdvanceJSONSearchRows validates an already evaluated mode or path before
 // evaluating a later expression, dropping only rows that reached SQL NULL.
-func AdvanceJSONSearchRows(proc *process.Process, input *vector.Vector, isBin bool, length int, selected *bitmap.Bitmap, argument int) error {
+func AdvanceJSONSearchRows(proc *process.Process, input *vector.Vector, isBin bool, length int, selected *bitmap.Bitmap, argument int, mp *mpool.MPool) error {
+	if err := proc.Ctx.Err(); err != nil {
+		return err
+	}
 	if err := jsonSearchCheckArgumentType(input, proc, length, argument, selected); err != nil {
 		return err
 	}
@@ -299,13 +342,17 @@ func AdvanceJSONSearchRows(proc *process.Process, input *vector.Vector, isBin bo
 			return null, err
 		}
 	} else {
-		read := jsonSearchPathReader(input, proc, isBin)
+		read := jsonSearchPathReader(input, proc, isBin, mp)
 		check = func(row int) (bool, error) {
-			path, err := read(row)
+			path, lease, err := read(row)
+			lease.Release()
 			return path == nil, err
 		}
 	}
 	for row := 0; row < length; row++ {
+		if err := CheckJSONExtractRow(proc.Ctx, row); err != nil {
+			return err
+		}
 		if !selected.Contains(uint64(row)) {
 			continue
 		}
@@ -317,7 +364,7 @@ func AdvanceJSONSearchRows(proc *process.Process, input *vector.Vector, isBin bo
 			selected.Remove(uint64(row))
 		}
 	}
-	return nil
+	return proc.Ctx.Err()
 }
 
 // ValidJSONSearchEscape checks the length in the escape's string domain.
@@ -351,6 +398,9 @@ func jsonSearchEscape(
 	// report diagnostics can still arrive as a flat vector after execution.
 	if !input.IsConst() {
 		for row := 1; row < length; row++ {
+			if err := CheckJSONExtractRow(proc.Ctx, row); err != nil {
+				return nil, err
+			}
 			rowNull := input.IsNull(uint64(row))
 			if rowNull != null || !rowNull && !bytes.Equal(value, input.GetBytesAt(row)) {
 				return nil, moerr.NewWrongArguments(proc.Ctx, "json_search")
@@ -378,6 +428,9 @@ func JSONSearch(
 	proc *process.Process,
 	length int,
 ) error {
+	if err := proc.Ctx.Err(); err != nil {
+		return err
+	}
 	if len(parameters) < 3 {
 		return moerr.NewWrongArguments(proc.Ctx, "json_search")
 	}
@@ -407,17 +460,27 @@ func JSONSearch(
 		fold = likeFoldNone
 	}
 	termWrapper := vector.GenerateFunctionStrParameter(termInput)
-	readPaths := make([]func(int) (*bytejson.Path, error), max(0, len(parameters)-4))
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	mp := rs.MPool()
+	npaths := max(0, len(parameters)-4)
+	if npaths > 0 && mp.IsView() {
+		// Reader closures and path pointers live for the batch.
+		lease, err := mp.ReservePinnedCapacity(192 * uint64(npaths))
+		if err != nil {
+			return err
+		}
+		defer lease.Release()
+	}
+	readPaths := make([]jsonSearchReadPath, npaths)
 	for i := range readPaths {
 		argument := i + 4
-		readPaths[i] = jsonSearchPathReader(parameters[argument], proc, result.ArgumentIsBin(argument))
+		readPaths[i] = jsonSearchPathReader(parameters[argument], proc, result.ArgumentIsBin(argument), mp)
 	}
-	paths := make([]*bytejson.Path, max(1, len(readPaths)))
-	if len(readPaths) == 0 {
+	paths := make([]*bytejson.Path, max(1, npaths))
+	if npaths == 0 {
 		paths[0] = bytejson.NewRecursiveSearchPath()
 	}
 	parseDocument := jsonSearchDocumentParser(proc, parameters[0].GetType().Oid, isBinaryStringVector(parameters[0], result.ArgumentIsBin(0)))
-	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	binaryEscape := len(parameters) >= 4 && isBinaryStringVector(parameters[3], result.ArgumentIsBin(3))
 	escapeBytes, err := jsonSearchEscape(parameters, binaryEscape, proc, length)
@@ -441,7 +504,6 @@ func JSONSearch(
 	var reserve func(uint64) (func(), error)
 	// An expression can attach its account to the result while the process
 	// still holds the base pool.
-	mp := rs.MPool()
 	if mp.IsView() {
 		reserve = func(size uint64) (func(), error) {
 			lease, err := mp.ReservePinnedCapacity(size)
@@ -532,70 +594,59 @@ func JSONSearch(
 			return cached, nil
 		}
 	}
-	for row := 0; row < length; row++ {
+	// Keep all active filters charged together only until this row finishes.
+	searchRow := func(row int) (bool, error) {
 		rawDocument, documentNull := documentWrapper.GetStrValue(uint64(row))
 		if documentNull {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+			return false, nil
 		}
 		document, err := parseDocument(rawDocument)
 		if err != nil {
-			return err
+			return false, err
 		}
-
 		one, modeNull, err := readMode(row)
-		if err != nil {
-			return err
+		if err != nil || modeNull {
+			return false, err
 		}
-		if modeNull {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		pathNull := false
 		for i, readPath := range readPaths {
-			paths[i], err = readPath(row)
-			if err != nil {
-				return err
+			path, lease, err := readPath(row)
+			if err != nil || path == nil {
+				return false, err
 			}
-			if paths[i] == nil {
-				pathNull = true
-				break
+			if lease != nil {
+				defer lease.Release()
 			}
+			paths[i] = path
 		}
-		if pathNull {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
 		term, termNull := termWrapper.GetStrValue(uint64(row))
 		if termNull {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+			return false, nil
 		}
 		match, err := prepareMatcher(term)
 		if err != nil {
-			return err
+			return false, err
 		}
-		found, err := document.WriteSearchStringPaths(
+		return document.WriteSearchStringPaths(
 			proc.Ctx, paths, match, one, jsonSearchMaxResultBytes, reserve, rs.AppendBytesWithWriter,
 		)
+	}
+	for row := 0; row < length; row++ {
+		if err := proc.Ctx.Err(); err != nil {
+			return err
+		}
+		found, err := searchRow(row)
+		clear(paths[:npaths])
 		if err != nil {
 			return err
 		}
 		if !found {
+			if err := proc.Ctx.Err(); err != nil {
+				return err
+			}
 			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return proc.Ctx.Err()
 }

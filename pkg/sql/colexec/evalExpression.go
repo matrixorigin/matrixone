@@ -1906,6 +1906,9 @@ func (expr *FunctionExpressionExecutor) evalJSONSearchArguments(
 			rows.Clear()
 		} else {
 			for row := 0; row < rowCount; row++ {
+				if err := function.CheckJSONExtractRow(proc.Ctx, row); err != nil {
+					return nil, err
+				}
 				if document.IsNull(uint64(row)) {
 					rows.Remove(uint64(row))
 				}
@@ -1972,7 +1975,7 @@ func (expr *FunctionExpressionExecutor) evalJSONSearchArguments(
 		if i != 2 && i < lastComputed {
 			value := expr.parameterResults[i]
 			isBin := isBinaryLiteralResult(expr.parameterExecutor[i], value)
-			return function.AdvanceJSONSearchRows(proc, value, isBin, rowCount, selected, i)
+			return function.AdvanceJSONSearchRows(proc, value, isBin, rowCount, selected, i, expr.m)
 		}
 		return nil
 	}
@@ -2298,6 +2301,11 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	if expr.textRows != nil && !expr.folded.canFold {
 		expr.textRows.rows = textRows{}
 	}
+	if expr.fid == function.JSON_SEARCH {
+		if err := proc.Ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	selectedCount := -1
 	if expr.fid == function.JSON_EXTRACT && selectList != nil && !expr.folded.canFold {
 		for row := 0; row < rowCount; row++ {
@@ -2351,6 +2359,9 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 			return nil, err
 		}
 		if rowCount == 0 || noRowsSelected(selectList, rowCount) {
+			if err := proc.Ctx.Err(); err != nil {
+				return nil, err
+			}
 			return expr.makeNullResult(rowCount)
 		}
 	} else if expr.canSkipAndRHS() {

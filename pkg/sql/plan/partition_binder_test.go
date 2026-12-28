@@ -393,11 +393,18 @@ func TestJSONSearchRejectedInPartitionDefinition(t *testing.T) {
 	require.Len(t, planned.GetDdl().GetCreateTable().GetTableDef().GetPartition().GetPartitionDefs(), 2)
 
 	const key = "JSON_LENGTH(JSON_SEARCH(doc, search_mode, term))"
+	const bound = `JSON_LENGTH(JSON_SEARCH('["x"]','one','x'))`
 	for _, partition := range []string{
 		"PARTITION BY HASH(" + key + ")",
 		"PARTITION BY HASH(" + key + ") PARTITIONS 2",
 		"PARTITION BY HASH(id) PARTITIONS 2 SUBPARTITION BY HASH(" + key + ") SUBPARTITIONS 2",
 		"PARTITION BY RANGE(id) SUBPARTITION BY HASH(" + key + ") SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (MAXVALUE))",
+		"PARTITION BY RANGE(" + key + ") (PARTITION p0 VALUES LESS THAN (2))",
+		"PARTITION BY LIST(" + key + ") (PARTITION p0 VALUES IN (2))",
+		"PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (" + bound + "))",
+		"PARTITION BY LIST(id) (PARTITION p0 VALUES IN (0), PARTITION p1 VALUES IN (2, " + bound + "))",
+		"PARTITION BY RANGE COLUMNS(id, doc) (PARTITION p0 VALUES LESS THAN (1, " + bound + "))",
+		"PARTITION BY LIST COLUMNS(id, doc) (PARTITION p0 VALUES IN ((1, 'a'), (2, " + bound + ")))",
 	} {
 		_, err = build(partition)
 		require.ErrorContains(t, err, "JSON_SEARCH is not supported in non-view persisted expressions", partition)

@@ -26,13 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
-// NewRecursiveSearchPath returns the implicit JSON_SEARCH filter that walks
-// every value in the document. The public path parser intentionally rejects a
-// bare double-star token, so this package-owned constructor keeps the
-// internal traversal contract explicit.
-func NewRecursiveSearchPath() *Path {
-	return &Path{paths: []subPath{{tp: subPathDoubleStar}}}
-}
+// NewRecursiveSearchPath selects the root and therefore all descendants.
+func NewRecursiveSearchPath() *Path { return &Path{} }
 
 // searchStringPaths returns the complete locations of matching string values
 // in the subtrees selected by paths. Overlapping filters are deduplicated.
@@ -66,6 +61,25 @@ func (bj ByteJson) searchStringPaths(
 			undo()
 		}
 	}
+	// The walker reuses its frames across filters. Charge each growth
+	// before allocating, sharing the same chunks as retained locations.
+	admit := func(size uint64) error {
+		if reserve == nil {
+			return nil
+		}
+		retained += size
+		if retained <= admitted {
+			return nil
+		}
+		delta := max(retained-admitted, 4096)
+		undo, err := reserve(delta)
+		if err != nil {
+			return err
+		}
+		releases = append(releases, undo)
+		admitted += delta
+		return nil
+	}
 	var scratch []byte
 	var releaseScratch func()
 	defer func() {
@@ -75,7 +89,10 @@ func (bj ByteJson) searchStringPaths(
 	}()
 	visit := func(steps []searchLocationStep, value []byte) (bool, error) {
 		matched, err := match(value)
-		if err != nil || !matched {
+		if err != nil {
+			return false, err
+		}
+		if err := ctx.Err(); err != nil || !matched {
 			return false, err
 		}
 		locationLength := searchLocationLength(steps)
@@ -115,18 +132,12 @@ func (bj ByteJson) searchStringPaths(
 		if reserve != nil {
 			// Include the path bytes, spare string-slice capacity and, when
 			// multiple filters overlap, the map's key and bucket storage.
-			retained += uint64(len(location)) + 32
+			charge := uint64(len(location)) + 32
 			if seen != nil {
-				retained += 48
+				charge += 48
 			}
-			if retained > admitted {
-				delta := max(retained-admitted, 4096)
-				undo, err := reserve(delta)
-				if err != nil {
-					return false, err
-				}
-				releases = append(releases, undo)
-				admitted += delta
+			if err := admit(charge); err != nil {
+				return false, err
 			}
 		}
 		path := string(location)
@@ -136,18 +147,13 @@ func (bj ByteJson) searchStringPaths(
 		result = append(result, path)
 		return stopAfterFirst, nil
 	}
+	walker := stringSearchWalker{ctx: ctx, visit: visit, admit: admit}
 	for _, path := range paths {
 		if path == nil {
 			release()
 			return nil, 0, nil, moerr.NewInvalidInputNoCtx("JSON search path is nil")
 		}
-		walker := stringSearchWalker{
-			ctx: ctx, visit: visit,
-			steps: path.paths,
-		}
-		if len(walker.steps) == 0 || walker.steps[len(walker.steps)-1].tp != subPathDoubleStar {
-			walker.steps = append(append(make([]subPath, 0, len(path.paths)+1), path.paths...), subPath{tp: subPathDoubleStar})
-		}
+		walker.steps = path.paths
 		done, err := walker.walk(bj, 0, []int{0})
 		if err != nil {
 			release()
@@ -165,6 +171,7 @@ func (bj ByteJson) searchStringPaths(
 // retained traversal state and stack depth independent of document width.
 type stringSearchWalker struct {
 	ctx      context.Context
+	admit    func(uint64) error
 	steps    []subPath
 	frames   []searchFrame
 	location []searchLocationStep
@@ -183,30 +190,53 @@ func appendSearchPosition(positions []int, leg int) []int {
 	return positions
 }
 
+// The accepting position stays active for every descendant. Treat it
+// as a virtual recursive leg instead of copying and extending the filter.
+func (w *stringSearchWalker) step(leg int) subPath {
+	if leg == len(w.steps) {
+		return subPath{tp: subPathDoubleStar}
+	}
+	return w.steps[leg]
+}
+
 func (w *stringSearchWalker) walk(current ByteJson, depth int, reached []int) (bool, error) {
 	if err := w.ctx.Err(); err != nil {
 		return false, err
 	}
 	if depth == len(w.frames) {
+		// One frame and one borrowed location per depth, including spare
+		// capacity and overlap while the slices grow.
+		if err := w.admit(256); err != nil {
+			return false, err
+		}
 		w.frames = append(w.frames, searchFrame{})
 	}
-	positions := w.frames[depth].positions[:0]
+	frame := &w.frames[depth]
+	positions := frame.positions[:0]
 	for _, leg := range reached {
 		for {
-			positions = appendSearchPosition(positions, leg)
+			if len(positions) > 0 && positions[len(positions)-1] >= leg {
+				break
+			}
+			if len(positions) == cap(positions) {
+				// Each position yields at most one child position.
+				n := max(2*cap(positions), 1)
+				if err := w.admit(16 * uint64(n)); err != nil {
+					return false, err
+				}
+				buf := make([]int, 2*n)
+				copy(buf, positions)
+				positions, frame.child = buf[:len(positions):n], buf[n:n]
+			}
+			positions = append(positions, leg)
 			if leg == len(w.steps) || w.steps[leg].tp != subPathDoubleStar {
 				break
 			}
 			leg++
 		}
 	}
-	w.frames[depth].positions = positions
-	// An accepting position applies to this node only. The implicit final
-	// recursive leg remains active if this node has children.
+	frame.positions = positions
 	accepted := positions[len(positions)-1] == len(w.steps)
-	if accepted {
-		positions = positions[:len(positions)-1]
-	}
 	switch current.Type {
 	case TpCodeString:
 		if accepted {
@@ -233,14 +263,14 @@ func (w *stringSearchWalker) walk(current ByteJson, depth int, reached []int) (b
 		count := current.GetElemCnt()
 		low, high := count, -1
 		for _, leg := range positions {
-			if start, end := searchArrayRange(w.steps[leg], count); start <= end {
+			if start, end := searchArrayRange(w.step(leg), count); start <= end {
 				low, high = min(low, start), max(high, end)
 			}
 		}
 		for i := low; i <= high; i++ {
 			next := w.frames[depth].child[:0]
 			for _, leg := range positions {
-				step := w.steps[leg]
+				step := w.step(leg)
 				if step.tp == subPathDoubleStar {
 					next = appendSearchPosition(next, leg)
 					continue
@@ -293,7 +323,7 @@ func searchArrayRange(step subPath, count int) (int, int) {
 
 func (w *stringSearchWalker) memberSelection(positions []int) (key string, exact, relevant bool) {
 	for _, leg := range positions {
-		step := w.steps[leg]
+		step := w.step(leg)
 		switch step.tp {
 		case subPathDoubleStar, subPathKeyWildcard:
 			return "", false, true
@@ -310,7 +340,7 @@ func (w *stringSearchWalker) memberSelection(positions []int) (key string, exact
 func (w *stringSearchWalker) walkMember(child ByteJson, depth int, positions []int, key string) (bool, error) {
 	next := w.frames[depth].child[:0]
 	for _, leg := range positions {
-		step := w.steps[leg]
+		step := w.step(leg)
 		switch step.tp {
 		case subPathDoubleStar:
 			next = appendSearchPosition(next, leg)
@@ -413,8 +443,8 @@ func (bj ByteJson) WriteSearchStringPaths(
 		return false, err
 	}
 	defer release()
-	if len(locations) == 0 {
-		return false, nil
+	if err := ctx.Err(); err != nil || len(locations) == 0 {
+		return false, err
 	}
 	err = write(size, func(dst []byte) error {
 		return encodeSearchStringPaths(ctx, locations, dst)
@@ -430,7 +460,7 @@ func encodeSearchStringPaths(ctx context.Context, locations []string, dst []byte
 		dst[0] = byte(TpCodeString)
 		lengthSize := binary.PutUvarint(dst[1:], uint64(len(locations[0])))
 		copy(dst[1+lengthSize:], locations[0])
-		return nil
+		return ctx.Err()
 	}
 	dst[0] = byte(TpCodeArray)
 	endian.PutUint32(dst[1:], uint32(len(locations)))

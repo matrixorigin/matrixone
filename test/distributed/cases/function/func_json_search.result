@@ -385,12 +385,30 @@ not supported: JSON_SEARCH is not supported in non-view persisted expressions
 DROP TABLE IF EXISTS t_json_search_subrange;
 CREATE TABLE t_json_search_subrange (id INT, doc VARCHAR(32)) PARTITION BY RANGE(id) SUBPARTITION BY HASH(JSON_LENGTH(JSON_SEARCH(doc, 'one', 'x'))) SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (MAXVALUE));
 not supported: JSON_SEARCH is not supported in non-view persisted expressions
-SELECT COUNT(*) AS partition_residue FROM mo_catalog.mo_tables WHERE reldatabase = DATABASE() AND relname IN ('t_json_search_partition', 't_json_search_subhash', 't_json_search_subrange');
+DROP TABLE IF EXISTS t_json_search_range;
+CREATE TABLE t_json_search_range (id INT) PARTITION BY RANGE COLUMNS(id) (PARTITION p1 VALUES LESS THAN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+not supported: JSON_SEARCH is not supported in non-view persisted expressions
+DROP TABLE IF EXISTS t_json_search_list;
+CREATE TABLE t_json_search_list (id INT) PARTITION BY LIST COLUMNS(id) (PARTITION p1 VALUES IN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+not supported: JSON_SEARCH is not supported in non-view persisted expressions
+SELECT COUNT(*) AS partition_residue FROM mo_catalog.mo_tables WHERE reldatabase = DATABASE() AND relname IN ('t_json_search_partition', 't_json_search_subhash', 't_json_search_subrange', 't_json_search_range', 't_json_search_list');
 ➤ partition_residue[-5,19,0]  𝄀
 0
 DROP TABLE IF EXISTS t_json_search_partition;
 DROP TABLE IF EXISTS t_json_search_subhash;
 DROP TABLE IF EXISTS t_json_search_subrange;
+DROP TABLE IF EXISTS t_json_search_range;
+CREATE TABLE t_json_search_range (id INT) PARTITION BY RANGE COLUMNS(id) (PARTITION p0 VALUES LESS THAN (0));
+ALTER TABLE t_json_search_range ADD PARTITION (PARTITION p1 VALUES LESS THAN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+not supported: JSON_SEARCH is not supported in non-view persisted expressions
+ALTER TABLE t_json_search_range ADD PARTITION (PARTITION p1 VALUES LESS THAN (1));
+DROP TABLE IF EXISTS t_json_search_range;
+DROP TABLE IF EXISTS t_json_search_list;
+CREATE TABLE t_json_search_list (id INT) PARTITION BY LIST COLUMNS(id) (PARTITION p0 VALUES IN (0));
+ALTER TABLE t_json_search_list ADD PARTITION (PARTITION p1 VALUES IN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+not supported: JSON_SEARCH is not supported in non-view persisted expressions
+ALTER TABLE t_json_search_list ADD PARTITION (PARTITION p1 VALUES IN (1));
+DROP TABLE IF EXISTS t_json_search_list;
 PREPARE json_search_mode FROM 'SELECT JSON_SEARCH(''["a_b","axb"]'', ''all'', CONCAT(''a'', CAST(X''5C'' AS CHAR), ''_b'')) AS loc';
 EXECUTE json_search_mode;
 ➤ loc[-1,2147483647,0]  𝄀

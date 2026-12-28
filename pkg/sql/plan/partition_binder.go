@@ -89,21 +89,19 @@ func (p *PartitionBinder) BindDefaultFunc(_ *tree.UnresolvedName, _ int32) (*pla
 	return nil, moerr.NewInvalidInput(p.GetContext(), "partition expression cannot contain DEFAULT function")
 }
 
-// Unexpanded keys survive in the stored SQL. Inspect their syntax without
-// binding otherwise unevaluated expressions or changing their diagnostics.
-func rejectJSONSearchPartitionKey(ctx context.Context, part *tree.PartitionBy) error {
-	if part == nil {
-		return nil
+func partitionBoundValues(part *tree.Partition) tree.Exprs {
+	switch v := part.Values.(type) {
+	case *tree.ValuesLessThan:
+		return v.ValueList
+	case *tree.ValuesIn:
+		return v.ValueList
 	}
-	var source tree.Expr
-	switch method := part.PType.(type) {
-	case *tree.HashType:
-		source = method.Expr
-	case *tree.RangeType:
-		source = method.Expr
-	case *tree.ListType:
-		source = method.Expr
-	}
+	return nil
+}
+
+// Keys and bounds survive in stored SQL even if a particular expression
+// isn't bound or is folded away. Inspect the original syntax, including tuples.
+func rejectJSONSearchPartitionExpr(ctx context.Context, source tree.Expr) error {
 	if source == nil {
 		return nil
 	}
@@ -119,8 +117,27 @@ func rejectJSONSearchPartitionKey(ctx context.Context, part *tree.PartitionBy) e
 
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
 	for _, part := range []*tree.PartitionBy{option.PartBy, option.SubPartBy} {
-		if err := rejectJSONSearchPartitionKey(ctx, part); err != nil {
+		if part == nil {
+			continue
+		}
+		var key tree.Expr
+		switch method := part.PType.(type) {
+		case *tree.HashType:
+			key = method.Expr
+		case *tree.RangeType:
+			key = method.Expr
+		case *tree.ListType:
+			key = method.Expr
+		}
+		if err := rejectJSONSearchPartitionExpr(ctx, key); err != nil {
 			return nil, err
+		}
+	}
+	for _, part := range option.Partitions {
+		for _, bound := range partitionBoundValues(part) {
+			if err := rejectJSONSearchPartitionExpr(ctx, bound); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var defs []*plan.PartitionDef

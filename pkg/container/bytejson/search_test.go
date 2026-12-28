@@ -206,7 +206,7 @@ func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
 		{`$.℘`, `$.℘`},
 		{`$.a·b`, `$.a·b`},
 	} {
-		path, err := ParseSearchPath(tc.filter)
+		path, err := ParseSearchPath(t.Context(), tc.filter)
 		require.NoError(t, err)
 		found, err := doc.testSearchStringPaths(t.Context(), []*Path{&path}, exactSearchMatcher("x"), false, 4096)
 		require.NoError(t, err)
@@ -218,7 +218,7 @@ func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
 		require.Equal(t, "x", string(value.GetString()))
 	}
 	for _, invalid := range []string{`$.🧪`, `$.·ab`, `$."\ud800"`, `$."\udfff"`, `$."truncated\`} {
-		_, err = ParseSearchPath(invalid)
+		_, err = ParseSearchPath(t.Context(), invalid)
 		require.ErrorContains(t, err, "invalid json path")
 	}
 	for _, invalid := range []string{`$."\ud800"`, `$."\udfff"`} {
@@ -236,7 +236,7 @@ func TestJSONPathPreservesTrailingUnicodeSpaceInLegacyKey(t *testing.T) {
 	require.True(t, exists)
 	require.Equal(t, "spaced", string(value.GetString()))
 
-	_, err = ParseSearchPath("$.a\u2003")
+	_, err = ParseSearchPath(t.Context(), "$.a\u2003")
 	require.ErrorContains(t, err, "invalid json path")
 }
 
@@ -251,7 +251,7 @@ func TestJSONSearchAndLegacyPathKeepDistinctKeySemantics(t *testing.T) {
 	require.True(t, exists)
 	require.Equal(t, "legacy", string(value.GetString()))
 
-	_, err = ParseSearchPath(rawPath)
+	_, err = ParseSearchPath(t.Context(), rawPath)
 	require.ErrorContains(t, err, "invalid json path")
 	found, err := doc.testSearchStringPaths(t.Context(), []*Path{mustSearchPath(t, `$."a "`)}, exactSearchMatcher("search"), false, 4096)
 	require.NoError(t, err)
@@ -357,19 +357,23 @@ func TestSearchStringPathsRendersOnlyMatchedLocations(t *testing.T) {
 	found, err := doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("missing"), true, len(location)-1, reserve, write)
 	require.NoError(t, err)
 	require.False(t, found)
-	require.Empty(t, reservations)
+	require.Equal(t, []uint64{4096}, reservations, "only traversal storage")
+	require.Zero(t, outstanding)
+	reservations = nil
 	require.Nil(t, result)
 
 	found, err = doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("x"), true, len(location)-1, reserve, write)
 	require.ErrorContains(t, err, "byte limit")
 	require.False(t, found)
-	require.Empty(t, reservations)
+	require.Equal(t, []uint64{4096}, reservations, "only traversal storage")
+	require.Zero(t, outstanding)
+	reservations = nil
 
 	found, err = doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("x"), true, 4096, reserve, write)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Len(t, reservations, 2)
-	require.Equal(t, uint64(len(location)), reservations[0])
+	require.Equal(t, []uint64{4096, uint64(len(location))}, reservations)
 	require.Zero(t, outstanding)
 	var decoded ByteJson
 	require.NoError(t, decoded.Unmarshal(result))
@@ -394,4 +398,16 @@ func TestSearchStringPathsCancelAfterFirstMatch(t *testing.T) {
 	require.False(t, found)
 	require.Equal(t, 1, calls)
 	require.Zero(t, retained)
+}
+
+func TestSearchStringPathsCancelOnLastNonmatch(t *testing.T) {
+	doc, err := ParseFromByteSlice([]byte(`"x"`))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	found, err := doc.WriteSearchStringPaths(ctx, []*Path{mustSearchPath(t, "$")},
+		func([]byte) (bool, error) { cancel(); return false, nil }, true, 4096, nil,
+		func(int, func([]byte) error) error { t.Fatal("unexpected result"); return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, found)
 }

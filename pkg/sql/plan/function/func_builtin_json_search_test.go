@@ -441,20 +441,20 @@ func TestJSONSearchNullScalarDoesNotAllocate(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(numeric, int64(1), false, proc.Mp()))
 
 	mode := jsonSearchModeReader(numeric, proc)
-	path := jsonSearchPathReader(numeric, proc, false)
+	path := jsonSearchPathReader(numeric, proc, false, proc.Mp())
 	_, null, err := mode(0)
 	require.NoError(t, err)
 	require.True(t, null)
-	parsed, err := path(0)
+	parsed, _, err := path(0)
 	require.NoError(t, err)
 	require.Nil(t, parsed)
 	require.Zero(t, testing.AllocsPerRun(20, func() {
 		_, _, _ = mode(0)
-		_, _ = path(0)
+		_, _, _ = path(0)
 	}))
 	_, _, err = mode(1)
 	require.ErrorContains(t, err, "Incorrect arguments to json_search")
-	_, err = path(1)
+	_, _, err = path(1)
 	require.ErrorContains(t, err, "invalid json path '1'")
 }
 
@@ -565,4 +565,77 @@ func TestJSONSearchAnchorWorkLimit(t *testing.T) {
 	}, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), JSONSearch)
 	defer fc.Free()
 	require.ErrorContains(t, JSONSearch(fc.parameters, fc.result, proc, 1), "LIKE pattern resource limit exceeded: total anchor-search work bound")
+}
+
+func TestJSONSearchFilterAccountAndReuse(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+	require.NoError(t, err)
+	account, err := registry.Open(16 << 10)
+	require.NoError(t, err)
+	pool, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	out := vector.NewFunctionResultWrapper(types.T_json.ToType(), pool)
+	defer func() {
+		out.Free()
+		require.Zero(t, account.Snapshot().Used)
+	}()
+	run := func(paths ...FunctionTestInput) error {
+		t.Helper()
+		args := []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"{}"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"!"}, nil),
+		}
+		fc := NewFunctionTestCase(proc, append(args, paths...), NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), JSONSearch)
+		defer fc.Free()
+		require.NoError(t, out.PreExtendAndReset(1))
+		err := JSONSearch(fc.parameters, out, proc, 1)
+		if err == nil {
+			require.True(t, out.GetResultVector().IsNull(0))
+		}
+		return err
+	}
+	path := func(s string) FunctionTestInput {
+		return NewFunctionTestInput(types.T_varchar.ToType(), []string{s}, nil)
+	}
+	short := path("$.a")
+	require.NoError(t, run(short))
+	used := account.Snapshot().Used
+	long := "$" + strings.Repeat(".a", 65536)
+	for _, filter := range []FunctionTestInput{path(long), NewFunctionTestConstInput(types.T_varchar.ToType(), []string{long}, nil)} {
+		require.ErrorIs(t, run(short, filter), mpool.ErrAllocationAccountCapacity)
+		require.Equal(t, used, account.Snapshot().Used)
+	}
+	// Either filter fits on its own. Keeping both must charge both.
+	medium := path("$" + strings.Repeat(".a", 43))
+	require.NoError(t, run(medium))
+	require.ErrorIs(t, run(medium, medium), mpool.ErrAllocationAccountCapacity)
+	require.Equal(t, used, account.Snapshot().Used)
+	require.NoError(t, run(short, NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true})))
+	require.Equal(t, used, account.Snapshot().Used)
+	require.ErrorContains(t, run(short, path("$[")), "invalid json path")
+	require.Equal(t, used, account.Snapshot().Used)
+	require.NoError(t, run(short, short))
+	require.Equal(t, used, account.Snapshot().Used)
+}
+
+func TestJSONSearchCanceledNullBatch(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	cancel()
+	proc.Ctx = ctx
+	for _, nullArg := range []int{0, 1, 2, 4} {
+		var args []FunctionTestInput
+		for i, value := range []string{"{}", "one", "x", "!", "$.a"} {
+			args = append(args, NewFunctionTestInput(types.T_varchar.ToType(), []string{value, value}, []bool{i == nullArg, i == nullArg}))
+		}
+		fc := NewFunctionTestCase(proc, args, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), JSONSearch)
+		defer fc.Free()
+		out := vector.NewFunctionResultWrapper(types.T_json.ToType(), proc.Mp())
+		defer out.Free()
+		require.NoError(t, out.PreExtendAndReset(2))
+		require.ErrorIs(t, JSONSearch(fc.parameters, out, proc, 2), context.Canceled, "NULL argument %d", nullArg)
+	}
 }

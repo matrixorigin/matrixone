@@ -145,7 +145,7 @@ INSERT INTO t_json_search_bit VALUES (1, b'01111000');
 SELECT JSON_SEARCH('["x","\\u0000x","\\u0000X"]', 'one', pattern) AS bit_pattern FROM t_json_search_bit;
 DROP TABLE t_json_search_bit;
 
--- Views support JSON_SEARCH; generated columns and HASH partition definitions reject it.
+-- Views support JSON_SEARCH; generated columns and partition definitions reject it.
 DROP VIEW IF EXISTS v_json_search;
 CREATE VIEW v_json_search AS SELECT JSON_SEARCH('{"a":"x"}', 'one', 'x') AS loc;
 SELECT loc FROM v_json_search;
@@ -167,10 +167,24 @@ DROP TABLE IF EXISTS t_json_search_subhash;
 CREATE TABLE t_json_search_subhash (id INT, doc VARCHAR(32)) PARTITION BY HASH(id) PARTITIONS 2 SUBPARTITION BY HASH(JSON_LENGTH(JSON_SEARCH(doc, 'one', 'x'))) SUBPARTITIONS 2;
 DROP TABLE IF EXISTS t_json_search_subrange;
 CREATE TABLE t_json_search_subrange (id INT, doc VARCHAR(32)) PARTITION BY RANGE(id) SUBPARTITION BY HASH(JSON_LENGTH(JSON_SEARCH(doc, 'one', 'x'))) SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (MAXVALUE));
-SELECT COUNT(*) AS partition_residue FROM mo_catalog.mo_tables WHERE reldatabase = DATABASE() AND relname IN ('t_json_search_partition', 't_json_search_subhash', 't_json_search_subrange');
+DROP TABLE IF EXISTS t_json_search_range;
+CREATE TABLE t_json_search_range (id INT) PARTITION BY RANGE COLUMNS(id) (PARTITION p1 VALUES LESS THAN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+DROP TABLE IF EXISTS t_json_search_list;
+CREATE TABLE t_json_search_list (id INT) PARTITION BY LIST COLUMNS(id) (PARTITION p1 VALUES IN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+SELECT COUNT(*) AS partition_residue FROM mo_catalog.mo_tables WHERE reldatabase = DATABASE() AND relname IN ('t_json_search_partition', 't_json_search_subhash', 't_json_search_subrange', 't_json_search_range', 't_json_search_list');
 DROP TABLE IF EXISTS t_json_search_partition;
 DROP TABLE IF EXISTS t_json_search_subhash;
 DROP TABLE IF EXISTS t_json_search_subrange;
+DROP TABLE IF EXISTS t_json_search_range;
+CREATE TABLE t_json_search_range (id INT) PARTITION BY RANGE COLUMNS(id) (PARTITION p0 VALUES LESS THAN (0));
+ALTER TABLE t_json_search_range ADD PARTITION (PARTITION p1 VALUES LESS THAN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+ALTER TABLE t_json_search_range ADD PARTITION (PARTITION p1 VALUES LESS THAN (1));
+DROP TABLE IF EXISTS t_json_search_range;
+DROP TABLE IF EXISTS t_json_search_list;
+CREATE TABLE t_json_search_list (id INT) PARTITION BY LIST COLUMNS(id) (PARTITION p0 VALUES IN (0));
+ALTER TABLE t_json_search_list ADD PARTITION (PARTITION p1 VALUES IN (JSON_LENGTH(JSON_SEARCH('["x"]', 'one', 'x'))));
+ALTER TABLE t_json_search_list ADD PARTITION (PARTITION p1 VALUES IN (1));
+DROP TABLE IF EXISTS t_json_search_list;
 
 -- Prepared text, path, NULL, mismatch, error and same-statement reuse.
 -- The same prepared expression uses the execution SQL mode.

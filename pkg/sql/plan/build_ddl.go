@@ -10146,14 +10146,7 @@ func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
 		return nil
 	}
 	for _, part := range parts {
-		var values tree.Exprs
-		switch v := part.Values.(type) {
-		case *tree.ValuesLessThan:
-			values = v.ValueList
-		case *tree.ValuesIn:
-			values = v.ValueList
-		}
-		if err := check(values); err != nil {
+		if err := check(partitionBoundValues(part)); err != nil {
 			return err
 		}
 	}

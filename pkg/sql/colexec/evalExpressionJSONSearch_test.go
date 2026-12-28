@@ -15,8 +15,11 @@
 package colexec
 
 import (
+	"context"
+	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -91,4 +94,31 @@ func TestJSONSearchExecutorArgumentOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJSONSearchPrefixUsesExpressionAccount(t *testing.T) {
+	proc, allocation, _ := dependentTestAllocation(t)
+	input := batch.NewWithSize(5)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(1)
+	var args []*plan.Expr
+	for i, value := range []string{"{}", "one", "invalid JSON", "!", "$" + strings.Repeat(".a", 65536)} {
+		input.Vecs[i] = testutil.MakeVarcharVector([]string{value}, nil, proc.Mp())
+		args = append(args, &plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(i)}}})
+	}
+	// The prefix must reject the path before the malformed computed term runs.
+	args[2] = bindTestFunction(t, proc, "json_unquote", bindTestCast(t, proc, 1, args[2], types.T_json.ToType()))
+	args[3] = &plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	executor, err := NewExpressionExecutorWithAllocation(proc, bindTestFunction(t, proc, "json_search", args...), allocation)
+	require.NoError(t, err)
+	defer executor.Free()
+	_, err = executor.Eval(proc, []*batch.Batch{input}, nil)
+	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+	executor.ResetForNextQuery()
+	input.Vecs[0].GetNulls().Add(0)
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	cancel()
+	proc.Ctx = ctx
+	_, err = executor.Eval(proc, []*batch.Batch{input}, nil)
+	require.ErrorIs(t, err, context.Canceled)
 }

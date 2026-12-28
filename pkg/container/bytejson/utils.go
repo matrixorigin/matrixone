@@ -121,16 +121,25 @@ func isIdentifier(s string) bool {
 }
 
 func ParseJsonPath(path string) (Path, error) {
-	return parseJsonPath(path, false)
+	return parseJsonPath(nil, path, false)
+}
+
+// SearchPathCapacity bounds parser storage before the first allocation.
+// Each leg starts with '.', '[' or '**'. Count even delimiters in quoted
+// keys. Include the initial eight entries, slice growth, index/range objects,
+// and scratch for quoting, decoding and reporting malformed input.
+func SearchPathCapacity(path string) uint64 {
+	legs := strings.Count(path, ".") + strings.Count(path, "[") + strings.Count(path, "**")
+	return 512 + 192*uint64(legs) + 8*uint64(len(path))
 }
 
 // ParseSearchPath parses an explicit JSON_SEARCH path. Unquoted member
 // names follow the same identifier rules as JSON_SEARCH result paths.
-func ParseSearchPath(path string) (Path, error) {
-	return parseJsonPath(path, true)
+func ParseSearchPath(ctx context.Context, path string) (Path, error) {
+	return parseJsonPath(ctx, path, true)
 }
 
-func parseJsonPath(path string, search bool) (p Path, err error) {
+func parseJsonPath(ctx context.Context, path string, search bool) (p Path, err error) {
 	pg := newPathGenerator(path)
 	pg.trimSpace(search)
 	if !pg.hasNext() || pg.next() != '$' {
@@ -140,6 +149,11 @@ func parseJsonPath(path string, search bool) (p Path, err error) {
 	subPaths := make([]subPath, 0, 8)
 	var ok bool
 	for pg.hasNext() {
+		if ctx != nil && len(subPaths)%queryCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return Path{}, err
+			}
+		}
 		switch pg.front() {
 		case '.':
 			subPaths, ok = pg.generateKey(subPaths, search)
