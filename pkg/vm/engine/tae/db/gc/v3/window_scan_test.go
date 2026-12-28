@@ -365,10 +365,16 @@ func TestCheckpointReplayUsesOnlyProvenMetadata(t *testing.T) {
 
 func writeCatalogCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, start, end int64, tid uint64) *checkpoint.CheckpointEntry {
 	t.Helper()
+	object := writeCatalogObject(t, fs, mp, tid, fmt.Sprintf("t%d", tid), end-1, nil, 0)
+	return writeCatalogEntries(t, fs, mp, start, end, scanCatalogEntry{stats: object, kind: ckputil.ObjectType_Data})
+}
+
+func writeCatalogObject(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, tid uint64, name string, ts int64, segment *objectio.Segmentid, num uint16) objectio.ObjectStats {
+	t.Helper()
 	packer := types.NewPacker()
 	defer packer.Close()
 	row, err := catalog2.GenCreateTableTuple(catalog2.Table{
-		TableId: tid, DatabaseId: 50, DatabaseName: "db", TableName: fmt.Sprintf("t%d", tid),
+		TableId: tid, DatabaseId: 50, DatabaseName: "db", TableName: name,
 	}, mp, packer)
 	require.NoError(t, err)
 	defer row.Clean(mp)
@@ -376,42 +382,34 @@ func writeCatalogCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.
 	for i := range seq {
 		seq[i] = uint16(i)
 	}
-	commit := vector.NewVec(objectio.TSType)
-	row.Vecs = append(row.Vecs, commit)
-	require.NoError(t, vector.AppendFixed(commit, types.BuildTS(end-1, 0), false, mp))
-	writer := ioutil.ConstructWriter(0, append(seq, objectio.SEQNUM_COMMITTS), -1, false, false, fs)
-	writer.SetAppendable()
+	if ts != 0 {
+		commit := vector.NewVec(objectio.TSType)
+		row.Vecs = append(row.Vecs, commit)
+		require.NoError(t, vector.AppendFixed(commit, types.BuildTS(ts, 0), false, mp))
+		seq = append(seq, objectio.SEQNUM_COMMITTS)
+	}
+	if segment == nil {
+		segment = objectio.NewSegmentid()
+	}
+	writer := ioutil.ConstructWriterWithSegmentID(segment, num, 0, seq, -1, false, false, fs, nil)
+	if ts != 0 {
+		writer.SetAppendable()
+	}
 	_, err = writer.WriteBatch(row)
 	require.NoError(t, err)
 	_, _, err = writer.Sync(t.Context())
 	require.NoError(t, err)
-	object := writer.GetObjectStats(objectio.WithAppendable())
-	return writeCatalogEntries(t, fs, mp, start, end, scanCatalogEntry{stats: object, kind: ckputil.ObjectType_Data})
+	if ts != 0 {
+		return writer.GetObjectStats(objectio.WithAppendable())
+	}
+	return writer.GetObjectStats()
 }
 
 func writeFlushedPrefix(t *testing.T, fs fileservice.FileService, mp *mpool.MPool) (*checkpoint.CheckpointEntry, string) {
 	t.Helper()
 	segment := objectio.NewSegmentid()
-	packer := types.NewPacker()
-	defer packer.Close()
 	write := func(tid uint64, num uint16) objectio.ObjectStats {
-		t.Helper()
-		packer.Reset()
-		row, err := catalog2.GenCreateTableTuple(catalog2.Table{
-			TableId: tid, DatabaseId: 50, DatabaseName: "db", TableName: "t1030",
-		}, mp, packer)
-		require.NoError(t, err)
-		defer row.Clean(mp)
-		seq := make([]uint16, len(row.Vecs))
-		for i := range seq {
-			seq[i] = uint16(i)
-		}
-		w := ioutil.ConstructWriterWithSegmentID(segment, num, 0, seq, -1, false, false, fs, nil)
-		_, err = w.WriteBatch(row)
-		require.NoError(t, err)
-		_, _, err = w.Sync(t.Context())
-		require.NoError(t, err)
-		return w.GetObjectStats()
+		return writeCatalogObject(t, fs, mp, tid, "t1030", 0, segment, num)
 	}
 	retired, masked, live := write(1010, 0), write(1020, 1), write(1030, 2)
 	entry := writeCatalogEntries(t, fs, mp, 0, 30,
@@ -1253,4 +1251,393 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeCatalogDelete(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, old objectio.ObjectStats, name string, ts int64) objectio.ObjectStats {
+	t.Helper()
+	pk := types.NewPacker()
+	defer pk.Close()
+	pk.EncodeUint32(0)
+	pk.EncodeStringType([]byte("db"))
+	pk.EncodeStringType([]byte(name))
+	bid := old.ConstructBlockId(0)
+	b := batch.NewWithSchema(false, []string{"rowid", "pk", "ts"}, []types.Type{types.T_Rowid.ToType(), catalog2.MoTablesTypes[catalog2.MO_TABLES_CPKEY_IDX], objectio.TSType})
+	defer b.Clean(mp)
+	require.NoError(t, vector.AppendFixed(b.Vecs[0], types.NewRowid(&bid, 0), false, mp))
+	require.NoError(t, vector.AppendBytes(b.Vecs[1], pk.Bytes(), false, mp))
+	require.NoError(t, vector.AppendFixed(b.Vecs[2], types.BuildTS(ts, 0), false, mp))
+	b.SetRowCount(1)
+	w := ioutil.ConstructWriter(0, []uint16{0, 1, objectio.SEQNUM_COMMITTS}, -1, false, true, fs)
+	w.SetAppendable()
+	_, err := w.WriteBatch(b)
+	require.NoError(t, err)
+	_, _, err = w.Sync(t.Context())
+	require.NoError(t, err)
+	return w.GetObjectStats(objectio.WithAppendable())
+}
+
+func TestCompactedCatalogReplacementAfterPruning(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		id         uint64
+		created    int64
+		targetGone bool
+		oldCreate  bool
+		unflushed  bool
+		laterDrop  bool
+	}{
+		{name: "recreate", id: 1040, created: 21},
+		{name: "alter", id: 1030, created: 20},
+		{name: "flushed-alter", id: 1030},
+		{name: "recreate-after-target-gc", id: 1040, created: 21, targetGone: true},
+		{name: "alter-after-target-gc", id: 1030, created: 20, targetGone: true},
+		{name: "alter-retains-only-old-create", id: 1030, oldCreate: true},
+		{name: "recreate-retains-both-creates", id: 1040, created: 21, oldCreate: true},
+		{name: "alter-retains-both-creates", id: 1030, created: 20, oldCreate: true},
+		{name: "unflushed-alter", id: 1030, created: 20, targetGone: true, unflushed: true},
+		{name: "unflushed-recreate", id: 1040, created: 21, targetGone: true, unflushed: true},
+		{name: "later-drop", id: 1030, created: 20, targetGone: true, laterDrop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewMemoryFS("replacement", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			old := writeCatalogObject(t, fs, mp, 1030, "t", 0, objectio.NewSegmentid(), 0)
+			drop := types.BuildTS(26, 0)
+			// Compaction retains objects independently. The delete can outlive
+			// its target, and either CREATE can be missing after collection.
+			objects := []scanCatalogEntry{
+				{stats: writeCatalogDelete(t, fs, mp, old, "t", 20), kind: ckputil.ObjectType_Tombstone, drop: drop},
+			}
+			var replacement objectio.ObjectStats
+			if !tc.unflushed {
+				replacement = writeCatalogObject(t, fs, mp, tc.id, "t", 0, objectio.NewSegmentid(), 0)
+				objects = append(objects, scanCatalogEntry{stats: replacement, kind: ckputil.ObjectType_Data})
+			}
+			if !tc.targetGone {
+				objects = append(objects,
+					scanCatalogEntry{stats: old, kind: ckputil.ObjectType_Data},
+					scanCatalogEntry{stats: writeCatalogMask(t, fs, mp, old), kind: ckputil.ObjectType_Tombstone})
+			}
+			if tc.oldCreate {
+				objects = append(objects, scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1030, "t", 5, nil, 0), kind: ckputil.ObjectType_Data, drop: types.BuildTS(10, 0)})
+			}
+			if tc.created != 0 {
+				create := writeCatalogObject(t, fs, mp, tc.id, "t", tc.created, nil, 0)
+				if tc.unflushed {
+					drop = types.TS{}
+				}
+				objects = append(objects, scanCatalogEntry{stats: create, kind: ckputil.ObjectType_Data, drop: drop})
+			}
+			first := writeCatalogEntries(t, fs, mp, 0, 30, objects...)
+			suffix := []scanCatalogEntry{{stats: writeCatalogObject(t, fs, mp, 1050, "other", 39, nil, 0), kind: ckputil.ObjectType_Data}}
+			var wantDrop types.TS
+			if tc.laterDrop {
+				wantDrop = types.BuildTS(39, 0)
+				suffix = append(suffix, scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, replacement, "t", 39), kind: ckputil.ObjectType_Tombstone})
+			}
+			last := writeCatalogEntries(t, fs, mp, 30, 40, suffix...)
+			checkCatalogReplacement(t, fs, mp, first, last, tc.id, wantDrop)
+		})
+	}
+}
+
+func TestCompactedCatalogRepeatedAlter(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		keepMiddle bool
+		laterDrop  bool
+	}{
+		{name: "all-creates", keepMiddle: true},
+		{name: "middle-create-pruned"},
+		{name: "drop-after-gap", laterDrop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewMemoryFS("alter", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			const tid = 1030
+			create := func(ts int64) objectio.ObjectStats {
+				return writeCatalogObject(t, fs, mp, tid, "t", ts, nil, 0)
+			}
+			flushed := func() objectio.ObjectStats {
+				return writeCatalogObject(t, fs, mp, tid, "t", 0, objectio.NewSegmentid(), 0)
+			}
+			// ALTER at 15 and 25 reuses the ID and name. Either tombstone
+			// can survive the appendable object carrying the middle CREATE.
+			old, middle, current := flushed(), flushed(), create(25)
+			objects := []scanCatalogEntry{
+				{stats: create(5), kind: ckputil.ObjectType_Data, drop: types.BuildTS(10, 0)},
+				{stats: old, kind: ckputil.ObjectType_Data},
+				{stats: writeCatalogDelete(t, fs, mp, old, "t", 15), kind: ckputil.ObjectType_Tombstone},
+			}
+			if tc.keepMiddle {
+				objects = append(objects, scanCatalogEntry{stats: create(15), kind: ckputil.ObjectType_Data, drop: types.BuildTS(17, 0)})
+			}
+			objects = append(objects,
+				scanCatalogEntry{stats: middle, kind: ckputil.ObjectType_Data},
+				scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, middle, "t", 25), kind: ckputil.ObjectType_Tombstone},
+				scanCatalogEntry{stats: current, kind: ckputil.ObjectType_Data})
+			first := writeCatalogEntries(t, fs, mp, 0, 30, objects...)
+			var wantDrop types.TS
+			suffix := scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1050, "other", 39, nil, 0), kind: ckputil.ObjectType_Data}
+			if tc.laterDrop {
+				wantDrop = types.BuildTS(39, 0)
+				suffix = scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, current, "t", 39), kind: ckputil.ObjectType_Tombstone}
+			}
+			last := writeCatalogEntries(t, fs, mp, 30, 40, suffix)
+			checkCatalogReplacement(t, fs, mp, first, last, tid, wantDrop)
+		})
+	}
+}
+
+func TestCompactedCatalogNameReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		keepDelete bool
+		dropAt     int64
+	}{
+		{"complete", true, 39},
+		{"missing-delete", false, 0},
+		{"drop-in-prefix", false, 29},
+		{"drop-in-suffix", false, 39},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := fileservice.NewMemoryFS("reuse", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(t.Context())
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+			old := writeCatalogObject(t, fs, mp, 1030, "b", 0, objectio.NewSegmentid(), 0)
+			current := writeCatalogObject(t, fs, mp, 1040, "b", 25, nil, 0)
+			// Keep the physical mask in both cases. Only the appendable
+			// delete carries the exact timestamp of the old DROP.
+			objects := []scanCatalogEntry{
+				{stats: writeCatalogObject(t, fs, mp, 1030, "b", 15, nil, 0), kind: ckputil.ObjectType_Data, drop: ts(17)},
+				{stats: old, kind: ckputil.ObjectType_Data},
+				{stats: writeCatalogMask(t, fs, mp, old), kind: ckputil.ObjectType_Tombstone},
+				{stats: current, kind: ckputil.ObjectType_Data},
+			}
+			oldEnd := ts(25)
+			if tc.keepDelete {
+				oldEnd = ts(23)
+				objects = append(objects, scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, old, "b", 23), kind: ckputil.ObjectType_Tombstone, drop: ts(28)})
+			}
+			var want types.TS
+			suffix := scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1050, "other", 39, nil, 0), kind: ckputil.ObjectType_Data}
+			if tc.dropAt != 0 {
+				want = ts(tc.dropAt)
+				drop := scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, current, "b", tc.dropAt), kind: ckputil.ObjectType_Tombstone}
+				if tc.dropAt <= 30 {
+					objects = append(objects, drop)
+				} else {
+					suffix = drop
+				}
+			}
+			first := writeCatalogEntries(t, fs, mp, 0, 30, objects...)
+			last := writeCatalogEntries(t, fs, mp, 30, 40, suffix)
+			meta := logtail.NewSnapshotMeta()
+			ctx := t.Context()
+			for _, entry := range []*checkpoint.CheckpointEntry{first, last} {
+				reader, err := logtail.GetCheckpointReader(ctx, "", fs, entry.GetLocation(), entry.GetVersion())
+				require.NoError(t, err)
+				apply := meta.Update
+				if entry == first {
+					apply = meta.UpdateCompacted
+				}
+				require.NoError(t, apply(ctx, fs, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+			}
+			_, err = meta.SaveTableInfo("reuse.acct", fs)
+			require.NoError(t, err)
+			meta = logtail.NewSnapshotMeta()
+			require.NoError(t, meta.ReadTableInfo(ctx, "reuse.acct", fs))
+			got, ok := meta.GetTableDropAt(1030)
+			require.True(t, ok)
+			require.Equal(t, oldEnd, got)
+			got, ok = meta.GetTableDropAt(1040)
+			require.True(t, ok)
+			require.Equal(t, want, got)
+			pitrs := logtail.NewPitrInfo()
+			bound := pitrs.GetSnapshotsByLevel(logtail.PitrLevelCluster, 0)
+			bound[0] = ts(20)
+			require.NoError(t, meta.MergeTableInfo(logtail.NewSnapshotInfo(), pitrs))
+			require.Contains(t, meta.GetAllTableIDs(), uint64(1030))
+			bound[0] = ts(26)
+			require.NoError(t, meta.MergeTableInfo(logtail.NewSnapshotInfo(), pitrs))
+			require.NotContains(t, meta.GetAllTableIDs(), uint64(1030))
+			require.Contains(t, meta.GetAllTableIDs(), uint64(1040))
+		})
+	}
+}
+
+func TestCompactedCatalogRenameIntoVacatedName(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		keepDelete, dropCurrent bool
+	}{
+		{"retained-drop", true, false},
+		{"masked-only", false, false},
+		{"later-drop", true, true},
+		{"masked-and-later-drop", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := fileservice.NewMemoryFS("vacated", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(t.Context())
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+			// A predates B, but acquires B's name after B is dropped.
+			// Only the visible flushed row survives from the new binding.
+			const current, previous = 1030, 1040
+			a := writeCatalogObject(t, fs, mp, current, "a", 0, objectio.NewSegmentid(), 0)
+			b := writeCatalogObject(t, fs, mp, previous, "b", 0, objectio.NewSegmentid(), 0)
+			renamed := writeCatalogObject(t, fs, mp, current, "b", 0, objectio.NewSegmentid(), 0)
+			var deleted objectio.ObjectStats
+			if tc.keepDelete {
+				deleted = writeCatalogDelete(t, fs, mp, b, "b", 20)
+			} else {
+				deleted = writeCatalogMask(t, fs, mp, b)
+			}
+			objects := []scanCatalogEntry{
+				{stats: writeCatalogObject(t, fs, mp, current, "a", 5, nil, 0), kind: ckputil.ObjectType_Data, drop: ts(10)},
+				{stats: a, kind: ckputil.ObjectType_Data},
+				{stats: writeCatalogObject(t, fs, mp, previous, "b", 15, nil, 0), kind: ckputil.ObjectType_Data, drop: ts(17)},
+				{stats: b, kind: ckputil.ObjectType_Data},
+				{stats: writeCatalogDelete(t, fs, mp, a, "a", 25), kind: ckputil.ObjectType_Tombstone},
+				{stats: renamed, kind: ckputil.ObjectType_Data},
+				{stats: deleted, kind: ckputil.ObjectType_Tombstone},
+			}
+			first := writeCatalogEntries(t, fs, mp, 0, 30, objects...)
+			var want types.TS
+			var suffix scanCatalogEntry
+			if tc.dropCurrent {
+				want = ts(39)
+				suffix = scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, renamed, "b", 39), kind: ckputil.ObjectType_Tombstone}
+			} else {
+				suffix = scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1050, "other", 39, nil, 0), kind: ckputil.ObjectType_Data}
+			}
+			last := writeCatalogEntries(t, fs, mp, 30, 40, suffix)
+			meta := checkCatalogReplacement(t, fs, mp, first, last, current, want)
+			require.Equal(t, "(0,db,b)", meta.GetTablePK(current))
+			require.NotContains(t, meta.GetAllTableIDs(), uint64(previous))
+		})
+	}
+}
+
+func TestCompactedCatalogRename(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		keepCreate, reuse, drop bool
+		pruneDelete             bool
+	}{
+		{name: "complete", keepCreate: true, reuse: true},
+		{name: "flushed-only"},
+		{name: "reuse-old-name", reuse: true},
+		{name: "drop-renamed", drop: true},
+		{name: "reuse-and-drop", reuse: true, drop: true},
+		{name: "flushed-rename-without-delete", reuse: true, pruneDelete: true},
+		{name: "appendable-rename-without-delete", keepCreate: true, reuse: true, pruneDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := fileservice.NewMemoryFS("rename", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(t.Context())
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			const tid = 1030
+			old := writeCatalogObject(t, fs, mp, tid, "a", 0, objectio.NewSegmentid(), 0)
+			renamed := writeCatalogObject(t, fs, mp, tid, "b", 0, objectio.NewSegmentid(), 0)
+			// RENAME preserves the table ID. The flushed row can be the only
+			// surviving record of the new name when the old name is reused.
+			objects := []scanCatalogEntry{
+				{stats: writeCatalogObject(t, fs, mp, tid, "a", 5, nil, 0), kind: ckputil.ObjectType_Data, drop: types.BuildTS(10, 0)},
+				{stats: old, kind: ckputil.ObjectType_Data},
+				{stats: renamed, kind: ckputil.ObjectType_Data},
+			}
+			var tombstone objectio.ObjectStats
+			if tc.pruneDelete {
+				tombstone = writeCatalogMask(t, fs, mp, old)
+			} else {
+				tombstone = writeCatalogDelete(t, fs, mp, old, "a", 15)
+			}
+			objects = append(objects, scanCatalogEntry{stats: tombstone, kind: ckputil.ObjectType_Tombstone})
+			if tc.keepCreate {
+				objects = append(objects, scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, tid, "b", 15, nil, 0), kind: ckputil.ObjectType_Data, drop: types.BuildTS(17, 0)})
+			}
+			var reused objectio.ObjectStats
+			if tc.reuse {
+				reused = writeCatalogObject(t, fs, mp, 1040, "a", 25, nil, 0)
+				objects = append(objects, scanCatalogEntry{stats: reused, kind: ckputil.ObjectType_Data})
+			}
+			first := writeCatalogEntries(t, fs, mp, 0, 30, objects...)
+			var wantDrop types.TS
+			suffix := scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1050, "other", 39, nil, 0), kind: ckputil.ObjectType_Data}
+			if tc.drop {
+				wantDrop = types.BuildTS(39, 0)
+				suffix = scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, renamed, "b", 39), kind: ckputil.ObjectType_Tombstone}
+			}
+			var wantReusedDrop types.TS
+			if tc.pruneDelete {
+				wantReusedDrop = types.BuildTS(39, 0)
+				suffix = scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, reused, "a", 39), kind: ckputil.ObjectType_Tombstone}
+			}
+			last := writeCatalogEntries(t, fs, mp, 30, 40, suffix)
+			meta := checkCatalogReplacement(t, fs, mp, first, last, tid, wantDrop)
+			require.Equal(t, "(0,db,b)", meta.GetTablePK(tid))
+			if tc.reuse {
+				require.Equal(t, "(0,db,a)", meta.GetTablePK(1040))
+				drop, ok := meta.GetTableDropAt(1040)
+				require.True(t, ok)
+				require.Equal(t, wantReusedDrop, drop)
+			}
+		})
+	}
+}
+
+func checkCatalogReplacement(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, first, last *checkpoint.CheckpointEntry, tid uint64, wantDrop types.TS) *logtail.SnapshotMeta {
+	t.Helper()
+	ctx := t.Context()
+	runner := &compactedScanRunner{scanCheckpointRunner: &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{last}},
+		compacted: checkpoint.NewCheckpointEntry("", first.GetStart(), first.GetEnd(), checkpoint.ET_Compacted),
+		global:    checkpoint.NewCheckpointEntry("", types.TS{}, types.BuildTS(40, 1), checkpoint.ET_Global)}
+	runner.compacted.SetLocation(first.GetLocation(), first.GetLocation())
+	runner.global.SetLocation(last.GetLocation(), last.GetLocation())
+	row := droppedPITRObject(t, mp, tid, 31, 38)
+	defer row.Clean(mp)
+	writer := ioutil.ConstructWriter(ObjectTableVersion, ObjectTableSeqnums, ObjectTablePrimaryKeyIdx, true, false, fs)
+	_, err := writer.WriteBatch(row)
+	require.NoError(t, err)
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	window := NewGCWindow(mp, fs)
+	window.tsRange.end = last.GetEnd()
+	_, err = window.writeMetaForRemainings(ctx, []objectio.ObjectStats{writer.GetObjectStats(objectio.WithCNCreated())})
+	require.NoError(t, err)
+	window.Close()
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	c := replayScanCleaner(t, fs, mp, runner, 3)
+	defer c.Stop()
+	require.False(t, scanBatch(t, c, buffer, nil))
+	c = replayScanCleaner(t, fs, mp, runner, 3)
+	defer c.Stop()
+	require.True(t, c.catalogCaughtUpLocked())
+	checkPITRReclaimBoundary(t, c, runner, row, mp)
+	meta := c.mutation.snapshotMeta
+	deleted, ok := meta.GetTableDropAt(tid)
+	require.True(t, ok)
+	pitrs := logtail.NewPitrInfo()
+	pitrs.GetSnapshotsByLevel(logtail.PitrLevelCluster, 0)[0] = types.BuildTS(35, 0)
+	require.NoError(t, meta.MergeTableInfo(logtail.NewSnapshotInfo(), pitrs))
+	checkPITRReclaimBoundary(t, c, runner, row, mp)
+	require.Equal(t, wantDrop, deleted)
+	return meta
 }

@@ -598,9 +598,10 @@ func IsMoTable(tid uint64) bool {
 }
 
 type tombstone struct {
-	rowid types.Rowid
-	pk    types.Tuple
-	ts    types.TS
+	targetID uint64
+	rowid    types.Rowid
+	pk       string
+	ts       types.TS
 }
 
 func (sm *SnapshotMeta) updateTableInfo(
@@ -615,7 +616,9 @@ func (sm *SnapshotMeta) updateTableInfo(
 	// original appendable object has been reclaimed. Incrementals only need
 	// the MVCC events, never the replacement rows.
 	var baseline specialTableInfo
+	var versions catalogVersions
 	if compacted {
+		versions = make(catalogVersions)
 		baseline.init()
 	}
 	err := data.ForEachRow(ctx, func(
@@ -684,7 +687,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 			if createAt.LT(&startts) {
 				continue
 			}
-			if err := sm.applyCatalogRow(cols[:], i, createAt); err != nil {
+			if err := sm.applyCatalogRow(cols[:], i, createAt, versions); err != nil {
 				return err
 			}
 		}
@@ -728,7 +731,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 			if err != nil {
 				return err
 			}
-			deleteRows = append(deleteRows, tombstone{rowid: rowIDs[i], pk: pk, ts: commitTs})
+			deleteRows = append(deleteRows, tombstone{rowid: rowIDs[i], pk: pk.ErrString(nil), ts: commitTs})
 		}
 		if !hasPending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
 			delete(tTombstones, id)
@@ -738,48 +741,75 @@ func (sm *SnapshotMeta) updateTableInfo(
 		return a.ts.Compare(&b.ts)
 	})
 
-	for _, delRow := range deleteRows {
-		pk := delRow.pk.ErrString(nil)
-		if sm.tablePKIndex[pk] == nil {
+	var visible map[string]*tableInfo
+	if compacted {
+		visible = make(map[string]*tableInfo)
+		if err := sm.restoreFlushedTables(ctx, fs, data.mp, endts, &baseline, deleteRows, visible); err != nil {
+			return err
+		}
+		for pk, queue := range sm.tablePKIndex {
+			if len(queue) > 1 {
+				versions.boundReusedName(queue, visible[pk], endts)
+			}
+		}
+	}
+	for _, row := range deleteRows {
+		queue := sm.tablePKIndex[row.pk]
+		if len(queue) == 0 {
+			if queue != nil {
+				logutil.Warn("GC-PANIC-UPDATE-TABLE-P5",
+					zap.String("pk", row.pk),
+					zap.String("rowid", row.rowid.String()),
+					zap.String("commit", row.ts.ToString()),
+					zap.String("start", startts.ToString()),
+					zap.String("end", endts.ToString()))
+			}
 			continue
 		}
-		if len(sm.tablePKIndex[pk]) == 0 {
-			logutil.Warn("GC-PANIC-UPDATE-TABLE-P5",
-				zap.String("pk", delRow.pk.ErrString(nil)),
-				zap.String("rowid", delRow.rowid.String()),
-				zap.String("commit", delRow.ts.ToString()),
-				zap.String("start", startts.ToString()),
-				zap.String("end", endts.ToString()))
-			continue
+		// A missing delete must not consume the next generation's DROP.
+		for compacted && len(queue) > 1 && queue[0].deleteAt.LT(&row.ts) {
+			queue = queue[1:]
 		}
-		table := sm.tablePKIndex[pk][0]
-		if !table.deleteAt.IsEmpty() && table.deleteAt.GT(&delRow.ts) {
-			logutil.Warn("GC-PANIC-UPDATE-TABLE-P6",
-				zap.Uint64("tid", table.tid),
-				zap.String("old-delete-at", table.deleteAt.ToString()),
-				zap.String("new-delete-at", delRow.ts.ToString()))
-		}
-		table.deleteAt = delRow.ts
-		sm.tablePKIndex[pk] = sm.tablePKIndex[pk][1:]
-		if len(sm.tablePKIndex[pk]) != 0 {
-			continue
-		}
-
-		if sm.tableIDIndex[table.tid] == nil {
-			//In the upgraded cluster, because the inc checkpoint is consumed halfway,
-			// there may be no record of the create table entry, only the delete entry
-			continue
-		}
-		if len(sm.tablePKIndex[pk]) == 0 {
-			if sm.tableIDIndex[table.tid] != nil && table.pk != sm.tableIDIndex[table.tid].pk {
+		table := queue[0]
+		if compacted {
+			// A tombstone can outlive its target. It cannot remove a later
+			// CREATE or the replacement committed by the same ALTER.
+			created := versions.createdAt(table)
+			if created.IsEmpty() || !created.LT(&row.ts) {
+				continue
+			}
+			if row.targetID != 0 && row.targetID != table.tid {
+				continue
+			}
+			// A visible flushed row survives even if only the previous
+			// CREATE remains in the appendable history.
+			if visible[row.pk] == table {
 				continue
 			}
 		}
-		sm.tableIDIndex[table.tid] = table
-		sm.tables[table.accountID][table.tid] = table
+		if !compacted && !table.deleteAt.IsEmpty() && table.deleteAt.GT(&row.ts) {
+			logutil.Warn("GC-PANIC-UPDATE-TABLE-P6",
+				zap.Uint64("tid", table.tid),
+				zap.String("old-delete-at", table.deleteAt.ToString()),
+				zap.String("new-delete-at", row.ts.ToString()))
+		}
+		table.deleteAt = row.ts
+		sm.tablePKIndex[row.pk] = queue[1:]
+		// Incremental replay can begin with only the DROP of an earlier name.
+		if !compacted && len(queue) == 1 {
+			if current := sm.tableIDIndex[table.tid]; current != nil && current.pk == table.pk {
+				sm.tableIDIndex[table.tid] = table
+				sm.tables[table.accountID][table.tid] = table
+			}
+		}
 	}
 
 	for pkIndex, tInfos := range sm.tablePKIndex {
+		if compacted && len(tInfos) > 1 {
+			// Only the last binding can be live. The ID index retains history.
+			sm.tablePKIndex[pkIndex] = tInfos[len(tInfos)-1:]
+			continue
+		}
 		if len(tInfos) > 1 {
 			logutil.Warn(
 				"GC-PANIC-UPDATE-TABLE-P7",
@@ -791,9 +821,6 @@ func (sm *SnapshotMeta) updateTableInfo(
 			continue
 		}
 		tInfos[0].deleteAt = types.TS{}
-	}
-	if compacted {
-		return sm.restoreFlushedTables(ctx, fs, data.mp, endts, &baseline)
 	}
 	return nil
 }
@@ -816,10 +843,22 @@ func recordCatalogObject(objects objectIndex, stats objectio.ObjectStats, create
 
 // An immutable mo_tables block can be the last record of a dropped table.
 // Read it once, keeping masked and retired rows out of the live name index.
-// Appendable DDL and visible replacements take precedence regardless of order.
+// A visible row supplies the current name even if its CREATE was collected.
 func (sm *SnapshotMeta) restoreFlushedTables(
 	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, end types.TS, baseline *specialTableInfo,
+	deletes []tombstone, visible map[string]*tableInfo,
 ) error {
+	targets := make(map[types.Blockid][]*tombstone)
+	for i := range deletes {
+		row := &deletes[i]
+		// Track pending deletes even when only one CREATE survived.
+		visible[row.pk] = nil
+		if baseline.objects[*row.rowid.BorrowObjectID()] != nil {
+			bid := row.rowid.CloneBlockID()
+			targets[bid] = append(targets[bid], row)
+		}
+	}
+
 	var tombstones []objectio.ObjectStats
 	for _, obj := range baseline.tombstones {
 		if obj.deleteAt.IsEmpty() {
@@ -830,7 +869,8 @@ func (sm *SnapshotMeta) restoreFlushedTables(
 	history := make(map[uint64]*tableInfo)
 	for _, obj := range baseline.objects {
 		for block := uint32(0); block < obj.stats.BlkCnt(); block++ {
-			if err := sm.restoreCatalogBlock(ctx, fs, mp, obj, uint16(block), ds, history); err != nil {
+			bid := obj.stats.ConstructBlockId(uint16(block))
+			if err := sm.restoreCatalogBlock(ctx, fs, mp, obj, uint16(block), ds, history, targets[bid], visible); err != nil {
 				return err
 			}
 		}
@@ -845,7 +885,7 @@ func (sm *SnapshotMeta) restoreFlushedTables(
 
 func (sm *SnapshotMeta) restoreCatalogBlock(
 	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, obj *objectInfo, block uint16,
-	ds *BackupDeltaLocDataSource, history map[uint64]*tableInfo,
+	ds *BackupDeltaLocDataSource, history map[uint64]*tableInfo, deletes []*tombstone, visible map[string]*tableInfo,
 ) error {
 	loc := obj.stats.ObjectLocation()
 	loc.SetID(block)
@@ -863,10 +903,15 @@ func (sm *SnapshotMeta) restoreCatalogBlock(
 		}
 		defer masked.Release()
 	}
-	for i, tid := range vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0]) {
-		if sm.tableIDIndex[tid] != nil {
-			continue
+	ids := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])
+	for _, row := range deletes {
+		offset := row.rowid.GetRowOffset()
+		if int(offset) >= len(ids) {
+			return moerr.NewInternalErrorf(ctx, "invalid mo_tables tombstone offset %d", offset)
 		}
+		row.targetID = ids[offset]
+	}
+	for i, tid := range ids {
 		// Physical retirement and the checkpoint horizon are upper bounds
 		// on visibility. Neither tells us when the original DDL committed.
 		until := obj.deleteAt
@@ -874,9 +919,16 @@ func (sm *SnapshotMeta) restoreCatalogBlock(
 			until = ds.ts
 		}
 		if until.IsEmpty() {
-			if err := sm.applyCatalogRow(b.Vecs, i, types.TS{}); err != nil {
+			if err := sm.applyCatalogRow(b.Vecs, i, types.TS{}, nil); err != nil {
 				return err
 			}
+			table := sm.tableIDIndex[tid]
+			if _, pending := visible[table.pk]; pending || len(sm.tablePKIndex[table.pk]) > 1 {
+				visible[table.pk] = table
+			}
+			continue
+		}
+		if sm.tableIDIndex[tid] != nil {
 			continue
 		}
 		if prev := history[tid]; prev != nil && !until.GT(&prev.deleteAt) {
@@ -918,7 +970,71 @@ func (sm *SnapshotMeta) indexTable(table *tableInfo) {
 	sm.tableIDIndex[table.tid] = table
 }
 
-func (sm *SnapshotMeta) applyCatalogRow(cols []*vector.Vector, i int, createAt types.TS) error {
+func (sm *SnapshotMeta) unbindTable(table *tableInfo) {
+	queue := slices.DeleteFunc(sm.tablePKIndex[table.pk], func(old *tableInfo) bool {
+		return old.tid == table.tid
+	})
+	if len(queue) == 0 {
+		delete(sm.tablePKIndex, table.pk)
+	} else {
+		sm.tablePKIndex[table.pk] = queue
+	}
+}
+
+// A compacted checkpoint can retain different subsets of CREATEs and
+// deletes. For a repeated table ID, only the latest catalog row can still
+// be dropped. Keep its timestamp separate from the logical table lifetime
+// used by snapshots. Single-version tables need no extra entry.
+type catalogVersions map[*tableInfo]types.TS
+
+func (v catalogVersions) createdAt(table *tableInfo) types.TS {
+	if ts, ok := v[table]; ok {
+		return ts
+	}
+	return table.createAt
+}
+
+// Compaction may retain a CREATE after losing its DROP. Name reuse
+// bounds the previous binding's lifetime without discarding snapshot history.
+// A visible flushed row owns the name at the checkpoint boundary. Its
+// table may predate the previous owner, so sort only historical bindings.
+func (v catalogVersions) boundReusedName(queue []*tableInfo, live *tableInfo, end types.TS) {
+	history := queue
+	if i := slices.Index(queue, live); i >= 0 {
+		copy(queue[i:], queue[i+1:])
+		queue[len(queue)-1] = live
+		history = queue[:len(queue)-1]
+	}
+	boundary := func(table *tableInfo) types.TS {
+		ts := v.createdAt(table)
+		if table == live || ts.IsEmpty() {
+			return end
+		}
+		return ts
+	}
+	slices.SortStableFunc(history, func(a, b *tableInfo) int {
+		x, y := boundary(a), boundary(b)
+		return x.Compare(&y)
+	})
+	for i := 1; i < len(queue); i++ {
+		queue[i-1].deleteAt = boundary(queue[i])
+	}
+}
+
+// Repeated CREATEs for one ID and name describe one binding. Enqueuing
+// the same pointer for each would require every intermediate delete to survive.
+func (v catalogVersions) recordAlter(table *tableInfo, ts types.TS) {
+	latest := v.createdAt(table)
+	if ts.GT(&latest) {
+		latest = ts
+	}
+	v[table] = latest
+	if ts.LT(&table.createAt) {
+		table.createAt = ts
+	}
+}
+
+func (sm *SnapshotMeta) applyCatalogRow(cols []*vector.Vector, i int, createAt types.TS, versions catalogVersions) error {
 	table, err := decodeCatalogRow(cols, i)
 	if err != nil {
 		return err
@@ -958,6 +1074,26 @@ func (sm *SnapshotMeta) applyCatalogRow(cols []*vector.Vector, i int, createAt t
 	}
 	tInfo := sm.tables[account][tid]
 	if tInfo != nil {
+		// A visible immutable row has no DDL timestamp. It supplies the
+		// current binding, while the original CREATE bounds snapshot history.
+		flushed := createAt.IsEmpty()
+		if tInfo.pk == pk && flushed {
+			return nil
+		}
+		if tInfo.pk == pk && versions != nil {
+			versions.recordAlter(tInfo, createAt)
+			return nil
+		}
+		if flushed || versions != nil {
+			// Compaction may omit either half of a rename. Retire the old
+			// binding even without its delete, preserving any new owner.
+			sm.unbindTable(tInfo)
+			if flushed {
+				createAt = tInfo.createAt
+			} else {
+				versions[table] = createAt
+			}
+		}
 		if tInfo.createAt.GT(&createAt) {
 			logutil.Warn("GC-PANIC-UPDATE-TABLE-P3",
 				zap.Uint64("tid", tid),
