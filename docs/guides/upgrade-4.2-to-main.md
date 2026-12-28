@@ -62,6 +62,26 @@ any commits with an unknown outcome have resolved; a network error can leave a
 remote commit pending after its local operation exits. Do not treat an empty
 metadata or job table as proof that remote writes have finished.
 
+## CN snapshot readers from 4.2-dev
+
+Stop new work and drain all CN snapshot readers before stopping the source
+deployment. Keep the source HAKeeper available until every CN has completed
+its shutdown and reported its drain. On the source version, a system
+administrator can inspect the registry with
+`SELECT mo_ctl('cn', 'gc_readers', 'list');`. If a CN exited without confirming
+its drain, verify that the exact process cannot resume and isolate its access
+to shared storage before clearing its registration.
+Follow the [4.2-dev fencing procedure](https://github.com/matrixorigin/matrixone/blob/dc95d6fd2c38b16b8d538491f5034c3239ff1b21/docs/design/20261227-gc-reader-protection.md)
+while the source deployment is still running. Verify that each CN shuts down
+without a reader-drain error, then stop TN, LogService and any proxies and take
+a complete backup before starting the target binaries.
+
+If TN reports undrained 4.2-dev CN readers after the upgrade, object garbage
+collection stays blocked. Stop all target services, restore the complete
+pre-upgrade backup and restart the source version. Reconcile the outstanding
+readers there, complete a clean shutdown and take a new backup before retrying.
+Restoring the backup discards all changes made after it was taken.
+
 ## Legacy metric CSV preflight
 
 After stopping the 4.2 metric importer and draining the old producers, record
