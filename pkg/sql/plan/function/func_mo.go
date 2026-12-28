@@ -941,7 +941,7 @@ func getValueInStr(value any, scale int32) string {
 	case float32:
 		return strconv.FormatFloat(float64(v), 'f', -1, 32)
 	case float64:
-		return strconv.FormatFloat(v, 'f', -1, 32)
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	case string:
 		return v
 	case []byte:
@@ -959,9 +959,9 @@ func getValueInStr(value any, scale int32) string {
 	case types.Date:
 		return v.String()
 	case types.Time:
-		return v.String()
+		return v.String2(scale)
 	case types.Datetime:
-		return v.String()
+		return v.String2(scale)
 	case types.Timestamp:
 		return v.String()
 	case bytejson.ByteJson:

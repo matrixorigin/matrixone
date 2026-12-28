@@ -52,6 +52,9 @@ message TableLogtail {
     timestamp.Timestamp ts      = 2;
     api.TableID table           = 3;
     repeated api.Entry commands = 4 [(gogoproto.nullable) = false];
+    // A dedicated TN compaction only rewrote physical objects. Absence
+    // means the receiver must assume that logical rows may have changed.
+    bool physical_only = 5;
 }
 
 // Status describes error details.
