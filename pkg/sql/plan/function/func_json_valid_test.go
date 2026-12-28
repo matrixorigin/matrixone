@@ -1630,6 +1630,59 @@ func TestJsonSetCheckFn(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestJsonPreparedValuePositions(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	text := types.T_text.ToType()
+	column := func(s string) FunctionTestInput {
+		return NewFunctionTestInput(text, []string{s, s, s}, nil)
+	}
+	amount := NewFunctionTestInput(text, []string{"9007199254740993.25", "", "bad"}, []bool{false, true, false})
+	path := NewFunctionTestConstInput(text, []string{"$.n"}, nil)
+	modify := newOpBuiltInJsonSet()
+	for _, tc := range []struct {
+		name string
+		fn   fEvalFn
+		args []FunctionTestInput
+	}{
+		{"json_array", newOpBuiltInJsonArray().jsonArray, []FunctionTestInput{amount}},
+		{"json_object", newOpBuiltInJsonObject().jsonObject, []FunctionTestInput{column("n"), amount}},
+		{"json_set", modify.buildJsonSet, []FunctionTestInput{column("{}"), path, amount}},
+		{"json_insert", modify.buildJsonInsert, []FunctionTestInput{column("{}"), path, amount}},
+		{"json_replace", modify.buildJsonReplace, []FunctionTestInput{column(`{"n":0}`), path, amount}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := NewFunctionTestCase(proc, tc.args, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), tc.fn)
+			defer fc.Free()
+			param := fc.parameters[len(fc.parameters)-1]
+			eval := func(sel *FunctionSelectList) error {
+				require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+				return fc.fn(fc.parameters, fc.result, proc, fc.fnLength, sel)
+			}
+			value := func(row int) bytejson.ByteJson {
+				doc := types.DecodeJson(fc.GetResultVectorDirectly().GetBytesAt(row))
+				if tc.name == "json_array" {
+					return doc.GetArrayElem(0)
+				}
+				return doc.GetObjectVal(0)
+			}
+
+			param.SetPrepareParamKind(vector.PrepareParamDecimal)
+			require.NoError(t, eval(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, false}}))
+			require.Equal(t, bytejson.TpCodeDecimal, value(0).Type)
+			require.Equal(t, "9007199254740993.25", value(0).String())
+			require.True(t, value(1).IsNull())
+			require.True(t, fc.GetResultVectorDirectly().IsNull(2))
+			require.ErrorContains(t, eval(nil), "invalid decimal parameter for "+tc.name)
+
+			// The same bytes with no numeric source kind are ordinary strings.
+			param.SetPrepareParamKind(vector.PrepareParamNone)
+			require.NoError(t, eval(nil))
+			require.Equal(t, bytejson.TpCodeString, value(0).Type)
+			require.Equal(t, `"bad"`, value(2).String())
+		})
+	}
+}
+
 func TestJsonArrayAppend(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
