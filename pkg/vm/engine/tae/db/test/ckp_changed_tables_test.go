@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -39,9 +40,7 @@ func TestCheckpointOfChangedTables(t *testing.T) {
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
 	defer tae.Close()
 
-	rows := func(start, end types.TS, tables *model.Tree) (found []string) {
-		data, err := logtail.IncrementalCheckpointDataFactory(start, end, 0, tae.Opts.Fs, tables)(tae.Catalog)
-		require.NoError(t, err)
+	read := func(data *logtail.CheckpointData_V2) (location objectio.Location, found []string) {
 		defer data.Close()
 		location, _, err := data.Sync(ctx, tae.Opts.Fs)
 		require.NoError(t, err)
@@ -52,13 +51,22 @@ func TestCheckpointOfChangedTables(t *testing.T) {
 			found = append(found, fmt.Sprint(account, db, table, kind, stats.String(), create.ToString(), drop.ToString()))
 			return nil
 		}))
+		return location, found
+	}
+	incremental := func(start, end types.TS, tables *model.Tree) (objectio.Location, []string) {
+		data, err := logtail.IncrementalCheckpointDataFactory(start, end, 0, tae.Opts.Fs, tables)(tae.Catalog)
+		require.NoError(t, err)
+		return read(data)
+	}
+	rows := func(start, end types.TS, tables *model.Tree) []string {
+		_, found := incremental(start, end, tables)
 		return found
 	}
 	changed := func(start, end types.TS) *model.Tree {
 		return logtail.NewDirtyCollector(tae.LogtailMgr, tae.Opts.Clock, tae.Catalog, nil).ChangedTables(start, end)
 	}
 
-	var schemas []*catalog.Schema
+	schemas := make([]*catalog.Schema, 0, 4)
 	for i := range 4 {
 		schema := catalog.MockSchemaAll(5, 2)
 		schema.Name = fmt.Sprintf("t%d", i)
@@ -84,7 +92,7 @@ func TestCheckpointOfChangedTables(t *testing.T) {
 		func() { use(3); tae.CompactBlocks(false); tae.MergeBlocks(false) },
 	}
 	now := tae.TxnMgr.Now()
-	times := []types.TS{now}
+	times := append(make([]types.TS, 0, 1+len(steps)), now)
 	for _, step := range steps {
 		step()
 		times = append(times, tae.TxnMgr.Now())
@@ -107,6 +115,48 @@ func TestCheckpointOfChangedTables(t *testing.T) {
 	compare()
 	require.Greater(t, compared, 100)
 	require.True(t, tables[1], "some ranges changed one table only: %v", tables)
+
+	// A global checkpoint that merges the checkpoints before it has the same
+	// rows as one that visits every table, for each history that it keeps.
+	chain := make([]logtail.CheckpointLocation, 0, len(times))
+	merged := 0
+	for i, end := range times {
+		var start types.TS
+		if i > 0 {
+			start = times[i-1].Next()
+		}
+		location, _ := incremental(start, end, nil)
+		chain = append(chain, logtail.CheckpointLocation{Version: logtail.CheckpointCurrentVersion, Location: location})
+		for _, keepFrom := range times[:i+1] {
+			end := end.Next()
+			interval := time.Duration(end.Physical() - keepFrom.Physical())
+			data, err := logtail.GlobalCheckpointDataFactory(end, interval, tae.Opts.Fs)(tae.Catalog)
+			require.NoError(t, err)
+			_, want := read(data)
+			data, err = logtail.MergeCheckpoints(ctx, end, interval, chain, tae.Catalog, tae.Opts.Fs)
+			require.NoError(t, err)
+			global, got := read(data)
+			require.Equal(t, want, got)
+			merged += len(want)
+
+			// The next one starts from this global checkpoint.
+			if i+1 < len(times) {
+				next, _ := incremental(end, times[i+1], nil)
+				end := times[i+1].Next()
+				interval := time.Duration(end.Physical() - keepFrom.Physical())
+				data, err = logtail.GlobalCheckpointDataFactory(end, interval, tae.Opts.Fs)(tae.Catalog)
+				require.NoError(t, err)
+				_, want = read(data)
+				data, err = logtail.MergeCheckpoints(ctx, end, interval, []logtail.CheckpointLocation{
+					{Version: logtail.CheckpointCurrentVersion, Location: global}, {Version: logtail.CheckpointCurrentVersion, Location: next},
+				}, tae.Catalog, tae.Opts.Fs)
+				require.NoError(t, err)
+				_, got = read(data)
+				require.Equal(t, want, got)
+			}
+		}
+	}
+	require.Greater(t, merged, 100)
 
 	// The logtail before a truncation is gone, so the caller visits every table.
 	tae.LogtailMgr.GCByTS(ctx, times[3])

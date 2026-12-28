@@ -23,7 +23,9 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.6 | A login subscribes the tables that it reads in parallel | #36613 | in review |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | in review |
-| 4.2 | Checkpoint, GC, merge and storage usage stop walking all tables | | planned |
+| 4.2 | Work that walks all tables stops doing so | | |
+| 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #PR421 | in review |
+| 4.2.2 | GC, merge scheduler and storage usage | | planned |
 | 4.3 | Load a table when it is opened; compare with the resident one in tests | | planned |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
 | 4.5 | Restart without loading tables | | planned |
@@ -192,7 +194,7 @@ A dropped table stays open until a global checkpoint no longer contains it. The 
 | Replay: `PreReplayWal`, `postReplayWal`, `ReplayTableRows` | walk every object | done per table when it is opened (4.5) |
 | Inspection and debug commands | walk everything | keep walking, over open tables; a full walk reads the checkpoints |
 
-**Streaming the global checkpoint.** All inputs are sorted by the same key, so a k-way merge needs one block per input in memory. An object can occur several times, once for its creation and once for its deletion. The merge keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold, and all objects of tables and databases dropped before it. The second condition uses the set of dropped tables. The output format is the same, and a test compares both ways of producing it on random histories.
+**Streaming the global checkpoint.** Each *file* of a checkpoint is sorted by the same key; a checkpoint with several files is not sorted as a whole. A k-way merge over all files needs one block of each in memory. An object can occur several times, once for its creation and once for its deletion. The merge writes each object with its newest statistics, and keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold, and all objects of tables and databases dropped before it. The second condition uses the set of dropped tables. If the checkpoints have a gap or an old format, the TN visits every table as before. The output format is the same, and a test compares both ways of producing it on random histories.
 
 **5. Unloading.** Open tables are in a clock list, with an estimated weight that depends on the number of objects. When the weight exceeds the budget, a background goroutine unloads clean tables without pins. Unloading takes the table's lock, checks both conditions again, and removes the entry. Each entry has a generation, so a late pin on a removed entry fails and opens the table again. If too few tables are clean, the TN requests a checkpoint.
 
