@@ -1433,7 +1433,7 @@ func TestAbortScanDoesNotCancelCommittedSQL(t *testing.T) {
 
 				// The scan observes a live transaction, but delivers the fence
 				// after commit and before the frontend releases its own token.
-				cutoff := op.(*txnOperator).reset.createAt.Add(time.Nanosecond)
+				cutoff := op.(*txnOperator).reset.admittedAt.Add(time.Nanosecond)
 				collected := client.collectActiveTxnGenerationsBefore(cutoff)
 				require.Len(t, collected, 1)
 				commitCtx := WithRunSQLSkipToken(sqlCtx, token)
@@ -1471,7 +1471,7 @@ func TestAbortScanDoesNotMarkRestartedGeneration(t *testing.T) {
 		// generation, then delay the mutation until the same operator pointer has
 		// been reused by RestartTxn.
 		collected := client.collectActiveTxnGenerationsBefore(
-			old.reset.createAt.Add(time.Nanosecond))
+			old.reset.admittedAt.Add(time.Nanosecond))
 		require.Len(t, collected, 1)
 		require.Same(t, old, collected[0].op)
 
@@ -2916,6 +2916,125 @@ func TestDirectAdmissionPublishedAfterAbortScanIsMarked(t *testing.T) {
 	require.Zero(t, users)
 }
 
+type admissionWaitContext struct {
+	context.Context
+	waits chan struct{}
+}
+
+func (c *admissionWaitContext) Done() <-chan struct{} {
+	select {
+	case c.waits <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestPausedAdmissionRechecksAbortBarrier(t *testing.T) {
+	for _, entry := range []string{"New", "RestartTxn", "GetLatestSnapshot"} {
+		t.Run(entry, func(t *testing.T) {
+			RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				client := tc.(*txnClient)
+				var reusable TxnOperator
+				if entry == "RestartTxn" {
+					var err error
+					reusable, err = client.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					require.NoError(t, reusable.Rollback(ctx))
+				}
+				service := &blockingResumeLockService{entered: make(chan struct{}), release: make(chan struct{})}
+				release := sync.OnceFunc(func() { close(service.release) })
+				defer release()
+				client.lockService = service
+				client.Pause()
+				waitCtx := &admissionWaitContext{Context: ctx, waits: make(chan struct{}, 1)}
+				done := make(chan txnCreateResult, 1)
+				go func() {
+					var op TxnOperator
+					var err error
+					switch entry {
+					case "New":
+						op, err = client.New(waitCtx, timestamp.Timestamp{}, WithTxnMode(txn.TxnMode_Optimistic))
+					case "RestartTxn":
+						op, err = client.RestartTxn(waitCtx, reusable, timestamp.Timestamp{}, WithTxnMode(txn.TxnMode_Optimistic))
+					case "GetLatestSnapshot":
+						_, err = client.GetLatestSnapshot(waitCtx, timestamp.Timestamp{})
+					}
+					done <- txnCreateResult{op: op, err: err}
+				}()
+				select {
+				case <-waitCtx.waits:
+				case <-ctx.Done():
+					t.Fatal("did not reach pause wait")
+				}
+				client.markAllActiveTxnAborted()
+				select {
+				case <-service.entered:
+				case <-ctx.Done():
+					t.Fatal("lock service did not enter Resume")
+				}
+				client.Resume()
+				select {
+				case <-waitCtx.waits:
+				case <-done:
+					t.Fatal("admission returned before lock service resumed")
+				case <-ctx.Done():
+					t.Fatal("did not wait on abort barrier")
+				}
+				release()
+				select {
+				case result := <-done:
+					require.NoError(t, result.err)
+					if entry != "GetLatestSnapshot" {
+						require.NoError(t, result.op.Commit(ctx))
+					}
+				case <-ctx.Done():
+					t.Fatal("admission remained blocked after Resume")
+				}
+			})
+		})
+	}
+}
+
+func TestIterTxnsOverviewAcrossRestartAdmission(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		client := tc.(*txnClient)
+		op, err := client.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		// Retain the same snapshot as IterTxns after releasing the shard locks.
+		ops := client.getAllTxnOperators()
+		require.Len(t, ops, 1)
+		require.NoError(t, op.Rollback(ctx))
+		client.Pause()
+		waitCtx := &observedWaitContext{Context: ctx, waiting: make(chan struct{})}
+		done := make(chan txnCreateResult, 1)
+		go func() {
+			restarted, err := client.RestartTxn(waitCtx, op, timestamp.Timestamp{})
+			done <- txnCreateResult{op: restarted, err: err}
+		}()
+		select {
+		case <-waitCtx.waiting:
+		case <-ctx.Done():
+			t.Fatal("restart did not pause")
+		}
+		created := ops[0].GetOverview().CreateAt
+		client.Resume()
+		// This read is deliberately unordered with the admission transition.
+		require.Equal(t, created, ops[0].GetOverview().CreateAt)
+		select {
+		case result := <-done:
+			require.NoError(t, result.err)
+			require.Equal(t, created, ops[0].GetOverview().CreateAt)
+			require.NoError(t, result.op.Rollback(ctx))
+		case <-ctx.Done():
+			t.Fatal("restart remained blocked")
+		}
+	})
+}
+
 func TestPausedNewTxnSurvivesCompletedAbortScan(t *testing.T) {
 	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
 	tc := NewTxnClient("", newTestTxnSender())
@@ -3249,13 +3368,13 @@ func TestAbortWorkerUsesObservationTimestampForActiveTxnCutoff(t *testing.T) {
 		oldOp := oldTxn.(*txnOperator)
 		defer func() { require.NoError(t, oldTxn.Rollback(context.Background())) }()
 
-		observedAt := oldOp.reset.createAt.Add(time.Nanosecond)
+		observedAt := oldOp.reset.admittedAt.Add(time.Nanosecond)
 		newTxn, err := client.New(context.Background(), timestamp.Timestamp{})
 		require.NoError(t, err)
 		defer func() { require.NoError(t, newTxn.Rollback(context.Background())) }()
 		newOp := newTxn.(*txnOperator)
-		require.True(t, oldOp.reset.createAt.Before(observedAt))
-		require.True(t, newOp.reset.createAt.After(observedAt))
+		require.True(t, oldOp.reset.admittedAt.Before(observedAt))
+		require.True(t, newOp.reset.admittedAt.After(observedAt))
 
 		// Hold the old transaction's shard so the worker cannot finish before
 		// the test observes its barrier. This makes the worker execution, rather

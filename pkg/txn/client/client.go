@@ -358,7 +358,7 @@ func (client *txnClient) addActiveTxn(op *txnOperator) {
 // latestAbortObservation is already visible here and the creator marks op itself.
 func (client *txnClient) markTxnAbortedIfObserved(op *txnOperator) {
 	if observation := client.atomic.latestAbortObservation.Load(); observation != nil &&
-		op.reset.createAt.Before(observation.at) {
+		op.reset.admittedAt.Before(observation.at) {
 		op.markAbortedIfGeneration(string(op.reset.txnID), op.reset.createAt, observation.err)
 	}
 }
@@ -433,7 +433,7 @@ func (client *txnClient) collectActiveTxnGenerationsBefore(
 		shard := &client.activeTxns[i]
 		shard.RLock()
 		for txnID, op := range shard.txns {
-			if op.reset.createAt.Before(cutoff) {
+			if op.reset.admittedAt.Before(cutoff) {
 				generations = append(generations, activeTxnGeneration{
 					op:         op,
 					generation: op.generation.Load(),
@@ -1188,6 +1188,11 @@ func (client *txnClient) waitForReadyLocked(
 			case <-pausedC:
 			}
 			client.mu.Lock()
+			// A fence may have appeared while paused. Waiting for it can
+			// drop client.mu again, so the loop must also recheck pause.
+			if err := client.waitMarkAllActiveAbortedLocked(ctx); err != nil {
+				return err
+			}
 			client.logger.Warn("txn client is in ready state",
 				zap.String("txn ID", hex.EncodeToString(txnID)))
 		}
@@ -1246,7 +1251,7 @@ func (client *txnClient) openReadyTxnLocked(op *txnOperator) {
 	if !client.mu.lastAbortCutoff.IsZero() && !now.After(client.mu.lastAbortCutoff) {
 		now = client.mu.lastAbortCutoff.Add(time.Nanosecond)
 	}
-	op.reset.createAt = now
+	op.reset.admittedAt = now
 	if now.After(client.mu.lastAdmittedAt) {
 		client.mu.lastAdmittedAt = now
 	}

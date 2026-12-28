@@ -306,6 +306,7 @@ type txnOperator struct {
 		waiter                             *activeTxnWaiter
 		waitActiveCost                     time.Duration
 		createAt                           time.Time
+		admittedAt                         time.Time // Abort cutoff set under client.mu before queue or shard publication.
 		commitAt                           time.Time
 		createTs                           timestamp.Timestamp
 		cannotCleanWorkspace               atomic.Bool
@@ -773,6 +774,7 @@ func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.waiter = nil
 	tc.reset.waitActiveCost = 0
 	tc.reset.createAt = time.Time{}
+	tc.reset.admittedAt = time.Time{}
 	tc.reset.commitAt = time.Time{}
 	tc.reset.createTs = timestamp.Timestamp{}
 	tc.reset.cannotCleanWorkspace.Store(false)
