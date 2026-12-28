@@ -4024,6 +4024,14 @@ func (b *baseBinder) bindFuncWithArgs(
 
 	// rewrite some ast Exprs before binding
 	switch name {
+	case "regexp_instr":
+		// MySQL checks a literal return option before NULL propagation. Keep
+		// the unsigned magnitude until validation so a large literal cannot wrap.
+		if len(astArgs) == 5 || len(astArgs) == 6 {
+			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
+				return nil, moerr.NewWrongArguments(b.GetContext(), name)
+			}
+		}
 	case "nullif":
 		// rewrite 'nullif(expr1, expr2)' to 'case when expr1=expr2 then null else expr1'
 		if len(astArgs) != 2 {
