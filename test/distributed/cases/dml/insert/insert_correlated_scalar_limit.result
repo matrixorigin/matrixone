@@ -77,6 +77,19 @@ SELECT id, tag, COUNT(*) FROM dst GROUP BY id, tag ORDER BY id, tag;
 2  ¦  1  ¦  1  𝄀
 3  ¦  1  ¦  1  𝄀
 4  ¦  0  ¦  1
+SELECT s.id,
+(SELECT COALESCE(MAX(r.b),0) FROM ref r WHERE r.id=s.id GROUP BY r.id LIMIT 1) AS grouped_max,
+(SELECT COALESCE(r.b,0) FROM ref r WHERE r.id=s.id GROUP BY r.b LIMIT 1) AS grouped_key,
+(SELECT COALESCE(MAX(r.b),0) FROM ref r WHERE r.id=s.id LIMIT 1) AS implicit_max,
+(SELECT COALESCE(MAX(r.b),0) FROM ref r WHERE r.id=s.id LIMIT 1 OFFSET 1) AS removed_agg,
+(0,1)=(SELECT COALESCE(r.b,0),COALESCE(r.b,1) FROM ref r WHERE r.id=s.id LIMIT 1) AS tuple_computed,
+(9,1)=(SELECT COALESCE(r.b,0),r.id FROM ref r WHERE r.id=s.id LIMIT 1) AS tuple_mixed
+FROM src s ORDER BY s.id;
+➤ id[4,32,0]  ¦  grouped_max[-5,64,0]  ¦  grouped_key[-5,64,0]  ¦  implicit_max[-5,64,0]  ¦  removed_agg[-5,64,0]  ¦  tuple_computed[-6,8,0]  ¦  tuple_mixed[-6,8,0]  𝄀
+1  ¦  0  ¦  0  ¦  0  ¦  null  ¦  0  ¦  0  𝄀
+2  ¦  7  ¦  7  ¦  7  ¦  null  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  0  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  0  ¦  0  ¦  0  ¦  null  ¦  1  ¦  0
 CREATE TABLE src_eval(id INT PRIMARY KEY, v INT DEFAULT 0);
 CREATE TABLE ref_eval(id INT PRIMARY KEY, b DOUBLE);
 INSERT INTO src_eval(id) VALUES (1),(2),(4);

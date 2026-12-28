@@ -1089,6 +1089,11 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				FilterList: filterPreds,
 			}, ctx)
 		}
+		// Explicit grouping emits no group for a missing match. An implicit
+		// aggregate still emits one row over empty input unless pagination
+		// removes that row.
+		guardPagination := subID == paginationWindowID &&
+			(!crossedAggregate || len(subCtx.groups) != 0 || aggregateRowDeleted)
 		if subquery.Child != nil {
 			if finalizeProjection {
 				newExpr, err := builder.generateRowComparisonWithProjects(
@@ -1113,6 +1118,17 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			if err != nil {
 				return 0, nil, err
 			}
+			if guardPagination {
+				for i, project := range projects {
+					if project.GetCol() == nil {
+						continue // A lifted projection already has its own match guard.
+					}
+					projects[i], err = builder.guardCorrelatedPaginationResult(subID, project)
+					if err != nil {
+						return 0, nil, err
+					}
+				}
+			}
 			newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true)
 			return nodeID, newExpr, err
 		}
@@ -1130,7 +1146,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		} else if retExpr == nil {
 			retExpr = GetColExpr(subCtx.results[0].Typ, subCtx.topTag(), 0)
 			retExpr.Typ.NotNullable = false // the scalar join can have no matching row
-			if subID == paginationWindowID && !crossedAggregate {
+			if guardPagination {
 				retExpr, err = builder.guardCorrelatedPaginationResult(subID, retExpr)
 				if err != nil {
 					return 0, nil, err

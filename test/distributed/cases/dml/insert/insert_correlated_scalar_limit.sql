@@ -66,6 +66,16 @@ WHERE CASE WHEN
   THEN 1 ELSE 0 END=0;
 SELECT id, tag, COUNT(*) FROM dst GROUP BY id, tag ORDER BY id, tag;
 
+-- The missing group yields NULL; the implicit aggregate still produces a row.
+SELECT s.id,
+       (SELECT COALESCE(MAX(r.b),0) FROM ref r WHERE r.id=s.id GROUP BY r.id LIMIT 1) AS grouped_max,
+       (SELECT COALESCE(r.b,0) FROM ref r WHERE r.id=s.id GROUP BY r.b LIMIT 1) AS grouped_key,
+       (SELECT COALESCE(MAX(r.b),0) FROM ref r WHERE r.id=s.id LIMIT 1) AS implicit_max,
+       (SELECT COALESCE(MAX(r.b),0) FROM ref r WHERE r.id=s.id LIMIT 1 OFFSET 1) AS removed_agg,
+       (0,1)=(SELECT COALESCE(r.b,0),COALESCE(r.b,1) FROM ref r WHERE r.id=s.id LIMIT 1) AS tuple_computed,
+       (9,1)=(SELECT COALESCE(r.b,0),r.id FROM ref r WHERE r.id=s.id LIMIT 1) AS tuple_mixed
+FROM src s ORDER BY s.id;
+
 -- The overflow row has no outer match. Matched NULL and an absent scalar
 -- can be distinguished even when the result expression uses COALESCE.
 CREATE TABLE src_eval(id INT PRIMARY KEY, v INT DEFAULT 0);
