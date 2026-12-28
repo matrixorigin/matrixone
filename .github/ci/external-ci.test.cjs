@@ -70,7 +70,8 @@ function fixture() {
     actions: {
       listWorkflowRuns: ({ workflow_id, event, head_sha }) => {
         assert.equal(event, 'pull_request_target');
-        if (workflow_id === 'entrypoint.yaml') return { data: { total_count: 0, workflow_runs: [] } };
+        if (workflow_id === 'entrypoint.yaml' || workflow_id === 'external-ci-admission.yml')
+          return { data: { total_count: 0, workflow_runs: [] } };
         assert.equal(workflow_id, 'approved-pr-ci.yml');
         const runs = signals.filter(s => s.head_sha === head_sha).map(s => ({
           event, head_sha, id: s.id - 11, run_attempt: 1, status: s.status,
@@ -173,10 +174,25 @@ for (const [name, change] of Object.entries({
   assert.equal(f.checks.length, 0);
 });
 
-test('a static receipt check requires the exact successful proof step', async () => {
+test('a read-only collaborator cannot authorize their own fork on the control runner', async () => {
+  const f = writerPR({ action: 'synchronize' });
+  f.context.payload.pull_request.author_association = 'COLLABORATOR';
+  f.access.permission = 'read';
+  assert.equal(await f.route(), '');
+  await f.run();
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.receipts.size, 0);
+});
+
+test('admission confirms the receipt on the deciding runner', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  assert.deepEqual(workflow.split('\njobs:\n')[1].match(/^  [\w-]+:$/gm), ['  decide:']);
   assert.match(workflow, /^    name: Admission receipt$/m);
-  assert.match(workflow, /^      - name: Confirm \$\{\{ needs\.decide\.outputs\.receipt \}\}$/m);
+  assert.match(workflow, /^      - name: Confirm \$\{\{ steps\.admit\.outputs\.receipt \|\| 'admission' \}\}$/m);
+  assert.match(workflow, /^        if: steps\.admit\.outputs\.receipt != ''$/m);
+});
+
+test('a static receipt check requires the exact successful proof step', async () => {
   for (const change of [
     job => { job.name = 'decide'; },
     job => { job.conclusion = 'skipped'; },
@@ -204,13 +220,14 @@ test('a comment cannot start a second pipeline for the writer’s own revision',
 });
 
 function forkUpdate(f, change = {}) {
+  const ref = f.pr.head.sha;
   const list = f.api.actions.listWorkflowRuns;
   f.api.actions.listWorkflowRuns = args => {
     const { data } = list(args);
-    if (args.workflow_id === 'entrypoint.yaml' && args.head_sha === head) {
+    if (args.workflow_id === 'entrypoint.yaml' && args.head_sha === ref) {
       data.workflow_runs.push({ id: 80, event: 'pull_request_target', path: '.github/workflows/entrypoint.yaml',
         repository: f.pr.base.repo, head_repository: f.pr.head.repo, head_branch: f.pr.head.ref,
-        head_sha: head, display_title: 'PR #2 synchronize · reviewed change', actor: contributor,
+        head_sha: ref, display_title: 'PR #2 synchronize · reviewed change', actor: contributor,
         status: 'completed', run_attempt: 1, ...change });
       data.total_count++;
     }
@@ -712,7 +729,7 @@ for (const action of ['reopened', 'ready_for_review']) {
     const f = writerPR({ action });
     let elapsed = 0;
     f.options.wait = async ms => { elapsed += ms; };
-    await assert.rejects(f.route(), /writer.*push a new commit/i);
+    await assert.rejects(f.route(), /Missing writer submission receipt/);
     assert.equal(elapsed, 240000);
     f.options.wait = async () => { f.pr.base.sha = after; };
     await assert.rejects(f.route(), /changed/);
@@ -809,6 +826,339 @@ test('a long sync chain or outside submission cannot use writer recovery', async
     assert.equal(f.checks.length, 0);
   }
 });
+
+function updateByWriter(f) {
+  const updater = { id: 51, login: 'updater', type: 'User' };
+  const access = { user: updater, permission: 'write' };
+  const { payload, runId } = f.context;
+  payload.sender = updater;
+  f.options.env.GITHUB_ACTOR_ID = String(updater.id);
+  const getPermission = f.api.repos.getCollaboratorPermissionLevel;
+  f.api.repos.getCollaboratorPermissionLevel = args =>
+    args.username === updater.login ? { data: access } : getPermission(args);
+  const getCommit = f.api.repos.getCommit;
+  const commit = { ...getCommit({ ref: payload.after }).data, author: updater,
+    parents: [{ sha: payload.before }, { sha: payload.pull_request.base.sha }] };
+  f.api.repos.getCommit = args => args.ref === payload.after ? { data: commit } : getCommit(args);
+  const getRun = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => {
+    const result = getRun(args);
+    if (args.run_id === runId) result.data.actor = updater;
+    return result;
+  };
+  return { commit, access };
+}
+
+test('preflight and admission select the same pool for merge proofs and direct submissions', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  const runner = job => job.match(/^    runs-on: (?:>-\s*)?\$\{\{ ([\s\S]*?) \}\}$/m)[1];
+  const preflight = runner(entry.split('  preflight:')[1]);
+  const receipt = runner(yaml.split('  decide:')[1]);
+  const mount = yaml.split('Bound the proof filesystem')[1].split('if: >-')[1].split('\n        run:')[0];
+  for (const [action, sender, internal, needsProof] of [
+    ['opened', user, false, false],
+    ['synchronize', user, false, false],
+    ['synchronize', contributor, true, false],
+    ['synchronize', contributor, false, true],
+    ['synchronize', bot, false, true],
+    ['synchronize', bot, true, true],
+    ['created', user, false, false],
+  ]) {
+    const event = { action, sender };
+    const comment = action === 'created';
+    if (!comment) event.pull_request = { user, author_association: 'CONTRIBUTOR', head: { repo: { id: internal ? 8 : 22 } } };
+    const github = { event, event_name: comment ? 'issue_comment' : 'pull_request_target',
+      repository_id: '8', base_ref: 'main' };
+    assert.equal(runInNewContext('(' + mount + ')', { github }), needsProof);
+    for (const label of ['control', '', undefined]) {
+      const vars = { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: '8' };
+      const expected = needsProof ? 'ubuntu-latest' : label || 'ubuntu-latest';
+      assert.equal(runInNewContext(receipt, { github, vars }), expected);
+      if (!comment) assert.equal(runInNewContext(preflight, { github, vars }), expected);
+    }
+  }
+  const vars = { FORK_CI_REPOSITORY: '8', CI_CONTROL_RUNNER_LABEL: 'control' };
+  for (const [action, sender, activeRunner] of [
+    ['synchronize', bot, 'ubuntu-latest'],
+    ['reopened', user, 'ubuntu-latest'],
+    ['ready_for_review', user, 'ubuntu-latest'],
+    ['labeled', bot, 'control'],
+  ]) {
+    const github = { event: { sender, action }, event_name: 'pull_request_target', base_ref: 'main', repository_id: '8' };
+    const select = overrides => runInNewContext(preflight, { github: { ...github, ...overrides }, vars });
+    assert.equal(select({}), activeRunner, action);
+    assert.equal(select({ base_ref: '4.2-dev' }), 'control', action);
+    assert.equal(select({ repository_id: '9' }), 'control', action);
+  }
+  assert.match(yaml, /timeout-minutes: 5/);
+  assert.match(yaml, /size=2G,nosuid,nodev,noexec,uid=\$\(id -u\),mode=0700/);
+});
+
+test('a second writer update reaches the controller with a bounded proof filesystem', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const f = existingWriter();
+  updateByWriter(f);
+  const github = { event: f.context.payload, event_name: 'pull_request_target', run_attempt: 1,
+    ref: 'refs/heads/main', repository_id: f.pr.base.repo.id };
+  const enabled = section => runInNewContext('(' + yaml.split(section)[1].split('if: >-')[1]
+    .split(/\n +(?:runs-on|run):/)[0] + ')', { github, vars: { FORK_CI_REPOSITORY: github.repository_id } });
+  assert.equal(enabled('  decide:'), true);
+  assert.equal(enabled('Bound the proof filesystem'), true);
+  github.event.sender = user;
+  assert.equal(enabled('Bound the proof filesystem'), false);
+});
+
+for (const reviewed of [false, true]) {
+  test('a manual update of ' + (reviewed ? 'a reviewed' : 'an unreviewed') + ' helper push needs a new command', async () => {
+    const f = fixture();
+    const command = structuredClone(f.context);
+    f.pr.user = f.pr.head.repo.owner = user;
+    forkUpdate(f);
+    if (reviewed) {
+      await f.run();
+      assert.equal(await f.label(), 'external:' + head);
+    }
+    f.sync();
+    updateByWriter(f);
+    forkUpdate(f, { actor: f.context.payload.sender });
+    f.options.proof = () => assert.fail('a helper push cannot supply writer provenance');
+    f.options.wait = async () => assert.fail('no writer receipt will be issued');
+    await f.run();
+    assert.equal(f.checks.length, Number(reviewed));
+    assert.equal(await admit(f.options), '');
+
+    f.options.wait = async () => {};
+    renew(f, command, created);
+    await f.run();
+    assert.equal(await f.label(reviewed ? 91 : 90), 'external:' + after);
+  });
+}
+
+for (const check of ['controller', 'preflight']) {
+  for (const evidence of ['submission', 'approval']) {
+    test(check + ' stops waiting when the previous helper ' + evidence + ' appears', async () => {
+      const f = fixture();
+      f.pr.user = f.pr.head.repo.owner = user;
+      const hidden = f.api.actions.listWorkflowRuns;
+      forkUpdate(f);
+      const visible = f.api.actions.listWorkflowRuns;
+      if (evidence === 'approval') await f.run();
+      const prior = f.checks.pop();
+      f.api.actions.listWorkflowRuns = hidden;
+      f.sync();
+      updateByWriter(f);
+      let waits = 0;
+      f.options.wait = async () => {
+        assert.equal(++waits, 1);
+        if (prior) f.checks.push(prior);
+        else f.api.actions.listWorkflowRuns = visible;
+      };
+      if (check === 'controller') await f.run();
+      else assert.equal(await admit(f.options), '');
+      assert.equal(waits, 1);
+      assert.deepEqual(f.checks, prior ? [prior] : []);
+    });
+  }
+}
+
+function nextWriterUpdate(f, conclusion) {
+  const { payload, runId } = f.context;
+  forkUpdate(f, { actor: payload.sender });
+  if (conclusion !== undefined) {
+    f.runs.push({ ...f.submission, id: runId, actor: payload.sender, head_sha: f.pr.head.sha,
+      status: conclusion ? 'completed' : 'in_progress', conclusion });
+  }
+  f.commits.set(after, { ...f.commits.get(f.pr.head.sha), sha: after });
+  f.pr.base.sha = base;
+  f.sync(after);
+  updateByWriter(f);
+}
+
+for (const outcome of ['skipped controller', 'skipped receipt job', 'skipped confirmation step']) {
+  test('a second update needs approval without polling after a ' + outcome, async () => {
+    const f = existingWriter();
+    updateByWriter(f);
+    nextWriterUpdate(f, outcome === 'skipped controller' ? 'skipped' : 'success');
+    const job = { name: 'Admission receipt', conclusion: 'skipped' };
+    if (outcome === 'skipped confirmation step') {
+      job.conclusion = 'success';
+      job.steps = [{ name: 'Confirm admission', conclusion: 'skipped' }];
+    }
+    f.api.actions.listJobsForWorkflowRun = () => ({ data: { jobs: [job] } });
+    f.options.wait = async () => assert.fail('the previous controller finished without a receipt');
+    await f.run();
+    assert.equal(await f.route(), '');
+    assert.equal(f.checks.length, 0);
+  });
+}
+
+for (const [state, conclusion] of [['not visible', undefined], ['running', null], ['successful', 'success']]) {
+  test('a second update waits for a late receipt when the previous controller is ' + state, async () => {
+    const f = existingWriter();
+    updateByWriter(f);
+    await f.run();
+    const prior = f.checks.pop();
+    nextWriterUpdate(f, conclusion);
+    const list = f.api.actions.listJobsForWorkflowRun;
+    let waits = 0;
+    f.api.actions.listJobsForWorkflowRun = args => waits ? list(args) : { data: { jobs: [] } };
+    f.options.wait = async () => {
+      assert.equal(++waits, 1);
+      f.checks.push(prior);
+    };
+    await f.run();
+    assert.equal(waits, 1);
+    assert.equal(JSON.parse(f.checks.at(-1).output.summary).predecessor, Number(prior.external_id));
+    assert.equal(await admit(f.options), 'writer:' + after);
+  });
+}
+
+for (const [conclusion, waits] of [['failure', 0], ['cancelled', 1], ['timed_out', 1]]) {
+  test('writer update stops waiting when the prior controller ends with ' + conclusion, async () => {
+    const f = writerPR();
+    await f.run();
+    const prior = f.context.runId;
+    f.sync();
+    updateByWriter(f);
+    const get = f.api.actions.getWorkflowRun;
+    let polls = 0;
+    f.api.actions.getWorkflowRun = args => {
+      assert.equal(args.run_id, prior);
+      const { data } = get(args);
+      if (polls < waits) return { data: { ...data, status: 'in_progress', conclusion: null } };
+      return { data: { ...data, conclusion } };
+    };
+    f.options.wait = async () => assert.ok(++polls <= waits, 'the prior controller already stopped');
+    assert.equal(await f.route(), '');
+    assert.equal(polls, waits);
+    await assert.rejects(f.run(), /Untrusted grant origin/);
+    assert.equal(f.checks.length, 1);
+  });
+}
+
+test('another writer can update main and the next Mergify sync inherits the owner', async () => {
+  const f = writerPR();
+  await f.run();
+  f.sync();
+  const { access } = updateByWriter(f);
+  f.options.wait = async () => f.run();
+  assert.equal(await f.route(), 'writer:' + after);
+  const grant = JSON.parse(f.checks.at(-1).output.summary);
+  assert.equal(grant.user, user.id);
+  assert.equal(grant.updater.id, access.user.id);
+  assert.equal(grant.predecessor, 31);
+  f.options.env.GITHUB_RUN_ATTEMPT = '2';
+  assert.equal(await f.route(), 'writer:' + after);
+  access.permission = 'read';
+  assert.equal(await f.route(), '');
+  access.permission = 'write';
+  f.options.env.GITHUB_RUN_ATTEMPT = '1';
+  f.sync('d'.repeat(40));
+  await f.run();
+  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  assert.equal(JSON.parse(f.checks.at(-1).output.summary).updater, undefined);
+});
+
+for (const [name, change] of Object.entries({
+  'ordinary push': c => c.parents.pop(),
+  'another author': c => { c.author = user; },
+  'different main': c => { c.parents[1].sha = head; },
+  'wrong predecessor': c => { c.parents[0].sha = base; },
+  'unsigned merge': c => { c.commit.verification.verified = false; },
+  'non-GitHub merge': c => { c.committer.id = user.id; },
+})) test('a second writer cannot automatically submit ' + name, async () => {
+  const f = existingWriter();
+  change(updateByWriter(f).commit);
+  await f.run();
+  assert.equal(f.checks.length, 0);
+  assert.equal(await f.route(), '');
+});
+
+test('both writers must retain permission through the merge proof', async () => {
+  for (const owner of [true, false]) {
+    const f = existingWriter();
+    const { access } = updateByWriter(f);
+    f.options.proof = () => {
+      (owner ? f.access : access).permission = 'read';
+      return 'merge';
+    };
+    await assert.rejects(f.run(), /write access/);
+    assert.equal(f.checks.length, 0);
+  }
+});
+
+function cancelledSubmission() {
+  const f = existingWriter(2);
+  updateByWriter(f);
+  f.suite.conclusion = 'cancelled';
+  const sync = { actor: bot, head_sha: f.context.payload.before };
+  f.runs.push({ ...f.submission, ...sync, id: 13 }, { ...f.suite, ...sync, id: 14, conclusion: 'success' });
+  return f;
+}
+
+test('first verified legacy sync corroborates a cancelled owner run for a writer update', async () => {
+  const f = cancelledSubmission();
+  await f.run();
+  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  assert.equal(JSON.parse(f.checks[0].output.summary).depth, 2);
+});
+
+for (const [name, change] of Object.entries({
+  'failed owner suite': f => { f.suite.conclusion = 'failure'; },
+  'missing sync admission': f => f.runs.splice(2, 1),
+  'another actor': f => { f.runs[3].actor = user; },
+  'another SHA': f => { f.runs[3].head_sha = f.pr.head.sha; },
+  'retried suite': f => { f.runs[3].run_attempt = 2; },
+  'duplicate suite': f => f.runs.push({ ...f.runs[3], id: 15 }),
+})) test('legacy writer update rejects ' + name, async () => {
+  const f = cancelledSubmission();
+  change(f);
+  await assert.rejects(f.run(), /No prior grant/);
+  assert.equal(f.checks.length, 0);
+});
+
+test('a successful controller can precede visibility of its receipt job and step', async () => {
+  const f = existingWriter(3);
+  await f.run();
+  const list = f.api.actions.listJobsForWorkflowRun;
+  let polls = 0;
+  f.api.actions.listJobsForWorkflowRun = args => {
+    const result = list(args);
+    if (polls === 0) result.data.jobs = [];
+    if (polls === 1) result.data.jobs[0].steps = [];
+    return result;
+  };
+  f.options.wait = async ms => {
+    assert.equal(ms, 3000);
+    polls++;
+  };
+  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  assert.equal(polls, 2);
+});
+
+for (const [name, retries] of [['missing', 2], ['replaced', 1], ['mismatched', 0], ['failed', 0]]) {
+  test('receipt confirmation stops on a ' + name + ' proof', async () => {
+    const f = existingWriter();
+    await f.run();
+    const list = f.api.actions.listJobsForWorkflowRun;
+    f.api.actions.listJobsForWorkflowRun = args => {
+      const result = list(args);
+      const step = result.data.jobs[0].steps[0];
+      if (name === 'mismatched') step.name += 'x';
+      else if (name === 'failed') step.conclusion = 'failure';
+      else result.data.jobs = [];
+      return result;
+    };
+    let polls = 0;
+    f.options.wait = async () => {
+      if (name === 'replaced') f.checks[0].id++;
+      polls++;
+    };
+    await assert.rejects(f.route(), /Missing controller receipt/);
+    assert.equal(polls, retries);
+  });
+}
 
 async function overlappingWriterSyncs(depth = 2, timing = 'during') {
   const first = existingWriter(1);
@@ -984,6 +1334,93 @@ test('a fork changing owners while admission is in progress cannot retain the gr
   assert.equal(f.checks.length, 0);
 });
 
+function pendingSync() {
+  const f = existingWriter();
+  const run = { ...f.submission, id: f.context.runId, actor: bot, head_sha: f.pr.head.sha,
+    status: 'queued', conclusion: null };
+  f.runs.push(run);
+  return { f, run };
+}
+
+for (const status of ['queued', 'in_progress']) {
+  test('preflight defers a sync with ' + status + ' admission until a full rerun', async () => {
+    const { f, run } = pendingSync();
+    run.status = status;
+    let elapsed = 0, message;
+    f.options.wait = async ms => { elapsed += ms; };
+    f.options.onPending = text => { message = text; };
+    assert.equal(await f.route(), '');
+    assert.equal(elapsed, 240000);
+    assert.match(message, new RegExp('/actions/runs/' + run.id));
+    assert.match(message, /Re-run all jobs/);
+    assert.doesNotMatch(message, /push|ok-to-test/i);
+    assert.equal(f.checks.length, 0);
+
+    await f.run();
+    f.options.env.GITHUB_RUN_ATTEMPT = '2';
+    f.options.wait = async () => assert.fail('receipt is ready');
+    assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  });
+}
+
+for (const [state, error] of [
+  ['pending'], ['not visible'], ['missing', /Missing writer submission receipt/],
+  ['still pending', /Missing writer submission receipt/], ['different run', /Missing writer submission receipt/],
+  ['replaced', /receipt changed/], ['wrong digest', /Missing controller receipt/],
+  ['missing step', /Missing controller receipt/], ['superseded head', /PR changed/],
+]) {
+  test('receipt verification when admission finishes at the deadline: ' + state, async () => {
+    const { f, run } = pendingSync();
+    await f.run();
+    const hidden = ['not visible', 'missing', 'different run'].includes(state) && f.checks.pop();
+    let elapsed = 0, lookups = 0;
+    f.options.wait = async ms => { elapsed += ms; };
+    const get = f.api.actions.getWorkflowRun;
+    f.api.actions.getWorkflowRun = args => {
+      const { data } = get(args);
+      if (!lookups || state === 'still pending') return { data: { ...data, status: 'in_progress', conclusion: null } };
+      return { data };
+    };
+    const list = f.api.actions.listWorkflowRuns;
+    f.api.actions.listWorkflowRuns = args => {
+      assert.equal(++lookups, 1);
+      Object.assign(run, { status: 'completed', conclusion: 'success' });
+      if (state === 'not visible' || state === 'different run') f.checks.push(hidden);
+      if (state === 'different run') run.id++;
+      if (state === 'replaced') f.checks[0].id++;
+      if (state === 'wrong digest') f.receipts.set(run.id, 'wrong');
+      if (state === 'missing step') f.api.actions.listJobsForWorkflowRun = () => ({ data: { jobs: [] } });
+      if (state === 'superseded head') f.pr.head.sha = after;
+      return list(args);
+    };
+    if (error) await assert.rejects(f.route(), error);
+    else assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+    assert.equal(elapsed, 240000);
+    assert.equal(lookups, 1);
+  });
+}
+
+test('an unrelated or ambiguous admission cannot turn missing evidence into a queue notice', async () => {
+  for (const change of [
+    { display_title: 'CI admission PR 22' }, { head_branch: 'another' }, { head_repository: { id: 44 } },
+    { head_sha: head }, { actor: user }, { run_attempt: 2 }, { status: 'unknown' },
+  ]) {
+    const { f, run } = pendingSync();
+    Object.assign(run, change);
+    f.options.onPending = () => assert.fail('unrelated run');
+    await assert.rejects(f.route(), /Missing writer submission receipt/);
+  }
+  const { f, run } = pendingSync();
+  f.runs.push({ ...run, id: run.id + 1 });
+  await assert.rejects(f.route(), /Multiple admission runs/);
+});
+
+test('preflight reports a failed controller separately from a missing receipt', async () => {
+  const { f, run } = pendingSync();
+  Object.assign(run, { status: 'completed', conclusion: 'failure' });
+  await assert.rejects(f.route(), /admission.*failure.*actions\/runs\//i);
+});
+
 test('a missing receipt cannot grant access or keep a native runner waiting indefinitely', async () => {
   const f = writerPR();
   f.sync();
@@ -992,7 +1429,7 @@ test('a missing receipt cannot grant access or keep a native runner waiting inde
   await assert.rejects(f.run(), /writer.*push a new commit/i);
   assert.equal(elapsed, 120000);
   elapsed = 0;
-  await assert.rejects(f.route(), /writer.*push a new commit/i);
+  await assert.rejects(f.route(), /Missing writer submission receipt/);
   assert.equal(elapsed, 240000);
   f.options.wait = async () => { f.pr.head.sha = head; };
   await assert.rejects(f.route(), /changed/);
