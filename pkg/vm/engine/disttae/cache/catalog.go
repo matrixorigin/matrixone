@@ -42,6 +42,7 @@ import (
 func NewCatalog() *CatalogCache {
 	cc := &CatalogCache{
 		tables: &tableCache{
+			byID:       btree.NewBTreeGOptions(tableItemIDLess, btree.Options{NoLocks: true}),
 			data:       btree.NewBTreeG(tableItemLess),
 			cpkeyIndex: btree.NewBTreeG(tableItemCPKeyLess),
 		},
@@ -186,7 +187,14 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		r.TStaleItem = len(deletedItems)
 		r.TStaleCpk = len(deletedCpkey)
 		deleteCatalogVersions(deletedItems, func(item *TableItem) {
-			cc.tables.data.Delete(item)
+			cc.tableChange.Lock()
+			cc.tables.idMu.Lock()
+			old, ok := cc.tables.data.Delete(item)
+			if ok && !old.deleted {
+				cc.tables.byID.Delete(old)
+			}
+			cc.tables.idMu.Unlock()
+			cc.tableChange.Unlock()
 			if cc.gcDeleteObserverForTesting != nil {
 				cc.gcDeleteObserverForTesting(catalogGCDeleteTable)
 			}
@@ -300,64 +308,48 @@ func (cc *CatalogCache) Tables(accountId uint32, databaseId uint64,
 	return rs, rids
 }
 
-// GetTableByIdAndTime's complexicity is O(n), where n is the number of all tables in the database
-// Note: if databaseId is 0, it means the database is not specified. will scan all tables under the account
+// B-tree comparisons make both search keys escape. Reuse the keys for one
+// lookup at a time, never the catalog entries returned to callers.
+type tableLookupKeys struct {
+	id, name TableItem
+}
+
+var tableLookupPool = sync.Pool{New: func() any { return new(tableLookupKeys) }}
+
+// GetTableByIdAndTime searches only the requested ID's retained insertions.
+// The name tree decides visibility: a tombstone or a new ID under the same
+// name can hide a candidate. Database zero searches across databases.
 func (cc *CatalogCache) GetTableByIdAndTime(accountID uint32, databaseId, tblId uint64, ts timestamp.Timestamp) *TableItem {
-	// Snapshot of the table data:
-	// acc dbid tblname ts
-	//   0 42 A 5
-	//   0 42 A 4
-	//   0 42 A 3
-	//   0 42 A 2
-	//   0 42 A 1
-	//   0 42 B 1
-	//   0 42 C 2
-	//   0 42 C 1
-	// given the accountID = 0, databaseId = 42, tblId = 42421, ts = 3
-	// we want to find out which table has tblid = 42421 from the three candidates:
-	// a. 0 42 A 3
-	// b. 0 42 B 1
-	// c. 0 42 C 2
+	keys := tableLookupPool.Get().(*tableLookupKeys)
+	keys.id.AccountId, keys.id.DatabaseId, keys.id.Id = accountID, databaseId, tblId
+	keys.name.AccountId, keys.name.Ts = accountID, ts
+
+	tables := cc.tables
+	tables.idMu.RLock()
+	defer func() {
+		tables.idMu.RUnlock()
+		*keys = tableLookupKeys{}
+		tableLookupPool.Put(keys)
+	}()
 
 	var rel *TableItem
-
-	key := &TableItem{
-		AccountId:  accountID,
-		DatabaseId: databaseId,
-	}
-
-	prevTableName := ""
-	prevDbId := databaseId
-	cc.tables.data.Ascend(key, func(item *TableItem) bool {
-		if item.AccountId != accountID {
+	tables.byID.Ascend(&keys.id, func(item *TableItem) bool {
+		if item.AccountId != accountID || item.Id != tblId || (databaseId != 0 && item.DatabaseId != databaseId) {
 			return false
 		}
-		if item.DatabaseId != prevDbId {
-			if databaseId > 0 {
-				return false
-			} else {
-				// new database, reset table name check
-				// consider tables in different databases that have the same name
-				prevDbId = item.DatabaseId
-				prevTableName = ""
-			}
+		if item.Name == "" || item.Ts.Greater(ts) || (item.DatabaseId == keys.name.DatabaseId && item.Name == keys.name.Name) {
+			return true
 		}
-		if item.Ts.Greater(ts) {
-			return true // continue to find older version
-		}
-
-		// only check the first existing item visible to the timestamp
-		if item.Name != prevTableName {
-			// this is the first visible item with brand new name
-			if !item.deleted && item.Id == tblId {
+		keys.name.DatabaseId, keys.name.Name = item.DatabaseId, item.Name
+		tables.data.Ascend(&keys.name, func(visible *TableItem) bool {
+			// The first eligible insertion for this ID and name is the
+			// only possible match. Both trees store the same entry; its identity fields do not change.
+			if visible == item {
 				rel = item
-				return false
 			}
-			prevTableName = item.Name
-		}
-
-		// no need to check the items with the same name
-		return true
+			return false
+		})
+		return rel == nil
 	})
 	return rel
 }
@@ -466,9 +458,10 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 	}
 	if qry.Name == "" {
 		if qry.DatabaseId == 0 {
-			cc.tableChange.RLock()
-			latest := cc.tableChange.byAccount[tableChangeBucket(qry.AccountId)]
-			cc.tableChange.RUnlock()
+			bucket := &cc.tableChange.byAccount[tableChangeBucket(qry.AccountId)]
+			bucket.RLock()
+			latest := bucket.latest
+			bucket.RUnlock()
 			return latest.Greater(qry.Ts)
 		}
 		// A database-only marker protects the target database identity. The
@@ -519,10 +512,13 @@ func (cc *CatalogCache) GetDatabase(db *DatabaseItem) bool {
 
 func (cc *CatalogCache) DeleteTable(bat *batch.Batch) {
 	cc.tableChange.Lock()
-	defer cc.tableChange.Unlock()
+	defer cc.finishTableChanges()
 
 	cpks := bat.GetVector(MO_OFF + 0)
 	timestamps := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVector(MO_TIMESTAMP_IDX))
+	// Resolve the batch before publishing its first tombstone, so all
+	// affected marker buckets stay locked through the last mutation.
+	items := make([]*TableItem, 0, len(timestamps))
 	for i, ts := range timestamps {
 		pk := cpks.GetBytesAt(i)
 		cc.tables.cpkeyIndex.Ascend(&TableItem{CPKey: pk, Ts: ts.ToTimestamp()}, func(item *TableItem) bool {
@@ -535,9 +531,13 @@ func (cc *CatalogCache) DeleteTable(bat *batch.Batch) {
 				DatabaseId: item.DatabaseId,
 				Ts:         ts.ToTimestamp(),
 			}
-			cc.setTableItemLocked(newItem, false)
+			cc.lockTableChangeBucket(item.AccountId)
+			items = append(items, newItem)
 			return false
 		})
+	}
+	for _, item := range items {
+		cc.setTableItemLocked(item, false)
 	}
 }
 
@@ -612,8 +612,12 @@ func ParseTablesBatchAnd(bat *batch.Batch, f func(*TableItem)) {
 
 func (cc *CatalogCache) InsertTable(bat *batch.Batch) {
 	cc.tableChange.Lock()
-	defer cc.tableChange.Unlock()
+	defer cc.finishTableChanges()
 
+	accounts := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(catalog.MO_TABLES_ACCOUNT_ID_IDX + MO_OFF))
+	for _, account := range accounts {
+		cc.lockTableChangeBucket(account)
+	}
 	ParseTablesBatchAnd(bat, func(item *TableItem) {
 		cc.setTableItemLocked(item, true)
 	})
@@ -621,20 +625,53 @@ func (cc *CatalogCache) InsertTable(bat *batch.Batch) {
 
 func (cc *CatalogCache) setTableItem(item *TableItem, updateCPKey bool) {
 	cc.tableChange.Lock()
-	defer cc.tableChange.Unlock()
+	defer cc.finishTableChanges()
 
 	cc.setTableItemLocked(item, updateCPKey)
 }
 
+// The writer holds tableChange until finishTableChanges. Batch writers
+// reserve all affected buckets up front, single-item writers reserve here.
 func (cc *CatalogCache) setTableItemLocked(item *TableItem, updateCPKey bool) {
-	cc.tables.data.Set(item)
+	cc.lockTableChangeBucket(item.AccountId)
+	cc.tables.idMu.Lock()
+	old, replaced := cc.tables.data.Set(item)
+	if !item.deleted {
+		if replaced && old.Id != item.Id {
+			cc.tables.byID.Delete(old)
+		}
+		cc.tables.byID.Set(item)
+	}
+	cc.tables.idMu.Unlock()
 	if updateCPKey {
 		cc.tables.cpkeyIndex.Set(item)
 	}
-	bucket := tableChangeBucket(item.AccountId)
-	if latest := cc.tableChange.byAccount[bucket]; item.Ts.Greater(latest) {
-		cc.tableChange.byAccount[bucket] = item.Ts
+	bucket := &cc.tableChange.byAccount[tableChangeBucket(item.AccountId)]
+	if item.Ts.Greater(bucket.latest) {
+		bucket.latest = item.Ts
 	}
+}
+
+// Only one writer can acquire multiple buckets, and readers take just one.
+// Keep the list bounded by the bucket count, even for repeated account IDs.
+func (cc *CatalogCache) lockTableChangeBucket(accountID uint32) {
+	i := tableChangeBucket(accountID)
+	bucket := &cc.tableChange.byAccount[i]
+	if !bucket.held {
+		bucket.Lock()
+		bucket.held = true
+		cc.tableChange.touched = append(cc.tableChange.touched, i)
+	}
+}
+
+func (cc *CatalogCache) finishTableChanges() {
+	for _, i := range cc.tableChange.touched {
+		bucket := &cc.tableChange.byAccount[i]
+		bucket.held = false
+		bucket.Unlock()
+	}
+	cc.tableChange.touched = cc.tableChange.touched[:0]
+	cc.tableChange.Unlock()
 }
 
 func tableChangeBucket(accountID uint32) uint32 {
