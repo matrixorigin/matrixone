@@ -37,6 +37,11 @@
 -        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
 +        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
          result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
+@@ -2632,3 +2637,3 @@
+     using scalar_t = i8_t;
+-    using result_t = f32_t;
++    using result_t = std::uint32_t;
+
 @@ -2654,3 +2659,3 @@
      using scalar_t = u8_t;
 -    using result_t = f32_t;
@@ -52,48 +57,61 @@
 -        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
 +        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
          result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
+@@ -2688,3 +2693,3 @@
+     using scalar_t = u8_t;
+-    using result_t = f32_t;
++    using result_t = std::uint32_t;
+
 @@ -2937,2 +2942,3 @@
      using scalar_t = byte_t;
-+    using byte_dot_t = std::int64_t (*)(byte_t const*, byte_t const*, std::size_t);
++    using byte_distance_t = std::int64_t (*)(byte_t const*, byte_t const*, std::size_t);
      using result_t = distance_punned_t;
 @@ -2951,2 +2957,3 @@
 
-+    byte_dot_t byte_dot_ = nullptr;
++    byte_distance_t byte_distance_ = nullptr;
      metric_routed_t metric_routed_ = nullptr;
 @@ -2973,2 +2980,4 @@
 
-+    inline byte_dot_t byte_dot() const noexcept { return byte_dot_; }
++    inline byte_distance_t byte_distance() const noexcept { return byte_distance_; }
 +
      inline metric_punned_t() noexcept = default;
-@@ -3005,2 +3014,10 @@
+@@ -3005,2 +3014,17 @@
 
 +        // Only built-in metrics have native byte semantics. The accumulator
 +        // and compact search key below cover MatrixOne's full dimension range.
-+        if (metric_kind == metric_kind_t::ip_k && dimensions <= (std::numeric_limits<std::uint16_t>::max)()) {
-+            if (scalar_kind == scalar_kind_t::i8_k)
-+                metric.byte_dot_ = &byte_dot_kernel<i8_t, std::int32_t>;
-+            if (scalar_kind == scalar_kind_t::u8_k)
-+                metric.byte_dot_ = &byte_dot_kernel<u8_t, std::uint32_t>;
++        if (dimensions <= (std::numeric_limits<std::uint16_t>::max)()) {
++            if (metric_kind == metric_kind_t::ip_k) {
++                if (scalar_kind == scalar_kind_t::i8_k)
++                    metric.byte_distance_ = &byte_kernel<metric_ip_gt<i8_t, std::int64_t, std::int32_t>>;
++                if (scalar_kind == scalar_kind_t::u8_k)
++                    metric.byte_distance_ = &byte_kernel<metric_ip_gt<u8_t, std::int64_t, std::uint32_t>>;
++            } else if (metric_kind == metric_kind_t::l2sq_k) {
++                if (scalar_kind == scalar_kind_t::i8_k)
++                    metric.byte_distance_ = &byte_kernel<metric_l2sq_i8_t>;
++                if (scalar_kind == scalar_kind_t::u8_k)
++                    metric.byte_distance_ = &byte_kernel<metric_l2sq_u8_t>;
++            }
 +        }
          if (!metric.configure_with_numkong())
-@@ -3198,4 +3215,4 @@
+@@ -3198,4 +3222,4 @@
              case scalar_kind_t::e2m3_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<e2m3_t, f32_t>>; break;
 -            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f32_t>>; break;
 -            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f32_t>>; break;
 +            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f64_t, std::int32_t>>; break;
 +            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f64_t, std::uint32_t>>; break;
              default: metric_ptr_ = 0; break;
-@@ -3311,2 +3328,7 @@
+@@ -3311,2 +3335,8 @@
      }
 +
-+    template <typename element_at, typename sum_at>
-+    static std::int64_t byte_dot_kernel(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
-+        return metric_ip_gt<element_at, f64_t, sum_at>::dot((element_at const*)a, (element_at const*)b, n);
++    template <typename metric_at>
++    static std::int64_t byte_kernel(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
++        using element_t = typename metric_at::scalar_t;
++        return metric_at{}((element_t const*)a, (element_t const*)b, n);
 +    }
 
 --- a/include/usearch/index_dense.hpp
 +++ b/include/usearch/index_dense.hpp
-@@ -2266,16 +2266,25 @@
+@@ -2266,16 +2266,29 @@
 
 -        vector_key_t free_key_copy = free_key_;
 -        if (std::is_same<typename std::decay<predicate_at>::type, dummy_predicate_t>::value) {
@@ -108,13 +126,17 @@
 +                return predicate(member.key);
 +        };
 +        metric_proxy_t metric{*this};
-+        if (auto dot = metric_.byte_dot()) {
-+            // Rank by origin - dot. Both heaps need the key and its negation.
-+            // I8 fits around zero. For U8, center [0, 65535*255^2] at INT32_MAX
-+            // so neither endpoint reaches INT32_MIN. Restore 1 - dot on output.
-+            std::int32_t origin = scalar_kind() == scalar_kind_t::u8_k ? (std::numeric_limits<std::int32_t>::max)() : 0;
-+            auto rank = [dot, metric, origin, dim = dimensions()](byte_t const* a, member_citerator_t b) noexcept {
-+                return static_cast<std::int32_t>(origin - dot(a, metric.v(b), dim));
++        if (auto distance = metric_.byte_distance()) {
++            // Both heaps need the rank and its negation. Map raw distances
++            // into [-INT32_MAX, INT32_MAX] and undo the shift on output.
++            // L2 spans [0, 65535*255^2] for either byte kind. For 1-dot,
++            // retain the ranks -dot for I8 and INT32_MAX-dot for U8.
++            constexpr std::int64_t center = (std::numeric_limits<std::int32_t>::max)();
++            std::int64_t offset = metric_kind() == metric_kind_t::l2sq_k
++                                      ? center
++                                      : (scalar_kind() == scalar_kind_t::u8_k ? 1 - center : 1);
++            auto rank = [distance, metric, offset, dim = dimensions()](byte_t const* a, member_citerator_t b) noexcept {
++                return static_cast<std::int32_t>(distance(a, metric.v(b), dim) - offset);
              };
 -            auto typed_result = typed_->search(vector_data, wanted, metric_proxy_t{*this}, search_config, allow);
 -            return search_result_t{std::move(typed_result), std::move(lock)};
@@ -125,7 +147,7 @@
 -            auto typed_result = typed_->search(vector_data, wanted, metric_proxy_t{*this}, search_config, allow);
 -            return search_result_t{std::move(typed_result), std::move(lock)};
 +            auto result = typed_->template search<std::int32_t>(vector_data, wanted, rank, search_config, allow);
-+            result.distance_offset = 1.0 - origin;
++            result.distance_offset = static_cast<double>(offset);
 +            return search_result_t{std::move(result), std::move(lock)};
          }
 +        auto result = typed_->search(vector_data, wanted, metric, search_config, allow);
@@ -389,8 +411,8 @@
      void const* vector_first, void const* vector_second,  //
 @@ -504,4 +523,13 @@
      metric_punned_t metric(dimensions, metric_kind_to_cpp(metric_kind), scalar_kind_to_cpp(scalar_kind));
-+    if (auto dot = metric.byte_dot())
-+        return 1.0 - dot((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
++    if (auto distance = metric.byte_distance())
++        return static_cast<double>(distance((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions));
      return metric((byte_t const*)vector_first, (byte_t const*)vector_second);
  }
 +
@@ -405,7 +427,7 @@
 +++ b/c/usearch.h
 @@ -417,2 +417,9 @@
 
-+// Preserve byte inner products through shard merging.
++// Preserve integer scores through shard merging.
 +USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
 +    usearch_index_t index,                                                     //
 +    void const* query_vector, usearch_scalar_kind_t query_kind, size_t count,  //
@@ -418,7 +440,7 @@
 +    usearch_scalar_kind_t scalar_kind, size_t dimensions, //
 +    usearch_metric_kind_t metric_kind, usearch_error_t* error);
 +
-+// Preserve byte inner products through shard merging.
++// Preserve integer scores through shard merging.
 +USEARCH_EXPORT double usearch_distance_f64(       //
 +    void const* vector_first, void const* vector_second,  //
      usearch_scalar_kind_t scalar_kind, size_t dimensions, //
