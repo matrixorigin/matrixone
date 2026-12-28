@@ -105,6 +105,9 @@ prepare explain_counts from 'explain select g.w, count(*) c, count(f.x) cx from 
 -- @regex("Aggregate Functions: starcount", true)
 execute explain_counts;
 deallocate prepare explain_counts;
+-- NULL fact keys must not contribute to the group for the real key zero.
+insert into g values (0,50);
+select g.k, count(*) c from f join g on f.d=g.k group by g.k order by g.k;
 delete from g;
 select g.w, count(*) c from f join g on f.d=g.k group by g.w order by g.w;
 drop database grouped_count_join_pushdown;
