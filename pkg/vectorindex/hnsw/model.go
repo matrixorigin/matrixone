@@ -1219,7 +1219,15 @@ func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter
 		}
 		keys[0] = ^usearch.Key(0)
 	}
-	if !wide {
+	if wide {
+		// Preserve the index overflow error before sqrt or global truncation.
+		// The range check must never replace the double score used for ranking.
+		for _, d := range scores.wide {
+			if _, err := metric.CheckFiniteDist(float32(d), "vector index search"); err != nil {
+				return nil, shardScores{}, err
+			}
+		}
+	} else {
 		RescaleDistances(scores.native, kind, idx.Bounds)
 		if err := metric.CheckFiniteDists(scores.native, "vector index search"); err != nil {
 			return nil, shardScores{}, err
