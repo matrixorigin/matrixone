@@ -57,21 +57,10 @@ func (b *stubWindowBinder) bindPreparedNumericFuncExpr(name string, args []tree.
 	return b.bindFuncExprImplByAstExpr(name, args, depth)
 }
 
-func (b *stubWindowBinder) bindPreparedWindowFrameBound(expr tree.Expr, typ *planpb.Type) (*planpb.Expr, error) {
-	return b.bindPreparedWindowFrameBoundFunc(expr, typ)
-}
-
-// The stub never binds a YEAR numeric RANGE frame, so the integer-distance
-// specializations delegate to the same generic stub hooks.
-func (b *stubWindowBinder) bindYearPreparedWindowFrameBound(expr tree.Expr, typ *planpb.Type, roundsUp bool) (*planpb.Expr, error) {
-	return b.bindPreparedWindowFrameBoundFunc(expr, typ)
-}
-
-func (b *stubWindowBinder) makeFrameConstValue(expr tree.Expr, typ *planpb.Type) (*planpb.Expr, error) {
-	return b.makeFrameValueFunc(expr, typ)
-}
-
-func (b *stubWindowBinder) makeYearFrameConstValue(expr tree.Expr, typ *planpb.Type, roundsUp bool) (*planpb.Expr, error) {
+func (b *stubWindowBinder) bindWindowFrameBound(expr tree.Expr, typ *planpb.Type, _ rangeRounding) (*planpb.Expr, error) {
+	if isWindowFrameParam(expr) || isDirectPreparedWindowIntervalBound(expr) {
+		return b.bindPreparedWindowFrameBoundFunc(expr, typ)
+	}
 	return b.makeFrameValueFunc(expr, typ)
 }
 
@@ -489,6 +478,17 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	require.NotNil(t, preparedOffset.GetP())
 }
 
+func requirePreparedRangeFloor(t *testing.T, expr *planpb.Expr, pos int32) {
+	t.Helper()
+	require.Equal(t, int32(types.T_int64), expr.Typ.Id)
+	require.Equal(t, "cast", expr.GetF().GetFunc().GetObjName())
+	floor := expr.GetF().Args[0]
+	require.Equal(t, "floor", floor.GetF().GetFunc().GetObjName())
+	actual, ok := firstPlanParamPosition(floor)
+	require.True(t, ok)
+	require.Equal(t, pos, actual)
+}
+
 func TestPreparedWindowRangeFrameMarkers(t *testing.T) {
 	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(
@@ -502,7 +502,7 @@ func TestPreparedWindowRangeFrameMarkers(t *testing.T) {
 	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	window := firstWindowSpec(t, queryPlan)
-	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int64, 1)
+	requirePreparedRangeFloor(t, window.Frame.Start.Val, 1)
 	require.Equal(t, planpb.FrameBound_CURRENT_ROW, window.Frame.End.Type)
 	require.Nil(t, window.Frame.End.Val)
 }
@@ -520,8 +520,8 @@ func TestPreparedWindowRangeFrameMarkersInBothBounds(t *testing.T) {
 	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	window := firstWindowSpec(t, queryPlan)
-	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int64, 1)
-	requirePreparedWindowFrameParam(t, window.Frame.End.Val, types.T_int64, 2)
+	requirePreparedRangeFloor(t, window.Frame.Start.Val, 1)
+	requirePreparedRangeFloor(t, window.Frame.End.Val, 2)
 }
 
 func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
@@ -2216,11 +2216,11 @@ func TestBinderMakeFrameConstValueWrappers(t *testing.T) {
 	havingBinder := NewHavingBinder(builder, bindCtx)
 	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
 
-	projExpr, err := projectionBinder.makeFrameConstValue(testNumVal(5), &planpb.Type{Id: int32(types.T_int64)})
+	projExpr, err := projectionBinder.bindWindowFrameBound(testNumVal(5), &planpb.Type{Id: int32(types.T_int64)}, rangeUnchanged)
 	require.NoError(t, err)
 	require.Equal(t, int64(5), projExpr.GetLit().Value.(*planpb.Literal_I64Val).I64Val)
 
-	havingExpr, err := havingBinder.makeFrameConstValue(testNumVal(6), &planpb.Type{Id: int32(types.T_int64)})
+	havingExpr, err := havingBinder.bindWindowFrameBound(testNumVal(6), &planpb.Type{Id: int32(types.T_int64)}, rangeUnchanged)
 	require.NoError(t, err)
 	require.Equal(t, int64(6), havingExpr.GetLit().Value.(*planpb.Literal_I64Val).I64Val)
 }
@@ -2482,6 +2482,7 @@ func TestRangeFrameBoundTypeWidening(t *testing.T) {
 		{name: "smallint", orderType: types.T_int16, boundType: types.T_int64},
 		{name: "int", orderType: types.T_int32, boundType: types.T_int64},
 		{name: "bigint", orderType: types.T_int64, boundType: types.T_int64},
+		{name: "bit", orderType: types.T_bit, boundType: types.T_uint64},
 		{name: "uint", orderType: types.T_uint32, boundType: types.T_uint32},
 		{name: "decimal", orderType: types.T_decimal64, boundType: types.T_decimal64},
 	} {
@@ -2489,5 +2490,239 @@ func TestRangeFrameBoundTypeWidening(t *testing.T) {
 			got := rangeFrameBoundType(tc.orderType.ToType().PlanType())
 			require.Equal(t, int32(tc.boundType), got.Id)
 		})
+	}
+}
+
+func TestWindowRangeDistanceFoldsAtKeyScale(t *testing.T) {
+	for _, tc := range []struct {
+		frame              string
+		wantStart, wantEnd int64
+	}{
+		{"range between 0.999 preceding and 0.001 preceding", 99, 1},
+		{"desc range between 0.999 preceding and 0.001 preceding", 99, 1},
+		{"range between 0.00000000000000000001 following and 1.009 following", 1, 100},
+		{"desc range between 0.00000000000000000001 following and 1.009 following", 1, 100},
+		{"range between 1.00000000000000000001 preceding and 0.01000000000000000001 preceding", 100, 2},
+		{"range between 0.01 preceding and 1 following", 1, 100},
+		{"range between 1e-66 preceding and 1e-67 preceding", 0, 1},
+		{"desc range between 1e-76 following and 1e-67 following", 1, 0},
+	} {
+		t.Run(tc.frame, func(t *testing.T) {
+			optimizer := newTestOptimizer(t)
+			sql := "select count(*) over (order by cast(n_nationkey as decimal(6,2)) " + tc.frame + ") from nation"
+			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			query, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
+			require.NoError(t, err)
+			spec := firstWindowSpec(t, query)
+			coefficient := func(bound *planpb.FrameBound) int64 {
+				t.Helper()
+				require.Equal(t, int32(types.T_decimal64), bound.Val.Typ.Id)
+				require.Equal(t, int32(2), bound.Val.Typ.Scale)
+				value := bound.Val.GetLit().GetDecimal64Val()
+				require.NotNil(t, value)
+				return value.A
+			}
+			require.Equal(t, tc.wantStart, coefficient(spec.Frame.Start))
+			require.Equal(t, tc.wantEnd, coefficient(spec.Frame.End))
+		})
+	}
+}
+
+func TestWindowRangeScientificDistanceAtKeyScale(t *testing.T) {
+	for _, tc := range []struct {
+		frame, start, end string
+	}{
+		{"range between 12.125e0 preceding and 11.875e0 preceding", "12.125", "11.875"},
+		{"desc range between 11.875e0 following and 12.125e0 following", "11.875", "12.125"},
+		{"range between 12.124999999999998e0 preceding and 11.875000000000002e0 preceding", "12.124999999999998", "11.875000000000002"},
+		{"range between 1.234567890123456e-6 following and 2.345678901234567e-6 following", "0.00000123456789012346", "0.00000234567890123456"},
+	} {
+		t.Run(tc.frame, func(t *testing.T) {
+			opt := newTestOptimizer(t)
+			sql := "select count(*) over (order by cast(n_nationkey as decimal(22,20)) " + tc.frame + ") from nation"
+			stmt, err := parsers.ParseOne(opt.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			q, err := BuildPlan(opt.CurrentContext(), stmt, true, nil)
+			require.NoError(t, err)
+			frame := firstWindowSpec(t, q).Frame
+			check := func(bound *planpb.FrameBound, want string) {
+				t.Helper()
+				require.Equal(t, int32(20), bound.Val.Typ.Scale)
+				d := bound.Val.GetLit().GetDecimal128Val()
+				require.NotNil(t, d)
+				expected, err := types.ParseDecimal128(want, 22, 20)
+				require.NoError(t, err)
+				require.Equal(t, expected, types.Decimal128{B0_63: uint64(d.A), B64_127: uint64(d.B)})
+			}
+			check(frame.Start, tc.start)
+			check(frame.End, tc.end)
+		})
+	}
+}
+
+func TestWindowRangeUnsignedDistanceWidth(t *testing.T) {
+	for _, tc := range []struct {
+		key types.T
+		max int64
+	}{
+		{types.T_uint8, 255},
+		{types.T_uint16, 65535},
+		{types.T_uint32, 4294967295},
+	} {
+		t.Run(tc.key.String(), func(t *testing.T) {
+			frame := &tree.FrameClause{Type: tree.Range,
+				Start: &tree.FrameBound{Type: tree.Preceding, Expr: testNumVal(tc.max)},
+				End:   &tree.FrameBound{Type: tree.Following, Expr: testNumVal(1)}}
+			require.Equal(t, tc.key, rangeOrderType(tc.key, frame))
+			frame.End.Expr = testNumVal(tc.max + 1)
+			require.Equal(t, types.T_uint64, rangeOrderType(tc.key, frame))
+			frame.End.Expr = testNumVal(1)
+			frame.Start.Expr = &tree.ParamExpr{}
+			require.Equal(t, types.T_uint64, rangeOrderType(tc.key, frame))
+		})
+	}
+}
+
+func TestPreparedWindowRangeValidatesBothDistances(t *testing.T) {
+	stmt, err := runOneStmt(newTestOptimizer(t), t,
+		"prepare bounds from 'select count(*) over (order by cast(n_nationkey as decimal(6,2)) desc range between ? preceding and ? preceding) from nation'")
+	require.NoError(t, err)
+	query := stmt.GetDcl().GetPrepare().GetPlan()
+	spec := firstWindowSpec(t, query)
+	require.Equal(t, int32(2), spec.Frame.Start.Val.Typ.Scale)
+	require.Equal(t, int32(2), spec.Frame.End.Val.Typ.Scale)
+	check := func(start, end any) error {
+		return ValidatePreparedWindowParams(context.Background(), query, []any{start, end})
+	}
+	require.NoError(t, check(1, 0.001))
+	require.ErrorContains(t, check(-0.001, 0), "finite non-negative")
+	require.ErrorContains(t, check(1, -0.001), "finite non-negative")
+	require.ErrorContains(t, check(1, "-1e-77"), "finite non-negative")
+	require.NoError(t, check("-0e-100", 0))
+	require.ErrorContains(t, check(1, nil), "cannot be NULL")
+	require.NoError(t, check(1.001, 0))
+}
+
+func TestPreparedWindowRangeConversion(t *testing.T) {
+	mock := newTestOptimizer(t)
+	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+		"select count(*) over (order by cast(n_nationkey as decimal(6,2)) range ? preceding) from nation", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	for _, tc := range []struct {
+		source types.T
+		value  any
+	}{
+		{types.T_text, "0.00999999999999999999"},
+		{types.T_text, "0.01"},
+		{types.T_int64, "1"},
+		{types.T_float64, 0.29},
+		{types.T_float64, 0.2899999999999999},
+	} {
+		spelling := preparedNumericValueSpelling(tc.value)
+		t.Run(spelling, func(t *testing.T) {
+			proc := mock.ctxt.GetProcess()
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
+			require.NoError(t, vector.AppendBytes(params, []byte(spelling), false, proc.Mp()))
+			proc.SetPrepareParams(params)
+			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
+				[]PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}},
+				[]any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
+			require.NoError(t, err)
+			if tc.source.IsFloat() {
+				require.Len(t, bound.RangeProofs, 1)
+				bindings := []PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}}
+				for _, next := range []any{0.375, 1.5, 0.2899999999999999} {
+					require.True(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{next}))
+				}
+				for _, next := range []any{1e-20, -0.01, nil, "0.29"} {
+					require.False(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{next}))
+				}
+				bindings[0].Type = types.T_float32.ToType()
+				require.False(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{0.29}))
+			}
+			require.False(t, bound.ValueDependent)
+			if tc.source.IsMySQLString() {
+				require.Len(t, bound.RangeProofs, 1)
+			}
+			value := firstWindowSpec(t, bound.Plan).Frame.Start.Val
+			require.True(t, function.ContainsParameter(value))
+			require.Equal(t, int32(2), value.Typ.Scale)
+		})
+	}
+}
+
+func TestPreparedWindowRangeFloatDomainReuse(t *testing.T) {
+	bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_float64.ToType()}}
+	for _, tc := range []struct {
+		scale                  int32
+		first, same, different float64
+	}{
+		{20, 12.125, 11.875, 1e-21},
+		{20, 1e-21, 9e-21, 12.125},
+		{20, 1e-21, 9e-21, 1e-22},
+		{2, 1e-67, 9e-67, 1e-66},
+		// As DECIMAL(65,2), the shortest spelling of this DOUBLE ends
+		// in 020. A detour through Decimal128 would instead end in 016.
+		{2, 100000000000000016, 1e17, 0.29},
+		{2, 0.29, 0.375, 100000000000000016},
+	} {
+		ctx := withPreparedSourceBindings(context.Background(), bindings, []any{tc.first})
+		state := preparedBindingState(ctx)
+		state.selectStatement = true
+		e := &planpb.Expr{
+			Typ:  bindings[0].Type.PlanType(),
+			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
+		}
+		conversion, ok := rangeFloor.bindPreparedRange(ctx, e, tc.scale)
+		require.True(t, ok)
+		if tc.first >= 1<<53 {
+			require.Equal(t, types.Type{}, conversion.domain)
+		}
+		require.False(t, state.valueDependent)
+		require.Len(t, state.rangeProofs, 1)
+		match := func(value any) bool {
+			return MatchPreparedRangeProofs(state.rangeProofs, bindings,
+				[]any{ParamValue{IsBinaryProtocol: true, Value: value}})
+		}
+		require.True(t, match(tc.same))
+		require.False(t, match(tc.different))
+		require.False(t, match(1e-100))
+		require.False(t, match(nil))
+	}
+}
+
+func TestPreparedWindowRangeTextReuse(t *testing.T) {
+	bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_text.ToType()}}
+	below := "0.00" + strings.Repeat("9", 80)
+	above := "0.01" + strings.Repeat("0", 80) + "1"
+	for _, tc := range []struct {
+		first, same, different string
+	}{
+		{"0.01", "1.009", "1e-67"},
+		{"1e-67", "9e-67", "1e-77"},
+		{below, "1.00" + strings.Repeat("9", 80), above},
+		{above, "1e-77", below},
+	} {
+		for _, round := range []rangeRounding{rangeFloor, rangeCeil} {
+			ctx := withPreparedSourceBindings(context.Background(), bindings, []any{tc.first})
+			state := preparedBindingState(ctx)
+			state.selectStatement = true
+			e := &planpb.Expr{Typ: bindings[0].Type.PlanType(), Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+			_, ok := round.bindPreparedRange(ctx, e, 2)
+			require.True(t, ok)
+			require.False(t, state.valueDependent)
+			require.Len(t, state.rangeProofs, 1)
+			match := func(value any) bool {
+				return MatchPreparedRangeProofs(state.rangeProofs, bindings, []any{ParamValue{Value: value, IsBinaryProtocol: true}})
+			}
+			require.True(t, match([]byte(tc.same)), tc.first)
+			for _, v := range []any{tc.different, nil, "invalid", "-1e-77", "-0.1", 0.01} {
+				require.False(t, match(v), "%s -> %v", tc.first, v)
+			}
+		}
 	}
 }
