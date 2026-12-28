@@ -1183,13 +1183,16 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, err
 	}
 	c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
-	if c.execType == plan2.ExecTypeAP_MULTICN && queryRequiresIgnoreWarningProtocol(qry) && !supportsRemoteIgnoreWarnings(c.proc) {
-		c.execType = plan2.ExecTypeAP_ONECN
-	}
-
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
 		return nil, err
+	}
+	if c.execType == plan2.ExecTypeAP_MULTICN && queryRequiresIgnoreWarningProtocol(qry) && !c.supportsDistributedIgnoreWarnings() {
+		c.execType = plan2.ExecTypeAP_ONECN
+		c.cnList, err = c.scheduleQueryWorkers()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if c.isPrepare && !c.IsTpQuery() {

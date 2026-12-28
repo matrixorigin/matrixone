@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -36,8 +37,8 @@ func isIgnoreCheckFunction(encoded int64) bool {
 }
 
 // A local runtime version is insufficient evidence for distributed warnings.
-// Use the query service protocol handshake for every CN in the cluster snapshot.
-// A missing or unreachable peer conservatively keeps warning operators local.
+// Use the query service protocol handshake for the participating CNs.
+// A missing or unreachable participant conservatively keeps warning operators local.
 func supportsRemoteIgnoreWarnings(proc *process.Process, targets ...string) bool {
 	if proc == nil || proc.Base == nil {
 		return false
@@ -56,7 +57,11 @@ func supportsRemoteIgnoreWarnings(proc *process.Process, targets ...string) bool
 	if !ok || !valid || cluster == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(proc.Ctx, 3*time.Second)
+	parent := proc.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeoutCause(parent, 3*time.Second, moerr.CauseHandleGetProtocolVersion)
 	defer cancel()
 	qc := proc.GetQueryClient()
 	unknown := make(map[string]struct{}, len(targets))
@@ -67,6 +72,11 @@ func supportsRemoteIgnoreWarnings(proc *process.Process, targets ...string) bool
 	}
 	supported, seen := true, false
 	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, cluster, clusterservice.NewSelector(), func(cn metadata.CNService) bool {
+		if len(targets) > 0 {
+			if _, participating := unknown[cn.PipelineServiceAddress]; !participating {
+				return true
+			}
+		}
 		seen = true
 		delete(unknown, cn.PipelineServiceAddress)
 		if cn.ServiceID == proc.GetService() {
@@ -162,16 +172,19 @@ func pipelineRequiresIgnoreWarnings(value reflect.Value) bool {
 func (c *Compile) supportsDistributedIgnoreWarnings(inputs ...[]*Scope) bool {
 	var targets []string
 	for _, node := range c.cnList {
-		if !sameExecutionAddr(node.Addr, c.addr) {
+		if node.Addr != "" && !sameExecutionAddr(node.Addr, c.addr) {
 			targets = append(targets, node.Addr)
 		}
 	}
 	for _, scopes := range inputs {
 		for _, scope := range scopes {
-			if !sameExecutionAddr(scope.NodeInfo.Addr, c.addr) {
+			if scope.NodeInfo.Addr != "" && !sameExecutionAddr(scope.NodeInfo.Addr, c.addr) {
 				targets = append(targets, scope.NodeInfo.Addr)
 			}
 		}
+	}
+	if len(targets) == 0 {
+		return true
 	}
 	return supportsRemoteIgnoreWarnings(c.proc, targets...)
 }

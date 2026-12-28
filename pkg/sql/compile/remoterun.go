@@ -104,10 +104,25 @@ func encodeScope(s *Scope) ([]byte, error) {
 // after compilation. Inspect executable expressions, not the full logical query
 // attached to the scope (which may also describe coordinator-only operators).
 func validateRemoteIgnoreCheckPipelineProtocol(proc *process.Process, p *pipeline.Pipeline) error {
-	if pipelineRequiresIgnoreWarnings(reflect.ValueOf(p)) && !supportsRemoteIgnoreWarnings(proc, p.GetNode().GetAddr()) {
-		return moerr.NewNotSupportedNoCtxf("IGNORE constraint diagnostics require MORPC protocol version %d", defines.MORPCVersion15)
+	if pipelineRequiresIgnoreWarnings(reflect.ValueOf(p)) {
+		if !supportsRemoteIgnoreWarnings(proc, ignoreWarningPipelineTargets(p, nil)...) {
+			return moerr.NewNotSupportedNoCtxf("IGNORE constraint diagnostics require MORPC protocol version %d", defines.MORPCVersion15)
+		}
 	}
 	return nil
+}
+
+func ignoreWarningPipelineTargets(p *pipeline.Pipeline, targets []string) []string {
+	if p == nil {
+		return targets
+	}
+	if addr := p.GetNode().GetAddr(); addr != "" {
+		targets = append(targets, addr)
+	}
+	for _, child := range p.Children {
+		targets = ignoreWarningPipelineTargets(child, targets)
+	}
+	return targets
 }
 
 func icebergPlanningStatsToPipeline(stats process.ParquetProfileStats) *pipeline.IcebergPlanningStats {

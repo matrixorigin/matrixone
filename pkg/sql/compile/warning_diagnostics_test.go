@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -469,4 +470,135 @@ func TestIgnoreWarningLateRemoteTerminalAfterRetry(t *testing.T) {
 	defer owner.Release(charge)
 	require.EqualValues(t, 1, total)
 	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1062, Message: "retry worker"}}, records)
+}
+
+type targetedWarningVersionClient struct {
+	fakeQueryClient
+	versions map[string]int64
+	calls    []string
+}
+
+func (c *targetedWarningVersionClient) SendMessage(_ context.Context, address string, _ *query.Request) (*query.Response, error) {
+	c.calls = append(c.calls, address)
+	version, ok := c.versions[address]
+	if !ok {
+		return nil, moerr.NewBackendCannotConnectNoCtx()
+	}
+	return &query.Response{GetProtocolVersion: &query.GetProtocolVersionResponse{Version: version}}, nil
+}
+
+func TestIgnoreWarningTargetedProtocol(t *testing.T) {
+	local := engine.Node{Id: "coordinator", Addr: "local:6001", Mcpu: 2}
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{local})
+	proc := c.proc
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	rt := runtime.ServiceRuntime(proc.GetService())
+	old, found := rt.GetGlobalVariables(runtime.ClusterService)
+	oldVersion, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
+	cluster := &schedulerTestCluster{cns: []metadata.CNService{
+		{ServiceID: "unreachable", PipelineServiceAddress: "unreachable:6001", QueryAddress: "unreachable:6002"},
+		{ServiceID: "unrelated", PipelineServiceAddress: "unrelated:6001", QueryAddress: "unrelated:6002", WorkState: metadata.WorkState_Draining},
+		{ServiceID: "worker", PipelineServiceAddress: "worker:6001", QueryAddress: "worker:6002"},
+		{ServiceID: "child", PipelineServiceAddress: "child:6001", QueryAddress: "child:6002"},
+	}}
+	rt.SetGlobalVariables(runtime.ClusterService, cluster)
+	rt.SetGlobalVariables(runtime.MOProtocolVersion, int64(15))
+	defer func() {
+		rt.SetGlobalVariables(runtime.MOProtocolVersion, oldVersion)
+		if found {
+			rt.SetGlobalVariables(runtime.ClusterService, old)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.ClusterService, cluster)
+		}
+	}()
+	qc := &targetedWarningVersionClient{versions: map[string]int64{"worker:6002": 15, "child:6002": 15, "unrelated:6002": 14}}
+	proc.Base.QueryClient = qc
+	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: int64(function.CHECK_CONSTRAINT_ASSERT)<<32 | 1}}}}
+	t.Run("local_filter", func(t *testing.T) {
+		qc.calls = nil
+		scope := newShuffleJoinTestScope(t, local, 2)
+		node := &plan.Node{FilterList: []*plan.Expr{expr}}
+		result := c.ensureCoordinatorOnlyFunctions(node, []*Scope{scope})
+		for _, root := range result {
+			defer root.release()
+		}
+		require.Empty(t, qc.calls)
+		require.Same(t, scope, result[0])
+		require.Equal(t, 2, result[0].NodeInfo.Mcpu)
+	})
+	t.Run("local_join", func(t *testing.T) {
+		qc.calls = nil
+		node := newShuffleJoinTestNode(2)
+		node.JoinType = plan.Node_ANTI
+		node.DedupColName = "uk"
+		node.DedupColTypes = []plan.Type{{Id: int32(types.T_int64)}}
+		node.OnDuplicateAction = plan.Node_IGNORE
+		col := node.OnList[0].GetF().Args[0]
+		left := &plan.Node{Stats: &plan.Stats{Dop: 2}, ProjectList: []*plan.Expr{col}}
+		right := &plan.Node{Stats: &plan.Stats{Dop: 2}, ProjectList: []*plan.Expr{col}}
+		probe := newShuffleJoinTestScope(t, local, 2)
+		build := newShuffleJoinTestScope(t, local, 2)
+		result := c.compileJoin(node, left, right, []*Scope{probe}, []*Scope{build})
+		for _, root := range result {
+			defer root.release()
+		}
+		require.Empty(t, qc.calls)
+		require.True(t, node.Stats.HashmapStats.Shuffle)
+		require.Len(t, result, 1)
+		require.Equal(t, 2, result[0].NodeInfo.Mcpu)
+	})
+	t.Run("targeted", func(t *testing.T) {
+		qc.calls = nil
+		require.True(t, supportsRemoteIgnoreWarnings(proc, "worker:6001"))
+		require.Equal(t, []string{"worker:6002"}, qc.calls)
+		require.False(t, supportsRemoteIgnoreWarnings(proc, "unrelated:6001"))
+		require.False(t, supportsRemoteIgnoreWarnings(proc, "unreachable:6001"))
+		require.False(t, supportsRemoteIgnoreWarnings(proc, "missing:6001"))
+	})
+	t.Run("nested_pipeline", func(t *testing.T) {
+		qc.calls = nil
+		p := &pipeline.Pipeline{
+			Node: &pipeline.NodeInfo{Addr: "worker:6001"},
+			Children: []*pipeline.Pipeline{{Children: []*pipeline.Pipeline{{
+				Node:       &pipeline.NodeInfo{Addr: "child:6001"},
+				DataSource: &pipeline.Source{Expr: expr},
+			}}}},
+		}
+		require.NoError(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p))
+		require.Equal(t, []string{"worker:6002", "child:6002"}, qc.calls)
+		qc.versions["child:6002"] = 14
+		defer func() { qc.versions["child:6002"] = 15 }()
+		require.Error(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p))
+		p.Children[0].Children[0].Node.Addr = "missing:6001"
+		require.Error(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p))
+	})
+	t.Run("nested_missing_target", func(t *testing.T) {
+		// With every advertised CN compatible, a missing nested address
+		// must still fail closed even when the root address is known.
+		qc.versions["unrelated:6002"] = 15
+		qc.versions["unreachable:6002"] = 15
+		defer func() {
+			qc.versions["unrelated:6002"] = 14
+			delete(qc.versions, "unreachable:6002")
+		}()
+		p := &pipeline.Pipeline{
+			Node: &pipeline.NodeInfo{Addr: "worker:6001"},
+			Children: []*pipeline.Pipeline{{Children: []*pipeline.Pipeline{{
+				Node:       &pipeline.NodeInfo{Addr: "missing:6001"},
+				DataSource: &pipeline.Source{Expr: expr},
+			}}}},
+		}
+		require.Error(t, validateRemoteIgnoreCheckPipelineProtocol(proc, p))
+	})
+	t.Run("nil_context", func(t *testing.T) {
+		qc.calls = nil
+		parent := proc.Ctx
+		proc.Ctx = nil
+		defer func() { proc.Ctx = parent }()
+		require.NotPanics(t, func() {
+			require.True(t, supportsRemoteIgnoreWarnings(proc, "worker:6001"))
+		})
+		require.Equal(t, []string{"worker:6002"}, qc.calls)
+	})
 }

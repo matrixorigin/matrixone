@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -2037,4 +2038,53 @@ func TestDedupBuildIgnoreWarningDiscardOnRebuildFailure(t *testing.T) {
 	require.True(t, controller.denied, "failure follows a retained diagnostic")
 	require.False(t, warnings.Warned())
 	require.Zero(t, budget.Used())
+}
+
+func TestDedupBuildIgnoreRejectedOwnerWarning(t *testing.T) {
+	for _, rows := range []int{2, colexec.DefaultBatchSize + 1} {
+		t.Run(strconv.Itoa(rows), func(t *testing.T) {
+			hb := newTestHashmapBuilder(t)
+			proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+			proc.SetStmtProfile(&process.StmtProfile{})
+			proc.GetStmtProfile().SetStatementRuntimeProfile("Update", "DML", true)
+			warnings := process.NewWarningDiagnosticBatch(64, false, process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes))
+			proc.SetWarningDiagnosticBatch(warnings)
+			defer warnings.Discard()
+			hb.IsDedup = true
+			hb.OnDuplicateAction = plan.Node_IGNORE
+			hb.DedupColName = "uk"
+			col := newExpr(0, types.T_float64.ToType())
+			hb.DedupColTypes = []plan.Type{col.Typ}
+			key := &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: int64(function.CONSTRAINT_KEY)<<32 | 1},
+				Args: []*plan.Expr{col},
+			}}}
+			defer func() { hb.Reset(proc, true); hb.Free(proc); require.Zero(t, proc.Mp().CurrNB()) }()
+			require.NoError(t, hb.Prepare([]*plan.Expr{key}, 1, -1, nil, proc))
+			values, old := make([]float64, rows), make([]float64, rows)
+			values[0], old[0] = math.Copysign(0, -1), 1
+			for i := 1; i < rows-1; i++ {
+				values[i], old[i] = float64(i+1), float64(i+1)
+			}
+			for start := 0; start < rows; start += colexec.DefaultBatchSize {
+				end := min(rows, start+colexec.DefaultBatchSize)
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(types.T_float64.ToType())
+				bat.Vecs[1] = vector.NewVec(types.T_float64.ToType())
+				defer bat.Clean(proc.Mp())
+				require.NoError(t, vector.AppendFixedList(bat.Vecs[0], values[start:end], nil, proc.Mp()))
+				require.NoError(t, vector.AppendFixedList(bat.Vecs[1], old[start:end], nil, proc.Mp()))
+				bat.SetRowCount(end - start)
+				require.NoError(t, hb.CopyBuildBatch(bat, proc))
+			}
+			hb.InputBatchRowCount = rows
+			require.NoError(t, hb.BuildHashmap(false, false, false, proc))
+			require.Equal(t, rows-1, hb.Batches.RowCount())
+			total, records, owner, charge, _ := warnings.Take()
+			defer owner.Release(charge)
+			require.EqualValues(t, 1, total)
+			require.Len(t, records, 1)
+			require.Equal(t, "Duplicate entry '-0' for key 'uk'", records[0].Message)
+		})
+	}
 }

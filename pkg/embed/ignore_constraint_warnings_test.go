@@ -124,6 +124,35 @@ func TestIgnoreConstraintWarningsWire(t *testing.T) {
 			require.ErrorAs(t, err, &mysqlErr)
 			require.EqualValues(t, 3819, mysqlErr.Number)
 		})
+		t.Run("internal_assert_sql", func(t *testing.T) {
+			exec(t, "CREATE TABLE assert_src(x INT)", -1)
+			exec(t, "CREATE TABLE assert_dst(b BOOL)", -1)
+			exec(t, "INSERT INTO assert_src VALUES(-1)", 1)
+			for _, stmt := range []string{
+				"INSERT IGNORE INTO assert_dst SELECT _check_constraint_assert(x > 0,'synthetic',TRUE) FROM assert_src",
+				"SELECT _check_constraint_assert(FALSE,'synthetic',TRUE)",
+				"PREPARE ps_bad FROM 'SELECT _check_constraint_assert(FALSE,''synthetic'',TRUE)'",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.Error(t, err, stmt)
+			}
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM assert_dst").Scan(&count))
+			require.Zero(t, count)
+			var ok bool
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT _check_constraint_assert(TRUE,'legacy')").Scan(&ok))
+			require.True(t, ok)
+		})
+		t.Run("legacy_assert_ddl", func(t *testing.T) {
+			exec(t, "CREATE TABLE compat(x INT, CONSTRAINT ck CHECK(_check_constraint_assert(x > 0,'legacy')))", -1)
+			exec(t, "CREATE TABLE compat_g(x INT, b BOOL GENERATED ALWAYS AS (_check_constraint_assert(x > 0,'legacy')) STORED)", -1)
+			exec(t, "ALTER TABLE compat MODIFY COLUMN x BIGINT", -1)
+			exec(t, "INSERT INTO compat VALUES(1)", 1)
+			exec(t, "INSERT INTO compat_g(x) VALUES(1)", 1)
+			var ok bool
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT b FROM compat_g").Scan(&ok))
+			require.True(t, ok)
+		})
 		t.Run("constant_check", func(t *testing.T) {
 			exec(t, "CREATE TABLE never_ok(id INT PRIMARY KEY, CONSTRAINT ck_never CHECK(1=0))", -1)
 			exec(t, "INSERT IGNORE INTO never_ok VALUES(1),(2),(3)", 0)

@@ -504,14 +504,14 @@ func (hb *HashmapBuilder) buildHashmap(
 			}
 		}()
 	}
-	recordDuplicate := func(batchIdx, row int) {
+	recordDuplicate := func(batchIdx, row int, evaluated ...*vector.Vector) {
 		if !warn {
 			return
 		}
 		if warnings == nil {
 			warnings = parent.NewWarningDiagnosticBatch()
 		}
-		colexec.RecordDuplicateWarningForBatch(warnings, hb.Batches.Buf[batchIdx], row, hb.keyExprs, hb.DedupColName, hb.DedupColTypes, hb.curVecs...)
+		colexec.RecordDuplicateWarningForBatch(warnings, hb.Batches.Buf[batchIdx], row, hb.keyExprs, hb.DedupColName, hb.DedupColTypes, evaluated...)
 	}
 
 	if err := checkHashBuildCanceled(proc); err != nil {
@@ -860,14 +860,22 @@ buildUnits:
 						if ignoreSurvivorRows != nil && ignoreCandidateOwnsKey[k] && !ignoreSurvivorOwnsKey[v] {
 							previousRow := ignoreSurvivorRows[v]
 							if previousRow > 0 {
-								hb.IgnoreRows.Add(uint64(previousRow - 1))
-								recordDuplicate(vecIdx1, vecIdx2+k)
+								rejected := int(previousRow - 1)
+								hb.IgnoreRows.Add(uint64(rejected))
+								// Dedup batches use fixed-size packing. Only the
+								// current batch's evaluated vectors are available.
+								batchIdx, row := rejected/colexec.DefaultBatchSize, rejected%colexec.DefaultBatchSize
+								if batchIdx == vecIdx1 {
+									recordDuplicate(batchIdx, row, hb.curVecs...)
+								} else {
+									recordDuplicate(batchIdx, row)
+								}
 							}
 							ignoreSurvivorRows[v] = int64(i+k) + 1
 							ignoreSurvivorOwnsKey[v] = true
 						} else {
 							hb.IgnoreRows.Add(uint64(i + k))
-							recordDuplicate(vecIdx1, vecIdx2+k)
+							recordDuplicate(vecIdx1, vecIdx2+k, hb.curVecs...)
 						}
 					}
 				} else {

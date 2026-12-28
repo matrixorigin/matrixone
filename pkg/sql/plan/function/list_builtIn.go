@@ -15257,7 +15257,6 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_bool, types.T_varchar},
-				volatile:   true,
 				retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
 				newOp:      func() executeLogicOfOverload { return checkConstraintAssert },
 			},
