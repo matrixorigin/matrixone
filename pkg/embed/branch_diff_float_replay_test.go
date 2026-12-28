@@ -28,7 +28,11 @@ import (
 )
 
 func TestDataBranchDiffReplayFloatRows(t *testing.T) {
-	RunBaseClusterTests(t, func(c Cluster) {
+	// The ISCP executor is process-wide. Release this cluster before the
+	// next test needs to register an executor on its own CN.
+	var cluster SharedTestCluster
+	t.Cleanup(func() { require.NoError(t, cluster.Close()) })
+	cluster.Run(t, startBasicCluster, func(c Cluster) {
 		db := openIcebergTestDB(t, c)
 		defer db.Close()
 
