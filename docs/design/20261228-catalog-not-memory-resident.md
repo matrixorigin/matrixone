@@ -22,7 +22,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | in review |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36613 | in review |
 | **4** | **TN: tables on demand** | | |
-| 4.1 | Detailed design | | planned |
+| 4.1 | Detailed design | #PR41 | in review |
 | 4.2 | Checkpoint, GC, merge and storage usage stop walking all tables | | planned |
 | 4.3 | Load a table when it is opened; compare with the resident one in tests | | planned |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
@@ -154,7 +154,55 @@ The TN catalog holds, for every table, its entry, schemas, object lists, table d
 - **Code that walks every table** must stop doing so. Incremental checkpoints need only the tables changed since the last one, and those are in memory. The global checkpoint has to be produced by merging earlier checkpoints as a stream. GC, `SnapshotMeta`, merge scheduling and storage usage have to read checkpoints or work on the changed tables.
 - **Restart** replays the log for the tables that it mentions, and loads no others.
 
-Sub-item 4.1 is a detailed design. It must define which checkpoints a load may use while they are being merged or garbage collected, and how the global checkpoint is streamed.
+#### Detailed design (item 4.1)
+
+**Terms.** A table is *open* when its `TableEntry` is in the TN catalog. It is *clean* when everything in the entry is also in finished checkpoints, and *dirty* otherwise. Only clean tables without pins can be unloaded.
+
+**1. Opening a table.** `Catalog.OpenTable(ctx, account, db, table)` returns the entry with a pin. If the table is not open, it loads it:
+
+1. Take a *checkpoint view*: the latest global checkpoint and all incremental ones after it, with a reference, so that checkpoint GC does not delete their files during the load.
+2. Read the schema. The commit request has the database and table names, so this is normally a primary-key read of `mo_tables` and a range read of `mo_columns`. If only the ID is known, `mo_tables_logical_id_index` gives the key. A cluster that was upgraded may have tables without a row in that index. For them the load reads the ID column of `mo_tables`.
+3. Read the object lists. Rows in a checkpoint are sorted by (table ID, type, object ID), and its metadata has the range of each table, so this reads a few blocks per checkpoint.
+4. Build the entry, and publish it if no other load did so first.
+
+Steps 2 and 3 use one snapshot. No state can be missed in between: a table that changed after the checkpoint view was taken had to be opened for the change, and concurrent opens of one table share one load.
+
+The catalog tables themselves are always open, so a load never needs itself.
+
+**2. Where tables are opened.** `Handle.handleRequests` runs before the transaction enters the ordered commit queue. It opens and pins every table that the request names, and the transaction keeps the pins until it ends. Later code (`txnDB`, conflict checks, `PrepareCommit`, `ApplyCommit`) finds the entry in memory. A lookup that misses there is a bug and returns an error. Flush, merge, logtail subscription and GC open tables in the same way, but in the background.
+
+**3. Clean and dirty.** The checkpoint already collects a tree of the tables that each transaction changed. A table gets the commit timestamp of its last change (`dirtyTS`). It is clean when
+
+- `dirtyTS` is not after the end of the last finished checkpoint,
+- all its appendable objects are flushed, which a finished checkpoint implies, and
+- it has no uncommitted DDL.
+
+A dropped table stays open until a global checkpoint no longer contains it. The number of such tables depends on the number of recent drops, not on the number of tables.
+
+**4. Code that walks all tables.**
+
+| Code | Today | After 4.2 |
+| --- | --- | --- |
+| Incremental checkpoint | visits every object of every table | visits the tables in the dirty tree of its time range |
+| Global checkpoint | visits every object of every table | merges the previous global checkpoint and the incremental ones as sorted streams |
+| Catalog GC (`GCByTS`) | walks everything | visits open tables only |
+| Disk GC: does the table still exist? | map of all table IDs | set of dropped tables |
+| Merge scheduler | registers every table at startup | registers a table when it is opened |
+| Storage usage of new accounts | walks databases and tables | reads the account's ranges in the checkpoints |
+| Replay: `PreReplayWal`, `postReplayWal`, `ReplayTableRows` | walk every object | done per table when it is opened (4.5) |
+| Inspection and debug commands | walk everything | keep walking, over open tables; a full walk reads the checkpoints |
+
+**Streaming the global checkpoint.** All inputs are sorted by the same key, so a k-way merge needs one block per input in memory. An object can occur several times, once for its creation and once for its deletion. The merge keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold, and all objects of tables and databases dropped before it. The second condition uses the set of dropped tables. The output format is the same, and a test compares both ways of producing it on random histories.
+
+**5. Unloading.** Open tables are in a clock list, with an estimated weight that depends on the number of objects. When the weight exceeds the budget, a background goroutine unloads clean tables without pins. Unloading takes the table's lock, checks both conditions again, and removes the entry. Each entry has a generation, so a late pin on a removed entry fails and opens the table again. If too few tables are clean, the TN requests a checkpoint.
+
+`latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
+
+**6. Databases** need about 1 KB each, and 100,000 databases would need about 100 MB. A database is loaded with its first table and unloaded with its last one. It no longer lists all its tables: `DROP DATABASE` and name conflicts read `mo_tables`.
+
+**7. Restart** (4.5). Replay reads the object lists of the catalog tables, applies the log, and opens the tables that the log mentions. Tables not in the log are not read.
+
+**Order of work.** 4.2 is useful alone and changes no ownership: checkpoints and GC stop depending on resident tables. 4.3 adds `OpenTable` and pins with every table still resident, and compares a loaded table with the resident one in tests. 4.4 starts to unload. 4.5 removes the full load at startup.
 
 ### Memory contract
 
