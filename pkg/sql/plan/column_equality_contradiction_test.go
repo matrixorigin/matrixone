@@ -124,7 +124,7 @@ func BenchmarkFoldContradictedScanFilters(b *testing.B) {
 		union all
 		select n.n_name from nation n join supplier s on n.n_nationkey = s.s_suppkey and n.n_nationkey = s.s_nationkey
 		where s.s_suppkey <> s.s_nationkey`
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"q9", "tpch/q9.sql"},
 		{"q12", "tpch/q12.sql"},
 		{"self-loop", selfLoop},
@@ -136,7 +136,7 @@ func BenchmarkFoldContradictedScanFilters(b *testing.B) {
 			sql = string(text)
 		}
 		b.Run(tc.name+"/pass", func(b *testing.B) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(b)), b, sql)
+			p, err := runOneStmt(newTestOptimizer(b), b, sql)
 			require.NoError(b, err)
 			builder := &QueryBuilder{qry: p.GetQuery()}
 			root := p.GetQuery().Steps[0]
@@ -147,7 +147,7 @@ func BenchmarkFoldContradictedScanFilters(b *testing.B) {
 			}
 		})
 		b.Run(tc.name+"/plan", func(b *testing.B) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(b))
+			opt := newTestOptimizer(b)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {

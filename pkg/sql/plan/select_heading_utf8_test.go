@@ -20,9 +20,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 // #31731: a generated (unaliased) select heading derived from source text can
@@ -43,13 +40,11 @@ func TestLegalUTF8GeneratedHeading(t *testing.T) {
 // UTF-8 for a raw _binary literal projection, while explicit aliases, CJK text
 // and catalog column identity/provenance stay byte-identical.
 func TestBuildPlanGeneratedHeadingsAreLegalUTF8(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	headingsOf := func(sql string) []string {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
+		p := mustBuildPlan(t, ctx, stmt)
 		hs := p.GetQuery().GetHeadings()
 		require.NotEmpty(t, hs)
 		return hs
@@ -78,13 +73,11 @@ func TestBuildPlanGeneratedHeadingsAreLegalUTF8(t *testing.T) {
 // generated forms; explicit user aliases, catalog identifiers and provenance
 // stay byte-identical.
 func TestBuildPlanRollupWindowGeneratedHeadingsAreLegalUTF8(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	headingsOf := func(sql string) []string {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
+		p := mustBuildPlan(t, ctx, stmt)
 		hs := p.GetQuery().GetHeadings()
 		require.NotEmpty(t, hs)
 		return hs

@@ -38,8 +38,7 @@ func TestCRC32AcceptsScalarArgumentsWithoutChangingStringDomains(t *testing.T) {
 		{name: "double", typ: types.T_float64.ToType()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "crc32", []types.Type{tc.typ})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "crc32", []types.Type{tc.typ})
 			require.True(t, resolved.needCast)
 			require.Len(t, resolved.targetTypes, 1)
 			require.Equal(t, types.T_varchar, resolved.targetTypes[0].Oid)
@@ -57,8 +56,7 @@ func TestCRC32AcceptsScalarArgumentsWithoutChangingStringDomains(t *testing.T) {
 		types.T_array_float32,
 	} {
 		t.Run(typ.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "crc32", []types.Type{typ.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "crc32", []types.Type{typ.ToType()})
 			require.False(t, resolved.needCast)
 		})
 	}
@@ -119,8 +117,7 @@ func TestCRC32ExecutionIdentityPreservesLegacyJSON(t *testing.T) {
 		{types.T_json, 0}, {types.T_any, 0},
 		{types.T_varchar, 0}, {types.T_varbinary, 0}, {types.T_int64, 0},
 	} {
-		resolved, err := GetFunctionByName(proc.Ctx, "crc32", []types.Type{tc.typ.ToType()})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, proc.Ctx, "crc32", []types.Type{tc.typ.ToType()})
 		require.Equal(t, EncodeOverloadID(CRC32, tc.overload), resolved.GetEncodedOverloadID())
 	}
 }

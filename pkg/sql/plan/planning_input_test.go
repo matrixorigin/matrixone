@@ -29,8 +29,7 @@ import (
 )
 
 func TestPlanningInputIsSingleUseAndRootOwned(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select 1 from nation", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select 1 from nation")
 	defer stmt.Free()
 	root := stmt.(*tree.Select)
 	other := &tree.Select{Select: root.Select}
@@ -60,8 +59,7 @@ func TestPlanningInputIsSingleUseAndRootOwned(t *testing.T) {
 	require.EqualValues(t, 1, successes.Load())
 	require.True(t, NewPlanningInput(root, intent, nil).claim(root))
 	for _, sql := range []string{"select ?", "select now(?)", "select 1 where exists (select ?)"} {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		func() {
 			defer stmt.Free()
 			require.Nil(t, NewPlanningInput(stmt.(*tree.Select), intent, nil), sql)
@@ -202,8 +200,7 @@ func TestPlanningInputSkipsOnlyProvedScanFreeRoots(t *testing.T) {
 		{"with n as (select 1 from nation) select 1", true}, {"select ?", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			require.Equal(t, tc.possible, PlanningInputMayUseIndex(stmt.(*tree.Select)))
 			if !tc.possible {

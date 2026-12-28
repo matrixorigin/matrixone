@@ -60,8 +60,7 @@ func TestSetMixedInComparisonDomains(t *testing.T) {
 				makePlan2Int64ConstExprWithType(1),
 				makePlan2StringConstExprWithType("x"),
 			}}}}
-			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), list})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), list})
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{input})
 			require.NoError(t, err)
 			defer free()

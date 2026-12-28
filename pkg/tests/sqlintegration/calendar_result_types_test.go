@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,10 +31,8 @@ func TestCalendarResultWireAndCTAS(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -41,8 +40,7 @@ func TestCalendarResultWireAndCTAS(t *testing.T) {
 		const schema = "calendar_result_types"
 		exec := func(q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		exec("drop database if exists " + schema)
 		exec("create database " + schema)

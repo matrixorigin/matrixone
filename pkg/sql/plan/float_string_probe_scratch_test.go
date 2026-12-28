@@ -105,8 +105,7 @@ func TestLegacyFloatScratchFoldReset(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
 	ctx := compiler.GetContext()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		e, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, ctx, name, args)
 		return e
 	}
 	cast := func(input *planpb.Expr, typ types.Type) *planpb.Expr {
@@ -208,8 +207,7 @@ func TestLegacyFloatScratchFoldReset(t *testing.T) {
 
 func TestLegacyFloatScratchMatchesOracle(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
-	source, err := BindFuncExprImplByPlanExpr(compiler.GetContext(), "from_unixtime", []*planpb.Expr{makePlan2Int64ConstExprWithType(0)})
-	require.NoError(t, err)
+	source := mustBindFunction(t, compiler.GetContext(), "from_unixtime", []*planpb.Expr{makePlan2Int64ConstExprWithType(0)})
 	source.AuxId = 42
 	source.GetF().Args[0].AuxId = -3
 	source.GetF().Args[0].PreparedNumeric = &planpb.PreparedNumericMetadata{ProvisionalResultPeer: true}
@@ -333,8 +331,7 @@ func TestLegacyFloatScratchTerminalCleanup(t *testing.T) {
 
 func TestLegacyFloatScratchIndependentReaders(t *testing.T) {
 	compilers := []*MockCompilerContext{floatCatalogCompiler(t), floatCatalogCompiler(t)}
-	source, err := BindFuncExprImplByPlanExpr(compilers[0].GetContext(), "from_unixtime", []*planpb.Expr{makePlan2Int64ConstExprWithType(0)})
-	require.NoError(t, err)
+	source := mustBindFunction(t, compilers[0].GetContext(), "from_unixtime", []*planpb.Expr{makePlan2Int64ConstExprWithType(0)})
 	before, err := proto.Marshal(source)
 	require.NoError(t, err)
 	type result struct {
@@ -400,8 +397,7 @@ func TestLegacyFloatScratchInterruptedIslandsReuse(t *testing.T) {
 			compiler.GetProcess().GetSessionInfo().TimeZone = time.UTC
 			compiler.GetProcess().GetSessionInfo().LCTimeNames = "en_US"
 			bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-				e, err := BindFuncExprImplByPlanExpr(originalContext, name, args)
-				require.NoError(t, err)
+				e := mustBindFunction(t, originalContext, name, args)
 				return e
 			}
 			temporal := bind("date_format", bind("from_unixtime", makePlan2Int64ConstExprWithType(0)), makePlan2StringConstExprWithType("%M %H"))
@@ -501,8 +497,7 @@ func TestLegacyFloatScratchInterruptedIslandsReuse(t *testing.T) {
 
 func TestLegacyFloatScratchRebuildAfterRejectedBind(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
-	source, err := BindFuncExprImplByPlanExpr(compiler.GetContext(), "+", []*planpb.Expr{makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
-	require.NoError(t, err)
+	source := mustBindFunction(t, compiler.GetContext(), "+", []*planpb.Expr{makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2)})
 	want, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(source), legacyFloatSessionProbeProcess(compiler, 0), false, true)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), want.GetLit().GetI64Val())

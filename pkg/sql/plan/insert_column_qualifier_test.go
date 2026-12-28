@@ -126,8 +126,6 @@ func TestOndupValuesQualifiedTarget(t *testing.T) {
 }
 
 func TestBuildInsertOndupValuesQualifiedTarget(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	_, err := runOneStmt(mock, t,
-		"insert into dept(deptno, loc) values (10, 'new') on duplicate key update loc = values(dept.loc)")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	mustPlan(t, mock, "insert into dept(deptno, loc) values (10, 'new') on duplicate key update loc = values(dept.loc)")
 }

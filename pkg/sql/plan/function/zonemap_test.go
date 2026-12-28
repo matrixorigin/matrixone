@@ -90,8 +90,7 @@ func TestZoneMapStatementConstantPolicy(t *testing.T) {
 		})
 	}
 	for _, name := range []string{"current_timestamp", "localtime", "rand"} {
-		f, err := GetFunctionByName(context.Background(), name, nil)
-		require.NoError(t, err)
+		f := mustResolveFunction(t, context.Background(), name, nil)
 		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: f.GetEncodedOverloadID(), ObjName: name}}}}
 		require.False(t, IsConstant(expr, false), "prepare-time fold must retain statement time and volatility")
 		require.Equal(t, name != "rand", IsStatementConstant(expr))

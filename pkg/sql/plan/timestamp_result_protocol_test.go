@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +41,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 		for oid, inputType := range []types.T{types.T_date, types.T_datetime, types.T_timestamp, types.T_varchar, types.T_char} {
 			for _, legacy := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s/%s/legacy%t", zone, inputType, legacy), func(t *testing.T) {
-					proc := newPlanTestProcess(t)
+					proc := testutil.NewPlanProcess(t)
 					proc.GetSessionInfo().TimeZone = zone
 					dt, err := types.ParseDatetime("2024-02-29 12:34:56.123456", 6)
 					require.NoError(t, err)
@@ -65,8 +66,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 					}
 					input.SetRowCount(2)
 					col := &planpb.Expr{Typ: input.Vecs[0].GetType().PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
-					expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, "timestamp", []*planpb.Expr{col})
-					require.NoError(t, err)
+					expr := mustBindFunction(t, proc.Ctx, "timestamp", []*planpb.Expr{col})
 					require.Equal(t, function.EncodeOverloadID(function.TIMESTAMP, int32(oid+6)), expr.GetF().Func.Obj)
 					if legacy {
 						expr.GetF().Func.Obj = function.EncodeOverloadID(function.TIMESTAMP, int32(oid))
@@ -80,8 +80,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 					require.NoError(t, err)
 					require.False(t, features.InvalidTemporalResultContract)
 					require.Equal(t, !legacy, features.TimestampDatetimeResultContracts)
-					exec, err := colexec.NewExpressionExecutor(proc, decoded)
-					require.NoError(t, err)
+					exec := mustNewExecutor(t, proc, decoded)
 					defer exec.Free()
 					for _, mask := range [][]bool{nil, {false, true}, nil} {
 						result, err := exec.Eval(proc, []*batch.Batch{input}, boolSelection(mask))
@@ -107,7 +106,7 @@ func TestTimestampSerializedResultContracts(t *testing.T) {
 }
 
 func TestTimestampRejectsMismatchedSerializedResults(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, oid := range []int32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10} {
 		want := types.T_datetime
 		if oid >= 5 {
@@ -123,7 +122,7 @@ func TestTimestampRejectsMismatchedSerializedResults(t *testing.T) {
 }
 
 func TestTimestampPersistedAdmissionAndFoldedView(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	keys := []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor, moruntime.PersistedExpressionProtocolAuthoringFloor}
@@ -137,8 +136,7 @@ func TestTimestampPersistedAdmissionAndFoldedView(t *testing.T) {
 			}
 		})
 	}
-	expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, "timestamp", []*planpb.Expr{{Typ: types.T_datetime.ToTypeWithScale(3).PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, proc.Ctx, "timestamp", []*planpb.Expr{{Typ: types.T_datetime.ToTypeWithScale(3).PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}})
 	owners := map[string]any{
 		"default":                              &planpb.TableDef{Cols: []*planpb.ColDef{{Default: &planpb.Default{Expr: expr}}}},
 		"on update":                            &planpb.TableDef{Cols: []*planpb.ColDef{{OnUpdate: &planpb.OnUpdate{Expr: expr}}}},
@@ -212,9 +210,8 @@ func TestCTASPopulationProtocolSurvivesQueryReleaseAndFolding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, prepared := range []bool{false, true} {
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-				require.NoError(t, err)
+				ctx := newTestCompiler(t, false)
+				stmt := mustParseStmt(t, t.Context(), tc.sql)
 				defer stmt.Free()
 				p, err := BuildPlan(ctx, stmt, prepared, nil)
 				require.NoError(t, err)
@@ -245,7 +242,7 @@ func TestCTASPopulationProtocolSurvivesQueryReleaseAndFolding(t *testing.T) {
 }
 
 func TestCTASPopulationProtocolSurvivesStoredViewExpansion(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := moruntime.ServiceRuntime(ctx.GetProcess().GetService())
 	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor, moruntime.PersistedExpressionProtocolAuthoringFloor} {
 		old, exists := rt.GetGlobalVariables(key)
@@ -259,11 +256,9 @@ func TestCTASPopulationProtocolSurvivesStoredViewExpansion(t *testing.T) {
 		rt.SetGlobalVariables(key, defines.MORPCVersion122)
 	}
 	build := func(sql string) *Plan {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
-		p, err := BuildPlan(&rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}, stmt)
 		return p
 	}
 	created := build("create view select_test.v_ctas_protocol as select cast(timestamp('2024-02-29 12:34:56.123') as datetime(3)) x, cast(5.678 as decimal(10,3)) div cast(2 as unsigned) q")

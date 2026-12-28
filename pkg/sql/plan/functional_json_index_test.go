@@ -23,7 +23,7 @@ import (
 )
 
 func TestFunctionalJSONTextEligibility(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	rt := runtime.ServiceRuntime(ctx.GetProcess().GetService())
 	old, had := rt.GetGlobalVariables(runtime.MOProtocolVersion)
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)

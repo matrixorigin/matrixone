@@ -35,8 +35,7 @@ func TestPreparedMultiInsertLockRowsMatchPrimaryKeyType(t *testing.T) {
 		"values (n_nationkey + ?, n_name, n_comment) else into test_idx (n_nationkey, n_name) " +
 		"values (n_nationkey + ?, n_name) select n_nationkey, n_name, n_comment from nation " +
 		"where n_nationkey >= ?"
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, fmt.Sprintf("prepare stmt1 from '%s'", sql))
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, fmt.Sprintf("prepare stmt1 from '%s'", sql))
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	preservedWrites := preparedDMLWriteExpressions(prepare.Plan.GetQuery())
@@ -110,10 +109,8 @@ func collectFilterNodes(qry *plan.Query, root int32, out *[]*plan.Node) {
 }
 
 func TestMultiInsertUnconditionalFansOutOverOneSink(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert all into dept into t2 (a, b) values (deptno, deptno + 1) select deptno, dname, loc from dept")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert all into dept into t2 (a, b) values (deptno, deptno + 1) select deptno, dname, loc from dept")
 	qry := logicPlan.GetQuery()
 	require.Equal(t, plan.Query_INSERT, qry.StmtType)
 
@@ -145,14 +142,12 @@ func TestMultiInsertUnconditionalFansOutOverOneSink(t *testing.T) {
 }
 
 func TestMultiInsertFirstAndElseRouting(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert first"+
-			" when deptno < 10 then into t2 (a, b) values (deptno, deptno)"+
-			" when deptno < 20 then into t3 (a) values (deptno)"+
-			" else into dept (deptno, dname) values (deptno * 2, dname)"+
-			" select deptno, dname, loc from dept")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert first"+
+		" when deptno < 10 then into t2 (a, b) values (deptno, deptno)"+
+		" when deptno < 20 then into t3 (a) values (deptno)"+
+		" else into dept (deptno, dname) values (deptno * 2, dname)"+
+		" select deptno, dname, loc from dept")
 	qry := logicPlan.GetQuery()
 	require.Len(t, qry.Steps, 4)
 
@@ -198,14 +193,12 @@ func TestMultiInsertFirstAndElseRouting(t *testing.T) {
 // if(route >= 0, route, ...), and EvalIff evaluates a false branch only on the
 // rows whose condition was false.
 func TestMultiInsertFirstMasksLaterConditions(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert first"+
-			" when deptno < 1 then into t3 (a) values (deptno)"+
-			" when deptno < 2 then into t2 (a, b) values (deptno, deptno)"+
-			" when deptno < 3 then into dept (deptno, dname) values (deptno, dname)"+
-			" select deptno, dname from dept")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert first"+
+		" when deptno < 1 then into t3 (a) values (deptno)"+
+		" when deptno < 2 then into t2 (a, b) values (deptno, deptno)"+
+		" when deptno < 3 then into dept (deptno, dname) values (deptno, dname)"+
+		" select deptno, dname from dept")
 	qry := logicPlan.GetQuery()
 
 	// The route is one nested chain, outermost WHEN first:
@@ -295,15 +288,13 @@ func TestMultiInsertFirstMasksLaterConditions(t *testing.T) {
 // breaks INSERT FIRST partitioning and makes two INTOs of one WHEN disagree
 // whenever the predicate is volatile (rand()).
 func TestMultiInsertEvaluatesEachWhenOnce(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert first"+
-			" when deptno < 10 then into t2 (a, b) values (deptno, deptno)"+
-			"                       into t3 (a) values (deptno)"+
-			" when deptno < 20 then into dept (deptno, dname) values (deptno, dname)"+
-			" else into t2 (a, b) values (deptno * 2, deptno)"+
-			" select deptno, dname from dept")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert first"+
+		" when deptno < 10 then into t2 (a, b) values (deptno, deptno)"+
+		"                       into t3 (a) values (deptno)"+
+		" when deptno < 20 then into dept (deptno, dname) values (deptno, dname)"+
+		" else into t2 (a, b) values (deptno * 2, deptno)"+
+		" select deptno, dname from dept")
 	qry := logicPlan.GetQuery()
 
 	// The comparison that implements each WHEN appears exactly once in the whole
@@ -363,13 +354,11 @@ func TestMultiInsertEvaluatesEachWhenOnce(t *testing.T) {
 }
 
 func TestMultiInsertAllConditionalDoesNotExcludeEarlierBranches(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert all"+
-			" when deptno < 10 then into t2 (a, b) values (deptno, deptno)"+
-			" when dname = 'x' then into t3 (a) values (deptno)"+
-			" select deptno, dname from dept")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert all"+
+		" when deptno < 10 then into t2 (a, b) values (deptno, deptno)"+
+		" when dname = 'x' then into t3 (a) values (deptno)"+
+		" select deptno, dname from dept")
 	qry := logicPlan.GetQuery()
 	require.Len(t, qry.Steps, 3)
 	for _, step := range qry.Steps[1:] {
@@ -381,23 +370,19 @@ func TestMultiInsertAllConditionalDoesNotExcludeEarlierBranches(t *testing.T) {
 }
 
 func TestMultiInsertPositionalTargetUsesEverySourceColumn(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert all into t3 into t2 (b, a) values (a + 1, a) select a from t3 where a > 0")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert all into t3 into t2 (b, a) values (a + 1, a) select a from t3 where a > 0")
 	require.Len(t, logicPlan.GetQuery().Steps, 3)
 }
 
 func TestMultiInsertWithClauseFeedsSource(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"with s as (select deptno, dname from dept) insert all into t2 (a, b) values (deptno, deptno) select * from s")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "with s as (select deptno, dname from dept) insert all into t2 (a, b) values (deptno, deptno) select * from s")
 	require.Len(t, logicPlan.GetQuery().Steps, 2)
 }
 
 func TestMultiInsertRejectsUnsupportedTargets(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		sql string
 		msg string
@@ -435,7 +420,7 @@ func TestMultiInsertRejectsUnsupportedTargets(t *testing.T) {
 		require.Contains(t, err.Error(), test.msg, test.sql)
 	}
 
-	clusterMock := NewMockOptimizer(true, newPlanTestProcess(t))
+	clusterMock := newTestOptimizer(t)
 	clusterMock.ctxt.tables["t2"].TableType = catalog.SystemClusterRel
 	_, err := runOneStmt(clusterMock, t,
 		"insert all into t2 (a, b) values (deptno, dname) select deptno, dname from dept")
@@ -443,13 +428,11 @@ func TestMultiInsertRejectsUnsupportedTargets(t *testing.T) {
 }
 
 func TestMultiInsertSameTableMergesIntoOneWritePipeline(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert first"+
-			" when deptno < 10 then into dept (deptno, dname) values (deptno, dname)"+
-			" else into dept (deptno) values (deptno + 100)"+
-			" select deptno, dname from dept")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert first"+
+		" when deptno < 10 then into dept (deptno, dname) values (deptno, dname)"+
+		" else into dept (deptno) values (deptno + 100)"+
+		" select deptno, dname from dept")
 	qry := logicPlan.GetQuery()
 
 	// Both clauses write dept: one sink step plus ONE write step, whose input is
@@ -480,7 +463,7 @@ func TestMultiInsertSameTableMergesIntoOneWritePipeline(t *testing.T) {
 }
 
 func TestMultiInsertSameTableMixedColumnListsRejectsMissingNotNull(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// t2.b is NOT NULL without a default: a clause that leaves it out cannot be
 	// widened, exactly like "insert into t2 (a) ..." fails.
 	_, err := runOneStmt(mock, t,
@@ -490,15 +473,14 @@ func TestMultiInsertSameTableMixedColumnListsRejectsMissingNotNull(t *testing.T)
 }
 
 func TestMultiInsertKeepsIrregularIndexMaintenance(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		// single clause
 		"insert all into docs_ft (id, body) values (deptno, dname) select deptno, dname from dept",
 		// two clauses merged into one write pipeline
 		"insert all into docs_ft (id, body) values (deptno, dname) into docs_ft (id, body) values (deptno + 10, loc) select deptno, dname, loc from dept",
 	} {
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		logicPlan := mustPlan(t, mock, sql)
 		qry := logicPlan.GetQuery()
 
 		// The fulltext index is not a MULTI_UPDATE target; it is maintained by
@@ -527,7 +509,7 @@ func TestMultiInsertKeepsIrregularIndexMaintenance(t *testing.T) {
 // the sink, so the branch SINK_SCAN has to be registered for positional repair.
 // Before that registration this shape produced an out-of-range panic at runtime.
 func TestMultiInsertBranchSinkScansAreRepositionedAfterSinkPruning(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		// only the 2nd source column is written
 		"insert all into t3 (a) values (dname) select deptno, dname from dept",
@@ -536,8 +518,7 @@ func TestMultiInsertBranchSinkScansAreRepositionedAfterSinkPruning(t *testing.T)
 		// a later column referenced only by a WHEN
 		"insert first when loc > 0 then into t3 (a) values (loc) select deptno, dname, loc from dept",
 	} {
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		logicPlan := mustPlan(t, mock, sql)
 		qry := logicPlan.GetQuery()
 
 		sinkWidth := len(qry.Nodes[qry.Steps[0]].ProjectList)
@@ -588,7 +569,7 @@ func TestClassifyAutoIncrValue(t *testing.T) {
 }
 
 func TestMultiInsertRejectsTooManyTargets(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	clause := " into t3 (a) values (deptno)"
 	var sb strings.Builder
 	sb.WriteString("insert all")
@@ -605,10 +586,7 @@ func TestMultiInsertRejectsTooManyTargets(t *testing.T) {
 // so every representation of zero and NULL counts as "generated" in the default
 // sql_mode, whatever literal the user wrote.
 func TestMultiInsertMergedAutoIncrRejectsGeneratedMixes(t *testing.T) {
-	rejected := []struct {
-		name string
-		sql  string
-	}{
+	rejected := []namedSQL{
 		{"null and literal", "insert all into auto_t (seq, val) values (null, a) into auto_t (seq, val) values (5, a) select a from t3"},
 		{"int zero and literal", "insert all into auto_t (seq, val) values (0, a) into auto_t (seq, val) values (5, a) select a from t3"},
 		{"float zero and literal", "insert all into auto_t (seq, val) values (0.0, a) into auto_t (seq, val) values (5, a) select a from t3"},
@@ -618,25 +596,21 @@ func TestMultiInsertMergedAutoIncrRejectsGeneratedMixes(t *testing.T) {
 	}
 	for _, test := range rejected {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, test.sql)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "auto_increment")
 		})
 	}
 
-	accepted := []struct {
-		name string
-		sql  string
-	}{
+	accepted := []namedSQL{
 		{"all generated", "insert all into auto_t (val) values (a) into auto_t (val) values (a + 1) select a from t3"},
 		{"all non-zero literals", "insert all into auto_t (seq, val) values (5, a) into auto_t (seq, val) values (6, a) select a from t3"},
 	}
 	for _, test := range accepted {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			_, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			mustPlan(t, mock, test.sql)
 		})
 	}
 }
@@ -658,7 +632,7 @@ func TestMultiInsertMergedAutoIncrRejectsGeneratedMixes(t *testing.T) {
 // route expression is O(M + W).
 func TestMultiInsertFirstRoutingWorkIsLinear(t *testing.T) {
 	planWork := func(whens int) (exprs int, projects int, widest int) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		var sb strings.Builder
 		sb.WriteString("insert first")
 		for i := 0; i < whens; i++ {
@@ -678,8 +652,7 @@ func TestMultiInsertFirstRoutingWorkIsLinear(t *testing.T) {
 			sb.WriteString(strconv.Itoa(i))
 		}
 		sb.WriteString(" from dept")
-		logicPlan, err := runOneStmt(mock, t, sb.String())
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sb.String())
 
 		var walk func(*plan.Expr)
 		walk = func(expr *plan.Expr) {
@@ -759,10 +732,7 @@ func runOneStmtWithRewriteHints(opt Optimizer, t *testing.T, sql string) (*Plan,
 // branch subquery is under test.
 func TestMultiInsertBranchSubqueriesObeyRewritePolicy(t *testing.T) {
 	const hint = `/*+ {"rewrites": {"tpch.dept": "select 1 as x"}} */ `
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{
 			"WHEN subquery",
 			"insert all when exists (select 1 from dept where deptno = 1)" +
@@ -776,12 +746,12 @@ func TestMultiInsertBranchSubqueriesObeyRewritePolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// the control: without the rewrite the statement plans
-			_, err := runOneStmtWithRewriteHints(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			_, err := runOneStmtWithRewriteHints(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 
 			// under the rewrite the subquery reads the rewritten relation,
 			// which has no deptno, so planning must fail
-			_, err = runOneStmtWithRewriteHints(NewMockOptimizer(true, newPlanTestProcess(t)), t, hint+tc.sql)
+			_, err = runOneStmtWithRewriteHints(newTestOptimizer(t), t, hint+tc.sql)
 			require.Error(t, err, "the branch subquery bypassed the rewrite policy")
 			require.Contains(t, err.Error(), "deptno")
 		})
@@ -793,10 +763,7 @@ func TestMultiInsertBranchSubqueriesObeyRewritePolicy(t *testing.T) {
 // are reads by that statement. Binding them in a fresh root context made the
 // CTE name unresolvable.
 func TestMultiInsertBranchSubqueriesSeeStatementCTEs(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{
 			"WHEN subquery",
 			"with vip as (select n_nationkey as k from nation where n_nationkey < 5)" +
@@ -811,8 +778,7 @@ func TestMultiInsertBranchSubqueriesSeeStatementCTEs(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			testDeepCopy(logicPlan)
 		})
 	}
@@ -865,7 +831,7 @@ func TestMultiInsertBranchSubqueriesSeeStatementScopeOnly(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			logicPlan, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			if tc.wantErr == "" {
 				require.NoError(t, err, "a statement CTE must be visible to the branch")
 				testDeepCopy(logicPlan)
@@ -910,11 +876,11 @@ func TestMultiInsertStatementCTEObeysRewritePolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// the control: without the policy the statement plans
-			_, err := runOneStmtWithRewriteHints(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			_, err := runOneStmtWithRewriteHints(newTestOptimizer(t), t, tc.sql)
 			require.NoError(t, err)
 
 			// under the policy the CTE body must not reach the raw base table
-			_, err = runOneStmtWithRewriteHints(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.hint+tc.sql)
+			_, err = runOneStmtWithRewriteHints(newTestOptimizer(t), t, tc.hint+tc.sql)
 			require.Error(t, err, "the statement CTE body bypassed the rewrite policy")
 		})
 	}

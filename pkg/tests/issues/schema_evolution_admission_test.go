@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -154,10 +155,8 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 
-	cn0, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	cn1, err := cluster.GetCNService(1)
-	require.NoError(t, err)
+	cn0 := testutils.RequireCN(t, cluster, 0)
+	cn1 := testutils.RequireCN(t, cluster, 1)
 	cn0SQL := cn0.RawService().(cnservice.Service).GetSQLExecutor()
 	options := executor.Options{}.WithAccountID(catalog.System_Account).
 		WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)
@@ -192,8 +191,7 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 	ts, ok := originService.GetTaskService()
 	require.True(t, ok)
 
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", owner.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	db := testutils.OpenCN(t, owner)
 	defer db.Close()
 	for _, name := range []string{"recover", "shutdown"} {
 		t.Run(name, func(t *testing.T) {
@@ -272,13 +270,10 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 
-	cn0, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	cn1, err := cluster.GetCNService(1)
-	require.NoError(t, err)
+	cn0 := testutils.RequireCN(t, cluster, 0)
+	cn1 := testutils.RequireCN(t, cluster, 1)
 	connect := func(cn embed.ServiceOperator) *sql.DB {
-		db, err := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		return db
 	}
@@ -301,10 +296,10 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 	}
 	publisher := connect(origin)
 
-	execSQLRequire(t, ctx, writer, "create account pub_unlock_reader admin_name 'admin' identified by '111'")
-	execSQLRequire(t, ctx, writer, "create database pub_unlock_db")
-	execSQLRequire(t, ctx, writer, "create table pub_unlock_db.src (id int primary key)")
-	execSQLRequire(t, ctx, writer, "create table pub_unlock_db.other (id int primary key)")
+	testutils.RequireExec(t, ctx, writer, "create account pub_unlock_reader admin_name 'admin' identified by '111'")
+	testutils.RequireExec(t, ctx, writer, "create database pub_unlock_db")
+	testutils.RequireExec(t, ctx, writer, "create table pub_unlock_db.src (id int primary key)")
+	testutils.RequireExec(t, ctx, writer, "create table pub_unlock_db.other (id int primary key)")
 	const create = "create publication pub_unlock database pub_unlock_db account pub_unlock_reader"
 	for _, step := range []struct {
 		name, statement, tables string
@@ -318,8 +313,8 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 	} {
 		if !t.Run(step.name, func(t *testing.T) {
 			if step.name == "restore" {
-				execSQLRequire(t, ctx, writer, "create snapshot pub_unlock_snap for database pub_unlock_db")
-				execSQLRequire(t, ctx, writer, "drop publication pub_unlock")
+				testutils.RequireExec(t, ctx, writer, "create snapshot pub_unlock_snap for database pub_unlock_db")
+				testutils.RequireExec(t, ctx, writer, "drop publication pub_unlock")
 			}
 
 			holder, err := writer.BeginTx(ctx, nil)
@@ -408,23 +403,20 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
 		connect := func(cn embed.ServiceOperator) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
+			db := testutils.OpenMySQL(t, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
 				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		writer, publisher := connect(cn0), connect(cn1)
-		execSQLRequire(t, ctx, writer, "create account evo_admit_sub admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, writer, "create database evo_admit_db")
-		execSQLRequire(t, ctx, writer, "create table evo_admit_db.src (id int primary key)")
-		execSQLRequire(t, ctx, writer, "create database evo_admit_writer")
-		execSQLRequire(t, ctx, writer, "create table evo_admit_writer.marker (id int primary key)")
+		testutils.RequireExec(t, ctx, writer, "create account evo_admit_sub admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, writer, "create database evo_admit_db")
+		testutils.RequireExec(t, ctx, writer, "create table evo_admit_db.src (id int primary key)")
+		testutils.RequireExec(t, ctx, writer, "create database evo_admit_writer")
+		testutils.RequireExec(t, ctx, writer, "create table evo_admit_writer.marker (id int primary key)")
 		t.Cleanup(func() {
 			clean, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
@@ -444,8 +436,8 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 		} {
 			if !t.Run(step.name, func(t *testing.T) {
 				if step.name == "restore" {
-					execSQLRequire(t, ctx, writer, "create snapshot evo_admit_snap for database evo_admit_db")
-					execSQLRequire(t, ctx, writer, "drop publication evo_admit_pub")
+					testutils.RequireExec(t, ctx, writer, "create snapshot evo_admit_snap for database evo_admit_db")
+					testutils.RequireExec(t, ctx, writer, "drop publication evo_admit_pub")
 				}
 				holder, err := writer.BeginTx(ctx, nil)
 				require.NoError(t, err)
@@ -464,8 +456,7 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 					return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
 				}, 15*time.Second, 10*time.Millisecond)
 				// A write makes the holder publish a commit timestamp when it releases the lock.
-				_, err = holder.ExecContext(ctx, "insert into evo_admit_writer.marker values (1)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, holder, "insert into evo_admit_writer.marker values (1)")
 				require.NoError(t, holder.Commit())
 				select {
 				case err := <-done:
@@ -478,7 +469,7 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 				require.NoError(t, publisher.QueryRowContext(ctx,
 					"select table_list from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'evo_admit_pub'").Scan(&tables))
 				require.Equal(t, step.tables, tables)
-				execSQLRequire(t, ctx, writer, "delete from evo_admit_writer.marker")
+				testutils.RequireExec(t, ctx, writer, "delete from evo_admit_writer.marker")
 			}) {
 				break
 			}
@@ -508,7 +499,7 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 			// mo_database('evo_admit_db'), so it commits and removes mo_pubs/mo_subs
 			// before ALTER acquires the admission lock and rechecks the publication.
 			// With scope metadata persisted, a missing row requires a transaction retry.
-			execSQLRequire(t, ctx, writer, "drop publication evo_admit_pub")
+			testutils.RequireExec(t, ctx, writer, "drop publication evo_admit_pub")
 			require.NoError(t, holder.Commit())
 
 			select {
@@ -546,8 +537,7 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 	}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
 	service := cn.RawService().(cnservice.Service)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
@@ -557,13 +547,12 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 	}, 30*time.Second, 20*time.Millisecond)
 
 	port := cn.GetServiceConfig().CN.Frontend.Port
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	defer db.Close()
-	execSQLRequire(t, ctx, db, "create database cdc_admission_src")
-	execSQLRequire(t, ctx, db, "create table cdc_admission_src.t (id int primary key)")
-	execSQLRequire(t, ctx, db, "create database cdc_admission_dst")
-	execSQLRequire(t, ctx, db, "create pitr cdc_admission_pitr for database cdc_admission_src range 3 'h' internal")
+	testutils.RequireExec(t, ctx, db, "create database cdc_admission_src")
+	testutils.RequireExec(t, ctx, db, "create table cdc_admission_src.t (id int primary key)")
+	testutils.RequireExec(t, ctx, db, "create database cdc_admission_dst")
+	testutils.RequireExec(t, ctx, db, "create pitr cdc_admission_pitr for database cdc_admission_src range 3 'h' internal")
 	uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", port)
 	readTasks := func(t *testing.T) (covered, registered int) {
 		t.Helper()
@@ -575,8 +564,7 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 	}
 
 	t.Run("account scope rejects database retention", func(t *testing.T) {
-		sourceDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/cdc_admission_src", port))
-		require.NoError(t, err)
+		sourceDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/cdc_admission_src", port))
 		defer sourceDB.Close()
 		statement := fmt.Sprintf("create cdc cdc_admission_account '%s' 'matrixone' '%s' '*.*' {'Level'='account','NoFull'='true'} internal", uri, uri)
 		_, err = sourceDB.ExecContext(ctx, statement)
@@ -679,7 +667,7 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 	t.Run("contended registration does not stall task storage", func(t *testing.T) {
 		ts, ok := service.GetTaskService()
 		require.True(t, ok)
-		execSQLRequire(t, ctx, db, "create table cdc_admission_src.wait_marker (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table cdc_admission_src.wait_marker (id int primary key)")
 		const heartbeatID = "admission-heartbeat"
 		_, err := ts.GetStorage().AddDaemonTask(ctx, task.DaemonTask{
 			Metadata: task.TaskMetadata{ID: heartbeatID, Executor: task.TaskCode_TestOnly},
@@ -785,7 +773,7 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 	t.Run("rollback after daemon write", func(t *testing.T) {
 		taskService, ok := service.GetTaskService()
 		require.True(t, ok)
-		execSQLRequire(t, ctx, db, "create table cdc_admission_src.rollback_marker (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table cdc_admission_src.rollback_marker (id int primary key)")
 		const taskID = "cdc-admission-rollback"
 		_, err := taskService.AddCDCTask(ctx, task.TaskMetadata{ID: taskID},
 			&task.Details{AccountID: catalog.System_Account, Account: "sys", Details: &task.Details_CreateCdc{
@@ -829,8 +817,8 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "drop pitr if exists cdc_admission_pitr")
-			execSQLRequire(t, ctx, db, "create pitr cdc_admission_pitr for database cdc_admission_src range 3 'h' internal")
+			testutils.RequireExec(t, ctx, db, "drop pitr if exists cdc_admission_pitr")
+			testutils.RequireExec(t, ctx, db, "create pitr cdc_admission_pitr for database cdc_admission_src range 3 'h' internal")
 			beforeCovered, beforeRegistered := readTasks(t)
 			release := holdAdmission(t)
 			released := false
@@ -849,7 +837,7 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 				return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
 			}, 15*time.Second, 10*time.Millisecond)
 
-			execSQLRequire(t, ctx, db, "alter pitr cdc_admission_pitr range 1 'h'")
+			testutils.RequireExec(t, ctx, db, "alter pitr cdc_admission_pitr range 1 'h'")
 			released = true
 			release()
 
@@ -867,11 +855,11 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 	}
 
 	t.Run("table recreated with stale pitr during wait", func(t *testing.T) {
-		execSQLRequire(t, ctx, db, "drop pitr if exists cdc_admission_pitr")
-		execSQLRequire(t, ctx, db, "drop pitr if exists cdc_admission_tbl_pitr")
-		execSQLRequire(t, ctx, db, "drop table if exists cdc_admission_src.t_recreate")
-		execSQLRequire(t, ctx, db, "create table cdc_admission_src.t_recreate (id int primary key)")
-		execSQLRequire(t, ctx, db, "create pitr cdc_admission_tbl_pitr for table cdc_admission_src t_recreate range 3 'h' internal")
+		testutils.RequireExec(t, ctx, db, "drop pitr if exists cdc_admission_pitr")
+		testutils.RequireExec(t, ctx, db, "drop pitr if exists cdc_admission_tbl_pitr")
+		testutils.RequireExec(t, ctx, db, "drop table if exists cdc_admission_src.t_recreate")
+		testutils.RequireExec(t, ctx, db, "create table cdc_admission_src.t_recreate (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "create pitr cdc_admission_tbl_pitr for table cdc_admission_src t_recreate range 3 'h' internal")
 		t.Cleanup(func() {
 			clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
@@ -901,8 +889,8 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 
 		// Dropping and recreating the table marks the old table-level PITR row
 		// inactive (pitr_status = 0) while leaving its database/table names intact.
-		execSQLRequire(t, ctx, db, "drop table cdc_admission_src.t_recreate")
-		execSQLRequire(t, ctx, db, "create table cdc_admission_src.t_recreate (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "drop table cdc_admission_src.t_recreate")
+		testutils.RequireExec(t, ctx, db, "create table cdc_admission_src.t_recreate (id int primary key)")
 		var staleRows int
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select count(*) from mo_catalog.mo_pitr where pitr_name = 'cdc_admission_tbl_pitr' and pitr_status = 0").Scan(&staleRows))
@@ -929,8 +917,7 @@ func TestCDCAccountAdmissionWithClusterPITR(t *testing.T) {
 	cluster := startSchemaEvolutionUnlockTestCluster(t, &fault)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
 	service := cn.RawService().(cnservice.Service)
 	require.Eventually(t, func() bool {
 		_, ok := service.GetTaskService()
@@ -938,17 +925,15 @@ func TestCDCAccountAdmissionWithClusterPITR(t *testing.T) {
 	}, 30*time.Second, 20*time.Millisecond)
 
 	port := cn.GetServiceConfig().CN.Frontend.Port
-	admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	admin := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	defer admin.Close()
-	execSQLRequire(t, ctx, admin, "create account cdc_cluster_tenant admin_name 'admin' identified by '111'")
-	execSQLRequire(t, ctx, admin, "create pitr cdc_cluster_pitr for cluster range 3 'h'")
+	testutils.RequireExec(t, ctx, admin, "create account cdc_cluster_tenant admin_name 'admin' identified by '111'")
+	testutils.RequireExec(t, ctx, admin, "create pitr cdc_cluster_pitr for cluster range 3 'h'")
 
-	tenant, err := sql.Open("mysql", fmt.Sprintf("cdc_cluster_tenant#admin:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	tenant := testutils.OpenMySQL(t, fmt.Sprintf("cdc_cluster_tenant#admin:111@tcp(127.0.0.1:%d)/", port))
 	defer tenant.Close()
-	execSQLRequire(t, ctx, tenant, "create database cdc_cluster_src")
-	execSQLRequire(t, ctx, tenant, "create table cdc_cluster_src.t (id int primary key)")
+	testutils.RequireExec(t, ctx, tenant, "create database cdc_cluster_src")
+	testutils.RequireExec(t, ctx, tenant, "create table cdc_cluster_src.t (id int primary key)")
 
 	var accountID uint32
 	require.NoError(t, admin.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name = 'cdc_cluster_tenant'").Scan(&accountID))
@@ -973,7 +958,7 @@ func TestCDCAccountAdmissionWithClusterPITR(t *testing.T) {
 					endpoint.name, name, uri, uri, frequency, endpoint.suffix)
 			}
 			beforeCoverage, beforeDaemon := readTaskCounts(t)
-			execSQLRequire(t, ctx, tenant, statement("covered", "1h"))
+			testutils.RequireExec(t, ctx, tenant, statement("covered", "1h"))
 			coverage, daemon := readTaskCounts(t)
 			require.Equal(t, beforeCoverage+1, coverage)
 			require.Equal(t, beforeDaemon+1, daemon)
@@ -992,8 +977,7 @@ func TestCDCAdmissionUsesCurrentTablePITR(t *testing.T) {
 	cluster := startSchemaEvolutionUnlockTestCluster(t, &fault)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
 	service := cn.RawService().(cnservice.Service)
 	require.Eventually(t, func() bool {
 		_, ok := service.GetTaskService()
@@ -1001,15 +985,14 @@ func TestCDCAdmissionUsesCurrentTablePITR(t *testing.T) {
 	}, 30*time.Second, 20*time.Millisecond)
 
 	port := cn.GetServiceConfig().CN.Frontend.Port
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	defer db.Close()
-	execSQLRequire(t, ctx, db, "create database cdc_current_pitr")
-	execSQLRequire(t, ctx, db, "create table cdc_current_pitr.src (id int primary key)")
-	execSQLRequire(t, ctx, db, "create pitr cdc_old_table_pitr for table cdc_current_pitr src range 1 'h' internal")
-	execSQLRequire(t, ctx, db, "drop table cdc_current_pitr.src")
-	execSQLRequire(t, ctx, db, "create table cdc_current_pitr.src (id int primary key)")
-	execSQLRequire(t, ctx, db, "create pitr cdc_current_table_pitr for table cdc_current_pitr src range 3 'h' internal")
+	testutils.RequireExec(t, ctx, db, "create database cdc_current_pitr")
+	testutils.RequireExec(t, ctx, db, "create table cdc_current_pitr.src (id int primary key)")
+	testutils.RequireExec(t, ctx, db, "create pitr cdc_old_table_pitr for table cdc_current_pitr src range 1 'h' internal")
+	testutils.RequireExec(t, ctx, db, "drop table cdc_current_pitr.src")
+	testutils.RequireExec(t, ctx, db, "create table cdc_current_pitr.src (id int primary key)")
+	testutils.RequireExec(t, ctx, db, "create pitr cdc_current_table_pitr for table cdc_current_pitr src range 3 'h' internal")
 
 	var oldRows, currentRows int
 	require.NoError(t, db.QueryRowContext(ctx, "select "+
@@ -1039,7 +1022,7 @@ func TestCDCAdmissionUsesCurrentTablePITR(t *testing.T) {
 			}
 			beforeCoverage, beforeDaemon := readTaskCounts(t)
 			covered := "cdc_current_covered_" + endpoint.name
-			execSQLRequire(t, ctx, db, statement(covered, "1h"))
+			testutils.RequireExec(t, ctx, db, statement(covered, "1h"))
 			coverage, daemon := readTaskCounts(t)
 			require.Equal(t, beforeCoverage+1, coverage)
 			require.Equal(t, beforeDaemon+1, daemon)
@@ -1059,15 +1042,12 @@ func TestCDCCrossCNAdmissionObservesRemotePITRReduction(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
 
 		connect := func(cn embed.ServiceOperator) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
+			db := testutils.OpenMySQL(t, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
 				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
@@ -1075,10 +1055,10 @@ func TestCDCCrossCNAdmissionObservesRemotePITRReduction(t *testing.T) {
 		cn0DB, cn1DB := connect(cn0), connect(cn1)
 		uri := fmt.Sprintf("mysql://root:111@127.0.0.1:%d", cn0.GetServiceConfig().CN.Frontend.Port)
 
-		execSQLRequire(t, ctx, cn0DB, "create database cdc_crosscn_src")
-		execSQLRequire(t, ctx, cn0DB, "create database cdc_crosscn_dst")
-		execSQLRequire(t, ctx, cn0DB, "create table cdc_crosscn_src.t (id int primary key)")
-		execSQLRequire(t, ctx, cn0DB, "create pitr cdc_crosscn_pitr for database cdc_crosscn_src range 3 'h' internal")
+		testutils.RequireExec(t, ctx, cn0DB, "create database cdc_crosscn_src")
+		testutils.RequireExec(t, ctx, cn0DB, "create database cdc_crosscn_dst")
+		testutils.RequireExec(t, ctx, cn0DB, "create table cdc_crosscn_src.t (id int primary key)")
+		testutils.RequireExec(t, ctx, cn0DB, "create pitr cdc_crosscn_pitr for database cdc_crosscn_src range 3 'h' internal")
 		t.Cleanup(func() {
 			clean, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
@@ -1116,7 +1096,7 @@ func TestCDCCrossCNAdmissionObservesRemotePITRReduction(t *testing.T) {
 			return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
 		}, 15*time.Second, 10*time.Millisecond)
 
-		execSQLRequire(t, ctx, cn1DB, "alter pitr cdc_crosscn_pitr range 1 'h'")
+		testutils.RequireExec(t, ctx, cn1DB, "alter pitr cdc_crosscn_pitr range 1 'h'")
 		require.NoError(t, holder.Rollback())
 
 		select {
@@ -1237,15 +1217,13 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
 		cn1, err := cluster.GetCNService(1)
 		require.NoError(t, err)
 
 		connectAs := func(cn embed.ServiceOperator, dsnUser string) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/",
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/",
 				dsnUser, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
@@ -1254,10 +1232,10 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 		sysCN1 := connectAs(cn1, "sys#root#moadmin")
 		ls0 := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
 
-		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_pub admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_sub1 admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_sub2 admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_sub3 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sysCN0, "create account qp_lock_pub admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sysCN0, "create account qp_lock_sub1 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sysCN0, "create account qp_lock_sub2 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sysCN0, "create account qp_lock_sub3 admin_name 'admin' identified by '111'")
 		t.Cleanup(func() {
 			clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
@@ -1280,9 +1258,9 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 
 		tenantCN0 := connectAs(cn0, "qp_lock_pub#admin")
 		tenantCN1 := connectAs(cn1, "qp_lock_pub#admin")
-		execSQLRequire(t, ctx, tenantCN0, "create database qp_db")
-		execSQLRequire(t, ctx, tenantCN0, "create table qp_db.z_src (id int primary key, v int)")
-		execSQLRequire(t, ctx, tenantCN0, "create table qp_db.a_src (id int primary key, v int)")
+		testutils.RequireExec(t, ctx, tenantCN0, "create database qp_db")
+		testutils.RequireExec(t, ctx, tenantCN0, "create table qp_db.z_src (id int primary key, v int)")
+		testutils.RequireExec(t, ctx, tenantCN0, "create table qp_db.a_src (id int primary key, v int)")
 		waitForAuthCatalogReplay(t, ctx, cluster)
 
 		tenantASrcKey := encodeMoTablesLockKey(tenantID, "qp_db", "a_src")
@@ -1345,11 +1323,11 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			require.NoError(t, <-alterPubDone)
 
 			// After DROP TABLE, ACCOUNT ADD is rejected while pure revocation (ACCOUNT DROP) still succeeds.
-			execSQLRequire(t, ctx, tenantCN0, "drop table qp_db.a_src")
+			testutils.RequireExec(t, ctx, tenantCN0, "drop table qp_db.a_src")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 			_, err = tenantCN1.ExecContext(ctx, "alter publication qp_pub account add qp_lock_sub3")
 			require.ErrorContains(t, err, "query publication result qp_pub is unavailable")
-			execSQLRequire(t, ctx, tenantCN1, "alter publication qp_pub account drop qp_lock_sub2")
+			testutils.RequireExec(t, ctx, tenantCN1, "alter publication qp_pub account drop qp_lock_sub2")
 			// CN0 must observe CN1's revocation before taking the catalog snapshot.
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
@@ -1361,9 +1339,9 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 		})
 
 		t.Run("sys zero AB-BA deadlock on CREATE, ALTER ACCOUNT ALL, concurrent DROP, and restore replay", func(t *testing.T) {
-			execSQLRequire(t, ctx, sysCN0, "create database qp_sys_db")
-			execSQLRequire(t, ctx, sysCN0, "create table qp_sys_db.src (id int primary key, label varchar(16))")
-			execSQLRequire(t, ctx, sysCN0, "create table qp_sys_db.drop_race (id int primary key, v int)")
+			testutils.RequireExec(t, ctx, sysCN0, "create database qp_sys_db")
+			testutils.RequireExec(t, ctx, sysCN0, "create table qp_sys_db.src (id int primary key, label varchar(16))")
+			testutils.RequireExec(t, ctx, sysCN0, "create table qp_sys_db.drop_race (id int primary key, v int)")
 
 			sysSrcKey := encodeMoTablesLockKey(catalog.System_Account, "qp_sys_db", "src")
 
@@ -1444,19 +1422,19 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			require.NoError(t, admitTx.Commit())
 			require.NoError(t, <-raceCreateDone)
 			require.NoError(t, <-dropDone)
-			execSQLRequire(t, ctx, sysCN0, "drop publication qp_drop_race")
+			testutils.RequireExec(t, ctx, sysCN0, "drop publication qp_drop_race")
 
 			// A TABLE publication and two QUERY publications over distinct sources
 			// share one snapshot restore transaction and one admission boundary.
-			execSQLRequire(t, ctx, sysCN0, "create table qp_sys_db.peer (id int primary key)")
-			execSQLRequire(t, ctx, sysCN0, "insert into qp_sys_db.peer values (11)")
-			execSQLRequire(t, ctx, sysCN0, "create publication qp_sys_a_table database qp_sys_db table src account qp_lock_sub1")
-			execSQLRequire(t, ctx, sysCN0, "create publication qp_sys_z_peer database qp_sys_db query (select id + 1 from peer) account qp_lock_sub1")
-			execSQLRequire(t, ctx, sysCN0, "create snapshot qp_sys_snap for database qp_sys_db")
-			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_pub")
-			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_a_table")
-			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_z_peer")
-			execSQLRequire(t, ctx, sysCN0, "update qp_sys_db.peer set id = 99")
+			testutils.RequireExec(t, ctx, sysCN0, "create table qp_sys_db.peer (id int primary key)")
+			testutils.RequireExec(t, ctx, sysCN0, "insert into qp_sys_db.peer values (11)")
+			testutils.RequireExec(t, ctx, sysCN0, "create publication qp_sys_a_table database qp_sys_db table src account qp_lock_sub1")
+			testutils.RequireExec(t, ctx, sysCN0, "create publication qp_sys_z_peer database qp_sys_db query (select id + 1 from peer) account qp_lock_sub1")
+			testutils.RequireExec(t, ctx, sysCN0, "create snapshot qp_sys_snap for database qp_sys_db")
+			testutils.RequireExec(t, ctx, sysCN0, "drop publication qp_sys_pub")
+			testutils.RequireExec(t, ctx, sysCN0, "drop publication qp_sys_a_table")
+			testutils.RequireExec(t, ctx, sysCN0, "drop publication qp_sys_z_peer")
+			testutils.RequireExec(t, ctx, sysCN0, "update qp_sys_db.peer set id = 99")
 
 			restoreAdmitTx, err := sysCN0.BeginTx(ctx, nil)
 			require.NoError(t, err)
@@ -1464,8 +1442,7 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			require.NoError(t, restoreAdmitTx.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
 
 			const restoreSQL = "restore database qp_sys_db {snapshot='qp_sys_snap'}"
-			restoreConn, err := sysCN1.Conn(ctx)
-			require.NoError(t, err)
+			restoreConn := testutils.RequireConn(t, ctx, sysCN1)
 			defer restoreConn.Close()
 			var restoreID uint32
 			require.NoError(t, restoreConn.QueryRowContext(ctx, "select connection_id()").Scan(&restoreID))
@@ -1479,7 +1456,7 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, admissionKey)
 			}, 15*time.Second, 10*time.Millisecond, "restore replay must wait on A-S")
-			execSQLRequire(t, ctx, sysCN1, fmt.Sprintf("kill query %d", restoreID))
+			testutils.RequireExec(t, ctx, sysCN1, fmt.Sprintf("kill query %d", restoreID))
 			select {
 			case restoreErr := <-restoreDone:
 				require.Error(t, restoreErr)
@@ -1495,8 +1472,7 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 				"select count(*) from mo_catalog.mo_pubs where account_id = 0 and database_name = 'qp_sys_db'").Scan(&publicationCount))
 			require.Zero(t, publicationCount)
 
-			_, err = restoreConn.ExecContext(ctx, restoreSQL)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, restoreConn, restoreSQL)
 			// Observe CN1's successful replay on CN0 before reading mo_pubs.
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
@@ -1515,11 +1491,11 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			require.Equal(t, []string{"qp_sys_a_table:0", "qp_sys_pub:1", "qp_sys_z_peer:1"}, publications)
 
 			reader := connectAs(cn1, "qp_lock_sub1#admin")
-			execSQLRequire(t, ctx, reader, "create database qp_peer_sub from sys publication qp_sys_z_peer")
+			testutils.RequireExec(t, ctx, reader, "create database qp_peer_sub from sys publication qp_sys_z_peer")
 			var got int
 			require.NoError(t, reader.QueryRowContext(ctx, "select * from qp_peer_sub.qp_sys_z_peer").Scan(&got))
 			require.Equal(t, 12, got)
-			execSQLRequire(t, ctx, reader, "drop database qp_peer_sub")
+			testutils.RequireExec(t, ctx, reader, "drop database qp_peer_sub")
 		})
 	})
 }
@@ -1593,10 +1569,8 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
 		svc0 := cn0.RawService().(cnservice.Service)
 		require.Eventually(t, func() bool {
 			_, ok := svc0.GetTaskService()
@@ -1604,33 +1578,29 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		}, 30*time.Second, 20*time.Millisecond)
 
 		connect := func(cn embed.ServiceOperator) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
+			db := testutils.OpenMySQL(t, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
 				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		sqlCN0, sqlCN1 := connect(cn0), connect(cn1)
 
-		execSQLRequire(t, ctx, sqlCN0, "create account se_guard_sub1 admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, sqlCN0, "create account se_guard_sub2 admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, sqlCN0, "create account se_guard_sub3 admin_name 'admin' identified by '111'")
-		execSQLRequire(t, ctx, sqlCN0, "create database se_tmpl_db")
-		execSQLRequire(t, ctx, sqlCN0, "create table se_tmpl_db.tmpl (id int primary key, val int)")
-		execSQLRequire(t, ctx, sqlCN0, "create database se_evo_db")
-		execSQLRequire(t, ctx, sqlCN0, "create table se_evo_db.plain_t (id int primary key, val int)")
-		execSQLRequire(t, ctx, sqlCN0, "insert into se_evo_db.plain_t values (1, 10)")
+		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub1 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub2 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub3 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sqlCN0, "create database se_tmpl_db")
+		testutils.RequireExec(t, ctx, sqlCN0, "create table se_tmpl_db.tmpl (id int primary key, val int)")
+		testutils.RequireExec(t, ctx, sqlCN0, "create database se_evo_db")
+		testutils.RequireExec(t, ctx, sqlCN0, "create table se_evo_db.plain_t (id int primary key, val int)")
+		testutils.RequireExec(t, ctx, sqlCN0, "insert into se_evo_db.plain_t values (1, 10)")
 		createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_evo_db", "evo_t")
-		execSQLRequire(t, ctx, sqlCN0, "insert into se_evo_db.evo_t values (1, 100)")
+		testutils.RequireExec(t, ctx, sqlCN0, "insert into se_evo_db.evo_t values (1, 100)")
 		createViewInDB := func(t *testing.T, db *sql.DB, dbName, viewSQL string) {
 			t.Helper()
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
-			_, err = conn.ExecContext(ctx, "use "+dbName)
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, viewSQL)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "use "+dbName)
+			testutils.RequireExec(t, ctx, conn, viewSQL)
 		}
 		createViewInDB(t, sqlCN0, "se_evo_db", "create view v_on_plain as select id from plain_t")
 
@@ -1693,25 +1663,25 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			require.ErrorContains(t, err, "schema-evolved")
 
 			// Explicit non-evolved table succeeds.
-			execSQLRequire(t, ctx, sqlCN1, "create publication se_pub_plain database se_evo_db table plain_t account se_guard_sub1")
+			testutils.RequireExec(t, ctx, sqlCN1, "create publication se_pub_plain database se_evo_db table plain_t account se_guard_sub1")
 
 			// Query publication on evolved table rejected; on plain table succeeds.
 			_, err = sqlCN1.ExecContext(ctx, "create publication se_pub_qp_evo database se_evo_db query (select id, val from evo_t) account se_guard_sub1")
 			require.ErrorContains(t, err, "schema-evolved")
-			execSQLRequire(t, ctx, sqlCN1, "create publication se_pub_qp_plain database se_evo_db query (select id, val from plain_t) account se_guard_sub1")
+			testutils.RequireExec(t, ctx, sqlCN1, "create publication se_pub_qp_plain database se_evo_db query (select id, val from plain_t) account se_guard_sub1")
 
 			// ALTER adding evolved table or widening to * rejected; comment-only succeeds.
 			_, err = sqlCN1.ExecContext(ctx, "alter publication se_pub_plain table evo_t")
 			require.ErrorContains(t, err, "schema-evolved")
 			_, err = sqlCN1.ExecContext(ctx, "alter publication se_pub_plain table `*`")
 			require.ErrorContains(t, err, "schema-evolved")
-			execSQLRequire(t, ctx, sqlCN1, "alter publication se_pub_plain comment 'comment ok'")
+			testutils.RequireExec(t, ctx, sqlCN1, "alter publication se_pub_plain comment 'comment ok'")
 
 			// Revocation & comment-only on a publication whose DB now has an evolved table MUST still succeed.
-			execSQLRequire(t, ctx, sqlCN0, "create database se_revoke_db")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_revoke_db.t_rev (id int primary key, val int)")
-			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_revoke database se_revoke_db table t_rev account se_guard_sub1, se_guard_sub2")
-			execSQLRequire(t, ctx, sqlCN0, "rename table se_revoke_db.t_rev to se_revoke_db.t_rev_old")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_revoke_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_revoke_db.t_rev (id int primary key, val int)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_revoke database se_revoke_db table t_rev account se_guard_sub1, se_guard_sub2")
+			testutils.RequireExec(t, ctx, sqlCN0, "rename table se_revoke_db.t_rev to se_revoke_db.t_rev_old")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_revoke_db", "t_rev")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
@@ -1719,19 +1689,19 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			require.ErrorContains(t, err, "schema-evolved")
 			_, err = sqlCN1.ExecContext(ctx, "alter publication se_pub_revoke account all")
 			require.ErrorContains(t, err, "schema-evolved")
-			execSQLRequire(t, ctx, sqlCN1, "alter publication se_pub_revoke account drop se_guard_sub2")
-			execSQLRequire(t, ctx, sqlCN1, "alter publication se_pub_revoke comment 'revoked ok'")
+			testutils.RequireExec(t, ctx, sqlCN1, "alter publication se_pub_revoke account drop se_guard_sub2")
+			testutils.RequireExec(t, ctx, sqlCN1, "alter publication se_pub_revoke comment 'revoked ok'")
 
-			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_plain")
-			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_qp_plain")
-			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_revoke")
+			testutils.RequireExec(t, ctx, sqlCN0, "drop publication se_pub_plain")
+			testutils.RequireExec(t, ctx, sqlCN0, "drop publication se_pub_qp_plain")
+			testutils.RequireExec(t, ctx, sqlCN0, "drop publication se_pub_revoke")
 		})
 
 		t.Run("RENAME TABLE and CDC exclude escape guards", func(t *testing.T) {
-			execSQLRequire(t, ctx, sqlCN0, "create database se_ren_db")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_ren_db.pub_slot (id int primary key, val int)")
-			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_ren database se_ren_db table pub_slot account se_guard_sub1")
-			execSQLRequire(t, ctx, sqlCN0, "rename table se_ren_db.pub_slot to se_ren_db.pub_slot_old")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_ren_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_ren_db.pub_slot (id int primary key, val int)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_ren database se_ren_db table pub_slot account se_guard_sub1")
+			testutils.RequireExec(t, ctx, sqlCN0, "rename table se_ren_db.pub_slot to se_ren_db.pub_slot_old")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_ren_db", "evo_src")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
@@ -1746,14 +1716,14 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			_, err = sqlCN1.ExecContext(ctx, "alter table se_ren_db.evo_src rename to pub_slot")
 			require.ErrorContains(t, err, "cannot rename schema-evolved table")
 			// Renaming into uncovered name succeeds.
-			execSQLRequire(t, ctx, sqlCN1, "rename table se_ren_db.evo_src to se_ren_db.uncovered_name")
+			testutils.RequireExec(t, ctx, sqlCN1, "rename table se_ren_db.evo_src to se_ren_db.uncovered_name")
 
 			// CDC exclude guard: create CDC with exclude covering tmp_evo, then block escaping exclude via RENAME.
-			execSQLRequire(t, ctx, sqlCN0, "create database se_cdc_db")
-			execSQLRequire(t, ctx, sqlCN0, "create database se_cdc_sink")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_cdc_db.plain_t (id int primary key, val int)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_cdc_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_cdc_sink")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_cdc_db.plain_t (id int primary key, val int)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_cdc_db", "tmp_evo")
-			execSQLRequire(t, ctx, sqlCN0, "create pitr se_pitr_cdc for database se_cdc_db range 3 'h' internal")
+			testutils.RequireExec(t, ctx, sqlCN0, "create pitr se_pitr_cdc for database se_cdc_db range 3 'h' internal")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
 			uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", cn0.GetServiceConfig().CN.Frontend.Port)
@@ -1764,7 +1734,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			require.ErrorContains(t, err, "schema-evolved")
 
 			// With exclude matching tmp_evo -> CREATE CDC succeeds!
-			execSQLRequire(t, ctx, sqlCN1, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, sqlCN1, fmt.Sprintf(
 				"create cdc se_cdc_excl '%s' 'matrixone' '%s' 'se_cdc_db:se_cdc_sink' {'Level'='database','NoFull'='true','Exclude'='^se_cdc_db\\.tmp_.*'} internal",
 				uri, uri))
 			waitForAuthCatalogReplay(t, ctx, cluster)
@@ -1773,13 +1743,13 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			_, err = sqlCN0.ExecContext(ctx, "rename table se_cdc_db.tmp_evo to se_cdc_db.live_evo")
 			require.ErrorContains(t, err, "cannot rename schema-evolved table")
 			// Staying inside exclude succeeds!
-			execSQLRequire(t, ctx, sqlCN0, "rename table se_cdc_db.tmp_evo to se_cdc_db.tmp_evo2")
+			testutils.RequireExec(t, ctx, sqlCN0, "rename table se_cdc_db.tmp_evo to se_cdc_db.tmp_evo2")
 		})
 
 		t.Run("CLONE evolved table into covered DB rejected while non-evolved CLONE succeeds", func(t *testing.T) {
-			execSQLRequire(t, ctx, sqlCN0, "create database se_pub_dst_db")
-			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_dst database se_pub_dst_db account se_guard_sub1")
-			execSQLRequire(t, ctx, sqlCN0, "create database se_uncovered_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_pub_dst_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_dst database se_pub_dst_db account se_guard_sub1")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_uncovered_db")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
 			// Cloning evolved table into published DB rejected.
@@ -1787,43 +1757,43 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			require.ErrorContains(t, err, "cannot clone schema-evolved table")
 
 			// Cloning non-evolved table into published DB succeeds.
-			execSQLRequire(t, ctx, sqlCN1, "create table se_pub_dst_db.cloned_plain clone se_evo_db.plain_t")
+			testutils.RequireExec(t, ctx, sqlCN1, "create table se_pub_dst_db.cloned_plain clone se_evo_db.plain_t")
 
 			// Cloning evolved table into uncovered DB succeeds.
-			execSQLRequire(t, ctx, sqlCN1, "create table se_uncovered_db.cloned_evo clone se_evo_db.evo_t")
+			testutils.RequireExec(t, ctx, sqlCN1, "create table se_uncovered_db.cloned_evo clone se_evo_db.evo_t")
 
 			// Cloning evolved table into CDC-covered DB rejected unless matching exclude.
 			_, err = sqlCN1.ExecContext(ctx, "create table se_cdc_db.cloned_evo clone se_evo_db.evo_t")
 			require.ErrorContains(t, err, "cannot clone schema-evolved table")
-			execSQLRequire(t, ctx, sqlCN1, "create table se_cdc_db.tmp_cloned_evo clone se_evo_db.evo_t")
+			testutils.RequireExec(t, ctx, sqlCN1, "create table se_cdc_db.tmp_cloned_evo clone se_evo_db.evo_t")
 		})
 
 		t.Run("RESTORE TABLE and RESTORE DATABASE reject restoring evolved table into covered DB", func(t *testing.T) {
-			execSQLRequire(t, ctx, sqlCN0, "create database se_res_db")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_res_db.plain_r (id int primary key, val int)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_res_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_res_db.plain_r (id int primary key, val int)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_res_db", "evo_r")
-			execSQLRequire(t, ctx, sqlCN0, "insert into se_res_db.evo_r values (7, 70)")
-			execSQLRequire(t, ctx, sqlCN0, "create snapshot se_snap_tbl for database se_res_db")
-			execSQLRequire(t, ctx, sqlCN0, "drop table se_res_db.evo_r")
-			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_res database se_res_db account se_guard_sub1")
+			testutils.RequireExec(t, ctx, sqlCN0, "insert into se_res_db.evo_r values (7, 70)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create snapshot se_snap_tbl for database se_res_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "drop table se_res_db.evo_r")
+			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_res database se_res_db account se_guard_sub1")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
 			_, err := sqlCN1.ExecContext(ctx, "restore table se_res_db.evo_r {snapshot='se_snap_tbl'}")
 			require.ErrorContains(t, err, "schema-evolved")
 
-			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_res")
+			testutils.RequireExec(t, ctx, sqlCN0, "drop publication se_pub_res")
 			waitForAuthCatalogReplay(t, ctx, cluster)
-			execSQLRequire(t, ctx, sqlCN1, "restore table se_res_db.evo_r {snapshot='se_snap_tbl'}")
+			testutils.RequireExec(t, ctx, sqlCN1, "restore table se_res_db.evo_r {snapshot='se_snap_tbl'}")
 
 			// RESTORE DATABASE into CDC-covered DB (with zero publications to replay) also rejects evolved table!
-			execSQLRequire(t, ctx, sqlCN0, "create database se_res_cdc_db")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_res_cdc_db.plain_t (id int primary key, val int)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_res_cdc_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_res_cdc_db.plain_t (id int primary key, val int)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_res_cdc_db", "evo_t")
-			execSQLRequire(t, ctx, sqlCN0, "create snapshot se_snap_db_cdc for database se_res_cdc_db")
-			execSQLRequire(t, ctx, sqlCN0, "drop table se_res_cdc_db.evo_t")
-			execSQLRequire(t, ctx, sqlCN0, "create pitr se_pitr_res_cdc for database se_res_cdc_db range 3 'h' internal")
+			testutils.RequireExec(t, ctx, sqlCN0, "create snapshot se_snap_db_cdc for database se_res_cdc_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "drop table se_res_cdc_db.evo_t")
+			testutils.RequireExec(t, ctx, sqlCN0, "create pitr se_pitr_res_cdc for database se_res_cdc_db range 3 'h' internal")
 			uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", cn0.GetServiceConfig().CN.Frontend.Port)
-			execSQLRequire(t, ctx, sqlCN0, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, sqlCN0, fmt.Sprintf(
 				"create cdc se_cdc_res '%s' 'matrixone' '%s' 'se_res_cdc_db:se_cdc_sink' {'Level'='database','NoFull'='true'} internal",
 				uri, uri))
 			waitForAuthCatalogReplay(t, ctx, cluster)
@@ -1833,11 +1803,11 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("same-name recreate as VIEW while mo_pubs lists name is rejected on evolved DB", func(t *testing.T) {
-			execSQLRequire(t, ctx, sqlCN0, "create database se_vg_db")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_vg_db.v (id int primary key, val int)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_vg_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_vg_db.v (id int primary key, val int)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_vg_db", "evo_t")
-			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_vg database se_vg_db table v account se_guard_sub1")
-			execSQLRequire(t, ctx, sqlCN0, "rename table se_vg_db.v to se_vg_db.v_old")
+			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_vg database se_vg_db table v account se_guard_sub1")
+			testutils.RequireExec(t, ctx, sqlCN0, "rename table se_vg_db.v to se_vg_db.v_old")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
 			var listed string
@@ -1849,25 +1819,24 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			require.ErrorContains(t, err, "cannot create view se_vg_db.v")
 
 			// Unlisted view name succeeds.
-			execSQLRequire(t, ctx, sqlCN1, "create view se_vg_db.v_unlisted as select 1 as x")
+			testutils.RequireExec(t, ctx, sqlCN1, "create view se_vg_db.v_unlisted as select 1 as x")
 
 			// After dropping publication, creating view v succeeds.
-			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_vg")
+			testutils.RequireExec(t, ctx, sqlCN0, "drop publication se_pub_vg")
 			waitForAuthCatalogReplay(t, ctx, cluster)
-			execSQLRequire(t, ctx, sqlCN1, "create view se_vg_db.v as select 1 as x")
+			testutils.RequireExec(t, ctx, sqlCN1, "create view se_vg_db.v as select 1 as x")
 		})
 
 		t.Run("mixed account restore replays published views in another database", func(t *testing.T) {
 			const tenant = "se_guard_sub3"
 			openTenant := func(cn embed.ServiceOperator) *sql.DB {
-				db, err := sql.Open("mysql", fmt.Sprintf("%s#admin:111@tcp(127.0.0.1:%d)/", tenant, cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				db := testutils.OpenMySQL(t, fmt.Sprintf("%s#admin:111@tcp(127.0.0.1:%d)/", tenant, cn.GetServiceConfig().CN.Frontend.Port))
 				t.Cleanup(func() { require.NoError(t, db.Close()) })
 				return db
 			}
 			tenantCN0 := openTenant(cn0)
-			execSQLRequire(t, ctx, tenantCN0, "create database mixed_evolved")
-			execSQLRequire(t, ctx, tenantCN0, "create database mixed_views")
+			testutils.RequireExec(t, ctx, tenantCN0, "create database mixed_evolved")
+			testutils.RequireExec(t, ctx, tenantCN0, "create database mixed_views")
 			var accountID uint32
 			require.NoError(t, sqlCN0.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name = 'se_guard_sub3'").Scan(&accountID))
 			require.NoError(t, svc0.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
@@ -1879,16 +1848,16 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 				}
 				return db.Create(tenantCtx, "evo", defs)
 			}, executor.Options{}.WithAccountID(catalog.System_Account).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)))
-			execSQLRequire(t, ctx, tenantCN0, "insert into mixed_evolved.evo values (7, 70)")
-			execSQLRequire(t, ctx, tenantCN0, "create view mixed_views.v as select 23 as x")
-			execSQLRequire(t, ctx, tenantCN0, "create publication mixed_pub database mixed_views table v account se_guard_sub1")
+			testutils.RequireExec(t, ctx, tenantCN0, "insert into mixed_evolved.evo values (7, 70)")
+			testutils.RequireExec(t, ctx, tenantCN0, "create view mixed_views.v as select 23 as x")
+			testutils.RequireExec(t, ctx, tenantCN0, "create publication mixed_pub database mixed_views table v account se_guard_sub1")
 			waitForAuthCatalogReplay(t, ctx, cluster)
-			execSQLRequire(t, ctx, sqlCN0, "create snapshot se_mixed_snap for account se_guard_sub3")
-			execSQLRequire(t, ctx, tenantCN0, "drop publication mixed_pub")
-			execSQLRequire(t, ctx, tenantCN0, "drop database mixed_evolved")
-			execSQLRequire(t, ctx, tenantCN0, "drop database mixed_views")
+			testutils.RequireExec(t, ctx, sqlCN0, "create snapshot se_mixed_snap for account se_guard_sub3")
+			testutils.RequireExec(t, ctx, tenantCN0, "drop publication mixed_pub")
+			testutils.RequireExec(t, ctx, tenantCN0, "drop database mixed_evolved")
+			testutils.RequireExec(t, ctx, tenantCN0, "drop database mixed_views")
 			waitForAuthCatalogReplay(t, ctx, cluster)
-			execSQLRequire(t, ctx, sqlCN1, "restore account se_guard_sub3 {snapshot='se_mixed_snap'}")
+			testutils.RequireExec(t, ctx, sqlCN1, "restore account se_guard_sub3 {snapshot='se_mixed_snap'}")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 			restored := openTenant(cn0)
 			var got int
@@ -1901,16 +1870,16 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("ordinary published view replacement succeeds", func(t *testing.T) {
-			execSQLRequire(t, ctx, sqlCN0, "create database se_ordinary_view_db")
-			execSQLRequire(t, ctx, sqlCN0, "create view se_ordinary_view_db.v as select 1 as x")
-			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_ordinary_view database se_ordinary_view_db table v account se_guard_sub1")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_ordinary_view_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create view se_ordinary_view_db.v as select 1 as x")
+			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_ordinary_view database se_ordinary_view_db table v account se_guard_sub1")
 			waitForAuthCatalogReplay(t, ctx, cluster)
-			execSQLRequire(t, ctx, sqlCN1, "create or replace view se_ordinary_view_db.v as select 2 as x")
+			testutils.RequireExec(t, ctx, sqlCN1, "create or replace view se_ordinary_view_db.v as select 2 as x")
 		})
 
 		t.Run("explicit publication waits for same name view recreation", func(t *testing.T) {
-			execSQLRequire(t, ctx, sqlCN0, "create database se_slot_db")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_slot_db.v (id int primary key)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_slot_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_slot_db.v (id int primary key)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_slot_db", "evo_t")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 			ready, release := make(chan struct{}), make(chan struct{})
@@ -1980,8 +1949,8 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("concurrent two-CN race: CREATE PUBLICATION TABLE v waits on A-X and rejects after barrier", func(t *testing.T) {
-			execSQLRequire(t, ctx, sqlCN0, "create database se_race_db")
-			execSQLRequire(t, ctx, sqlCN0, "create table se_race_db.base_t (id int primary key, val int)")
+			testutils.RequireExec(t, ctx, sqlCN0, "create database se_race_db")
+			testutils.RequireExec(t, ctx, sqlCN0, "create table se_race_db.base_t (id int primary key, val int)")
 			createViewInDB(t, sqlCN0, "se_race_db", "create view v_pub as select id from base_t")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 

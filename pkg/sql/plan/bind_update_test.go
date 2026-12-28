@@ -29,13 +29,12 @@ import (
 )
 
 func TestUpdateChangedRowsPredicateCastsMixedNumericRHS(t *testing.T) {
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+	ctx := newTestOptimizer(t).CurrentContext()
 	stmts, err := mysql.Parse(ctx.GetContext(),
 		"UPDATE constraint_test.t_on_update_gen SET val = CASE WHEN id = 1 THEN 111 ELSE val END WHERE id IN (1,2)",
 		1)
 	require.NoError(t, err)
-	plan, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	plan := mustBuildPlan(t, ctx, stmts[0])
 
 	found := false
 	foundCast := false
@@ -70,7 +69,7 @@ func TestOnUpdateReusesFinalVolatileAssignment(t *testing.T) {
 		"t.id = t.id, t.val = IF(RAND() < 0.5, 0, 1)",
 	} {
 		t.Run(assignments, func(t *testing.T) {
-			ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+			ctx := newTestOptimizer(t).CurrentContext()
 			target := "constraint_test.t_on_update_gen"
 			if strings.Contains(assignments, "t.") {
 				target += " AS t JOIN constraint_test.t_on_update_gen AS u ON t.id = u.id"
@@ -78,8 +77,7 @@ func TestOnUpdateReusesFinalVolatileAssignment(t *testing.T) {
 			stmts, err := mysql.Parse(ctx.GetContext(), "UPDATE "+target+" SET "+assignments, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			p, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmts[0])
 			calls := 0
 			for _, node := range p.GetQuery().Nodes {
 				for _, expr := range node.ProjectList {
@@ -314,7 +312,7 @@ func findUpdateSecondaryIndexLookupJoin(t *testing.T, query *planpb.Query) *plan
 
 func TestUpdateIndexLookupBuildSideUsesScanWidthBehindProject(t *testing.T) {
 	newOptimizer := func() Optimizer {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		indexTableName := catalog.SecondaryIndexTableNamePrefix + "update_build_side"
 		mainTable := mock.ctxt.tables["index_hint_t"]
@@ -391,8 +389,7 @@ func TestUpdateIndexLookupBuildSideUsesScanWidthBehindProject(t *testing.T) {
 		{name: "ordered limit", sql: "UPDATE index_hint_t SET k = concat(k, 'x') ORDER BY id LIMIT 10"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newOptimizer(), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newOptimizer(), test.sql)
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 			join := findUpdateSecondaryIndexLookupJoin(t, query)
@@ -421,7 +418,7 @@ func TestUpdateIndexLookupBuildSideUsesScanWidthBehindProject(t *testing.T) {
 
 func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 	newOptimizer := func() Optimizer {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		mainTable := mock.ctxt.tables["index_hint_t"]
 		mainTable.Indexes = mainTable.Indexes[:1]
@@ -457,8 +454,7 @@ func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 		}}
 	}
 
-	logicPlan, err := runOneStmt(newOptimizer(), t, "UPDATE index_hint_t SET a = a + 1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, newOptimizer(), "UPDATE index_hint_t SET a = a + 1")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	join := findUpdateSecondaryIndexLookupJoin(t, query)
@@ -480,13 +476,12 @@ func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 
 func TestUpdateNextvalAssignmentIsAboveLimit(t *testing.T) {
 	newOptimizer := func() Optimizer {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		mock.ctxt.tables["index_hint_t"].Indexes = nil
 		return mock
 	}
-	logicPlan, err := runOneStmt(newOptimizer(), t, "UPDATE index_hint_t SET a = NEXTVAL('s') LIMIT 1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, newOptimizer(), "UPDATE index_hint_t SET a = NEXTVAL('s') LIMIT 1")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 

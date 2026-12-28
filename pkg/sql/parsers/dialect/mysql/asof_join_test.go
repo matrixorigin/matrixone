@@ -33,13 +33,11 @@ func TestAsofJoinSyntaxRoundTrip(t *testing.T) {
 	}
 
 	for _, sql := range tests {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		formatted := tree.String(stmt, dialect.MYSQL)
 		stmt.Free()
 
-		roundTrip, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTrip := mustParseStatement(t, context.Background(), formatted)
 		require.Equal(t, formatted, tree.String(roundTrip, dialect.MYSQL))
 		roundTrip.Free()
 	}
@@ -93,8 +91,7 @@ func TestAsofJoinAfterAliasedTableFactorSuffix(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err, test.sql)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 			join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 			require.Equal(t, test.joinType, join.JoinType, test.sql)
@@ -104,8 +101,7 @@ func TestAsofJoinAfterAliasedTableFactorSuffix(t *testing.T) {
 			require.Equal(t, test.hints, left.IndexHints, test.sql)
 
 			formatted := tree.String(stmt, dialect.MYSQL)
-			roundTrip, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err, formatted)
+			roundTrip := mustParseStatement(t, context.Background(), formatted)
 			defer roundTrip.Free()
 			require.Equal(t, formatted, tree.String(roundTrip, dialect.MYSQL))
 		})
@@ -114,8 +110,7 @@ func TestAsofJoinAfterAliasedTableFactorSuffix(t *testing.T) {
 
 func TestAsofNestedAliasKeepsLegacyInnerJoinSemantics(t *testing.T) {
 	sql := "select * from (select s.k from s s) asof join u on asof.k = u.k"
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	defer stmt.Free()
 	join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 	require.Equal(t, tree.JOIN_TYPE_INNER, join.JoinType)
@@ -152,8 +147,7 @@ func TestAsofRemainsAnIdentifierOutsideJoin(t *testing.T) {
 		"select * from t, `asof` join u on `asof`.k = u.k",
 		"select * from (`asof` join u on `asof`.k = u.k)",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		stmt.Free()
 	}
 }
@@ -168,8 +162,7 @@ func TestAsofExplicitAliasKeepsInnerJoinSemantics(t *testing.T) {
 		"select * from t AS asof join u on a = b and x > y",
 		"select * from (select 1 as k) AS asof join (select 1 as k) u on asof.k = u.k",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 		require.Equal(t, tree.JOIN_TYPE_INNER, join.JoinType, sql)
 		left := join.Left.(*tree.AliasedTableExpr)
@@ -197,8 +190,7 @@ func TestAsofLegacyImplicitAliasKeepsInnerJoinSemantics(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		stmt, err := ParseOne(context.Background(), test.sql, 1)
-		require.NoError(t, err, test.sql)
+		stmt := mustParseStatement(t, context.Background(), test.sql)
 		join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 		require.Equal(t, test.joinType, join.JoinType, test.sql)
 		left := join.Left.(*tree.AliasedTableExpr)
@@ -226,8 +218,7 @@ func TestAsofJoinProducesAsofAst(t *testing.T) {
 		"select * from l AS l asof join r on lk = rk and revision >= baseline",
 		"select * from l AS l asof join r on l.k = r.k",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 		require.Equal(t, tree.JOIN_TYPE_ASOF, join.JoinType, sql)
 		stmt.Free()
@@ -251,8 +242,7 @@ func TestAsofJoinNamesDoNotChangeContext(t *testing.T) {
 		"select * from l AS l asof join (select 1 k, now() ts /* ) */) AS asof on l.k = asof.k and l.ts >= asof.ts",
 		"select * from l AS l /* left */ asof /* modifier */ join r on l.k = r.k and l.ts >= r.ts",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 		require.Equal(t, tree.JOIN_TYPE_ASOF, join.JoinType, sql)
 		stmt.Free()

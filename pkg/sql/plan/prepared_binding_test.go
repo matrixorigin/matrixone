@@ -138,7 +138,7 @@ func TestPreparedDecimalComparisonPruning(t *testing.T) {
 					continue
 				}
 				t.Run(tc.name, func(t *testing.T) {
-					mock := NewMockOptimizer(false, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					table := makeExprOptCompositeSortKeyTableDef()
 					table.Name, table.TblId = "decimal_filters", 99004
 					table.Cols[2].Typ = makePlan2Type(&decimal)
@@ -149,9 +149,7 @@ func TestPreparedDecimalComparisonPruning(t *testing.T) {
 					defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 					require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
 					proc.SetPrepareParams(params)
-					stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-						"select c from decimal_filters where "+tc.predicate, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, context.Background(), "select c from decimal_filters where "+tc.predicate)
 					defer stmt.Free()
 					bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.binding.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true, EnableNumericPrefix: tc.binding == types.T_text}})
 					require.NoError(t, err)
@@ -280,7 +278,7 @@ func TestPreparedDecimalIntegerConsumerPruning(t *testing.T) {
 				continue
 			}
 			t.Run(decimal.String()+"/"+tc.name, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				table := makeExprOptCompositeSortKeyTableDef()
 				table.Name, table.TblId = "decimal_consumer_filters", 99005
 				table.Cols[2].Typ = makePlan2Type(&decimal)
@@ -297,9 +295,7 @@ func TestPreparedDecimalIntegerConsumerPruning(t *testing.T) {
 					require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
 				}
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-					"select c from decimal_consumer_filters where "+tc.predicate, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select c from decimal_consumer_filters where "+tc.predicate)
 				t.Cleanup(stmt.Free)
 				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 				require.NoError(t, err)
@@ -522,7 +518,7 @@ func TestPreparedNumericPredicateFiltering(t *testing.T) {
 		{"explicit value cast overflow", "c=cast(round(?,0) as decimal(4,0))", []string{"54321.0"}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := makeExprOptCompositeSortKeyTableDef()
 			table.Name, table.TblId = "numeric_filters", 99003
 			decimal := types.New(types.T_decimal64, 12, 2)
@@ -576,9 +572,7 @@ func TestPreparedNumericPredicateFiltering(t *testing.T) {
 				require.Equal(t, 2, refs[[2]int32{0, 0}], "lowered bounds both reference the key")
 				mock.ctxt.SetContext(originalCtx)
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select c from numeric_filters where "+tc.predicate, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select c from numeric_filters where "+tc.predicate)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 			require.NoError(t, err)
@@ -640,7 +634,7 @@ func TestPreparedDatetimeRangePruning(t *testing.T) {
 		{"explicit", "a > cast(? as datetime) and a <= cast(? as datetime)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := &mock.ctxt
 			table := makeExprOptCompositeSortKeyTableDef()
 			table.Name, table.TblId = "dt_ranges", 99503
@@ -649,9 +643,7 @@ func TestPreparedDatetimeRangePruning(t *testing.T) {
 			ctx.tables[table.Name] = table
 			ctx.objects[table.Name] = &ObjectRef{ObjName: table.Name, Obj: int64(table.TblId)}
 			proc := ctx.GetProcess()
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select sum(c) from dt_ranges where "+tc.bounds+" and b = ?", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select sum(c) from dt_ranges where "+tc.bounds+" and b = ?")
 			defer stmt.Free()
 
 			sink := &loadAssignmentWarningSink{}
@@ -705,15 +697,14 @@ func TestPreparedDatetimeRangePruning(t *testing.T) {
 func TestPreparedTemporalDecimalSpecialization(t *testing.T) {
 	for _, width := range []int{10, 38, 65} {
 		t.Run(fmt.Sprintf("decimal%d", width), func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			mock := NewMockOptimizer(false, proc)
+			proc := testutil.NewPlanProcess(t)
+			mock := NewMockOptimizer(proc)
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, fmt.Sprintf(
-				"select 1 where date_sub(time '00:00:00', interval cast(? as decimal(%d,1)) hour) is null", width), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), fmt.Sprintf(
+				"select 1 where date_sub(time '00:00:00', interval cast(? as decimal(%d,1)) hour) is null", width))
 			defer stmt.Free()
 			overflow := "1" + strings.Repeat("0", width-1)
 			for _, value := range []string{"900", overflow, "0", "900"} {
@@ -754,7 +745,7 @@ func TestPreparedTemporalDecimalProbeControls(t *testing.T) {
 		{name: "wide overflow", value: "1" + strings.Repeat("0", 64), target: types.T_decimal256, dependent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
@@ -800,8 +791,7 @@ func TestPreparedTemporalDecimalProbeControls(t *testing.T) {
 				require.NoError(t, err)
 				var decoded planpb.Expr
 				require.NoError(t, decoded.Unmarshal(encoded))
-				executor, err := colexec.NewExpressionExecutor(proc, &decoded)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, &decoded)
 				defer executor.Free()
 				input := batch.NewWithSize(0)
 				defer input.Clean(proc.Mp())
@@ -831,7 +821,7 @@ func TestPreparedDomainlessNullUsesConcreteRelationalColumns(t *testing.T) {
 	} {
 		for _, binary := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/binary=%v", query, binary), func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				bindings := []PreparedSourceBinding{
 					{Position: 0, Type: types.T_any.ToType()},
 					{Position: 1, Type: types.T_any.ToType()},
@@ -841,8 +831,7 @@ func TestPreparedDomainlessNullUsesConcreteRelationalColumns(t *testing.T) {
 					ParamValue{IsBinaryProtocol: binary},
 				}
 				mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), bindings, values))
-				p, err := runOneStmt(mock, t, query)
-				require.NoError(t, err)
+				p := mustPlan(t, mock, query)
 				for _, node := range p.GetQuery().Nodes {
 					for _, expr := range append(append([]*Expr(nil), node.ProjectList...), node.GroupBy...) {
 						require.NotEqual(t, int32(types.T_any), expr.Typ.Id, "materialized column or group key")
@@ -864,14 +853,13 @@ func TestPreparedSQLPresentationKeepsDerivedNumericConsumer(t *testing.T) {
 	source := types.New(types.T_decimal128, 20, 0)
 	bindings := []PreparedSourceBinding{{Position: 0, Type: source}, {Position: 1, Type: source}}
 	for _, binary := range []bool{false, true} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		ctx := withPreparedSourceBindings(context.Background(), bindings, []any{
 			ParamValue{Value: "2", IsBinaryProtocol: binary},
 			ParamValue{Value: "10", IsBinaryProtocol: binary},
 		})
 		mock.ctxt.SetContext(ctx)
-		p, err := runOneStmt(mock, t, query)
-		require.NoError(t, err)
+		p := mustPlan(t, mock, query)
 		root := p.GetQuery().Nodes[p.GetQuery().Steps[0]]
 		require.Equal(t, int32(types.T_decimal128), root.ProjectList[0].Typ.Id)
 		require.Equal(t, int32(types.T_decimal128), root.ProjectList[1].Typ.Id)
@@ -902,7 +890,7 @@ func TestPreparedSQLPresentationKeepsDependentProgramTypes(t *testing.T) {
 			{"null", types.T_any.ToType(), nil},
 		} {
 			t.Run(fmt.Sprintf("binary=%v/%s", binary, tc.name), func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				proc := mock.ctxt.GetProcess()
 				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 				defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -910,8 +898,7 @@ func TestPreparedSQLPresentationKeepsDependentProgramTypes(t *testing.T) {
 					require.NoError(t, vector.AppendBytes(params, []byte(fmt.Sprint(tc.value)), tc.value == nil, proc.Mp()))
 				}
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, query, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), query)
 				defer stmt.Free()
 				value := ParamValue{Value: tc.value, IsBinaryProtocol: binary}
 				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.typ}, {Position: 1, Type: tc.typ}}, []any{value, value})
@@ -952,7 +939,7 @@ func TestPreparedBindingBeforeKeyLowering(t *testing.T) {
 		{"mixed scalar", "b=? and abs(?)=2", types.T_int32, types.T_int32, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := &mock.ctxt
 			table := makeExprOptCompositeSortKeyTableDef()
 			table.Name, table.TblId = "binding_keys", 99001
@@ -965,8 +952,7 @@ func TestPreparedBindingBeforeKeyLowering(t *testing.T) {
 				{Position: 1, Type: tc.source.ToType()},
 				{Position: 2, Type: types.T_int32.ToType()},
 			}))
-			p, err := runOneStmt(mock, t, "select c from binding_keys where a=? and "+tc.predicate)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select c from binding_keys where a=? and "+tc.predicate)
 			fullKey := false
 			positions := make(map[int32]bool)
 			require.NoError(t, planpb.VisitExpressionsInOwner(p, func(root *Expr) error {
@@ -998,7 +984,7 @@ func TestPreparedBindingBeforeKeyLowering(t *testing.T) {
 }
 
 func TestPreparedSourceBindingKeepsCurrentValuesAndOrdinals(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{
 		// Deliberately use a non-identity mapping. Optimizer pruning must not
 		// renumber the source parameters or select the neighboring value.
@@ -1006,8 +992,7 @@ func TestPreparedSourceBindingKeepsCurrentValuesAndOrdinals(t *testing.T) {
 		{Position: 0, Type: types.T_int64.ToType()},
 		{Position: 1, Type: types.T_float64.ToType()},
 	}))
-	p, err := runOneStmt(mock, t, "select ?=cast('02' as char), ?>2147483647, abs(?)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select ?=cast('02' as char), ?>2147483647, abs(?)")
 	query := p.GetQuery()
 	project := query.Nodes[query.Steps[0]].ProjectList
 	require.Len(t, project, 3)
@@ -1057,13 +1042,12 @@ func TestPreparedSourceBindingKeepsCurrentValuesAndOrdinals(t *testing.T) {
 }
 
 func TestPreparedTextSourceRemainsText(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{
 		{Position: 0, Type: types.T_text.ToType()},
 		{Position: 1, Type: types.T_text.ToType()},
 	}))
-	p, err := runOneStmt(mock, t, "select ?, ?=cast(2 as int)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select ?, ?=cast(2 as int)")
 	proc := testutil.NewProcess(t)
 	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -1155,7 +1139,7 @@ func TestPreparedSourceBindingPreservesComparisonContracts(t *testing.T) {
 		{types.T_decimal64, types.T_float64, []types.T{types.T_float64, types.T_float64}, ""},
 	} {
 		t.Run(tc.column.String(), func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := makeExprOptCompositeSortKeyTableDef()
 			table.Name, table.TblId = "binding_contract", 99002
 			table.Cols[2].Typ = makeSimplePlan2Type(tc.column)
@@ -1164,8 +1148,7 @@ func TestPreparedSourceBindingPreservesComparisonContracts(t *testing.T) {
 			mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{
 				{Position: 0, Type: tc.source.ToType()},
 			}))
-			p, err := runOneStmt(mock, t, "select c from binding_contract where c=?")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select c from binding_contract where c=?")
 			comparison := findPlanFunctionExpr(p, "=")
 			require.NotNil(t, comparison)
 			args := comparison.GetF().Args
@@ -1181,7 +1164,7 @@ func TestPreparedSourceBindingPreservesComparisonContracts(t *testing.T) {
 }
 
 func TestPreparedSourceBindingPreservesUpdateDomains(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// The generic mock's historical composite definition contains empty
 	// component names and no physical key column. Supply catalog-valid key
 	// metadata so this test exercises the real UPDATE contract.
@@ -1202,8 +1185,7 @@ func TestPreparedSourceBindingPreservesUpdateDomains(t *testing.T) {
 		{Position: 1, Type: types.T_int32.ToType()},
 		{Position: 2, Type: types.T_int32.ToType()},
 	}))
-	p, err := runOneStmt(mock, t, "update partsupp set ps_supplycost=? where ps_partkey=? and ps_suppkey=?")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "update partsupp set ps_supplycost=? where ps_partkey=? and ps_suppkey=?")
 	writeCast := false
 	require.NoError(t, planpb.VisitExpressionsInOwner(p, func(root *Expr) error {
 		return planpb.VisitExprTree(root, func(e *Expr) error {
@@ -1254,7 +1236,7 @@ func TestPreparedDMLIntegerKeyDomains(t *testing.T) {
 				continue
 			}
 			t.Run(statement+tc.name, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				table := DeepCopyTableDef(mock.ctxt.tables["nation"], true)
 				table.Cols[0].Typ = makeSimplePlan2Type(tc.column)
 				mock.ctxt.tables["nation"] = table
@@ -1263,8 +1245,7 @@ func TestPreparedDMLIntegerKeyDomains(t *testing.T) {
 				t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 				require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
 				proc.SetPrepareParams(params)
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, statement+tc.predicate, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), statement+tc.predicate)
 				defer stmt.Free()
 				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
 				require.NoError(t, err)
@@ -1461,7 +1442,7 @@ func TestPreparedIntegerAdmissionRejectsUnsupportedDomains(t *testing.T) {
 
 func TestPreparedSourceBindingConfigurationConsumers(t *testing.T) {
 	t.Run("geometry SRID", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		for _, tc := range []struct {
 			source any
 			srid   int64
@@ -1504,7 +1485,7 @@ func TestPreparedSourceBindingConfigurationConsumers(t *testing.T) {
 			{types.T_varchar.ToType(), []any{"2024-01-01 00:00:00.123", "2024-01-02", "1 second"}, types.T_varchar, 3, true},
 			{types.T_datetime.ToTypeWithScale(3), []any{"2024-01-01", "2024-01-02", "1 microsecond"}, types.T_datetime, 6, true},
 		} {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			stepType := types.T_varchar.ToType()
 			if tc.typ.Oid.IsInteger() {
 				stepType = types.T_int32.ToType()
@@ -1513,8 +1494,7 @@ func TestPreparedSourceBindingConfigurationConsumers(t *testing.T) {
 				{Position: 0, Type: tc.typ}, {Position: 1, Type: tc.typ}, {Position: 2, Type: stepType},
 			}, tc.values)
 			mock.ctxt.SetContext(ctx)
-			p, err := runOneStmt(mock, t, "select result from generate_series(?,?,?) g")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select result from generate_series(?,?,?) g")
 			found := false
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_FUNCTION_SCAN {
@@ -1532,7 +1512,7 @@ func TestPreparedSourceBindingConfigurationConsumers(t *testing.T) {
 }
 
 func TestPreparedSourceBindingDiagnosticProofIsLocal(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{
 		{Position: 0, Type: types.T_varchar.ToType()}, {Position: 1, Type: types.T_int32.ToType()},
 	}, []any{"00:00:01", int32(1)})
@@ -1548,8 +1528,7 @@ func TestPreparedSourceBindingDiagnosticProofIsLocal(t *testing.T) {
 		safe  bool
 	}{{"00:00:01", true}, {"900:00:00", false}, {"00:00:02", true}} {
 		require.NoError(t, vector.SetStringAt(params, 0, tc.value, proc.Mp()))
-		p, err := runOneStmt(mock, t, "select count(*) from select_test.bind_select a join select_test.bind_select b on a.a=b.a and a.a=hour(time(?)) where a.a=?")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "select count(*) from select_test.bind_select a join select_test.bind_select b on a.a=b.a and a.a=hour(time(?)) where a.a=?")
 		filters := 0
 		for _, node := range p.GetQuery().Nodes {
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -1586,7 +1565,7 @@ func TestPreparedSourceBindingStringConsumers(t *testing.T) {
 		{"regexp null", "select regexp_substr(?, 'a')", "", types.T_any, true, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{{Position: 0, Type: tc.typ.ToType()}})
 			mock.ctxt.SetContext(ctx)
 			p, err := runOneStmt(mock, t, tc.sql)
@@ -1628,10 +1607,9 @@ func TestPreparedSourceBindingJSONComparisonExecution(t *testing.T) {
 		{"decimal", "1.25", "1.25", types.New(types.T_decimal64, 3, 2)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{{Position: 0, Type: tc.typ}}))
-			p, err := runOneStmt(mock, t, "select cast('"+tc.json+"' as json)=?")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select cast('"+tc.json+"' as json)=?")
 			proc := mock.ctxt.GetProcess()
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -1722,7 +1700,7 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 		{name: "bit count null", sql: "bit_count(?)", null: true, source: types.T_any.ToType(), latch: types.T_int64.ToType()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -1732,8 +1710,7 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 			if tc.null {
 				value.Value = nil
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select "+tc.sql)
 			defer stmt.Free()
 			previous := mock.ctxt.GetContext()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.source, NumericType: tc.numeric, BitCountType: tc.latch}}, []any{value})
@@ -1779,10 +1756,9 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 func TestPreparedBinarySourceKeepsDeclaredWidth(t *testing.T) {
 	for _, sql := range []string{"select left(?,1)", "select left(v,1) from (select ? v) s"} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			sourceType := types.NewWithCharset(types.T_varbinary, 512, 0, types.CharsetBinary)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: sourceType}}, []any{ParamValue{Value: "你好", SourceType: sourceType, HasSourceType: true}})
 			require.NoError(t, err)
@@ -1811,7 +1787,7 @@ func TestPreparedBinarySourceKeepsDeclaredWidth(t *testing.T) {
 }
 
 func TestPreparedRegexpRuntimeTextOverride(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	prepared, err := runOneStmt(mock, t, "prepare domain_override from 'select regexp_substr(left(?, 1), ''a'')'")
 	require.NoError(t, err)
 	_, _, err = FillValuesOfParamsInPlanWithSpecialization(context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{ParamValue{
@@ -1844,14 +1820,13 @@ func TestPreparedExecutionRegexpDomainModes(t *testing.T) {
 		{name: "text override derived", sql: "select regexp_substr(v, cast('a' as varbinary(1))) from (select ? v) s", source: types.T_varbinary, domain: types.RuntimeStringText, fails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			source := tc.source.ToType()
 			value := ParamValue{Value: "abc", SourceType: source, HasSourceType: true, RuntimeStringDomain: tc.domain}
 			if tc.null {
 				value.Value = nil
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: source}}, []any{value})
 			if tc.fails {
@@ -1862,7 +1837,7 @@ func TestPreparedExecutionRegexpDomainModes(t *testing.T) {
 			require.False(t, bound.ValueDependent, "compatibility depends only on source metadata")
 		})
 	}
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select regexp_substr(NULL,cast('a' as varbinary(1)))", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -1894,12 +1869,10 @@ func TestPreparedExplicitIntegerCastFilters(t *testing.T) {
 		"?<cast(id as signed)", "cast(id as int) between ? and ?", "cast(id as int) in (?,?)",
 	} {
 		t.Run(predicate, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			proc := mock.ctxt.GetProcess()
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select id from index_hint_t use index() where "+predicate, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select id from index_hint_t use index() where "+predicate)
 			t.Cleanup(stmt.Free)
 			count := strings.Count(predicate, "?")
 			bindings := make([]PreparedSourceBinding, count)
@@ -1980,7 +1953,7 @@ func TestPreparedIntegerComparisonProofDiagnostics(t *testing.T) {
 		{"volatile", "cast(? as decimal(38,0))+rand()", "12", false, false, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -1992,12 +1965,10 @@ func TestPreparedIntegerComparisonProofDiagnostics(t *testing.T) {
 			state := preparedBindingState(ctx)
 			state.selectStatement = true
 			mock.ctxt.SetContext(ctx)
-			p, err := runOneStmt(mock, t, "select "+tc.expression)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select "+tc.expression)
 			peer := p.GetQuery().Nodes[p.GetQuery().Steps[0]].ProjectList[0]
 			column := &Expr{Typ: makeSimplePlan2Type(types.T_int64), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}}
-			original, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{column, peer})
-			require.NoError(t, err)
+			original := mustBindFunction(t, ctx, "=", []*Expr{column, peer})
 			state.valueDependent = false
 			builder := NewQueryBuilder(planpb.Query_SELECT, &mock.ctxt, false, false)
 			rewritten, err := builder.rewritePreparedIntegerComparison(nil, original)
@@ -2042,7 +2013,7 @@ func TestPreparedSingletonJoinIntegerComparison(t *testing.T) {
 		{name: "CTE", value: "9007199254740993", native: true, query: "with y as (select cast(? as decimal(38,0)) as v), x as (select v+0 as v from y) select k.c from numeric_join k join x on k.c=x.v"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := makeExprOptCompositeSortKeyTableDef()
 			table.Name, table.TblId = "numeric_join", 99004
 			table.Cols[2].Typ = makeSimplePlan2Type(types.T_int64)
@@ -2057,8 +2028,7 @@ func TestPreparedSingletonJoinIntegerComparison(t *testing.T) {
 			if query == "" {
 				query = "select k.c from numeric_join k join (select ? as v) x on k.c=" + tc.peer
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, query, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), query)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: types.T_varchar.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
 			require.NoError(t, err)
@@ -2118,7 +2088,7 @@ func TestSingletonProjectedPeerAdmission(t *testing.T) {
 		{"padding mismatch", func(p, v *planpb.Node, e *Expr) { p.ProjectList[0].Typ.PadSpace = !e.Typ.PadSpace }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			builder := NewQueryBuilder(planpb.Query_SELECT, &mock.ctxt, false, false)
 			typ := makeSimplePlan2Type(types.T_int64)
 			project := &planpb.Node{NodeType: planpb.Node_PROJECT, BindingTags: []int32{7}, Children: []int32{1}, ProjectList: []*Expr{{Typ: typ, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}}}
@@ -2194,7 +2164,7 @@ func TestPreparedLowPrecisionFloatMarkerNarrowing(t *testing.T) {
 		{"bf16 expression in sql decimal", "cast(id as bf16) in (?, 9)", []param{sqlDecimal}, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
@@ -2211,9 +2181,7 @@ func TestPreparedLowPrecisionFloatMarkerNarrowing(t *testing.T) {
 				values[i] = value
 			}
 			proc.SetPrepareParams(params)
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select id from vecblock_t where "+tc.predicate, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select id from vecblock_t where "+tc.predicate)
 			defer stmt.Free()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 			require.NoError(t, err)
@@ -2243,10 +2211,9 @@ func TestPreparedWideIntegerComparisonKeepsColumn(t *testing.T) {
 	for _, predicate := range []string{"val in (?,?)", "val not in (?,?)", "val=?", "?<=val", "val between ? and ?", "val between ? and ? or val between ? and ?"} {
 		for _, value := range []int64{math.MinInt32, math.MaxInt32, math.MinInt32 - 1, math.MaxInt32 + 1} {
 			t.Run(fmt.Sprintf("%s/%d", predicate, value), func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				proc := mock.ctxt.GetProcess()
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select id from single_idx_t where "+predicate, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), "select id from single_idx_t where "+predicate)
 				defer stmt.Free()
 				count := tree.ParameterCount(stmt)
 				params := vector.NewVec(types.T_text.ToType(), proc.Mp())

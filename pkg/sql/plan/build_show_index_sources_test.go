@@ -69,8 +69,7 @@ func TestShowIndexGeneratedSourceIdentity(t *testing.T) {
 	ctx := &showIndexGuardContext{iscpLogCompilerContext: base}
 	previous := ctx.GetContext()
 	build := func(sql string) (*Plan, error) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		return BuildPlan(ctx, stmt, false, nil)
 	}
@@ -133,8 +132,7 @@ func TestShowIndexGeneratedSourcesFailClosed(t *testing.T) {
 	require.ErrorContains(t, err, "missing SHOW INDEX metadata relation")
 	_, err = collectShowIndexGeneratedSources(t.Context(), stmt.(*tree.Select), "tpch", map[string]struct{}{"actual": {}}, nil)
 	require.ErrorContains(t, err, "missing base table")
-	join, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select * from tpch.actual join tpch.other on true", 1)
-	require.NoError(t, err)
+	join := mustParseStmt(t, t.Context(), "select * from tpch.actual join tpch.other on true")
 	defer join.Free()
 	_, err = collectShowIndexGeneratedSources(t.Context(), join.(*tree.Select), "tpch", map[string]struct{}{"actual": {}, "other": {}}, parent)
 	require.ErrorContains(t, err, "unexpected SHOW INDEX metadata join")

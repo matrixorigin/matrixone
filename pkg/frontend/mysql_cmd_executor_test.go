@@ -155,12 +155,12 @@ func TestSessionTimestampConversionDomain(t *testing.T) {
 
 func TestDoComQueryParseErrorReplacesPreviousDiagnostics(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.appendErrorDiagnostic(1000, "stale diagnostic marker")
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 
 	err := doComQuery(ses, execCtx, &UserInput{sql: "select from"})
@@ -180,7 +180,7 @@ func TestDoComQueryParseErrorReplacesPreviousDiagnostics(t *testing.T) {
 		outer := &motrace.StatementInfo{Statement: []byte("outer statement")}
 		ses.SetTStmt(outer)
 		ses.appendErrorDiagnostic(1000, "stale diagnostic marker")
-		execCtx := newTestExecCtx(ctx, ctrl)
+		execCtx := &ExecCtx{reqCtx: ctx}
 		execCtx.ses = ses
 		err := doComQuery(ses, execCtx, &UserInput{sql: "select from"})
 		require.Error(t, err)
@@ -195,10 +195,10 @@ func TestDoComQueryParseErrorReplacesPreviousDiagnostics(t *testing.T) {
 
 func TestDoComQueryParseErrorRedactsMongoDBSelector(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 
 	sql := `select * from mongo_events where __mo_query = '{"filter":{"password":"super-secret-value"}}`
@@ -213,13 +213,13 @@ func TestDoComQueryParseErrorRedactsMongoDBSelector(t *testing.T) {
 
 func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.SetCmd(COM_STMT_PREPARE)
 	ses.appendErrorDiagnostic(1000, "stale diagnostic marker")
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 
 	err := doComQuery(ses, execCtx, &UserInput{sql: "prepare __mo_stmt_1 from select 1; select 2"})
@@ -384,7 +384,7 @@ func TestDoComQueryStageCatalogErrorOverridesStaleCache(t *testing.T) {
 		ses.GetProc().GetStageCache().Set("statement_stage", stage.StageDef{
 			Name: "statement_stage", Url: stageURL, Status: "enabled",
 		})
-		execCtx := newTestExecCtx(ctx, ctrl)
+		execCtx := &ExecCtx{reqCtx: ctx}
 		execCtx.ses = ses
 		err = doComQuery(ses, execCtx, &UserInput{sql: query})
 		require.ErrorIs(t, err, catalogErr)
@@ -413,7 +413,7 @@ func TestFrontendStatementBoundaryBeforeDispatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.ReplaceDerivedStmt(tc.derived)
 			ctx := statistic.ContextWithStatsInfo(t.Context(), statistic.NewStatsInfo())
@@ -483,7 +483,7 @@ func TestDerivedExecutionRestoresBorrowedStatementOwnership(t *testing.T) {
 			t.Run(fmt.Sprintf("borrowed=%v/panic=%v", alreadyBorrowed, panics), func(t *testing.T) {
 				ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 				ctrl := gomock.NewController(t)
-				ses := newTestSession(t, ctrl)
+				ses := newTestSession(t)
 				defer ses.Close()
 				ses.ReplaceDerivedStmt(true)
 				proc := ses.GetProc()
@@ -513,13 +513,13 @@ func TestDerivedExecutionRestoresBorrowedStatementOwnership(t *testing.T) {
 func TestExecuteStmtDoesNotCreateLoadLocalPipeBeforeCompileSucceeds(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	compileErr := moerr.NewInternalError(ctx, "placement rejected")
 	cw := mock_frontend.NewMockComputationWrapper(ctrl)
 	cw.EXPECT().Compile(gomock.Any(), gomock.Any()).Return(nil, compileErr)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.proc = ses.GetProc()
 	execCtx.input = &UserInput{}
@@ -800,8 +800,8 @@ func TestDiagnosticCountVariableUsesStatementSnapshot(t *testing.T) {
 }
 
 func TestSetNewResponseIncludesWarningDiagnostics(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.appendWarningDiagnostic(1329, "No data")
 
@@ -1014,8 +1014,8 @@ func TestStatementWarningRetentionSnapshotReachesNestedSetRHS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			defer ses.Close()
 			require.NoError(t, ses.SetSessionSysVar(ctx, "max_error_count", int64(10)))
 
@@ -1295,8 +1295,8 @@ func TestBeginWarningDiagnosticsNarrowsProcessBudget(t *testing.T) {
 
 func TestHandleSetTransaction(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	tests := []struct {
@@ -1506,7 +1506,7 @@ func TestHandleSetTransaction(t *testing.T) {
 	})
 
 	t.Run("next transaction isolation is rejected in active transaction", func(t *testing.T) {
-		activeSes := newTestSession(t, ctrl)
+		activeSes := newTestSession(t)
 		defer activeSes.Close()
 
 		handler := activeSes.GetTxnHandler()
@@ -1536,7 +1536,7 @@ func TestHandleSetTransaction(t *testing.T) {
 	})
 
 	t.Run("statement-owned transaction is not mistaken for an existing transaction", func(t *testing.T) {
-		statementSes := newTestSession(t, ctrl)
+		statementSes := newTestSession(t)
 		defer statementSes.Close()
 
 		handler := statementSes.GetTxnHandler()
@@ -1576,7 +1576,7 @@ func TestSetTransactionDoesNotFinishExistingTransaction(t *testing.T) {
 
 	run := func(t *testing.T, setSQL string, wantErr string) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		eng := mock_frontend.NewMockEngine(ctrl)
@@ -1698,7 +1698,7 @@ func TestSetTransactionDoesNotFinishExistingTransaction(t *testing.T) {
 
 	t.Run("statement-owned transaction is still finished", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		require.NoError(t, ses.SetSessionSysVar(ctx, "autocommit", int64(0)))
 
@@ -1761,8 +1761,8 @@ func TestTransactionIsolationAliasUsesCanonicalState(t *testing.T) {
 
 func TestGenericTransactionReadOnlyAssignments(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	execSet := func(sql string) error {
@@ -1895,8 +1895,8 @@ func TestGenericTransactionAssignmentsRejectActiveNextIsolationBeforeMutation(t 
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			defer ses.Close()
 
 			require.NoError(t, ses.SetSessionSysVar(
@@ -1957,8 +1957,8 @@ func TestGenericTransactionAssignmentsRejectActiveNextIsolationBeforeMutation(t 
 
 func TestGenericTransactionPreflightStopsAtDynamicAssignment(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	require.NoError(t, ses.SetSessionSysVar(
@@ -2039,8 +2039,8 @@ func TestGenericTransactionGlobalAssignmentsRejectNonAdminBeforeMutation(t *test
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant:        sysAccountName,
@@ -2112,8 +2112,8 @@ func TestGenericTransactionGlobalAssignmentsRejectNonAdminBeforeMutation(t *test
 
 func TestGlobalSystemVariablesLoadReadOnlyAlias(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	rows := [][]interface{}{
@@ -2145,7 +2145,7 @@ func TestSetTransactionIsolationAppliedToTxnMeta(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	txnclient.RunTxnTests(func(realTxnClient txnclient.TxnClient, _ rpc.TxnSender) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		originalTxnClient := getPu("").TxnClient
 		defer func() { getPu("").TxnClient = originalTxnClient }()
@@ -2276,8 +2276,8 @@ func TestSetTransactionIsolationAppliedToTxnMeta(t *testing.T) {
 
 func TestConsumedNextTransactionAssignmentBecomesReplayable(t *testing.T) {
 	txnclient.RunTxnTests(func(realTxnClient txnclient.TxnClient, _ rpc.TxnSender) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		defer ses.Close()
 		originalTxnClient := getPu("").TxnClient
 		defer func() { getPu("").TxnClient = originalTxnClient }()
@@ -2287,7 +2287,7 @@ func TestConsumedNextTransactionAssignmentBecomesReplayable(t *testing.T) {
 		sql := "set transaction isolation level read committed"
 		stmt, err := mysql.ParseOne(ctx, sql, 1)
 		require.NoError(t, err)
-		execCtx := newTestExecCtx(ctx, ctrl)
+		execCtx := &ExecCtx{reqCtx: ctx}
 		execCtx.ses = ses
 		execCtx.singleStatementQuery = true
 		execCtx.sqlOfStmt = sql
@@ -2309,8 +2309,8 @@ func TestConsumedNextTransactionAssignmentBecomesReplayable(t *testing.T) {
 
 func TestPrepareDoesNotConsumeNextTransactionIsolation(t *testing.T) {
 	txnclient.RunTxnTests(func(realTxnClient txnclient.TxnClient, _ rpc.TxnSender) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		defer ses.Close()
 		originalTxnClient := getPu("").TxnClient
 		defer func() { getPu("").TxnClient = originalTxnClient }()
@@ -2380,9 +2380,9 @@ func TestPrepareDoesNotConsumeNextTransactionIsolation(t *testing.T) {
 
 func TestForcedObjectLifecycleTxnConsumesNextIsolation(t *testing.T) {
 	txnclient.RunTxnTests(func(realTxnClient txnclient.TxnClient, _ rpc.TxnSender) {
-		ctrl := gomock.NewController(t)
+
 		ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		originalTxnClient := getPu("").TxnClient
 		defer func() { getPu("").TxnClient = originalTxnClient }()
@@ -2417,9 +2417,9 @@ func TestForcedObjectLifecycleTxnConsumesNextIsolation(t *testing.T) {
 
 func TestForcedLifecycleModePreservesNextIsolation(t *testing.T) {
 	txnclient.RunTxnTests(func(realTxnClient txnclient.TxnClient, _ rpc.TxnSender) {
-		ctrl := gomock.NewController(t)
+
 		ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		originalTxnClient := getPu("").TxnClient
 		defer func() { getPu("").TxnClient = originalTxnClient }()
@@ -2476,9 +2476,9 @@ func TestExecCtxStatementGenerationPreparedDatabase(t *testing.T) {
 }
 
 func TestEffectiveStatementForTxn(t *testing.T) {
-	ctrl := gomock.NewController(t)
+
 	ctx := context.Background()
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(t, nil)
 	ses.SetDatabaseName("execute_db")
 	ses.AddTempTable("execute_db", "t", "__mo_temp_t")
 	require.NoError(t, ses.SetPrepareStmt(ctx, "drop_stmt", &PrepareStmt{
@@ -2553,9 +2553,9 @@ func TestHandleDropAccountUsesLifecycleOwnerTxn(t *testing.T) {
 }
 
 func TestHandleCreateAccountUsesLifecycleOwnerTxn(t *testing.T) {
-	ctrl := gomock.NewController(t)
+
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	bh := newBackgroundExecTest()
 	beginErr := errors.New("begin failed")
@@ -2596,9 +2596,9 @@ func TestLifecycleAdmissionFailurePreservesPreviousStatement(t *testing.T) {
 		{name: "data branch delete database", stmt: &tree.DataBranchDeleteDatabase{}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
+
 			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 
 			op := newTestTxnOp()
@@ -2636,9 +2636,9 @@ func TestLifecycleAdmissionFailurePreservesPreviousStatement(t *testing.T) {
 }
 
 func TestPreparedDropAdmissionUsesPrepareDatabase(t *testing.T) {
-	ctrl := gomock.NewController(t)
+
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetDatabaseName("execute_db")
 	ses.AddTempTable("execute_db", "t", "__mo_temp_t")
@@ -2682,8 +2682,8 @@ func TestPrepareConsumesNextTransactionIsolationWhenAutocommitOff(t *testing.T) 
 			{name: "variable", stmt: tree.NewPrepareVar("s_variable", tree.NewVarExpr("sql", false, false, nil))},
 		} {
 			t.Run(testCase.name, func(t *testing.T) {
-				ctrl := gomock.NewController(t)
-				ses := newTestSession(t, ctrl)
+
+				ses := newTestSession(t)
 				defer ses.Close()
 				originalTxnClient := getPu("").TxnClient
 				defer func() { getPu("").TxnClient = originalTxnClient }()
@@ -2730,9 +2730,6 @@ func TestPrepareConsumesNextTransactionIsolationWhenAutocommitOff(t *testing.T) 
 func TestHandleSetGlobalTransaction(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	bh := newBackgroundExecTest()
-	bh.sql2result["begin;"] = nil
-	bh.sql2result["commit;"] = nil
-	bh.sql2result["rollback;"] = nil
 	bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "transaction_isolation")] =
 		newMrsForSystemVariableNameOfAccount(nil)
 	bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -2746,8 +2743,7 @@ func TestHandleSetGlobalTransaction(t *testing.T) {
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	stmt, err := mysql.ParseOne(ctx, "set global transaction isolation level read committed", 1)
@@ -2813,8 +2809,8 @@ func TestHandleSetGlobalTransaction(t *testing.T) {
 func TestGlobalTransactionIsolationSeedsNewSessionTxnMeta(t *testing.T) {
 	ctx := context.Background()
 	txnclient.RunTxnTests(func(realTxnClient txnclient.TxnClient, _ rpc.TxnSender) {
-		ctrl := gomock.NewController(t)
-		owner := newTestSession(t, ctrl)
+
+		owner := newTestSession(t)
 		defer owner.Close()
 
 		originalTxnClient := getPu("").TxnClient
@@ -2884,9 +2880,6 @@ func TestGlobalTransactionIsolationSeedsNewSessionTxnMeta(t *testing.T) {
 		GSysVarsMgr.Put(sysAccountID, isolatedGlobalVars)
 
 		bh := newBackgroundExecTest()
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
 		bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, "transaction_isolation")] =
 			newMrsForSystemVariableNameOfAccount(nil)
 		bh.sql2result[getSqlForInsertSysVarWithAccount(
@@ -3311,7 +3304,7 @@ func TestTxnComputationWrapperCompileRefreshesProfileForBinaryExecute(t *testing
 	prepareString := tree.NewPrepareString(tree.Identifier(stmtName), "select 1")
 	stmts, err := mysql.Parse(ctx, prepareString.Sql, 1)
 	require.NoError(t, err)
-	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), prepareString)
+	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), prepareString)
 	require.NoError(t, err)
 
 	prepareStmt := &PrepareStmt{
@@ -3561,7 +3554,7 @@ func Test_mce(t *testing.T) {
 			data: []byte(query),
 		}
 
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 
 		resp, err := ExecRequest(ses, ec, req)
 		convey.So(err, convey.ShouldBeNil)
@@ -3651,7 +3644,7 @@ func Test_mce_selfhandle(t *testing.T) {
 		proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
 
 		ses := NewSession(ctx, "", proto, nil)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 
 		err = handleChangeDB(ses, ec, "T")
 		convey.So(err, convey.ShouldBeNil)
@@ -3707,7 +3700,7 @@ func Test_mce_selfhandle(t *testing.T) {
 		query := string(queryData)
 		cflStmt, err := parseCmdFieldList(ctx, makeCmdFieldListSql(query))
 		convey.So(err, convey.ShouldBeNil)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 
 		err = handleCmdFieldList(ses, ec, cflStmt)
 		convey.So(err, convey.ShouldBeError)
@@ -3811,7 +3804,7 @@ func Test_getDataFromPipeline(t *testing.T) {
 
 		batchCase1 := genBatch()
 		defer batchCase1.Clean(mp)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses = ses
 
 		err = getDataFromPipeline(ses, ec, batchCase1, nil)
@@ -3857,7 +3850,7 @@ func Test_getDataFromPipeline(t *testing.T) {
 		ses := NewSession(ctx, "", proto, nil)
 		ses.mrs = &MysqlResultSet{}
 		proto.ses = ses
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses = ses
 
 		convey.So(getDataFromPipeline(ses, ec, nil, nil), convey.ShouldBeNil)
@@ -4053,7 +4046,7 @@ func Test_handleShowVariables(t *testing.T) {
 		_ = ses.InitSystemVariables(ctx, nil)
 
 		proto.SetSession(ses)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 
 		shv := &tree.ShowVariables{Global: false}
 		convey.So(handleShowVariables(ses, ec, shv), convey.ShouldBeNil)
@@ -4081,11 +4074,9 @@ func Test_handleShowVariables(t *testing.T) {
 }
 
 func TestShowGlobalVariablesRefreshesGlobalSysVarCache(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(t, nil)
 	ses.SetMysqlResultSet(&MysqlResultSet{})
 	ses.gSysVars.Set("long_query_time", float64(10))
 	require.NoError(t, ses.SetSessionSysVar(ctx, "interactive_timeout", int64(30100)))
@@ -4106,7 +4097,7 @@ func TestShowGlobalVariablesRefreshesGlobalSysVarCache(t *testing.T) {
 	showVars, ok := stmt.(*tree.ShowVariables)
 	require.True(t, ok)
 
-	ec := newTestExecCtx(ctx, ctrl)
+	ec := &ExecCtx{reqCtx: ctx}
 	require.NoError(t, doShowVariables(ses, ec, showVars))
 
 	mrs := ses.GetMysqlResultSet()
@@ -4127,11 +4118,9 @@ func TestShowGlobalVariablesRefreshesGlobalSysVarCache(t *testing.T) {
 }
 
 func TestShowGlobalVariablesReturnsRefreshError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(t, nil)
 	ses.SetMysqlResultSet(&MysqlResultSet{})
 
 	bh := newBackgroundExecTest()
@@ -4146,7 +4135,7 @@ func TestShowGlobalVariablesReturnsRefreshError(t *testing.T) {
 	showVars, ok := stmt.(*tree.ShowVariables)
 	require.True(t, ok)
 
-	err = doShowVariables(ses, newTestExecCtx(ctx, ctrl), showVars)
+	err = doShowVariables(ses, &ExecCtx{reqCtx: ctx}, showVars)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "refresh global sysvars failed")
 	require.Contains(t, bh.executedSQLs, sql)
@@ -4183,8 +4172,8 @@ func Test_GetComputationWrapper(t *testing.T) {
 				gSysVars: &SystemVariables{mp: sysVars},
 			},
 		}
-		ctrl := gomock.NewController(t)
-		ec := newTestExecCtx(context.Background(), ctrl)
+
+		ec := &ExecCtx{reqCtx: context.Background()}
 		ec.ses = ses
 		ec.input = &UserInput{sql: sql}
 
@@ -4216,8 +4205,7 @@ func TestGetComputationWrapperBypassesCacheForSetExpression(t *testing.T) {
 	input.genHash()
 	ses.cachePlan(input.getHash(), []tree.Statement{cachedStmt}, []*plan0.Plan{{}})
 
-	ctrl := gomock.NewController(t)
-	execCtx := newTestExecCtx(context.Background(), ctrl)
+	execCtx := &ExecCtx{reqCtx: context.Background()}
 	execCtx.ses = ses
 	execCtx.input = input
 
@@ -4231,10 +4219,10 @@ func TestGetComputationWrapperBypassesCacheForSetExpression(t *testing.T) {
 
 func TestGetComputationWrapperKeepsSchedulingSQLPerStatement(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.input = &UserInput{sql: "select /*+ SET_VAR(query_max_workers=1) */ 1;; " +
 		"select /*+ SET_VAR(query_pool_strict=on) */ 2"}
@@ -4266,8 +4254,8 @@ func TestGetComputationWrapperKeepsSchedulingSQLPerStatement(t *testing.T) {
 
 func TestGetComputationWrapperKeepsExecutableCommentStatementWhole(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	for _, tt := range []struct{ sql, record string }{
 		{"/*!40101 use mysql_ddl_test_db_3; */", "/*!40101 use mysql_ddl_test_db_3;*/"},
@@ -4276,7 +4264,7 @@ func TestGetComputationWrapperKeepsExecutableCommentStatementWhole(t *testing.T)
 		{"SELECT t./*! begin, t.rank FROM t; */", "SELECT t./*! begin, t.rank FROM t;*/"},
 	} {
 		t.Run(tt.sql, func(t *testing.T) {
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 			execCtx.input = &UserInput{sql: tt.sql}
 
@@ -4297,7 +4285,7 @@ func TestGetComputationWrapperKeepsExecutableCommentStatementWhole(t *testing.T)
 	}
 	for _, cached := range []bool{false, true} {
 		t.Run(fmt.Sprintf("multiple statements cached=%t", cached), func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			defer ses.Close()
 			input := &UserInput{sql: "/*!50000 select 1; /* save_result */ select 2 */; select 3"}
 			input.genHash()
@@ -4308,7 +4296,7 @@ func TestGetComputationWrapperKeepsExecutableCommentStatementWhole(t *testing.T)
 				ses.planCache.cache(input.getHash(), stmts, []*plan.Plan{{}, {}, {}})
 				t.Cleanup(ses.planCache.clean)
 			}
-			execCtx := newTestExecCtx(ctx, gomock.NewController(t))
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses, execCtx.input = ses, input
 			cws, err := GetComputationWrapper(execCtx, "", "root", nil, proc, ses)
 			require.NoError(t, err)
@@ -4340,8 +4328,8 @@ func TestGetComputationWrapperKeepsExecutableCommentStatementWhole(t *testing.T)
 
 func TestGetComputationWrapperKeepsRemapPerStatement(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	require.NoError(t, ses.SetSessionSysVar(ctx, "enable_remap_hint", int64(1)))
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 
@@ -4375,7 +4363,7 @@ func TestGetComputationWrapperKeepsRemapPerStatement(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 			execCtx.input = &UserInput{sql: tt.sql}
 			cws, err := GetComputationWrapper(execCtx, "src", "root", nil, proc, ses)
@@ -4402,12 +4390,12 @@ func TestGetComputationWrapperKeepsRemapPerStatement(t *testing.T) {
 
 func TestGetComputationWrapperUsesRequestRewriteSnapshot(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.rewriteEnabled.Store(false)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.input = &UserInput{
 		sql: `/*+ {"rewrites":{"src.t":["select * from src.t where keep = 1"]},` +
@@ -4487,8 +4475,8 @@ func TestExecRequestStmtPreparePreservesMandatoryRewritePolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.txnHandler = &TxnHandler{}
 			ses.rewriteEnabled.Store(tt.sessionEnabled)
@@ -4529,7 +4517,7 @@ func TestExecRequestStmtPreparePreservesMandatoryRewritePolicy(t *testing.T) {
 			})
 			defer stubs.Reset()
 
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 			resp, err := ExecRequest(ses, execCtx, &Request{
 				cmd:  COM_STMT_PREPARE,
@@ -4556,8 +4544,8 @@ func TestExecRequestStmtPreparePreservesMandatoryRewritePolicy(t *testing.T) {
 
 func TestExecRequestStmtPrepareFailsClosedOnInvalidMandatoryRuleWhenDisabled(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.txnHandler = &TxnHandler{}
 	ses.rewriteEnabled.Store(false)
@@ -4565,7 +4553,7 @@ func TestExecRequestStmtPrepareFailsClosedOnInvalidMandatoryRuleWhenDisabled(t *
 		"db.t": "select * from db.t where",
 	}
 
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	resp, err := ExecRequest(ses, execCtx, &Request{
 		cmd:  COM_STMT_PREPARE,
@@ -4581,8 +4569,8 @@ func TestExecRequestStmtPrepareFailsClosedOnInvalidMandatoryRuleWhenDisabled(t *
 
 func TestGetComputationWrapperRestoresStatementRemapOnPlanCacheHit(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.planCache = newPlanCache(1)
 	require.NoError(t, ses.SetSessionSysVar(ctx, "enable_remap_hint", int64(1)))
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
@@ -4595,7 +4583,7 @@ func TestGetComputationWrapperRestoresStatementRemapOnPlanCacheHit(t *testing.T)
 	ses.planCache.cache(input.getHash(), stmts, []*plan.Plan{{}, {}})
 	t.Cleanup(ses.planCache.clean)
 
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.input = input
 	cws, err := GetComputationWrapper(execCtx, "src", "root", nil, proc, ses)
@@ -4643,8 +4631,8 @@ func TestRebuildStaleCachedStatementsTransfersOwnership(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			ctx := context.Background()
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			ses.planCache = newPlanCache(2)
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			input := &UserInput{sql: testCase.cachedSQL}
@@ -4664,7 +4652,7 @@ func TestRebuildStaleCachedStatementsTransfersOwnership(t *testing.T) {
 			ses.cachePlan(input.getHash(), cachedStmts, cachedPlans)
 			t.Cleanup(ses.planCache.clean)
 
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 			execCtx.input = input
 			cws, err := GetComputationWrapper(execCtx, "", "root", nil, proc, ses)
@@ -4721,14 +4709,14 @@ func TestRebuildStaleCachedStatementsTransfersOwnership(t *testing.T) {
 
 func TestRebuildStaleCachedStatementsRemapsModeTwoQualifiedColumns(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.sesSysVars.Set("lower_case_table_names", int64(2))
 
 	const sql = "insert into SrcMix.T(SrcMix.T.id, SrcMix.T.v) values (1, 10)"
 	wrapper := &TxnComputationWrapper{}
 	wrapper.SetRemapDb(map[string]string{"SrcMix": "DstMix"})
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.input = &UserInput{sql: sql}
 	execCtx.cws = []ComputationWrapper{wrapper}
@@ -4743,8 +4731,8 @@ func TestRebuildStaleCachedStatementsRemapsModeTwoQualifiedColumns(t *testing.T)
 
 func TestGetComputationWrapperRestoresCachedPlanGenerationSnapshot(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.planCache = newPlanCache(1)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	input := &UserInput{sql: "select 1"}
@@ -4759,7 +4747,7 @@ func TestGetComputationWrapperRestoresCachedPlanGenerationSnapshot(t *testing.T)
 		[]timestamp.Timestamp{planTS},
 	)
 
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.input = input
 	cws, err := GetComputationWrapper(execCtx, "", "root", nil, proc, ses)
@@ -4807,13 +4795,13 @@ func TestCachedPlanReuseWaitsForPlanSnapshotProtocol(t *testing.T) {
 
 func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.rewriteEnabled.Store(true)
 	ses.ruleCache = make(map[string]string)
 	require.NoError(t, ses.SetSessionSysVar(ctx, "remap_rewrites",
 		`{"remapdb":{"src":"session_db"}}`))
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.rewriteEnabled = true
 
@@ -4908,15 +4896,15 @@ func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 
 func TestPrepareStringStatementCombinesSQLModeAndRemapPolicy(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.rewriteEnabled.Store(true)
 	ses.ruleCache = make(map[string]string)
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES"))
 	require.NoError(t, ses.SetSessionSysVar(ctx, "remap_rewrites",
 		`{"remapdb":{"src":"session_db"}}`))
 
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.rewriteEnabled = true
 	outerSQL, err := rewriteSQL(ctx, ses, `prepare test_stmt from 'select 1'`)
@@ -4943,14 +4931,14 @@ func TestPrepareStringStatementCombinesSQLModeAndRemapPolicy(t *testing.T) {
 
 func TestGetComputationWrapperRestoresPreparedStatementRemap(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	stmt := &tree.Select{}
 	prepareString := tree.NewPrepareString("stmt1", "select 1")
-	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), prepareString)
+	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), prepareString)
 	require.NoError(t, err)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.input = &UserInput{
 		sql:         "execute stmt1",
@@ -4999,8 +4987,8 @@ func Test_GetComputationWrapper_ShowVariablesGlobal(t *testing.T) {
 				gSysVars: &SystemVariables{mp: sysVars},
 			},
 		}
-		ctrl := gomock.NewController(t)
-		ec := newTestExecCtx(context.Background(), ctrl)
+
+		ec := &ExecCtx{reqCtx: context.Background()}
 		ec.ses = ses
 		ec.input = &UserInput{sql: sql}
 
@@ -5032,13 +5020,11 @@ func Test_GetComputationWrapper_InternalCmds(t *testing.T) {
 				gSysVars: &SystemVariables{mp: sysVars},
 			},
 		}
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		// Test internal_get_snapshot_ts command
 		convey.Convey("internal_get_snapshot_ts command", func() {
 			sql := makeGetSnapshotTsSql("snap1", "account1", "pub1")
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.ses = ses
 			ec.input = &UserInput{sql: sql}
 
@@ -5053,7 +5039,7 @@ func Test_GetComputationWrapper_InternalCmds(t *testing.T) {
 		// Test internal_get_databases command
 		convey.Convey("internal_get_databases command", func() {
 			sql := makeGetDatabasesSql("snap1", "account1", "pub1", "account", "db1", "tbl1")
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.ses = ses
 			ec.input = &UserInput{sql: sql}
 
@@ -5068,7 +5054,7 @@ func Test_GetComputationWrapper_InternalCmds(t *testing.T) {
 		// Test internal_get_mo_indexes command
 		convey.Convey("internal_get_mo_indexes command", func() {
 			sql := makeGetMoIndexesSql(123, "account1", "pub1", "snap1")
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.ses = ses
 			ec.input = &UserInput{sql: sql}
 
@@ -5083,7 +5069,7 @@ func Test_GetComputationWrapper_InternalCmds(t *testing.T) {
 		// Test internal_get_ddl command
 		convey.Convey("internal_get_ddl command", func() {
 			sql := makeGetDdlSql("snap1", "account1", "pub1", "table", "db1", "tbl1")
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.ses = ses
 			ec.input = &UserInput{sql: sql}
 
@@ -5098,7 +5084,7 @@ func Test_GetComputationWrapper_InternalCmds(t *testing.T) {
 		// Test internal_get_object command
 		convey.Convey("internal_get_object command", func() {
 			sql := makeGetObjectSql("account1", "pub1", "object1", 0)
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.ses = ses
 			ec.input = &UserInput{sql: sql}
 
@@ -5113,7 +5099,7 @@ func Test_GetComputationWrapper_InternalCmds(t *testing.T) {
 		// Test internal_object_list command
 		convey.Convey("internal_object_list command", func() {
 			sql := makeObjectListSql("snap1", "snap0", "account1", "pub1")
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.ses = ses
 			ec.input = &UserInput{sql: sql}
 
@@ -5128,7 +5114,7 @@ func Test_GetComputationWrapper_InternalCmds(t *testing.T) {
 		// Test internal_check_snapshot_flushed command
 		convey.Convey("internal_check_snapshot_flushed command", func() {
 			sql := makeCheckSnapshotFlushedSql("snap1", "account1", "pub1")
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.ses = ses
 			ec.input = &UserInput{sql: sql}
 
@@ -5188,7 +5174,7 @@ func Test_HandlePrepareStringSyntaxErrorCode(t *testing.T) {
 	prepareString, ok := stmt.(*tree.PrepareString)
 	require.True(t, ok)
 
-	ec := newTestExecCtx(ctx, gomock.NewController(t))
+	ec := &ExecCtx{reqCtx: ctx}
 	runTestHandle("handlePrepareString", t, func(ses *Session) error {
 		defer ses.Close()
 		ec.resper = ses.respr
@@ -5217,7 +5203,7 @@ func Test_HandlePrepareStmt(t *testing.T) {
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			ec := newTestExecCtx(ctx, gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: ctx}
 			ec.input = &UserInput{sqlSourceType: []string{constant.CloudNoUserSql, constant.ExternSql}}
 			runTestHandle("handlePrepareStmt", t, func(ses *Session) error {
 				defer ses.Close()
@@ -5242,8 +5228,8 @@ func Test_HandlePrepareStmt(t *testing.T) {
 
 func TestFailedPrepareReplacementRemovesPreviousStatement(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 
 	testCases := []struct {
 		name      string
@@ -5291,8 +5277,8 @@ func TestFailedPrepareReplacementRemovesPreviousStatement(t *testing.T) {
 
 func TestPrepareReplacementRemovesPreviousStatementBeforeTxnCheck(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 
 	testCases := []struct {
 		name        string
@@ -5352,9 +5338,7 @@ func TestHandlePrepareStmtNameContainingFrom(t *testing.T) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 
 	runTestHandle("handlePrepareStmt name containing from", t, func(ses *Session) error {
 		execCtx.resper = ses.respr
@@ -5380,7 +5364,7 @@ func TestHandlePrepareStmtExecutableCommentDelimiter(t *testing.T) {
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			execCtx := newTestExecCtx(ctx, gomock.NewController(t))
+			execCtx := &ExecCtx{reqCtx: ctx}
 			runTestHandle("handlePrepareStmt executable comment delimiter", t, func(ses *Session) error {
 				defer ses.Close()
 				execCtx.resper = ses.respr
@@ -5405,9 +5389,7 @@ func TestHandlePrepareStmtQuotedCommentTerminator(t *testing.T) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 
 	runTestHandle("handlePrepareStmt quoted comment terminator", t, func(ses *Session) error {
 		execCtx.resper = ses.respr
@@ -5547,8 +5529,8 @@ func TestHandlePrepareStmtStoresRemapPolicy(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, "prepare stmt1 from select 1", 1)
 	require.NoError(t, err)
-	ctrl := gomock.NewController(t)
-	execCtx := newTestExecCtx(ctx, ctrl)
+
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.input = &UserInput{rewritePolicy: &rewritePolicySnapshot{captured: true}}
 	execCtx.remapDb = map[string]string{"src": "prepared_db"}
 
@@ -5566,9 +5548,8 @@ func TestHandlePrepareStmtStoresRemapPolicy(t *testing.T) {
 func Test_HandlePrepareStringUsesSessionSQLMode(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setSessionAlloc("", NewLeakCheckAllocator())
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 
 	runTestHandle("handlePrepareStringUsesSessionSQLMode", t, func(ses *Session) error {
 		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "PIPES_AS_CONCAT"))
@@ -5586,9 +5567,8 @@ func Test_HandlePrepareStringUsesSessionSQLMode(t *testing.T) {
 func Test_HandlePrepareStringSupportsPipesAsConcatLikePattern(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setSessionAlloc("", NewLeakCheckAllocator())
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 
 	runTestHandle("handlePrepareStringSupportsPipesAsConcatLikePattern", t, func(ses *Session) error {
 		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "PIPES_AS_CONCAT"))
@@ -5625,9 +5605,8 @@ func Test_HandlePrepareStringSupportsPipesAsConcatLikePattern(t *testing.T) {
 func Test_HandlePrepareVarUsesSessionSQLMode(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setSessionAlloc("", NewLeakCheckAllocator())
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 
 	runTestHandle("handlePrepareVarUsesSessionSQLMode", t, func(ses *Session) error {
 		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "PIPES_AS_CONCAT"))
@@ -5646,9 +5625,8 @@ func Test_HandlePrepareVarUsesSessionSQLMode(t *testing.T) {
 func TestHandlePrepareVarWithNonStringValue(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setSessionAlloc("", NewLeakCheckAllocator())
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 
 	runTestHandle("handlePrepareVarWithNonStringValue", t, func(ses *Session) error {
 		ec.resper = ses.respr
@@ -6093,7 +6071,7 @@ func TestSQLModeStagingDefersRewriteWithRequestSnapshot(t *testing.T) {
 		rewritePolicy: policy,
 	}
 	bindSource := func(input *UserInput) {
-		ec := newTestExecCtx(ctx, gomock.NewController(t))
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses, ec.input = ses, input
 		cws, err := GetComputationWrapper(ec, "", "dump", nil, ses.GetProc(), ses)
 		require.NoError(t, err)
@@ -6151,9 +6129,8 @@ func Test_HandleDeallocate(t *testing.T) {
 	if err != nil {
 		t.Errorf("parser sql error %v", err)
 	}
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 
 	runTestHandle("handleDeallocate", t, func(ses *Session) error {
 		stmt := stmt.(*tree.Deallocate)
@@ -6203,8 +6180,6 @@ func Test_doResetClearsPreparedBinaryState(t *testing.T) {
 
 func Test_ExecRequestPrepareCommandMissingStmt(t *testing.T) {
 	ctx := context.TODO()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	for _, tc := range []struct {
 		name string
@@ -6215,8 +6190,8 @@ func Test_ExecRequestPrepareCommandMissingStmt(t *testing.T) {
 		{name: "reset", cmd: COM_STMT_RESET, want: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newTestSession(t, ctrl)
-			ec := newTestExecCtx(ctx, ctrl)
+			ses := newTestSession(t)
+			ec := &ExecCtx{reqCtx: ctx}
 			stmtID := uint32(123)
 			data := make([]byte, 4)
 			binary.LittleEndian.PutUint32(data, stmtID)
@@ -6248,9 +6223,9 @@ func Test_ExecRequestPrepareCommandMissingStmt(t *testing.T) {
 func TestExecRequestStmtClosePreservesActiveTransaction(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
-	ec := newTestExecCtx(ctx, ctrl)
+	ec := &ExecCtx{reqCtx: ctx}
 	ec.ses = ses
 	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(1)))
 	ses.txnHandler.SetOptionBits(OPTION_BEGIN)
@@ -6318,18 +6293,16 @@ func TestExecRequestStmtClosePreservesActiveTransaction(t *testing.T) {
 
 func Test_ExecRequestStmtExecuteErrorClearsPreparedBinaryState(t *testing.T) {
 	ctx := context.TODO()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
-	ec := newTestExecCtx(ctx, ctrl)
+	ses := newTestSession(t)
+	ec := &ExecCtx{reqCtx: ctx}
 	ses.appendErrorDiagnostic(1000, "stale diagnostic marker")
 	stmtID := uint32(321)
 	stmtName := getPrepareStmtName(stmtID)
 	st := tree.NewPrepareString(tree.Identifier(stmtName), "select ?, ?")
 	stmts, err := mysql.Parse(ctx, st.Sql, 1)
 	require.NoError(t, err)
-	compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	preparePlan, err := buildPlan(ctx, nil, compCtx, st)
 	require.NoError(t, err)
 
@@ -6443,10 +6416,8 @@ func TestExecuteStmtFetchRejectsInvalidatedPreparedStatement(t *testing.T) {
 
 func TestResetInvalidatedCleansCursor(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	stmtID := uint32(276)
 	stmt := &PrepareStmt{
 		Name:                getPrepareStmtName(stmtID),
@@ -7571,7 +7542,6 @@ func TestPreparedCursorSessionBudgetCoversMultipleCursors(t *testing.T) {
 func Test_CMD_FIELD_LIST(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	convey.Convey("cmd field list", t, func() {
-
 		sid := ""
 		runtime.RunTest(
 			sid,
@@ -7644,7 +7614,7 @@ func Test_CMD_FIELD_LIST(t *testing.T) {
 				ses.SetDatabaseName("t")
 				ses.seqLastValue = new(string)
 
-				ec := newTestExecCtx(ctx, ctrl)
+				ec := &ExecCtx{reqCtx: ctx}
 
 				err = doComQuery(ses, ec, &UserInput{sql: cmdFieldListQuery})
 				convey.So(err, convey.ShouldBeNil)
@@ -7674,9 +7644,8 @@ func Test_statement_type(t *testing.T) {
 			{&tree.CheckTableStmt{}},
 			{&tree.ShowProfileStmt{}},
 		}
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		for _, k := range kases {
 			ret, _ := statementCanBeExecutedInUncommittedTransaction(context.TODO(), ses, k.stmt)
 			convey.So(ret, convey.ShouldBeTrue)
@@ -7775,7 +7744,7 @@ func Test_statement_type(t *testing.T) {
 func TestAlterTableRenameAdmissionRollsBackNewTxn(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	require.NoError(t, ses.SetSessionSysVar(ctx, "autocommit", int64(0)))
 	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(0)))
@@ -7848,8 +7817,6 @@ func TestLockTablesSessionState(t *testing.T) {
 }
 
 func TestCanExecuteDataBranchMergePickInUncommittedTransaction(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	for _, txnCase := range []struct {
 		name       string
@@ -7867,7 +7834,7 @@ func TestCanExecuteDataBranchMergePickInUncommittedTransaction(t *testing.T) {
 			{name: "pick", stmt: &tree.DataBranchPick{}, allowed: false},
 		} {
 			t.Run(txnCase.name+"/"+stmtCase.name, func(t *testing.T) {
-				ses := newTestSession(t, ctrl)
+				ses := newTestSession(t)
 				ses.GetTxnHandler().SetOptionBits(txnCase.optionBits)
 				can, err := statementCanBeExecutedInUncommittedTransaction(context.TODO(), ses, stmtCase.stmt)
 				require.NoError(t, err)
@@ -7885,9 +7852,8 @@ func TestCanExecuteDataBranchMergePickInUncommittedTransaction(t *testing.T) {
 }
 
 func TestPrepareDataBranchCanExecuteInUncommittedTransaction(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.GetTxnHandler().SetOptionBits(OPTION_NOT_AUTOCOMMIT)
 
 	for _, stmt := range []tree.Statement{
@@ -7937,7 +7903,7 @@ func TestDataBranchMergePickTransactionFallback(t *testing.T) {
 		},
 	} {
 		t.Run(txnCase.name, func(t *testing.T) {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.GetTxnHandler().SetOptionBits(txnCase.optionBits)
 			txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 			txnOperator.EXPECT().TxnOptions().Return(txn.TxnOptions{ByBegin: txnCase.byBegin}).AnyTimes()
@@ -7985,10 +7951,8 @@ func TestUnsupportedFrontendParserStatements(t *testing.T) {
 }
 
 func TestHandleAnalyzeStmtRestoresOuterExecCtxOnError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	outerExecCtx := &ExecCtx{
 		reqCtx: context.Background(),
 		ses:    ses,
@@ -8476,9 +8440,8 @@ func TestSetExecCtxClearsPreviousStatementViews(t *testing.T) {
 }
 
 func TestCreatePrepareStmtRestoresCurrentExecCtx(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	staleExecCtx := &ExecCtx{reqCtx: context.Background()}
 	currentExecCtx := &ExecCtx{reqCtx: context.Background(), ses: ses, proc: testutil.NewProc(t),
 		input: &UserInput{rewritePolicy: &rewritePolicySnapshot{captured: true}}}
@@ -8513,8 +8476,8 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 	stop := moerr.NewInternalError(ctx, "stop at planning boundary")
 	for _, producer := range []string{"typed", "string", "variable"} {
 		t.Run(producer, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			ses.ruleCache = map[string]string{"owner.t": "select id from owner.t where tenant = 1"}
 			ses.rewritePolicyGeneration = 7
 			input := &UserInput{sql: "procedure body"}
@@ -8557,8 +8520,8 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 	}
 
 	t.Run("captured request keeps frozen policy", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		ses.ruleCache = map[string]string{"owner.t": "select id from owner.t where tenant = 2"}
 		policy := &rewritePolicySnapshot{captured: true, enabled: true, generation: 3}
 		input := &UserInput{rewritePolicy: policy}
@@ -8577,8 +8540,8 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 	})
 
 	t.Run("capture failure prevents planning and registration", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		bh := newBackgroundExecTest()
 		failure := moerr.NewInternalError(ctx, "role catalog unavailable")
 		bh.sql2err[getSqlForInheritedRoleIDsForRuleCache(0)] = failure
@@ -8596,8 +8559,8 @@ func TestPreparedOwnerPolicyBeforePlanning(t *testing.T) {
 	})
 
 	t.Run("unproven materialized input is rejected", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		execCtx := &ExecCtx{reqCtx: ctx, input: &UserInput{rewritePolicyMaterialized: true}}
 		_, err := doPrepareStringInSession(ses, ses, execCtx, &tree.PrepareString{Name: "p", Sql: "select 1"})
 		require.ErrorContains(t, err, "without a captured owner policy")
@@ -8686,7 +8649,7 @@ func TestPreparedCreateViewUsesInnerRootSQL(t *testing.T) {
 			defer stmt.Free()
 
 			runTestHandle("prepared "+tt.name+" root SQL", t, func(ses *Session) error {
-				execCtx := newTestExecCtx(ctx, gomock.NewController(t))
+				execCtx := &ExecCtx{reqCtx: ctx}
 				execCtx.ses = ses
 				execCtx.proc = ses.proc
 				execCtx.resper = ses.respr
@@ -8727,7 +8690,7 @@ func TestPrepareStringCreateViewUsesRewrittenInnerRootSQL(t *testing.T) {
 	require.NoError(t, err)
 
 	runTestHandle("prepare string create view root SQL", t, func(ses *Session) error {
-		execCtx := newTestExecCtx(ctx, gomock.NewController(t))
+		execCtx := &ExecCtx{reqCtx: ctx}
 		execCtx.ses = ses
 		execCtx.proc = ses.proc
 		execCtx.resper = ses.respr
@@ -8795,10 +8758,8 @@ func (w *countingMysqlWriter) WriteResponse(_ context.Context, resp *Response) e
 }
 
 func TestExecuteAnalyzeDerivedQueryRestoresResponderOnError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 	live := NewMysqlResp(writer)
 	ses.ReplaceResponser(live)
@@ -8815,7 +8776,7 @@ func TestExecuteAnalyzeDerivedQueryRestoresResponderOnSuccess(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 	live := NewMysqlResp(writer)
 	ses.ReplaceResponser(live)
@@ -8854,7 +8815,7 @@ func TestExecuteAnalyzeDerivedQueryPreservesResponderProperties(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	writer := &countingMysqlWriter{
 		testMysqlWriter: &testMysqlWriter{},
 		strProps:        map[PropertyID]string{USERNAME: "caller", DBNAME: "db", PEER: "192.0.2.1:6001", AuthString: "auth"},
@@ -8933,9 +8894,8 @@ func TestAnalyzeStmtUsesSituationResponse(t *testing.T) {
 }
 
 func TestAnalyzeSituationResponseSendsAllResults(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 	resper := NewMysqlResp(writer)
 	first := makeAnalyzeCountResult("approx_count_distinct(a)", 2)
@@ -8958,9 +8918,8 @@ func TestAnalyzeSituationResponseSendsAllResults(t *testing.T) {
 }
 
 func TestAnalyzeSituationResponseUsesBinaryRowsForStmtExecute(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 	resper := NewMysqlResp(writer)
 	execCtx := &ExecCtx{
@@ -8992,9 +8951,8 @@ func TestCallSituationResponseSendsFinalAffectedRows(t *testing.T) {
 		{name: "followed by another statement", wantFinalMoreBit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-			ses := newTestSession(t, ctrl)
+
+			ses := newTestSession(t)
 			writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 			resper := NewMysqlResp(writer)
 			execCtx := &ExecCtx{
@@ -9027,9 +8985,8 @@ func TestCallSituationResponseSendsFinalAffectedRows(t *testing.T) {
 }
 
 func TestAnalyzeSituationResponsePreservesOuterMoreResults(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 	resper := NewMysqlResp(writer)
 	execCtx := &ExecCtx{
@@ -9049,9 +9006,8 @@ func TestAnalyzeSituationResponsePreservesOuterMoreResults(t *testing.T) {
 }
 
 func TestSituationResponsePropagatesAffectedRows(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 	resper := NewMysqlResp(writer)
 	execCtx := &ExecCtx{
@@ -9080,7 +9036,7 @@ func TestProcedureCallerAffectedRows(t *testing.T) {
 
 func newAnalyzeHandlerTestSession(t *testing.T, ctrl *gomock.Controller) (*Session, *ExecCtx) {
 	t.Helper()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 	eng := mock_frontend.NewMockEngine(ctrl)
@@ -9139,7 +9095,7 @@ func TestSerializePlanToJson(t *testing.T) {
 
 	for _, sql := range sqls {
 		t.Run(sql, func(t *testing.T) {
-			mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 			plan, err := buildSingleSql(mock, t, sql)
 			if err != nil {
 				t.Fatalf("%+v", err)
@@ -9162,10 +9118,10 @@ func TestPreparedSetExpressionPlanModeIsExplicit(t *testing.T) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select ? + 1 from dual", 1)
 	require.NoError(t, err)
 
-	_, err = buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil, nil)
+	_, err = buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, false, nil, nil)
 	require.ErrorContains(t, err, "only prepare statement can use ? expr")
 
-	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil, nil)
+	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, true, nil, nil)
 	require.NoError(t, err)
 	require.True(t, preparedPlan.GetIsPrepare())
 	require.Equal(t, []int32{0}, queryParamPositions(preparedPlan.GetQuery()))
@@ -9193,7 +9149,7 @@ func TestPreparedSetExpressionPlanKeepsGlobalParserOrdinal(t *testing.T) {
 	require.Equal(t, 2, secondParam.Offset)
 	clause.Exprs = clause.Exprs[1:]
 
-	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil, nil)
+	preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, true, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int32{1}, queryParamPositions(preparedPlan.GetQuery()))
 	require.Equal(t, 2, secondParam.Offset, "planning must not mutate the retained SET AST")
@@ -9221,7 +9177,7 @@ func TestPreparedSetExpressionPlanNormalizesAggregateAndWindowParams(t *testing.
 	} {
 		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
 		require.NoError(t, err)
-		preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil, nil)
+		preparedPlan, err := buildPlanWithPrepareMode(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, true, nil, nil)
 		require.NoError(t, err)
 		require.ElementsMatch(t, tc.want, queryParamPositions(preparedPlan.GetQuery()))
 	}
@@ -9237,7 +9193,7 @@ func TestPreparedSetExpressionRetryKeepsGlobalParserOrdinal(t *testing.T) {
 	clause.Exprs = clause.Exprs[1:]
 
 	retryPlan, err := buildPlanForCompileRetry(
-		ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, nil, nil)
+		ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, true, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int32{1}, queryParamPositions(retryPlan.GetQuery()))
 	require.Equal(t, 2, secondParam.Offset)
@@ -9245,7 +9201,7 @@ func TestPreparedSetExpressionRetryKeepsGlobalParserOrdinal(t *testing.T) {
 
 func TestPreparedQueryRetryKeepsPrunedParserOrdinal(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetSql("execute p")
 	for _, sql := range []string{
@@ -9256,7 +9212,7 @@ func TestPreparedQueryRetryKeepsPrunedParserOrdinal(t *testing.T) {
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			retryPlan, err := buildPlanForCompileRetry(ctx, ses, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, false, nil, nil)
+			retryPlan, err := buildPlanForCompileRetry(ctx, ses, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, false, nil, nil)
 			require.NoError(t, err)
 			require.Equal(t, []int32{1}, queryParamPositions(retryPlan.GetQuery()))
 		}()
@@ -9282,7 +9238,7 @@ func TestBuildPlanForCompileRetryReappliesPreparedRuntimeSpecialization(t *testi
 		},
 	})
 	retryPlan, err := buildPlanForCompileRetry(
-		ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true, retry, nil)
+		ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, true, retry, nil)
 	require.NoError(t, err)
 	require.Empty(t, queryParamPositions(retryPlan.GetQuery()),
 		"definition-change retry returned the prepare-time parameterized plan: %s", retryPlan.String())
@@ -9299,14 +9255,14 @@ func TestBuildPlanForCompileRetryReappliesPreparedRuntimeSpecialization(t *testi
 
 func TestBuildPlanForCompileRetryReprovesPreparedJoin(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetSql("execute p")
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
 		"select count(*) from select_test.bind_select a join select_test.bind_select b on a.a=b.a and a.a=hour(time(?)) where a.a=?", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	compilerCtx := plan.NewMockCompilerContext(true, newPlanTestProcess(t))
+	compilerCtx := plan.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	proc := compilerCtx.GetProcess()
 	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
@@ -9363,7 +9319,7 @@ func TestBuildPlanForPreparedExpressionRetryPreservesBinaryRuntimeType(t *testin
 	require.NoError(t, err)
 
 	retryPlan, err := buildPlanForCompileRetry(
-		ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), stmt, true,
+		ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), stmt, true,
 		newPreparedExecutionRetry([]any{plan.ParamValue{
 			Value:            "42",
 			IsBinaryProtocol: true,
@@ -9785,9 +9741,7 @@ func TestAppendSchedulingExplainRendersPreviewAndHandlesNil(t *testing.T) {
 func TestExplainSchedulingEnabledUsesSessionOptIn(t *testing.T) {
 	require.False(t, explainSchedulingEnabled(nil))
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	require.False(t, explainSchedulingEnabled(ses))
 
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), enableExplainScheduling, int64(1)))
@@ -9804,9 +9758,7 @@ func TestQuerySchedulingIntentUsesSessionAndSetVarCapableVariables(t *testing.T)
 		WorkerSet:         schedule.WorkerSetPolicy{Mode: schedule.WorkerSetAll},
 	}, querySchedulingIntent(nil))
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), queryMaxWorkers, int64(3)))
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), queryPoolStrict, int64(1)))
 
@@ -9851,8 +9803,8 @@ func TestQuerySchedulingIntentAppliesStatementSetVarOverrides(t *testing.T) {
 }
 
 func TestQuerySchedulingIntentScannerRespectsNoBackslashEscapes(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), "sql_mode", "NO_BACKSLASH_ESCAPES"))
 
 	// With NO_BACKSLASH_ESCAPES, the quote after the backslash closes the
@@ -9933,9 +9885,8 @@ func (e *strictNoSelectorSchedulingPreviewEngine) DiscoverQueryCandidates(
 }
 
 func TestDirectSessionStrictPoolWithoutLabelSelectorFailsClosed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetTenantInfo(&TenantInfo{Tenant: "tenant-a", User: "user-a"})
 	ses.txnHandler.storage = &strictNoSelectorSchedulingPreviewEngine{
 		Engine: new(disttae.Engine),
@@ -9994,8 +9945,8 @@ func TestWriteExplainResultRejectsUnresolvedIndexHint(t *testing.T) {
 }
 
 func TestWriteExplainResultSetsValidTextMetadata(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := context.Background()
 	query := &plan0.Query{
 		StmtType: plan0.Query_DELETE,
@@ -10023,8 +9974,8 @@ func TestWriteExplainResultSetsValidTextMetadata(t *testing.T) {
 }
 
 func TestWriteExplainResultSetsStableJSONMetadata(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ctx := context.Background()
 	query := &plan0.Query{
 		StmtType: plan0.Query_SELECT,
@@ -10055,9 +10006,8 @@ func TestWriteExplainResultSetsStableJSONMetadata(t *testing.T) {
 }
 
 func TestDoExplainStmtIncludesSchedulingPreviewWithoutFailingDiscovery(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.txnHandler.storage = &successfulSchedulingPreviewEngine{}
 	oldBuildPlanWithAuthorization := buildPlanWithAuthorization
 	defer func() {
@@ -10103,9 +10053,8 @@ func TestDoExplainStmtIncludesSchedulingPreviewWithoutFailingDiscovery(t *testin
 }
 
 func TestDoExplainExecuteUsesPreparedSchedulingSQL(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.txnHandler.storage = &successfulSchedulingPreviewEngine{}
 	oldBuildPlanWithAuthorization := buildPlanWithAuthorization
 	defer func() {
@@ -10154,9 +10103,8 @@ func TestDoExplainExecuteUsesPreparedSchedulingSQL(t *testing.T) {
 }
 
 func TestDoExplainStmtKeepsSchedulingPreviewOptIn(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	oldBuildPlanWithAuthorization := buildPlanWithAuthorization
 	defer func() {
 		buildPlanWithAuthorization = oldBuildPlanWithAuthorization
@@ -10196,9 +10144,8 @@ func TestDoExplainStmtKeepsSchedulingPreviewOptIn(t *testing.T) {
 }
 
 func TestDoExplainStmtDoesNotSwallowRequestCancellation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	oldBuildPlanWithAuthorization := buildPlanWithAuthorization
 	defer func() {
 		buildPlanWithAuthorization = oldBuildPlanWithAuthorization
@@ -10245,9 +10192,8 @@ func (*blockingSchedulingPreviewEngine) ResolveQueryCandidatePool(
 }
 
 func TestSchedulingPreviewHasIndependentTimeout(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.txnHandler.storage = &blockingSchedulingPreviewEngine{}
 
 	started := time.Now()
@@ -10297,7 +10243,7 @@ func (e *blockingPoolResolutionPreviewEngine) ResolveQueryCandidatePool(
 func TestSchedulingPreviewCancellationDuringPoolResolution(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	t.Cleanup(ctrl.Finish)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	e := &blockingPoolResolutionPreviewEngine{
 		entered:  make(chan struct{}),
@@ -10370,9 +10316,8 @@ func (e *blockingLegacySchedulingPreviewEngine) Nodes(
 }
 
 func TestSchedulingPreviewDoesNotCallBlockingLegacyEngine(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	legacy := &blockingLegacySchedulingPreviewEngine{
 		called:  make(chan struct{}),
 		release: make(chan struct{}),
@@ -10421,9 +10366,8 @@ func TestSchedulingTraceFromComputationWrapperReturnsIndependentSnapshot(t *test
 }
 
 func TestSchedulingTraceForExplainUsesSessionOptIn(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	cw := &TxnComputationWrapper{}
 	attempt := cw.schedulingTrace.StartAttempt()
 	cw.schedulingTrace.RecordFailure(attempt, "failure", schedule.Worker{})
@@ -10434,9 +10378,8 @@ func TestSchedulingTraceForExplainUsesSessionOptIn(t *testing.T) {
 }
 
 func TestBuildMoExplainPhyPlanAppendsActualSchedulingTrace(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	recorder := new(schedule.TraceRecorder)
 	attempt := recorder.StartAttempt()
 	recorder.RecordFailure(attempt, "runtime-ineligible-selected-worker", schedule.Worker{ID: "cn"})
@@ -10633,7 +10576,7 @@ func buildSingleSql(opt plan.Optimizer, t *testing.T, sql string) (*plan.Plan, e
 
 func Test_getSqlType(t *testing.T) {
 	t.Run("statement_boundaries", func(t *testing.T) {
-		ses := newTestSession(t, gomock.NewController(t))
+		ses := newTestSession(t)
 		defer ses.Close()
 		for _, tc := range []struct {
 			sql  string
@@ -10742,7 +10685,7 @@ func Test_getSqlType(t *testing.T) {
 	})
 	convey.Convey("call genSqlSourceType func", t, func() {
 		sql := "use db"
-		ses := newTestSession(t, gomock.NewController(t))
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.SetTenantInfo(nil)
 		ui := &UserInput{sql: sql}
@@ -10791,8 +10734,7 @@ func TestProcessLoadLocal(t *testing.T) {
 		proc := testutil.NewProc(t)
 		var writer *io.PipeWriter
 		proc.Base.LoadLocalReader, writer = io.Pipe()
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+
 		tConn := &testConn{}
 		pkts := []*Packet{{Length: 5, Payload: []byte("hello"), SequenceID: 1},
 			{Length: 5, Payload: []byte("world"), SequenceID: 2},
@@ -10827,7 +10769,7 @@ func TestProcessLoadLocal(t *testing.T) {
 				tmp = tmp[n:]
 			}
 		}(buffer)
-		ec := newTestExecCtx(context.Background(), ctrl)
+		ec := &ExecCtx{reqCtx: context.Background()}
 		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(buffer[:10], convey.ShouldResemble, []byte("helloworld"))
@@ -10926,7 +10868,7 @@ func TestExecuteStatusStmtOwnsLoadLocalPipeForAcceptedExecution(t *testing.T) {
 				payload, err = io.ReadAll(reader)
 				return &util.RunResult{}, err
 			})
-			execCtx := newTestExecCtx(reqCtx, ctrl)
+			execCtx := &ExecCtx{reqCtx: reqCtx}
 			execCtx.proc = proc
 			execCtx.runner = runner
 			execCtx.stmt = &tree.Load{
@@ -10990,8 +10932,7 @@ func TestProcessLoadLocalCheckLockTableBindsErrorBeforeRead(t *testing.T) {
 		proc := testutil.NewProc(t)
 		var writer *io.PipeWriter
 		proc.Base.LoadLocalReader, writer = io.Pipe()
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+
 		tConn := &testConn{}
 		writeExceptResult(tConn, []*Packet{{Length: 5, Payload: []byte("hello"), SequenceID: 1}})
 		sv, err := getSystemVariables("test/system_vars_config.toml")
@@ -11007,7 +10948,7 @@ func TestProcessLoadLocalCheckLockTableBindsErrorBeforeRead(t *testing.T) {
 			},
 		}
 		ctx := context.Background()
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		op := newTestTxnOp()
 		expected := moerr.NewLockTableBindChangedNoCtx()
 		op.checkLockTableBinds = func(context.Context) error {
@@ -11033,8 +10974,7 @@ func TestProcessLoadLocalCheckLockTableBindsErrorInLoop(t *testing.T) {
 		proc := testutil.NewProc(t)
 		var writer *io.PipeWriter
 		proc.Base.LoadLocalReader, writer = io.Pipe()
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+
 		tConn := &testConn{}
 		pkts := []*Packet{{Length: 5, Payload: []byte("hello"), SequenceID: 1},
 			{Length: 5, Payload: []byte("world"), SequenceID: 2},
@@ -11064,7 +11004,7 @@ func TestProcessLoadLocalCheckLockTableBindsErrorInLoop(t *testing.T) {
 			}
 		}(buffer)
 		ctx := context.Background()
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		op := newTestTxnOp()
 		expected := moerr.NewLockTableBindChangedNoCtx()
 		op.checkLockTableBinds = func(context.Context) error {
@@ -11116,8 +11056,6 @@ func TestProcessLoadLocal_NetworkTimeout(t *testing.T) {
 		proc := testutil.NewProc(t)
 		var writer *io.PipeWriter
 		proc.Base.LoadLocalReader, writer = io.Pipe()
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		// Create a timeout connection that will return timeout error
 		tConn := &timeoutTestConn{returnTimeout: true}
@@ -11153,7 +11091,7 @@ func TestProcessLoadLocal_NetworkTimeout(t *testing.T) {
 			}
 		}()
 
-		ec := newTestExecCtx(context.Background(), ctrl)
+		ec := &ExecCtx{reqCtx: context.Background()}
 		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer)
 
 		// Should return error containing "network read timeout"
@@ -11289,7 +11227,7 @@ func TestMysqlCmdExecutor_HandleShowBackendServers(t *testing.T) {
 				defer cluster.Close()
 				ses.SetTenantInfo(&TenantInfo{Tenant: "t1"})
 				proto.connectAttrs = map[string]string{}
-				ec := newTestExecCtx(ctx, ctrl)
+				ec := &ExecCtx{reqCtx: ctx}
 
 				err = handleShowBackendServers(ses, ec)
 				require.NoError(t, err)
@@ -11335,7 +11273,7 @@ func TestMysqlCmdExecutor_HandleShowBackendServers(t *testing.T) {
 				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
 				ses.SetTenantInfo(&TenantInfo{Tenant: "t1"})
 				proto.connectAttrs = map[string]string{}
-				ec := newTestExecCtx(ctx, ctrl)
+				ec := &ExecCtx{reqCtx: ctx}
 
 				err = handleShowBackendServers(ses, ec)
 				require.NoError(t, err)
@@ -11386,7 +11324,7 @@ func TestMysqlCmdExecutor_HandleShowBackendServers(t *testing.T) {
 				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
 				ses.SetTenantInfo(&TenantInfo{Tenant: "sys", User: "dump"})
 				proto.connectAttrs = map[string]string{}
-				ec := newTestExecCtx(ctx, ctrl)
+				ec := &ExecCtx{reqCtx: ctx}
 
 				err = handleShowBackendServers(ses, ec)
 				require.NoError(t, err)
@@ -11408,9 +11346,8 @@ func enableParseErrorTracer(t *testing.T) {
 }
 
 func Test_RecordParseErrorStatement(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	for _, tc := range []struct {
 		sql  string
@@ -11628,7 +11565,7 @@ func Test_ExecRequest(t *testing.T) {
 			cmd:  COM_SET_OPTION,
 			data: []byte("123"),
 		}
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 
 		_, err = ExecRequest(ses, ec, req)
 		convey.So(err, convey.ShouldBeNil)
@@ -11662,7 +11599,7 @@ func Benchmark_RecordStatement_IsTrue(b *testing.B) {
 	var boolVal = false
 	var boolSync atomic.Bool
 	var cnt = 0
-	var boolVar = InitSystemVariableBoolType("_")
+	var boolVar = SystemVariableBoolType{}
 
 	b.Run("SystemVariableBoolType check intVal", func(b *testing.B) {
 		cnt := 0
@@ -11713,17 +11650,15 @@ func TestExecRequestRewriteFailureMarksRowCountFailed(t *testing.T) {
 	for _, cmd := range []CommandType{COM_QUERY, COM_STMT_PREPARE} {
 		t.Run(cmd.String(), func(t *testing.T) {
 			ctx := context.Background()
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.txnHandler = &TxnHandler{}
 			ses.rewriteEnabled.Store(true)
 			ses.ruleCache = map[string]string{}
 			setRowCount(ses, ses.GetProc(), 7)
 			ses.appendErrorDiagnostic(1000, "stale diagnostic marker")
 
-			ec := newTestExecCtx(ctx, ctrl)
+			ec := &ExecCtx{reqCtx: ctx}
 			req := &Request{
 				cmd:  cmd,
 				data: []byte(`/*+ {"rewrites":{"db.t":123}} */ select * from db.t`),
@@ -11740,7 +11675,7 @@ func TestExecRequestRewriteFailureMarksRowCountFailed(t *testing.T) {
 }
 
 func TestJSONTablePrepareWarningUsesClientDiagnostics(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.beginWarningDiagnostics()
 	const sql = "select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt"
@@ -11777,13 +11712,13 @@ func TestExecRequestStmtPrepareAcceptsExplainAndSetVariable(t *testing.T) {
 	txnOperator.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
 	txnOperator.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.ruleCache = map[string]string{}
 	ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetSession(ses)
 	ses.txnHandler = InitTxnHandler(ses.GetService(), nil, ctx, txnOperator)
 	require.True(t, ses.txnHandler.InActiveTxn())
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 
 	const reversedJSONTable = "select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt"
@@ -12013,7 +11948,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			ses.ruleCache = map[string]string{}
 			ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetSession(ses)
@@ -12029,7 +11964,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 
 			storage := mock_frontend.NewMockEngine(ctrl)
 			ses.txnHandler = InitTxnHandler(ses.GetService(), storage, ctx, txnOp)
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 
 			// Keep an unrelated statement in the map to detect over-broad cleanup.
@@ -12098,15 +12033,13 @@ func (w *failingPrepareResponseWriter) WritePrepareResponse(_ context.Context, s
 
 func TestExecRequestStmtPrepareRejectsNonPrepareableAndEmptyPayloads(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.ruleCache = map[string]string{}
 	ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetSession(ses)
 	ses.txnHandler = &TxnHandler{}
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 
 	enableParseErrorTracer(t)
@@ -12193,7 +12126,7 @@ func TestExecRequestStmtPrepareRejectsNonPrepareableAndEmptyPayloads(t *testing.
 
 	t.Run("create extension keeps prepare accounting", func(t *testing.T) {
 		extCtrl := gomock.NewController(t)
-		extSes := newTestSession(t, extCtrl)
+		extSes := newTestSession(t)
 		t.Cleanup(extSes.Close)
 		extSes.ruleCache = map[string]string{}
 		extSes.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetSession(extSes)
@@ -12207,7 +12140,7 @@ func TestExecRequestStmtPrepareRejectsNonPrepareableAndEmptyPayloads(t *testing.
 		txnOp.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
 		storage := mock_frontend.NewMockEngine(extCtrl)
 		extSes.txnHandler = InitTxnHandler(extSes.GetService(), storage, ctx, txnOp)
-		extExecCtx := newTestExecCtx(ctx, extCtrl)
+		extExecCtx := &ExecCtx{reqCtx: ctx}
 		extExecCtx.ses = extSes
 
 		extSes.sentRows.Store(9)
@@ -12238,11 +12171,10 @@ func TestExecRequestStmtPrepareRejectsNonPrepareableAndEmptyPayloads(t *testing.
 
 func TestExecRequestProtocolCommandRowCount(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.txnHandler = &TxnHandler{}
-	ec := newTestExecCtx(ctx, ctrl)
+	ec := &ExecCtx{reqCtx: ctx}
 	require.Equal(t, int64(-1), ses.GetLastAffectedRows())
 	require.Equal(t, int64(-1), ses.GetProc().GetAffectedRows())
 
@@ -12285,13 +12217,11 @@ func TestExecRequestProtocolCommandRowCount(t *testing.T) {
 }
 
 func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.txnHandler = &TxnHandler{}
-	ec := newTestExecCtx(context.Background(), ctrl)
+	ec := &ExecCtx{reqCtx: context.Background()}
 	proto := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
 	rawConn := proto.tcpConn.RawConn().(*testConn)
 
@@ -12365,17 +12295,15 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 
 func TestExecRequestStmtSendLongDataRowCount(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	ses := newTestSession(t)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	stmtID := uint32(1)
 	stmtName := getPrepareStmtName(stmtID)
 	st := tree.NewPrepareString(tree.Identifier(stmtName), "select ?")
 	stmts, err := mysql.Parse(ctx, st.Sql, 1)
 	require.NoError(t, err)
-	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), st)
+	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), st)
 	require.NoError(t, err)
 	prepareStmt := &PrepareStmt{
 		Name:                stmtName,
@@ -12448,22 +12376,21 @@ func TestExecRequestStmtSendLongDataRowCount(t *testing.T) {
 
 func TestExecRequestStmtSendLongDataDefersFailureUntilExecute(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.sesSysVars = &SystemVariables{
 		mp: map[string]interface{}{"max_allowed_packet": int64(1024)},
 	}
 	proto, _, _ := newBinaryPrepareProtocolTestCase(t, "select ?")
 	proto.SetSession(ses)
 	ses.respr = NewMysqlResp(proto)
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	stmtID := uint32(29187)
 	stmtName := getPrepareStmtName(stmtID)
 	st := tree.NewPrepareString(tree.Identifier(stmtName), "select ?")
 	stmts, err := mysql.Parse(ctx, st.Sql, 1)
 	require.NoError(t, err)
-	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), st)
+	preparePlan, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), st)
 	require.NoError(t, err)
 	stmt := &PrepareStmt{
 		Name: stmtName, PreparePlan: preparePlan, PrepareStmt: stmts[0],
@@ -12516,10 +12443,8 @@ func TestExecRequestStmtSendLongDataDefersFailureUntilExecute(t *testing.T) {
 }
 
 func Test_unsupportedCommand(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	execCtx := &ExecCtx{
 		ses: ses,
 	}
@@ -12536,10 +12461,8 @@ func Test_unsupportedCommand(t *testing.T) {
 
 func Test_ExecRequestStmtExecuteErrorClearsPreparedParamState(t *testing.T) {
 	ctx := context.TODO()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	execCtx := &ExecCtx{
 		ses:    ses,
 		reqCtx: ctx,
@@ -12549,7 +12472,7 @@ func Test_ExecRequestStmtExecuteErrorClearsPreparedParamState(t *testing.T) {
 	stmts, err := mysql.Parse(ctx, st.Sql, 1)
 	require.NoError(t, err)
 
-	compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	preparePlan, err := buildPlan(ctx, nil, compCtx, st)
 	require.NoError(t, err)
 
@@ -12583,14 +12506,11 @@ func Test_panic(t *testing.T) {
 	fault.EnableDomain(fault.DomainFrontend)
 	defer fault.DisableDomain(fault.DomainFrontend)
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
 	runPanic := func(panicChoice int64) {
 		fault.AddFaultPointInDomain(context.Background(), fault.DomainFrontend, "exec_request_panic", ":::", "panic", panicChoice, "has panic", false)
 		defer fault.RemoveFaultPointFromDomain(context.Background(), fault.DomainFrontend, "exec_request_panic")
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		execCtx := &ExecCtx{
 			ses: ses,
 		}
@@ -12622,8 +12542,7 @@ func TestExecRequestRecoverWithNilTxnHandler(t *testing.T) {
 	)
 	defer fault.RemoveFaultPointFromDomain(context.Background(), fault.DomainFrontend, "exec_request_panic")
 
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.mu.Lock()
 	ses.txnHandler = nil
@@ -12640,14 +12559,11 @@ func Test_run_panic(t *testing.T) {
 	fault.EnableDomain(fault.DomainFrontend)
 	defer fault.DisableDomain(fault.DomainFrontend)
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
 	runPanic := func(panicChoice int64) {
 		fault.AddFaultPointInDomain(context.Background(), fault.DomainFrontend, "executeStmtWithWorkspace_panic", ":::", "panic", panicChoice, "has panic", false)
 		defer fault.RemoveFaultPointFromDomain(context.Background(), fault.DomainFrontend, "executeStmtWithWorkspace_panic")
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		execCtx := &ExecCtx{
 			ses: ses,
 		}
@@ -12718,7 +12634,7 @@ func Test_handleShowTableStatus(t *testing.T) {
 			nil, nil, nil, nil, nil, nil, nil, nil, roleID, nil,
 		}}
 		proto.SetSession(ses)
-		return ses, newTestExecCtx(reqCtx, ctrl), &tree.ShowTableStatus{DbName: dbName}
+		return ses, &ExecCtx{reqCtx: reqCtx}, &tree.ShowTableStatus{DbName: dbName}
 	}
 
 	convey.Convey("handleShowTableStatus escapes quoted table names", t, func() {
@@ -12816,11 +12732,11 @@ func Test_handleShowTableStatus(t *testing.T) {
 
 		proto.SetSession(ses)
 
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		shv := &tree.ShowTableStatus{}
 		convey.So(handleShowTableStatus(ses, ec, shv), convey.ShouldBeNil)
 
-		ec = newTestExecCtx(context.Background(), ctrl)
+		ec = &ExecCtx{reqCtx: context.Background()}
 		convey.So(handleShowTableStatus(ses, ec, shv), convey.ShouldNotBeNil)
 	})
 
@@ -12906,7 +12822,7 @@ func Test_handleShowTableStatus(t *testing.T) {
 		defer execStub.Reset()
 
 		proto.SetSession(ses)
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		shv := &tree.ShowTableStatus{DbName: catalog.MO_SYSTEM}
 		convey.So(handleShowTableStatus(ses, ec, shv), convey.ShouldBeNil)
 		convey.So(calls, convey.ShouldEqual, 2)
@@ -13181,8 +13097,6 @@ func Test_handleShowTableStatus(t *testing.T) {
 }
 
 func Test_checkModify(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	resolveFn := func(schemaName, tableName string, snapshot *plan.Snapshot, borrowOutput *plan.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
 		if schemaName == "err_db" {
@@ -13380,12 +13294,9 @@ func (fp *testMysqlWriterWithError) ParseSendLongData(ctx context.Context, proc 
 func Test_parseStmtSendLongData(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("parseStmtSendLongData", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
 		// A packet without a statement id cannot be associated with a deferred error.
 		convey.Convey("data length less than 4 bytes", func() {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			data := []byte{1, 2, 3} // only 3 bytes
 			err := parseStmtSendLongData(ctx, ses, data)
 			convey.So(err, convey.ShouldBeNil)
@@ -13393,7 +13304,7 @@ func Test_parseStmtSendLongData(t *testing.T) {
 
 		// An unknown statement id is silently discarded by this response-free command.
 		convey.Convey("GetPrepareStmt returns error", func() {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			stmtID := uint32(123)
 			data := make([]byte, 4, 19)
 			binary.LittleEndian.PutUint32(data, stmtID)
@@ -13406,7 +13317,7 @@ func Test_parseStmtSendLongData(t *testing.T) {
 
 		// Test case 3: Normal flow with IsCloudNonuser = false
 		convey.Convey("normal flow with IsCloudNonuser false", func() {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			stmtID := uint32(456)
 			stmtName := getPrepareStmtName(stmtID)
 
@@ -13443,7 +13354,7 @@ func Test_parseStmtSendLongData(t *testing.T) {
 
 		// Test case 4: Normal flow with IsCloudNonuser = true
 		convey.Convey("normal flow with IsCloudNonuser true", func() {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			stmtID := uint32(789)
 			stmtName := getPrepareStmtName(stmtID)
 
@@ -13480,7 +13391,7 @@ func Test_parseStmtSendLongData(t *testing.T) {
 
 		// Test case 5: ParseSendLongData returns error
 		convey.Convey("ParseSendLongData returns error", func() {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			stmtID := uint32(999)
 			stmtName := getPrepareStmtName(stmtID)
 
@@ -13523,7 +13434,7 @@ func Test_parseStmtSendLongData(t *testing.T) {
 
 		// Test case 6: Empty data after stmtID (only 4 bytes)
 		convey.Convey("empty data after stmtID", func() {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			stmtID := uint32(111)
 			stmtName := getPrepareStmtName(stmtID)
 
@@ -13559,7 +13470,7 @@ func Test_parseStmtSendLongData(t *testing.T) {
 
 		// Test case 7: Large stmtID
 		convey.Convey("large stmtID", func() {
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			stmtID := uint32(0xFFFFFFFF) // max uint32
 			stmtName := getPrepareStmtName(stmtID)
 
@@ -13711,9 +13622,9 @@ func TestFreshPreparedCloneStatement(t *testing.T) {
 
 func TestPreparedCloneSQLUsesRemappedDefaultDatabase(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
-	execCtx := newTestExecCtx(ctx, ctrl)
+
+	ses := newTestSession(t)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.remapDb = map[string]string{"source_db": "remapped_db"}
 	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
@@ -13744,8 +13655,8 @@ func TestPreparedGroupConcatFloorCapturedWithoutPhysicalCompile(t *testing.T) {
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer parsed.Free()
-	ctrl := gomock.NewController(t)
-	execCtx := newTestExecCtx(ctx, ctrl)
+
+	execCtx := &ExecCtx{reqCtx: ctx}
 	runTestHandle("prepared GROUP_CONCAT floor without physical compile", t, func(ses *Session) error {
 		execCtx.resper = ses.respr
 		require.NoError(t, ses.SetSessionSysVar(ctx, "group_concat_max_len", int64(1024)))
@@ -13762,8 +13673,8 @@ func TestPreparedGroupConcatFloorCapturedWithoutPhysicalCompile(t *testing.T) {
 }
 
 func TestWriteExplainJSONMalformedLiteralHasNoResult(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	query := &plan0.Query{
 		StmtType: plan0.Query_SELECT,
 		Nodes: []*plan0.Node{{NodeId: 0, NodeType: plan0.Node_PROJECT,
@@ -13795,7 +13706,7 @@ func TestOrdinaryCacheStatsAdmissionUsesGenerationBaseline(t *testing.T) {
 		{"material range growth", "select n_name from nation where n_nationkey>=1", 256, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := plan.NewMockCompilerContext(false, newPlanTestProcess(t))
+			base := plan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			ctx := &preparedStatsTestCompiler{preparedTestCompiler: &preparedTestCompiler{CompilerContext: base, proc: base.GetProcess()}, stats: &pbstats.StatsInfo{TableCnt: 128}}
 			ses, prepared, initialCW, ec := newPreparedExecuteEnvForSQLWithCompilerContext(t, 229, tc.sql, ctx)
 			defer prepared.Close()
@@ -14044,13 +13955,13 @@ func TestRecordStatementUTF8(t *testing.T) {
 
 func TestPreparedCTASCompileRetryPreservesNamesAndParameters(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetSql("execute ctas_retry")
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "create table tpch.ctas_retry as select a + ? as value, a + 1 from select_test.bind_select", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	compiler := plan.NewMockCompilerContext(true, newPlanTestProcess(t))
+	compiler := plan.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	compiler.SetContext(ctx)
 	proc := compiler.GetProcess()
 	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
@@ -14074,7 +13985,7 @@ func TestPreparedCTASCompileRetryPreservesNamesAndParameters(t *testing.T) {
 }
 
 func TestTemporalCacheCancelledAfterDependencyCheckKeepsGeneration(t *testing.T) {
-	base := plan.NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := plan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	ctx := &preparedStatsTestCompiler{preparedTestCompiler: &preparedTestCompiler{CompilerContext: base, proc: base.GetProcess()}, stats: &pbstats.StatsInfo{TableCnt: 128}}
 	const sql = "select n_name from nation where n_nationkey=1"
 	ses, prepared, initialCW, ec := newPreparedExecuteEnvForSQLWithCompilerContext(t, 31619, sql, ctx)
@@ -14135,12 +14046,10 @@ func TestTemporalCacheCancelledAfterDependencyCheckKeepsGeneration(t *testing.T)
 // explicit bound slot count, and the stored AST still carries its original
 // markers afterward.
 func TestShowVariablesWherePreparedMarker(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newSes(nil, ctrl)
-	ec := newTestExecCtx(ctx, ctrl)
+	ses := newPrivilegeSession(t, nil)
+	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = ses.proc
 
 	parse := func(sql string) *tree.ShowVariables {
@@ -14340,12 +14249,10 @@ func TestShowVariablesWherePreparedMarker(t *testing.T) {
 }
 
 func TestShowLikeEscapedWildcards(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newSes(nil, ctrl)
-	ec := newTestExecCtx(ctx, ctrl)
+	ses := newPrivilegeSession(t, nil)
+	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = ses.proc
 	originalMode, err := ses.GetSessionSysVar("sql_mode")
 	require.NoError(t, err)
@@ -14402,12 +14309,10 @@ func TestShowLikeEscapedWildcards(t *testing.T) {
 // predicate: an untyped NULL or a false number selects no rows, a true
 // number selects every row, as in a query's WHERE.
 func TestShowWhereConditionIsPredicate(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newSes(nil, ctrl)
-	ec := newTestExecCtx(ctx, ctrl)
+	ses := newPrivilegeSession(t, nil)
+	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = ses.proc
 
 	rows := func(sql string) uint64 {

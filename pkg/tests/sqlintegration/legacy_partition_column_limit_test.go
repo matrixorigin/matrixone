@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -51,13 +51,10 @@ func TestLegacyPartitionColumnLimitCopy(t *testing.T) {
 			ctx, cancel = context.WithTimeout(testCtx, 180*time.Second)
 			t.Logf("legacy partition COPY phase=%s", name)
 		}
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const database = "legacy_partition_column_limit"
 		execSQL := func(stmt string) {
@@ -84,7 +81,7 @@ func TestLegacyPartitionColumnLimitCopy(t *testing.T) {
 		execSQL(createSQL("seed", 2, true))
 		svc := cn.RawService().(cnservice.Service)
 		legacyCtx := defines.AttachAccountId(ctx, 0)
-		err = svc.GetSQLExecutor().ExecTxn(legacyCtx, func(txn executor.TxnExecutor) error {
+		err := svc.GetSQLExecutor().ExecTxn(legacyCtx, func(txn executor.TxnExecutor) error {
 			databaseObj, e := svc.GetEngine().Database(legacyCtx, database, txn.Txn())
 			if e != nil {
 				return e

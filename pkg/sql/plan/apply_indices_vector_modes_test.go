@@ -48,8 +48,7 @@ func hnswAutoPlanFixture(t *testing.T, sql string) *plan.Query {
 	require.NoError(t, err)
 	require.Len(t, statements, 1)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	return p.GetQuery()
 }
 
@@ -133,7 +132,7 @@ func findReachableSemiJoin(query *plan.Query, root int32) *plan.Node {
 }
 
 func TestIndexSearchAlias(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	require.Equal(t, "mo_hnsw_alias_0", indexSearchAlias(ctx, "mo_hnsw_alias"))
 	ctx.bindingByTable["mo_hnsw_alias_0"] = &Binding{}
@@ -214,8 +213,7 @@ func cuvsPlanFixtureCtx(t *testing.T, ctx *customMockCompilerContext, algo strin
 	statements, err := mysql.Parse(ctx.GetContext(), sql, 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	return p.GetQuery()
 }
 

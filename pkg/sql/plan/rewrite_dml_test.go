@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -39,8 +38,7 @@ func TestWritableRewriteSelectChecksEveryWrapper(t *testing.T) {
 		{"(select id from db.items) limit 1", false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			require.NotNil(t, rewriteSelectClause(stmt, false))
 			require.Equal(t, tc.writable, rewriteSelectClause(stmt, true) != nil)
@@ -67,7 +65,7 @@ func TestRoleRuleDMLKeepsSinglePointScan(t *testing.T) {
 		{statement: update + "?", parameter: "5", wantPoint: true},
 	} {
 		t.Run(tc.statement+tc.parameter, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			sql := pointUpdateRoleRule + tc.statement
 			var p *Plan
 			if tc.parameter == "" {
@@ -124,15 +122,12 @@ func TestRoleRuleDMLKeepsSinglePointScan(t *testing.T) {
 // Compare planning with a role rewrite to explicitly filtering the same rows.
 func BenchmarkRoleRulePointUpdatePlan(b *testing.B) {
 	const statement = "update nation set n_name = 'updated' where n_nationkey = 5"
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"explicit", statement + " and n_regionkey = 1"},
 		{"policy", pointUpdateRoleRule + statement},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(b))
+			ctx := newTestCompiler(b, true)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -153,8 +148,7 @@ func buildRoleRuleDMLTestPlan(t testing.TB, ctx CompilerContext, sql string, pre
 
 func parseRoleRuleDMLTestStatement(t testing.TB, ctx CompilerContext, sql string) tree.Statement {
 	t.Helper()
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	require.NoError(t, parsers.AddRewriteHints(ctx.GetContext(), []tree.Statement{stmt}, sql))
 	return stmt
 }

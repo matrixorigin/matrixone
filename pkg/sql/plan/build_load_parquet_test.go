@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -485,7 +484,7 @@ func TestParquetLoadBlobCapacityDoesNotReduceParallelism(t *testing.T) {
 }
 
 func TestIssue29229ParquetLoadExecutionClass(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), `create table t (
+	stmt := mustParseStmt(t, context.Background(), `create table t (
 row_id bigint, c_tinyint tinyint, c_smallint smallint, c_int int, c_bigint bigint,
 c_uint8 tinyint unsigned, c_uint16 smallint unsigned, c_uint32 int unsigned, c_uint64 bigint unsigned,
 c_float32 float, c_float64 double, c_float_text float, c_double_text double,
@@ -493,8 +492,7 @@ c_decimal decimal(38,10), c_decimal_sci decimal(38,10), c_bool bool,
 c_char char(32), c_varchar varchar(255), c_text text, c_json json, c_blob blob,
 c_binary binary(16), c_varbinary varbinary(32), c_date date, c_datetime datetime,
 c_timestamp timestamp, c_time time, c_uuid uuid,
-c_enum enum('red','green','blue','yellow','purple'), c_vecf32 vecf32(3), c_vecf64 vecf64(3))`, 1)
-	require.NoError(t, err)
+c_enum enum('red','green','blue','yellow','purple'), c_vecf32 vecf32(3), c_vecf64 vecf64(3))`)
 	defer stmt.Free()
 	table := &TableDef{}
 	for _, def := range stmt.(*tree.CreateTable).Defs {

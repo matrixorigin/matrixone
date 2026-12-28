@@ -34,45 +34,43 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 
 		dbName := strings.ToLower(testutils.GetDatabaseName(t))
-		execSQLRequire(t, ctx, db, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+dbName+"`")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			execSQLRequire(t, cleanupCtx, db, "drop database if exists `"+dbName+"`")
+			testutils.RequireExec(t, cleanupCtx, db, "drop database if exists `"+dbName+"`")
 		}()
-		execSQLRequire(t, ctx, db, "use `"+dbName+"`")
-		execSQLRequire(t, ctx, db, "set experimental_ivf_index = 1")
+		testutils.RequireExec(t, ctx, db, "use `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "set experimental_ivf_index = 1")
 		vec := func(first int) string { return fmt.Sprintf("[%d%s]", first, strings.Repeat(",0", 31)) }
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table filtered_t(id int primary key, file_id varchar(20), v vecf32(32), key idx_file_id(file_id))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			fmt.Sprintf("insert into filtered_t values (1,'file1','%s'),(2,'file1','%s'),(3,'file1','%s')", vec(1), vec(2), vec(3)))
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			fmt.Sprintf("insert into filtered_t select result + 3, 'file1', '%s' from generate_series(1, 101) g", vec(100)))
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			fmt.Sprintf("insert into filtered_t select result + 104, 'file2', '%s' from generate_series(1, 20) g", vec(0)))
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create index filtered_idx using ivfflat on filtered_t(v) lists=1 op_type 'vector_l2_ops'")
 
 		// AUTO must preserve computed output values even when POST fills K.
 		t.Run("side effect executes once", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create sequence adaptive_seq as bigint maxvalue 3 start with 1 no cycle")
+			testutils.RequireExec(t, ctx, db, "create sequence adaptive_seq as bigint maxvalue 3 start with 1 no cycle")
 			q := fmt.Sprintf("select nextval('adaptive_seq') from filtered_t where id <= 3 order by l2_distance(v,'%s') limit 10 by rank with option 'mode=auto'", vec(0))
 			require.Equal(t, []string{"1", "2", "3"}, querySingleStringColumn(t, ctx, db, q))
 		})
 		t.Run("small exact auto is terminal", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table adaptive_small(id int primary key, v vecf32(32))")
-			execSQLRequire(t, ctx, db, fmt.Sprintf("insert into adaptive_small values (1,'%s'),(2,'%s'),(3,'%s')", vec(1), vec(2), vec(3)))
-			execSQLRequire(t, ctx, db, "create index adaptive_small_idx using ivfflat on adaptive_small(v) lists=1 op_type 'vector_l2_ops'")
+			testutils.RequireExec(t, ctx, db, "create table adaptive_small(id int primary key, v vecf32(32))")
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into adaptive_small values (1,'%s'),(2,'%s'),(3,'%s')", vec(1), vec(2), vec(3)))
+			testutils.RequireExec(t, ctx, db, "create index adaptive_small_idx using ivfflat on adaptive_small(v) lists=1 op_type 'vector_l2_ops'")
 			q := fmt.Sprintf("select id from (select id from adaptive_small where id > 10 order by l2_distance(v,'%s') limit 10 by rank with option 'mode=auto') q", vec(0))
 			require.Empty(t, queryInt64Rows(t, ctx, db, q))
 		})
@@ -83,7 +81,7 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 		t.Run("auto output boundary", func(t *testing.T) {
 			// This oracle requires AUTO's index search, not the exact search
 			// selected for a small table with unknown filter NDV.
-			execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','"+dbName+".filtered_t')")
+			testutils.RequireExec(t, ctx, db, "select mo_ctl('dn','flush','"+dbName+".filtered_t')")
 			var count float64
 			require.NoError(t, db.QueryRowContext(ctx, fmt.Sprintf(
 				"select table_cnt from table_stats('%s.filtered_t','refresh','full') g", dbName)).Scan(&count))
@@ -109,11 +107,11 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 		query := fmt.Sprintf("select id from filtered_t where file_id = 'file1' and "+
 			"l2_distance(v,'%s') <= 3 order by l2_distance(v,'%s') "+
 			"limit 10 by rank with option 'mode=pre'", vec(0), vec(0))
-		execSQLRequire(t, ctx, db, "set session optimizer_hints = 'forceOneCN=1'")
+		testutils.RequireExec(t, ctx, db, "set session optimizer_hints = 'forceOneCN=1'")
 		local := queryInt64Rows(t, ctx, db, query)
 		require.Equal(t, []int64{1, 2, 3}, local)
 
-		execSQLRequire(t, ctx, db, "set session optimizer_hints = ''")
+		testutils.RequireExec(t, ctx, db, "set session optimizer_hints = ''")
 		require.Equal(t, local, queryInt64Rows(t, ctx, db, query))
 
 		emptyQuery := strings.Replace(query, "file_id = 'file1'", "file_id = 'missing'", 1)
@@ -129,9 +127,9 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 			where t.reldatabase=? and t.relname='filtered_t' and i.name='filtered_idx'
 			and i.algo_table_type='entries'`, dbName).Scan(&entries))
 		flush := "select mo_ctl('dn','flush','" + dbName + "." + entries + "')"
-		execSQLRequire(t, ctx, db, flush)
-		execSQLRequire(t, ctx, db, fmt.Sprintf("insert into filtered_t values (125,'file1','%s')", vec(150)))
-		execSQLRequire(t, ctx, db, flush)
+		testutils.RequireExec(t, ctx, db, flush)
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into filtered_t values (125,'file1','%s')", vec(150)))
+		testutils.RequireExec(t, ctx, db, flush)
 		var count float64
 		var objects int64
 		require.NoError(t, db.QueryRowContext(ctx, fmt.Sprintf(
@@ -142,9 +140,9 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 			catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
 		require.NoError(t, db.QueryRowContext(ctx, fmt.Sprintf(
 			"select table_cnt from table_stats('%s.%s','patch','%s') g", dbName, entries, patch)).Scan(&count))
-		execSQLRequire(t, ctx, db, "set session optimizer_hints = 'vectorLocalDOP=1'")
+		testutils.RequireExec(t, ctx, db, "set session optimizer_hints = 'vectorLocalDOP=1'")
 		for _, dop := range []int{1, 2} {
-			execSQLRequire(t, ctx, db, fmt.Sprintf("set @@max_dop=%d", dop))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("set @@max_dop=%d", dop))
 			planText := strings.Join(querySingleStringColumn(t, ctx, db, "explain analyze "+query), "\n")
 			require.Contains(t, planText, "Estimated Scan Rows: 125, Blocks: 2, Vector Bytes/Row: 128")
 			require.Contains(t, planText, fmt.Sprintf("Planned DOP: %d", dop))

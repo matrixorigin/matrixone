@@ -855,7 +855,7 @@ func generateScopeCases(t *testing.T, testCases []string) []*Scope {
 		db.rels["nation"] = newStubRelation("nation")
 		db.rels["region"] = newStubRelation("region")
 		e.dbs["tpch"] = db
-		compilerCtx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t1))
+		compilerCtx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t1))
 		compilerCtx.SetContext(defines.AttachAccountId(context.Background(), catalog.System_Account))
 		opt := plan2.NewBaseOptimizer(compilerCtx)
 		ctx := compilerCtx.GetContext()

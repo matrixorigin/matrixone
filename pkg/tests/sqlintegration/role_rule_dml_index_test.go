@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,8 +31,7 @@ func TestRoleRuleDMLAndIndexVisibility(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 
 		const (
 			db       = "role_rule_dml_index"
@@ -42,8 +42,7 @@ func TestRoleRuleDMLAndIndexVisibility(t *testing.T) {
 			other    = db + ".other"
 		)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		admin := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer admin.Close()
 		defer cleanupSQLIntegration(t, cn,
 			"drop user if exists "+user,
@@ -52,7 +51,7 @@ func TestRoleRuleDMLAndIndexVisibility(t *testing.T) {
 		)
 		execAdmin := func(statement string) {
 			t.Helper()
-			execSQLRequire(t, ctx, admin, statement)
+			testutils.RequireExec(t, ctx, admin, statement)
 		}
 		execAdmin("create database " + db)
 		execAdmin("create table " + target + " (id int primary key, tenant int, amount int, note varchar(20))")
@@ -70,11 +69,9 @@ func TestRoleRuleDMLAndIndexVisibility(t *testing.T) {
 		execAdmin("create user " + user + " identified by '" + password + "' default role " + role)
 
 		dsn := fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/%s?interpolateParams=false", user, role, password, port, db)
-		client, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		client := testutils.OpenMySQL(t, dsn)
 		defer client.Close()
-		conn, err := client.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, client)
 		defer conn.Close()
 
 		requireCode := func(statement string, code uint16) {
@@ -100,8 +97,7 @@ func TestRoleRuleDMLAndIndexVisibility(t *testing.T) {
 		}
 		execUser := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		requireAffected := func(statement string, want int) {
 			t.Helper()
@@ -151,8 +147,7 @@ func TestRoleRuleDMLAndIndexVisibility(t *testing.T) {
 		requireCode("explain analyze force execute policy_update using @explain_id", 20101)
 		execUser("deallocate prepare policy_update")
 		func() {
-			prepared, err := conn.PrepareContext(ctx, "update items set amount = ? where id = ?")
-			require.NoError(t, err)
+			prepared := testutils.RequirePrepare(t, ctx, conn, "update items set amount = ? where id = ?")
 			defer prepared.Close()
 			for _, tc := range []struct {
 				id   int
@@ -215,7 +210,7 @@ func TestRoleRuleDMLAndIndexVisibility(t *testing.T) {
 		requireAffected(joinedUpdate+"set amount = amount + 1 where i.id = 1", 1)
 		requireValue(admin.QueryRowContext(ctx, "select amount from "+target+" where id = 1"), 53)
 		execAdmin("alter role " + role + " add rule 'select id, amount from " + other + " limit 1' on table " + other)
-		_, err = conn.ExecContext(ctx, joinedUpdate+"set amount = 54 where i.id = 1")
+		_, err := conn.ExecContext(ctx, joinedUpdate+"set amount = 54 where i.id = 1")
 		require.ErrorContains(t, err, "ambiguous column")
 		requireCode(joinedUpdate+"set o.amount = 54 where i.id = 1", 20101)
 		requireCode("update other o join items i using (amount) set amount = 54", 20101)

@@ -133,8 +133,8 @@ func TestAlterPublicationEvolutionChecksPreserveRevokeAndCommentOnly(t *testing.
 
 	runAlter := func(t *testing.T, alterSQL string, existingAccounts string, existingTables string, hasEvolved bool) (error, []string) {
 		t.Helper()
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.SetTenantInfo(&TenantInfo{
 			Tenant:        sysAccountName,
@@ -297,7 +297,7 @@ func TestVerifyQueryPublicationRejectsSchemaEvolvedSource(t *testing.T) {
 	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(101)).AnyTimes()
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.txnHandler = InitTxnHandler(ses.GetService(), eng, ctx, txnOp)
 

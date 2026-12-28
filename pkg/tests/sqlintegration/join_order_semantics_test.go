@@ -16,9 +16,9 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 	"os"
 	"testing"
@@ -27,15 +27,12 @@ import (
 
 func TestReorderedJoinPredicateSemantics(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists join_order_semantics")
 		exec := func(q string) { _, err := conn.ExecContext(ctx, q); require.NoError(t, err, q) }

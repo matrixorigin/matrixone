@@ -18,13 +18,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
@@ -46,13 +46,10 @@ func TestPreparedSchemaCommitBeforeMetadata(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancel()
-		cn, err := cluster.GetCNService(index)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, index)
+		db := testutils.OpenCN(t, cn)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		t.Cleanup(func() { require.NoError(t, conn.Close()) })
 		return conn
 	}
@@ -61,8 +58,7 @@ func TestPreparedSchemaCommitBeforeMetadata(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancel()
-		_, err := conn.ExecContext(ctx, statement)
-		require.NoError(t, err, statement)
+		testutils.RequireExec(t, ctx, conn, statement)
 	}
 	exec(t, first, "create database prepared_schema_commit")
 	t.Cleanup(func() {

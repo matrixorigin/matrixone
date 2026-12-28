@@ -63,14 +63,9 @@ func TestUnsignedSubtractionModeBindsAtExpressionBoundary(t *testing.T) {
 				{name: "signed flag case insensitive", text: "no_unsigned_subtraction", want: test.flagType},
 			} {
 				t.Run(mode.name, func(t *testing.T) {
-					ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+					ctx := newTestCompiler(t, false)
 					ctx.SetSqlModeOverride(mode.text)
-					stmt, err := mysql.ParseOne(ctx.GetContext(), test.sql, 1)
-					require.NoError(t, err)
-					defer stmt.Free()
-
-					built, err := BuildPlan(ctx, stmt, false, nil)
-					require.NoError(t, err)
+					built := mustPlanWithContext(t, ctx.GetContext(), ctx, test.sql)
 					projectExpr := firstProjectExpr(built)
 					require.NotNil(t, projectExpr)
 					require.Equal(t, int32(mode.want), projectExpr.Typ.Id)
@@ -90,14 +85,9 @@ func TestUnsignedSubtractionModeBindsExecutionDomain(t *testing.T) {
 		{name: "flag permits negative result", mode: mysql.SQLModeNoUnsignedSubtraction, wantResult: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.SetSqlModeOverride(test.mode)
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "select cast(0 as unsigned) - 1", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, ctx.GetContext(), ctx, "select cast(0 as unsigned) - 1")
 			expr := firstProjectExpr(built)
 			require.NotNil(t, expr)
 

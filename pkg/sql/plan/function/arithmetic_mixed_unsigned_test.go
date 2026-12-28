@@ -32,9 +32,7 @@ func TestMixedInt64Uint64ResolversUseUnsignedDomainOverloads(t *testing.T) {
 			{types.T_uint64.ToType(), types.T_int64.ToType()},
 			{types.T_int64.ToType(), types.T_uint64.ToType()},
 		} {
-			resolved, err := GetFunctionByName(
-				context.Background(), operator, operands[:])
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), operator, operands[:])
 			require.Equal(t, int32(2), resolved.overloadId)
 			require.Equal(t, types.New(types.T_uint64, 64, -1), resolved.GetReturnType())
 			targets, needCast := resolved.ShouldDoImplicitTypeCast()
@@ -47,10 +45,9 @@ func TestMixedInt64Uint64ResolversUseUnsignedDomainOverloads(t *testing.T) {
 		}
 	}
 
-	resolved, err := GetFunctionByName(context.Background(), "+", []types.Type{
+	resolved := mustResolveFunction(t, context.Background(), "+", []types.Type{
 		types.T_uint32.ToType(), types.T_int64.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(2), resolved.overloadId,
 		"mixed integers of every width use the checked unsigned domain")
 }
@@ -149,15 +146,12 @@ func TestUnsignedSubtractionBindsResultDomain(t *testing.T) {
 		{types.T_uint8.ToType(), types.T_int8.ToType()},
 	} {
 		ctx := WithNoUnsignedSubtraction(context.Background(), true)
-		resolved, err := GetFunctionByName(ctx, "-", pair[:])
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, ctx, "-", pair[:])
 		require.Equal(t, int32(3), resolved.overloadId)
 		require.Equal(t, types.T_int64, resolved.GetReturnType().Oid)
 	}
-	inner, err := GetFunctionByName(context.Background(), "+", []types.Type{types.T_uint64.ToType(), types.T_int64.ToType()})
-	require.NoError(t, err)
-	outer, err := GetFunctionByName(context.Background(), "-", []types.Type{inner.GetReturnType(), types.T_int64.ToType()})
-	require.NoError(t, err)
+	inner := mustResolveFunction(t, context.Background(), "+", []types.Type{types.T_uint64.ToType(), types.T_int64.ToType()})
+	outer := mustResolveFunction(t, context.Background(), "-", []types.Type{inner.GetReturnType(), types.T_int64.ToType()})
 	require.Equal(t, types.T_uint64, outer.GetReturnType().Oid)
 	require.Equal(t, int32(2), outer.overloadId)
 }

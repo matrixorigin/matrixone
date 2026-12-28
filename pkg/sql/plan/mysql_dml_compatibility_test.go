@@ -31,19 +31,17 @@ func buildMySQLDMLCompatibilityPlan(t *testing.T, sql string) (*Plan, error) {
 
 func buildMySQLDMLCompatibilityPlanWithPrepare(t *testing.T, sql string, isPrepareStmt bool) (*Plan, error) {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	return BuildPlan(ctx, stmt, isPrepareStmt, nil)
 }
 
 func buildMySQLDMLCompatibilityPlanWithSQLMode(t *testing.T, sql, sqlMode string) (*Plan, error) {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.SetSqlModeOverride(sqlMode)
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	return BuildPlan(ctx, stmt, false, nil)
 }
@@ -257,7 +255,7 @@ func TestMissingColumnUsesMySQLBadFieldDiagnostic(t *testing.T) {
 }
 
 func TestLegacyOnDuplicateUpdateMissingValueColumnUsesBadFieldDiagnostic(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt, err := parsers.ParseOne(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -281,9 +279,8 @@ func TestLegacyOnDuplicateUpdateMissingValueColumnUsesBadFieldDiagnostic(t *test
 
 func requireMySQLUpdateTargetSubqueryCompatible(t *testing.T, sql string) {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
 	defer stmt.Free()
 	updateStmt, ok := stmt.(*tree.Update)
 	require.True(t, ok)
@@ -447,7 +444,7 @@ func TestMySQLDMLCompatibilityHelpers(t *testing.T) {
 	require.Contains(t, visibleCTEs, "visible")
 	require.Equal(t, inherited, mysqlCTENames(nil, inherited))
 
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	_, ok := findMySQLDMLTargetInLimit(ctx, nil, targets, visibleCTEs)
 	require.False(t, ok)
 

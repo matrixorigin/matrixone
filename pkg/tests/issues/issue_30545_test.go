@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,27 +30,23 @@ func TestIssue30545ShowMetadataQuotedAndTemporaryTables(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 
 		const database = "issue_30545_show"
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
-			execSQLRequire(t, cleanup, db, "drop database if exists "+database)
+			testutils.RequireExec(t, cleanup, db, "drop database if exists "+database)
 		}()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		queryRowCount := func(statement string) int {
 			t.Helper()

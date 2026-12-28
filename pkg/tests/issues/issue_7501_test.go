@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -25,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue7501PreparedDMLReturning(t *testing.T) {
@@ -32,11 +32,9 @@ func TestIssue7501PreparedDMLReturning(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer db.Close()
 
 		const dbName = "issue_7501_prepared"
@@ -46,13 +44,12 @@ func TestIssue7501PreparedDMLReturning(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db, "create table "+dbName+".t(id int primary key, v varchar(20))")
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db, "create table "+dbName+".t(id int primary key, v varchar(20))")
 
 		assertPreparedRow := func(query string, args []any, wantID int, wantValue string) {
 			t.Helper()
-			stmt, err := db.PrepareContext(ctx, query)
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, query)
 			defer stmt.Close()
 
 			rows, err := stmt.QueryContext(ctx, args...)

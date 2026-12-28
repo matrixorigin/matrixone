@@ -102,7 +102,7 @@ func TestGetObjectResultColumnsUseBinaryBlobMetadata(t *testing.T) {
 func TestGetObjectSavedResult(t *testing.T) {
 	ioutil.RunPipelineTest(func() {
 		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-		ses := newTestSession(t, gomock.NewController(t))
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.SetFromRealUser(true)
 		ses.SetSqlSourceType(constant.ExternSql)

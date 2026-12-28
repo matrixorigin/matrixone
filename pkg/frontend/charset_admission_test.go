@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -105,8 +104,8 @@ func TestCharsetAdmissionBeforeSessionOrGlobalMutation(t *testing.T) {
 }
 
 func TestSetNamesCollationUpdatesConnectionCollation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 
@@ -129,7 +128,7 @@ func TestSetNamesCollationUpdatesConnectionCollation(t *testing.T) {
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 			execCtx.singleStatementQuery = true
 			require.NoError(t, doSetVar(ses, execCtx, stmt.(*tree.SetVar), tc.sql, false))
@@ -150,8 +149,8 @@ func TestSetNamesCollationUpdatesConnectionCollation(t *testing.T) {
 }
 
 func TestSetNamesDefaultCompatibility(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 
@@ -161,7 +160,7 @@ func TestSetNamesDefaultCompatibility(t *testing.T) {
 	setupStmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
 		"set names utf8 collate utf8_unicode_ci", 1)
 	require.NoError(t, err)
-	setupExecCtx := newTestExecCtx(ctx, ctrl)
+	setupExecCtx := &ExecCtx{reqCtx: ctx}
 	setupExecCtx.ses = ses
 	setupExecCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(ses, setupExecCtx, setupStmt.(*tree.SetVar),
@@ -181,7 +180,7 @@ func TestSetNamesDefaultCompatibility(t *testing.T) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "set names default", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(ses, execCtx, stmt.(*tree.SetVar), "set names default", false))
@@ -208,8 +207,8 @@ func TestSetNamesDefaultCompatibility(t *testing.T) {
 }
 
 func TestSetNamesDefaultRejectsIncompatibleServerDefaults(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 
@@ -231,7 +230,7 @@ func TestSetNamesDefaultRejectsIncompatibleServerDefaults(t *testing.T) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "set names default", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	execCtx.singleStatementQuery = true
 	err = doSetVar(ses, execCtx, stmt.(*tree.SetVar), "set names default", false)
@@ -275,8 +274,8 @@ func TestValidateCharsetCollationPair(t *testing.T) {
 }
 
 func TestSetNamesImplicitCollation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 
@@ -302,7 +301,7 @@ func TestSetNamesImplicitCollation(t *testing.T) {
 				setup, setupErr := parsers.ParseOne(ctx, dialect.MYSQL,
 					"set names utf8 collate utf8_unicode_ci", 1)
 				require.NoError(t, setupErr)
-				setupExecCtx := newTestExecCtx(ctx, ctrl)
+				setupExecCtx := &ExecCtx{reqCtx: ctx}
 				setupExecCtx.ses = ses
 				setupExecCtx.singleStatementQuery = true
 				require.NoError(t, doSetVar(ses, setupExecCtx, setup.(*tree.SetVar),
@@ -312,7 +311,7 @@ func TestSetNamesImplicitCollation(t *testing.T) {
 				stmt, parseErr := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
 				require.NoError(t, parseErr)
 				defer stmt.Free()
-				execCtx := newTestExecCtx(ctx, ctrl)
+				execCtx := &ExecCtx{reqCtx: ctx}
 				execCtx.ses = ses
 				execCtx.singleStatementQuery = true
 				require.NoError(t, doSetVar(ses, execCtx, stmt.(*tree.SetVar), tc.sql, prepared))

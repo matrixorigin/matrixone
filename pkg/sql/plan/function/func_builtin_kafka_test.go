@@ -50,8 +50,7 @@ var _ process.KafkaSessionState = (*kafkaStateSession)(nil)
 func TestLastKafkaMessageID(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	fid, err := GetFunctionByName(context.Background(), "last_kafka_message_id", nil)
-	require.NoError(t, err)
+	fid := mustResolveFunction(t, context.Background(), "last_kafka_message_id", nil)
 
 	run := func(proc *process.Process) *vector.Vector {
 		v, err := RunFunctionDirectly(proc, fid.GetEncodedOverloadID(), nil, 1)

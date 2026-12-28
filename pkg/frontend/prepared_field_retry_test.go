@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/stretchr/testify/require"
 )
@@ -62,7 +63,7 @@ func (c *fieldRetryTestCompiler) Resolve(db, table string, snapshot *plan.Snapsh
 func TestPreparedFieldRetryDeclarationGeneration(t *testing.T) {
 	for _, name := range []string{"unchanged", "version", "object", "database", "publication", "missing", "resolve error", "captured facts", "captured nested facts", "nil dependency", "without history"} {
 		t.Run(name, func(t *testing.T) {
-			base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			base := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			_, table, err := base.Resolve("tpch", "nation", nil, nil)
 			require.NoError(t, err)
 			table = plan2.DeepCopyTableDef(table, true)

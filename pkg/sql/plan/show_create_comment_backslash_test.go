@@ -56,7 +56,7 @@ func TestShowCreateTableCommentBackslashRoundTrip(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.mode)
 			build := func(sql string) *plan.TableDef {
 				stmt, err := mysql.ParseOneWithSQLMode(t.Context(), sql, 1, tc.mode)

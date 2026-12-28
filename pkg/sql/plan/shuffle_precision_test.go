@@ -88,7 +88,7 @@ func TestStringRangeScanRoutesByExactHistogram(t *testing.T) {
 	cache := NewStatsCache()
 	cache.Set(tableID, &restoredStats)
 
-	ctx := &statsCacheCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: cache}
+	ctx := &statsCacheCompilerContext{MockCompilerContext: newTestCompiler(t, false), statsCache: cache}
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, Stats: &planpb.Stats{
 		TableCnt: stats.TableCnt, HashmapStats: &planpb.HashMapStats{},
@@ -219,7 +219,7 @@ func TestDetermineShuffleForDedupJoinReplacesScanHistogram(t *testing.T) {
 		rowCount = 1_000_000
 	)
 	cache := NewStatsCache()
-	ctx := &statsCacheCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: cache}
+	ctx := &statsCacheCompilerContext{MockCompilerContext: newTestCompiler(t, false), statsCache: cache}
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	left := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{0}, Stats: DefaultStats(),
 		TableDef: &planpb.TableDef{

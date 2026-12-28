@@ -25,8 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -75,10 +73,9 @@ func TestBindTimestampAddFSPByUnit(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", []*plan.Expr{
+			expr := mustBindFunction(t, ctx, "timestampadd", []*plan.Expr{
 				MakePlan2StringConstExprWithType(tc.unit), MakePlan2Int64ConstExprWithType(1), temporalExpr(tc.inputType, tc.inputFSP),
 			})
-			require.NoError(t, err)
 			require.Equal(t, int32(tc.resultOID), expr.Typ.Id)
 			require.Equal(t, tc.resultFSP, expr.Typ.Scale)
 			wantWidth := tc.resultFSP
@@ -104,10 +101,9 @@ func TestBindTemporalMetadataForTimestampArithmetic(t *testing.T) {
 	timestamp := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}, Typ: plan.Type{
 		Id: int32(types.T_timestamp), Scale: 6,
 	}}
-	convertTz, err := BindFuncExprImplByPlanExpr(ctx, "convert_tz", []*plan.Expr{
+	convertTz := mustBindFunction(t, ctx, "convert_tz", []*plan.Expr{
 		timestamp, makeStringConst("+00:00"), makeStringConst("+08:00"),
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_datetime), convertTz.Typ.Id)
 	require.Equal(t, int32(6), convertTz.Typ.Scale)
 	require.Equal(t, int32(6), convertTz.Typ.Width)
@@ -127,10 +123,9 @@ func TestBindConvertTZLiteralFractionalPrecision(t *testing.T) {
 		{"20240115123456.123456", 6},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*plan.Expr{
+			expr := mustBindFunction(t, t.Context(), "convert_tz", []*plan.Expr{
 				makeStringConst(tc.value), makeStringConst("+00:00"), makeStringConst("+05:30"),
 			})
-			require.NoError(t, err)
 			require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
 			require.Equal(t, tc.fsp, expr.Typ.Scale)
 			require.Equal(t, tc.fsp, expr.Typ.Width)
@@ -150,8 +145,7 @@ func TestBindTimestampAddFractionalSecond(t *testing.T) {
 		t.Run(tc.unit+tc.source.String(), func(t *testing.T) {
 			src := &plan.Expr{Typ: plan.Type{Id: int32(tc.source), Width: 18, Scale: 7}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
 			date := &plan.Expr{Typ: plan.Type{Id: int32(types.T_datetime)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "timestampadd", []*plan.Expr{MakePlan2StringConstExprWithType(tc.unit), src, date})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, "timestampadd", []*plan.Expr{MakePlan2StringConstExprWithType(tc.unit), src, date})
 			if tc.normalized {
 				require.Equal(t, "MICROSECOND", expr.GetF().Args[0].GetLit().GetSval())
 				require.Equal(t, "timestampadd_second_interval", expr.GetF().Args[1].GetF().Func.ObjName)
@@ -199,8 +193,7 @@ func TestPreparedTimestampAddSecondSourceReuse(t *testing.T) {
 
 func TestTimestampAddSecondDefaultSource(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select timestampadd(second,1.5,cast('2024-01-01' as datetime))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, "select timestampadd(second,1.5,cast('2024-01-01' as datetime))")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	expr, err := NewDefaultBinder(proc.Ctx, nil, nil, plan.Type{Id: int32(types.T_datetime), Scale: 6}, nil).BindExpr(ast, 0, false)
@@ -259,8 +252,7 @@ func TestTimestampAddSecondBinarySources(t *testing.T) {
 		{"IF(TRUE,_binary '000000001.5','2')", "2024-01-01 00:00:01.500000", false},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, fmt.Sprintf("select timestampadd(second,%s,cast('2024-01-01' as datetime(6)))", tc.input), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, fmt.Sprintf("select timestampadd(second,%s,cast('2024-01-01' as datetime(6)))", tc.input))
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			expr, err := NewDefaultBinder(proc.Ctx, nil, nil, plan.Type{Id: int32(types.T_datetime), Scale: 6}, nil).BindExpr(ast, 0, false)
@@ -281,8 +273,7 @@ func TestBindTimestampAddSecondBinaryPlanLiteral(t *testing.T) {
 		source := makePlan2StringConstExprWithType("1", true)
 		source.GetLit().LiteralForm = form
 		date := &plan.Expr{Typ: plan.Type{Id: int32(types.T_datetime)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), "timestampadd", []*plan.Expr{MakePlan2StringConstExprWithType("SECOND"), source, date})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), "timestampadd", []*plan.Expr{MakePlan2StringConstExprWithType("SECOND"), source, date})
 		require.Equal(t, "SECOND", expr.GetF().Args[0].GetLit().GetSval())
 		require.Equal(t, int32(types.T_int64), expr.GetF().Args[1].Typ.Id)
 		require.Equal(t, int32(0), expr.Typ.Scale)
@@ -334,7 +325,7 @@ func TestTimestampAddSecondStoredSelection(t *testing.T) {
 		} {
 			t.Run(fmt.Sprint(storage.Id, "/", tc.input), func(t *testing.T) {
 				proc := testutil.NewProcess(t)
-				mock := NewMockOptimizer(false, proc)
+				mock := NewMockOptimizer(proc)
 				mock.ctxt.tables["nation"].Cols[1].Typ = storage
 				pl, err := runOneExprStmt(mock, t, "select timestampdiff(microsecond,cast('2024-01-01' as datetime(6)),timestampadd(second,"+tc.input+",cast('2024-01-01' as datetime(6)))) from nation")
 				require.NoError(t, err)
@@ -349,8 +340,7 @@ func TestTimestampAddSecondStoredSelection(t *testing.T) {
 					require.NoError(t, vector.AppendFixed(input.Vecs[0], uint64(1), false, proc.Mp()))
 				}
 				input.SetRowCount(1)
-				executor, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, expr)
 				defer executor.Free()
 				result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 				require.NoError(t, err)
@@ -368,8 +358,7 @@ func TestTimestampAddSecondStoredIntegerDomains(t *testing.T) {
 	for _, oid := range []types.T{types.T_bool, types.T_binary, types.T_varbinary, types.T_blob} {
 		t.Run(oid.String(), func(t *testing.T) {
 			typ := types.New(oid, 9, 0)
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select timestampadd(second,if(p,v,1.5),cast('2024-01-01' as datetime(6)))", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "select timestampadd(second,if(p,v,1.5),cast('2024-01-01' as datetime(6)))")
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			expr, err := NewGeneratedColBinder(proc.Ctx, []string{"p", "v"}, []plan.Type{{Id: int32(types.T_bool)}, makePlan2Type(&typ)}).BindExpr(ast, 0, false)
@@ -387,8 +376,7 @@ func TestTimestampAddSecondStoredIntegerDomains(t *testing.T) {
 				}
 			}
 			input.SetRowCount(3)
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)

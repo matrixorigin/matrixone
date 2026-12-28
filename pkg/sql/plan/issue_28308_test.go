@@ -23,11 +23,10 @@ import (
 
 func TestIssue28308ForeignKeyDeleteAffectedRowsOwnership(t *testing.T) {
 	t.Run("cascade delete", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, planpb.ForeignKeyDef_CASCADE, planpb.ForeignKeyDef_RESTRICT)
 
-		logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "delete from dept where deptno = 10")
 
 		query := logicPlan.GetQuery()
 		var parentDelete, childDelete int
@@ -51,11 +50,10 @@ func TestIssue28308ForeignKeyDeleteAffectedRowsOwnership(t *testing.T) {
 	})
 
 	t.Run("set null update remains implicit", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, planpb.ForeignKeyDef_SET_NULL, planpb.ForeignKeyDef_RESTRICT)
 
-		logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "delete from dept where deptno = 10")
 
 		query := logicPlan.GetQuery()
 		var parentDelete, childDeletes, childInserts int
@@ -84,11 +82,10 @@ func TestIssue28308ForeignKeyDeleteAffectedRowsOwnership(t *testing.T) {
 	})
 
 	t.Run("replace cascade delete remains implicit", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setMockEmpDeptForeignKeyAction(t, mock, planpb.ForeignKeyDef_CASCADE, planpb.ForeignKeyDef_RESTRICT)
 
-		logicPlan, err := runOneStmt(mock, t, "replace into dept values (1, 'Sales', 'New York')")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "replace into dept values (1, 'Sales', 'New York')")
 
 		query := logicPlan.GetQuery()
 		var parentUpdate, childDelete int
@@ -117,10 +114,9 @@ func TestIssue28308ForeignKeyDeleteAffectedRowsOwnership(t *testing.T) {
 	})
 
 	t.Run("self reference cascade keeps direct rows as owner", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 
-		logicPlan, err := runOneStmt(mock, t, "delete from self_ref_cascade where id = 1")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "delete from self_ref_cascade where id = 1")
 
 		query := logicPlan.GetQuery()
 		var directDelete, recursiveDelete int
@@ -141,11 +137,10 @@ func TestIssue28308ForeignKeyDeleteAffectedRowsOwnership(t *testing.T) {
 	})
 
 	t.Run("self reference set null keeps direct rows as owner", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["self_ref_cascade"].Fkeys[0].OnDelete = planpb.ForeignKeyDef_SET_NULL
 
-		logicPlan, err := runOneStmt(mock, t, "delete from self_ref_cascade where id = 1")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "delete from self_ref_cascade where id = 1")
 
 		query := logicPlan.GetQuery()
 		var directDelete, recursiveDeletes, recursiveInserts int
@@ -170,13 +165,12 @@ func TestIssue28308ForeignKeyDeleteAffectedRowsOwnership(t *testing.T) {
 	})
 
 	t.Run("multiple self reference set nulls share one implicit action", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		for _, fk := range mock.ctxt.tables["self_ref_multi_cascade"].Fkeys {
 			fk.OnDelete = planpb.ForeignKeyDef_SET_NULL
 		}
 
-		logicPlan, err := runOneStmt(mock, t, "delete from self_ref_multi_cascade where id = 1")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "delete from self_ref_multi_cascade where id = 1")
 		assertLockTargetTypesMatchInput(t, logicPlan.GetQuery())
 
 		query := logicPlan.GetQuery()
@@ -211,12 +205,10 @@ func TestIssue28308SelfReferentialSetNullKeepsSiblingRestrict(t *testing.T) {
 		{name: "combined set null", combined: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			configureIssue28308SelfReferentialBoundary(t, mock, tc.combined)
 
-			logicPlan, err := runOneStmt(mock, t,
-				"delete from self_ref_multi_cascade where id = 1")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "delete from self_ref_multi_cascade where id = 1")
 			require.True(t, hasIssue28308SelfReferentialRestrictCheck(logicPlan.GetQuery()),
 				"the sibling ON UPDATE RESTRICT check must consume the NULL-safe changed-row stream")
 		})

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,18 +33,15 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const target = "insert_source_pagination.dst"
-		execSQLRequire(t, ctx, db, "create database insert_source_pagination")
+		testutils.RequireExec(t, ctx, db, "create database insert_source_pagination")
 		defer cleanupSQLIntegration(t, cn, "drop database insert_source_pagination")
-		execSQLRequire(t, ctx, db, "create table "+target+"(i int)")
+		testutils.RequireExec(t, ctx, db, "create table "+target+"(i int)")
 		t.Run("outer order subquery uses physical table", func(t *testing.T) {
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 			for _, statement := range []string{
 				"use insert_source_pagination",
@@ -51,8 +49,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				"create table sort_direction(dir int)",
 				"insert into sort_direction values (-1)",
 			} {
-				_, err := conn.ExecContext(ctx, statement)
-				require.NoError(t, err, statement)
+				testutils.RequireExec(t, ctx, conn, statement)
 			}
 
 			const inner = "(with sort_direction as (select 1 as dir) select i from (select 1 as i, 10 as k union all select 2, 20) src)"
@@ -86,8 +83,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					query := statement
 					if table != "" {
-						_, err := conn.ExecContext(ctx, "truncate table "+table)
-						require.NoError(t, err)
+						testutils.RequireExec(t, ctx, conn, "truncate table "+table)
 						result, err := conn.ExecContext(ctx, statement)
 						require.NoError(t, err, statement)
 						affected, err := result.RowsAffected()
@@ -146,9 +142,8 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				check(tc.name, tc.sql, tc.want)
 			}
 			t.Run("derived_alias_carry", func(t *testing.T) {
-				_, err := conn.ExecContext(ctx, "truncate table dst")
-				require.NoError(t, err)
-				_, err = conn.ExecContext(ctx, fmt.Sprintf(aliasedCTE, "k")+insert+aliasSource)
+				testutils.RequireExec(t, ctx, conn, "truncate table dst")
+				_, err := conn.ExecContext(ctx, fmt.Sprintf(aliasedCTE, "k")+insert+aliasSource)
 				require.ErrorContains(t, err, "SELECT list and column names list have different column counts")
 				result, err := conn.ExecContext(ctx, fmt.Sprintf(aliasedCTE, "k, i")+insert+aliasSource)
 				require.NoError(t, err)
@@ -192,9 +187,8 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				{"shadow_nested", nested},
 			} {
 				t.Run(tc.name+"_mismatch", func(t *testing.T) {
-					_, err := conn.ExecContext(ctx, "truncate table dst")
-					require.NoError(t, err)
-					_, err = conn.ExecContext(ctx, insert+tc.source)
+					testutils.RequireExec(t, ctx, conn, "truncate table dst")
+					_, err := conn.ExecContext(ctx, insert+tc.source)
 					require.ErrorContains(t, err, "insert values does not match the number of columns")
 					var count int
 					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst").Scan(&count))
@@ -227,8 +221,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			})
 
 			// Reverse the physical sign so only the same-level WITH picks -1.
-			_, err = conn.ExecContext(ctx, "update sort_direction set dir = 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "update sort_direction set dir = 1")
 			check("same_level_with", insert+subject+local+pickOrder, "2")
 
 			// A terminal SELECT owns this WITH directly. The later sibling q is
@@ -250,9 +243,8 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				terminalSelf+"select * from q"+terminalBareTail, "dst2", "v, i", "9:2")
 
 			t.Run("terminal_missing_outer_q", func(t *testing.T) {
-				_, err := conn.ExecContext(ctx, "truncate table dst2")
-				require.NoError(t, err)
-				_, err = conn.ExecContext(ctx, insert+terminalLater+"select r.*, src.i from r"+terminalQualifiedTail)
+				testutils.RequireExec(t, ctx, conn, "truncate table dst2")
+				_, err := conn.ExecContext(ctx, insert+terminalLater+"select r.*, src.i from r"+terminalQualifiedTail)
 				require.Error(t, err)
 				var count int
 				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst2").Scan(&count))
@@ -261,19 +253,14 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 
 			// With no enclosing q, the same declaration must fall through to a
 			// physical table and must not capture its later sibling.
-			_, err = conn.ExecContext(ctx, "create table q(v int)")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "insert into q values (7)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create table q(v int)")
+			testutils.RequireExec(t, ctx, conn, "insert into q values (7)")
 			checkRows("terminal_catalog_fallback_select", terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "", "7:2")
 			checkRows("terminal_catalog_fallback_insert", "insert into dst2(v, i) "+terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "dst2", "7:2")
-			_, err = conn.ExecContext(ctx, "drop table q")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "create table sort_rows(a int, b int)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "drop table q")
+			testutils.RequireExec(t, ctx, conn, "create table sort_rows(a int, b int)")
 			defer conn.ExecContext(ctx, "drop table sort_rows")
-			_, err = conn.ExecContext(ctx, "insert into sort_rows values (1, 2), (1, 3), (2, 1)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "insert into sort_rows values (1, 2), (1, 3), (2, 1)")
 
 			// A nested declaration remains distinct from its enclosing WITH while
 			// the inner page is composed and then limited by the outer page.
@@ -308,7 +295,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			{"with s as (select 2 as i union all select 1) (select i from s) order by i limit 1 on duplicate key update i = 0", []string{"1"}},
 		} {
 			t.Run(tc.query, func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "truncate table "+target)
+				testutils.RequireExec(t, ctx, db, "truncate table "+target)
 				result, err := db.ExecContext(ctx, "insert into "+target+" "+tc.query)
 				require.NoError(t, err)
 				affected, err := result.RowsAffected()
@@ -319,7 +306,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				require.Equal(t, tc.want, readWindowNullRows(t, rows))
 			})
 		}
-		execSQLRequire(t, ctx, db, "truncate table "+target)
+		testutils.RequireExec(t, ctx, db, "truncate table "+target)
 		result, err := db.ExecContext(ctx, "replace into "+target+" (select 1 union all select 2) limit 0")
 		require.NoError(t, err)
 		affected, err := result.RowsAffected()
@@ -350,18 +337,15 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists set_external_pruning")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
 		defer conn.Close()
 		for _, q := range []string{"create database set_external_pruning", "use set_external_pruning"} {
-			_, err = conn.ExecContext(ctx, q)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		dir := t.TempDir()
 		for _, tc := range []struct{ name, data string }{
@@ -373,8 +357,7 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 			path, err := filepath.Abs(filepath.Join(dir, tc.name+".csv"))
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(path, []byte(tc.data), 0600))
-			_, err = conn.ExecContext(ctx, fmt.Sprintf("create external table %s(a int,b int) infile{'filepath'='%s'} fields terminated by ',' lines terminated by '\\n'", tc.name, strings.ReplaceAll(path, "'", "''")))
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create external table %s(a int,b int) infile{'filepath'='%s'} fields terminated by ',' lines terminated by '\\n'", tc.name, strings.ReplaceAll(path, "'", "''")))
 		}
 		for _, tc := range []struct {
 			name, query string
@@ -415,8 +398,7 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 			{"union-invalid", "select b from (select a,b from set_external_pruning.bad_tail union all select a,b from set_external_pruning.bad_tail) u"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				check, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				check := testutils.OpenCN(t, cn)
 				defer check.Close()
 				rows, queryErr := check.QueryContext(ctx, tc.query)
 				if queryErr == nil {
@@ -435,13 +417,10 @@ func TestSharedCTEUnionProjection(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists shared_cte_projection")
 		for _, q := range []string{
@@ -449,8 +428,7 @@ func TestSharedCTEUnionProjection(t *testing.T) {
 			"create table source_values(k int,n bigint,p varchar(44))",
 			"insert into source_values select result%3+1,result,case when result%3=1 then NULL else '7' end from generate_series(1,1000) g",
 		} {
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		numeric := "with c as (select k,max(n) payload from source_values group by k) "
 		variable := "with c as (select k,max(p) payload from source_values group by k) "
@@ -479,9 +457,8 @@ func TestSharedCTEUnionProjection(t *testing.T) {
 				require.Equal(t, tc.want, readWindowNullRows(t, rows))
 			})
 		}
-		_, err = conn.ExecContext(ctx, "update source_values set p='invalid' where k=1")
-		require.NoError(t, err)
-		err = func() error {
+		testutils.RequireExec(t, ctx, conn, "update source_values set p='invalid' where k=1")
+		err := func() error {
 			rows, err := conn.QueryContext(ctx, "with c as (select k,cast(max(p) as bigint) payload from source_values group by k) select k from (select k,payload from c union all select k,payload from c) u")
 			if err != nil {
 				return err
@@ -492,8 +469,7 @@ func TestSharedCTEUnionProjection(t *testing.T) {
 			return rows.Err()
 		}()
 		require.Error(t, err, "unused fallible shared outputs must retain their error contract")
-		_, err = conn.ExecContext(ctx, "delete from source_values")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "delete from source_values")
 		for _, query := range []string{numericQuery, variable + "select k from (select a.k,a.payload from c a join c b on a.k=b.k union all select 0,cast(NULL as varchar(44))) u where k>0"} {
 			rows, err := conn.QueryContext(ctx, query)
 			require.NoError(t, err)
@@ -509,13 +485,10 @@ func TestFilteredSetOperationProjection(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		for _, tc := range []struct {
 			name, query string
@@ -554,8 +527,7 @@ func TestFilteredSetOperationProjection(t *testing.T) {
 			})
 		}
 		t.Run("prepared-reuse", func(t *testing.T) {
-			stmt, err := conn.PrepareContext(ctx, "select point,eid from (select 1 point,1 eid,cast(1 as double) value union all select 2,1,2 union all select 3,2,3) f where point>? order by point")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select point,eid from (select 1 point,1 eid,cast(1 as double) value union all select 2,1,2 union all select 3,2,3) f where point>? order by point")
 			defer stmt.Close()
 			for _, tc := range []struct {
 				min  int
@@ -589,8 +561,7 @@ func TestFilteredSetOperationProjection(t *testing.T) {
 					require.Equal(t, tc.want, readWindowNullRows(t, rows))
 				})
 			}
-			stmt, err := conn.PrepareContext(ctx, `select path from (select n.path,n.value from unnest(?) n union all select n.path,n.value from unnest(?) n) u order by path`)
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, `select path from (select n.path,n.value from unnest(?) n union all select n.path,n.value from unnest(?) n) u order by path`)
 			defer stmt.Close()
 			for _, tc := range []struct {
 				arg  any
@@ -617,19 +588,16 @@ func TestFilteredSetOperationProjection(t *testing.T) {
 				"create table time_values(ts datetime,a bigint,b bigint)",
 				"insert into time_values values ('2026-01-01 00:00:00',10,100),('2026-01-01 00:00:10',20,200),('2026-01-01 00:01:00',40,400)",
 			} {
-				_, err := conn.ExecContext(ctx, q)
-				require.NoError(t, err, q)
+				testutils.RequireExec(t, ctx, conn, q)
 			}
-			_, err := conn.ExecContext(ctx, "create sequence effect_seq start with 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create sequence effect_seq start with 1")
 			rows, err := conn.QueryContext(ctx, "select count(*) from (select k,v+1 v from (select 1 k,nextval('effect_seq') v) a union all select 2,20) u where k>0")
 			require.NoError(t, err)
 			require.Equal(t, []string{"2"}, readWindowNullRows(t, rows))
 			var effects string
 			require.NoError(t, conn.QueryRowContext(ctx, "select currval('effect_seq')").Scan(&effects))
 			require.Equal(t, "1", effects, "hidden branch expression must evaluate exactly once")
-			_, err = conn.ExecContext(ctx, "create sequence function_effect_seq start with 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create sequence function_effect_seq start with 1")
 			rows, err = conn.QueryContext(ctx, `select count(*) from (select n.path,n.value from unnest(cast(concat('[',cast(nextval('function_effect_seq') as varchar),']') as json)) n union all select n.path,n.value from unnest(cast(concat('[',cast(nextval('function_effect_seq') as varchar),']') as json)) n) u`)
 			require.NoError(t, err)
 			require.Equal(t, []string{"2"}, readWindowNullRows(t, rows))
@@ -670,29 +638,25 @@ func TestFilteredSetOperationProjection(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tc.want, readWindowNullRows(t, rows))
 			}
-			_, err = conn.ExecContext(ctx, "create sequence aggregate_effect_seq start with 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create sequence aggregate_effect_seq start with 1")
 			rows, err = conn.QueryContext(ctx, "select c from (select count(*) c,sum(cast(nextval('aggregate_effect_seq') as bigint)) s from saved union all select count(*),sum(cast(nextval('aggregate_effect_seq') as bigint)) from copied) u order by c")
 			require.NoError(t, err)
 			require.Equal(t, []string{"1", "2"}, readWindowNullRows(t, rows))
 			require.NoError(t, conn.QueryRowContext(ctx, "select currval('aggregate_effect_seq')").Scan(&effects))
 			require.Equal(t, "3", effects, "unused aggregate arguments must evaluate once per input row")
-			_, err = conn.ExecContext(ctx, "create sequence window_effect_seq start with 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create sequence window_effect_seq start with 1")
 			rows, err = conn.QueryContext(ctx, "select v from (select v,sum(cast(nextval('window_effect_seq') as bigint)) over() w from saved union all select v,sum(cast(nextval('window_effect_seq') as bigint)) over() from copied) u order by v")
 			require.NoError(t, err)
 			require.Equal(t, []string{"10", "20", "30"}, readWindowNullRows(t, rows))
 			require.NoError(t, conn.QueryRowContext(ctx, "select currval('window_effect_seq')").Scan(&effects))
 			require.Equal(t, "3", effects, "unused window arguments must evaluate once per input row")
-			_, err = conn.ExecContext(ctx, "create sequence time_effect_seq start with 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create sequence time_effect_seq start with 1")
 			rows, err = conn.QueryContext(ctx, "select c from (select c,s from (select sum(a) c,sum(cast(nextval('time_effect_seq') as bigint)) s from time_values interval(ts,1,minute)) t union all select c,s from (select sum(a) c,sum(cast(nextval('time_effect_seq') as bigint)) s from time_values interval(ts,1,minute)) t) u order by c")
 			require.NoError(t, err)
 			require.Equal(t, []string{"30", "30", "40", "40"}, readWindowNullRows(t, rows))
 			require.NoError(t, conn.QueryRowContext(ctx, "select currval('time_effect_seq')").Scan(&effects))
 			require.Equal(t, "6", effects, "unused time-window aggregate arguments must evaluate once per input row")
-			_, err = conn.ExecContext(ctx, "create sequence sample_effect_seq start with 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create sequence sample_effect_seq start with 1")
 			rows, err = conn.QueryContext(ctx, "select count(*) from (select sample(a,cast(nextval('sample_effect_seq') as bigint),10 rows) from sample_values union all select sample(a,cast(nextval('sample_effect_seq') as bigint),10 rows) from sample_values) u")
 			require.NoError(t, err)
 			require.Equal(t, []string{"6"}, readWindowNullRows(t, rows))

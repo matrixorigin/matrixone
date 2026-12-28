@@ -23,9 +23,7 @@ import (
 )
 
 func TestPreparedUnnestArgumentDomains(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare unnest_args from 'select u.seq,u.path,u.value from unnest(?,?,?) u'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare unnest_args from 'select u.seq,u.path,u.value from unnest(?,?,?) u'")
 	var args []*planpb.Expr
 	for _, node := range prepared.GetDcl().GetPrepare().Plan.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_FUNCTION_SCAN && node.TableDef.GetTblFunc().GetName() == "unnest" {

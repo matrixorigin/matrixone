@@ -44,8 +44,7 @@ func TestTemporalIndexReplanSurvivesCopyAndWire(t *testing.T) {
 func TestTemporalCandidateProvenanceSurvivesFoldAndCopy(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
 	column := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
 	filter, err := buildTemporalCandidate(proc.Ctx, column, now, nil, types.ComparisonLess, 0)
 	require.NoError(t, err)
@@ -77,13 +76,11 @@ func TestTemporalCandidateProvenanceSurvivesFoldAndCopy(t *testing.T) {
 func TestTemporalBoundKeepsClockThroughPlanningFold(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
-	bound, err := BindFuncExprImplByPlanExpr(proc.Ctx, "__mo_temporal_datetime_bound", []*Expr{
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
+	bound := mustBindFunction(t, proc.Ctx, "__mo_temporal_datetime_bound", []*Expr{
 		now, MakePlan2Int32ConstExprWithType(int32(0)), MakePlan2Int32ConstExprWithType(0),
 		MakePlan2Int32ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 	serial, err := BindFuncExprImplByPlanExpr(proc.Ctx, "serial", []*Expr{bound})
 	require.NoError(t, err)
 	require.True(t, function.ContainsRuntimeBound(serial))
@@ -112,25 +109,21 @@ func TestTemporalBoundRuntimeFoldRefreshesClock(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
-	bound, err := BindFuncExprImplByPlanExpr(proc.Ctx, "__mo_temporal_datetime_bound", []*Expr{
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
+	bound := mustBindFunction(t, proc.Ctx, "__mo_temporal_datetime_bound", []*Expr{
 		now, MakePlan2Int32ConstExprWithType(0), MakePlan2Int32ConstExprWithType(0),
 		MakePlan2Int32ConstExprWithType(0),
 	})
-	require.NoError(t, err)
-	serial, err := BindFuncExprImplByPlanExpr(proc.Ctx, "serial", []*Expr{bound})
-	require.NoError(t, err)
+	serial := mustBindFunction(t, proc.Ctx, "serial", []*Expr{bound})
 	column := GetColExpr(Type{Id: int32(types.T_varchar)}, 0, 0)
-	filter, err := BindFuncExprImplByPlanExpr(proc.Ctx, "prefix_eq", []*Expr{column, serial})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, proc.Ctx, "prefix_eq", []*Expr{column, serial})
 	var executors []colexec.ExpressionExecutor
 	defer func() {
 		for _, executor := range executors {
 			executor.Free()
 		}
 	}()
-	_, err = ReplaceFoldExpr(proc, filter, &executors)
+	_, err := ReplaceFoldExpr(proc, filter, &executors)
 	require.NoError(t, err)
 	require.NotEmpty(t, executors)
 	require.NoError(t, EvalFoldExpr(proc, filter, &executors))
@@ -148,21 +141,19 @@ func TestTemporalFoldUsesRuntimeTimestampScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", []*Expr{MakePlan2Int64ConstExprWithType(3)})
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", []*Expr{MakePlan2Int64ConstExprWithType(3)})
 	// A parameterized NOW can carry a static scale of 6 even when its runtime
 	// result is rounded to the execution's requested scale.
 	now.Typ.Scale = 6
 	column := GetColExpr(Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0)
-	filter, err := BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*Expr{column, now})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, proc.Ctx, "=", []*Expr{column, now})
 	var executors []colexec.ExpressionExecutor
 	defer func() {
 		for _, executor := range executors {
 			executor.Free()
 		}
 	}()
-	_, err = ReplaceFoldExpr(proc, filter, &executors)
+	_, err := ReplaceFoldExpr(proc, filter, &executors)
 	require.NoError(t, err)
 	require.NotNil(t, filter.GetF().Args[1].GetFold())
 	require.NoError(t, EvalFoldExpr(proc, filter, &executors))
@@ -184,21 +175,18 @@ func TestTemporalFoldRefreshesPreparedTimestampScale(t *testing.T) {
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			param := &Expr{Typ: Type{Id: int32(types.T_text)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
 			target := &Expr{Typ: Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
-			fsp, err := BindFuncExprImplByPlanExpr(proc.Ctx, "cast", []*Expr{param, target})
-			require.NoError(t, err)
-			now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", []*Expr{fsp})
-			require.NoError(t, err)
+			fsp := mustBindFunction(t, proc.Ctx, "cast", []*Expr{param, target})
+			now := mustBindFunction(t, proc.Ctx, "now", []*Expr{fsp})
 			now.Typ.Scale = 6
 			column := GetColExpr(Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0)
-			filter, err := BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*Expr{column, now})
-			require.NoError(t, err)
+			filter := mustBindFunction(t, proc.Ctx, "=", []*Expr{column, now})
 			var executors []colexec.ExpressionExecutor
 			defer func() {
 				for _, executor := range executors {
 					executor.Free()
 				}
 			}()
-			_, err = ReplaceFoldExpr(proc, filter, &executors)
+			_, err := ReplaceFoldExpr(proc, filter, &executors)
 			require.NoError(t, err)
 			require.NotNil(t, filter.GetF().Args[1].GetFold())
 			require.NoError(t, EvalFoldExpr(proc, filter, &executors))

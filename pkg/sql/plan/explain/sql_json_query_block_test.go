@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	planpkg "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -584,7 +585,7 @@ func TestBuildSQLJSONPlanWithRealPlannerSelectAndJoin(t *testing.T) {
 		stmt, err := mysql.ParseOne(context.Background(), sql, 1)
 		require.NoError(t, err, sql)
 		defer stmt.Free()
-		opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+		opt := planpkg.NewMockOptimizer(testutil.NewPlanProcess(t))
 		p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
 		require.NoError(t, err, sql)
 		require.NotNil(t, p.GetQuery(), sql)
@@ -690,7 +691,7 @@ func TestBuildSQLJSONPlanRealSetOperations(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "EXPLAIN FORMAT=JSON "+tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := planpkg.NewMockOptimizer(testutil.NewPlanProcess(t))
 			p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 			q := p.GetQuery()
@@ -739,7 +740,7 @@ func TestBuildSQLJSONPlanRealRecursiveCTE(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := planpkg.NewMockOptimizer(testutil.NewPlanProcess(t))
 			p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 			q := p.GetQuery()
@@ -1716,7 +1717,7 @@ func (c *sqlJSONIndexPlannerContext) GetStatsCache() *planpkg.StatsCache { retur
 func newSQLJSONIndexPlannerContext(t *testing.T) *sqlJSONIndexPlannerContext {
 	t.Helper()
 	ctx := &sqlJSONIndexPlannerContext{
-		MockCompilerContext: planpkg.NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t)),
 		tables:              make(map[string]*plan.TableDef),
 		stats:               make(map[uint64]*statspb.StatsInfo),
 		cache:               planpkg.NewStatsCache(),

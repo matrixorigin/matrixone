@@ -118,8 +118,7 @@ func TestDecimalComparisonPreservesSufficientIntegerCast(t *testing.T) {
 					want[0], want[1] = want[1], want[0]
 				}
 				for _, op := range []string{"<", "<=", ">", ">="} {
-					resolved, err := GetFunctionByName(t.Context(), op, operands[:])
-					require.NoError(t, err)
+					resolved := mustResolveFunction(t, t.Context(), op, operands[:])
 					targets, cast := resolved.ShouldDoImplicitTypeCast()
 					require.True(t, cast)
 					require.Equal(t, want, targets, "an integer's own target already retains its full domain")
@@ -185,16 +184,14 @@ func TestDecimalComparisonNullAndInvalidInputs(t *testing.T) {
 			_, err := GetFunctionByName(context.Background(), op, args)
 			require.Error(t, err)
 		}
-		resolved, err := GetFunctionByName(context.Background(), op, []types.Type{types.T_any.ToType(), types.New(types.T_decimal64, 6, 5)})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), op, []types.Type{types.T_any.ToType(), types.New(types.T_decimal64, 6, 5)})
 		targets, cast := resolved.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
 		require.Equal(t, []types.Type{types.New(types.T_decimal64, 6, 5), types.New(types.T_decimal64, 6, 5)}, targets)
 	}
-	resolved, err := GetFunctionByName(context.Background(), "in_range", []types.Type{
+	resolved := mustResolveFunction(t, context.Background(), "in_range", []types.Type{
 		types.T_any.ToType(), types.New(types.T_decimal64, 6, 5), types.New(types.T_decimal64, 5, 4), types.T_uint8.ToType(),
 	})
-	require.NoError(t, err)
 	targets, cast := resolved.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
 	for _, target := range targets[:3] {
@@ -209,8 +206,7 @@ func TestDecimalInRangeAlignsEveryOperand(t *testing.T) {
 		{types.New(types.T_decimal64, 1, 1), types.New(types.T_decimal64, 3, 1), types.New(types.T_decimal64, 4, 2)},
 	} {
 		args = append(args, types.T_uint8.ToType())
-		resolved, err := GetFunctionByName(context.Background(), "in_range", args)
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "in_range", args)
 		targets, cast := resolved.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
 		for _, target := range targets[:3] {

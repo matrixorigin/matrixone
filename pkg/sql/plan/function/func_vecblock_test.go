@@ -49,8 +49,7 @@ func TestVecBlockFunctionResolution(t *testing.T) {
 			}
 		}
 		for _, op := range []string{"+", "-", "*", "/"} {
-			r, err := GetFunctionByName(ctx, op, []types.Type{vb, types.T_float64.ToType()})
-			require.NoError(t, err, op)
+			r := mustResolveFunction(t, ctx, op, []types.Type{vb, types.T_float64.ToType()})
 			targets, cast := r.ShouldDoImplicitTypeCast()
 			require.True(t, cast, op)
 			require.Equal(t, types.T_array_float32, targets[0].Oid, op)
@@ -69,8 +68,7 @@ func TestVecBlockFunctionResolution(t *testing.T) {
 					require.Equal(t, types.T_float64, r.GetReturnType().Oid)
 				}
 			}
-			r, err := GetFunctionByName(ctx, name, []types.Type{vb, types.T_varchar.ToType()})
-			require.NoError(t, err, name)
+			r := mustResolveFunction(t, ctx, name, []types.Type{vb, types.T_varchar.ToType()})
 			targets, cast := r.ShouldDoImplicitTypeCast()
 			require.True(t, cast, name)
 			require.Equal(t, oid, targets[0].Oid, name)
@@ -79,13 +77,11 @@ func TestVecBlockFunctionResolution(t *testing.T) {
 		r, err := GetFunctionByName(ctx, "vector_dims", []types.Type{vb})
 		require.NoError(t, err)
 		require.Equal(t, types.T_int64, r.GetReturnType().Oid)
-		r, err = GetFunctionByName(ctx, "normalize_l2", []types.Type{vb})
-		require.NoError(t, err)
+		r = mustResolveFunction(t, ctx, "normalize_l2", []types.Type{vb})
 		require.Equal(t, vb, r.GetReturnType())
 
 		for _, name := range []string{"any_value", "group_concat"} {
-			_, err := GetFunctionByName(ctx, name, []types.Type{vb})
-			require.NoError(t, err, name)
+			mustResolveFunction(t, ctx, name, []types.Type{vb})
 		}
 
 		// Not supported: comparison, SUM/AVG, functions vecf32-only among the vector types.
@@ -325,20 +321,16 @@ func TestVectorMatmulResolution(t *testing.T) {
 		_, err := GetFunctionByName(ctx, "vector_matmul", []types.Type{i64, i64, vb, types.T_json.ToType(), vc})
 		require.NoError(t, err)
 		// options as a JSON object, beside text queries or JSON queries
-		_, err = GetFunctionByName(ctx, "vector_matmul", []types.Type{i64, i64, vb, vc, types.T_json.ToType()})
-		require.NoError(t, err)
-		_, err = GetFunctionByName(ctx, "vector_matmul", []types.Type{i64, i64, vb, types.T_json.ToType(), types.T_json.ToType()})
-		require.NoError(t, err)
+		mustResolveFunction(t, ctx, "vector_matmul", []types.Type{i64, i64, vb, vc, types.T_json.ToType()})
+		mustResolveFunction(t, ctx, "vector_matmul", []types.Type{i64, i64, vb, types.T_json.ToType(), types.T_json.ToType()})
 		// a non-int64 topk, untyped queries and options are cast
-		r, err := GetFunctionByName(ctx, "vector_matmul", []types.Type{types.T_uint8.ToType(), i64, vb, types.T_any.ToType(), types.T_any.ToType()})
-		require.NoError(t, err)
+		r := mustResolveFunction(t, ctx, "vector_matmul", []types.Type{types.T_uint8.ToType(), i64, vb, types.T_any.ToType(), types.T_any.ToType()})
 		targets, cast := r.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
 		require.Equal(t, types.T_int64, targets[0].Oid)
 		require.Equal(t, types.T_varchar, targets[3].Oid)
 		require.Equal(t, types.T_varchar, targets[4].Oid)
-		r, err = GetFunctionByName(ctx, "vector_matmul", []types.Type{types.T_text.ToType(), i64, vb, vc})
-		require.NoError(t, err)
+		r = mustResolveFunction(t, ctx, "vector_matmul", []types.Type{types.T_text.ToType(), i64, vb, vc})
 		targets, _ = r.ShouldDoImplicitTypeCast()
 		require.Equal(t, types.T_int64, targets[0].Oid)
 		require.True(t, GetFunctionIsAggregateByName("vector_matmul"))

@@ -108,7 +108,7 @@ func compileAndRunRecursiveSQL(
 		return nil, nil
 	})
 
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, sql, 1)
 	require.NoError(t, err)
@@ -848,7 +848,7 @@ WITH RECURSIVE r(n) AS (
 SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 		proc := testutil.NewProcess(t)
 		defer proc.Free()
-		compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+		compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		compilerCtx.SetContext(ctx)
 		stmts, err := mysql.Parse(ctx, sql, 1)
 		require.NoError(t, err)

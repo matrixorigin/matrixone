@@ -128,8 +128,7 @@ func TestExplicitTemporalIntegerCast(t *testing.T) {
 			proc.GetSessionInfo().TimeZone = time.UTC
 			for _, target := range []types.T{types.T_int64, types.T_uint64} {
 				t.Run(target.String(), func(t *testing.T) {
-					_, err := GetFunctionByName(context.Background(), "cast", []types.Type{tc.input.typ, target.ToType()})
-					require.NoError(t, err)
+					mustResolveFunction(t, context.Background(), "cast", []types.Type{tc.input.typ, target.ToType()})
 					var empty, expected any = []int64{}, tc.want
 					if target == types.T_uint64 {
 						values := make([]uint64, len(tc.want))

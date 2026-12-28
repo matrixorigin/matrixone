@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -1079,12 +1078,8 @@ func newPublicationCreateFixture(
 	t *testing.T, ctrl *gomock.Controller, databaseID uint64,
 ) *publicationCreateFixture {
 	t.Helper()
-	ses := newTestSession(t, ctrl)
-	pu := newTestParameterUnit()
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ses := newTestSession(t)
+	ctx := attachTestRoutine(t, ses)
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:      pubCreateSubTenant,
 		User:        rootName,

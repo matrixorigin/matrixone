@@ -41,7 +41,7 @@ func TestCTEIdentityPublication(t *testing.T) {
 		{"recursive", "with recursive r(n) as(select 1 union all select n+1 from r where n<3) select a.n,b.n from r a,r b", 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setPlanTestGlobalVariable(t, mock.CurrentContext().GetProcess().GetService(), "optimizer_hints", "sharedComputation=1")
 			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 			require.NoError(t, err)
@@ -93,10 +93,9 @@ func TestCTEIdentityStableControls(t *testing.T) {
 		"with r as(select unix_timestamp(cast('1970-01-01 00:00:02' as datetime))x) select a.x,b.x from r a,r b",
 		"with unused as(select rand(),missing_column from nation) select 1",
 	} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		setPlanTestGlobalVariable(t, mock.CurrentContext().GetProcess().GetService(), "optimizer_hints", "sharedComputation=1")
-		logic, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		logic := mustPlan(t, mock, sql)
 		require.Zero(t, countReachableNodeType(logic.GetQuery(), planpb.Node_SINK_SCAN), sql)
 	}
 }
@@ -123,7 +122,7 @@ func TestCTEIdentityInvocationOwnership(t *testing.T) {
 		{"recursive volatile predecessor", `select (with recursive base(k,x) as(select 1,uuid() union all select k+1,x from base where k<2),r(n,x) as(select 1,x from base union all select n+1,base.x from r join base on r.x=base.x where n<t2.a) select count(*) from r) from bvt_test2.t2`, "shared CTE capture across recursive rounds"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logic, err := runOneStmt(mock, t, tc.sql)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
@@ -158,10 +157,9 @@ func TestCTEEvaluationClassification(t *testing.T) {
 		{"unstable unnest input", `select value from unnest(concat('["',uuid(),'"]'))u`, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, true)
-			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			root, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
 			require.NoError(t, err)
@@ -206,7 +204,7 @@ func TestCTEIdentityCachedReaderLocking(t *testing.T) {
 		{"with recursive r(n)as(select 1 union all select n+1 from r where n<3) select a.n from(select n from r)a join r b on a.n=b.n for update", "FOR UPDATE on a recursive CTE"},
 		{"with r as(select n_nationkey k,uuid()x from nation) select a.k from(select k from r)a join r b on a.k=b.k for update", "FOR UPDATE on a materialized CTE"},
 	} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		_, err := runOneStmt(mock, t, tc.sql)
 		require.ErrorContains(t, err, tc.wantError, tc.sql)
 	}
@@ -225,7 +223,7 @@ func TestCTEIdentityRecursiveSourceSteps(t *testing.T) {
 		{"anchor control", `with recursive b as(select rand() x), r(n) as(select 1 from b union all select n+1 from r,b where n<3 and b.x>=0) select * from r`, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -304,7 +302,7 @@ func BenchmarkCTEStableChainPlanning(b *testing.B) {
 				fmt.Fprintf(&sql, " select * from c%d", depth-1)
 				query = sql.String()
 			}
-			mock := NewMockOptimizer(false, newPlanTestProcess(b))
+			mock := newTestOptimizer(b)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -328,9 +326,8 @@ func TestCTESingleReaderPublication(t *testing.T) {
 		{"compact later", `with shared as(select uuid()x),single as(select uuid()x) select single.x,a.x,b.x from shared a,shared b,single`, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			plan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			plan := mustPlan(t, mock, tc.sql)
 			q := plan.GetQuery()
 			require.Len(t, q.Steps, tc.steps)
 			for _, node := range q.Nodes {
@@ -354,10 +351,9 @@ func TestCTESingleReaderRecursiveIsolation(t *testing.T) {
 		{"recursive predecessor", `with recursive b as(select uuid()x), d as(select x from b), seq(n,x) as(select 1,cast(null as varchar(36)) union all select n+1,d.x from seq,d where n<3), r as(select uuid()x) select seq.n,r.x from seq,r`, []string{"b", "d", "seq"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, true)
-			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			root, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
 			require.NoError(t, err)
@@ -396,11 +392,10 @@ func TestCTESingleReaderRecursiveIsolation(t *testing.T) {
 func TestCTESingleReaderExecutionUses(t *testing.T) {
 	for _, shape := range []string{"shared ancestor", "root and child", "duplicate step", "duplicate extra root", "abandoned reference"} {
 		t.Run(shape, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, false)
 			bind := func() int32 {
-				stmt, err := mysql.ParseOne(t.Context(), `with r as(select uuid()x) select x from r`, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), `with r as(select uuid()x) select x from r`)
 				defer stmt.Free()
 				root, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
 				require.NoError(t, err)
@@ -440,12 +435,11 @@ func TestCTESingleReaderExecutionUses(t *testing.T) {
 }
 
 func TestCTEFinalizationAcrossStatementRoots(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, false)
 	var roots []int32
 	for i := 0; i < 2; i++ {
-		stmt, err := mysql.ParseOne(t.Context(), `with r as(select uuid() x) select x from r`, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), `with r as(select uuid() x) select x from r`)
 		root, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
 		stmt.Free()
 		require.NoError(t, err)
@@ -498,8 +492,7 @@ func TestCTESingleReaderDMLPublication(t *testing.T) {
 		{"shared", `insert into nation with r as(select uuid()x) select 1,'n',1,a.x from r a join r b on a.x=b.x`, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logic, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logic := mustPlanSQL(t, tc.sql)
 			q := logic.GetQuery()
 			shared := 0
 			for _, id := range q.Steps {
@@ -536,7 +529,7 @@ func TestCTESingleReaderLegacyDML(t *testing.T) {
 		{"delete", `with r as(select uuid()x) delete nation from nation join r on nation.n_comment=r.x`, planpb.Node_DELETE},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()

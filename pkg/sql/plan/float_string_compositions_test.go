@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -87,8 +86,7 @@ func TestLegacyFloatStringCompositions(t *testing.T) {
 			eval := func(expr *planpb.Expr) *vector.Vector {
 				expr, err = builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(expr), false)
 				require.NoError(t, err)
-				exec, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, expr)
 				t.Cleanup(exec.Free)
 				v, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
 				require.NoError(t, err)

@@ -18,20 +18,16 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestGetVariables(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	ctx := context.Background()
 
-	ses := newSes(nil, ctrl)
-	defer ses.Close()
+	ses := newPrivilegeSession(t, nil)
 
 	tempExecCtx := ExecCtx{
 		reqCtx: ctx,

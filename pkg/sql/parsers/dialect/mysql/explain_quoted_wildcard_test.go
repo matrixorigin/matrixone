@@ -47,8 +47,7 @@ func TestExplainQuotedWildcardParsesAsShowColumnsLike(t *testing.T) {
 		{"DESC t ''", "t"},
 	}
 	for _, tc := range forms {
-		stmt, err := ParseOne(context.Background(), tc.sql, 1)
-		require.NoError(t, err, tc.sql)
+		stmt := mustParseStatement(t, context.Background(), tc.sql)
 		sc, ok := stmt.(*tree.ShowColumns)
 		require.True(t, ok, tc.sql)
 		require.NotNil(t, sc.Like, tc.sql)
@@ -79,24 +78,21 @@ func suffixPattern(sql string) string {
 // the missing-argument form keeps the unfiltered statement, and the SHOW
 // COLUMNS LIKE surface is untouched by the new arm.
 func TestExplainQuotedWildcardControls(t *testing.T) {
-	named, err := ParseOne(context.Background(), "DESC t v_1", 1)
-	require.NoError(t, err)
+	named := mustParseStatement(t, context.Background(), "DESC t v_1")
 	sc, ok := named.(*tree.ShowColumns)
 	require.True(t, ok)
 	require.NotNil(t, sc.ColName)
 	require.Nil(t, sc.Like)
 	named.Free()
 
-	plain, err := ParseOne(context.Background(), "DESCRIBE db.t", 1)
-	require.NoError(t, err)
+	plain := mustParseStatement(t, context.Background(), "DESCRIBE db.t")
 	sc, ok = plain.(*tree.ShowColumns)
 	require.True(t, ok)
 	require.Nil(t, sc.ColName)
 	require.Nil(t, sc.Like)
 	plain.Free()
 
-	show, err := ParseOne(context.Background(), "SHOW COLUMNS FROM db.t LIKE 'v%'", 1)
-	require.NoError(t, err)
+	show := mustParseStatement(t, context.Background(), "SHOW COLUMNS FROM db.t LIKE 'v%'")
 	sc, ok = show.(*tree.ShowColumns)
 	require.True(t, ok)
 	require.Nil(t, sc.ColName)
@@ -124,8 +120,7 @@ func TestExplainQuotedWildcardPreparedParity(t *testing.T) {
 	}
 	for _, sql := range forms {
 		t.Run(sql, func(t *testing.T) {
-			direct, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			direct := mustParseStatement(t, context.Background(), sql)
 			defer direct.Free()
 
 			stmt, err := ParseOne(context.Background(), "prepare description_stmt from "+sql, 1)
