@@ -412,8 +412,39 @@ func TestAccountReleaseUnloads(t *testing.T) {
 		pin.Release()
 	}
 	requireWithinBudget(t, m.lazy)
-	require.Nil(t, m.lazy.GetTableById(1, 0, 101), "the oldest account must be unloaded first")
-	require.NotNil(t, m.lazy.GetTableById(accounts, 0, 100+accounts))
+}
+
+// All accounts can be unloaded before the evictor starts, so the order of
+// their last use alone decides.
+func TestLeastRecentlyUsedAccountUnloads(t *testing.T) {
+	const accounts = 5
+	m := newAccountModel(t, 1<<20)
+	for account := uint32(1); account <= accounts; account++ {
+		m.createDatabase(1, account, modelDatabaseID(account), "db")
+		m.createTable(1, account, modelDatabaseID(account), "db", uint64(100+account), "t0", 0)
+	}
+	m.applied.Store(1)
+	for _, account := range []uint32{1, 2, 3, 4, 5, 1, 3} {
+		pin, err := m.lazy.AcquireAccount(t.Context(), account)
+		require.NoError(t, err)
+		pin.Release()
+	}
+	set := m.lazy.accounts
+	require.False(t, set.evicting.Load())
+	left := []uint32{2, 4, 5, 1, 3} // the least recently used first
+	for len(left) > 1 {
+		// All accounts have the same weight. Make room for all but one.
+		m.lazy.tableChange.Lock()
+		set.limit = set.weight - 1
+		set.over.Store(true)
+		m.lazy.tableChange.Unlock()
+		m.lazy.evictAccounts()
+		require.Nil(t, m.lazy.GetTableById(left[0], 0, uint64(100+left[0])), "account %d must be unloaded first", left[0])
+		left = left[1:]
+		for _, account := range left {
+			require.NotNil(t, m.lazy.GetTableById(account, 0, uint64(100+account)), "account %d must stay", account)
+		}
+	}
 }
 
 // Changes to loaded accounts also make the cache return to its budget.
@@ -446,18 +477,16 @@ func TestAccountGrowthUnloads(t *testing.T) {
 }
 
 func TestAccountLoadsAreBounded(t *testing.T) {
+	const accounts = 4 * maxAccountsLoading
 	m := newAccountModel(t, 0)
-	var loading, most atomic.Int64
+	entered, proceed := make(chan struct{}, accounts), make(chan struct{})
 	m.lazy.accounts.load = func(ctx context.Context, account uint32, after timestamp.Timestamp) (AccountRows, error) {
-		n := loading.Add(1)
-		defer loading.Add(-1)
-		for old := most.Load(); n > old && !most.CompareAndSwap(old, n); old = most.Load() {
-		}
-		time.Sleep(time.Millisecond)
+		entered <- struct{}{}
+		<-proceed
 		return m.load(ctx, account, after)
 	}
 	var wg sync.WaitGroup
-	for account := range uint32(4 * maxAccountsLoading) {
+	for account := range uint32(accounts) {
 		for range 2 {
 			wg.Go(func() {
 				pin, err := m.lazy.AcquireAccount(t.Context(), 1+account)
@@ -468,9 +497,22 @@ func TestAccountLoadsAreBounded(t *testing.T) {
 			})
 		}
 	}
+	// Loads stop inside the loader, so these all overlap. A load needs a slot
+	// first, and no slot is left.
+	for range maxAccountsLoading {
+		<-entered
+	}
+	select {
+	case m.lazy.accounts.loads <- struct{}{}:
+		t.Error("a slot is free although the maximum number of accounts is loading")
+	case <-entered:
+		t.Error("too many accounts are loading")
+	default:
+	}
+	close(proceed)
 	wg.Wait()
-	require.LessOrEqual(t, most.Load(), int64(maxAccountsLoading))
-	require.EqualValues(t, 4*maxAccountsLoading, m.loads.Load(), "an account was loaded twice")
+	require.EqualValues(t, accounts, m.loads.Load(), "an account was not loaded exactly once")
+	require.Empty(t, m.lazy.accounts.loads)
 	require.Zero(t, m.lazy.AccountCacheStats().Loading)
 }
 
