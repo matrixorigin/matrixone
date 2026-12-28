@@ -1649,11 +1649,15 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	textDefault := createTextDefault(ctx, createTable.Database, stmt)
+	// Persist the inherited database default for SHOW CREATE, LIKE and ALTER COPY.
+	if stmt.InheritedTableDefault == nil && (textDefault == "utf8mb4_general_ci" || textDefault == "utf8mb4_bin") && createTable.TableDef.EnumUnsupportedDefault == nil {
+		createTable.TableDef.DefaultCharset = uint32(types.TextCollationForName(textDefault))
+	}
 	fallback, fallbackErr := enumDefaultForTable(ctx, createTable.TableDef)
 	if fallbackErr != nil {
 		return fallbackErr
 	}
-	textDefault := createTextDefault(ctx, createTable.Database, stmt)
 	stmt, lowerKeys := lowerIndexColumns(stmt)
 	// Pre-scan all column definitions so that generated columns can reference
 	// base columns defined later in the CREATE TABLE statement (forward reference).

@@ -32,6 +32,9 @@ import (
 // literals, not stored columns. An explicit charset starts a new default.
 func createTextDefault(ctx CompilerContext, db string, stmt *tree.CreateTable) string {
 	d := enumCreateTableDefault(stmt.Options)
+	if inherited := stmt.InheritedTableDefault; inherited != nil && d.collation == "" && d.charset == "" && inherited.DefaultCharset == types.EnumCollationGeneralCI {
+		return "utf8mb4_general_ci"
+	}
 	if d.collation != "" || d.charset != "" || db == "" || stmt.InheritedTableDefault != nil || stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
 		return strings.ToLower(d.collation)
 	}
@@ -62,8 +65,11 @@ func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) 
 		name = fallback
 	}
 	switch name {
-	case "utf8mb4_general_ci", "utf8mb4_bin":
-		typ.EnumEncoding = uint32(types.TextCollationForName(name))
+	case "utf8mb4_general_ci":
+		typ.EnumEncoding = types.EnumCollationGeneralCI
+	case "utf8mb4_bin":
+		// Keep stored expressions and ALTER compatibility on the released type.
+		typ.Scale = types.UTF8MB4BinColumnScale
 	}
 }
 
@@ -79,14 +85,14 @@ func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bo
 		if !supportsColumnCharset(&col.Typ) {
 			continue
 		}
-		if col.Typ.EnumEncoding == types.EnumCollationUTF8Bin {
-			if hasRawTextKey(table, col.Name, false) {
+		if col.Typ.Scale == types.UTF8MB4BinColumnScale && col.Typ.EnumEncoding == types.EnumCollationLegacy {
+			if !hasRawTextKey(table, col.Name, false) {
 				if bound == table {
 					bound = CloneTableDefForPlan(table, true)
 				}
-				key := *col
-				key.Typ.EnumEncoding = types.EnumCollationLegacy
-				bound.Cols[i] = &key
+				text := *col
+				text.Typ.EnumEncoding = types.EnumCollationUTF8Bin
+				bound.Cols[i] = &text
 			}
 			continue
 		}

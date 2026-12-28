@@ -52,7 +52,7 @@ func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, key *ColDef) e
 		version = unicodeCIIndexVersion
 	case key.Typ.EnumEncoding == types.EnumCollationGeneralCI:
 		version = generalCIIndexVersion
-	case key.Typ.EnumEncoding == types.EnumCollationUTF8Bin:
+	case key.Typ.Scale == types.UTF8MB4BinColumnScale:
 		version = binPadIndexVersion
 	default:
 		return nil
@@ -95,7 +95,6 @@ func AlterCopyRawUniqueIndexes(_ context.Context, source, target *TableDef) map[
 	return raw
 }
 
-// IsUnicodeCIIndex reports whether backfill and DML must use Unicode weights.
 // Only a versioned marker selects a weight key. Never infer it from a
 // column declaration when reading an existing index.
 func textWeightTransform(idx *IndexDef) int {
@@ -119,6 +118,7 @@ func textWeightTransform(idx *IndexDef) int {
 
 func IsUnicodeCIIndex(idx *IndexDef) bool { return textWeightTransform(idx) == unicodeCIWeightPart }
 
+// IndexWeightFunction gives backfill the same key expression as DML.
 func IndexWeightFunction(idx *IndexDef) string { return weightFunction(textWeightTransform(idx)) }
 func weightFunction(transform int) string {
 	switch transform {

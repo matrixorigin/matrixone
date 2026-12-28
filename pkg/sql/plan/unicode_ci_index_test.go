@@ -27,9 +27,9 @@ import (
 func TestUnicodeCIIndexEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		collation string
-		marked    bool
+		transform int
 	}{
-		{"utf8mb4_unicode_ci", true}, {"utf8mb4_bin", false}, {"utf8mb4_general_ci", false},
+		{"utf8mb4_unicode_ci", unicodeCIWeightPart}, {"utf8mb4_bin", binPadWeightPart}, {"utf8mb4_general_ci", generalCIWeightPart}, {"utf8mb4_0900_ai_ci", 0},
 	} {
 		t.Run(tc.collation, func(t *testing.T) {
 			mock := NewMockOptimizer(false)
@@ -55,12 +55,12 @@ func TestUnicodeCIIndexEncoding(t *testing.T) {
 				require.Len(t, create.GetTableDef().GetIndexes(), 1)
 				require.Len(t, create.IndexTables, 1)
 				idx, hidden := create.TableDef.Indexes[0], create.IndexTables[0].Cols[0]
-				require.Equal(t, tc.marked, IsUnicodeCIIndex(idx))
-				require.Equal(t, tc.marked, types.T(hidden.Typ.Id) == types.T_varbinary)
+				require.Equal(t, tc.transform == unicodeCIWeightPart, IsUnicodeCIIndex(idx))
+				require.Equal(t, tc.transform != 0, types.T(hidden.Typ.Id) == types.T_varbinary)
 				keys, materialize, err := insertUniqueLockKeyPrefixLengths(idx, false)
 				require.NoError(t, err)
-				require.Equal(t, tc.marked, materialize)
-				require.Equal(t, tc.marked, keys["s"] == unicodeCIWeightPart)
+				require.Equal(t, tc.transform != 0, materialize)
+				require.Equal(t, tc.transform, keys["s"])
 			}
 		})
 	}

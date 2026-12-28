@@ -75,3 +75,37 @@ func TestUnicodeCIIndexCoveringUsesOriginalValues(t *testing.T) {
 		require.Equal(t, plainValues, forcedValues)
 	})
 }
+
+func TestPadSpaceTextWeights(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx := t.Context()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(q string) { t.Helper(); _, err := conn.ExecContext(ctx, q); require.NoError(t, err, q) }
+		exec("create database pad_space_8 default character set utf8mb4 collate utf8mb4_general_ci")
+		defer conn.ExecContext(ctx, "drop database pad_space_8")
+		exec("use pad_space_8")
+		exec("create table t(id int primary key,v varchar(32),b varchar(32) collate utf8mb4_bin)")
+		exec("insert into t values(1,'a ','a '),(2,'A','A'),(3,'a','a')")
+		var n, distinct, bin int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),count(distinct v),count(distinct b) from t where v=?", "a").Scan(&n, &distinct, &bin))
+		require.Equal(t, []int{3, 1, 2}, []int{n, distinct, bin})
+		exec("create table u(id int primary key,v varchar(32)) collate utf8mb4_general_ci")
+		exec("insert into u values(1,'café '),(2,null),(3,null)")
+		exec("create unique index uk on u(v)")
+		_, err = conn.ExecContext(ctx, "insert into u values(4,'CAFE')")
+		require.ErrorContains(t, err, "1062")
+		exec("update u set v='y' where id=1")
+		exec("insert into u values(4,'CAFE')")
+		exec("delete from u where id=4")
+		exec("insert into u values(5,'café ')")
+		require.NoError(t, conn.QueryRowContext(ctx, "select id from u where v='CAFE'").Scan(&n))
+		require.Equal(t, 5, n)
+	})
+}
