@@ -111,6 +111,9 @@ type GCWindow struct {
 
 	files     []objectio.ObjectStats
 	scanRange gcScanRange
+	// The cumulative catalog is named after its last scan batch. Merging
+	// widens scanRange, but must preserve the identity of that batch.
+	catalogRange gcScanRange
 
 	tsRange struct {
 		start types.TS
@@ -336,6 +339,7 @@ func (w *GCWindow) ScanCheckpoints(
 	next := *w
 	next.tsRange.start, next.tsRange.end = start, end
 	next.scanRange = scanned
+	next.catalogRange = gcScanRange{start, end}
 	newFiles, _ := sinker.GetResult()
 	if metaFile, err = next.writeMetaForRemainings(ctx, newFiles); err != nil {
 		return
@@ -403,6 +407,15 @@ func (w *GCWindow) writeMetaForRemainings(
 		if err := vector.AppendBytes(ret.GetVector(0), payload, false, w.mp); err != nil {
 			return "", err
 		}
+		// Keep GCS1 in column zero for existing readers and backup. Only
+		// merged or mixed batches need a distinct catalog start.
+		if w.catalogRange.end == w.scanRange.end && w.catalogRange.start != w.scanRange.start {
+			start := vector.NewVec(objectio.TSType)
+			ret.Vecs = append(ret.Vecs, start)
+			if err := vector.AppendFixed(start, w.catalogRange.start, false, w.mp); err != nil {
+				return "", err
+			}
+		}
 		if _, err := writer.WriteWithoutSeqnum(ret); err != nil {
 			return "", err
 		}
@@ -417,6 +430,9 @@ func (w *GCWindow) Merge(o *GCWindow) {
 	}
 	w.files = append(w.files, o.files...)
 	w.scanRange.merge(o.scanRange)
+	if o.catalogRange.end.GE(&w.catalogRange.end) {
+		w.catalogRange = o.catalogRange
+	}
 	if w.tsRange.start.IsEmpty() && w.tsRange.end.IsEmpty() {
 		w.tsRange.start = o.tsRange.start
 		w.tsRange.end = o.tsRange.end
@@ -462,6 +478,7 @@ func collectObjectsFromCheckpointData(ctx context.Context, ckpReader *logtail.CK
 func (w *GCWindow) Close() {
 	w.files = nil
 	w.scanRange = gcScanRange{}
+	w.catalogRange = gcScanRange{}
 }
 
 // collectData collects data from memory that can be written to s3
@@ -560,34 +577,16 @@ func (w *GCWindow) rebuildTable(bat *batch.Batch) {
 	}
 }
 
-func (w *GCWindow) replayData(
-	ctx context.Context,
-	bs []objectio.BlockObject,
-	reader *ioutil.BlockReader) (*batch.Batch, func(), error) {
-	idxes := []uint16{0}
-	bat, release, err := reader.LoadColumns(ctx, idxes, nil, bs[0].GetID(), w.mp)
-	if err != nil {
-		return nil, nil, err
-	}
-	return bat, release, nil
-}
-
 // ReadTable reads an s3 file and replays a GCWindow in memory
 func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.FileService) error {
 	w.scanRange = gcScanRange{}
+	w.catalogRange = gcScanRange{}
 	select {
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	default:
 	}
 
-	var release1 func()
-	var buffer *batch.Batch
-	defer func() {
-		if release1 != nil {
-			release1()
-		}
-	}()
 	meta := ioutil.DecodeGCMetadataName(name)
 	w.tsRange.start = *meta.GetStart()
 	w.tsRange.end = *meta.GetEnd()
@@ -602,33 +601,58 @@ func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.Fi
 	if len(bs) < 1 || len(bs) > 2 {
 		return moerr.NewInternalError(ctx, fmt.Sprintf("invalid GC metadata block count: %d", len(bs)))
 	}
-	var scanned gcScanRange
-	if len(bs) == 2 {
-		proof, release, err := reader.LoadColumns(ctx, []uint16{0}, nil, bs[1].GetID(), w.mp)
-		if err != nil {
-			return err
-		}
-		defer release()
-		if len(proof.Vecs) != 1 || proof.Vecs[0].Length() != 1 || proof.Vecs[0].GetType().Oid != types.T_varchar || proof.Vecs[0].IsNull(0) {
-			return moerr.NewInternalError(ctx, "invalid GC scan proof")
-		}
-		raw := proof.Vecs[0].GetBytesAt(0)
-		size := len(scanned.start)
-		if len(raw) != 4+2*size || string(raw[:4]) != gcScanProofMagic {
-			return moerr.NewInternalError(ctx, "invalid GC scan proof encoding")
-		}
-		copy(scanned.start[:], raw[4:4+size])
-		copy(scanned.end[:], raw[4+size:])
-		if scanned.end.IsEmpty() || scanned.start.GT(&scanned.end) || scanned.end.GT(&w.tsRange.end) {
-			return moerr.NewInternalError(ctx, "invalid GC scan proof range")
-		}
-	}
-	buffer, release1, err = w.replayData(ctx, bs, reader)
+	stats, release, err := reader.LoadColumns(ctx, []uint16{0}, nil, bs[0].GetID(), w.mp)
 	if err != nil {
 		return err
 	}
-	w.rebuildTable(buffer)
+	defer release()
+	if len(bs) == 2 {
+		if err := w.readScanProof(ctx, reader, bs[1]); err != nil {
+			return err
+		}
+	}
+	w.rebuildTable(stats)
+	return nil
+}
+
+func (w *GCWindow) readScanProof(ctx context.Context, reader *ioutil.BlockReader, block objectio.BlockObject) error {
+	n := block.GetColumnCount()
+	if n != 1 && n != 2 {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof column count")
+	}
+	cols := []uint16{0, 1}[:n]
+	proof, release, err := reader.LoadColumns(ctx, cols, nil, block.GetID(), w.mp)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if len(proof.Vecs) != len(cols) || proof.Vecs[0].Length() != 1 || proof.Vecs[0].GetType().Oid != types.T_varchar || proof.Vecs[0].IsNull(0) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof")
+	}
+	raw := proof.Vecs[0].GetBytesAt(0)
+	var scanned gcScanRange
+	size := len(scanned.start)
+	if len(raw) != 4+2*size || string(raw[:4]) != gcScanProofMagic {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof encoding")
+	}
+	copy(scanned.start[:], raw[4:4+size])
+	copy(scanned.end[:], raw[4+size:])
+	if scanned.end.IsEmpty() || scanned.start.GT(&scanned.end) || scanned.end.GT(&w.tsRange.end) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof range")
+	}
+	catalogRange := scanned
+	if len(cols) == 2 {
+		start := proof.Vecs[1]
+		if start.Length() != 1 || start.GetType().Oid != types.T_TS || start.IsNull(0) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog start")
+		}
+		catalogRange.start = vector.GetFixedAtNoTypeCheck[types.TS](start, 0)
+		if catalogRange.start.GT(&scanned.end) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog range")
+		}
+	}
 	w.scanRange = scanned
+	w.catalogRange = catalogRange
 	return nil
 }
 

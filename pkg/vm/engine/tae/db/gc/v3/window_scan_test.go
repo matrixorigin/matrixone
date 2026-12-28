@@ -701,9 +701,79 @@ func TestGCSpillCleanupPreservesFilterError(t *testing.T) {
 	require.Empty(t, files)
 }
 
+func TestCheckpointReplayCatalogFallback(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-fallback", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	write := func(start, end int64, commit bool) string {
+		t.Helper()
+		r := gcScanRange{types.BuildTS(start, 0), types.BuildTS(end, 0)}
+		snap := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(r.start, r.end))
+		acct := ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(r.start, r.end))
+		meta := logtail.NewSnapshotMeta()
+		_, err := meta.SaveMeta(snap, fs)
+		require.NoError(t, err)
+		_, err = meta.SaveTableInfo(acct, fs)
+		require.NoError(t, err)
+		if commit {
+			window := NewGCWindow(mp, fs)
+			defer window.Close()
+			window.tsRange.start, window.tsRange.end = r.start, r.end
+			window.scanRange = r
+			_, err = window.writeMetaForRemainings(ctx, nil)
+			require.NoError(t, err)
+		}
+		return acct
+	}
+	write(0, 10, true)
+	account := write(10, 40, true)
+	write(30, 40, false) // Both files exist, but the window was never committed.
+	runner := &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{
+		createMockCheckpointEntry(10, 20), createMockCheckpointEntry(20, 40),
+	}}
+	injected := errors.New("catalog read failed")
+	fault := &scanFailureFS{FileService: fs, readPath: account, failure: injected}
+	c := NewCheckpointCleaner(ctx, "gc-fallback", fault, nil, runner).(*checkpointCleaner)
+	defer c.Stop()
+	c.mp = mp
+	require.ErrorIs(t, c.Replay(ctx), injected, "do not hide I/O errors by falling back")
+	require.Nil(t, c.GetScanWaterMark())
+	require.Nil(t, c.GetScannedWindow())
+
+	require.NoError(t, fs.Delete(ctx, account))
+	require.NoError(t, c.Replay(ctx))
+	require.NotNil(t, c.GetScanWaterMark())
+	require.Equal(t, types.BuildTS(10, 0), c.GetScanWaterMark().GetEnd())
+	require.False(t, c.catalogCaughtUpLocked())
+
+	// The same fallback is unsafe after [10,20] has been compacted.
+	runner.entries = runner.entries[1:]
+	restarted := NewCheckpointCleaner(ctx, "gc-gap", fs, nil, runner).(*checkpointCleaner)
+	defer restarted.Stop()
+	restarted.mp = mp
+	require.NoError(t, restarted.Replay(ctx))
+	require.Nil(t, restarted.GetScanWaterMark())
+	require.False(t, restarted.catalogCaughtUpLocked())
+}
+
 func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
-	for _, limit := range []int{1, 4} {
-		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		limit       int
+		missing     string
+		restartEach bool
+	}{
+		{"legacy single batch", 4, "", false},
+		{"legacy restart between batches", 1, "", true},
+		{"missing account restart between batches", 1, ioutil.AcctExt, true},
+		{"missing snapshot restart between batches", 1, ioutil.SnapshotExt, true},
+		{"same end after uninterrupted rebuild", 1, ioutil.AcctExt, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limit := tc.limit
 			ctx := t.Context()
 			fs, err := fileservice.NewMemoryFS("gc-rescan", fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
@@ -731,7 +801,19 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			_, _, err = writer.Sync(ctx)
 			require.NoError(t, err)
 			window := NewGCWindow(mp, fs)
-			window.tsRange.end = types.BuildTS(40, 0)
+			end := types.BuildTS(40, 0)
+			window.tsRange.end = end
+			if tc.missing != "" {
+				// A retry lost one dependency of the already published window.
+				window.scanRange = gcScanRange{types.TS{}, end}
+				meta := logtail.NewSnapshotMeta()
+				if tc.missing == ioutil.AcctExt {
+					_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(types.TS{}, end)), fs)
+				} else {
+					_, err = meta.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(types.TS{}, end)), fs)
+				}
+				require.NoError(t, err)
+			}
 			_, err = window.writeMetaForRemainings(ctx, []objectio.ObjectStats{writer.GetObjectStats(objectio.WithCNCreated())})
 			require.NoError(t, err)
 			window.Close()
@@ -757,12 +839,12 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			require.Nil(t, c.GetScanWaterMark())
 
 			for scanned := 0; scanned < len(runner.entries); scanned += limit {
-				if scanned == 1 {
-					// The first partial scan has a proof, but the legacy window survives.
+				if scanned > 0 && tc.restartEach {
 					c = restart()
 					defer c.Stop()
 					require.NotNil(t, c.GetScanWaterMark())
-					require.Equal(t, runner.entries[0].GetEnd(), c.GetScanWaterMark().GetEnd())
+					require.Equal(t, runner.entries[scanned-1].GetEnd(), c.GetScanWaterMark().GetEnd())
+					require.False(t, c.catalogCaughtUpLocked())
 				}
 				require.False(t, scan(c))
 				require.NotNil(t, c.GetScanWaterMark())
@@ -771,8 +853,32 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 					require.True(t, c.catalogCaughtUpLocked())
 				}
 			}
+			c = restart()
+			defer c.Stop()
+			require.NotNil(t, c.GetScanWaterMark())
+			require.Equal(t, end, c.GetScanWaterMark().GetEnd())
 			require.True(t, scan(c))
-			require.Contains(t, c.mutation.snapshotMeta.GetAllTableIDs(), uint64(1030))
+
+			// A merged window covers [0,40], but a bounded scan saved its
+			// cumulative catalog under [30,40]. Remove the individual proofs
+			// as GC would, then recover from just the merged window.
+			merged := c.GetScannedWindow()
+			name, err := merged.writeMetaForRemainings(ctx, merged.files)
+			require.NoError(t, err)
+			for key, file := range c.mutation.metaFiles {
+				if file.IsCKPFile() && key != name {
+					require.NoError(t, fs.Delete(ctx, file.GetGCFullName()))
+					delete(c.mutation.metaFiles, key)
+				}
+			}
+			require.NoError(t, c.deleteStaleSnapshotFilesLocked())
+			require.Len(t, c.mutation.metaFiles, 3)
+			c = restart()
+			defer c.Stop()
+			require.NotNil(t, c.GetScanWaterMark())
+			require.Equal(t, end, c.GetScanWaterMark().GetEnd())
+			require.True(t, c.catalogCaughtUpLocked())
+			require.Equal(t, map[uint64]bool{1010: true, 1020: true, 1030: true, 1040: true}, c.mutation.snapshotMeta.GetAllTableIDs())
 			horizon := runner.MaxGlobalCheckpoint().GetEnd()
 			for _, bound := range []int64{35, 39} {
 				pitrs := logtail.NewPitrInfo()
