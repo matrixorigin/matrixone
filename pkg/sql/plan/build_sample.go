@@ -178,9 +178,13 @@ func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, ha
 			return 0, err
 		}
 		ref := project([2]int32{ctx.sampleTag, int32(i)}, key)
-		if raw, ok := storedMySQLSpecialTypeExpr(key); ok {
+		if typ := ctx.mysqlSpecialOrderTypeForExpr(key); typ != nil {
+			raw, err := builder.mysqlSpecialOrderKey(ctx, DeepCopyExpr(key), typ)
+			if err != nil {
+				return 0, err
+			}
 			ref = GetColExpr(raw.Typ, tag, int32(len(inputs)))
-			inputs = append(inputs, DeepCopyExpr(raw))
+			inputs = append(inputs, raw)
 		}
 		order[i] = &plan.OrderBySpec{Expr: ref, Flag: flag}
 	}

@@ -40,6 +40,8 @@ func TestOrderedRowSelectionSyntax(t *testing.T) {
 	stmt.Free()
 
 	for _, sql := range []string{
+		// Without IGNORE_SPACE, a generic call with a star still requires a row count.
+		"SELECT COUNT (*) FROM src;",
 		"select other(a, 2 rows) from t",
 		"select top_n(a, 0 rows) from t",
 		"select bottom_n(a, 11001 rows) from t",

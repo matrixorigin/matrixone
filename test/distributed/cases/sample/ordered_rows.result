@@ -34,4 +34,45 @@ select top_n(a,b,c,2 rows) from t;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
 2  ¦  0  ¦  9  𝄀
 2  ¦  0  ¦  9
+create table special_keys (g int, e enum('z','a'), s set('z','a'), payload int);
+insert into special_keys values (1,'z','z',10),(1,'a','a',20);
+select payload from special_keys order by e desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from special_keys order by e asc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(e,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(e,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from special_keys order by s desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from special_keys order by s asc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(s,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(s,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(cast(e as char),payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+10
 drop database ordered_rows_12643;
