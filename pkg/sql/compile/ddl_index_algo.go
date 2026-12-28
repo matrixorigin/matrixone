@@ -219,15 +219,19 @@ func (s *Scope) IsTableClone() bool {
 
 func (s *Scope) isExperimentalEnabled(c *Compile, flag string) (bool, error) {
 	// Only the private ALTER COPY replica is created with index-task
-	// registration suppressed. On this branch COPY cannot add secondary
-	// indexes, so both the replica and the subsequent rebuild inherit only
-	// previously admitted indexes, just as a table clone does.
+	// registration suppressed. New plugin indexes are checked against the
+	// session settings before the replica is created; replay and rebuild can
+	// then preserve previously admitted indexes, just as a table clone does.
 	copyReplica := s.Magic == CreateTable && c != nil && c.skipIndexTaskRegistration
 	copyRebuild := s.Magic == AlterTable && s.Plan.GetDdl().GetAlterTable().GetAlgorithmType() == plan.AlterTable_COPY
 	if (s.IsTableClone() || copyReplica || copyRebuild) && isPluginExperimentalFlag(flag) {
 		return true, nil
 	}
 
+	return c.isExperimentalFlagEnabled(flag)
+}
+
+func (c *Compile) isExperimentalFlagEnabled(flag string) (bool, error) {
 	val, err := resolveVariableOrDefault(c.proc, flag, true, false)
 	if err != nil {
 		return false, err
