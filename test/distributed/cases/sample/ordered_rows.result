@@ -1,0 +1,149 @@
+drop database if exists ordered_rows_12643;
+create database ordered_rows_12643;
+use ordered_rows_12643;
+create table t(g int, a int, b int, c int);
+select top_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]
+insert into t values (1,2,0,4),(1,1,9,8),(2,1,8,1),(1,2,0,9);
+select top_n(a,b,c,1 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+2  ¦  0  ¦  9
+select bottom_n(a,b,c,1 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  8  ¦  1
+select top_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+2  ¦  0  ¦  9  𝄀
+2  ¦  0  ¦  4
+select bottom_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  8  ¦  1  𝄀
+1  ¦  9  ¦  8
+select g, top_n(a,b,c,2 rows) from t group by g order by g,a,b,c;
+➤ g[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  2  ¦  0  ¦  4  𝄀
+1  ¦  2  ¦  0  ¦  9  𝄀
+2  ¦  1  ¦  8  ¦  1
+select g, bottom_n(a,b,c,2 rows) from t group by g order by g,a,b,c;
+➤ g[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  1  ¦  9  ¦  8  𝄀
+1  ¦  2  ¦  0  ¦  4  𝄀
+2  ¦  1  ¦  8  ¦  1
+insert into t values (1,2,0,9);
+select top_n(a,b,c,2 rows) from t;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+2  ¦  0  ¦  9  𝄀
+2  ¦  0  ¦  9
+create table special_keys (g int, e enum('z','a'), s set('z','a'), payload int);
+insert into special_keys values (1,'z','z',10),(1,'a','a',20);
+select payload from special_keys order by e desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from special_keys order by e asc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(e,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(e,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from special_keys order by s desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from special_keys order by s asc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(s,payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select bottom_n(s,payload,1 rows) from (select * from special_keys) d group by g) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(cast(e as char),payload,1 rows) from special_keys) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(e,payload,2 rows) from special_keys) d order by e desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,1 rows) from (select top_n(e,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(e,payload,2 rows) from special_keys) d order by cast(e as char) desc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(cast(e as char),payload,1 rows) from (select top_n(e,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(s,payload,2 rows) from special_keys) d order by s desc limit 1;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,1 rows) from (select top_n(s,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+20
+select payload from (select top_n(s,payload,2 rows) from special_keys) d order by cast(s as char) desc limit 1;
+➤ payload[4,32,0]  𝄀
+10
+select payload from (select top_n(cast(s as char),payload,1 rows) from (select top_n(s,payload,2 rows) from special_keys) d) x;
+➤ payload[4,32,0]  𝄀
+10
+select g, top_n(a,1 rows) from t group by g with rollup;
+ordered row selection with grouping sets is not yet implemented
+create table native_keys (k set('','z','a'), p int);
+insert into native_keys values ('z',10),('a',20);
+select p from (select top_n(k,p,2 rows) from native_keys order by 1 limit 1) x;
+➤ p[4,32,0]  𝄀
+10
+select p from (select top_n(k,p,2 rows) from native_keys order by cast(k as char) limit 1) x;
+➤ p[4,32,0]  𝄀
+20
+select p from (select top_n(k,p,1 rows) from (select k,p from native_keys) d) x;
+➤ p[4,32,0]  𝄀
+20
+select p from (select top_n(cast(k as char),p,1 rows) from (select k,p from native_keys) d) x;
+➤ p[4,32,0]  𝄀
+10
+select p from native_keys where k = (select top_n(k,1 rows) from native_keys) limit 1;
+➤ p[4,32,0]  𝄀
+20
+select p from (select top_n(k,p,1 rows) from native_keys union all select k,p from native_keys where p=10) x order by p limit 1;
+➤ p[4,32,0]  𝄀
+10
+select p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) d order by k limit 1;
+➤ p[4,32,0]  𝄀
+10
+select p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) d order by cast(k as char) limit 1;
+➤ p[4,32,0]  𝄀
+20
+insert into native_keys values ('a',30);
+select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d order by k,p limit 1;
+➤ p[4,32,0]  𝄀
+10
+select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d order by cast(k as char),p limit 1;
+➤ p[4,32,0]  𝄀
+20
+select p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded order by k limit 1;
+➤ p[4,32,0]  𝄀
+10
+select p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded order by cast(k as char) limit 1;
+➤ p[4,32,0]  𝄀
+20
+select p from (select k,p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded) forwarded_again order by k limit 1;
+➤ p[4,32,0]  𝄀
+10
+select p from (select k,p from (select k,p from (select top_n(k,p,1 rows) from native_keys group by p div 10 order by p limit 2) winners) forwarded) forwarded_again order by cast(k as char) limit 1;
+➤ p[4,32,0]  𝄀
+20
+drop database ordered_rows_12643;
