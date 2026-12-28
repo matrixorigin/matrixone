@@ -108,6 +108,7 @@ type dmlPlanCtx struct {
 	insertColPos          []int
 	updateColPosMap       map[string]int
 	skipForeignKeyActions map[*ForeignKeyDef]struct{}
+	selfCascadeExpanded   bool // This source already includes the self-referential descendants.
 	isFkRecursionCall     bool //if update plan was recursion called by parent table( ref foreign key), we do not check parent's foreign key contraint
 	lockTable             bool //we need lock table in stmt: delete from tbl
 	updatePkCol           bool //if update stmt will update the primary key or one of pks
@@ -1373,7 +1374,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			setNullDeleteSourcePending := false
 
 			combinedSelfCascade := make(map[*plan.ForeignKeyDef]struct{})
-			if !isUpdate && childTableDef.TblId == delCtx.tableDef.TblId {
+			if !isUpdate && childTableDef.TblId == delCtx.tableDef.TblId && !delCtx.isFkRecursionCall {
 				selfCascadeFks := make([]*plan.ForeignKeyDef, 0, len(matchingFks))
 				for _, fk := range matchingFks {
 					if fk.ForeignTbl == 0 && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
@@ -1381,7 +1382,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						combinedSelfCascade[fk] = struct{}{}
 					}
 				}
-				if len(selfCascadeFks) > 0 && !delCtx.isFkRecursionCall {
+				if len(selfCascadeFks) > 0 {
 					if childRowIdPos < 0 || delCtx.rowIdPos < 0 {
 						return moerr.NewInternalError(
 							builder.GetContext(), "self-referencing ON DELETE CASCADE rowid is unavailable")
@@ -1423,6 +1424,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						upPlanCtx.sourceTag = builder.qry.Nodes[lastNodeId].BindingTags[0]
 					}
 					upPlanCtx.isFkRecursionCall = true
+					upPlanCtx.selfCascadeExpanded = true
 					// The root self-referential DELETE already registered its direct
 					// source for this table. Keep the descendant source separate so
 					// its physical DELETE can carry AddAffectedRows=false; merging it
@@ -1571,6 +1573,16 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						refAction = fk.OnUpdate
 					} else {
 						refAction = fk.OnDelete
+						// A cascade from another table only selects its direct children.
+						// Expanding those rows here would bypass downstream checks on
+						// the already registered delete source. Reject referenced rows
+						// while still allowing leaves and an already expanded root.
+						if fkSelfReferCond && delCtx.isFkRecursionCall && refAction == plan.ForeignKeyDef_CASCADE {
+							if delCtx.selfCascadeExpanded {
+								continue
+							}
+							refAction = plan.ForeignKeyDef_RESTRICT
+						}
 					}
 
 					// Under MySQL 8.0.46 DDL rules, newly authored tables cannot
