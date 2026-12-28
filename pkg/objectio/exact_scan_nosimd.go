@@ -17,8 +17,8 @@
 package objectio
 
 // The scalar loops in the callers handle all words in this build.
-func exactSIMD32[T exactOrdered]() bool                   { return false }
-func exactColumnsLT32[T exactOrdered](x, y *[64]T) uint64 { panic("exact scan SIMD disabled") }
+func exactSIMD32[T exactOrdered]() bool                { return false }
+func exactColumnsLT32[T exactOrdered](x, y []T) uint64 { panic("exact scan SIMD disabled") }
 func exactRange32[T exactOrdered](rows *[64]T, lo, span uint32) uint64 {
 	panic("exact scan SIMD disabled")
 }

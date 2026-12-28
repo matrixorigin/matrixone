@@ -22,8 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
-// The callers check the element width before reinterpreting a complete
-// word of integer values as 64 lanes of the same size and alignment.
+// The callers check the element width before reinterpreting groups
+// of integer values as lanes of the same size and alignment.
 func exactSIMD32[T exactOrdered]() bool { return util.UnsafeSizeOf[T]() == 4 }
 
 var exactBits = [16]uint32{
@@ -52,13 +52,13 @@ func (w exactWeights) mask(a, b, c, d archsimd.Mask32x4) uint64 {
 	return uint64(ab.Or(cd).ReduceSum())
 }
 
-func exactColumnsLT32[T exactOrdered](x, y *[64]T) uint64 {
-	a := (*[64]int32)(util.UnsafePointer(x))
-	b := (*[64]int32)(util.UnsafePointer(y))
+// x and y contain the same number of rows, in groups of 16 up to 64.
+func exactColumnsLT32[T exactOrdered](x, y []T) uint64 {
 	weights := exactWeights16()
 	var word uint64
-	for i := 0; i < 64; i += 16 {
-		l, r := (*[16]int32)(a[i:i+16]), (*[16]int32)(b[i:i+16])
+	for i := 0; i < len(x); i += 16 {
+		l := (*[16]int32)(util.UnsafePointer((*[16]T)(x[i:])))
+		r := (*[16]int32)(util.UnsafePointer((*[16]T)(y[i:])))
 		mask := weights.mask(
 			archsimd.LoadInt32x4(l[:4]).Less(archsimd.LoadInt32x4(r[:4])),
 			archsimd.LoadInt32x4(l[4:8]).Less(archsimd.LoadInt32x4(r[4:8])),

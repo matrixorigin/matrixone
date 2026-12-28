@@ -62,6 +62,61 @@ func TestExactScan32BitPositions(t *testing.T) {
 	}
 }
 
+// Reuse one state across word boundaries. A selection may have missing
+// words, a bit offset, or bits after the end of its logical rows.
+func TestExactScan32Selection(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := types.T_int32.ToType()
+	v := vector.NewVec(typ, mp)
+	defer v.Free(mp)
+	for i := range 129 {
+		if err := vector.AppendFixed(v, int32(i%5)-2, i%19 == 3, mp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := NewExactScanState(NewExactScanFilter([]ExactScanPredicate{{Type: typ, Op: ExactScanLE, Value: 0}}))
+	defer state.Close()
+	column := func(int) *vector.Vector { return v }
+	var owned, shifted, short bitmap.Bitmap
+	defer owned.Free()
+	defer shifted.Free()
+	defer short.Free()
+	for _, n := range []int{129, 64, 63, 1, 0, 65} {
+		shifted.Free()
+		owned.Free()
+		if err := owned.InitWithSize(int64(n), mp); err != nil {
+			t.Fatal(err)
+		}
+		for i := range n {
+			if i%7 != 0 {
+				owned.Add(uint64(i))
+			}
+		}
+		shifted.InitView(&owned, 5, int64(n+5))
+		short.InitReadOnlyWords([]uint64{math.MaxUint64}, int64(min(n, 39)))
+		for _, sel := range []*bitmap.Bitmap{nil, &owned, &shifted, &short} {
+			var want [3]uint64
+			count := 0
+			for i := range n {
+				if (sel == nil || sel.Contains(uint64(i))) && i%5 <= 2 && i%19 != 3 {
+					want[i/64] |= 1 << (i % 64)
+					count++
+				}
+			}
+			got, kept := state.selectRowsOf(column, sel, n)
+			if got.Len() != int64(n) || kept != count || got.Count() != count {
+				t.Fatalf("n=%d got length %d counts %d/%d, want %d", n, got.Len(), kept, got.Count(), count)
+			}
+			for w := range want {
+				if got.Word(w) != want[w] {
+					t.Fatalf("n=%d word %d: got %x, want %x", n, w, got.Word(w), want[w])
+				}
+			}
+		}
+	}
+}
+
 // Include the cost of restoring the input selection and counting the result.
 // Rotate blocks so that the comparisons don't always read the same cache lines.
 func BenchmarkExactScan32(b *testing.B) {
@@ -83,7 +138,8 @@ func BenchmarkExactScan32(b *testing.B) {
 			n, kept int
 		}{
 			{"full", 8192, 64}, {"half", 8192, 32}, {"sparse", 8192, 8}, {"empty", 8192, 0},
-			{"tiny", 8, 64}, {"short", 63, 64}, {"tail", 101, 64},
+			{"1", 1, 64}, {"4", 4, 64}, {"8", 8, 64}, {"16", 16, 64}, {"32", 32, 64},
+			{"63", 63, 64}, {"64", 64, 64}, {"tail", 101, 64},
 		} {
 			b.Run(op.name+"/"+tc.name, func(b *testing.B) {
 				mp := mpool.MustNewZero()

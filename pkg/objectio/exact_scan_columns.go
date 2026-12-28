@@ -79,11 +79,12 @@ func andExactColumns[T, C exactOrdered](a, b *vector.Vector, op ExactScanOp, wor
 				m |= b2u(C(xs[i]) != C(ys[i])) << (uint(i) & 63)
 			}
 		case ExactScanLT:
-			if exactSIMD32[T]() && ^C(0) < 0 && len(xs) == 64 {
-				m = exactColumnsLT32((*[64]T)(xs), (*[64]T)(ys))
-				break
+			i := 0
+			if exactSIMD32[T]() && ^C(0) < 0 && len(xs) >= 16 {
+				i = len(xs) &^ 15
+				m = exactColumnsLT32(xs[:i], ys[:i])
 			}
-			for i := range xs {
+			for ; i < len(xs); i++ {
 				m |= b2u(C(xs[i]) < C(ys[i])) << (uint(i) & 63)
 			}
 		case ExactScanLE:
@@ -101,12 +102,6 @@ func andExactColumns[T, C exactOrdered](a, b *vector.Vector, op ExactScanOp, wor
 		}
 		words[w] = word & m
 	}
-	for _, v := range []*vector.Vector{a, b} {
-		if nulls := v.GetNulls(); !nulls.IsEmpty() {
-			nb := nulls.GetBitmap()
-			for i := range words {
-				words[i] &^= nb.Word(i)
-			}
-		}
-	}
+	andNotNull(a, words)
+	andNotNull(b, words)
 }
