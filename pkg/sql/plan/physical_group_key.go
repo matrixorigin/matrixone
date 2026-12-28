@@ -24,6 +24,45 @@ import (
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+// Unicode and general_ci share a physical type in 4.2. While binding
+// information is available, group by the same weights as comparisons.
+// CompactPhysicalGroupKeys keeps the original text in the visible slot.
+func (bc *BindContext) groupEqualityKey(ctx context.Context, expr *Expr) (*Expr, bool, error) {
+	if bc.unicodeCIResult(expr) && types.T(expr.Typ.Id).IsMySQLString() {
+		key, err := unicodeWeight(ctx, expr)
+		return key, err == nil, err
+	}
+	return PhysicalEqualityKey(ctx, expr)
+}
+
+// Set operators compare the materialized tuple, which can have multiple
+// columns and hidden ENUM ordinals. Bind Unicode keys after remapping, while
+// the logical collation is still available. A column reference in GroupBy
+// leaves the existing type-based key selection to the compiler.
+func (bc *BindContext) bindSetGroupKeys(ctx context.Context, node *Node) error {
+	if bc == nil || len(bc.unicodeCIOverrides) == 0 {
+		return nil
+	}
+	for i, expr := range node.ProjectList {
+		if !bc.unicodeCIOverrides[expr] || !types.T(expr.Typ.Id).IsMySQLString() {
+			continue
+		}
+		typ := expr.Typ
+		if node.NodeType == pbplan.Node_UNION {
+			typ.NotNullable = false
+		}
+		key, err := unicodeWeight(ctx, GetColExpr(typ, 0, int32(i)))
+		if err != nil {
+			return err
+		}
+		if len(node.GroupBy) == 0 {
+			node.GroupBy = slices.Clone(node.ProjectList)
+		}
+		node.GroupBy[i] = key
+	}
+	return nil
+}
+
 // PhysicalEqualityKey keeps the visible result intact while providing the
 // representation used by grouping, DISTINCT, and set membership.
 func PhysicalEqualityKey(ctx context.Context, expr *pbplan.Expr) (*pbplan.Expr, bool, error) {
