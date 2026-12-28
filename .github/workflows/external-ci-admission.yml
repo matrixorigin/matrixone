@@ -4,13 +4,13 @@ on:
   issue_comment:
     types: [created]
   pull_request_target:
-    types: [opened, synchronize]
+    types: [synchronize]
     branches: [main]
 
 permissions: {}
 
-# A command and a push for the same PR head share a lock through the receipt
-# job. A different head must be able to finish while its successor waits.
+# Serialize a command and a push for the same PR head through confirmation.
+# A different head must be able to finish while its successor waits.
 concurrency:
   group: >-
     ${{ github.event.pull_request &&
@@ -22,7 +22,9 @@ concurrency:
   queue: max
 
 jobs:
+  # Only the merge proof needs a runner that can mount its own bounded tmpfs.
   decide:
+    name: Admission receipt
     if: >-
       vars.FORK_CI_REPOSITORY == github.repository_id &&
       github.run_attempt == 1 &&
@@ -31,12 +33,10 @@ jobs:
         startsWith(github.event.comment.body, '/ok-to-test ') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
        (github.event_name == 'pull_request_target' &&
-        (github.event.sender.id == 37929162 ||
-         (github.event.sender.type == 'User' &&
-          (github.event.pull_request.head.repo.id == github.repository_id ||
-           (github.event.pull_request.user.id == github.event.pull_request.head.repo.owner.id &&
-            (github.event.action == 'synchronize' || github.event.sender.id == github.event.pull_request.user.id)))))))
-    runs-on: ubuntu-latest
+        github.event.sender.id == 37929162 && github.event.sender.type == 'Bot' &&
+        github.event.sender.login == 'mergify[bot]' &&
+        github.event.pull_request.head.repo.id != github.repository_id))
+    runs-on: ${{ github.event_name == 'pull_request_target' && 'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -44,8 +44,6 @@ jobs:
       issues: read
       pull-requests: read
       checks: write
-    outputs:
-      receipt: ${{ steps.admit.outputs.receipt }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -53,11 +51,7 @@ jobs:
           sparse-checkout: .github/ci
           persist-credentials: false
       - name: Bound the proof filesystem
-        if: >-
-          github.event_name == 'pull_request_target' && github.event.action == 'synchronize' &&
-          (github.event.sender.id == 37929162 ||
-           (github.event.pull_request.head.repo.id != github.repository_id &&
-            github.event.sender.id != github.event.pull_request.user.id))
+        if: github.event_name == 'pull_request_target'
         run: |
           scratch=$(mktemp -d "$RUNNER_TEMP/proof.XXXXXXXX")
           sudo mount -t tmpfs -o "size=2G,nosuid,nodev,noexec,uid=$(id -u),mode=0700" tmpfs "$scratch"
@@ -75,9 +69,6 @@ jobs:
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
           ### External CI admission failed
-          Inspect the failed step. On a writer branch, submit a fresh writer commit
-          if a previous submission cannot be verified. For an external PR, follow
-          the recovery steps below.
           For missing evidence, expiry or a changed head, review the current
           commit and post a new comment with `/ok-to-test <full commit SHA>`.
           For API or history errors, wait for GitHub to recover or ask a CI
@@ -88,12 +79,6 @@ jobs:
         run: |
           sudo umount "$CI_PROOF_TMP"
           rmdir "$CI_PROOF_TMP"
-  receipt:
-    needs: decide
-    if: needs.decide.outputs.receipt != ''
-    name: Admission receipt
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - name: Confirm ${{ needs.decide.outputs.receipt }}
+      - name: Confirm ${{ steps.admit.outputs.receipt || 'admission' }}
+        if: steps.admit.outputs.receipt != ''
         run: echo 'Admission recorded. No PR code executed in this workflow.'
