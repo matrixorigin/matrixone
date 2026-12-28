@@ -777,8 +777,11 @@ func addAlterCopyForeignKeys(
 			return moerr.NewErrDuplicateKeyName(ctx, foreignKey.ConstraintSymbol)
 		}
 
-		fkData, err := getForeignKeyData(
-			cctx, alterTablePlan.Database, finalTableDef, foreignKey,
+		// The temporary CREATE executes in the altered table's database.
+		// Bind unqualified REFERENCES names in that same database, without
+		// changing the parsed reference or the session's default database.
+		fkData, err := getForeignKeyDataWithReferenceDatabase(
+			cctx, alterTablePlan.Database, finalTableDef, foreignKey, alterTablePlan.Database,
 		)
 		if err != nil {
 			return err

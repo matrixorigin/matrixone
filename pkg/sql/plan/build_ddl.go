@@ -5535,6 +5535,12 @@ type FkData struct {
 // but for fk self refer, it is different in not checking fk self refer instantly.
 // because it is not ready. It should be checked after the pk,uk has been ready.
 func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, def *tree.ForeignKey) (*FkData, error) {
+	return getForeignKeyDataWithReferenceDatabase(ctx, dbName, tableDef, def, ctx.DefaultDatabase())
+}
+
+// getForeignKeyDataWithReferenceDatabase binds an unqualified REFERENCES name
+// in the supplied database. Explicit reference schemas always take precedence.
+func getForeignKeyDataWithReferenceDatabase(ctx CompilerContext, dbName string, tableDef *TableDef, def *tree.ForeignKey, referenceDatabase string) (*FkData, error) {
 	refer := def.Refer
 	fkData := FkData{
 		omitDeleteRule: refer.OnDelete == tree.REFERENCE_OPTION_INVALID,
@@ -5583,7 +5589,7 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	parentTableName := string(refer.TableName.ObjectName)
 	parentDbName := string(refer.TableName.SchemaName)
 	if parentDbName == "" {
-		parentDbName = ctx.DefaultDatabase()
+		parentDbName = referenceDatabase
 	}
 
 	if IsFkBannedDatabase(parentDbName) {
@@ -5643,7 +5649,7 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 			fkData.ForwardRefer = true
 			return &fkData, nil
 		}
-		return nil, moerr.NewNoSuchTable(ctx.GetContext(), ctx.DefaultDatabase(), parentTableName)
+		return nil, moerr.NewNoSuchTable(ctx.GetContext(), parentDbName, parentTableName)
 	}
 
 	if parentTableDef.IsTemporary {

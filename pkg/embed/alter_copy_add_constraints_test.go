@@ -298,6 +298,58 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err := conn.ExecContext(ctx, "insert into copy_add_constraints_self.child values(2,99)")
 			requireMySQLCode(t, err, 1452, "cross db self FK")
 		})
+		t.Run("R4 index spelling", func(t *testing.T) {
+			s.exec(t, "create table index_spelling(id int primary key,v int)")
+			s.exec(t, "alter table index_spelling algorithm=copy, add index MiXeD(v), add index rename_me(v), rename index rename_me to Renamed")
+			require.ElementsMatch(t, [][]string{{"mixed"}, {"Renamed"}}, queryAllRowsStrings(t, ctx, conn, "select distinct name from mo_catalog.mo_indexes where table_id="+renameTableID("index_spelling")+" and lower(name) in ('mixed','renamed')"))
+		})
+		t.Run("R4 target schema foreign keys", func(t *testing.T) {
+			const target = "copy_add_constraints_r4"
+			s.exec(t, "create database "+target)
+			defer s.exec(t, "drop database "+target)
+			s.exec(t, "create table "+target+".parent(id int primary key)")
+			s.exec(t, "insert into "+target+".parent values(10)")
+			for _, tc := range []struct {
+				name, reference, parentDB, parentTable, rename string
+				parentValue, invalidValue                      int
+			}{
+				{"implicit", "parent(id)", target, "parent", "", 10, 20},
+				{"implicit_decoy", "parent(id)", target, "parent", "", 10, 20},
+				{"implicit_compatible_decoy", "parent(id)", target, "parent", "", 10, 20},
+				{"explicit", "copy_add_constraints.parent(id)", "copy_add_constraints", "parent", "", 20, 10},
+				{"implicit_self", "child_implicit_self(id)", target, "child_implicit_self", "", 1, 20},
+				{"explicit_self", target + ".child_explicit_self(id)", target, "child_explicit_self", "", 1, 20},
+				{"self_rename", "child_self_rename(id)", target, "renamed_child", ", rename to renamed_child", 1, 20},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.name == "implicit_decoy" {
+						s.exec(t, "create table parent(id varchar(20) primary key)")
+						defer s.exec(t, "drop table parent")
+						s.exec(t, "insert into parent values('20')")
+					}
+					if tc.name == "explicit" || tc.name == "implicit_compatible_decoy" {
+						s.exec(t, "create table parent(id int primary key)")
+						defer s.exec(t, "drop table parent")
+						s.exec(t, "insert into parent values(20)")
+					}
+					child := "child_" + tc.name
+					s.exec(t, "create table "+target+"."+child+"(id int primary key,pid int,v int)")
+					defer func() { s.exec(t, "drop table if exists "+target+"."+child) }()
+					s.exec(t, "insert into "+target+"."+child+" values(1,null,1)")
+					s.exec(t, "alter table "+target+"."+child+" modify v bigint, add constraint fk_"+tc.name+" foreign key(pid) references "+tc.reference+tc.rename)
+					if tc.rename != "" {
+						child = "renamed_child"
+					}
+					require.Equal(t, [][]string{{target, tc.parentDB, tc.parentTable}}, queryAllRowsStrings(t, ctx, conn, "select db_name,refer_db_name,refer_table_name from mo_catalog.mo_foreign_keys where db_name='"+target+"' and table_name='"+child+"'"))
+					s.exec(t, fmt.Sprintf("insert into %s.%s values(2,%d,2)", target, child, tc.parentValue))
+					_, err := conn.ExecContext(ctx, fmt.Sprintf("insert into %s.%s values(3,%d,3)", target, child, tc.invalidValue))
+					requireMySQLCode(t, err, 1452, "bound FK rejects missing parent")
+					_, err = conn.ExecContext(ctx, fmt.Sprintf("delete from %s.%s where id=%d", tc.parentDB, tc.parentTable, tc.parentValue))
+					requireMySQLCode(t, err, 1451, "bound parent protects child")
+				})
+			}
+			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_foreign_keys where db_name='"+target+"'"))
+		})
 		t.Run("R2 experimental gate", func(t *testing.T) {
 			s.exec(t, "set experimental_hnsw_index=0")
 			s.exec(t, "create table gated(id bigint primary key,v vecf32(3),v2 vecf32(3))")

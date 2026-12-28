@@ -1636,8 +1636,9 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 			for _, index := range indexes.Indexes {
 				key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
 				// CREATE folds names when it re-parses the temporary DDL.
-				// Restore the requested spelling for both retained and newly
-				// added indexes before publishing the copy.
+				// Restore the planned spelling before publishing the copy, including
+				// RENAME INDEX destinations. Direct ADD INDEX names are already
+				// folded by the parser.
 				if name, ok := plannedNames[key.name]; ok && index.IndexName != name {
 					sql := fmt.Sprintf("update mo_catalog.mo_indexes set name = %s where table_id = %d and name = %s",
 						sqlquote.String(name), targetID, sqlquote.String(index.IndexName))

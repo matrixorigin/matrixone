@@ -218,3 +218,131 @@ func TestAlterCopyAddConstraintsR3(t *testing.T) {
 		}
 	})
 }
+
+// The regular mock resolves tables by name alone. Isolate the database
+// namespace here so a wrong schema cannot accidentally find the right table.
+type alterCopyFKNamespaceContext struct {
+	CompilerContext
+	dbs    map[string]*MockCompilerContext
+	denied error
+}
+
+func (c *alterCopyFKNamespaceContext) DatabaseExists(db string, snapshot *Snapshot) bool {
+	return c.dbs[db] != nil || c.CompilerContext.DatabaseExists(db, snapshot)
+}
+
+func (c *alterCopyFKNamespaceContext) Resolve(db, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	if db == "db2" && name == "parent" && c.denied != nil {
+		return nil, nil, c.denied
+	}
+	if mock := c.dbs[db]; mock != nil {
+		return mock.Resolve(db, name, snapshot)
+	}
+	return nil, nil, nil
+}
+
+func (c *alterCopyFKNamespaceContext) ResolveById(id uint64, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	for db, mock := range c.dbs {
+		if name, ok := mock.id2name[id]; ok {
+			return mock.Resolve(db, name, snapshot)
+		}
+	}
+	return nil, nil, nil
+}
+
+func TestAlterCopyAddConstraintsR4(t *testing.T) {
+	t.Run("index spelling", func(t *testing.T) {
+		mock := NewMockOptimizer(false)
+		registerCreateTableWithIndexesForTest(t, mock, "create table child(id int primary key,v int)", 8200)
+		p, err := buildSingleStmt(mock, t, "alter table child algorithm=copy, add index MiXeD(v), add index rename_me(v), rename index rename_me to Renamed")
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		var names []string
+		for _, index := range alter.CopyTableDef.Indexes {
+			names = append(names, index.IndexName)
+		}
+		require.ElementsMatch(t, []string{"mixed", "Renamed"}, names)
+	})
+	for _, tc := range []struct {
+		name, sessionDB, decoy, reference, parentDB, parentTable, rename, extra, errorText string
+		parentID                                                                           uint64
+		missing, denied                                                                    bool
+	}{
+		{name: "implicit", sessionDB: "db1", reference: "parent(id)", parentDB: "db2", parentTable: "parent", parentID: 8100},
+		{name: "implicit decoy", sessionDB: "db1", decoy: "id varchar(20) primary key", reference: "parent(id)", parentDB: "db2", parentTable: "parent", parentID: 8100},
+		{name: "implicit compatible decoy", sessionDB: "db1", decoy: "id int primary key", reference: "parent(id)", parentDB: "db2", parentTable: "parent", parentID: 8100},
+		{name: "no default", reference: "parent(id)", parentDB: "db2", parentTable: "parent", parentID: 8100},
+		{name: "no default decoy", decoy: "id varchar(20) primary key", reference: "parent(id)", parentDB: "db2", parentTable: "parent", parentID: 8100},
+		{name: "banned session database", sessionDB: "mo_catalog", reference: "parent(id)", parentDB: "db2", parentTable: "parent", parentID: 8100},
+		{name: "explicit", sessionDB: "db1", decoy: "id int primary key", reference: "db1.parent(id)", parentDB: "db1", parentTable: "parent", parentID: 8300},
+		{name: "implicit self", sessionDB: "db1", reference: "child(id)", parentDB: "db2", parentTable: "child"},
+		{name: "explicit self", sessionDB: "db1", reference: "db2.child(id)", parentDB: "db2", parentTable: "child"},
+		{name: "self final unique", sessionDB: "db1", reference: "child(code)", parentDB: "db2", parentTable: "child", extra: ", add column code int unique"},
+		{name: "self without default", reference: "child(id)", parentDB: "db2", parentTable: "child"},
+		{name: "self rename", sessionDB: "db1", reference: "child(id)", parentDB: "db2", parentTable: "child", rename: ", rename to renamed_child"},
+		{name: "missing", sessionDB: "db1", reference: "missing(id)", missing: true, errorText: "db2.missing"},
+		{name: "banned parent", sessionDB: "db1", reference: "mo_catalog.parent(id)", errorText: "can not refer foreign keys in mo_catalog"},
+		{name: "invalid self column", sessionDB: "db1", reference: "child(missing)", errorText: "column 'missing' no exists in table 'child'"},
+		{name: "resolver error", sessionDB: "db1", reference: "parent(id)", denied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := NewMockOptimizer(false)
+			registerCreateTableWithIndexesForTest(t, target, "create table parent(id int primary key)", 8100)
+			registerCreateTableWithIndexesForTest(t, target, "create table child(id int primary key,pid int,v int)", 8200)
+			session := NewMockOptimizer(false)
+			if tc.decoy != "" {
+				registerCreateTableWithIndexesForTest(t, session, "create table parent("+tc.decoy+")", 8300)
+			}
+			session.ctxt.SetDefaultDatabase(tc.sessionDB)
+			ctx := &alterCopyFKNamespaceContext{CompilerContext: &session.ctxt, dbs: map[string]*MockCompilerContext{"db1": &session.ctxt, "db2": &target.ctxt}}
+			if tc.denied {
+				ctx.denied = moerr.NewInternalError(t.Context(), "parent lookup denied")
+			}
+			stmts, err := mysql.Parse(t.Context(), "alter table db2.child algorithm=copy, modify v bigint, add constraint fk foreign key(pid) references "+tc.reference+tc.rename+tc.extra, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			before := tree.String(stmts[0], dialect.MYSQL)
+			p, err := BuildPlan(ctx, stmts[0], false)
+			require.Equal(t, before, tree.String(stmts[0], dialect.MYSQL))
+			if tc.denied {
+				require.ErrorIs(t, err, ctx.denied)
+				return
+			}
+			if tc.errorText != "" {
+				require.ErrorContains(t, err, tc.errorText)
+				if tc.missing {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+				}
+				return
+			}
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			require.Len(t, alter.CopyTableDef.Fkeys, 1)
+			require.Equal(t, tc.parentID, alter.CopyTableDef.Fkeys[0].ForeignTbl)
+			var fk *plan.AlterTableAddFk
+			for _, action := range alter.Actions {
+				if add := action.GetAddFk(); add != nil {
+					fk = add
+				}
+			}
+			require.NotNil(t, fk)
+			require.Equal(t, tc.parentDB, fk.DbName)
+			require.Equal(t, tc.parentTable, fk.TableName)
+			parent := tc.parentTable
+			if tc.parentID == 0 {
+				parent = alter.CopyTableDef.Name
+			}
+			require.Contains(t, alter.CreateTmpTableSql, "REFERENCES `"+tc.parentDB+"`.`"+parent+"`")
+			require.Len(t, alter.DetectSqls, 1)
+			if tc.rename != "" {
+				parent = "renamed_child"
+			} else {
+				parent = tc.parentTable
+			}
+			require.Contains(t, alter.DetectSqls[0], "`"+tc.parentDB+"`.`"+parent+"`")
+			require.Len(t, alter.UpdateFkSqls, 1)
+			require.Contains(t, alter.UpdateFkSqls[0], "'"+tc.parentDB+"'")
+		})
+	}
+}
