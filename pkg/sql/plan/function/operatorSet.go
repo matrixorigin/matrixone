@@ -1700,6 +1700,14 @@ func IffWithTruth(parameters []*vector.Vector, result vector.FunctionResultWrapp
 		return generalIffFn[types.Enum](parameters, result, proc, length, rows)
 	case types.T_year:
 		return generalIffFn[types.MoYear](parameters, result, proc, length, rows)
+	case types.T_rune1:
+		return generalIffFn[types.Rune1](parameters, result, proc, length, rows)
+	case types.T_rune2:
+		return generalIffFn[types.Rune2](parameters, result, proc, length, rows)
+	case types.T_rune3:
+		return generalIffFn[types.Rune3](parameters, result, proc, length, rows)
+	case types.T_rune4:
+		return generalIffFn[types.Rune4](parameters, result, proc, length, rows)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
 		types.T_blob, types.T_text, types.T_datalink, types.T_json,
 		types.T_geometry, types.T_geometry32,
@@ -1711,8 +1719,7 @@ func IffWithTruth(parameters []*vector.Vector, result vector.FunctionResultWrapp
 	panic("unreached code")
 }
 
-func generalIffFn[T constraints.Integer | constraints.Float | bool | types.Date | types.Datetime |
-	types.Decimal64 | types.Decimal128 | types.Decimal256 | types.Timestamp | types.Uuid](vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *bitmap.Bitmap) error {
+func generalIffFn[T types.FixedSizeTExceptStrType](vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *bitmap.Bitmap) error {
 	p2 := vector.GenerateFunctionFixedTypeParameter[T](vecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[T](vecs[2])
 

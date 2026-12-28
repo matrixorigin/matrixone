@@ -109,3 +109,54 @@ func TestRemoveRedundantJoinCondDoesNotCrossOuterJoinWithoutOnList(t *testing.T)
 	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
 	require.Len(t, root.OnList, 2, "an early return must not leak the child equality closure")
 }
+
+func TestRemoveRedundantJoinCondTupleIn(t *testing.T) {
+	for _, tc := range []struct {
+		join planpb.Node_JoinType
+		want int
+	}{
+		{planpb.Node_MARK, 2},
+		{planpb.Node_ANTI, 2},
+		{planpb.Node_INNER, 1},
+		{planpb.Node_SEMI, 1},
+	} {
+		t.Run(tc.join.String(), func(t *testing.T) {
+			// Both joins compare (x,y) with (k,k). Only a successful
+			// match in the lower join proves x = y for the next check.
+			builder, root := makeRedundantJoinCondPlan(t, tc.join, planpb.Node_MARK, false)
+			child := builder.qry.Nodes[1]
+			child.OnList = []*planpb.Expr{
+				makeRedundantJoinCondEquality(t, 0, 3),
+				makeRedundantJoinCondEquality(t, 1, 3),
+			}
+			builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+			require.Len(t, child.OnList, 2)
+			require.Len(t, root.OnList, tc.want)
+		})
+	}
+}
+
+func TestRemoveRedundantJoinCondPreservesInputEquality(t *testing.T) {
+	for _, join := range []planpb.Node_JoinType{planpb.Node_MARK, planpb.Node_ANTI} {
+		t.Run(join.String(), func(t *testing.T) {
+			// An INNER join proves x = y. Both the intervening join and
+			// the final tuple IN can use it to keep a single hash key.
+			builder, root := makeRedundantJoinCondPlan(t, join, planpb.Node_MARK, false)
+			child := builder.qry.Nodes[1]
+			input := builder.qry.Nodes[child.Children[0]]
+			input.NodeType, input.JoinType = planpb.Node_JOIN, planpb.Node_INNER
+			input.OnList = child.OnList
+			child.OnList = []*planpb.Expr{
+				makeRedundantJoinCondEquality(t, 0, 3),
+				makeRedundantJoinCondEquality(t, 1, 3),
+			}
+			cols := make(map[[2]int32]int)
+			groups := builder.removeRedundantJoinCond(0, cols, nil)
+			require.Len(t, child.OnList, 1)
+			require.Len(t, root.OnList, 1)
+			// Neither join's subquery key belongs to the input group.
+			require.Len(t, cols, 2)
+			require.Len(t, groups, 2)
+		})
+	}
+}
