@@ -1203,6 +1203,21 @@ func hashDiff(
 	}
 
 	diffStart := time.Now()
+	if commit := dagInfo.directPickCommit; !commit.IsEmpty() && !copt.acceptPick &&
+		(tarDataHashmap.ItemCount() != 0 || tarTombstoneHashmap.ItemCount() != 0) {
+		if err = checkPickParentCommit(ctx, ses, tblStuff, commit, dataBranchKeySet{tarDataHashmap, tarTombstoneHashmap}); err != nil {
+			return
+		}
+		apply := emit
+		emit = func(w batchWithKind) (bool, error) {
+			if w.side == diffSideTarget && w.batch.RowCount() != 0 && !(w.kind == diffDelete && w.fromUpdate) {
+				if e := checkPickChildCommit(ctx, ses, bh, tblStuff, dagInfo.pathFromLCAToBaseTS[1], commit, w.batch.Vecs[tblStuff.def.pkColIdx]); e != nil {
+					return false, e
+				}
+			}
+			return apply(w)
+		}
+	}
 	if (!dagInfo.hasLCA() || tblStuff.lcaHasZeroHistory) && tblStuff.tarClearBaseline == nil {
 		if err = hashDiffIfNoLCA(
 			ctx, ses, tblStuff, copt, emit,
@@ -1280,6 +1295,10 @@ func hashDiffIfHasLCA(
 		}
 	}
 	boundedClearPick := tblStuff.tarClearBaseline != nil && copt.preservePickConflicts && tblStuff.def.pkKind != fakeKind
+	// A clone-transaction edit can leave the destination missing an
+	// inherited row or holding a row absent from the LCA. For explicit
+	// ACCEPT use actual presence for both replacements and inserts.
+	reconcilePickRows := boundedClearPick || (copt.acceptPick && !dagInfo.directPickCommit.IsEmpty())
 	var inheritedAt types.TS
 	if boundedClearPick && !tblStuff.baseVisibleState && tarLCAProbe.LT(&baseLCAProbe) {
 		inheritedAt = baseLCAProbe
@@ -1481,7 +1500,7 @@ func hashDiffIfHasLCA(
 				return err
 			}
 		}
-		if boundedClearPick && wrapped.kind == diffInsert && wrapped.fromUpdate {
+		if reconcilePickRows && wrapped.kind == diffInsert && wrapped.fromUpdate {
 			// Pairing lo and hi identifies a source update even for a key
 			// that the destination never contained. Route those replacements
 			// through the same insert path as independently deleted rows.
@@ -2076,7 +2095,7 @@ func hashDiffIfHasLCA(
 			}
 			baseUpdates = append(baseUpdates, rows)
 		}
-		if boundedClearPick || (tblStuff.boundedPick && tblStuff.baseVisibleState) {
+		if reconcilePickRows || (tblStuff.boundedPick && tblStuff.baseVisibleState) {
 			var deletions []databranchutils.BranchHashmap
 			if rows := baseKeyedChanges[clearDelete].rows; rows != nil && rows.ItemCount() != 0 {
 				deletions = append(deletions, rows)

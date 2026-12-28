@@ -230,7 +230,8 @@ type dataBranchSnapshotRelation struct {
 //	pathFromLCAToTar  = [t0, t1, t4, t9]
 //	pathFromLCAToBase = [t0, t2, t6, t13]
 type branchMetaInfo struct {
-	lcaTableId uint64
+	directPickCommit types.TS
+	lcaTableId       uint64
 
 	pathFromLCAToTar   []uint64
 	pathFromLCAToTarTS []types.TS
@@ -578,4 +579,5 @@ type compositeOption struct {
 	outputSQL             bool
 	expandUpdate          bool
 	preservePickConflicts bool
+	acceptPick            bool
 }

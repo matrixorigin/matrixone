@@ -22,10 +22,12 @@ import (
 	"math"
 	"math/big"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -390,6 +392,153 @@ func appendPickedBatchRows(
 		}
 	}
 
+	return nil
+}
+
+// The parent snapshot predates publication even for an ordinary clone. Only
+// direct physical forks have a single creation commit to check here.
+func (m *branchMetaInfo) directPickCloneCommit(src, dst uint64, commit types.TS) bool {
+	if m.lcaTableId != src || len(m.pathFromLCAToTar) != 1 ||
+		len(m.pathFromLCAToBase) != 2 || len(m.pathFromLCAToBaseTS) != 2 || m.pathFromLCAToBase[1] != dst ||
+		slices.Contains(m.pathFromLCAToBaseClearsRows, true) {
+		return false
+	}
+	fork, ok := firstDataBranchForkTS(m.pathFromLCAToBaseTS, m.pathFromLCAToBaseLineageOnly)
+	return ok && !fork.IsEmpty() && fork.LT(&commit)
+}
+
+func ambiguousPickClone(ctx context.Context) error {
+	return moerr.NewNotSupported(ctx, "DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP")
+}
+
+// The clone transaction may have written both copies of a key independently.
+// Even equal committed values cannot prove inheritance. Look only at C itself,
+// never the gap between an explicit historical source snapshot and C.
+func checkPickParentCommit(ctx context.Context, ses *Session, tables tableStuff, commit types.TS, keys dataBranchKeySet) error {
+	parent := dataBranchHistoricalProbeStuff(ctx, tables, tables.tarRel)
+	owner, _ := tables.endpointIdentities(ctx, ses)
+	parent.lcaIdent = &owner
+	rel, def, _, err := lcaProbeTableDefAtSnapshot(ctx, ses, parent, commit)
+	if err != nil {
+		return err
+	}
+	if def.Pkey == nil {
+		return ambiguousPickClone(ctx)
+	}
+	// Change data starts with RowID. Use the schema at C.
+	pk, pos := -1, 1
+	for _, col := range def.Cols {
+		if col.Name == def.Pkey.PkeyColName {
+			pk = pos
+			break
+		}
+		if col.Name != catalog.Row_ID {
+			pos++
+		}
+	}
+	if pk < 0 {
+		return ambiguousPickClone(ctx)
+	}
+	ctx = engine.WithRetainRowID(identityCtx(ctx, owner), true)
+	ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
+	ctx = engine.WithCollectChangesKeepTrailingDeletes(ctx)
+	mp := ses.proc.Mp()
+	handle, err := rel.CollectChanges(ctx, commit, commit, false, mp)
+	if err != nil {
+		return err
+	}
+	if handle == nil {
+		return ambiguousPickClone(ctx)
+	}
+	return scanPickParentCommit(ctx, mp, handle, keys, pk, tables.def.colTypes[tables.def.pkColIdx].Oid)
+}
+
+func scanPickParentCommit(ctx context.Context, mp *mpool.MPool, handle engine.ChangesHandle,
+	keys dataBranchKeySet, pk int, oid types.T) error {
+	defer handle.Close()
+	check := func(b *batch.Batch, idx int) error {
+		if b == nil || b.RowCount() == 0 {
+			return nil
+		}
+		if idx < 0 || idx >= b.VectorCount()-1 || b.Vecs[idx] == nil || b.Vecs[idx].GetType().Oid != oid {
+			return ambiguousPickClone(ctx)
+		}
+		matches, err := keys.selectRows(b.Vecs[idx])
+		if err != nil {
+			return err
+		}
+		if len(matches) != 0 {
+			return ambiguousPickClone(ctx)
+		}
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, deleted, _, err := handle.Next(ctx, mp)
+		if data == nil && deleted == nil {
+			return err
+		}
+		if data != nil {
+			if err == nil {
+				err = check(data, pk)
+			}
+			data.Clean(mp)
+		}
+		if deleted != nil {
+			if err == nil {
+				err = check(deleted, deleted.VectorCount()-2)
+			}
+			deleted.Clean(mp)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// The ordinary destination window starts at C.Next(). Check for child-only
+// edits and deletions at C before allowing a source row to overwrite them.
+func checkPickChildCommit(ctx context.Context, ses *Session, bh BackgroundExec, tables tableStuff,
+	fork, commit types.TS, keys *vector.Vector) error {
+	parent := dataBranchHistoricalProbeStuff(ctx, tables, tables.tarRel)
+	child := dataBranchHistoricalProbeStuff(ctx, tables, tables.baseRel)
+	src, dst := tables.endpointIdentities(ctx, ses)
+	parent.lcaIdent, child.lcaIdent = &src, &dst
+	keyBatch := batch.NewWithSize(1)
+	keyBatch.Vecs[0] = keys
+	keyBatch.SetRowCount(keys.Length())
+	actual, missing, err := probeDataBranchRows(ctx, ses, bh, keyBatch, child, commit.ToTimestamp())
+	if err != nil {
+		return err
+	}
+	defer tables.retPool.releaseRetBatch(actual, false)
+	if tables.lcaStart.GT(&fork) {
+		// A parent created in this transaction has no pre-commit image.
+		if actual.RowCount() != 0 {
+			return ambiguousPickClone(ctx)
+		}
+		return nil
+	}
+	inherited, absent, err := probeDataBranchRows(ctx, ses, bh, keyBatch, parent, fork.ToTimestamp())
+	if err != nil {
+		return err
+	}
+	defer tables.retPool.releaseRetBatch(inherited, false)
+	if !slices.Equal(missing, absent) {
+		return ambiguousPickClone(ctx)
+	}
+	for i := range actual.RowCount() {
+		cmp, err := compareRowInWrappedBatches(ctx, ses, tables, i, i, false,
+			batchWithKind{batch: actual}, batchWithKind{batch: inherited})
+		if err != nil {
+			return err
+		}
+		if cmp != 0 {
+			return ambiguousPickClone(ctx)
+		}
+	}
 	return nil
 }
 
