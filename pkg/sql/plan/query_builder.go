@@ -3813,6 +3813,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
 	var unicodeOutputs []int
+	var literalOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -3886,6 +3887,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					branches[i] = branch.results[columnIdx]
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
+				// Legacy literals need no physical conversion. Preserve their
+				// resolved rank on the set output, even when casts wrap a branch.
+				if !hasSetCollation && setCollation.identity == types.EnumCollationLegacy && setCollation.rank == 4 {
+					literalOutputs = append(literalOutputs, columnIdx)
+				}
 				if hasSetCollation {
 					setCollation.apply(&targetType)
 					// Resolve the logical domain in each branch before casts
@@ -3965,6 +3971,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			if i < len(ctx.headings) {
 				builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
 			}
+		}
+		for _, idx := range literalOutputs {
+			(stringCollation{identity: types.EnumCollationLegacy, rank: 4}).apply(&projectList[idx].Typ)
 		}
 		// Keep the resolved identity on intermediate set outputs too. A
 		// repeated UNION may also become a DISTINCT on this projection.
@@ -4478,7 +4487,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if builder.qry.Nodes[lastNodeID].NodeType != plan.Node_PROJECT {
 		for i := 0; i < resultLen; i++ {
 			ctx.results = append(ctx.results, &plan.Expr{
-				Typ: ctx.projects[i].Typ,
+				Typ: *projectedColumnType(ctx.projects[i]),
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
 						RelPos: resultSourceTag,
@@ -10626,7 +10635,9 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
 			pos = raw
 		}
-		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
+		// The transparent result slot after ORDER BY or DISTINCT must
+		// retain the original expression's collation precedence.
+		ref := GetColExpr(*projectedColumnType(ctx.projects[pos]), sourceTag, pos)
 		// HAVING read the shared, unrounded slot. Apply its visible type in
 		// the existing result projection without re-evaluating the alias.
 		if display, ok := ctx.quotients.columns[pos]; ok && !ctx.division.working {
