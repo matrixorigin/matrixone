@@ -1749,8 +1749,9 @@ func mergeReadFixture(t testing.TB) (*PartitionState, *delayedTombstoneFS, []obj
 	id[0] = 1
 	blk := objectio.NewBlockidWithObjectID(&id, 0)
 	state.rows.Set(&RowEntry{BlockID: blk, RowID: types.NewRowid(&blk, 0), Time: types.BuildTS(1, 0)})
-	var objects []objectio.ObjectEntry
-	for i := range 32 {
+	const objectCount = 32
+	objects := make([]objectio.ObjectEntry, 0, objectCount)
+	for i := range objectCount {
 		w := ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_None, fs)
 		b := batch.NewWithSize(2)
 		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
