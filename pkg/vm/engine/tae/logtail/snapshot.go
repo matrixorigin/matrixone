@@ -1567,28 +1567,43 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 	return writeSnapshotBatches(name, fs, catalogSnapshotVersion, data, delta, pending, pendingDelta)
 }
 
-func appendSnapshotTable(bat *containers.Batch, table *tableInfo, mp *mpool.MPool) error {
-	if err := vector.AppendFixed(bat.GetVectorByName(catalog2.SystemColAttr_AccID).GetDownstreamVector(),
-		table.accountID, false, mp); err != nil {
+// Resolve column names once per batch, outside the table scan.
+type snapshotTableBatch struct {
+	*containers.Batch
+	accountID, dbID, tid   *vector.Vector
+	createAt, deleteAt, pk *vector.Vector
+}
+
+func newSnapshotTableBatch(mp *mpool.MPool) *snapshotTableBatch {
+	bat := containers.BuildBatch(tableInfoSchemaAttr, tableInfoSchemaTypes, containers.Options{Allocator: mp})
+	return &snapshotTableBatch{
+		Batch:     bat,
+		accountID: bat.GetVectorByName(catalog2.SystemColAttr_AccID).GetDownstreamVector(),
+		dbID:      bat.GetVectorByName(catalog2.SystemRelAttr_DBID).GetDownstreamVector(),
+		tid:       bat.GetVectorByName(SnapshotAttr_TID).GetDownstreamVector(),
+		createAt:  bat.GetVectorByName(catalog2.SystemRelAttr_CreateAt).GetDownstreamVector(),
+		deleteAt:  bat.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector(),
+		pk:        bat.GetVectorByName(MoTablesPK).GetDownstreamVector(),
+	}
+}
+
+func (cols *snapshotTableBatch) append(table *tableInfo, mp *mpool.MPool) error {
+	if err := vector.AppendFixed(cols.accountID, table.accountID, false, mp); err != nil {
 		return err
 	}
-	if err := vector.AppendFixed(bat.GetVectorByName(catalog2.SystemRelAttr_DBID).GetDownstreamVector(),
-		table.dbID, false, mp); err != nil {
+	if err := vector.AppendFixed(cols.dbID, table.dbID, false, mp); err != nil {
 		return err
 	}
-	if err := vector.AppendFixed(bat.GetVectorByName(SnapshotAttr_TID).GetDownstreamVector(),
-		table.tid, false, mp); err != nil {
+	if err := vector.AppendFixed(cols.tid, table.tid, false, mp); err != nil {
 		return err
 	}
-	if err := vector.AppendFixed(bat.GetVectorByName(catalog2.SystemRelAttr_CreateAt).GetDownstreamVector(),
-		table.createAt, false, mp); err != nil {
+	if err := vector.AppendFixed(cols.createAt, table.createAt, false, mp); err != nil {
 		return err
 	}
-	if err := vector.AppendFixed(bat.GetVectorByName(catalog.EntryNode_DeleteAt).GetDownstreamVector(),
-		table.deleteAt, false, mp); err != nil {
+	if err := vector.AppendFixed(cols.deleteAt, table.deleteAt, false, mp); err != nil {
 		return err
 	}
-	return vector.AppendBytes(bat.GetVectorByName(MoTablesPK).GetDownstreamVector(), []byte(table.pk), false, mp)
+	return vector.AppendBytes(cols.pk, []byte(table.pk), false, mp)
 }
 
 func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (uint32, error) {
@@ -1596,24 +1611,31 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 }
 
 func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, mp *mpool.MPool) (uint32, error) {
-	// An empty index must be distinguishable from a lost account file.
-	newTableBatch := func() *containers.Batch {
-		return containers.BuildBatch(tableInfoSchemaAttr, tableInfoSchemaTypes, containers.Options{Allocator: mp})
-	}
-	tables := newTableBatch()
+	tables := newSnapshotTableBatch(mp)
 	defer tables.Close()
-	snapshots := newTableBatch()
+	snapshots := newSnapshotTableBatch(mp)
 	defer snapshots.Close()
-	pitr := newTableBatch()
+	pitr := newSnapshotTableBatch(mp)
 	defer pitr.Close()
-	iscp := newTableBatch()
+	iscp := newSnapshotTableBatch(mp)
 	defer iscp.Close()
-	for _, entry := range sm.tables {
-		for _, table := range entry {
-			if err := appendSnapshotTable(tables, table, mp); err != nil {
+	var rows int
+	for _, account := range sm.tables {
+		rows += len(account)
+	}
+	if rows > 0 {
+		for _, v := range tables.Vecs {
+			if err := v.GetDownstreamVector().PreExtend(rows, mp); err != nil {
 				return 0, err
 			}
-			var special *containers.Batch
+		}
+	}
+	for _, entry := range sm.tables {
+		for _, table := range entry {
+			if err := tables.append(table, mp); err != nil {
+				return 0, err
+			}
+			var special *snapshotTableBatch
 			switch table.tid {
 			case sm.pitr.tid:
 				special = pitr
@@ -1625,7 +1647,7 @@ func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, m
 				}
 				special = snapshots
 			}
-			if err := appendSnapshotTable(special, table, mp); err != nil {
+			if err := special.append(table, mp); err != nil {
 				return 0, err
 			}
 		}
@@ -1640,7 +1662,7 @@ func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, m
 	}
 	// Block positions identify the indexes. Only omit trailing empty blocks,
 	// retaining block zero even for an explicitly empty table index.
-	blocks := []*containers.Batch{tables, snapshots, deletes, pitr, iscp}
+	blocks := []*containers.Batch{tables.Batch, snapshots.Batch, deletes, pitr.Batch, iscp.Batch}
 	for len(blocks) > 1 && blocks[len(blocks)-1].Length() == 0 {
 		blocks = blocks[:len(blocks)-1]
 	}
