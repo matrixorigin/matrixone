@@ -409,6 +409,9 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	graphPlanner    *graphPatternPlanner
+	graphRestricted *graphRestriction
+	tableFuncArgs   int
 	// quantifiedSubqueries counts the IN, ANY and ALL subqueries bound for
 	// this statement, each reference of a view or CTE again. NOT IN gets its
 	// NULL-correct join only when it is the only one (markNullAwareAnti).
@@ -1099,6 +1102,7 @@ type orderResolutionMetadata struct {
 }
 
 type BindContext struct {
+	graphVariables map[string]*graphScopeEntry
 	// syntheticPageStar identifies the generated page while binding its
 	// derived input and expanding its projection by ordinal.
 	syntheticPageStar bool

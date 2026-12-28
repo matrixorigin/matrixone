@@ -36,8 +36,11 @@ import (
 // the per-match values those expressions read (slots), and an outer query over
 // the UNION ALL evaluates COLUMNS and those predicates once.
 type graphExprPlan struct {
-	names    []string // output column names, in COLUMNS order
-	deferred bool
+	scopedVars map[string]bool
+	sawScoped  bool
+	clauses    []*tree.SelectClause
+	names      []string // output column names, in COLUMNS order
+	deferred   bool
 	// deferPredicate marks, by pattern position, the element predicates the
 	// outer query evaluates; its last entry stands for the graph predicate.
 	deferPredicate []bool
@@ -157,9 +160,17 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 			local = elements[i].Variable.Compare()
 		}
 		r := graphExprRewriter{ctx: ctx, variables: p.domains, values: plan.slotValues(ctx, p, restricted, local)}
+		var subs []*tree.Subquery
+		if restricted {
+			r.top = &subs
+			plan.sawScoped = false
+		}
 		expr, err := r.rewriteGraphExpr(e)
 		if err != nil {
 			return err
+		}
+		if restricted && plan.sawScoped {
+			p.restrictGraphSubqueries(subs, local)
 		}
 		plan.filter = graphAnd(plan.filter, expr)
 	}
@@ -283,6 +294,22 @@ func (v graphSlotValues) domain(variable string) (*graphVariableDomain, error) {
 	return domain, nil
 }
 
+func (v graphSlotValues) scoped(n *tree.UnresolvedName, local bool) {
+	variable := graphVariableName(n)
+	if v.plan.scopedVars == nil {
+		v.plan.scopedVars = make(map[string]bool)
+	}
+	v.plan.scopedVars[variable] = true
+	v.plan.sawScoped = true
+	if local && !v.planner.conservative {
+		return
+	}
+	property := strings.ToLower(n.ColName())
+	if known, err := v.planner.scopedProperty(variable, property); known && err == nil {
+		v.plan.slot(graphSlotKey{kind: graphSlotValue, variable: variable, property: property})
+	}
+}
+
 func (v graphSlotValues) property(name *tree.UnresolvedName) (tree.Expr, error) {
 	if err := graphRefShapeError(v.ctx, name, v.planner.domains); err != nil {
 		return nil, err
@@ -400,6 +427,9 @@ func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause 
 		return &tree.From{Tables: tree.TableExprs{derived}}
 	}
 	filtered := &tree.SelectClause{From: from(union)}
+	if len(plan.scopedVars) > 0 {
+		plan.clauses = append(plan.clauses, filtered)
+	}
 	if plan.filter != nil {
 		filtered.Where = &tree.Where{Type: tree.AstWhere, Expr: plan.filter}
 	}
@@ -411,7 +441,11 @@ func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause 
 		filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphColumn(plan.alias, slot.name), As: tree.NewCStr(slot.name, 1)})
 	}
 	filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphRowNumber(), As: tree.NewCStr(plan.matchNumber, 1)})
-	return &tree.SelectClause{From: from(filtered), Exprs: plan.columns}
+	outer := &tree.SelectClause{From: from(filtered), Exprs: plan.columns}
+	if len(plan.scopedVars) > 0 {
+		plan.clauses = append(plan.clauses, outer)
+	}
+	return outer
 }
 
 // graphRowNumber is ROW_NUMBER() OVER (), as the parser builds it.

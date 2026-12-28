@@ -227,6 +227,25 @@ func inferViewColumns(
 	viewName string,
 	forAuthoring bool,
 ) (*viewColumnInference, error) {
+	// View metadata inference also runs outside BuildPlan. Retry with new
+	// dependency and projection captures, preserving the compiler owner.
+	owner := ctx
+	if stored, ok := ctx.(*viewRegenerationContext); ok {
+		owner = stored.CompilerContext
+	}
+	return planWithGraphRetry(owner, func() (*viewColumnInference, error) {
+		return inferViewColumnsOnce(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
+	})
+}
+
+func inferViewColumnsOnce(
+	ctx CompilerContext,
+	stmt *tree.Select,
+	colNames tree.IdentifierList,
+	viewDatabase string,
+	viewName string,
+	forAuthoring bool,
+) (*viewColumnInference, error) {
 	stored, hasStoredDefinition := ctx.(*viewRegenerationContext)
 	{
 		previous := ctx.GetContext()

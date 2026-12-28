@@ -13027,6 +13027,13 @@ func (builder *QueryBuilder) bindSelectClause(
 	if nodeID, err = builder.buildFrom(clause.From.Tables, ctx, isRoot); err != nil {
 		return
 	}
+	if p := builder.graphPlanner; p != nil {
+		if scope := p.scopes[clause]; scope != nil {
+			if err = scope.install(ctx); err != nil {
+				return
+			}
+		}
+	}
 	if clause.PaginationForwardProjectedCarry && len(ctx.bindings) == 1 {
 		// The synthetic carrier is SELECT * over one derived input.
 		// Share its immutable slot metadata without publishing bindings in
@@ -19414,12 +19421,20 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 	ctx.binder = NewTableBinder(builder, argCtx)
 
 	exprs := make([]*plan.Expr, 0, len(tbl.Func.Exprs))
-	for _, v := range tbl.Func.Exprs {
-		curExpr, err := ctx.binder.BindExpr(v, 0, false)
-		if err != nil {
-			return 0, err
+	err = func() error {
+		builder.tableFuncArgs++
+		defer func() { builder.tableFuncArgs-- }()
+		for _, v := range tbl.Func.Exprs {
+			curExpr, err := ctx.binder.BindExpr(v, 0, false)
+			if err != nil {
+				return err
+			}
+			exprs = append(exprs, curExpr)
 		}
-		exprs = append(exprs, curExpr)
+		return nil
+	}()
+	if err != nil {
+		return 0, err
 	}
 	if tbl.Database() != "" {
 		// Only a user-defined table function is named with its database.

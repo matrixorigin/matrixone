@@ -41,6 +41,13 @@ func BindIndexMaintenanceView(ctx CompilerContext, stmt *tree.Select) error {
 	if ctx == nil || stmt == nil || !defines.IsIndexMaintenanceViewBinding(ctx.GetContext()) {
 		return moerr.NewInvalidInputNoCtx("invalid index maintenance view probe")
 	}
+	_, err := planWithGraphRetry(ctx, func() (struct{}, error) {
+		return struct{}{}, bindIndexMaintenanceView(ctx, stmt)
+	})
+	return err
+}
+
+func bindIndexMaintenanceView(ctx CompilerContext, stmt *tree.Select) error {
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
 	builder.zeroScalarPolicy = zeroScalarValidateOnly
 	bindCtx := NewBindContext(builder, nil)
@@ -836,6 +843,12 @@ func BuildPlanWithExecutionOwner(ctx CompilerContext, stmt tree.Statement, isPre
 }
 
 func buildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, planningInput *PlanningInput, execOwner *tree.Select) (result *Plan, err error) {
+	return planWithGraphRetry(ctx, func() (*Plan, error) {
+		return buildPlanOnce(ctx, stmt, isPrepareStmt, planningInput, execOwner)
+	})
+}
+
+func buildPlanOnce(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, planningInput *PlanningInput, execOwner *tree.Select) (result *Plan, err error) {
 	defer func() {
 		if err == nil {
 			err = plan.RequireLegacyCollations(result)

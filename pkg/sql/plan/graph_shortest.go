@@ -73,6 +73,7 @@ import (
 // of every reachable table, NULL except for its own, and the number of its
 // table.
 type graphSearch struct {
+	used        bool
 	name        string
 	start       *GraphElementTable
 	tables      []*GraphElementTable // start, then the others in the order they are reached
@@ -219,11 +220,12 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 		return nil, err
 	}
 	startAlias := p.startAlias()
-	filter, err := p.startFilter(ctx, path, start, startAlias)
+	refs := &graphScopedRefs{}
+	filter, err := p.startFilter(ctx, path, start, startAlias, refs)
 	if err != nil {
 		return nil, err
 	}
-	cte, err := p.searchCTE(ctx, path, s, startAlias, filter)
+	cte, err := p.searchCTE(ctx, path, s, startAlias, filter, refs.vars)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +322,11 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 		// place reports whether the search can take e, and whether it must be
 		// its only place.
 		place := func(e tree.Expr) (taken, moved bool, err error) {
-			_, once, err := p.rewriteStart(ctx, k, p.positions[position].vertices[0], "", e)
+			refs := &graphScopedRefs{}
+			_, once, err := p.rewriteStart(ctx, k, p.positions[position].vertices[0], "", e, refs, nil)
+			if p.conservative && len(refs.vars) > 0 {
+				return false, false, err
+			}
 			if err != nil || (once && !single) {
 				return false, false, err
 			}
@@ -417,7 +423,7 @@ const (
 // Rewriting a condition that reads no variable, path or match fails for every
 // search or for none.
 func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (variable string, reads graphConditionReads) {
-	values := &graphConditionValues{graphProbeValues: graphProbeValues{ctx: ctx, paths: p.paths}}
+	values := &graphConditionValues{conservative: p.conservative, graphProbeValues: graphProbeValues{ctx: ctx, paths: p.paths}}
 	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: values}
 	if err := r.inspectGraphExpr(e); err != nil || r.sawAggregate || r.sawWindow || values.other {
 		return "", graphReadsOther
@@ -433,11 +439,20 @@ func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (
 
 // graphConditionValues records the graph variable an expression reads.
 type graphConditionValues struct {
+	conservative bool
 	graphProbeValues
 	variable string // the first graph variable it reads
 	// other is a name that is no property reference, a path, the match or a
 	// second graph variable.
 	other bool
+}
+
+func (v *graphConditionValues) scoped(name *tree.UnresolvedName, local bool) {
+	if v.conservative {
+		v.other = true
+	} else if !local {
+		v.read(graphVariableName(name))
+	}
 }
 
 func (v *graphConditionValues) read(variable string) {
@@ -476,13 +491,13 @@ func (v *graphConditionValues) pathLength(string) (tree.Expr, error) {
 
 // rewriteStart rewrites a predicate over the scan alias of the start vertex of
 // a path. once reports that it may give another answer when evaluated again.
-func (p *graphPatternPlanner) rewriteStart(ctx context.Context, path int, start *GraphElementTable, alias string, e tree.Expr) (expr tree.Expr, once bool, err error) {
+func (p *graphPatternPlanner) rewriteStart(ctx context.Context, path int, start *GraphElementTable, alias string, e tree.Expr, refs *graphScopedRefs, top *[]*tree.Subquery) (expr tree.Expr, once bool, err error) {
 	scope := newGraphScope(p.domains)
 	if variable := p.pattern.Paths[path].Source.Variable; variable != nil {
 		name := variable.Compare()
 		scope.vars[name] = graphVariable{domain: p.domains[name], alias: alias, table: start}
 	}
-	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphBranchValues{ctx: ctx, scope: scope}}
+	r := graphExprRewriter{ctx: ctx, variables: p.domains, top: top, values: graphBranchValues{ctx: ctx, scope: scope, refs: refs}}
 	expr, err = r.rewriteGraphExpr(e)
 	if err == nil && (r.sawAggregate || r.sawWindow) {
 		err = moerr.NewInvalidInput(ctx, "GRAPH_TABLE aggregate in a predicate")
@@ -490,23 +505,34 @@ func (p *graphPatternPlanner) rewriteStart(ctx context.Context, path int, start 
 	return expr, r.sawSubquery || r.sawVolatile, err
 }
 
+func (p *graphPatternPlanner) startName(path int) string {
+	if v := p.pattern.Paths[path].Source.Variable; v != nil {
+		return v.Compare()
+	}
+	return ""
+}
+
 // startFilter builds the filter of the start vertices over their scan alias.
-func (p *graphPatternPlanner) startFilter(ctx context.Context, path int, start *GraphElementTable, alias string) (tree.Expr, error) {
+func (p *graphPatternPlanner) startFilter(ctx context.Context, path int, start *GraphElementTable, alias string, refs *graphScopedRefs) (tree.Expr, error) {
 	placed := p.startFilters[p.offsets[path]]
 	positions := graphMergePositions(placed.taken, placed.constants)
 	filter := make([]tree.Expr, 0, len(placed.conditions)+len(positions))
-	rewrite := func(condition tree.Expr) error {
-		expr, _, err := p.rewriteStart(ctx, path, start, alias, condition)
+	rewrite := func(condition tree.Expr, top *[]*tree.Subquery) error {
+		expr, _, err := p.rewriteStart(ctx, path, start, alias, condition, refs, top)
 		filter = append(filter, expr)
 		return err
 	}
 	for _, condition := range placed.conditions {
-		if err := rewrite(condition); err != nil {
+		var subs []*tree.Subquery
+		if err := rewrite(condition, &subs); err != nil {
 			return nil, err
+		}
+		if len(refs.vars) > 0 {
+			p.restrictGraphSubqueries(subs, p.startName(path))
 		}
 	}
 	for _, i := range positions {
-		if err := rewrite(p.conditions[i]); err != nil {
+		if err := rewrite(p.conditions[i], nil); err != nil {
 			return nil, err
 		}
 	}
@@ -721,7 +747,7 @@ func (s *graphSearch) row(table *GraphElementTable, start, vertex func(key int) 
 
 // searchCTE builds the recursive CTE. filter is the predicate of the start vertex
 // over the scan startAlias, or nil.
-func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr) (*tree.CTE, error) {
+func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr, vars map[string]bool) (*tree.CTE, error) {
 	hop := &p.pattern.Paths[path].Hops[0]
 	const row, edgeAlias, vertexAlias, arrivalAlias = "r", "e", "v", "w"
 	ends := func(alias string, table *GraphElementTable) func(int) tree.Expr {
@@ -804,6 +830,9 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			p.scan(s.start, startAlias), filter)
 	}
 
+	if len(vars) > 0 {
+		p.registerGraphScope(body.(*tree.SelectClause), startAlias, vars, s, p.startName(path))
+	}
 	next := tree.NewBinaryExpr(tree.PLUS, graphColumn(row, graphSearchHops), graphInt(1))
 	phase := tree.Expr(graphInt(s.least))
 	if s.least > 1 {

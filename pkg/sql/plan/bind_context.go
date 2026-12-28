@@ -1383,7 +1383,17 @@ func sameHavingColumnReference(ctx *BindContext, left, right *tree.UnresolvedNam
 
 // resolveTableBinding resolves only this scope. A different explicit database
 // is a miss, while multiple implicit system table matches end parent lookup.
-func (bc *BindContext) resolveTableBinding(db, table string) (binding *Binding, ambiguous bool) {
+func (bc *BindContext) resolveTableBinding(db, table string) (*Binding, bool) {
+	binding, ambiguous := bc.resolveFromBinding(db, table)
+	if binding == nil && !ambiguous && db == "" && bc.graphVariables != nil {
+		if entry := bc.graphVariable(table); entry != nil {
+			return entry.binding, false
+		}
+	}
+	return binding, ambiguous
+}
+
+func (bc *BindContext) resolveFromBinding(db, table string) (binding *Binding, ambiguous bool) {
 	binding = bc.bindingByTable[table]
 	if binding != nil && (db == "" || binding.db != "" &&
 		(db == binding.db || db == tree.NewCStr(binding.db, bc.lower).Compare() ||

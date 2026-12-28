@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -29,6 +30,9 @@ import (
 // into relational expressions of one consumer: a branch, or the query over the
 // union of branches.
 type graphValues interface {
+	// scoped leaves a declared qualifier to SQL. local is a hint for slot
+	// allocation and start placement in the first plan only.
+	scoped(name *tree.UnresolvedName, local bool)
 	// property reads the property reference "variable.property".
 	property(name *tree.UnresolvedName) (tree.Expr, error)
 	// propertyExists evaluates PROPERTY_EXISTS(variable, property).
@@ -46,6 +50,7 @@ type graphProbeValues struct {
 	paths map[string]bool // declared path variables
 }
 
+func (graphProbeValues) scoped(*tree.UnresolvedName, bool)                     {}
 func (graphProbeValues) property(name *tree.UnresolvedName) (tree.Expr, error) { return name, nil }
 
 func (graphProbeValues) propertyExists(_, _ string) (tree.Expr, error) { return graphBool(true), nil }
@@ -61,12 +66,11 @@ func (v graphProbeValues) pathLength(path string) (tree.Expr, error) {
 
 // graphExprRewriter rewrites the graph property references of one GRAPH_TABLE
 // expression. It walks a closed set of node kinds and rejects any other kind
-// by name, so a reference can never reach the binder unrewritten.
+// by name. A declared qualifier reaches the binder as written.
 //
 // Outside subqueries every name must be a qualified property reference.
-// Inside a subquery, a qualified name whose qualifier is a graph variable not
-// shadowed by the subquery's own tables is a correlated property reference;
-// every other name belongs to the subquery.
+// Inside subqueries only undeclared graph qualifiers are rewritten. The
+// binder resolves the rest using the SQL scopes it actually builds.
 type graphExprRewriter struct {
 	ctx       context.Context
 	values    graphValues
@@ -78,6 +82,8 @@ type graphExprRewriter struct {
 	// declare a table of its name, so that a name is looked up once and not
 	// in every enclosing block.
 	shadowed map[string]int
+	wide     map[string]int    // names of the enclosing statements
+	top      *[]*tree.Subquery // outermost subqueries of a restricted predicate
 	// aliases collects every table name any subquery block declares, when
 	// the caller allocates it.
 	aliases  map[string]bool
@@ -188,15 +194,23 @@ func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
 	if len(r.shadow) == 0 {
 		return r.values.property(n)
 	}
-	// Inside a subquery: only unshadowed graph variables are rewritten.
 	if n.Star || n.NumParts != 2 {
 		return n, nil
 	}
 	qualifier := graphVariableName(n)
-	if r.shadowed[qualifier] > 0 {
+	domain, ok := r.variables[qualifier]
+	if !ok {
 		return n, nil
 	}
-	if _, ok := r.variables[qualifier]; !ok {
+	local := r.shadowed[qualifier] > 0
+	// In case-sensitive mode an unrelated FROM in another branch must
+	// not change a previously rewritten A.id into a lookup for an alias
+	// that the binder only knows as a. Local names already use SQL lookup.
+	if local || r.wide[qualifier] > 0 && (len(domain.spellings) == 0 || slices.Contains(domain.spellings, n.TblName())) {
+		if branch, ok := r.values.(graphBranchValues); ok && branch.refs == nil {
+			return nil, moerr.NewInternalError(r.ctx, "unexpected subquery in GRAPH_TABLE branch")
+		}
+		r.values.scoped(n, local)
 		return n, nil
 	}
 	if err := r.checkTableFunctionArgument(n); err != nil {
@@ -322,6 +336,9 @@ func (r *graphExprRewriter) rewrite(e tree.Expr) (tree.Expr, error) {
 	case *tree.FuncExpr:
 		return r.funcExpr(v)
 	case *tree.Subquery:
+		if r.top != nil && len(r.shadow) == 0 && !r.inspect {
+			*r.top = append(*r.top, v)
+		}
 		r.sawSubquery = true
 		err = r.subquery(v.Select)
 	default:

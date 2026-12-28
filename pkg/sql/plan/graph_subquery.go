@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -68,6 +70,9 @@ func naturalSelectColumn(item *tree.SelectExpr) (string, bool) {
 func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 	switch v := s.(type) {
 	case *tree.Select:
+		if _, simple := v.Select.(*tree.SelectClause); !simple || v.With != nil {
+			defer r.widen(v.Select)()
+		}
 		if v.With != nil {
 			// A CTE name hides a graph variable only where a FROM clause
 			// names it, which the clause's own aliases record.
@@ -212,33 +217,86 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 	return r.orderBy(order)
 }
 
+// A statement can have an ORDER BY outside its parentheses, or a WITH
+// visited before its FROM. Keep declared qualifiers for the SQL binder even
+// there. Only shadowed, the narrower clause scope, influences the first plan.
+func (r *graphExprRewriter) widen(s tree.SelectStatement) func() {
+	var names map[string]bool
+	add := func(name string) {
+		name = strings.ToLower(name)
+		if _, ok := r.variables[name]; !ok || names[name] {
+			return
+		}
+		if names == nil {
+			names = make(map[string]bool)
+		}
+		names[name] = true
+		if r.wide == nil {
+			r.wide = make(map[string]int)
+		}
+		r.wide[name]++
+	}
+	r.statementNames(s, add)
+	return func() {
+		for name := range names {
+			r.wide[name]--
+		}
+	}
+}
+
+func (r *graphExprRewriter) statementNames(s tree.SelectStatement, add func(string)) {
+	switch v := s.(type) {
+	case *tree.Select:
+		r.statementNames(v.Select, add)
+	case *tree.ParenSelect:
+		r.statementNames(v.Select.Select, add)
+	case *tree.UnionClause:
+		r.statementNames(v.Left, add)
+		r.statementNames(v.Right, add)
+	case *tree.SelectClause:
+		if v.From != nil {
+			for _, t := range v.From.Tables {
+				// Report unsupported tables during the ordinary clause visit.
+				_ = r.graphFromNames(t, add)
+			}
+			for _, name := range graphTableImplicitNames(v.From.Tables) {
+				add(name)
+			}
+		}
+	}
+}
+
 func (r *graphExprRewriter) collectAliases(t tree.TableExpr, scope map[string]bool) error {
+	return r.graphFromNames(t, func(name string) { r.hide(scope, name) })
+}
+
+func (r *graphExprRewriter) graphFromNames(t tree.TableExpr, add func(string)) error {
 	switch v := t.(type) {
 	case *tree.AliasedTableExpr:
 		if v.As.Alias != "" {
-			r.hide(scope, string(v.As.Alias))
+			add(string(v.As.Alias))
 			return nil
 		}
-		return r.collectAliases(v.Expr, scope)
+		return r.graphFromNames(v.Expr, add)
 	case *tree.TableName:
-		r.hide(scope, string(v.ObjectName))
+		add(string(v.ObjectName))
 	case *tree.JoinTableExpr:
-		if err := r.collectAliases(v.Left, scope); err != nil {
+		if err := r.graphFromNames(v.Left, add); err != nil {
 			return err
 		}
 		if v.Right != nil {
-			return r.collectAliases(v.Right, scope)
+			return r.graphFromNames(v.Right, add)
 		}
 	case *tree.ParenTableExpr:
-		return r.collectAliases(v.Expr, scope)
+		return r.graphFromNames(v.Expr, add)
 	case *tree.ApplyTableExpr:
-		if err := r.collectAliases(v.Left, scope); err != nil {
+		if err := r.graphFromNames(v.Left, add); err != nil {
 			return err
 		}
-		return r.collectAliases(v.Right, scope)
+		return r.graphFromNames(v.Right, add)
 	case *tree.TableFunction:
 		if v.Func != nil {
-			r.hide(scope, v.Id())
+			add(v.Id())
 		}
 	case *tree.Select, *tree.GraphTable:
 	default:

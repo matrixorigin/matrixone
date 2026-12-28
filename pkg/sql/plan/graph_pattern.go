@@ -91,6 +91,10 @@ func (h graphPathHop) endpoints() (from, to graphEndpoint) {
 }
 
 type graphPatternPlanner struct {
+	conservative, again bool
+	scopes              map[*tree.SelectClause]*graphBindingScope
+	restrictions        map[*tree.Subquery]*graphRestriction
+
 	builder   *QueryBuilder
 	ctx       *BindContext
 	database  string
@@ -197,12 +201,22 @@ func (p *graphPatternPlanner) build() (int32, error) {
 	}
 	if p.exprs.deferred {
 		p.query = p.exprs.outer(p.query)
+		for _, clause := range p.exprs.clauses {
+			p.registerGraphScope(clause, p.exprs.alias, p.exprs.scopedVars, nil, "")
+		}
 	}
 	query := &tree.Select{Select: p.query}
 	if len(p.ctes) > 0 {
 		query.With = &tree.With{IsRecursive: true, CTEs: p.ctes}
 	}
 	id, _, err := p.builder.buildTable(query, p.ctx, nil)
+	if err == nil && !p.again {
+		for _, scope := range p.scopes {
+			if !scope.installed && (scope.search == nil || scope.search.used) {
+				return 0, moerr.NewInternalError(ctx, "GRAPH_TABLE scope was not bound")
+			}
+		}
+	}
 	return id, err
 }
 
@@ -520,6 +534,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			hop := &pattern.Hops[step.hop]
 			at := offset + 2*step.hop + 1
 			if step.search != nil {
+				step.search.used = true
 				alias := graphPathAlias(k)
 				next, reuse := vertex(hop.Destination, step.destination, strconv.Itoa(at+1))
 				search := tree.NewAliasedTableExpr(graphCTEName(step.search.name), alias, nil)

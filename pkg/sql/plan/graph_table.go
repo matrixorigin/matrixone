@@ -59,8 +59,18 @@ func (builder *QueryBuilder) bindGraphTable(g *tree.GraphTable, ctx *BindContext
 		budget := newGraphPlanBudget()
 		builder.graphBudget = &budget
 	}
-	p := graphPatternPlanner{builder: builder, ctx: ctx, database: database, graph: graph, pattern: g}
-	return p.build()
+	p := &graphPatternPlanner{builder: builder, ctx: ctx, database: database, graph: graph, pattern: g, conservative: reqCtx.Value(graphConservativeKey{}) != nil}
+	// A nested GRAPH_TABLE owns its scopes and element restrictions.
+	outer, restriction, args := builder.graphPlanner, builder.graphRestricted, builder.tableFuncArgs
+	builder.graphPlanner, builder.graphRestricted, builder.tableFuncArgs = p, nil, 0
+	defer func() {
+		builder.graphPlanner, builder.graphRestricted, builder.tableFuncArgs = outer, restriction, args
+	}()
+	id, err := p.build()
+	if p.again {
+		return 0, errGraphPlanAgain
+	}
+	return id, err
 }
 
 // graphTableImplicitNames names the GRAPH_TABLE factors of one FROM clause
@@ -231,8 +241,20 @@ func (s graphScope) rewrite(ctx context.Context, expr tree.Expr) (tree.Expr, err
 
 // graphBranchValues resolves graph values inside one branch.
 type graphBranchValues struct {
+	refs  *graphScopedRefs
 	ctx   context.Context
 	scope graphScope
+}
+
+type graphScopedRefs struct {
+	vars map[string]bool
+}
+
+func (v graphBranchValues) scoped(n *tree.UnresolvedName, _ bool) {
+	if v.refs.vars == nil {
+		v.refs.vars = make(map[string]bool)
+	}
+	v.refs.vars[graphVariableName(n)] = true
 }
 
 func (v graphBranchValues) property(name *tree.UnresolvedName) (tree.Expr, error) {

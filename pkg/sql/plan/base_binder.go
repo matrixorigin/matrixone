@@ -978,6 +978,12 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		if ambiguous {
 			return nil, moerr.NewInvalidInputf(localErrCtx, "ambiguous table reference '%s'", table)
 		}
+		graph := false
+		if binding != nil && b.ctx.graphVariables != nil {
+			if graph, err = b.ctx.bindGraphVariable(binding, astExpr); err != nil {
+				return nil, err
+			}
+		}
 		if binding != nil {
 			resolvedBinding = binding
 			colPos = binding.FindColumn(col)
@@ -994,6 +1000,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			if colPos != NotFound {
 				typ = DeepCopyType(binding.types[colPos])
 				relPos = binding.tag
+			} else if graph {
+				err = moerr.NewInvalidInputf(localErrCtx, "unknown graph property %s", tree.String(astExpr, dialect.MYSQL))
 			} else {
 				err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column '%s' does not exist", name)
 			}
@@ -1278,6 +1286,13 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		return nil, moerr.NewInvalidInput(b.GetContext(), "field reference doesn't support SUBQUERY")
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
+	if p := b.builder.graphPlanner; p != nil {
+		if r := p.restrictions[astExpr]; r != nil {
+			saved := b.builder.graphRestricted
+			b.builder.graphRestricted = r
+			defer func() { b.builder.graphRestricted = saved }()
+		}
+	}
 	if b.builder.bitCountScalarTarget == astExpr {
 		next := bitCountForwardedScalar(astExpr)
 		subCtx.bitCountScalarForward = next != nil

@@ -28,6 +28,12 @@ func BindSelectForAuthorization(ctx CompilerContext, stmt *tree.Select) (*Plan, 
 	previous := ctx.GetContext()
 	ctx.SetContext(defines.WithAuthorizationViewBinding(previous))
 	defer ctx.SetContext(previous)
+	return planWithGraphRetry(ctx, func() (*Plan, error) {
+		return bindSelectForAuthorization(ctx, stmt)
+	})
+}
+
+func bindSelectForAuthorization(ctx CompilerContext, stmt *tree.Select) (*Plan, error) {
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 	builder.zeroScalarPolicy = zeroScalarValidateOnly
 	bindCtx := NewBindContext(builder, nil)

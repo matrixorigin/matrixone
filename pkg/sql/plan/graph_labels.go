@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -109,6 +110,7 @@ func graphLabelUnion[T comparable](ctx context.Context, labels []*tree.CStr, ind
 
 // graphVariableDomain collects every position of one named variable.
 type graphVariableDomain struct {
+	spellings []string
 	edge      bool
 	repeated  bool // declared by a quantified edge, which binds it once per repetition
 	positions []graphPosition
@@ -201,6 +203,9 @@ func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
 			}
 			if d.edge != edge {
 				return moerr.NewInvalidInputf(ctx, "graph variable %s is used as both a vertex and an edge", name)
+			}
+			if p.ctx.lower == 0 && !slices.Contains(d.spellings, el.Variable.Origin()) {
+				d.spellings = append(d.spellings, el.Variable.Origin())
 			}
 			d.positions = append(d.positions, pos)
 		}
