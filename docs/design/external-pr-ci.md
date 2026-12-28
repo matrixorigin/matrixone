@@ -39,9 +39,14 @@ would require a new calling convention across those jobs. Rerunning the
 original job depends on it having started. A separate test pipeline would
 duplicate runner selection, tests, artifact management and result publication.
 
-Keep `.github/workflows/entrypoint.yaml` on
+Keep `.github/workflows/entrypoint.yaml` on the four submission events of
 [`pull_request_target`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target).
-Extend it with one filtered `labeled` wake-up. A label alone never grants access.
+GitHub filters by activity type, branch and path. A job condition on
+`labeled` still creates an ALL CI run and a cancellation request for every
+ordinary label. Isolate `labeled` in `approved-pr-ci.yml` on main. Only
+an enabled Mergify approval signal can call the local `entrypoint.yaml`
+via `workflow_call`. Check the original caller again before preflight.
+A label alone never grants access.
 Use the installed Mergify app to deliver the event. [GitHub limits further runs
 from labels applied with GITHUB_TOKEN](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
 Do not add a personal token, a new app, a service or a queue of test runs.
@@ -61,17 +66,20 @@ Do not add a personal token, a new app, a service or a queue of test runs.
    for this exact check and [toggles](https://docs.mergify.com/workflow/actions/label/)
    the dedicated `ci:run-approved` label. This check is advisory and is never
    required by branch protection. Leave `safe-to-test` alone.
-3. The controller observes creation of the matching run of the exact
-   entrypoint through the Actions API. Give real wake-ups a fixed run-name
+3. The controller reads native submission history from ALL CI and watches
+   only the approval workflow for a new run. Give real wake-ups a fixed run-name
    format containing the PR number and full event head. Match the repository,
    workflow, app actor, event, PR, head and a new run ID after the request.
    Require one unambiguous first attempt. Bind that run ID to the receipt.
    Wait for creation only, never for a job to execute. Poll at most twelve
-   times in two minutes with bounded reads, inside a five-minute job. Reject
-   incomplete responses. Complete the request and controller receipt on
-   success, or fail the request with recovery instructions. The toggle
-   clears when the request ends. Serialize decisions for the same PR and
-   head through the receipt job. Before rearming, require the prior signal
+   times in two minutes inside a five-minute job. Read up to ten pages of
+   100 runs per workflow and head, including ignored labels. Reject truncated,
+   overlapping, changing or oversized histories. Complete the request and
+   controller receipt on success, or fail with recovery instructions. The toggle
+   clears when the request ends. The receipt job has a fixed check name.
+   Its successful confirmation step must contain the exact digest of the
+   grant. Serialize decisions for the same PR and head through the receipt
+   job. Before rearming, require the prior signal
    to clear. Reconcile an orphan only after its
    originating run has stopped.
 4. The app's `pull_request_target.labeled` run validates its event label,
@@ -91,9 +99,10 @@ Do not add a personal token, a new app, a service or a queue of test runs.
    A successful preflight will not rerun automatically with a failed test.
    Bind every external test job to its preflight attempt, including on
    Mergify updates. If preflight belongs to an older attempt, run no new
-   tests or Coverage jobs and fail the required result with instructions
-   to rerun all jobs. A retry starting at preflight is also valid. No new
-   workflow, credential or runner is needed. Verify this for every scope.
+   tests or Coverage jobs and tell the operator to rerun all jobs.
+   On a direct approval the retry must include Verify approval. Reject
+   a reused check ID before accessing the previous attempt's check.
+   On a native sync the retry can start at preflight. Verify every scope.
 
 Only adding the label is an entry event. Removal does not schedule CI.
 Mergify delivery is an integration dependency to prove before rollout.
@@ -135,16 +144,40 @@ Keep the existing proof code only where it supports the following decisions.
 - A waiting sync without a receipt owns no tests. Accept the writer's
   fresh command for that head and let only its selected label run proceed.
   A late sync cannot replace a direct decision. Protect active admitted
-  tests from duplicate requests. No extra event, privilege or test runner
-  is introduced.
-- Filter events before branch concurrency and in `cancel-superseded.cjs`.
-  Label events use a distinct title and per-run group. A label run is never
-  a successor for cancellation. A real push or close can still cancel old
-  work. Exclude unrelated signals from all tests, old-branch jobs and the
-  required job name, even with routing off. Only the receipt's selected
-  run may proceed. A duplicate cannot displace a running generation.
+  tests from duplicate requests.
+- Only native ALL CI requests may supersede earlier runs. When admission
+  is active, discover both workflows by ID and check the path, PR, source
+  and head before cancelling obsolete work. A PR close also covers an
+  approved run following a retarget. Preserve the current head, other PRs
+  sharing the source branch and newer attempts. A label request cannot
+  supersede another run. Failed and cancelled native runs still trigger
+  Coverage worker discovery. Approved labels only use Shanghai Coverage.
   Publish only after the current head and generation are verified. A denied
   or skipped run must never produce a skipped check called `CI Required`.
+
+## Required result
+
+Native submissions and verified updates keep the original `CI Required`
+job. GitHub prefixes called job names with the caller and can display
+unevaluated names on skipped jobs. For direct approvals, give the relay
+jobs fixed names. Only the publisher's two phases have `checks: write`.
+They run on GitHub-hosted runners and check out only the trusted helpers.
+
+After verifying the receipt, create an in-progress `CI Required` check
+for the approved SHA, run and attempt. Start the shared tests only with
+that attempt's check ID. The same gate decides the required result on
+both paths. Only a successful gate and verification step return the
+attempt. A failed size label or shared build can leave the overall call
+red even when all required jobs pass, including BVT rebuilt from source.
+The publisher rejects cancelled or skipped calls and requires the exact
+verified attempt and current authorization. It checks the original app,
+ID, name, SHA, run and attempt before updating the check. A failed
+required job or revoked grant fails the owned check. On ordinary workflow
+cancellation the publisher closes its check as cancelled, even if the
+gate passed before cancellation. A forced stop or a lost API response
+can still leave a pending check. Rerun all jobs while approval remains
+valid, or authorize the current head again.
+Never mark a pending check successful manually.
 
 ## Execution and the Coverage companion
 
@@ -160,7 +193,10 @@ actual runner and credential restrictions with the pool owners before rollout.
 The [Coverage workflow](https://github.com/matrixorigin/CI/pull/543) accepts
 an optional admission from the protected main preflight. It checks the caller,
 PR, source, action and event head against the live PR. A `labeled` event
-requires a verified external approval and the expected Mergify sender.
+requires the protected `approved-pr-ci.yml` caller on main, a verified
+external approval and the expected Mergify sender. Native submissions must
+come from `entrypoint.yaml`. Check these identities again at Shanghai
+eligibility. The approval workflow cannot dispatch standby workers.
 
 Approved external revisions and nonmember writers use the existing Shanghai
 pool without a standing `safe-to-test` label. The Shanghai job verifies the
@@ -169,8 +205,8 @@ CS/IDC selection, coverage thresholds and publication stay unchanged.
 Release callers and calls without an admission keep their existing behavior.
 
 Pin the entrypoint, standby workers and Coverage identity contract to the
-same reviewed matrixorigin/CI commit. The normal workflow owns test execution
-and publishes the only required result.
+same reviewed matrixorigin/CI commit. The shared workflow owns test execution
+and verification on both paths.
 
 ## Acceptance and rollout
 
@@ -190,7 +226,9 @@ and publishes the only required result.
    negative tests and the cross-repository contract at its exact pin.
 3. Before enabling, use a protected staging environment to verify real
    cross-account delivery, Mergify installation, label lifecycle, trigger
-   timing and native check association. Separately prove the production
+   timing, receipt step names and required check association. Confirm that
+   branch protection sees the current attempt's pending check during a
+   full retry and rejects a failed or cancelled suite. Separately prove the production
    caller contract and configured company pools with an approved controlled
    trial. Never relax the production caller allowlist to run a pilot.
 4. Leave `FORK_CI_REPOSITORY` unset by default. Match only this repository's
