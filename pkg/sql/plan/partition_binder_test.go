@@ -377,7 +377,7 @@ func TestDecodePartitionExpressionErrors(t *testing.T) {
 }
 
 func TestJSONSearchRejectedInPartitionDefinition(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	build := func(partition string) (*Plan, error) {
 		t.Helper()
 		sql := "CREATE TABLE j(id INT, doc VARCHAR(32), search_mode VARCHAR(8), term VARCHAR(32)) " + partition

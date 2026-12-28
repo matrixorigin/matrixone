@@ -375,3 +375,23 @@ func TestSearchStringPathsRendersOnlyMatchedLocations(t *testing.T) {
 	require.NoError(t, decoded.Unmarshal(result))
 	require.Equal(t, location, string(decoded.GetString()))
 }
+
+func TestSearchStringPathsCancelAfterFirstMatch(t *testing.T) {
+	doc, err := ParseFromByteSlice([]byte(`["x","x"]`))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var retained uint64
+	reserve := func(n uint64) (func(), error) {
+		retained += n
+		return func() { retained -= n }, nil
+	}
+	calls := 0
+	match := func([]byte) (bool, error) { calls++; cancel(); return true, nil }
+	found, err := doc.WriteSearchStringPaths(ctx, []*Path{NewRecursiveSearchPath()}, match, false, 4096, reserve,
+		func(int, func([]byte) error) error { t.Fatal("partial result after cancellation"); return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, found)
+	require.Equal(t, 1, calls)
+	require.Zero(t, retained)
+}

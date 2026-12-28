@@ -205,6 +205,11 @@ DEALLOCATE PREPARE json_search_path;
 -- An explicitly supplied escape is compile-time constant.
 PREPARE json_search_escape FROM 'SELECT JSON_SEARCH(''["a_b"]'', ''one'', ''a!_b'', ?) AS loc';
 
+DROP TABLE IF EXISTS t_json_search_ctas;
+CREATE TABLE t_json_search_ctas AS SELECT JSON_SEARCH('{"a":"x"}', 'one', 'x') AS loc;
+INSERT INTO t_json_search_ctas SELECT JSON_SEARCH('{"a":"x"}', 'one', 'y');
+SELECT loc FROM t_json_search_ctas ORDER BY loc IS NULL;
+DROP TABLE t_json_search_ctas;
 SELECT COUNT(*) AS residue
 FROM information_schema.tables
 WHERE table_schema = DATABASE() AND table_name = 't_json_search';

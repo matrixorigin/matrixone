@@ -435,6 +435,14 @@ DEALLOCATE PREPARE json_search_text;
 DEALLOCATE PREPARE json_search_path;
 PREPARE json_search_escape FROM 'SELECT JSON_SEARCH(''["a_b"]'', ''one'', ''a!_b'', ?) AS loc';
 Incorrect arguments to json_search
+DROP TABLE IF EXISTS t_json_search_ctas;
+CREATE TABLE t_json_search_ctas AS SELECT JSON_SEARCH('{"a":"x"}', 'one', 'x') AS loc;
+INSERT INTO t_json_search_ctas SELECT JSON_SEARCH('{"a":"x"}', 'one', 'y');
+SELECT loc FROM t_json_search_ctas ORDER BY loc IS NULL;
+➤ loc[-1,2147483647,0]  𝄀
+"$.a"
+null
+DROP TABLE t_json_search_ctas;
 SELECT COUNT(*) AS residue
 FROM information_schema.tables
 WHERE table_schema = DATABASE() AND table_name = 't_json_search';

@@ -24,7 +24,7 @@ import (
 )
 
 func TestJSONSearchViewUsesExistingCatalogAdmission(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	const sql = `create view v_json_search as select JSON_SEARCH('{"a":"x"}','one','x') as loc`
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)

@@ -102,7 +102,7 @@ func TestBindJSONSearchEscapeMustBeConstant(t *testing.T) {
 }
 
 func TestJSONSearchDoesNotFoldModeBeforeDocument(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, sql := range []string{
 		"SELECT JSON_SEARCH(NULL, JSON_DEPTH('not-json'), 'x')",
 		"SELECT JSON_SEARCH(NULL, JSON_SEARCH('[]', 'bad', 'x'), 'x')",
@@ -147,7 +147,7 @@ func TestBindJSONSearchEmptyEscapeHonorsSQLMode(t *testing.T) {
 }
 
 func TestBindJSONSearchConstantCaseEscape(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	const sql = `SELECT JSON_SEARCH('["a_b"]', 'one', 'a!_b', CASE WHEN 1 = 1 THEN '!' ELSE JSON_UNQUOTE(JSON_EXTRACT('invalid JSON', '$.a')) END)`
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
@@ -159,7 +159,7 @@ func TestBindJSONSearchConstantCaseEscape(t *testing.T) {
 }
 
 func TestBindJSONSearchBinaryEscape(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	for _, tc := range []struct {
 		escape string
 		valid  bool
@@ -187,7 +187,7 @@ func TestBindJSONSearchBinaryEscape(t *testing.T) {
 }
 
 func TestBindJSONSearchEscapeDoesNotEvaluateForIndexMaintenance(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().SqlMode = "NO_BACKSLASH_ESCAPES"
 	compiler := NewMockCompilerContext(false, proc)
 	const sql = `SELECT JSON_SEARCH('["a_b"]', 'one', 'a_b', CONCAT('', ''))`
@@ -203,7 +203,7 @@ func TestBindJSONSearchEscapeDoesNotEvaluateForIndexMaintenance(t *testing.T) {
 }
 
 func TestBindJSONSearchEscapeWithConversionWarning(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().SqlMode = ""
 	compiler := NewMockCompilerContext(false, proc)
 	build := func(escape string) (*Plan, error) {
@@ -222,4 +222,9 @@ func TestBindJSONSearchEscapeWithConversionWarning(t *testing.T) {
 	valid, err := build("LEFT(CONCAT('!', CAST('1x' AS DOUBLE)), 1)")
 	require.NoError(t, err)
 	require.NotNil(t, valid.GetDdl().GetCreateView())
+}
+
+func TestJSONSearchNameIsASCII(t *testing.T) {
+	require.True(t, isJSONSearchName("JsOn_SeArCh"))
+	require.False(t, isJSONSearchName("json_ſearch"))
 }
