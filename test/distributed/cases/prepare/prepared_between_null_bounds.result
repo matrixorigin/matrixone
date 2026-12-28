@@ -83,6 +83,11 @@ set @time_upper = null;
 execute between_temporal using @time_lower, @time_upper, @time_lower, @time_upper;
 ➤ d[93,26,0]  ¦  fused[-6,8,0]  ¦  expanded[-6,8,0]  𝄀
 2024-01-01 12:34:56.123400000  ¦  0  ¦  0  𝄀
+2024-01-01 12:34:56.123600000  ¦  0  ¦  0
+set @time_lower = '2024-01-01 12:34:56.123000';
+execute between_temporal using @time_lower, @time_upper, @time_lower, @time_upper;
+➤ d[93,26,0]  ¦  fused[-6,8,0]  ¦  expanded[-6,8,0]  𝄀
+2024-01-01 12:34:56.123400000  ¦  null  ¦  null  𝄀
 2024-01-01 12:34:56.123600000  ¦  null  ¦  null
 deallocate prepare between_temporal;
 set session time_zone = @between_saved_time_zone;
