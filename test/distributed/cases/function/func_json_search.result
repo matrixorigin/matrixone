@@ -440,7 +440,7 @@ CREATE TABLE t_json_search_ctas AS SELECT JSON_SEARCH('{"a":"x"}', 'one', 'x') A
 INSERT INTO t_json_search_ctas SELECT JSON_SEARCH('{"a":"x"}', 'one', 'y');
 SELECT loc FROM t_json_search_ctas ORDER BY loc IS NULL;
 ➤ loc[-1,2147483647,0]  𝄀
-"$.a"
+"$.a"  𝄀
 null
 DROP TABLE t_json_search_ctas;
 SELECT COUNT(*) AS residue
