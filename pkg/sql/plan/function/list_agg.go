@@ -277,7 +277,9 @@ var supportedAggInNewFramework = []FuncNew{
 			}
 			key := inputs[0]
 			val := inputs[1]
-			if key.Oid == types.T_any {
+			// JSON object keys are strings. Cast integer keys before aggregation so
+			// both constant and column inputs use the normal SQL formatter.
+			if key.Oid == types.T_any || key.IsIntOrUint() {
 				key = types.T_varchar.ToType()
 			}
 			if !key.Oid.IsMySQLString() {
