@@ -4050,24 +4050,19 @@ func TestAbortObservationInstallsBarrierSynchronouslyBeforeWorkerRuns(t *testing
 		require.NoError(t, err)
 		defer func() { require.NoError(t, active.Rollback(ctx)) }()
 
-		// Hold the active transaction's shard so the abort worker cannot finish
-		// its scan yet. markAllActiveTxnAborted must install the admission
-		// barrier synchronously before returning, preventing new transactions
-		// from slipping past the fence before the worker wakes up.
-		activeShard := client.getActiveTxnShard(string(active.Txn().ID))
-		activeShard.Lock()
-		unlocked := false
-		defer func() {
-			if !unlocked {
-				activeShard.Unlock()
-			}
-		}()
-
+		// Join the abort worker without closing the client. Only the producer
+		// can install the barrier until this test drains the wakeup below.
+		client.stopper.Stop()
 		client.markAllActiveTxnAborted()
 		client.mu.RLock()
-		barrierInstalled := client.mu.waitMarkAllActiveAbortedC != nil
+		barrier := client.mu.waitMarkAllActiveAbortedC
 		client.mu.RUnlock()
-		require.True(t, barrierInstalled, "markAllActiveTxnAborted must install the barrier synchronously")
+		require.NotNil(t, barrier, "markAllActiveTxnAborted must install the barrier synchronously")
+		select {
+		case <-barrier:
+			t.Fatal("abort barrier closed before the worker ran")
+		default:
+		}
 
 		waitCtx := &observedWaitContext{
 			Context: ctx,
@@ -4084,8 +4079,12 @@ func TestAbortObservationInstallsBarrierSynchronouslyBeforeWorkerRuns(t *testing
 			t.Fatal("New did not block on the synchronously installed abort barrier")
 		}
 
-		activeShard.Unlock()
-		unlocked = true
+		select {
+		case <-client.abortC:
+			client.drainAbortObservations(ctx)
+		default:
+			t.Fatal("missing abort worker wakeup")
+		}
 
 		var created txnCreateResult
 		select {
@@ -4145,14 +4144,25 @@ func TestQueuedWaitActiveTxnNotPromotedWhileAbortBarrierActive(t *testing.T) {
 			t.Fatal("abort worker did not reach Resume")
 		}
 
-		// Releasing the active user slot while the abort barrier is active must
-		// NOT promote the queued waiter before Resume completes.
+		// Rollback releases the user slot synchronously. While Resume is
+		// blocked, the waiter must still be queued with no slot reserved.
 		require.NoError(t, active.Rollback(ctx))
-		select {
-		case got := <-queuedC:
-			t.Fatalf("queued txn was promoted before Resume finished: op=%v err=%v", got.op, got.err)
-		case <-time.After(50 * time.Millisecond):
-		}
+		client.mu.RLock()
+		barrier := client.mu.waitMarkAllActiveAbortedC
+		users := client.mu.users
+		queued := client.mu.waitActiveTxns.size
+		head := client.mu.waitActiveTxns.head
+		client.mu.RUnlock()
+		require.NotNil(t, barrier)
+		require.Zero(t, users)
+		require.Equal(t, 1, queued)
+		require.NotNil(t, head)
+		waiter := head.reset.waiter
+		require.NotNil(t, waiter)
+		waiter.mu.Lock()
+		state := waiter.mu.state
+		waiter.mu.Unlock()
+		require.Equal(t, activeTxnQueued, state)
 
 		releaseResume()
 		var got txnCreateResult
@@ -4164,14 +4174,15 @@ func TestQueuedWaitActiveTxnNotPromotedWhileAbortBarrierActive(t *testing.T) {
 		require.NoError(t, got.err)
 		require.NotNil(t, got.op)
 		queuedOp := got.op.(*txnOperator)
+		require.Same(t, head, queuedOp)
 		queuedOp.mu.Lock()
 		queuedOp.mu.txn.Mode = txn.TxnMode_Optimistic
 		queuedOp.mu.Unlock()
 		require.True(t, txnMarkedAborted(queuedOp))
 		require.NoError(t, got.op.Rollback(ctx))
 		client.mu.RLock()
-		users := client.mu.users
-		queued := client.mu.waitActiveTxns.size
+		users = client.mu.users
+		queued = client.mu.waitActiveTxns.size
 		client.mu.RUnlock()
 		require.Zero(t, users)
 		require.Zero(t, queued)
