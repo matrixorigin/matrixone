@@ -992,6 +992,36 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	// DELETE-driven updates lock their referenced keys during match discovery.
 	isUpdate := delCtx.updateColLength > 0
 	resolvedUpdate := isUpdate && builder.deleteFKActions != nil
+	// An incoming CASCADE must own its complete self-referential row set
+	// before this table's delete and downstream FK branches are registered.
+	// Direct DELETE keeps its root and descendant sources separate for row count.
+	if !isUpdate && delCtx.isFkRecursionCall && !delCtx.selfCascadeExpanded && !delCtx.cascadeClosureResolved {
+		selfCascadeFks := make([]*plan.ForeignKeyDef, 0, len(delCtx.tableDef.Fkeys))
+		for _, fk := range delCtx.tableDef.Fkeys {
+			if fk.ForeignTbl == 0 && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
+				selfCascadeFks = append(selfCascadeFks, fk)
+			}
+		}
+		if len(selfCascadeFks) > 0 {
+			if delCtx.rowIdPos < 0 {
+				return moerr.NewInternalError(builder.GetContext(),
+					"self-referencing cascade root rowid is unavailable")
+			}
+			closureNodeID, err := appendSelfReferCascadeSource(
+				builder, bindCtx, delCtx.objRef, delCtx.tableDef, selfCascadeFks,
+				delCtx.sourceStep, delCtx.sourceTag, int32(delCtx.rowIdPos), true)
+			if err != nil {
+				return err
+			}
+			delCtx.sourceStep = builder.appendStep(closureNodeID)
+			delCtx.sourceTag = 0
+			if len(builder.qry.Nodes[closureNodeID].BindingTags) > 0 {
+				delCtx.sourceTag = builder.qry.Nodes[closureNodeID].BindingTags[0]
+			}
+			delCtx.selfCascadeExpanded = true
+			builder.qry.HasForeignKeyAction = true
+		}
+	}
 	if delCtx.isFkRecursionCall && len(delCtx.tableDef.RefChildTbls) > 0 && !resolvedUpdate && !delCtx.cascadeClosureResolved {
 		lockedSourceID := appendDeleteSourceScan()
 		var err error
@@ -1013,6 +1043,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 	// Direct writes own affected rows. Cascade deletes have a separate source,
 	// and an FK update's old image belongs to its own delete/insert pair.
+	mergedRegisteredSource := false
 	sourceKey := deleteSourceKey{tableID: delCtx.tableDef.TblId, cascade: builder.deleteFKActions != nil && delCtx.isFkRecursionCall}
 	step, registered := builder.deleteSteps[sourceKey]
 	if !delCtx.skipTargetDelete && !resolvedUpdate && !(registered && delCtx.disjointFkSetNullAction) {
@@ -1143,7 +1174,13 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				}
 			}
 			builder.deleteSteps[sourceKey] = endStep
-			return nil
+			if isUpdate {
+				return nil
+			}
+			// The existing DELETE step now owns both sources. Continue with the
+			// newly added source so its downstream FK actions are still planned,
+			// but do not emit a second physical DELETE for the same table.
+			mergedRegisteredSource = true
 		} else {
 			builder.deleteSteps[sourceKey] = delCtx.sourceStep
 		}
@@ -1162,7 +1199,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		return err
 	}
 
-	if !delCtx.skipTargetDelete {
+	if !delCtx.skipTargetDelete && !mergedRegisteredSource {
 		accountId, err := ctx.GetAccountId()
 		if err != nil {
 			return err
@@ -1181,7 +1218,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 
 	lastNodeId := appendDeleteSourceScan()
-	if !delCtx.skipTargetDelete {
+	if !delCtx.skipTargetDelete && !mergedRegisteredSource {
 		// create delete index plans
 		err = buildDeleteIndexPlans(ctx, builder, bindCtx, delCtx)
 		if err != nil {
@@ -1297,10 +1334,10 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					childRowIdPos = idx
 				}
 			}
-			excludeExplicitDeleteTargets := func(scanNodeID int32) (int32, error) {
+			excludeDeleteTargets := func(scanNodeID int32, includeCascades bool) (int32, error) {
 				if actions := builder.deleteFKActions; actions != nil {
-					if resolvedUpdate || len(actions.explicitRowIDs) > 1 || len(actions.explicitRowIDs[childTableDef.TblId]) > 1 {
-						return actions.excludeDeletedRows(builder, bindCtx, scanNodeID, childScanTag, childTableDef.TblId, childRowIdPos, resolvedUpdate)
+					if includeCascades || len(actions.explicitRowIDs) > 1 || len(actions.explicitRowIDs[childTableDef.TblId]) > 1 {
+						return actions.excludeDeletedRows(builder, bindCtx, scanNodeID, childScanTag, childTableDef.TblId, childRowIdPos, includeCascades)
 					}
 				}
 				return scanNodeID, nil
@@ -1374,7 +1411,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			setNullDeleteSourcePending := false
 
 			combinedSelfCascade := make(map[*plan.ForeignKeyDef]struct{})
-			if !isUpdate && childTableDef.TblId == delCtx.tableDef.TblId && !delCtx.isFkRecursionCall {
+			if !isUpdate && childTableDef.TblId == delCtx.tableDef.TblId && !delCtx.selfCascadeExpanded {
 				selfCascadeFks := make([]*plan.ForeignKeyDef, 0, len(matchingFks))
 				for _, fk := range matchingFks {
 					if fk.ForeignTbl == 0 && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
@@ -1405,7 +1442,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					}
 					lastNodeId, err = appendSelfReferCascadeSource(
 						builder, bindCtx, childObjRef, childTableDef, selfCascadeFks,
-						delCtx.sourceStep, cascadeRootTag, int32(delCtx.rowIdPos))
+						delCtx.sourceStep, cascadeRootTag, int32(delCtx.rowIdPos), false)
 					if err != nil {
 						return err
 					}
@@ -1454,6 +1491,14 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				}
 				if _, ok := combinedSelfCascade[fk]; ok {
 					continue
+				}
+				if mergedRegisteredSource {
+					// Existing CASCADE/SET NULL branches were rewired to the union
+					// above. Rebuild only non-mutating checks for the newly merged
+					// source, or those branches would apply the same rows twice.
+					if fk.OnDelete == plan.ForeignKeyDef_CASCADE || fk.OnDelete == plan.ForeignKeyDef_SET_NULL {
+						continue
+					}
 				}
 				//child table fk self refer
 				//if the child table in the delete table list, something must be done
@@ -1569,18 +1614,20 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					}
 
 					var refAction plan.ForeignKeyDef_RefAction
+					guardSelfCascade := false
 					if isUpdate {
 						refAction = fk.OnUpdate
 					} else {
 						refAction = fk.OnDelete
-						// A cascade from another table only selects its direct children.
-						// Expanding those rows here would bypass downstream checks on
-						// the already registered delete source. Reject referenced rows
-						// while still allowing leaves and an already expanded root.
+						// If this self-cascade edge has not been expanded into the
+						// delete source, treat surviving dependents as RESTRICT. Rows
+						// already covered by the source are excluded below; an expanded
+						// source has already included the full self-cascade closure.
 						if fkSelfReferCond && delCtx.isFkRecursionCall && refAction == plan.ForeignKeyDef_CASCADE {
 							if delCtx.selfCascadeExpanded {
 								continue
 							}
+							guardSelfCascade = true
 							refAction = plan.ForeignKeyDef_RESTRICT
 						}
 					}
@@ -1733,7 +1780,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							ProjectList: childScanProject,
 							BindingTags: childBindingTags,
 						}, bindCtx)
-						rightId, err = excludeExplicitDeleteTargets(rightId)
+						rightId, err = excludeDeleteTargets(rightId, resolvedUpdate || guardSelfCascade)
 						if err != nil {
 							return err
 						}
@@ -1836,7 +1883,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							}
 							break
 						}
-						rightId, err = excludeExplicitDeleteTargets(rightId)
+						rightId, err = excludeDeleteTargets(rightId, resolvedUpdate)
 						if err != nil {
 							return err
 						}
@@ -1975,7 +2022,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							ProjectList: childScanProject,
 							BindingTags: childBindingTags,
 						}, bindCtx)
-						childScanID, err = excludeExplicitDeleteTargets(childScanID)
+						childScanID, err = excludeDeleteTargets(childScanID, resolvedUpdate)
 						if err != nil {
 							return err
 						}
@@ -2313,8 +2360,9 @@ func appendAggNodeForFkJoin(builder *QueryBuilder, bindCtx *BindContext, lastNod
 // self-referencing ON DELETE CASCADE edge. Statement roots seed the fixpoint;
 // the recursive member uses an OR-of-edges predicate, so a path may switch
 // foreign keys at every level. UNION DISTINCT deduplicates by the complete row
-// image (including rowid), terminating cycles and converging paths. Roots are
-// removed once, after the fixpoint, before delete ownership is handed off.
+// image (including rowid), terminating cycles and converging paths. Callers can
+// keep roots in the closure for an incoming cascade, or remove them after the
+// fixpoint when direct DELETE owns the root rows separately.
 func appendSelfReferCascadeSource(
 	builder *QueryBuilder,
 	bindCtx *BindContext,
@@ -2324,6 +2372,7 @@ func appendSelfReferCascadeSource(
 	oldRowsSourceStep int32,
 	oldRowsSourceTag int32,
 	oldRowIDPos int32,
+	includeRoots bool,
 ) (int32, error) {
 	if oldRowsSourceStep < 0 || int(oldRowsSourceStep) >= len(builder.qry.Steps) {
 		return 0, moerr.NewInternalError(
@@ -2332,7 +2381,7 @@ func appendSelfReferCascadeSource(
 	if oldRowsSourceTag == 0 {
 		return appendSelfReferCascadeSourceLocal(
 			builder, bindCtx, childObjRef, childTableDef, fks,
-			oldRowsSourceStep, oldRowIDPos)
+			oldRowsSourceStep, oldRowIDPos, includeRoots)
 	}
 
 	rowIDPos := int32(-1)
@@ -2424,11 +2473,13 @@ func appendSelfReferCascadeSource(
 		builder.preserveScanProjection = make(map[int32]struct{})
 	}
 	builder.preserveScanProjection[lastNodeID] = struct{}{}
-	lastNodeID, err = appendExcludeSelfReferCascadeRoots(
-		builder, bindCtx, lastNodeID, cteTag, rowIDPos,
-		rootSnapshotStep, oldRowsSourceTag, oldRowIDPos)
-	if err != nil {
-		return 0, err
+	if !includeRoots {
+		lastNodeID, err = appendExcludeSelfReferCascadeRoots(
+			builder, bindCtx, lastNodeID, cteTag, rowIDPos,
+			rootSnapshotStep, oldRowsSourceTag, oldRowIDPos)
+		if err != nil {
+			return 0, err
+		}
 	}
 	// RECURSIVE_CTE uses UNION DISTINCT over the complete row image (including
 	// rowid), so the closure is already deduplicated. Keeping the tagged image
@@ -2468,6 +2519,7 @@ func appendSelfReferCascadeSourceLocal(
 	fks []*ForeignKeyDef,
 	oldRowsSourceStep int32,
 	oldRowIDPos int32,
+	includeRoots bool,
 ) (int32, error) {
 	rootSourceScanID := appendSinkScanNode(builder, bindCtx, oldRowsSourceStep)
 	rootSnapshotSinkID := appendSinkNode(builder, bindCtx, rootSourceScanID)
@@ -2542,11 +2594,13 @@ func appendSelfReferCascadeSourceLocal(
 	cteSourceStep = builder.appendStep(cteSinkID)
 
 	lastNodeID := appendSinkScanNode(builder, bindCtx, cteSourceStep)
-	lastNodeID, err = appendExcludeSelfReferCascadeRootsLocal(
-		builder, bindCtx, lastNodeID, rowIDPos,
-		rootSnapshotStep, oldRowIDPos)
-	if err != nil {
-		return 0, err
+	if !includeRoots {
+		lastNodeID, err = appendExcludeSelfReferCascadeRootsLocal(
+			builder, bindCtx, lastNodeID, rowIDPos,
+			rootSnapshotStep, oldRowIDPos)
+		if err != nil {
+			return 0, err
+		}
 	}
 	return appendAggNodeForFkJoin(builder, bindCtx, lastNodeID), nil
 }
