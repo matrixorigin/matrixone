@@ -207,7 +207,7 @@ func GetTransferMap(rowCnt int) []api.TransferDestPos {
 var ErrNoMoreBlocks = moerr.NewInternalErrorNoCtx("no more blocks")
 
 // ErrMergeTargetDropped aborts all inputs, unlike ErrNoMoreBlocks.
-var ErrMergeTargetDropped = errors.New("merge target table or database dropped")
+var ErrMergeTargetDropped = moerr.NewInternalErrorNoCtx("merge target table or database dropped")
 
 // TransferTable holds the block-to-block row mapping produced by a merge or flush.
 // It supports two formats:
