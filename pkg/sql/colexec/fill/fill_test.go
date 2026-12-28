@@ -16,6 +16,7 @@ package fill
 
 import (
 	"bytes"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -147,19 +148,6 @@ func makeTestCases(t *testing.T) []fillTestCase {
 			proc: testutil.NewProcessWithMPool(t, "", mpool.MustNewZero()),
 			arg: &Fill{
 				FillType: plan.Node_LINEAR,
-				FillVal: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-							Isnull: false,
-							Value: &plan.Literal_I64Val{
-								I64Val: 1,
-							},
-						}},
-						Typ: plan.Type{
-							Id: int32(types.T_int64),
-						},
-					},
-				},
 				OperatorBase: vm.OperatorBase{
 					OperatorInfo: vm.OperatorInfo{
 						Idx:     0,
@@ -966,45 +954,6 @@ func TestOpType(t *testing.T) {
 	require.Equal(t, vm.Fill, (&Fill{}).OpType())
 }
 
-func TestResetColRefRecursesIntoFunctionArgs(t *testing.T) {
-	expr := &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{RelPos: 3, ColPos: 4},
-						},
-					},
-					{
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Args: []*plan.Expr{
-									{
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{RelPos: 5, ColPos: 6},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	resetColRef(expr, 0)
-
-	outerCol := expr.GetF().Args[0].GetCol()
-	require.Equal(t, int32(-1), outerCol.RelPos)
-	require.Equal(t, int32(0), outerCol.ColPos)
-
-	innerCol := expr.GetF().Args[1].GetF().Args[0].GetCol()
-	require.Equal(t, int32(-1), innerCol.RelPos)
-	require.Equal(t, int32(0), innerCol.ColPos)
-}
-
 func TestProcessValueFillsNullsWithConstantVector(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
@@ -1130,53 +1079,6 @@ func TestProcessDefaultPassesThroughBatchAndStops(t *testing.T) {
 	require.Nil(t, result.Batch)
 }
 
-func TestLinearFillValueUsesExpressionForNonDecimal128(t *testing.T) {
-	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
-	defer proc.Free()
-
-	input := batch.NewWithSize(1)
-	input.SetVector(0, testutil.MakeInt64Vector([]int64{10, 0, 30}, []uint64{1}, proc.Mp()))
-	input.SetRowCount(3)
-	defer input.Clean(proc.Mp())
-
-	resultVec := vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixed(resultVec, int64(20), false, proc.Mp()))
-	defer resultVec.Free(proc.Mp())
-
-	ctr := &container{
-		bats: []*batch.Batch{input},
-		exes: []colexec.ExpressionExecutor{
-			&fillStubExpressionExecutor{result: resultVec},
-		},
-	}
-
-	vec, owned, err := linearFillValue(ctr, proc, 0, input, 0, input, 2)
-	require.NoError(t, err)
-	require.False(t, owned)
-	require.Same(t, resultVec, vec)
-	require.Equal(t, int64(20), vector.GetFixedAtNoTypeCheck[int64](vec, 0))
-}
-
-type fillStubExpressionExecutor struct {
-	result *vector.Vector
-}
-
-func (s *fillStubExpressionExecutor) Eval(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
-	return s.result, nil
-}
-
-func (s *fillStubExpressionExecutor) EvalWithoutResultReusing(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
-	return s.result, nil
-}
-
-func (s *fillStubExpressionExecutor) ResetForNextQuery() {}
-
-func (s *fillStubExpressionExecutor) Free() {}
-
-func (s *fillStubExpressionExecutor) IsColumnExpr() bool {
-	return false
-}
-
 func TestConsumeNextStabilizesSelfAliasedVarlenSources(t *testing.T) {
 	mpool.EnableDebugPoisonOnFree()
 	defer mpool.DisableDebugPoisonOnFree()
@@ -1291,6 +1193,47 @@ func TestConsumeNextReleasesSnapshotOnWriteFailure(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func (s *fillStubExpressionExecutor) TypeName() string {
-	return "fillStubExpressionExecutor"
+func TestLinearMidpointBounds(t *testing.T) {
+	mp := mpool.MustNewZero()
+	checkMidpoint(t, mp, types.T_uint64.ToType(), uint64(math.MaxUint64-5), math.MaxUint64-1, math.MaxUint64-3)
+	checkMidpoint(t, mp, types.T_uint64.ToType(), uint64(math.MaxUint64-1), math.MaxUint64, math.MaxUint64-1)
+	checkMidpoint(t, mp, types.T_uint32.ToType(), uint32(10), 13, 12)
+	checkMidpoint(t, mp, types.T_int64.ToType(), int64(math.MinInt64), math.MaxInt64, -1)
+	checkMidpoint(t, mp, types.T_int64.ToType(), int64(math.MinInt64), math.MinInt64+1, math.MinInt64)
+	checkMidpoint(t, mp, types.T_int64.ToType(), int64(1<<53), 1<<53+2, 1<<53+1)
+	checkMidpoint(t, mp, types.T_int8.ToType(), int8(-10), 13, 2)
+	checkMidpoint(t, mp, types.T_float32.ToType(), float32(math.MaxFloat32), math.MaxFloat32, math.MaxFloat32)
+	checkMidpoint(t, mp, types.T_float64.ToType(), math.MaxFloat64, math.MaxFloat64, math.MaxFloat64)
+	checkMidpoint(t, mp, types.T_float64.ToType(), -1.4e308, 1.4e308, 0)
+	checkMidpoint(t, mp, types.T_float64.ToType(), math.SmallestNonzeroFloat64, math.SmallestNonzeroFloat64, math.SmallestNonzeroFloat64)
+	checkMidpoint(t, mp, types.New(types.T_decimal64, 18, 2), types.Decimal64(423).Minus(), types.Decimal64(522).Minus(), types.Decimal64(473).Minus())
+
+	dec := types.New(types.T_decimal128, 38, 8)
+	a, err := types.ParseDecimal128("999999999999999999999999999999.12345678", 38, 8)
+	require.NoError(t, err)
+	b, err := types.ParseDecimal128("999999999999999999999999999999.12345677", 38, 8)
+	require.NoError(t, err)
+	checkMidpoint(t, mp, dec, a, b, a)
+	checkMidpoint(t, mp, dec, a.Minus(), b.Minus(), a.Minus())
+	checkMidpoint(t, mp, dec, a, b.Minus(), types.Decimal128FromInt64(1))
+	require.Zero(t, mp.CurrNB())
+}
+
+// Exercise both the pending-run write and spill replay's in-place right endpoint.
+func checkMidpoint[T types.Number](t *testing.T, mp *mpool.MPool, typ types.Type, a, b, want T) {
+	t.Helper()
+	v := vector.NewVec(typ)
+	defer v.Free(mp)
+	var zero T
+	for _, pair := range [][2]T{{a, b}, {b, a}} {
+		v.CleanOnlyData()
+		require.NoError(t, vector.AppendFixed(v, pair[0], false, mp))
+		require.NoError(t, vector.AppendFixed(v, zero, true, mp))
+		require.NoError(t, vector.AppendFixed(v, pair[1], false, mp))
+		for _, dst := range []int{1, 2} {
+			require.NoError(t, setLinearMidpoint(linearCell{v, dst}, linearCell{v, 0}, linearCell{v, 2}))
+			require.False(t, v.IsNull(uint64(dst)))
+			require.Equal(t, want, vector.GetFixedAtNoTypeCheck[T](v, dst))
+		}
+	}
 }

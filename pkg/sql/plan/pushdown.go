@@ -65,6 +65,21 @@ func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*
 	}
 	var exprs []*plan.Expr
 	switch node.NodeType {
+	case plan.Node_FILL:
+		if node.FillType != plan.Node_LINEAR {
+			return filters, nil
+		}
+		// A predicate on a filled value or window boundary must see the
+		// midpoint and both its neighbours. Group keys have a separate tag
+		// and can still eliminate whole groups below the window.
+		for _, filter := range filters {
+			if len(node.BindingTags) == 0 || containsTag(filter, node.BindingTags[0]) || !exprCanRemoveProject(filter) {
+				keep = append(keep, filter)
+			} else {
+				push = append(push, filter)
+			}
+		}
+		return push, keep
 	case plan.Node_PROJECT:
 		exprs = node.ProjectList
 	case plan.Node_AGG:

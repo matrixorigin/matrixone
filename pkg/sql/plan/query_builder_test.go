@@ -2256,7 +2256,7 @@ func TestTimeWindowFillAggregateTypes(t *testing.T) {
 		}
 		require.NotNil(t, fill)
 		require.Len(t, fill.AggList, 2)
-		require.Len(t, fill.FillVal, 2)
+		require.Empty(t, fill.FillVal)
 	}
 	for _, mode := range []string{"prev", "next", "value, 'missing'"} {
 		_, err := runOneStmt(mock, t, "select _wstart,max(label) from tw interval(ts,1,minute) gapfill(partition) fill("+mode+")")
