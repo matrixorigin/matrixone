@@ -53,11 +53,16 @@ func TestSharedExistsScan(t *testing.T) {
 		// Five rows per key. The first two agree, the third has a different
 		// value and UNKNOWN predicate, the fourth a NULL value. Some groups
 		// straddle 8192-row blocks, including the first nonzero winning key.
-		exec(`insert into f select result div 5, result%5,
-    case result%5 when 2 then -1 when 3 then null else 7 end,
-    case when result%5=2 then null when result%5<2 and (result div 5)%1638=0 then 1 else 0 end,0
-    from generate_series(0,655359) g`)
-		exec("select mo_ctl('dn','flush','shared_exists_scan.f')")
+		// Flush disjoint ranges. A parallel load in one statement may create
+		// overlapping objects, for which only the ordinary plan is valid.
+		const chunk = 81920
+		for i := range 8 {
+			exec(fmt.Sprintf(`insert into f select result div 5, result%%5,
+    case result%%5 when 2 then -1 when 3 then null else 7 end,
+    case when result%%5=2 then null when result%%5<2 and (result div 5)%%1638=0 then 1 else 0 end,0
+    from generate_series(%d,%d) g`, i*chunk, (i+1)*chunk-1))
+			exec("select mo_ctl('dn','flush','shared_exists_scan.f')")
+		}
 		exec("analyze table f(k,l,v,x,y)")
 		const q = `select a.k,a.v from f a where a.x>a.y
     and exists (select 1 from f b where b.k=a.k and b.v<>a.v)
@@ -76,6 +81,7 @@ func TestSharedExistsScan(t *testing.T) {
 			require.NoError(t, rows.Err())
 			return result.String()
 		}
+		firstKey := 0
 		check := func(rows *sql.Rows, err error) {
 			t.Helper()
 			require.NoError(t, err)
@@ -88,11 +94,12 @@ func TestSharedExistsScan(t *testing.T) {
 			}
 			require.NoError(t, rows.Err())
 			var want [][2]int
-			for k := 0; k < 131072; k += 1638 {
+			for k := firstKey; k < 131072; k += 1638 {
 				want = append(want, [2]int{k, 7}, [2]int{k, 7})
 			}
 			require.Equal(t, want, got)
 		}
+		require.Contains(t, explain("explain verbose "+q), "Shared witness")
 		const physical = "explain phyplan analyze " + q
 		for _, dop := range []int{1, 10} {
 			exec(fmt.Sprintf("set max_dop=%d", dop))
@@ -112,7 +119,10 @@ func TestSharedExistsScan(t *testing.T) {
 		exec("begin")
 		exec("insert into f values (0,5,8,1,0)")
 		require.NotContains(t, explain(physical), "WitnessInputRows")
+		firstKey = 1638
+		check(stmt.QueryContext(ctx))
 		exec("rollback")
+		firstKey = 0
 		check(stmt.QueryContext(ctx))
 	})
 }
