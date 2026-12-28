@@ -1199,10 +1199,10 @@ func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter
 	}
 	switch {
 	case wide:
-		// IP indexes over native bytes have the identity mapping. A trained
+		// Indexes over native bytes have the identity mapping. A trained
 		// quantizer would require different score units.
 		if (kind == usearch.I8 || kind == usearch.U8) && !storedAsIs(query, kind, idx.Bounds) {
-			return nil, shardScores{}, moerr.NewInternalErrorNoCtx("hnsw integer inner product requires native byte storage")
+			return nil, shardScores{}, moerr.NewInternalErrorNoCtx("wide hnsw scores require native byte storage")
 		}
 		keys, scores.wide, err = usearchex.FilteredSearch64(idx.Index, ptr, limit, membership, exact)
 	case membership == nil:

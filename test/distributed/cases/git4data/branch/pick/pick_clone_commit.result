@@ -1,0 +1,170 @@
+drop snapshot if exists g34787hi;
+drop snapshot if exists g34787lo;
+drop snapshot if exists g34787old;
+drop database if exists guard34787_copy;
+drop database if exists guard34787;
+create database guard34787;
+use guard34787;
+create table parent(k int primary key,v int);
+insert into parent values(1,5),(2,5),(3,5),(4,5),(6,5);
+create table arr(k int primary key,v vecf32(2));
+insert into arr values(1,'[1,2]');
+create snapshot g34787old for account sys;
+update parent set v=8 where k=4;
+begin;
+update parent set v=10 where k=1;
+insert into parent values(5,10);
+update arr set v='[3,4]' where k=1;
+data branch create table child from parent;
+data branch create database guard34787_copy from guard34787;
+update child set v=15 where k in (1,2,6);
+update parent set v=15 where k=1;
+delete from child where k=3;
+update guard34787_copy.arr set v='[9,9]' where k=1;
+commit;
+data branch create table historic from parent{snapshot='g34787old'};
+create table rp(k int primary key,v int);
+insert into rp values(1,10),(2,20),(3,30),(4,40);
+data branch create table rc from rp;
+alter table rp algorithm=instant, rename column v to w;
+update rc set v=94 where k=4;
+create table kp(k int primary key,v int);
+insert into kp values(1,10),(2,20);
+begin;
+data branch create table kc from kp;
+update kc set v=92 where k=2;
+alter table kc algorithm=instant, rename column k to tmp_name;
+alter table kc algorithm=instant, rename column v to k;
+alter table kc algorithm=instant, rename column tmp_name to v;
+commit;
+alter table kc algorithm=instant, rename column k to tmp_name;
+alter table kc algorithm=instant, rename column v to k;
+alter table kc algorithm=instant, rename column tmp_name to v;
+alter table kp algorithm=instant, rename column k to id;
+alter table kc algorithm=instant, rename column k to ck;
+alter table kc algorithm=instant, rename column v to cv;
+create table mp(a int,b int,v int,primary key(a,b));
+insert into mp values(1,1,10),(1,2,20);
+begin;
+data branch create table mc from mp;
+alter table mc algorithm=instant, rename column a to tmp_name;
+alter table mc algorithm=instant, rename column b to a;
+alter table mc algorithm=instant, rename column tmp_name to b;
+commit;
+alter table mc algorithm=instant, rename column a to tmp_name;
+alter table mc algorithm=instant, rename column b to a;
+alter table mc algorithm=instant, rename column tmp_name to b;
+alter table mp algorithm=instant, rename column b to part_id;
+alter table mc algorithm=instant, rename column a to ca;
+create table sp(k int primary key,a int,b int);
+insert into sp values(1,10,20),(2,10,20);
+begin;
+data branch create table sc from sp;
+update sc set a=20,b=10 where k=2;
+alter table sc algorithm=instant, rename column a to tmp_name;
+alter table sc algorithm=instant, rename column b to a;
+alter table sc algorithm=instant, rename column tmp_name to b;
+commit;
+alter table sc algorithm=instant, rename column a to tmp_name;
+alter table sc algorithm=instant, rename column b to a;
+alter table sc algorithm=instant, rename column tmp_name to b;
+create snapshot g34787lo for account sys;
+update parent set v=52 where k<>6;
+delete from parent where k=6;
+update arr set v='[5,6]' where k=1;
+update rp set w=51+k;
+update kp set v=60+id;
+update mp set v=70+part_id;
+update sp set a=52;
+create snapshot g34787hi for account sys;
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(1);
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(1,4) when conflict skip;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(2) when conflict fail;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(3) when conflict skip;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(5) when conflict fail;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(6) when conflict skip;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+select k,v from child order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  15  𝄀
+2  ¦  15  𝄀
+4  ¦  8  𝄀
+5  ¦  10  𝄀
+6  ¦  15
+data branch pick parent into historic between snapshot g34787lo and g34787hi keys(4);
+select k,v from historic where k=4;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  52
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(4) when conflict skip;
+select k,v from child where k=4;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  52
+data branch pick parent into child between snapshot g34787lo and g34787hi keys(1,3,5,6) when conflict accept;
+select k,v from child order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  52  𝄀
+2  ¦  15  𝄀
+3  ¦  52  𝄀
+4  ¦  52  𝄀
+5  ¦  52
+data branch pick arr into guard34787_copy.arr between snapshot g34787lo and g34787hi when conflict fail;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+select k,v from guard34787_copy.arr;
+➤ k[4,32,0]  ¦  v[12,2,0]  𝄀
+1  ¦  [9, 9]
+data branch pick arr into guard34787_copy.arr between snapshot g34787lo and g34787hi when conflict accept;
+select k,v from guard34787_copy.arr;
+➤ k[4,32,0]  ¦  v[12,2,0]  𝄀
+1  ¦  [5, 6]
+data branch pick rp into rc between snapshot g34787lo and g34787hi keys(1);
+data branch pick rp into rc between snapshot g34787lo and g34787hi keys(2) when conflict fail;
+data branch pick rp into rc between snapshot g34787lo and g34787hi keys(3,4) when conflict skip;
+select k,v from rc order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  52  𝄀
+2  ¦  53  𝄀
+3  ¦  54  𝄀
+4  ¦  94
+data branch pick rp into rc between snapshot g34787lo and g34787hi keys(4) when conflict accept;
+select k,v from rc where k=4;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  55
+data branch pick kp into kc between snapshot g34787lo and g34787hi keys(1) when conflict fail;
+data branch pick kp into kc between snapshot g34787lo and g34787hi keys(2) when conflict skip;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+select ck,cv from kc order by ck;
+➤ ck[4,32,0]  ¦  cv[4,32,0]  𝄀
+1  ¦  61  𝄀
+2  ¦  92
+data branch pick kp into kc between snapshot g34787lo and g34787hi keys(2) when conflict accept;
+select ck,cv from kc where ck=2;
+➤ ck[4,32,0]  ¦  cv[4,32,0]  𝄀
+2  ¦  62
+data branch pick mp into mc between snapshot g34787lo and g34787hi keys((1,2)) when conflict skip;
+select ca,b,v from mc order by ca,b;
+➤ ca[4,32,0]  ¦  b[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  10  𝄀
+1  ¦  2  ¦  72
+data branch pick sp into sc between snapshot g34787lo and g34787hi keys(1) when conflict fail;
+data branch pick sp into sc between snapshot g34787lo and g34787hi keys(2) when conflict skip;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+select k,a,b from sc order by k;
+➤ k[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  𝄀
+1  ¦  52  ¦  20  𝄀
+2  ¦  20  ¦  10
+drop snapshot g34787hi;
+drop snapshot g34787lo;
+drop snapshot g34787old;
+drop database guard34787_copy;
+drop database guard34787;
+select count(*) as remaining_databases from mo_catalog.mo_database where account_id=0 and datname in ('guard34787','guard34787_copy');
+➤ remaining_databases[-5,64,0]  𝄀
+0
+select count(*) as remaining_snapshots from mo_catalog.mo_snapshots where sname in ('g34787lo','g34787hi','g34787old') or database_name in ('guard34787','guard34787_copy');
+➤ remaining_snapshots[-5,64,0]  𝄀
+0

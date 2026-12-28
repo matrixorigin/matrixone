@@ -54,11 +54,11 @@
 +            result.distance_offset = metric_kind() == metric_kind_t::ip_k ? 1 : 0;
 +            return search_result_t{std::move(result), std::move(lock)};
 +        }
-         if (auto dot = metric_.byte_dot()) {
+         if (auto distance = metric_.byte_distance()) {
 --- a/include/usearch/index_plugins.hpp
 +++ b/include/usearch/index_plugins.hpp
 @@ -2943,2 +2943,4 @@
-     using byte_dot_t = std::int64_t (*)(byte_t const*, byte_t const*, std::size_t);
+     using byte_distance_t = std::int64_t (*)(byte_t const*, byte_t const*, std::size_t);
 +    using float_dot_t = float (*)(byte_t const*, byte_t const*, std::size_t);
 +    using wide_score_t = double (*)(byte_t const*, byte_t const*, std::size_t);
      using result_t = distance_punned_t;
@@ -66,12 +66,12 @@
 
 +    float_dot_t float_dot_ = nullptr;
 +    wide_score_t wide_score_ = nullptr;
-     byte_dot_t byte_dot_ = nullptr;
+     byte_distance_t byte_distance_ = nullptr;
 @@ -2980,2 +2984,4 @@
 
 +    inline float_dot_t float_dot() const noexcept { return float_dot_; }
 +    inline wide_score_t wide_score() const noexcept { return wide_score_; }
-     inline byte_dot_t byte_dot() const noexcept { return byte_dot_; }
+     inline byte_distance_t byte_distance() const noexcept { return byte_distance_; }
 @@ -3014,2 +3020,13 @@
 
 +        // Keep search scores independent of the float graph construction metric.
@@ -117,14 +117,14 @@
 +        return -dot((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
 +    if (auto score = metric.wide_score())
 +        return score((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
-     if (auto dot = metric.byte_dot())
+     if (auto distance = metric.byte_distance())
 @@ -532,3 +536,7 @@
      usearch_metric_kind_t metric_kind, usearch_error_t* error) {
 -    return (usearch_distance_t)usearch_distance_f64(vector_first, vector_second, scalar_kind, dimensions, metric_kind, error);
 +    metric_punned_t metric(dimensions, metric_kind_to_cpp(metric_kind), scalar_kind_to_cpp(scalar_kind));
 +    (void)error;
-+    if (auto dot = metric.byte_dot())
-+        return 1.0 - dot((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
++    if (auto distance = metric.byte_distance())
++        return distance((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
 +    return metric((byte_t const*)vector_first, (byte_t const*)vector_second);
  }
 --- a/c/CMakeLists.txt
@@ -139,21 +139,21 @@
 +++ b/c/usearch.h
 @@ -417,4 +417,4 @@
 
--// Preserve byte inner products through shard merging.
+-// Preserve integer scores through shard merging.
 -USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
 +// Floating IP returns -dot, integer IP returns 1-dot. F64 L2 returns the full square.
 +USEARCH_EXPORT size_t usearch_ranked_search_f64(                                 //
      usearch_index_t index,                                                     //
 @@ -473,4 +473,4 @@
 
--// Preserve byte inner products through shard merging.
+-// Preserve integer scores through shard merging.
 -USEARCH_EXPORT double usearch_distance_f64(       //
 +// Floating IP returns -dot, integer IP returns 1-dot. F64 L2 returns the full square.
 +USEARCH_EXPORT double usearch_rank_score_f64(       //
      void const* vector_first, void const* vector_second,  //
 --- /dev/null
 +++ b/c/score_f64.cpp
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,33 @@
 +#include <usearch/index_dense.hpp>
 +
 +namespace unum {
@@ -163,7 +163,13 @@
 +    auto x = reinterpret_cast<double const*>(a);
 +    auto y = reinterpret_cast<double const*>(b);
 +    double sum = 0;
-+    for (std::size_t i = 0; i != n; ++i)
++    // Match InnerProductUnrolled: rounding each block before adding it
++    // to the running total matters when large terms cancel across blocks.
++    std::size_t i = 0;
++    for (; i + 8 <= n; i += 8)
++        sum += x[i] * y[i] + x[i+1] * y[i+1] + x[i+2] * y[i+2] + x[i+3] * y[i+3] +
++               x[i+4] * y[i+4] + x[i+5] * y[i+5] + x[i+6] * y[i+6] + x[i+7] * y[i+7];
++    for (; i != n; ++i)
 +        sum += x[i] * y[i];
 +    return -sum;
 +}

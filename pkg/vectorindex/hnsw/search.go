@@ -149,21 +149,38 @@ func (s *HnswSearch[T]) Search(sqlproc *sqlexec.SqlProcess, anyquery any, rt vec
 	return s.searchOnce(sqlproc, query, indexCounts, limit, rt.Membership, exact, rt.OrigFuncName)
 }
 
-// Both dot and USearch's 1-dot must fit exactly in a float32 integer.
-// The largest positive term is 255*255 or (-128)*(-128). The largest
-// negative magnitude is only 128*127, so 1-dot also fits at the signed
-// cutoff. Native byte IP ranking is integral regardless of output width.
-func needsWideIPOutput[T types.ArrayElement](q []T, cfg usearch.IndexConfig) bool {
-	if cfg.Metric != usearch.InnerProduct {
-		return false
+type scorePrecision uint8
+
+const (
+	floatScores scorePrecision = iota
+	byteScores
+	wideByteScores
+)
+
+// Native byte ranking uses integral keys. Up to 2^24 float32 slots are
+// exact, but SQL still needs a double square root. Above that bound even
+// the raw score must cross the shard boundary in a wide slot.
+func searchPrecision[T types.ArrayElement](q []T, cfg usearch.IndexConfig, bounds QuantizeBounds) scorePrecision {
+	if !NeedsQuantizeBounds(cfg.Quantization) || !storedAsIs(q, cfg.Quantization, bounds) {
+		return floatScores
 	}
-	switch any(q).(type) {
-	case []int8:
-		return cfg.Quantization == usearch.I8 && len(q) > (1<<24)/(128*128)
-	case []uint8:
-		return cfg.Quantization == usearch.U8 && len(q) > (1<<24)/(255*255)
+	// Both signed and unsigned L2 differences can span the full byte.
+	maxTerm := 255 * 255
+	switch cfg.Metric {
+	case usearch.InnerProduct:
+		// Both dot and 1-dot must fit. The most negative signed product
+		// has magnitude 128*127, leaving room for the extra one.
+		if cfg.Quantization == usearch.I8 {
+			maxTerm = 128 * 128
+		}
+	case usearch.L2sq:
+	default:
+		return floatScores
 	}
-	return false
+	if len(q) > (1<<24)/maxTerm {
+		return wideByteScores
+	}
+	return byteScores
 }
 
 // searchOnce searches every sub-index for its nearest limit keys that membership holds
@@ -191,12 +208,11 @@ func (s *HnswSearch[T]) searchOnce(
 	}
 	heap := vectorindex.NewSearchResultSafeHeap(int(hlimit))
 	cfg := s.Idxcfg.Usearch
-	wideIP := needsWideIPOutput(query, cfg)
+	precision := searchPrecision(query, cfg, s.Indexes[0].Bounds)
 	floatIP := cfg.Metric == usearch.InnerProduct && (cfg.Quantization == usearch.F64 ||
 		cfg.Quantization == usearch.F32 || cfg.Quantization == usearch.F16 || cfg.Quantization == usearch.BF16)
 	wideL2 := cfg.Metric == usearch.L2sq && cfg.Quantization == usearch.F64
-	wide := wideIP || floatIP || wideL2
-	origMetric := metric.DistFuncNameToMetricType[origFuncName]
+	wide := precision == wideByteScores || floatIP || wideL2
 
 	nthread := int(vectorindex.GetConcurrency(0))
 	if nthread > len(s.Indexes) {
@@ -233,6 +249,11 @@ func (s *HnswSearch[T]) searchOnce(
 	// buffers back-to-front to produce ascending (nearest-first) order.
 	n := heap.Len()
 	reskeys := make([]int64, n)
+	origMetric := metric.DistFuncNameToMetricType[origFuncName]
+	transform := metric.DistanceTransformHnsw
+	if precision != floatScores {
+		transform = metric.DistanceTransformHnsw64
+	}
 	resdistances := make([]float64, n)
 	for i := n - 1; i >= 0; i-- {
 		srif := heap.Pop()
@@ -247,11 +268,8 @@ func (s *HnswSearch[T]) searchOnce(
 			resdistances[i] = metric.RoundDistanceToElemDomain(sr.Distance)
 		case wideL2 && origMetric == metric.Metric_L2sqDistance:
 			resdistances[i] = sr.Distance
-		case wideIP:
-			// Match scalar inner_product (-dot) without the float vector round trip.
-			resdistances[i] = sr.Distance - 1
 		default:
-			resdistances[i] = metric.DistanceTransformHnsw(sr.Distance, origMetric, cfg.Metric)
+			resdistances[i] = transform(sr.Distance, origMetric, cfg.Metric)
 		}
 	}
 
