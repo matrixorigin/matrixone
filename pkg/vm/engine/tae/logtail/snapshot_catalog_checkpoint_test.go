@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -109,6 +110,27 @@ func TestSnapshotMetaSaveAppendError(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 		})
 	}
+}
+
+func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("legacy-snapshot", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	data := containers.BuildBatch(objectInfoSchemaAttr, objectInfoSchemaTypes, containers.Options{Allocator: mp})
+	defer data.Close()
+	delta := containers.BuildBatch(objectInfoSchemaAttr, objectInfoSchemaTypes, containers.Options{Allocator: mp})
+	defer delta.Close()
+	_, err = writeSnapshotBatches("legacy.snap", fs, data, delta)
+	require.NoError(t, err)
+	_, err = NewSnapshotMeta().SaveTableInfo("legacy.acct", fs)
+	require.NoError(t, err)
+	require.NoError(t, NewSnapshotMeta().ReadMeta(ctx, "legacy.snap", fs))
+	recovered, err := LoadScanMeta(ctx, "legacy.snap", "legacy.acct", fs)
+	require.NoError(t, err)
+	require.Nil(t, recovered)
 }
 
 func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {

@@ -1542,17 +1542,8 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 		return 0, err
 	}
 
-	// Replay picks the newest snapshot file. Even an empty snapshot must
-	// supersede older files that still reference retired catalog objects.
-	if len(sm.pendingCatalog.objects) == 0 && len(sm.pendingCatalog.tombstones) == 0 {
-		if delta.Length() == 0 {
-			return writeSnapshotBatches(name, fs, data)
-		}
-		return writeSnapshotBatches(name, fs, data, delta)
-	}
-
-	// Keep the legacy data and delta blocks at positions 0 and 1, including
-	// an empty delta when the optional mo_tables pair follows.
+	// Empty pending blocks distinguish a fully drained scan from a legacy
+	// snapshot that never tracked cross-checkpoint catalog references.
 	pending := newObjectBatch()
 	defer pending.Close()
 	if err := appendSnapshotObjects(pending, catalog2.MO_TABLES_ID, sm.pendingCatalog.objects, mp); err != nil {
@@ -1595,9 +1586,7 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 }
 
 func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, mp *mpool.MPool) (uint32, error) {
-	if len(sm.tables) == 0 {
-		return 0, nil
-	}
+	// An empty index must be distinguishable from a lost account file.
 	newTableBatch := func() *containers.Batch {
 		return containers.BuildBatch(tableInfoSchemaAttr, tableInfoSchemaTypes, containers.Options{Allocator: mp})
 	}
@@ -1826,23 +1815,53 @@ func (sm *SnapshotMeta) Rebuild(
 }
 
 func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservice.FileService) error {
+	reader, blocks, err := openSnapshot(ctx, name, fs)
+	if err != nil {
+		return err
+	}
+	return sm.readSnapshotBlocks(ctx, reader, blocks)
+}
+
+// LoadScanMeta returns a complete scan or nil for a legacy snapshot that
+// cannot certify the catalog. Never publish a partially restored table index.
+func LoadScanMeta(ctx context.Context, snap, acct string, fs fileservice.FileService) (*SnapshotMeta, error) {
+	reader, blocks, err := openSnapshot(ctx, snap, fs)
+	if err != nil || len(blocks) != 4 {
+		return nil, err
+	}
+	// Resolve special table IDs before interpreting the snapshot blocks.
+	sm := NewSnapshotMeta()
+	if err := sm.ReadTableInfo(ctx, acct, fs); err != nil {
+		return nil, err
+	}
+	if err := sm.readSnapshotBlocks(ctx, reader, blocks); err != nil {
+		return nil, err
+	}
+	return sm, nil
+}
+
+func openSnapshot(ctx context.Context, name string, fs fileservice.FileService) (*ioutil.BlockReader, []objectio.BlockObject, error) {
 	select {
 	case <-ctx.Done():
-		return context.Cause(ctx)
+		return nil, nil, context.Cause(ctx)
 	default:
 	}
 
 	reader, err := ioutil.NewFileReaderNoCache(fs, name)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	bs, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if len(bs) != 1 && len(bs) != 2 && len(bs) != 4 {
-		return moerr.NewInternalErrorf(ctx, "unexpected snapshot metadata block count %d", len(bs))
+		return nil, nil, moerr.NewInternalErrorf(ctx, "unexpected snapshot metadata block count %d", len(bs))
 	}
+	return reader, bs, nil
+}
+
+func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, reader *ioutil.BlockReader, bs []objectio.BlockObject) error {
 	idxes := make([]uint16, len(objectInfoSchemaAttr))
 	for i := range objectInfoSchemaAttr {
 		idxes[i] = uint16(i)
@@ -1898,6 +1917,9 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	var pending specialTableInfo
 	pending.init()
 	for i, objects := range []map[objectio.Segmentid]*objectInfo{pending.objects, pending.tombstones} {
+		if bs[2+i].GetRows() == 0 {
+			continue
+		}
 		b, release, err := reader.LoadColumns(ctx, idxes, nil, bs[2+i].GetID(), common.DebugAllocator)
 		if err != nil {
 			return err
@@ -1938,6 +1960,9 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 		idxes[i] = uint16(i)
 	}
 	for id, block := range bs {
+		if block.GetRows() == 0 {
+			continue
+		}
 		var mobat *batch.Batch
 		var release func()
 		if id == int(AObjectDelIdx) {

@@ -17,10 +17,12 @@ package gc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	catalog2 "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -32,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
@@ -107,12 +110,29 @@ func (*replayCheckpointRunner) GetAllCheckpointsForBackup(*checkpoint.Checkpoint
 }
 
 type scanCheckpointRunner struct {
-	checkpoint.Runner
+	replayCheckpointRunner
 	entries []*checkpoint.CheckpointEntry
 }
 
-func (r *scanCheckpointRunner) ICKPSeekLT(types.TS, int) []*checkpoint.CheckpointEntry {
-	return r.entries
+func (r *scanCheckpointRunner) MinIncrementalCheckpoint() *checkpoint.CheckpointEntry {
+	return r.entries[0]
+}
+
+func (r *scanCheckpointRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry {
+	return checkpoint.NewCheckpointEntry("", types.TS{}, types.BuildTS(50, 0), checkpoint.ET_Global)
+}
+
+func (*scanCheckpointRunner) GetCatalog() *catalog.Catalog { return nil }
+
+func (r *scanCheckpointRunner) ICKPSeekLT(ts types.TS, limit int) []*checkpoint.CheckpointEntry {
+	var entries []*checkpoint.CheckpointEntry
+	for _, entry := range r.entries {
+		start := entry.GetStart()
+		if start.GE(&ts) && len(entries) < limit {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
 }
 
 func (r *mergeReadFailureRunner) GetCompacted() *checkpoint.CheckpointEntry { return nil }
@@ -301,6 +321,8 @@ func TestCheckpointReplayUsesOnlyProvenMetadata(t *testing.T) {
 			oldSnapshot := ioutil.EncodeSnapshotMetadataName(start, committedEnd)
 			_, err = logtail.NewSnapshotMeta().SaveMeta(ioutil.MakeGCFullName(oldSnapshot), baseFS)
 			require.NoError(t, err)
+			_, err = logtail.NewSnapshotMeta().SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, committedEnd)), baseFS)
+			require.NoError(t, err)
 			newSnapshot := ioutil.EncodeSnapshotMetadataName(types.BuildTS(11, 0), uncommittedEnd)
 			_, err = logtail.NewSnapshotMeta().SaveMeta(ioutil.MakeGCFullName(newSnapshot), baseFS)
 			require.NoError(t, err)
@@ -324,10 +346,10 @@ func TestCheckpointReplayUsesOnlyProvenMetadata(t *testing.T) {
 			if tc.withProof {
 				require.NotNil(t, watermark)
 				require.Equal(t, committedEnd, watermark.GetEnd())
-				require.False(t, cleaner.mutation.replayNeedsScanRebuild)
+				require.True(t, cleaner.catalogCaughtUpLocked())
 			} else {
 				require.Nil(t, watermark)
-				require.True(t, cleaner.mutation.replayNeedsScanRebuild)
+				require.False(t, cleaner.catalogCaughtUpLocked())
 				buffer := MakeGCWindowBuffer(mpool.MB)
 				defer buffer.Close(mp)
 				cleaner.mutation.Lock()
@@ -339,34 +361,61 @@ func TestCheckpointReplayUsesOnlyProvenMetadata(t *testing.T) {
 	}
 }
 
+func writeCatalogCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, start, end int64, tid uint64) *checkpoint.CheckpointEntry {
+	t.Helper()
+	packer := types.NewPacker()
+	defer packer.Close()
+	row, err := catalog2.GenCreateTableTuple(catalog2.Table{
+		TableId: tid, DatabaseId: 50, DatabaseName: "db", TableName: fmt.Sprintf("t%d", tid),
+	}, mp, packer)
+	require.NoError(t, err)
+	defer row.Clean(mp)
+	seq := make([]uint16, len(row.Vecs))
+	for i := range seq {
+		seq[i] = uint16(i)
+	}
+	commit := vector.NewVec(objectio.TSType)
+	row.Vecs = append(row.Vecs, commit)
+	require.NoError(t, vector.AppendFixed(commit, types.BuildTS(end-1, 0), false, mp))
+	writer := ioutil.ConstructWriter(0, append(seq, objectio.SEQNUM_COMMITTS), -1, false, false, fs)
+	writer.SetAppendable()
+	_, err = writer.WriteBatch(row)
+	require.NoError(t, err)
+	_, _, err = writer.Sync(t.Context())
+	require.NoError(t, err)
+	object := writer.GetObjectStats(objectio.WithAppendable())
+	bat := ckputil.NewObjectListBatch()
+	defer bat.Clean(mp)
+	packer.Reset()
+	ckputil.EncodeCluser(packer, catalog2.MO_TABLES_ID, ckputil.ObjectType_Data, object.ObjectName().ObjectId(), false)
+	values := []any{uint32(0), uint64(catalog2.MO_CATALOG_ID), uint64(catalog2.MO_TABLES_ID), ckputil.ObjectType_Data,
+		object[:], types.BuildTS(start+1, 0), types.TS{}, packer.Bytes()}
+	for col, value := range values {
+		require.NoError(t, vector.AppendAny(bat.Vecs[col], value, false, mp))
+	}
+	bat.SetRowCount(1)
+	sinker := ckputil.NewDataSinker(mp, fs, ioutil.WithMemorySizeThreshold(mpool.MB))
+	defer sinker.Close()
+	require.NoError(t, sinker.Write(t.Context(), bat))
+	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
+	location, _, err := data.Sync(t.Context(), fs)
+	require.NoError(t, err)
+	entry := createMockCheckpointEntry(start, end)
+	entry.SetLocation(location, location)
+	return entry
+}
+
 func TestCheckpointScanPreservesDependenciesAfterAmbiguousMetadataWrite(t *testing.T) {
 	ctx := t.Context()
 	mp := common.DebugAllocator
-	baseFS, err := fileservice.NewMemoryFS("gc-scan-ambiguous-window", fileservice.DisabledCacheConfig, nil)
+	baseFS, err := fileservice.NewFileService(ctx, fileservice.Config{
+		Name: "gc-scan-ambiguous-window", Backend: "DISK", DataDir: t.TempDir(), Cache: fileservice.DisabledCacheConfig,
+	}, nil)
 	require.NoError(t, err)
 	defer baseFS.Close(ctx)
 
-	cat := catalog.MockCatalog(nil)
-	defer cat.Close()
-	db, err := cat.CreateDBEntry("gc_scan", "", "", nil)
-	require.NoError(t, err)
-	table, err := db.CreateTableEntry(catalog.MockSchema(2, 0), nil, nil)
-	require.NoError(t, err)
-	id := objectio.NewObjectid()
-	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
-	require.NoError(t, objectio.SetObjectStatsLocation(stats, objectio.BuildLocation(
-		objectio.BuildObjectNameWithObjectID(&id), objectio.NewExtent(0, 0, 1, 1), 1, 0)))
-	_, err = table.CreateCommittedObject(types.BuildTS(50, 0), &objectio.CreateObjOpt{Stats: stats}, nil)
-	require.NoError(t, err)
-
-	start, end := types.BuildTS(1, 0), types.BuildTS(100, 0)
-	data, err := logtail.IncrementalCheckpointDataFactory(start, end, 0, baseFS)(cat)
-	require.NoError(t, err)
-	defer data.Close()
-	location, _, err := data.Sync(ctx, baseFS)
-	require.NoError(t, err)
-	entry := checkpoint.NewCheckpointEntry("", start, end, checkpoint.ET_Incremental)
-	entry.SetLocation(location, location)
+	entry := writeCatalogCheckpoint(t, baseFS, mp, 1, 100, 1001)
+	start, end := entry.GetStart(), entry.GetEnd()
 	windowPath := ioutil.MakeGCFullName(ioutil.EncodeGCMetadataName(start, end))
 	injectedWrite := errors.New("metadata write returned an error after publication")
 	injectedDelete := errors.New("ambiguous metadata delete failed")
@@ -418,7 +467,36 @@ func TestCheckpointScanPreservesDependenciesAfterAmbiguousMetadataWrite(t *testi
 	require.NotNil(t, restarted.GetScanWaterMark())
 	require.Equal(t, end, restarted.GetScanWaterMark().GetEnd())
 	require.NotNil(t, restarted.GetScannedWindow())
-	require.NotEmpty(t, restarted.mutation.snapshotMeta.GetAllTableIDs())
+	require.Contains(t, restarted.mutation.snapshotMeta.GetAllTableIDs(), uint64(1001))
+	// LocalFS retries a same-name write by deleting the old file first.
+	// Restart in that gap, while the previous window is still visible.
+	stale := ioutil.EncodeAcctMetadataName(types.TS{}, entry.GetStart())
+	_, err = logtail.NewSnapshotMeta().SaveTableInfo(ioutil.MakeGCFullName(stale), baseFS)
+	require.NoError(t, err)
+	account := ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(entry.GetStart(), entry.GetEnd()))
+	interrupted := false
+	fs.writeAfterFault = nil
+	fs.deleteFault = func(path string) error {
+		if path != account || interrupted {
+			return nil
+		}
+		interrupted = true
+		require.NoError(t, baseFS.Delete(ctx, path))
+		recovery := NewCheckpointCleaner(ctx, "gc-retry", baseFS, nil, &replayCheckpointRunner{}).(*checkpointCleaner)
+		defer recovery.Stop()
+		require.NoError(t, recovery.Replay(ctx))
+		require.NotNil(t, recovery.GetScannedWindow())
+		require.Nil(t, recovery.GetScanWaterMark())
+		require.False(t, recovery.catalogCaughtUpLocked())
+		return nil
+	}
+	cleaner.mutation.Lock()
+	defer cleaner.mutation.Unlock()
+	err, _ = cleaner.tryScanLocked(ctx, buffer, func(*checkpoint.CheckpointEntry) bool { return true })
+	require.NoError(t, err)
+	require.True(t, interrupted)
+	require.Contains(t, cleaner.mutation.snapshotMeta.GetAllTableIDs(), uint64(1001))
+
 }
 
 func TestGCWindowScanProofMergeAndEncoding(t *testing.T) {
@@ -621,4 +699,91 @@ func TestGCSpillCleanupPreservesFilterError(t *testing.T) {
 	})
 	require.ErrorIs(t, err, failure)
 	require.Empty(t, files)
+}
+
+func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
+	for _, limit := range []int{1, 4} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewMemoryFS("gc-rescan", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			runner := &scanCheckpointRunner{}
+			for end := int64(10); end <= 40; end += 10 {
+				tid := uint64(1000 + end)
+				entry := writeCatalogCheckpoint(t, fs, mp, end-10, end, tid)
+				runner.entries = append(runner.entries, entry)
+			}
+			// A dropped object whose table identity is only available in batch three.
+			row := NewObjectTableBatch()
+			defer row.Clean(mp)
+			id := objectio.NewObjectid()
+			stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+			for i, v := range []any{stats[:], types.BuildTS(31, 0), types.BuildTS(38, 0), uint64(1), uint64(1030)} {
+				require.NoError(t, vector.AppendAny(row.Vecs[i], v, false, mp))
+			}
+			row.SetRowCount(1)
+			writer := ioutil.ConstructWriter(ObjectTableVersion, ObjectTableSeqnums, ObjectTablePrimaryKeyIdx, true, false, fs)
+			_, err = writer.WriteBatch(row)
+			require.NoError(t, err)
+			_, _, err = writer.Sync(ctx)
+			require.NoError(t, err)
+			window := NewGCWindow(mp, fs)
+			window.tsRange.end = types.BuildTS(40, 0)
+			_, err = window.writeMetaForRemainings(ctx, []objectio.ObjectStats{writer.GetObjectStats(objectio.WithCNCreated())})
+			require.NoError(t, err)
+			window.Close()
+			buffer := MakeGCWindowBuffer(mpool.MB)
+			defer buffer.Close(mp)
+			restart := func() *checkpointCleaner {
+				t.Helper()
+				c := NewCheckpointCleaner(ctx, "gc-rescan", fs, nil, runner, WithMaxScanCheckpointCount(limit)).(*checkpointCleaner)
+				c.mp = mp
+				require.NoError(t, c.Replay(ctx))
+				return c
+			}
+			scan := func(c *checkpointCleaner) bool {
+				t.Helper()
+				c.mutation.Lock()
+				defer c.mutation.Unlock()
+				err, allowed := c.tryScanLocked(ctx, buffer, func(*checkpoint.CheckpointEntry) bool { return true })
+				require.NoError(t, err)
+				return allowed
+			}
+			c := restart()
+			defer c.Stop()
+			require.Nil(t, c.GetScanWaterMark())
+
+			for scanned := 0; scanned < len(runner.entries); scanned += limit {
+				if scanned == 1 {
+					// The first partial scan has a proof, but the legacy window survives.
+					c = restart()
+					defer c.Stop()
+					require.NotNil(t, c.GetScanWaterMark())
+					require.Equal(t, runner.entries[0].GetEnd(), c.GetScanWaterMark().GetEnd())
+				}
+				require.False(t, scan(c))
+				require.NotNil(t, c.GetScanWaterMark())
+				require.Equal(t, runner.entries[scanned+limit-1].GetEnd(), c.GetScanWaterMark().GetEnd())
+				if scanned+limit == len(runner.entries) {
+					require.True(t, c.catalogCaughtUpLocked())
+				}
+			}
+			require.True(t, scan(c))
+			require.Contains(t, c.mutation.snapshotMeta.GetAllTableIDs(), uint64(1030))
+			horizon := runner.MaxGlobalCheckpoint().GetEnd()
+			for _, bound := range []int64{35, 39} {
+				pitrs := logtail.NewPitrInfo()
+				pitrs.GetSnapshotsByLevel(logtail.PitrLevelCluster, 0)[0] = types.BuildTS(bound, 0)
+				filter, err := MakeSnapshotAndPitrFineFilter(&horizon, logtail.NewSnapshotInfo(), pitrs, c.mutation.snapshotMeta, nil, nil, runner)
+				require.NoError(t, err)
+				var reclaim bitmap.Bitmap
+				reclaim.InitWithSize(1)
+				require.NoError(t, filter(ctx, &reclaim, row, mp))
+				require.Equal(t, bound > 38, reclaim.Contains(0), "PITR bound %d, object dropped at 38", bound)
+			}
+		})
+	}
 }
