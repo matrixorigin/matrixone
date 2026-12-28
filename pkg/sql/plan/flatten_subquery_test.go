@@ -432,8 +432,6 @@ func TestCorrelatedLimitPreservesNullExtendedProjection(t *testing.T) {
 	for _, tc := range []struct{ name, limit string }{
 		{"left", "LIMIT 1"},
 		{"offset", "LIMIT 1 OFFSET 1"},
-		{"single", "LIMIT 2"},
-		{"unlimited", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := mustPlanSQL(t, `

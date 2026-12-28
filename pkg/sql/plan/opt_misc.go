@@ -145,8 +145,9 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 
 	switch node.NodeType {
 	case plan.Node_JOIN:
-		leftFlag := flag || nodeNullExtendsChild(node, 0)
-		rightFlag := flag || nodeNullExtendsChild(node, 1)
+		leftFlag := flag || node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_OUTER
+		rightFlag := flag || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_OUTER ||
+			node.JoinType == plan.Node_ASOF_LEFT
 
 		newChildID, childProjMap := builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_JOIN, false, leftFlag, colRefCnt)
 		node.Children[0] = newChildID
