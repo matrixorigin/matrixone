@@ -2022,6 +2022,64 @@ func loadTombstoneHeads(ctx context.Context, streams []*tombstoneBlockIterator) 
 	return group.Wait()
 }
 
+// A visible tombstone object can outlive all the data objects it targets
+// after a rewrite. Only prune when its entire RowID interval is disjoint
+// from this snapshot. TN files still need their commit column validated.
+type tombstoneTargets struct {
+	state    *PartitionState
+	snapshot types.TS
+	visible  []types.Objectid
+}
+
+func (t *tombstoneTargets) mayOverlap(obj *objectio.ObjectEntry) bool {
+	if !obj.GetCNCreated() || obj.GetAppendable() {
+		return true
+	}
+	zm := obj.SortKeyZoneMap()
+	if !zm.IsInited() || zm.GetType() != types.T_Rowid || zm.MaxTruncated() ||
+		len(zm.GetMinBuf()) != types.RowidSize || len(zm.GetMaxBuf()) != types.RowidSize {
+		return true
+	}
+	lo, hi := types.Rowid(zm.GetMinBuf()), types.Rowid(zm.GetMaxBuf())
+	if hi.LT(&lo) {
+		return true
+	}
+	first, last := lo.BorrowObjectID(), hi.BorrowObjectID()
+	if first.EQ(last) {
+		return t.state.IsDataObjectVisible(first, t.snapshot)
+	}
+
+	// The name index uses byte order, but RowIDs compare the file offset
+	// numerically. Build the matching order once, only for multi-object ranges.
+	if t.visible == nil {
+		t.visible = make([]types.Objectid, 0, t.state.dataObjectsNameIndex.Len())
+		iter := t.state.dataObjectsNameIndex.Iter()
+		for ok := iter.First(); ok; ok = iter.Next() {
+			entry := iter.Item()
+			if entry.Visible(t.snapshot) {
+				t.visible = append(t.visible, *entry.ObjectName().ObjectId())
+			}
+		}
+		iter.Release()
+		slices.SortFunc(t.visible, compareObjectIDs)
+	}
+	i, _ := slices.BinarySearchFunc(t.visible, *first, compareObjectIDs)
+	if i < len(t.visible) && t.visible[i].LE(last) {
+		return true
+	}
+	// A CN can persist deletes before the appendable data is flushed.
+	// Any in-memory candidate suffices; next checks its actual visibility.
+	if t.state.rows.Len() == 0 {
+		return false
+	}
+	rows := t.state.rows.Iter()
+	defer rows.Release()
+	pivot := &RowEntry{BlockID: objectio.NewBlockidWithObjectID(first, 0), Time: types.MaxTs()}
+	return rows.Seek(pivot) && rows.Item().BlockID.Object().LE(last)
+}
+
+func compareObjectIDs(a, b types.Objectid) int { return a.Compare(&b) }
+
 // countTombstoneStatsWithMerge uses streaming merge-based deduplication for large datasets
 func (p *PartitionState) countTombstoneStatsWithMerge(
 	ctx context.Context,
@@ -2043,7 +2101,14 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		}
 	}()
 
+	targets := tombstoneTargets{state: p, snapshot: snapshot}
 	for _, obj := range objects {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		if !targets.mayOverlap(&obj) {
+			continue
+		}
 		cnCreated := obj.GetCNCreated()
 		isAppendable := obj.GetAppendable()
 		needCheckCommitTs := !cnCreated || isAppendable
