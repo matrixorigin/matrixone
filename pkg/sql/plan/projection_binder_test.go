@@ -628,84 +628,44 @@ func TestIsNRange(t *testing.T) {
 	}
 }
 
-// TestProjectionBinderMakeFrameConstValue tests makeFrameConstValue function
 func TestProjectionBinderMakeFrameConstValue(t *testing.T) {
 	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 	havingBinder := NewHavingBinder(builder, bindCtx)
 	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
 
-	testCases := []struct {
-		name        string
-		expr        tree.Expr
-		typ         *plan.Type
-		expectError bool
-		checkFunc   func(t *testing.T, expr *plan.Expr, err error)
+	for _, tc := range []struct {
+		name string
+		typ  *plan.Type
+		want types.T
 	}{
-		{
-			name:        "Simple int64 expression with type",
-			expr:        tree.NewNumVal(int64(5), "5", false, tree.P_int64),
-			typ:         &plan.Type{Id: int32(types.T_int64)},
-			expectError: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				require.Equal(t, int32(types.T_int64), expr.Typ.Id)
-			},
-		},
-		{
-			name:        "Expression with nil type - should return as is",
-			expr:        tree.NewNumVal(int64(10), "10", false, tree.P_int64),
-			typ:         nil,
-			expectError: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-			},
-		},
-		{
-			name:        "Expression with different type - should cast",
-			expr:        tree.NewNumVal(int64(5), "5", false, tree.P_int64),
-			typ:         &plan.Type{Id: int32(types.T_float64)},
-			expectError: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				require.Equal(t, int32(types.T_float64), expr.Typ.Id)
-			},
-		},
-		{
-			name:        "Interval expression - should call resetInterval",
-			expr:        tree.NewNumVal(int64(1), "1", false, tree.P_int64),
-			typ:         &plan.Type{Id: int32(types.T_interval)},
-			expectError: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				// This will fail because we need a proper interval expression
-				// But we can test the path
-			},
-		},
-	}
-
-	for _, tc := range testCases {
+		{"integer", &plan.Type{Id: int32(types.T_int64)}, types.T_int64},
+		{"no target", nil, types.T_int64},
+		{"cast", &plan.Type{Id: int32(types.T_float64)}, types.T_float64},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// For interval type, we need to create a proper interval expression
-			if tc.typ != nil && tc.typ.Id == int32(types.T_interval) {
-				// Skip this test case as it requires complex setup
-				t.Skip("Interval expression test requires complex setup")
-				return
-			}
-
-			expr, err := projectionBinder.makeFrameConstValue(tc.expr, tc.typ)
-
-			if tc.expectError {
-				require.Error(t, err)
-			} else {
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			}
+			expr, err := projectionBinder.bindWindowFrameBound(testNumVal(5), tc.typ, rangeUnchanged)
+			require.NoError(t, err)
+			require.Equal(t, int32(tc.want), expr.Typ.Id)
+			require.NotNil(t, expr.GetLit())
 		})
 	}
+
+	t.Run("interval preserves the unit before any order-key cast", func(t *testing.T) {
+		interval := &tree.FuncExpr{
+			Func:     tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("interval")),
+			FuncName: tree.NewCStr("interval", 1),
+			Exprs:    tree.Exprs{testNumVal(5), tree.NewTimeUnitExpr("day")},
+		}
+		typ := types.T_datetime.ToType().PlanType()
+		expr, err := projectionBinder.bindWindowFrameBound(interval, &typ, rangeUnchanged)
+		require.NoError(t, err)
+		require.Equal(t, int32(types.T_interval), expr.Typ.Id)
+		require.NotNil(t, expr.GetList())
+		require.Len(t, expr.GetList().List, 2)
+		require.Equal(t, int64(5), expr.GetList().List[0].GetLit().GetI64Val())
+		require.Equal(t, int64(types.Day), expr.GetList().List[1].GetLit().GetI64Val())
+	})
 }
 
 // TestProjectionBinderBindWinFunc tests BindWinFunc with various scenarios

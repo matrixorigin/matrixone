@@ -99,6 +99,7 @@ type preparedSourceBindingState struct {
 	selectStatement      bool
 	diagnosticCandidates []*Expr
 	decimalFloatProofs   []PreparedDecimalFloatProof
+	rangeProofs          []PreparedRangeProof
 	diagnosticFree       bool
 }
 
@@ -1336,6 +1337,7 @@ type PreparedExecutionPlan struct {
 	FieldTypes           *PreparedFieldTypes
 	DiagnosticCandidates []*Expr
 	DecimalFloatProofs   []PreparedDecimalFloatProof
+	RangeProofs          []PreparedRangeProof
 	DiagnosticFree       bool
 	ValueDependent       bool
 }
@@ -1397,8 +1399,16 @@ func BuildPreparedExecutionPlan(ctx CompilerContext, stmt tree.Statement,
 	p := &Plan{Plan: &plan.Plan_Query{Query: query}, IsPrepare: true}
 	presentPreparedSQLResults(planning, query)
 	state := preparedBindingState(planning)
-	return &PreparedExecutionPlan{TemporalTypes: state.temporalTypes, Plan: p, FieldTypes: state.fieldTypes.result(), DiagnosticCandidates: state.diagnosticCandidates, DecimalFloatProofs: state.decimalFloatProofs,
-		DiagnosticFree: state.diagnosticFree, ValueDependent: state.valueDependent}, nil
+	return &PreparedExecutionPlan{
+		Plan:                 p,
+		TemporalTypes:        state.temporalTypes,
+		FieldTypes:           state.fieldTypes.result(),
+		DiagnosticCandidates: state.diagnosticCandidates,
+		DecimalFloatProofs:   state.decimalFloatProofs,
+		RangeProofs:          state.rangeProofs,
+		DiagnosticFree:       state.diagnosticFree,
+		ValueDependent:       state.valueDependent,
+	}, nil
 }
 
 func (state *preparedSourceBindingState) stringDomainParamLookup(pos int) (any, types.Type, bool) {

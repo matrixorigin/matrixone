@@ -793,6 +793,38 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		return colGroup
 	}
 
+	// MARK and ANTI preserve input equalities even when ON is false or
+	// unknown. Only the deductions made in this ON list must stay local.
+	var inputMap map[[2]int32]int
+	if node.NodeType == plan.Node_JOIN && (node.JoinType == plan.Node_MARK || node.JoinType == plan.Node_ANTI) {
+		inputMap, parentColGroup = colMap, colGroup
+		colMap, colGroup = make(map[[2]int32]int), nil
+	}
+
+	// Copy only referenced groups, so a chain of MARK joins doesn't copy
+	// every earlier input at each step. Path compression below is local.
+	localRoots := make(map[int]int)
+	groupFor := func(col *plan.ColRef) int {
+		key := [2]int32{col.RelPos, col.ColPos}
+		if id, ok := colMap[key]; ok {
+			return id
+		}
+		id := len(colGroup)
+		if root, ok := inputMap[key]; ok {
+			for parentColGroup[root] != root {
+				root = parentColGroup[root]
+			}
+			if local, ok := localRoots[root]; ok {
+				colMap[key] = local
+				return local
+			}
+			localRoots[root] = id
+		}
+		colMap[key] = id
+		colGroup = append(colGroup, id)
+		return id
+	}
+
 	newOnList := make([]*plan.Expr, 0)
 	for _, expr := range node.OnList {
 		if exprf := expr.GetF(); exprf != nil {
@@ -800,18 +832,7 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 				leftcol := exprf.Args[0].GetCol()
 				rightcol := exprf.Args[1].GetCol()
 				if leftcol != nil && rightcol != nil {
-					left, leftok := colMap[[2]int32{leftcol.RelPos, leftcol.ColPos}]
-					if !leftok {
-						left = len(colGroup)
-						colGroup = append(colGroup, left)
-						colMap[[2]int32{leftcol.RelPos, leftcol.ColPos}] = left
-					}
-					right, rightok := colMap[[2]int32{rightcol.RelPos, rightcol.ColPos}]
-					if !rightok {
-						right = len(colGroup)
-						colGroup = append(colGroup, right)
-						colMap[[2]int32{rightcol.RelPos, rightcol.ColPos}] = right
-					}
+					left, right := groupFor(leftcol), groupFor(rightcol)
 					for colGroup[left] != colGroup[colGroup[left]] {
 						colGroup[left] = colGroup[colGroup[left]]
 					}
@@ -838,7 +859,7 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		node.OnList = removeImpliedIntegerJoinConditions(node.OnList)
 	}
 
-	if outerJoin {
+	if outerJoin || inputMap != nil {
 		return parentColGroup
 	}
 	return colGroup
