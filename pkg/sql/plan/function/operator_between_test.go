@@ -229,16 +229,87 @@ func TestOpBetweenRowsFalseDominatesNull(t *testing.T) {
 	}
 }
 
-func TestOpBetweenFixedNullBound(t *testing.T) {
+func TestOpBetweenNullBounds(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	int64Type := types.T_int64.ToType()
+	defer proc.Free()
 
-	checkFunction(t, proc, betweenImpl,
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, true, true}),
-		NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
-		NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
-		NewFunctionTestConstInput(int64Type, []int64{5}, nil),
-	)
+	for _, test := range []struct {
+		name   string
+		typ    types.Type
+		values any
+		low    any
+		high   any
+	}{
+		{"boolean", types.T_bool.ToType(), []bool{false, true, false}, []bool{false}, []bool{true}},
+		{"integer", types.T_int64.ToType(), []int64{1, 2, 0}, []int64{1}, []int64{2}},
+		{"decimal", types.T_decimal64.ToType(), []types.Decimal64{1, 2, 0}, []types.Decimal64{1}, []types.Decimal64{2}},
+		{"text", types.T_varchar.ToType(), []string{"a", "b", ""}, []string{"a"}, []string{"b"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			values := NewFunctionTestInput(test.typ, test.values, []bool{false, false, true})
+			nullBound := NewFunctionTestConstInput(test.typ, test.low, []bool{true})
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, false, true}),
+				values, nullBound, NewFunctionTestConstInput(test.typ, test.low, nil),
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{false, true, true}),
+				values, NewFunctionTestConstInput(test.typ, test.high, nil), nullBound,
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, true, true}),
+				values, nullBound, nullBound,
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil),
+				NewFunctionTestInput(test.typ, test.low, nil),
+				NewFunctionTestConstInput(test.typ, test.high, nil),
+				NewFunctionTestInput(test.typ, test.low, []bool{true}),
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
+				NewFunctionTestInput(test.typ, test.low, nil),
+				NewFunctionTestConstInput(test.typ, test.low, nil),
+				NewFunctionTestInput(test.typ, test.low, []bool{true}),
+			)
+		})
+	}
+}
+
+func TestBetweenDatetimeTimestampNullBounds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	zone := time.FixedZone("+01:00", 3600)
+	proc.GetSessionInfo().TimeZone = zone
+
+	input := func(oid types.T, hours []int, nulls []bool) FunctionTestInput {
+		values := make([]types.Datetime, len(hours))
+		for i, hour := range hours {
+			values[i] = types.DatetimeFromClock(2024, 1, 1, uint8(hour), 0, 0, 0)
+		}
+		if oid == types.T_datetime {
+			return NewFunctionTestInput(oid.ToType(), values, nulls)
+		}
+		timestamps := make([]types.Timestamp, len(values))
+		for i, value := range values {
+			timestamps[i] = value.ToTimestamp(zone)
+		}
+		return NewFunctionTestInput(oid.ToType(), timestamps, nulls)
+	}
+
+	dt, ts := types.T_datetime, types.T_timestamp
+	for _, oids := range [][3]types.T{{dt, dt, ts}, {dt, ts, dt}, {dt, ts, ts}, {ts, dt, dt}, {ts, dt, ts}, {ts, ts, dt}} {
+		t.Run(oids[0].String()+"/"+oids[1].String()+"/"+oids[2].String(), func(t *testing.T) {
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false,
+					[]bool{false, false, false, false, false, false, true},
+					[]bool{false, false, true, true, true, true, false}),
+				input(oids[0], []int{12, 12, 12, 12, 12, 12, 12}, []bool{false, false, false, false, false, true, false}),
+				input(oids[1], []int{11, 13, 11, 11, 11, 13, 11}, []bool{true, false, true, false, true, false, false}),
+				input(oids[2], []int{11, 13, 13, 13, 13, 11, 13}, []bool{false, true, false, true, true, false, false}),
+			)
+		})
+	}
 }
 
 func TestOpBetweenFixedRowBounds(t *testing.T) {

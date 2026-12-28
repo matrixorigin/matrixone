@@ -194,12 +194,18 @@ func opBetweenDatetimeAndTimestampBounds(
 		value, valueNull := valueParam.GetValue(i)
 		lower, lowerNull := lowerParam.GetValue(i)
 		upper, upperNull := upperParam.GetValue(i)
-		if valueNull || lowerNull || upperNull {
+		if valueNull || (lowerNull && upperNull) {
 			resultNulls.Add(i)
 			continue
 		}
 		instant := value.ToTimestamp(zone).TruncateToScale(timestampScale)
-		values[i] = instant >= lower && instant <= upper
+		if (!lowerNull && instant < lower) || (!upperNull && instant > upper) {
+			values[i] = false
+		} else if lowerNull || upperNull {
+			resultNulls.Add(i)
+		} else {
+			values[i] = true
+		}
 	}
 	return nil
 }
@@ -226,11 +232,17 @@ func opBetweenTemporal[
 		value, valueNull := valueParam.GetValue(i)
 		lower, lowerNull := lowerParam.GetValue(i)
 		upper, upperNull := upperParam.GetValue(i)
-		if valueNull || lowerNull || upperNull {
+		if valueNull || (lowerNull && upperNull) {
 			resultNulls.Add(i)
 			continue
 		}
-		values[i] = matchesLower(value, lower) && matchesUpper(value, upper)
+		if (!lowerNull && !matchesLower(value, lower)) || (!upperNull && !matchesUpper(value, upper)) {
+			values[i] = false
+		} else if lowerNull || upperNull {
+			resultNulls.Add(i)
+		} else {
+			values[i] = true
+		}
 	}
 	return nil
 }
@@ -242,19 +254,9 @@ func opBetweenBool(
 	length int,
 ) error {
 	if hasBetweenRowBounds(parameters) {
-		return opBetweenFixedRows(parameters, result, length, func(left, right bool) int {
-			if left == right {
-				return 0
-			}
-			if !left {
-				return -1
-			}
-			return 1
-		})
-	}
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		result.GetResultVector().GetNulls().AddRange(0, uint64(length))
-		return nil
+		return opBetweenFixedRows(parameters, result, length,
+			func(value, lower bool) bool { return value || !lower },
+			func(value, upper bool) bool { return !value || upper })
 	}
 	ivec := parameters[0]
 	icol := vector.MustFixedColWithTypeCheck[bool](ivec)
@@ -335,19 +337,9 @@ func opBetweenFixed[T constraints.Integer | constraints.Float](
 	length int,
 ) error {
 	if hasBetweenRowBounds(parameters) {
-		return opBetweenFixedRows(parameters, result, length, func(left, right T) int {
-			if left < right {
-				return -1
-			}
-			if left > right {
-				return 1
-			}
-			return 0
-		})
-	}
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		result.GetResultVector().GetNulls().AddRange(0, uint64(length))
-		return nil
+		return opBetweenFixedRows(parameters, result, length,
+			func(value, lower T) bool { return value >= lower },
+			func(value, upper T) bool { return value <= upper })
 	}
 	ivec := parameters[0]
 	lval := vector.GetFixedAtWithTypeCheck[T](parameters[1], 0)
@@ -414,11 +406,9 @@ func opBetweenFixedWithFn[T types.FixedSizeTExceptStrType](
 	compareFunc func(v1, v2 T) int,
 ) error {
 	if hasBetweenRowBounds(parameters) {
-		return opBetweenFixedRows(parameters, result, length, compareFunc)
-	}
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		result.GetResultVector().GetNulls().AddRange(0, uint64(length))
-		return nil
+		return opBetweenFixedRows(parameters, result, length,
+			func(value, lower T) bool { return compareFunc(value, lower) >= 0 },
+			func(value, upper T) bool { return compareFunc(value, upper) <= 0 })
 	}
 	ivec := parameters[0]
 	lval := vector.GetFixedAtWithTypeCheck[T](parameters[1], 0)
@@ -487,10 +477,6 @@ func opBetweenBytesWithFunc(
 	if hasBetweenRowBounds(parameters) {
 		return opBetweenBytesRows(parameters, result, length, compareFunc)
 	}
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		result.GetResultVector().GetNulls().AddRange(0, uint64(length))
-		return nil
-	}
 	ivec := parameters[0]
 	lval := parameters[1].GetBytesAt(0)
 	rval := parameters[2].GetBytesAt(0)
@@ -549,15 +535,15 @@ func opBetweenBytesWithFunc(
 }
 
 func hasBetweenRowBounds(parameters []*vector.Vector) bool {
-	return (!parameters[1].IsConst() && parameters[1].Length() > 1) ||
-		(!parameters[2].IsConst() && parameters[2].Length() > 1)
+	return !parameters[1].IsConst() || parameters[1].IsConstNull() ||
+		!parameters[2].IsConst() || parameters[2].IsConstNull()
 }
 
 func opBetweenFixedRows[T types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	length int,
-	compareFunc func(v1, v2 T) int,
+	matchesLower, matchesUpper func(value, bound T) bool,
 ) error {
 	valueParam := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
 	lowerParam := vector.GenerateFunctionFixedTypeParameter[T](parameters[1])
@@ -583,8 +569,8 @@ func opBetweenFixedRows[T types.FixedSizeTExceptStrType](
 			resultNulls.Add(i)
 			continue
 		}
-		lowerFalse := !lowerNull && compareFunc(value, lower) < 0
-		upperFalse := !upperNull && compareFunc(value, upper) > 0
+		lowerFalse := !lowerNull && !matchesLower(value, lower)
+		upperFalse := !upperNull && !matchesUpper(value, upper)
 		if lowerFalse || upperFalse {
 			values[i] = false
 			continue
