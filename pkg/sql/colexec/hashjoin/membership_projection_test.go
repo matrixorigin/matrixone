@@ -436,3 +436,63 @@ func TestHashJoinMembershipReplacesHashMap(t *testing.T) {
 	// Only NULL build keys: the membership is empty and nothing matches.
 	require.Empty(t, run(t, true, []int32{1, 2}, 0, 1))
 }
+
+func TestHashJoinPairMembership(t *testing.T) {
+	for _, kind := range []plan.Node_JoinType{plan.Node_SEMI, plan.Node_ANTI} {
+		t.Run(kind.String(), func(t *testing.T) {
+			typ := types.T_int64.ToType()
+			keys := func() []*plan.Expr { return []*plan.Expr{newExpr(0, typ), newExpr(1, typ)} }
+			tc := newTestCase(t, []types.Type{typ, typ}, []colexec.ResultPos{{Rel: 0, Pos: 2}}, [][]*plan.Expr{keys(), keys()})
+			tc.arg.JoinType, tc.arg.NonEqCond = kind, nil
+			tc.arg.LeftTypes = []types.Type{typ, typ, typ}
+			tc.barg.NeedBatches, tc.barg.NeedAllocateSels = false, false
+			mp := tc.proc.Mp()
+			probe := batch.NewWithTypes(tc.arg.LeftTypes, mp)
+			build := batch.NewWithTypes(tc.arg.RightTypes, mp)
+			t.Cleanup(func() {
+				tc.arg.Reset(tc.proc, false, nil)
+				tc.barg.Reset(tc.proc, false, nil)
+				tc.arg.Free(tc.proc, false, nil)
+				tc.barg.Free(tc.proc, false, nil)
+				probe.Clean(mp)
+				build.Clean(mp)
+				tc.proc.GetMessageBoard().Reset()
+				tc.proc.Free()
+				tc.cancel()
+				require.Zero(t, mp.CurrNB())
+			})
+			require.NoError(t, vector.AppendFixedList(build.Vecs[0], []int64{1, 1, 2}, nil, mp))
+			require.NoError(t, vector.AppendFixedList(build.Vecs[1], []int64{2, 2, 1}, []bool{false, false, true}, mp))
+			build.SetRowCount(3)
+
+			// Exercise the cold iterator, reuse a full chunk and finish with one row.
+			var want []int64
+			for i := range 2*hashmap.UnitLimit + 1 {
+				a := int64(1 + (i+i/hashmap.UnitLimit)%2)
+				require.NoError(t, vector.AppendFixed(probe.Vecs[0], a, false, mp))
+				require.NoError(t, vector.AppendFixed(probe.Vecs[1], 3-a, false, mp))
+				require.NoError(t, vector.AppendFixed(probe.Vecs[2], int64(i), false, mp))
+				if (a == 1) == (kind == plan.Node_SEMI) {
+					want = append(want, int64(i))
+				}
+			}
+			probe.SetRowCount(2*hashmap.UnitLimit + 1)
+			resetChildrenWithBatch(tc.arg, probe)
+			resetHashBuildChildrenWithBatch(tc.barg, build)
+			require.NoError(t, tc.arg.Prepare(tc.proc))
+			require.NoError(t, tc.barg.Prepare(tc.proc))
+			_, err := vm.Exec(tc.barg, tc.proc)
+			require.NoError(t, err)
+			var got []int64
+			for {
+				res, err := vm.Exec(tc.arg, tc.proc)
+				require.NoError(t, err)
+				if res.Batch == nil {
+					break
+				}
+				got = append(got, vector.MustFixedColNoTypeCheck[int64](res.Batch.Vecs[0])...)
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
