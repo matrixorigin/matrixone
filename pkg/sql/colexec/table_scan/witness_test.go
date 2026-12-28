@@ -108,6 +108,49 @@ func TestWitnessReaders(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+func TestWitnessLargeEdges(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := witnessBatch(mp)
+	defer b.Clean(mp)
+	input := &witnessInput{marked: true}
+	readers := []engine.Reader{input}
+	WrapWitnessReaders(readers, witnessSpec, nil)
+	r := readers[0].(*witnessReader)
+	defer r.Close()
+	read := func() bool {
+		t.Helper()
+		end, err := r.Read(t.Context(), []string{"k", "v", "x", "y"}, nil, mp, b)
+		require.NoError(t, err)
+		return end
+	}
+	for range 2 {
+		input.rows = make([][5]int64, 8192)
+		for i := range input.rows {
+			input.rows[i] = [5]int64{1000000, 7, 1, 0, 0}
+		}
+		require.False(t, read())
+		require.Zero(t, b.RowCount())
+	}
+	require.Len(t, r.set.rows, 2)
+	// A different value with UNKNOWN predicate completes the first group.
+	// The next group has a conflict inside a single boundary run.
+	input.rows = [][5]int64{{1000000, 4, 1, 0, 4}, {2000000, 5, 1, 0, 0}, {2000000, 6, 1, 0, 0}}
+	require.False(t, read())
+	input.rows = [][5]int64{{2000000, 5, 1, 0, 0}}
+	require.False(t, read())
+	for range 2 {
+		require.False(t, read())
+		require.Equal(t, 8192, b.RowCount())
+		for j := range b.RowCount() {
+			if r.key.read(b.Vecs[0], j) != 1000000 || r.value.read(b.Vecs[1], j) != 7 {
+				t.Fatal("wrong boundary winner")
+			}
+		}
+	}
+	require.True(t, read())
+}
+
 func TestWitnessSpill(t *testing.T) {
 	require.LessOrEqual(t, maxWitnessRows*len(types.EncodeSlice([]witnessRow{{}})), WitnessSortBytes)
 	ctx := t.Context()

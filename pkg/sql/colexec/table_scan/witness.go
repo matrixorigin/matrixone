@@ -31,12 +31,24 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// The only escaping columns are K and V. The inner predicate has already
-// been evaluated by the time a record enters the shared set.
+// A partial group needs one representative value, chosen from passing
+// rows if any, and two facts about the other values. The layout check
+// bounds the total number of copies by 2^31.
 type witnessRow struct {
-	key   int64
-	value int64
-	pass  bool
+	key, value          int64
+	copies              uint32
+	different, conflict bool
+}
+
+// Merge two nonempty sets of non-NULL values with the same key. A second
+// distinct passing value rejects every candidate, even on another lane.
+func (a *witnessRow) combine(b witnessRow) {
+	a.different = a.different || b.different || a.value != b.value
+	if b.copies != 0 {
+		a.conflict = a.conflict || b.conflict || (a.copies != 0 && a.value != b.value)
+		a.value = b.value
+		a.copies += b.copies
+	}
 }
 
 // WitnessSortBytes is reserved once at plan admission, independent of DOP.
@@ -341,11 +353,42 @@ func (r *witnessReader) nullableGroup(v, x, y *vector.Vector, lo, hi int) {
 	}
 }
 
-// Both boundary runs enter one set, even when every block was ordered.
-// A single run (or any uncertified block) enters once as [0,n).
+// Coalesce consecutive equal keys before taking the shared lock. A key
+// occupying many whole blocks then costs one record per block. This also
+// works for uncertified input: disjoint runs meet again at the final merge.
 func (r *witnessReader) save(ctx context.Context, b *batch.Batch, firstEnd, lastStart int) error {
-	p, s := r.spec, r.set
+	p := r.spec
 	k, v := b.Vecs[p.Key], b.Vecs[p.Value]
+	var local [32]witnessRow
+	n := 0
+	for _, interval := range [2][2]int{{0, firstEnd}, {lastStart, b.RowCount()}} {
+		for i := interval[0]; i < interval[1]; i++ {
+			if k.IsNull(uint64(i)) || v.IsNull(uint64(i)) {
+				continue
+			}
+			a := witnessRow{key: r.key.read(k, i), value: r.value.read(v, i)}
+			if witnessPass(b.Vecs[p.Left], b.Vecs[p.Right], i) {
+				a.copies = 1
+			}
+			r.deferred++
+			if n > 0 && local[n-1].key == a.key {
+				local[n-1].combine(a)
+				continue
+			}
+			if n == len(local) {
+				if err := r.set.add(ctx, local[:]); err != nil {
+					return err
+				}
+				n = 0
+			}
+			local[n] = a
+			n++
+		}
+	}
+	return r.set.add(ctx, local[:n])
+}
+
+func (s *witnessSet) add(ctx context.Context, rows []witnessRow) error {
 	s.Lock()
 	defer s.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -354,23 +397,19 @@ func (r *witnessReader) save(ctx context.Context, b *batch.Batch, firstEnd, last
 	if s.failure != nil {
 		return s.failure
 	}
-	for _, interval := range [2][2]int{{0, firstEnd}, {lastStart, b.RowCount()}} {
-		for i := interval[0]; i < interval[1]; i++ {
-			if k.IsNull(uint64(i)) || v.IsNull(uint64(i)) {
-				continue
-			}
-			if s.rows == nil {
-				s.rows = make([]witnessRow, 0, maxWitnessRows)
-			}
-			if len(s.rows) == maxWitnessRows {
-				if err := s.flush(ctx); err != nil {
-					s.failure = err
-					return err
-				}
-			}
-			s.rows = append(s.rows, witnessRow{r.key.read(k, i), r.value.read(v, i), witnessPass(b.Vecs[p.Left], b.Vecs[p.Right], i)})
-			r.deferred++
+	for len(rows) > 0 {
+		if s.rows == nil {
+			s.rows = make([]witnessRow, 0, maxWitnessRows)
 		}
+		if len(s.rows) == maxWitnessRows {
+			if err := s.flush(ctx); err != nil {
+				s.failure = err
+				return err
+			}
+		}
+		n := min(len(rows), maxWitnessRows-len(s.rows))
+		s.rows = append(s.rows, rows[:n]...)
+		rows = rows[n:]
 	}
 	return nil
 }

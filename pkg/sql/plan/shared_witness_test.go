@@ -44,6 +44,16 @@ func TestWitnessPlans(t *testing.T) {
 		"other table":    func(q *pb.Query) { q.Nodes[spec.Scan].TableDef.TblId++ },
 		"other snapshot": func(q *pb.Query) { q.Nodes[spec.Scan].ScanSnapshot = &pb.Snapshot{} },
 		"null aware":     func(q *pb.Query) { q.Nodes[spec.Anti].NullAwareList = true },
+		"sparse keys": func(q *pb.Query) {
+			for _, pred := range q.Nodes[spec.Semi].OnList {
+				pred.Ndv = 96
+			}
+		},
+		"missing distinct count": func(q *pb.Query) {
+			for _, pred := range q.Nodes[spec.Anti].OnList {
+				pred.Ndv = 0
+			}
+		},
 		"pruned probe": func(q *pb.Query) {
 			for _, n := range q.Nodes {
 				if n.NodeType == pb.Node_TABLE_SCAN && n.NodeId != spec.Scan {

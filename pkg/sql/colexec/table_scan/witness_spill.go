@@ -157,22 +157,18 @@ func (s *witnessSet) startMerge(ctx context.Context) error {
 
 // Consume a complete group. All surviving copies have the same K and V.
 func (s *witnessSet) group(ctx context.Context) (winner witnessRow, count int, err error) {
-	first := s.runs[0].rows[0]
-	different, conflict := false, false
+	winner = s.runs[0].rows[0]
 	for i := 0; len(s.runs) > 0; i++ {
 		if i%8192 == 0 && ctx.Err() != nil {
 			return winner, 0, ctx.Err()
 		}
 		run := &s.runs[0]
 		a := run.rows[0]
-		if a.key != first.key {
+		if a.key != winner.key {
 			break
 		}
-		different = different || a.value != first.value
-		if a.pass {
-			conflict = conflict || (count > 0 && winner.value != a.value)
-			winner = a
-			count++
+		if i > 0 {
+			winner.combine(a)
 		}
 		run.rows = run.rows[1:]
 		if len(run.rows) == 0 {
@@ -188,8 +184,8 @@ func (s *witnessSet) group(ctx context.Context) (winner witnessRow, count int, e
 			heap.Fix(&s.runs, 0)
 		}
 	}
-	if !different || conflict {
-		count = 0
+	if winner.different && !winner.conflict {
+		count = int(winner.copies)
 	}
 	return
 }
