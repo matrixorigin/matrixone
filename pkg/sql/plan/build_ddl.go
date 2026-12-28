@@ -2606,7 +2606,23 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 				return nil, false
 			}
 		}
-		if !preserveRetypedSchemaArgs(oldFn.Args, newFn.Args, changed) {
+		argc := len(oldFn.Args)
+		if id == newID && id == function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload) &&
+			!oldFn.SyntaxExplicitCast && !newFn.SyntaxExplicitCast && len(oldFn.Args) == 2 &&
+			oldFn.Args[1].GetT() != nil && newFn.Args[1].GetT() != nil &&
+			oldFn.Args[1].Typ.Id == newFn.Args[1].Typ.Id &&
+			oldFn.Args[1].Typ.Scale == newFn.Args[1].Typ.Scale &&
+			sameTypeMemberDomain(&oldFn.Args[1].Typ, &newFn.Args[1].Typ) &&
+			sameTypeMemberDomain(&oldCore.Typ, &(*newCore).Typ) &&
+			oldFn.Args[1].Typ.Width == oldFn.Args[0].Typ.Width &&
+			newFn.Args[1].Typ.Width == newFn.Args[0].Typ.Width &&
+			oldCore.Typ.Width == oldFn.Args[1].Typ.Width && (*newCore).Typ.Width == newFn.Args[1].Typ.Width &&
+			!schemaExprColumnTypeIDChanged(oldFn.Args[0], newFn.Args[0]) {
+			// CAST13 validates the whole value. Its width marker is derived from
+			// the input; preserve the freshly validated target on a width retype.
+			argc = 1
+		}
+		if !preserveRetypedSchemaArgs(oldFn.Args[:argc], newFn.Args[:argc], changed) {
 			return nil, false
 		}
 	case oldCore.GetList() != nil && (*newCore).GetList() != nil:

@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -54,9 +55,20 @@ func legacyCollationCast(expr *Expr) *plan.Function {
 		return nil
 	}
 	id := fn.GetFunc().GetObj()
-	if id == function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload) ||
-		id == function.EncodeOverloadID(function.CAST, 0) && fn.Args[0].Typ.Id == int32(types.T_text) {
+	if id == function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload) {
 		return fn
+	}
+	if id == function.EncodeOverloadID(function.CAST, 0) {
+		source := fn.Args[0]
+		charset := persistedTextCollation(expr.Typ.EnumEncoding)
+		if source.Typ.Id == int32(types.T_text) ||
+			(charset == uint32(types.CharsetUTF8) || charset == uint32(types.CharsetUTF8MB4Bin)) &&
+				fn.Args[1].Typ.EnumEncoding == expr.Typ.EnumEncoding &&
+				(types.T(source.Typ.Id) == types.T_blob || types.T(source.Typ.Id) == types.T_binary ||
+					types.T(source.Typ.Id) == types.T_varbinary || source.GetLit().GetIsBin() ||
+					legacyCollationCast(source) != nil) {
+			return fn
+		}
 	}
 	return nil
 }
@@ -64,7 +76,14 @@ func legacyCollationCast(expr *Expr) *plan.Function {
 // Mark only historical calls that actually used one of the old carriers.
 func hasLegacyCollationBinding(fn *plan.Function) bool {
 	if !legacyCollationSlot(fn.GetFunc().GetObj()) {
-		return false
+		fid, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+		switch fid {
+		case function.LIKE, function.REG_MATCH, function.NOT_REG_MATCH,
+			function.REGEXP_LIKE, function.REGEXP_INSTR, function.REGEXP_SUBSTR, function.REGEXP_REPLACE:
+			// These consumers retained their slots but used historical casts.
+		default:
+			return false
+		}
 	}
 	for _, arg := range fn.Args {
 		if legacyCollationCast(arg) != nil {
@@ -127,6 +146,15 @@ func restoreLegacyCollationCall(ctx context.Context, old, rebound *plan.Function
 		if saved.Typ.Id != args[i].Typ.Id {
 			return
 		}
+		// The pinned producer persisted the Unicode planner marker on
+		// literals too. Preserve it for the saved declaration proof before
+		// final plan sanitation maps it to the wire charset.
+		if saved.Typ.EnumEncoding == unicodeCILiteralCollation &&
+			args[i].Typ.EnumEncoding == uint32(types.CharsetUTF8) &&
+			saved.GetLit() != nil && proto.Equal(saved.GetLit(), args[i].GetLit()) {
+			args[i] = DeepCopyExpr(args[i])
+			args[i].Typ.EnumEncoding = saved.Typ.EnumEncoding
+		}
 	}
 	if !restored {
 		return
@@ -150,23 +178,50 @@ func restoreLegacyCollationCall(ctx context.Context, old, rebound *plan.Function
 }
 
 func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr) *Expr {
+	if cast.SyntaxExplicitCast {
+		return nil
+	}
 	input := rebound
-	slot13 := cast.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload)
-	if slot13 {
-		// A preserved CHAR carrier can acquire an ordinary VARCHAR coercion
-		// before the collation call. The old validation cast provided that
-		// carrier directly.
-		core := *schemaExprAfterImplicitCasts(&rebound)
-		next := core.GetF()
-		if next == nil || next.SyntaxExplicitCast || next.GetFunc().GetObj() != cast.GetFunc().GetObj() || len(next.Args) != 2 ||
-			next.Args[0] == nil || next.Args[1].GetT() == nil || !isCharacterPlanOID(types.T(core.Typ.Id)) ||
-			core.Typ.EnumEncoding != saved.Typ.EnumEncoding ||
-			next.Args[1].Typ.EnumEncoding != cast.Args[1].Typ.EnumEncoding {
+	validationID := function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload)
+	slot13 := cast.GetFunc().GetObj() == validationID
+	if nested := legacyCollationCast(cast.Args[0]); nested != nil {
+		if persistedTextCollation(saved.Typ.EnumEncoding) != persistedTextCollation(rebound.Typ.EnumEncoding) {
 			return nil
 		}
-		input = next.Args[0]
+		input = restoreLegacyCollationCast(cast.Args[0], nested, rebound)
+	} else {
+		// The current carrier can have an ordinary character coercion before
+		// the consumer. Align through it without discarding explicit casts.
+		core := rebound
+		for next := core.GetF(); next != nil && next.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) &&
+			len(next.Args) == 2 && next.Args[1].GetT() != nil; next = core.GetF() {
+			if next.SyntaxExplicitCast {
+				return nil
+			}
+			core = next.Args[0]
+		}
+		if !slot13 && core != rebound &&
+			persistedTextCollation(rebound.Typ.EnumEncoding) != persistedTextCollation(saved.Typ.EnumEncoding) {
+			return nil
+		}
+		next := core.GetF()
+		if next.GetFunc().GetObj() == validationID {
+			if next.SyntaxExplicitCast || len(next.Args) != 2 || next.Args[0] == nil || next.Args[1].GetT() == nil ||
+				!isCharacterPlanOID(types.T(core.Typ.Id)) ||
+				persistedTextCollation(core.Typ.EnumEncoding) != persistedTextCollation(saved.Typ.EnumEncoding) ||
+				persistedTextCollation(next.Args[1].Typ.EnumEncoding) != persistedTextCollation(cast.Args[1].Typ.EnumEncoding) {
+				return nil
+			}
+			input = next.Args[0]
+		} else if slot13 || cast.Args[0].Typ.Id != int32(types.T_text) {
+			return nil
+		} else {
+			input = core
+		}
 	}
-	if input.Typ.Id != cast.Args[0].Typ.Id || schemaExprColumnTypeIDChanged(cast.Args[0], input) {
+	if input == nil || input.Typ.Id != cast.Args[0].Typ.Id ||
+		persistedTextCollation(input.Typ.EnumEncoding) != persistedTextCollation(cast.Args[0].Typ.EnumEncoding) ||
+		schemaExprColumnTypeIDChanged(cast.Args[0], input) {
 		return nil
 	}
 	// Reuse only the saved cast contract. The freshly bound input carries the

@@ -3461,3 +3461,42 @@ func TestCollationU0000R33LosslessWire(t *testing.T) {
 		})
 	})
 }
+
+func TestCollationU0000R35BinaryWidenWire(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		exec("CREATE DATABASE r35_widen")
+		defer func() {
+			_, err := conn.ExecContext(ctx, "DROP DATABASE r35_widen")
+			require.NoError(t, err)
+		}()
+		exec("USE r35_widen")
+		exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+		exec("CREATE TABLE t (id INT PRIMARY KEY, a VARBINARY(12), CONSTRAINT ck CHECK (a BETWEEN 'a' AND 'z' COLLATE utf8mb4_general_ci))")
+		exec("INSERT INTO t VALUES (1, 'b')")
+		exec("ALTER TABLE t ALGORITHM=COPY, MODIFY COLUMN a VARBINARY(20)")
+		exec("INSERT INTO t VALUES (2, 'bbbbbbbbbbbbbbbbbbbb')")
+		var count, width int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*), MAX(LENGTH(a)) FROM t").Scan(&count, &width))
+		require.Equal(t, 2, count)
+		require.Equal(t, 20, width)
+		_, err = conn.ExecContext(ctx, "INSERT INTO t VALUES (3, 'zz')")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&count))
+		require.Equal(t, 2, count)
+	})
+}
