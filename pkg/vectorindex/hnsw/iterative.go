@@ -43,15 +43,19 @@ func (IterativeSearch) StartRound(_ *plan.IndexSearchScan, req searchplugin.Requ
 
 // NextRound returns the round after prev, which returned got rows.
 func (IterativeSearch) NextRound(_ *plan.IndexSearchScan, req searchplugin.Request, stats searchplugin.SearchStats, prev searchplugin.Round, got uint64) (searchplugin.Round, bool) {
+	capITopK := iterativeCap(req, stats)
+	if got >= iterativeTarget(req, stats) || prev.ITopK >= capITopK {
+		return prev, false
+	}
+	return searchplugin.Round{ITopK: min(vectorindex.SaturatingAddUint64(prev.ITopK, prev.ITopK), capITopK)}, true
+}
+
+func iterativeTarget(req searchplugin.Request, stats searchplugin.SearchStats) uint64 {
 	target := max(req.ResultLimit, 1)
 	if stats.Members != 0 {
 		target = min(target, stats.Members)
 	}
-	capITopK := iterativeCap(req, stats)
-	if got >= target || prev.ITopK >= capITopK {
-		return prev, false
-	}
-	return searchplugin.Round{ITopK: min(vectorindex.SaturatingAddUint64(prev.ITopK, prev.ITopK), capITopK)}, true
+	return target
 }
 
 // iterativeCap is the largest ITopK of a round: max_itopk (DefaultMaxInternalTopK when
@@ -97,14 +101,20 @@ func (s *HnswSearch[T]) searchIterative(
 			return nil, nil, err
 		}
 		next, more := policy.NextRound(nil, req, stats, round, uint64(len(keys)))
-		if !more {
+		if !more && (!rt.ExactFallbackOnShortPage || uint64(len(keys)) >= iterativeTarget(req, stats)) {
 			return keys, distances, nil
 		}
-		round = next
 		if sqlproc != nil {
 			if ctx := sqlproc.GetContext(); ctx != nil && ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			}
 		}
+		if !more {
+			// Even a graph search requesting every row can miss disconnected
+			// members (e.g. identical vectors). Replace the short page once,
+			// using the same index snapshot and membership, never the base table.
+			return s.searchOnce(sqlproc, query, indexCounts, rt.Limit, rt.Membership, true, rt.OrigFuncName)
+		}
+		round = next
 	}
 }

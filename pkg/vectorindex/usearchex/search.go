@@ -57,7 +57,7 @@ func filteredSearch(
 }
 
 // FilteredSearch64 uses the same membership and exact-search selection as
-// FilteredSearchUnsafeWithMembership, with wide distance slots for integer IP.
+// FilteredSearchUnsafeWithMembership, with wide slots for native integer scores.
 func FilteredSearch64(index *usearch.Index, query unsafe.Pointer, limit uint, f docfilter.MembershipFilter, exact bool) ([]usearch.Key, []float64, error) {
 	return searchInto(index, query, limit, f, exact, true, xcall.UsearchFilteredSearch64, metric.CheckFiniteDists64)
 }
