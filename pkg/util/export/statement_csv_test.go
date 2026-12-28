@@ -241,15 +241,18 @@ func TestMergeLargeStatementFile(t *testing.T) {
 }
 
 // boundedFS admits a fixed number of storage operations, as the S3 slots do.
-// An open read stream holds its slot until it is closed or a read fails.
+// An open read stream holds its slot until it is closed or a read fails. Like
+// the AWS and MinIO readers, closing a stream drains its unread bytes; read
+// counts every byte transferred per path, drained or not.
 type boundedFS struct {
 	fileservice.FileService
 	slots chan struct{}
 	peak  int
+	read  map[string]int64
 }
 
 func newBoundedFS(fs fileservice.FileService, capacity int) *boundedFS {
-	return &boundedFS{FileService: fs, slots: make(chan struct{}, capacity)}
+	return &boundedFS{FileService: fs, slots: make(chan struct{}, capacity), read: map[string]int64{}}
 }
 
 func (b *boundedFS) acquire(ctx context.Context) error {
@@ -272,17 +275,25 @@ func (b *boundedFS) inUse() int { return len(b.slots) }
 type boundedStream struct {
 	r       io.ReadCloser
 	release func()
+	count   func(int)
+	done    bool
 }
 
 func (s *boundedStream) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
+	s.count(n)
 	if err != nil {
+		s.done = true
 		s.release()
 	}
 	return n, err
 }
 
 func (s *boundedStream) Close() error {
+	if !s.done {
+		n, _ := io.Copy(io.Discard, s.r)
+		s.count(int(n))
+	}
 	s.release()
 	return s.r.Close()
 }
@@ -297,7 +308,8 @@ func (b *boundedFS) Read(ctx context.Context, vec *fileservice.IOVector) error {
 	}
 	for _, e := range vec.Entries {
 		if e.ReadCloserForRead != nil && *e.ReadCloserForRead != nil {
-			*e.ReadCloserForRead = &boundedStream{r: *e.ReadCloserForRead, release: sync.OnceFunc(b.release)}
+			path := vec.FilePath
+			*e.ReadCloserForRead = &boundedStream{r: *e.ReadCloserForRead, release: sync.OnceFunc(b.release), count: func(n int) { b.read[path] += int64(n) }}
 			return nil
 		}
 	}
@@ -392,4 +404,77 @@ func TestStatementCSVRecoveryWithOneStorageSlot(t *testing.T) {
 			require.Equal(t, 1, fs.peak)
 		})
 	}
+}
+
+// Recovering several records in one file reads each source byte once, plus
+// the bounded range of the first recovered record. Reopening the remaining
+// object per record would read, or drain on close, the suffix every time.
+func TestStatementCSVRecoveryReadsSourceOnce(t *testing.T) {
+	cols := []table.Column{table.StringColumn("statement_id", ""), table.TextColumn("exec_plan", ""), table.TextColumn("error", "")}
+	tbl := &table.Table{Database: "system", Table: "statement_info", Columns: cols}
+	local, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	fs := newBoundedFS(local, 1)
+	encode := func(fields ...string) string {
+		var buf bytes.Buffer
+		w := csv.NewWriter(&buf)
+		require.NoError(t, w.Write(fields))
+		w.Flush()
+		return buf.String()
+	}
+	diag := strings.Repeat("é", 33000)
+	var content string
+	var records []string
+	const recovered = 12
+	for i := range recovered {
+		content += encode(fmt.Sprintf("ok%d", i), "{}", "fine")
+		var record string
+		if i == recovered/2 {
+			// One record also exceeds the input budget.
+			record = encode(fmt.Sprintf("huge%d", i), strings.Repeat("x", 10<<20), "e")
+		} else {
+			record = encode(fmt.Sprintf("diag%d", i), "{}", diag)
+		}
+		records = append(records, record)
+		content += record
+	}
+	content += encode("last", "{}", "fine")
+	const file = "multi.csv"
+	require.NoError(t, fs.Write(t.Context(), fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: int64(len(content)), Data: []byte(content)}}}))
+	var archived int64
+	for _, r := range records {
+		archived += int64(len(r))
+	}
+	for _, pass := range []string{"fresh", "retry"} {
+		clear(fs.read)
+		reader, err := newETLReader(t.Context(), "", tbl, fs, file, int64(len(content)), nil)
+		require.NoError(t, err, pass)
+		rows := 0
+		for {
+			row, err := reader.ReadLine()
+			require.NoError(t, err, pass)
+			if row == nil {
+				break
+			}
+			rows++
+		}
+		reader.Close()
+		require.Equal(t, 2*recovered+1, rows, pass)
+		require.Zero(t, fs.inUse(), pass)
+		// The first recovered record is re-read once from its start.
+		require.LessOrEqual(t, fs.read[file], int64(len(content)+len(records[0])), pass)
+		var archiveReads int64
+		for path, n := range fs.read {
+			if path != file {
+				archiveReads += n
+			}
+		}
+		if pass == "fresh" {
+			require.Zero(t, archiveReads)
+		} else {
+			// Retry verifies each existing archive with one full read.
+			require.Equal(t, archived, archiveReads)
+		}
+	}
+	require.Equal(t, 1, fs.peak)
 }

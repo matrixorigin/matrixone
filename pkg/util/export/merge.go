@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -457,6 +458,8 @@ type ContentReader struct {
 	reader      *csv.Reader
 	recordLimit int64
 	statement   *statementCSVRecovery
+	staged      *os.File // the object from stagedBase to EOF, after the first recovery
+	stagedBase  int64
 	failed      error
 }
 
@@ -604,6 +607,7 @@ func (s *ContentReader) ReadRow(row *table.Row) error {
 
 func (s *ContentReader) Close() {
 	s.releaseInput()
+	s.releaseStaged()
 }
 
 func newETLReader(
