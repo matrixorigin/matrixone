@@ -448,6 +448,44 @@ func TestCorrelatedZeroLimitKeepsComputedScalarBelowJoin(t *testing.T) {
 	require.Zero(t, limit)
 }
 
+func TestCorrelatedPaginationFilterAfterMatch(t *testing.T) {
+	query := mustPlanSQL(t, `
+		SELECT n1.N_NATIONKEY FROM NATION n1
+		WHERE n1.N_REGIONKEY > 0 AND
+		      (SELECT cosh(n2.N_REGIONKEY) FROM NATION n2
+		       WHERE n2.N_NATIONKEY = n1.N_NATIONKEY LIMIT 1) = 1`).GetQuery()
+
+	var sawWindow, sawScalar, sawScanFilter bool
+	var visit func(int32) bool
+	visit = func(id int32) bool {
+		node := query.Nodes[id]
+		afterJoin := false
+		for _, child := range node.Children {
+			if visit(child) {
+				afterJoin = true
+			}
+		}
+		if node.NodeType == plan.Node_WINDOW {
+			sawWindow = true
+		}
+		if node.NodeType == plan.Node_TABLE_SCAN && len(node.FilterList) > 0 {
+			sawScanFilter = true
+		}
+		for _, expr := range node.FilterList {
+			if exprContainsFunc(expr, "cosh") {
+				require.True(t, afterJoin, "unmatched partitions can overflow before the join")
+				sawScalar = true
+			}
+		}
+		return afterJoin || node.NodeType == plan.Node_JOIN
+	}
+	require.Len(t, query.Steps, 1)
+	require.True(t, visit(query.Steps[0]))
+	require.True(t, sawWindow)
+	require.True(t, sawScalar)
+	require.True(t, sawScanFilter, "the independent outer predicate should still push down")
+}
+
 func TestCorrelatedPaginationGuardsComputedScalar(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
