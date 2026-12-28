@@ -62,7 +62,7 @@ func BenchmarkMergeCTEPairStream(b *testing.B) {
 					for _, workers := range []int{1, 2, 4, 8} {
 						for _, path := range []string{"matrix", "packed"} {
 							b.Run(fmt.Sprintf("w%d/%s", workers, path), func(b *testing.B) {
-								benchPairRound(b, path, workers, prior, input, round.rows, want)
+								benchPairRound(b, path, workers, prior, input, round.rows, want, settled)
 							})
 						}
 					}
@@ -102,10 +102,11 @@ func pairStream(b *testing.B, mp *mpool.MPool, sources, prior, rows, dup int, se
 			}
 			cols[0][i] = int64(id%sources)*0x7654321 + 3
 			target := id / sources
-			if settled {
-				// Coprime to 100. All targets appear early, and the
-				// first 6.2 million pair IDs still map to distinct pairs.
-				target = id % 62001
+			if settled && id%sources == 0 {
+				// Introduce the last 2000 targets through the first source.
+				// The other 99 fill consecutive targets, keeping the matrix
+				// dense while it learns all 62000 numbers in the first round.
+				target = (target + 2000) % 62000
 			}
 			cols[1][i] = int64(target)*0x1234567 + 17
 			cols[2][i] = int64(pos)
@@ -115,7 +116,7 @@ func pairStream(b *testing.B, mp *mpool.MPool, sources, prior, rows, dup int, se
 	return batches, next - prior
 }
 
-func benchPairRound(b *testing.B, path string, workers int, prior, input []*batch.Batch, rows, want int) {
+func benchPairRound(b *testing.B, path string, workers int, prior, input []*batch.Batch, rows, want int, settled bool) {
 	proc := testutil.NewProcessWithOwnedMPool(b, "", mpool.MustNewZero())
 	const limit = 2 << 30
 	proc.Base.Lim.Size = limit
@@ -173,6 +174,23 @@ func benchPairRound(b *testing.B, path string, workers int, prior, input []*batc
 			b.StopTimer()
 			prepare()
 			add(prior)
+			if settled {
+				// Two full duplicate batches settle the numbering.
+				add(prior[len(prior)-2:])
+				if path == "matrix" {
+					k := arg.ctr.keys.(*bitMatrix)
+					require.Nil(b, k.packed)
+					require.Equal(b, uint64(62000), k.columns[1].table.GroupCount())
+					if workers > 1 {
+						vecs := input[0].Vecs[:2]
+						n := input[0].RowCount()
+						require.True(b, k.canProbe(vecs, n))
+						hints := k.probe(vecs, 0, n, n/2)
+						require.NotEmpty(b, hints[0])
+						require.NotEmpty(b, hints[1])
+					}
+				}
+			}
 			arg.ctr.bats = nil
 			b.StartTimer()
 			start = cpu()
