@@ -2541,6 +2541,7 @@ func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 
 func TestTableWriteKeepsWorkspaceRowOffsetsBlockLocal(t *testing.T) {
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	defer txn.closeWorkspaceAllocation()
 	const n = options.DefaultBlockMaxRows*2 + 3
 	values := make([]int64, n)
 	for i := range values {
@@ -2588,6 +2589,7 @@ func TestTableWriteKeepsWorkspaceRowOffsetsBlockLocal(t *testing.T) {
 
 func TestTableWriteDoesNotPublishPartialBlocks(t *testing.T) {
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	defer txn.closeWorkspaceAllocation()
 	// Exactly one block ID remains. Building the second block must fail
 	// without making any rows visible or retaining the temporary copies.
 	txn.currentRowId.SetObjOffset(math.MaxUint16)
