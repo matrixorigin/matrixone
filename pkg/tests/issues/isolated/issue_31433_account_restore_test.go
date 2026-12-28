@@ -54,11 +54,6 @@ func TestIssue31433RestoreAccountIdentity(t *testing.T) {
 	}
 	const create = "create account a31433 admin_name 'admin' identified by '111'"
 	const id = "select account_id from mo_catalog.mo_account where account_name = 'a31433'"
-	// The internal drop during cluster restore leaves sys-owned recovery
-	// records intact, as on an upgrade from a release without the drop guard.
-	const viewPins = "select count(*) from mo_catalog.mo_snapshots where kind='branch' and database_name='mo_catalog' and table_name in ('mo_view_dependencies','mo_view_refresh')"
-	pinsBefore := read(sys, viewPins)
-	exec(sys, "create snapshot before31433 for cluster")
 	exec(sys, create)
 	oldID := read(sys, id)
 	old := open("a31433#admin#accountadmin")
@@ -68,20 +63,49 @@ func TestIssue31433RestoreAccountIdentity(t *testing.T) {
 	exec(sys, "create snapshot s31433 for account a31433")
 	exec(sys, "create pitr p31433 for account a31433 range 2 'h'")
 	point := time.Now().Truncate(time.Microsecond)
-	exec(sys, "restore cluster{snapshot='before31433'}")
-	require.Equal(t, pinsBefore, read(sys, viewPins))
+
+	// Standalone DROP ACCOUNT succeeds while sys holds account-level recovery
+	// objects, keeps the sys snapshot, and marks the sys PITR inactive.
+	exec(sys, "drop account a31433")
 	require.Zero(t, read(sys, "select count(*) from mo_catalog.mo_account where account_name='a31433'"))
 	require.Equal(t, oldID, read(sys, "select obj_id from mo_catalog.mo_snapshots where sname='s31433'"))
 	require.Equal(t, oldID, read(sys, "select obj_id from mo_catalog.mo_pitr where pitr_name='p31433'"))
-	exec(sys, create)
-	newID := read(sys, id)
-	require.NotEqual(t, oldID, newID)
-	current := open("a31433#admin#accountadmin")
-	exec(current, "create database d31433")
-	exec(current, "create table d31433.t as select 2 as n")
+	require.Zero(t, read(sys, "select pitr_status from mo_catalog.mo_pitr where pitr_name='p31433'"))
+
 	restorePitr := func(ts time.Time) string {
 		return fmt.Sprintf("restore account a31433 from pitr p31433 '%s'", ts.UTC().Format("2006-01-02 15:04:05.000000 -07:00"))
 	}
+
+	// Restoring into an absent target recreates the dropped account via snapshot
+	// and via the now-inactive account-level PITR within its retention window.
+	exec(sys, "restore account a31433{snapshot='s31433'}")
+	restoredID := read(sys, id)
+	require.NotEqual(t, oldID, restoredID)
+	restored := open("a31433#admin#accountadmin")
+	require.EqualValues(t, 1, read(restored, "select n from d31433.t"))
+	require.NoError(t, restored.Close())
+
+	exec(sys, "drop account a31433")
+	require.Zero(t, read(sys, "select count(*) from mo_catalog.mo_account where account_name='a31433'"))
+	exec(sys, restorePitr(point))
+	pitrRestoredID := read(sys, id)
+	require.NotEqual(t, oldID, pitrRestoredID)
+	require.NotEqual(t, restoredID, pitrRestoredID)
+	pitrRestored := open("a31433#admin#accountadmin")
+	require.EqualValues(t, 1, read(pitrRestored, "select n from d31433.t"))
+	require.NoError(t, pitrRestored.Close())
+
+	// Dropping and recreating with the same name allocates a new identity.
+	exec(sys, "drop account a31433")
+	require.Zero(t, read(sys, "select count(*) from mo_catalog.mo_account where account_name='a31433'"))
+	exec(sys, create)
+	newID := read(sys, id)
+	require.NotEqual(t, oldID, newID)
+	require.NotEqual(t, restoredID, newID)
+	require.NotEqual(t, pitrRestoredID, newID)
+	current := open("a31433#admin#accountadmin")
+	exec(current, "create database d31433")
+	exec(current, "create table d31433.t as select 2 as n")
 	for _, query := range []string{
 		"restore account a31433{snapshot='s31433'}",
 		"restore account a31433{snapshot='s31433'} to account a31433",
@@ -107,5 +131,4 @@ func TestIssue31433RestoreAccountIdentity(t *testing.T) {
 	exec(sys, "drop account a31433")
 	exec(sys, "drop pitr p31433")
 	exec(sys, "drop snapshot s31433")
-	exec(sys, "drop snapshot before31433")
 }
