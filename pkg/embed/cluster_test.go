@@ -799,13 +799,22 @@ func TestClusterRejectsNegativeCNCounts(t *testing.T) {
 }
 
 func TestClusterAdmissionCoversFullLifecycle(t *testing.T) {
-	c := &cluster{state: stopped}
+	lease, err := acquireClusterPortLease()
+	require.NoError(t, err)
+	c := &cluster{
+		state:         stopped,
+		portLease:     lease,
+		portLeaseBase: lease.base,
+		portLeaseNext: lease.base,
+	}
 	c.options.testing = true
+	t.Cleanup(func() {
+		require.NoError(t, c.Close())
+		require.Nil(t, c.testAdmission)
+	})
 
 	require.NoError(t, c.Start())
 	require.NotNil(t, c.testAdmission)
-	require.NoError(t, c.Close())
-	require.Nil(t, c.testAdmission)
 }
 
 func TestWithTestingBoundsHeartbeatRecoveryInsideStoreLiveness(t *testing.T) {
