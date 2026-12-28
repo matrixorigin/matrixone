@@ -80,6 +80,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorscan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -343,6 +344,7 @@ func generatePipeline(s *Scope, ctx *scopeContext, ctxId int32) (*pipeline.Pipel
 		// encode and decode cost is too large for it.
 		// only encode the first one.
 		p.Qry = s.Plan
+		p.LocalJoinDomains = s.localJoinDomains
 	}
 	var data []byte
 	if s.NodeInfo.Data != nil {
@@ -496,6 +498,9 @@ func generateScope(proc *process.Process, p *pipeline.Pipeline, ctx *scopeContex
 	}
 
 	s = newScope(magicType(p.GetPipelineType()))
+	if ctx.parent == nil {
+		s.localJoinDomains = p.LocalJoinDomains
+	}
 	s.IsEnd = p.IsEnd
 	s.IsLoad = p.IsLoad
 	s.IsRemote = isRemote
@@ -816,13 +821,15 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 				"sort rollup cannot be serialized for remote execution")
 		}
 		in.Agg = &pipeline.Group{
-			NeedEval:        t.NeedEval,
-			SpillMem:        t.SpillMem,
-			GroupingFlag:    t.GroupingFlag,
-			DynamicGrouping: t.DynamicGrouping,
-			Exprs:           t.GroupBy,
-			Aggs:            convertToPipelineAggregates(t.Aggs),
-			GroupByHashKey:  t.GroupByHashKey,
+			NeedEval:            t.NeedEval,
+			SpillMem:            t.SpillMem,
+			GroupingFlag:        t.GroupingFlag,
+			DynamicGrouping:     t.DynamicGrouping,
+			Exprs:               t.GroupBy,
+			Aggs:                convertToPipelineAggregates(t.Aggs),
+			GroupByHashKey:      t.GroupByHashKey,
+			MembershipThreshold: t.MembershipThreshold,
+			MembershipKeyIndex:  int32(t.MembershipKeyIndex),
 		}
 		in.ProjectList = t.ProjectList
 	case *sample.Sample:
@@ -878,6 +885,13 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			in.Limit = plan2.MakePlan2Uint64ConstExprWithType(t.ScanCutoffLimit)
 			in.TopValueTag = t.ScanCutoffTag
 		}
+	case *window.Window:
+		if t.PartitionTopN || len(t.WinSpecList) == 0 || len(t.WinSpecList) != len(t.Aggs) {
+			return -1, nil, moerr.NewNotSupportedNoCtx("remote window requires ordinary window specifications")
+		}
+		in.Window = &pipeline.Window{WinSpecList: t.WinSpecList, Aggs: convertToPipelineAggregates(t.Aggs)}
+		in.OrderBy = t.Fs
+		in.SpillMem = t.SpillThreshold
 	case *partition.Partition:
 		in.OrderBy = t.OrderBySpecs
 		in.Limit = t.Limit
@@ -1474,6 +1488,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.DynamicGrouping = t.DynamicGrouping
 		arg.GroupBy = t.Exprs
 		arg.GroupByHashKey = t.GroupByHashKey
+		arg.MembershipThreshold = t.MembershipThreshold
+		arg.MembershipKeyIndex = int(t.MembershipKeyIndex)
 		arg.Aggs = convertToAggregates(t.Aggs)
 		arg.ProjectList = opr.ProjectList
 		op = arg
@@ -1532,6 +1548,22 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 			arg.ScanCutoffLimit = value
 			arg.ScanCutoffTag = opr.TopValueTag
 		}
+		op = arg
+	case vm.Window:
+		t := opr.GetWindow()
+		if t == nil || len(t.WinSpecList) == 0 || len(t.WinSpecList) != len(t.Aggs) {
+			return nil, moerr.NewInternalErrorNoCtx("invalid remote window specifications")
+		}
+		for i, spec := range t.WinSpecList {
+			if spec.GetW().GetWindowFunc().GetF().GetFunc() == nil || t.Aggs[i] == nil {
+				return nil, moerr.NewInternalErrorNoCtx("missing remote window function")
+			}
+		}
+		arg := window.NewArgument()
+		arg.WinSpecList = t.WinSpecList
+		arg.Aggs = convertToAggregates(t.Aggs)
+		arg.Fs = opr.OrderBy
+		arg.SpillThreshold = opr.SpillMem
 		op = arg
 	case vm.Partition:
 		arg := partition.NewArgument()

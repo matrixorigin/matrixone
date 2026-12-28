@@ -227,6 +227,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.NeedEval = t.NeedEval
 		op.MembershipThreshold, op.MembershipKeyIndex = t.MembershipThreshold, t.MembershipKeyIndex
 		op.SpillMem = t.SpillMem
+		op.LocalAutoSpillShares = t.LocalAutoSpillShares
 		op.GroupingFlag = t.GroupingFlag
 		op.DynamicGrouping = t.DynamicGrouping
 		op.SortRollup = t.SortRollup
