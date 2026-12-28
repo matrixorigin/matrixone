@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -863,8 +864,14 @@ func lockRows(
 
 	opts.parker = parker
 	opts.fetchFunc = GetFetchRowsFunc(pkType)
+	ctx := proc.Ctx
+	// Shared table-name prelocks must queue behind a pending schema change
+	// at the owner, even when the remote lock proxy has a shared holder.
+	if tableID == catalog.MO_TABLES_ID && opts.mode == lock.LockMode_Shared {
+		ctx = defines.AttachLockWriterFair(ctx)
+	}
 	_, defChanged, refreshTS, err := doLock(
-		proc.Ctx,
+		ctx,
 		eng,
 		analyzer,
 		rel,

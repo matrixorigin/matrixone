@@ -761,43 +761,125 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnownAndSeqnum(
 	})
 }
 
+// writeMultiBlockInsert borrows the table input. In-memory scans and deletes
+// index each entry by a block-local row offset. A multi-block batch would
+// reuse offset zero in the same entry. Prepare every part before publishing.
+func (txn *Transaction) writeMultiBlockInsert(ctx context.Context, e Entry) error {
+	if ctx == nil {
+		return moerr.NewInvalidInputNoCtx("disttae workspace write context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	txn.beginCatalogMutation()
+	defer txn.endCatalogMutation()
+	if err := txn.requireAutoIncrEpochFenceCommit(e.autoIncrEpoch, e.autoIncrEpochKnown); err != nil {
+		return err
+	}
+	// Resolve before taking txn.Lock: catalog lookups can reenter the transaction.
+	pos, ready, err := txn.resolvePKCheckPosForWrite(ctx, INSERT, e.accountId, e.databaseName, e.tableName, e.tableId, e.bat, e.attrs)
+	if err != nil {
+		return err
+	}
+	if pos >= 0 {
+		pos++ // rowid is prepended below
+	}
+	e.pkCheckPos, e.pkCheckReady = pos, ready
+	const limit = options.DefaultBlockMaxRows
+	src := e.bat
+	parts := make([]Entry, 0, (src.RowCount()+limit-1)/limit)
+	defer func() {
+		for _, part := range parts {
+			txn.takeWorkspaceCopy(part.bat)
+			part.bat.Clean(txn.workspaceMP())
+		}
+	}()
+	for start := 0; start < src.RowCount(); start += limit {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		window, err := src.Window(start, min(start+limit, src.RowCount()))
+		if err != nil {
+			return err
+		}
+		owned, err := txn.copyWorkspaceBatchForTable(window, e.databaseName)
+		window.FreeWindow()
+		if err != nil {
+			return err
+		}
+		part := e
+		part.bat = owned
+		part.attrs = slices.Clone(e.attrs)
+		parts = append(parts, part)
+	}
+	txn.Lock()
+	defer txn.Unlock()
+	for i := range parts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := txn.prepareInsertLocked(&parts[i]); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	txn.readOnly.Store(false)
+	for _, part := range parts {
+		txn.publishBatchLocked(part)
+	}
+	parts = nil
+	return nil
+}
+
 // appendBatchLocked publishes an already workspace-owned batch. The caller
 // holds txn.Lock; table-create catalog pairs use the same append path atomically.
 func (txn *Transaction) appendBatchLocked(e Entry) (genRowidVec *vector.Vector, err error) {
 	typ, bat := e.typ, e.bat
-	attrs := e.attrs
-	databaseName, tableName := e.databaseName, e.tableName
-	// generate rowid for insert
-	// TODO(aptend): move this outside WriteBatch? Call twice for the same batch will generate different rowid
 	if typ == INSERT {
-		if bat.Vecs[0].GetType().Oid == types.T_Rowid {
-			panic("rowid should not be generated in Insert WriteBatch")
-		}
-
-		ll := bat.RowCount()
-		rowIdVec, err := txn.batchAllocNewRowIds(ll)
-		defer func() {
-			if rowIdVec != nil {
-				rowIdVec.Free(txn.workspaceMP())
-			}
-		}()
-
+		genRowidVec, err = txn.prepareInsertLocked(&e)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if typ == DELETE && !catalog.IsSystemTable(e.tableId) &&
+		bat != nil && bat.RowCount() > 1 {
 
-		// The batch is a workspace copy (caller batches were copied above):
-		// adopt the generated rowids, which share its pool.
-		if !txn.takeWorkspaceCopy(bat) {
-			return nil, moerr.NewInternalErrorNoCtx("workspace insert batch is not a workspace copy")
+		// attr: row_id, pk
+		if err = mergeutil.SortColumnsByIndex(bat.Vecs, 0, txn.workspaceMP()); err != nil {
+			return nil, err
 		}
-		genRowidVec = rowIdVec
-		bat.InsertVector(0, genRowidVec)
-		attrs = slices.Insert(attrs, 0, objectio.PhysicalAddr_Attr)
-		rowIdVec = nil // the batch is now the sole release owner
 
+		bat.Vecs[0].SetSorted(true)
+		bat.Vecs[1].SetSorted(true)
 	}
 
+	txn.publishBatchLocked(e)
+	return genRowidVec, nil
+}
+
+func (txn *Transaction) prepareInsertLocked(e *Entry) (*vector.Vector, error) {
+	bat := e.bat
+	if bat.Vecs[0].GetType().Oid == types.T_Rowid {
+		panic("rowid should not be generated in Insert WriteBatch")
+	}
+	rowIDs, err := txn.batchAllocNewRowIds(bat.RowCount())
+	if err != nil {
+		return nil, err
+	}
+	if !txn.takeWorkspaceCopy(bat) {
+		rowIDs.Free(txn.workspaceMP())
+		return nil, moerr.NewInternalErrorNoCtx("workspace insert batch is not a workspace copy")
+	}
+	bat.InsertVector(0, rowIDs)
+	e.attrs = slices.Insert(e.attrs, 0, objectio.PhysicalAddr_Attr)
+	return rowIDs, nil
+}
+
+func (txn *Transaction) publishBatchLocked(e Entry) {
+	typ, bat := e.typ, e.bat
+	databaseName, tableName := e.databaseName, e.tableName
 	if injected, logLevel := objectio.LogWorkspaceInjected(
 		databaseName, tableName,
 	); injected {
@@ -836,24 +918,9 @@ func (txn *Transaction) appendBatchLocked(e Entry) (genRowidVec *vector.Vector, 
 		}
 	}
 
-	if typ == DELETE && !catalog.IsSystemTable(e.tableId) &&
-		bat != nil && bat.RowCount() > 1 {
-
-		// attr: row_id, pk
-		if err = mergeutil.SortColumnsByIndex(bat.Vecs, 0, txn.workspaceMP()); err != nil {
-			return nil, err
-		}
-
-		bat.Vecs[0].SetSorted(true)
-		bat.Vecs[1].SetSorted(true)
-	}
-
-	e.attrs = attrs
 	txn.computeInsertKeyRangeLocked(&e)
 	txn.appendWorkspaceEntryLocked(e)
 	txn.pkCount += bat.RowCount()
-
-	return
 }
 
 func (txn *Transaction) dumpBatch(ctx context.Context, offset int) error {
