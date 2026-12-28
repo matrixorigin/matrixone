@@ -1355,7 +1355,7 @@ func (itr *transactionalIntIterator) commitDirect(plan *InsertPlan) (bool, error
 		}
 		return false, moveErr
 	}
-	hashtable.Int64BatchHash(unsafe.Pointer(&plan.slots[0]), &itr.hashes[0], count)
+	hashtable.Int64Hashes(plan.slots[:count], itr.hashes[:count])
 	plan.direct, plan.complete = false, false
 	return false, nil
 }

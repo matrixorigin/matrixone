@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 )
 
 const (
@@ -365,7 +366,7 @@ func (s *stateSet[S]) hashShare(w, worker, n int, hash hashRows[S], take []int64
 		}
 	case []uint64:
 		for i := range states {
-			part[i] = s.tableOf(mix64(states[i]))
+			part[i] = s.tableOf(hashtable.Mix64(states[i]))
 		}
 	}
 	for i := range part {
