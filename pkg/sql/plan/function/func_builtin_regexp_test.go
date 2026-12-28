@@ -907,12 +907,12 @@ func Test_BuiltIn_RegexpMatchTypeParser(t *testing.T) {
 		{"iiiiiiic", true, ""},
 		{"ccici", false, "i"},
 	} {
-		got, err := getPureMatchType(tc.input, tc.defaultCI)
+		got, err := getPureMatchType("regexp_like", tc.input, tc.defaultCI)
 		require.NoError(t, err, "%q defaultCI=%v", tc.input, tc.defaultCI)
 		require.Equal(t, tc.want, got, "%q defaultCI=%v", tc.input, tc.defaultCI)
 	}
 	for _, bad := range []string{"z", "x", "ix", "invalid"} {
-		_, err := getPureMatchType(bad, false)
+		_, err := getPureMatchType("regexp_like", bad, false)
 		require.Error(t, err, bad)
 	}
 }
@@ -2730,8 +2730,11 @@ func TestRegexpArgumentWireDiagnostics(t *testing.T) {
 	check(err, 3685, "HY000")
 	_, err = op.regMap.regularReplace("abc", "abc", "x", 0, 1)
 	check(err, 1583, "42000")
-	_, err = getPureMatchType("4", false)
-	check(err, 1210, "HY000")
+	for _, name := range []string{"regexp_like", "regexp_instr", "regexp_substr", "regexp_replace"} {
+		_, err = getPureMatchType(name, "4", false)
+		check(err, 1210, "HY000")
+		require.EqualError(t, err, "Incorrect arguments to "+name)
+	}
 	found, value, err := op.regMap.regularSubstr("abc", "abc abc", 1, 0)
 	require.NoError(t, err)
 	require.True(t, found)

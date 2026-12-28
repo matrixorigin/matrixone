@@ -661,7 +661,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+				pureMatchType, err = getPureMatchType("regexp_substr", functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -760,7 +760,7 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+				pureMatchType, err = getPureMatchType("regexp_instr", functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -846,7 +846,7 @@ func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result
 					masked = true
 				} else {
 					var err error
-					pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+					pureMatchType, err = getPureMatchType("regexp_like", functionUtil.QuickBytesToStr(mt), defaultCI)
 					if err != nil {
 						return err
 					}
@@ -919,7 +919,7 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+				pureMatchType, err = getPureMatchType("regexp_replace", functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -2090,7 +2090,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 }
 
 func (rs *regexpSet) regularLike(pat string, str string, matchType string, defaultCI bool) (bool, error) {
-	mt, err := getPureMatchType(matchType, defaultCI)
+	mt, err := getPureMatchType("regexp_like", matchType, defaultCI)
 	if err != nil {
 		return false, err
 	}
@@ -2107,7 +2107,7 @@ func (rs *regexpSet) regularLikeWithPureMatchType(pat string, str string, pureMa
 // m: multiple line mode (wide MySQL line terminators unless u is also set).
 // n: '.' can match line terminator.
 // u: Unix-only line endings (LF-only multiline boundary policy).
-func getPureMatchType(input string, defaultCI bool) (string, error) {
+func getPureMatchType(function, input string, defaultCI bool) (string, error) {
 	retstring := ""
 	caseType := ""
 	if defaultCI {
@@ -2141,7 +2141,7 @@ func getPureMatchType(input string, defaultCI bool) (string, error) {
 				foundu = true
 			}
 		default:
-			return "", moerr.WithMySQLDiagnostic(moerr.NewInvalidInputNoCtx("regexp_like got invalid match_type input!"), moerr.ER_WRONG_ARGUMENTS, "HY000")
+			return "", moerr.NewWrongArguments(context.Background(), function)
 		}
 	}
 
