@@ -849,6 +849,33 @@ function updateByWriter(f) {
   return { commit, access };
 }
 
+test('only admission events that need a proof mount require a hosted runner', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const runner = yaml.match(/runs-on: >-\n\s*\$\{\{ ([\s\S]*?) \}\}/)[1];
+  const mount = yaml.split('Bound the proof filesystem')[1].split('if: >-')[1].split('\n        run:')[0];
+  for (const [action, sender, internal, needsProof] of [
+    ['opened', user, false, false],
+    ['synchronize', user, false, false],
+    ['synchronize', contributor, true, false],
+    ['synchronize', contributor, false, true],
+    ['synchronize', bot, false, true],
+    ['synchronize', bot, true, true],
+    ['created', user, false, false],
+  ]) {
+    const event = { action, sender };
+    const comment = action === 'created';
+    if (!comment) event.pull_request = { user, author_association: 'CONTRIBUTOR', head: { repo: { id: internal ? 8 : 22 } } };
+    const github = { event, event_name: comment ? 'issue_comment' : 'pull_request_target', repository_id: '8' };
+    assert.equal(runInNewContext('(' + mount + ')', { github }), needsProof);
+    for (const label of ['control', '', undefined]) {
+      const vars = { CI_CONTROL_RUNNER_LABEL: label };
+      assert.equal(runInNewContext(runner, { github, vars }), needsProof ? 'ubuntu-latest' : label || 'ubuntu-latest');
+    }
+  }
+  assert.match(yaml, /timeout-minutes: 5/);
+  assert.match(yaml, /size=2G,nosuid,nodev,noexec,uid=\$\(id -u\),mode=0700/);
+});
+
 test('a second writer update reaches the controller with a bounded proof filesystem', () => {
   const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
   const f = existingWriter();

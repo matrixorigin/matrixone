@@ -580,56 +580,17 @@ test('preflight runs classification only for valid modern PRs and plans only BVT
   }
 });
 
-function controlRunner(block, github, vars) {
-  const expression = block.match(/^    runs-on: (?:>-\s*)?\$\{\{ ([\s\S]*?) \}\}$/m)[1];
-  return runInNewContext(expression, { github, vars, fromJSON: JSON.parse,
-    contains: (values, value) => values.includes(value) });
-}
-
-test('direct submissions place both control jobs together without moving merges or outside pushes', () => {
-  const preflight = entrypointJobs().preflight;
-  const receipt = workflowJobs('external-ci-admission.yml').decide;
-  const user = { type: 'User', id: 42 };
-  const fork = { id: 9, owner: user };
-  const repo = { id: 8 };
-  const vars = { CI_CONTROL_RUNNER_LABEL: 'control', FORK_CI_REPOSITORY: '8' };
-  const hosted = 'ubuntu-latest';
-  const check = (expected, { action = 'synchronize', sender = user, actor = sender.id,
-    source = fork, association = 'MEMBER', event = 'pull_request_target' } = {}) => {
-    const github = { event_name: event, repository_id: '8', actor_id: String(actor), base_ref: 'main',
-      event: { action, sender, pull_request: { user, author_association: association, head: { repo: source } } } };
-    for (const job of [preflight, receipt]) {
-      assert.equal(controlRunner(job, github, vars), expected);
-      assert.equal(controlRunner(job, github, { FORK_CI_REPOSITORY: '8' }), hosted);
-    }
-  };
-  for (const action of ['opened', 'synchronize']) {
-    for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) check('control', { action, association });
-    check('control', { action, source: repo, association: 'CONTRIBUTOR' });
-    check(hosted, { action, association: 'CONTRIBUTOR' });
-  }
-  for (const change of [
-    { association: '' }, { actor: 10 }, { sender: { id: 10, type: 'User' } },
-    { sender: { id: 37929162, type: 'Bot' } }, { source: { id: 9, owner: { id: 10, type: 'User' } } },
-    { source: { id: 9, owner: { id: 42, type: 'Organization' } } }, { source: {} },
-    { action: 'labeled' }, { action: 'reopened' }, { action: 'ready_for_review' },
-    { event: 'issue_comment', action: 'created' },
-  ]) check(hosted, change);
-});
-
-test('inactive preflight, required and cancellation jobs keep the configured control runner', () => {
+test('trusted CI control jobs use one configured runner with a hosted fallback', () => {
   const blocks = entrypointJobs();
-  const controller = readFileSync(join(__dirname, '../workflows/ci-cancellation.yml'), 'utf8');
-  for (const block of [blocks.preflight, blocks['ci-required'], controller]) {
+  const approval = workflowJobs('approved-pr-ci.yml');
+  const cancellation = workflowJobs('ci-cancellation.yml').release;
+  for (const job of [blocks.preflight, approval.start, approval.result, blocks['ci-required'], cancellation]) {
+    const expression = job.match(/^    runs-on: \$\{\{ (.*) \}\}$/m)[1];
     for (const label of ['', undefined, 'ci-control-linux']) {
-      for (const [base, selection] of [['main', ''], ['main', '8'], ['4.2-dev', '8']]) {
-        const github = { base_ref: base, repository_id: '8', event_name: 'pull_request_target', event: { action: 'reopened' } };
-        const vars = { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: selection };
-        const active = block === blocks.preflight && base === 'main' && selection === '8';
-        assert.equal(controlRunner(block, github, vars), active ? 'ubuntu-latest' : label || 'ubuntu-latest');
-      }
+      const vars = { CI_CONTROL_RUNNER_LABEL: label };
+      assert.equal(runInNewContext(expression, { vars }), label || 'ubuntu-latest');
     }
-    assert.match(block, block === blocks.preflight ? /timeout-minutes: 10/ : /timeout-minutes: [56]/);
+    assert.match(job, job === blocks.preflight ? /timeout-minutes: 10/ : /timeout-minutes: [56]/);
   }
   assert.equal(Object.keys(blocks).filter(job => /^(?:preflight|check-pr-valid|change-scope|bvt-group-plan)$/.test(job)).length, 1);
   assert.doesNotMatch(blocks['docs-check'], /CI_CONTROL_RUNNER_LABEL/);
