@@ -518,10 +518,15 @@ func NewSnapshotMeta() *SnapshotMeta {
 // ApplyScan publishes the catalog, its pending objects and the snapshot
 // indexes together only after the GC window is durable. The cleaner serializes
 // writers. Readers may keep using the previous state while the scan does I/O.
-func (sm *SnapshotMeta) ApplyScan(scan func(*SnapshotMeta) error) error {
-	sm.RLock()
-	next := sm.cloneForScanLocked()
-	sm.RUnlock()
+func (sm *SnapshotMeta) ApplyScan(rebuild bool, scan func(*SnapshotMeta) error) error {
+	var next *SnapshotMeta
+	if rebuild {
+		next = NewSnapshotMeta()
+	} else {
+		sm.RLock()
+		next = sm.cloneForScanLocked()
+		sm.RUnlock()
+	}
 	if err := scan(next); err != nil {
 		return err
 	}

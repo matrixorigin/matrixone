@@ -258,7 +258,7 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 	}
 	applyWindow := func(sm *SnapshotMeta, from, to int64, reader ckpDataReader) error {
 		t.Helper()
-		return sm.ApplyScan(func(next *SnapshotMeta) error {
+		return sm.ApplyScan(false, func(next *SnapshotMeta) error {
 			return apply(next, from, to, reader)
 		})
 	}
@@ -362,7 +362,7 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 
 	// A failed scan after processing the rows must publish no partial state.
 	failure := errors.New("snapshot metadata write failed")
-	err = replay.ApplyScan(func(next *SnapshotMeta) error {
+	err = replay.ApplyScan(false, func(next *SnapshotMeta) error {
 		require.NoError(t, apply(next, 11, 20, &catalogCheckpointReader{t: t}))
 		return failure
 	})

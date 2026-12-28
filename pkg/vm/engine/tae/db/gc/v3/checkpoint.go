@@ -1708,6 +1708,20 @@ func (c *checkpointCleaner) Process(
 	return
 }
 
+// The runner removes only a prefix, so the first remaining entry is
+// enough to check continuity. An empty suffix has no gap to bridge.
+func coversCheckpointPrefix(end types.TS, entries []*checkpoint.CheckpointEntry) bool {
+	if len(entries) == 0 {
+		return true
+	}
+	start := entries[0].GetStart()
+	if end.IsEmpty() {
+		return start.IsEmpty()
+	}
+	next := end.Next()
+	return start.LE(&next)
+}
+
 // tryScanLocked scans the incremental checkpoints and tries to create a new GC window
 // it will update `mutation.scanned` and `mutation.metaFiles`
 // it will update the scan watermark
@@ -1723,47 +1737,38 @@ func (c *checkpointCleaner) tryScanLocked(
 	}()
 
 	tryGC = c.catalogCaughtUpLocked()
-	// get the max scanned timestamp
-	var maxScannedTS types.TS
-	if scanWaterMark := c.GetScanWaterMark(); scanWaterMark != nil {
-		maxScannedTS = scanWaterMark.GetEnd()
+	var scanned types.TS
+	if mark := c.GetScanWaterMark(); mark != nil {
+		scanned = mark.GetEnd()
 	}
-	candidates := make([]*checkpoint.CheckpointEntry, 0)
-	if maxScannedTS.IsEmpty() {
-		maxGCkp := c.checkpointCli.MaxGlobalCheckpoint()
-		minCkp := c.checkpointCli.MinIncrementalCheckpoint()
-		var start types.TS
-		if minCkp != nil {
-			start = minCkp.GetStart()
+	limit := c.config.maxScanCheckpointCount
+	ckps := c.checkpointCli.ICKPSeekLT(scanned, limit)
+	candidates := make([]*checkpoint.CheckpointEntry, 0, len(ckps))
+	var rebuild *checkpoint.CheckpointEntry
+	// Check the batch itself because checkpoint GC can move the prefix
+	// between Replay and any subsequent recovery scan.
+	if scanned.IsEmpty() || !tryGC {
+		compacted := c.checkpointCli.GetCompacted()
+		var compactEnd types.TS
+		if compacted != nil {
+			compactEnd = compacted.GetEnd()
 		}
-		if !start.IsEmpty() && maxGCkp != nil {
-			maxScannedTS = maxGCkp.GetEnd()
-			cpt := c.checkpointCli.GetCompacted()
-			if cpt == nil {
-				logutil.Info("GC-PANIC-REBUILD-TABLE",
-					zap.String("max gCkp", maxGCkp.String()),
-					zap.String("start", start.ToString()))
-			} else {
-				candidates = append(candidates, cpt)
+		if !coversCheckpointPrefix(scanned, ckps) || (len(ckps) == 0 && compactEnd.GT(&scanned)) {
+			rebuild = c.checkpointCli.MaxGlobalCheckpoint()
+			// Global checkpoints can omit dropped tables. A partial catalog
+			// needs the compacted history covering the missing prefix.
+			if !scanned.IsEmpty() && (rebuild == nil || !coversCheckpointPrefix(compactEnd, ckps)) {
+				return nil, false
 			}
-			candidates = append(candidates, maxGCkp)
-			gcWaterMark := c.GetGCWaterMark()
-			if gcWaterMark != nil {
-				logutil.Warn("GC-PANIC-REBUILD-GC-WATER-MARK",
-					zap.String("max gCkp", maxGCkp.String()),
-					zap.String("gcWaterMark", gcWaterMark.String()))
+			if rebuild != nil && compacted != nil {
+				candidates = append(candidates, compacted)
 			}
-			c.updateGCWaterMark(maxGCkp)
-			tryGC = false
 		}
 	}
-
-	// get up to maxScanCheckpointCount incremental checkpoints starting from the max scanned timestamp
-	ckps := c.checkpointCli.ICKPSeekLT(maxScannedTS, c.config.maxScanCheckpointCount)
-
-	// quick return if there is no incremental checkpoint
-	if len(ckps) == 0 && len(candidates) == 0 {
-		return
+	if rebuild != nil {
+		candidates = append(candidates, rebuild)
+		ckps = c.checkpointCli.ICKPSeekLT(rebuild.GetEnd(), limit)
+		tryGC = false
 	}
 
 	// A filtered checkpoint must not create a hole in a catalog rebuild.
@@ -1794,6 +1799,9 @@ func (c *checkpointCleaner) tryScanLocked(
 		return
 	}
 	c.mutAddScannedLocked(window)
+	if rebuild != nil {
+		c.updateGCWaterMark(rebuild)
+	}
 	c.updateScanWaterMark(candidates[len(candidates)-1])
 	files := tmpNewFiles
 	for _, stats := range c.GetScannedWindowLocked().files {
@@ -1997,7 +2005,7 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 	var gcMetaFile string
 	newFiles = make([]string, 0, 3)
 	gcWindow = NewGCWindow(c.mp, c.fs)
-	err = c.mutation.snapshotMeta.ApplyScan(func(next *logtail.SnapshotMeta) error {
+	err = c.mutation.snapshotMeta.ApplyScan(!ckps[0].IsIncremental(), func(next *logtail.SnapshotMeta) error {
 		update := func(ckp *checkpoint.CheckpointEntry, data *logtail.CKPReader) error {
 			return next.Update(ctx, c.fs, data, ckp.GetStart(), ckp.GetEnd(), c.TaskNameLocked())
 		}
