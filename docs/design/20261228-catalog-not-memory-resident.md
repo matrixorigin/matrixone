@@ -212,10 +212,12 @@ The tool takes every size as a flag. Until phase 4 the full scale does not fit, 
 | First select on a cold table, p50 / p99 | 3.2 / 8.7 ms |
 | First insert on a cold table, p50 / p99 | 13 / 31 ms |
 | Warm select by key, p50 / p99 | 1.05 / 3.0 ms |
-| Statements/s | 2,246 |
+| Statements/s (see below) | 2,246 |
 | Live heap after a restart, TN / CN1 / CN2 | 2,503 / 1,346 / 1,337 MiB |
 | Peak RSS, TN / CN1 / CN2 | 6,353 / 4,232 / 4,128 MiB |
 | SQL ready after a restart | 11.8 s |
+
+The tool then counted only the statements with a latency sample. This left out at most one of the 51 statements per table, so the real throughput is up to 2% higher. The PRs measured before this was fixed (up to phase 3.6) use the same count.
 
 ## Risks
 

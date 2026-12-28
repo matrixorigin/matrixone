@@ -58,6 +58,7 @@ type session struct {
 	db      *sql.DB
 	conn    *sql.Conn
 	timeout time.Duration
+	done    uint64 // statements that succeeded
 }
 
 func (s *session) close() {
@@ -72,21 +73,40 @@ func (s *session) exec(ctx context.Context, query string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	s.done++
 	return res.RowsAffected()
 }
 
+// queryInt runs a query that must return exactly one row with one integer.
 func (s *session) queryInt(ctx context.Context, query string) (n int64, err error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	err = s.conn.QueryRowContext(ctx, query).Scan(&n)
-	return
+	rows, err := s.conn.QueryContext(ctx, query)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	count := 0
+	for ; rows.Next(); count++ {
+		if err = rows.Scan(&n); err != nil {
+			return 0, err
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	s.done++
+	if count != 1 {
+		return 0, fmt.Errorf("got %d rows, want 1", count)
+	}
+	return n, nil
 }
 
 // create builds the accounts, databases and tables. It skips what exists, so an
 // interrupted run can be repeated.
 func create(ctx context.Context, c *config) error {
 	total := int64(c.accounts) * int64(c.databases) * int64(c.tables)
-	fmt.Printf("creating %d accounts, %d tables, %d index tables\n", c.accounts, total, total*int64(c.indexes))
+	printf("creating %d accounts, %d tables, %d index tables\n", c.accounts, total, total*int64(c.indexes))
 	before := sampleAll(ctx, c.processes)
 
 	start := time.Now()
@@ -107,7 +127,7 @@ func create(ctx context.Context, c *config) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("accounts: %.1f/s\n", float64(c.accounts)/time.Since(start).Seconds())
+	printf("accounts: %.1f/s\n", float64(c.accounts)/time.Since(start).Seconds())
 
 	var created atomic.Int64
 	start = time.Now()
@@ -122,7 +142,7 @@ func create(ctx context.Context, c *config) error {
 		return nil
 	})
 	elapsed := time.Since(start)
-	fmt.Printf("tables: %d created in %v, %.1f/s\n", created.Load(), elapsed.Round(time.Second), float64(created.Load())/elapsed.Seconds())
+	printf("tables: %d created in %v, %.1f/s\n", created.Load(), elapsed.Round(time.Second), float64(created.Load())/elapsed.Seconds())
 	if err != nil {
 		return err
 	}
@@ -240,7 +260,7 @@ func parallel(ctx context.Context, workers, units int, what string, body func(co
 			return context.Cause(ctx)
 		case <-ticker.C:
 			n := min(taken.Load(), int64(units))
-			fmt.Printf("  %s: %d/%d, %.1f/s\n", what, n, units, float64(n)/time.Since(start).Seconds())
+			printf("  %s: %d/%d, %.1f/s\n", what, n, units, float64(n)/time.Since(start).Seconds())
 		}
 	}
 }

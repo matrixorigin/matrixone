@@ -32,5 +32,7 @@ a latency limit is exceeded.
   of each visit is left out, because its latency includes the new session.
 - **cold open adds** compares the cold select with the same select when warm, at
   the same quantile and under the same load.
+- **statements/s** counts every statement that succeeded, also those that are in
+  none of the latency rows.
 - **live heap** is read after a forced garbage collection. RSS needs the process
   ID, on the same machine.

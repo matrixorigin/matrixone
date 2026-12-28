@@ -116,17 +116,17 @@ func printMemory(title string, ms []memory) {
 	if len(ms) == 0 {
 		return
 	}
-	fmt.Println(title)
+	printf("%s\n", title)
 	for _, m := range ms {
 		if m.err != nil {
-			fmt.Printf("  %-6s %v\n", m.name, m.err)
+			printf("  %-6s %v\n", m.name, m.err)
 			continue
 		}
-		fmt.Printf("  %-6s live heap %d MiB", m.name, m.live>>20)
+		printf("  %-6s live heap %d MiB", m.name, m.live>>20)
 		if m.rss > 0 {
-			fmt.Printf(", RSS %d MiB", m.rss>>20)
+			printf(", RSS %d MiB", m.rss>>20)
 		}
-		fmt.Println()
+		printf("\n")
 	}
 }
 

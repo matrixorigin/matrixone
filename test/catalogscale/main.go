@@ -46,6 +46,11 @@ type config struct {
 	limits    limits
 }
 
+// printf writes a line of the report.
+func printf(format string, args ...any) {
+	fmt.Fprintf(os.Stdout, format, args...)
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "catalogscale:", err)

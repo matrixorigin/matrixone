@@ -16,12 +16,17 @@ package main
 
 import (
 	"context"
+	"database/sql/driver"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	sqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -84,4 +89,59 @@ func TestProcessMemory(t *testing.T) {
 	require.Error(t, ps[1].sample(context.Background()).err)
 	_, err = parseProcesses("cn")
 	require.Error(t, err)
+}
+
+func TestQueryIntNeedsOneRow(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	s := &session{db: db, conn: conn, timeout: time.Minute}
+	rows := func(values ...int64) *sqlmock.Rows {
+		r := sqlmock.NewRows([]string{"k"})
+		for _, v := range values {
+			r.AddRow(v)
+		}
+		return r
+	}
+	mock.ExpectQuery("select").WillReturnRows(rows(7))
+	n, err := s.queryInt(t.Context(), "select")
+	require.NoError(t, err)
+	require.EqualValues(t, 7, n)
+	for _, values := range [][]int64{nil, {7, 7}} {
+		mock.ExpectQuery("select").WillReturnRows(rows(values...))
+		_, err = s.queryInt(t.Context(), "select")
+		require.ErrorContains(t, err, "rows, want 1")
+	}
+	require.EqualValues(t, 3, s.done, "all three statements succeeded on the server")
+	broken := errors.New("broken")
+	mock.ExpectQuery("select").WillReturnRows(rows(7, 8).RowError(1, broken))
+	_, err = s.queryInt(t.Context(), "select")
+	require.ErrorIs(t, err, broken)
+	require.EqualValues(t, 3, s.done)
+}
+
+func TestErrorsAtTheEndOfTheRun(t *testing.T) {
+	running, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended, end := context.WithTimeout(t.Context(), 0)
+	defer end()
+	for _, err := range []error{context.DeadlineExceeded, context.Canceled, driver.ErrBadConn, sqldriver.ErrInvalidConn} {
+		err = fmt.Errorf("connect: %w", err)
+		require.True(t, endedBy(ended, err))
+		require.False(t, endedBy(running, err), "a timeout during the run is a failure")
+	}
+	for _, err := range []error{errors.New("got 2, want 1"), &sqldriver.MySQLError{Number: 1146}} {
+		require.False(t, endedBy(ended, err))
+	}
+}
+
+func TestInterruptedRunFails(t *testing.T) {
+	c := &config{accounts: 1, databases: 1, tables: 1, sessions: 1, tablesPerVisit: 1, rounds: 1,
+		addrs: []string{"127.0.0.1:1"}, duration: time.Minute, timeout: time.Second}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorContains(t, runWorkload(ctx, c), "interrupted")
+	c.duration = time.Nanosecond
+	require.NotContains(t, runWorkload(t.Context(), c).Error(), "interrupted")
 }

@@ -16,11 +16,14 @@ package main
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sync"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 type step int
@@ -83,13 +86,14 @@ type worker struct {
 	seen    *touched
 	stats   [stepCount]histogram
 	errors  int
+	done    uint64 // statements that succeeded
 	samples []string
 	nextRow int64
 }
 
 func runWorkload(ctx context.Context, c *config) error {
 	total := c.accounts * c.databases * c.tables
-	fmt.Printf("%d accounts, %d tables, %d sessions, %d hot sessions, %v\n", c.accounts, total, c.sessions, c.hotSessions, c.duration)
+	printf("%d accounts, %d tables, %d sessions, %d hot sessions, %v\n", c.accounts, total, c.sessions, c.hotSessions, c.duration)
 	before := sampleAll(ctx, c.processes)
 
 	seen := &touched{accounts: make(map[int]bool), tables: make(map[tableRef]bool)}
@@ -112,40 +116,41 @@ func runWorkload(ctx context.Context, c *config) error {
 
 	var stats [stepCount]histogram
 	failed := 0
+	var statements uint64
 	var samples []string
 	for _, w := range workers {
 		for i := range stats {
 			stats[i].merge(&w.stats[i])
 		}
 		failed += w.errors
+		statements += w.done
 		if len(samples) < 10 {
 			samples = append(samples, w.samples...)
 		}
 	}
-	var statements uint64
-	fmt.Printf("\n%-36s %10s %10s %10s %10s %10s\n", "", "count", "p50", "p95", "p99", "max")
+	printf("\n%-36s %10s %10s %10s %10s %10s\n", "", "count", "p50", "p95", "p99", "max")
 	for i := range stats {
 		h := &stats[i]
 		if h.count == 0 {
 			continue
 		}
-		if step(i) != stepConnect && step(i) != stepFirstQuery {
-			statements += h.count
-		}
-		fmt.Printf("%-36s %10d %10v %10v %10v %10v\n", stepNames[i], h.count,
+		printf("%-36s %10d %10v %10v %10v %10v\n", stepNames[i], h.count,
 			round(h.quantile(0.5)), round(h.quantile(0.95)), round(h.quantile(0.99)), round(h.max))
 	}
-	fmt.Printf("\naccounts used: %d, tables used: %d, statements: %.0f/s, errors: %d\n",
+	printf("\naccounts used: %d, tables used: %d, statements: %.0f/s, errors: %d\n",
 		len(seen.accounts), len(seen.tables), float64(statements)/elapsed.Seconds(), failed)
 	for _, s := range samples[:min(len(samples), 10)] {
-		fmt.Println("  error:", s)
+		printf("  error: %s\n", s)
 	}
 	printMemory("memory before", before)
 	printMemory("memory after", sampleAll(ctx, c.processes))
 	for i, p := range c.processes {
 		if peaks[i] > 0 {
-			fmt.Printf("  %-6s peak RSS %d MiB\n", p.name, peaks[i]>>20)
+			printf("  %-6s peak RSS %d MiB\n", p.name, peaks[i]>>20)
 		}
+	}
+	if ctx.Err() != nil {
+		return errors.Join(fmt.Errorf("interrupted after %v", elapsed.Round(time.Second)), check(c.limits, &stats, failed))
 	}
 	return check(c.limits, &stats, failed)
 }
@@ -169,9 +174,9 @@ func check(l limits, stats *[stepCount]histogram, failed int) error {
 	verify("connect + first query p99", stats[stepFirstQuery].quantile(0.99), l.firstQuery)
 	verify("cold open p50", added(0.5), l.coldP50)
 	verify("cold open p99", added(0.99), l.coldP99)
-	fmt.Printf("\ncold open adds %v at p50 and %v at p99\n", round(added(0.5)), round(added(0.99)))
+	printf("\ncold open adds %v at p50 and %v at p99\n", round(added(0.5)), round(added(0.99)))
 	if len(errs) == 0 {
-		fmt.Println("PASS")
+		printf("PASS\n")
 	}
 	return errors.Join(errs...)
 }
@@ -179,7 +184,7 @@ func check(l limits, stats *[stepCount]histogram, failed int) error {
 func (w *worker) loop(ctx context.Context, hot bool) {
 	account := w.rnd.IntN(w.accounts)
 	for ctx.Err() == nil {
-		if err := w.visit(ctx, account, hot); err != nil && ctx.Err() == nil {
+		if err := w.visit(ctx, account, hot); err != nil && !endedBy(ctx, err) {
 			w.fail(fmt.Errorf("account %s: %w", w.accountName(account), err))
 			select {
 			case <-ctx.Done():
@@ -190,6 +195,13 @@ func (w *worker) loop(ctx context.Context, hot bool) {
 			account = w.rnd.IntN(w.accounts)
 		}
 	}
+}
+
+// endedBy reports whether err only says that the run is over. A wrong result or
+// an error from the server counts, even if it arrives at the end of the run.
+func endedBy(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, driver.ErrBadConn) || errors.Is(err, mysql.ErrInvalidConn))
 }
 
 func (w *worker) fail(err error) {
@@ -207,7 +219,10 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
-	defer s.close()
+	defer func() {
+		w.done += s.done
+		s.close()
+	}()
 	if !hot {
 		w.stats[stepConnect].add(time.Since(start))
 	}
