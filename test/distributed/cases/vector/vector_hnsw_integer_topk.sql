@@ -16,6 +16,19 @@ select id from (select id, inner_product(v,cast(concat('[',repeat('255,',8191),'
 alter table ip alter reindex ix hnsw force_sync;
 select id from ip order by inner_product(v,cast(concat('[',repeat('255,',8191),'255]') as vecuint8(8192))) limit 2;
 
+-- #36418. The high integer scores differ by one. Test selection before
+-- truncation, then retain all candidates and filter on the exact score.
+create table wide_ip(id bigint primary key, v vecuint8(2048));
+insert into wide_ip values (3,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))), (-1,cast(concat('[',repeat('255,',2047),'3]') as vecuint8(2048))), (2,cast(concat('[',repeat('255,',2047),'2]') as vecuint8(2048))), (4,cast(concat('[',repeat('255,',2047),'0]') as vecuint8(2048)));
+create index ix using hnsw on wide_ip(v) op_type 'vector_ip_ops';
+-- @separator:table
+-- @regex("Vector Index Scan on ix", true)
+explain select id from wide_ip order by inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) limit 2;
+select id from wide_ip order by inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) limit 2;
+select id from (select id, inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) as d from wide_ip order by d limit 4) r where d = -133106178;
+alter table wide_ip alter reindex ix hnsw force_sync;
+select id from (select id, inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) as d from wide_ip order by d limit 4) r where d = -133106177;
+
 -- #36315. Only the self-match has zero cosine distance, for both byte types.
 create table cu(id bigint primary key, v vecuint8(2));
 insert into cu values (1,'[254,250]'), (2,'[255,251]');
