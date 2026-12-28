@@ -66,8 +66,12 @@ func (bc *BindContext) bindSetGroupKeys(ctx context.Context, node *Node) error {
 // PhysicalEqualityKey keeps the visible result intact while providing the
 // representation used by grouping, DISTINCT, and set membership.
 func PhysicalEqualityKey(ctx context.Context, expr *pbplan.Expr) (*pbplan.Expr, bool, error) {
-	if key, ok, err := EnumEqualityKey(ctx, expr); ok || err != nil {
-		return key, ok, err
+	// An explicit COLLATE consumes the displayed label in its own domain.
+	// Only a bare ENUM can use the declared ordinal equality.
+	if !hasExplicitCollation(expr) {
+		if key, ok, err := EnumEqualityKey(ctx, expr); ok || err != nil {
+			return key, ok, err
+		}
 	}
 	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
 		return expr, false, nil

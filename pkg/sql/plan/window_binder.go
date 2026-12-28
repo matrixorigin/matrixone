@@ -1062,18 +1062,20 @@ func bindWindowSpec(
 				return nil, err
 			}
 
-			// Keep enum/set window ordering aligned with definition order. The
-			// originating block can use the raw storage value; a pure display
-			// column crossing a query boundary uses its planner provenance.
-			if isEnumOrSetDisplayValueExpr(expr) {
-				fn := expr.GetF()
-				if validMySQLSpecialDisplayCall(fn) && isEnumOrSetPlanType(&fn.Args[1].Typ) {
-					expr = fn.Args[1]
-				}
-			} else if storageType := ctx.mysqlSpecialOrderTypeForExpr(expr); storageType != nil {
-				expr, err = makeMySQLSpecialOrderKey(b.GetContext(), expr, storageType)
-				if err != nil {
-					return nil, err
+			// Bare ENUM/SET values keep definition order, including when the
+			// display column crosses a query boundary. Explicit COLLATE uses
+			// the displayed text and is lowered after frame validation.
+			if !hasExplicitCollation(expr) {
+				if isEnumOrSetDisplayValueExpr(expr) {
+					fn := expr.GetF()
+					if validMySQLSpecialDisplayCall(fn) && isEnumOrSetPlanType(&fn.Args[1].Typ) {
+						expr = fn.Args[1]
+					}
+				} else if storageType := ctx.mysqlSpecialOrderTypeForExpr(expr); storageType != nil {
+					expr, err = makeMySQLSpecialOrderKey(b.GetContext(), expr, storageType)
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
 
