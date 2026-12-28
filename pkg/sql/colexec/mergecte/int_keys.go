@@ -22,9 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// intKeys finds the new rows of a key of one integer column. The state of a
-// value is mix64 of its bits, which is invertible: different values have
-// different states. NULL is not in the table; seenNull tells whether it came.
+// intKeys finds the new rows of a key of one integer column. Int64Hashes
+// gives distinct values distinct states. NULL is tracked separately in seenNull.
 type intKeys struct {
 	set      *stateSet[uint64]
 	scratch  scratch
