@@ -94,6 +94,13 @@ the exact head and post one new PR comment containing only
 the commit page. This permits CI only. The contributor can keep using the
 same branch.
 
+- Direct submissions by the PR author from this repository or their own
+  fork can use the configured control runner for preflight and the receipt.
+  Fork placement requires GitHub to report owner, member or collaborator
+  status. Both jobs check live write access independently. The writer's
+  tests do not wait for the receipt used by later merges. Without a control
+  label, or for a merge by Mergify or another writer, both jobs use GitHub
+  hosted runners.
 - A writer who submitted a PR before activation need not push again
   when GitHub can still confirm the original submission and successful CI.
   The next Mergify update verifies the entire chain of up to eight clean
