@@ -63,3 +63,25 @@ execute/drain; no data/result verification. Leave draft while acceptance pending
 Use PR template; fresh authoritative-main merge/full prepush/self-review required.
 After this scalar change, reprofile before designing SIMD. Division/modulo need
 separate rounding/quotient/remainder/zero-divisor design. Preserve other PR plans.
+
+## Checked multiplication in the int64 path
+
+When the [decimal chain](../../pkg/sql/colexec/evalExpressionDecimalChain.go)
+can use `int64` coefficients without rescaling, it checks each intermediate
+result even if the declared type is wider. Since
+[#36265](https://github.com/matrixorigin/matrixone/pull/36265), each
+arithmetic helper slices its vector operands to the destination length
+so the compiler can prove the indexes are in bounds without inlining.
+
+For two row-aligned operands,
+[`DecimalInt64Chunk`](../../pkg/sql/plan/function/decimal_int64_chunk.go)
+multiplies four pairs at a time. It writes products in row order so the
+destination can reuse an input buffer. It combines the four overflow flags
+with bitwise OR and checks each remaining product individually. A single
+overflow invalidates the narrow result for the entire chunk.
+
+On overflow, `Eval` recomputes the affected chunk and evaluates the rest
+of the batch in the declared types. `EvalNarrow` instead releases its
+output and reports that the caller must retry. When precomputing a
+dictionary result, an overflowing entry may be unused, so the executor
+evaluates that operation on the actual rows before deciding to widen.
