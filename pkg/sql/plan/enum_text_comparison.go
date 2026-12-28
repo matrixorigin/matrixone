@@ -321,7 +321,9 @@ func needsConnectionCollation(expr *Expr, rank uint32) bool {
 
 func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollation, bool) {
 	selected, found := stringComparisonCollation(args, bindCtx)
-	if !found || selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
+	// Plain string literals have no stored collation. Resolve the session
+	// even when neither operand supplied an explicit collation.
+	if selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
 		return selected, found
 	}
 	resolver, ok := bindCtx.binder.(interface{ connectionStringCollation() uint8 })
