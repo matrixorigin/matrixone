@@ -966,10 +966,10 @@ func TestAlterTableAlgorithmValidation(t *testing.T) {
 		runTestShouldPass(mock, t, sqls, false, false)
 	})
 
-	t.Run("INPLACE-eligible operations reject ALGORITHM=COPY", func(t *testing.T) {
+	t.Run("INPLACE-eligible ADD INDEX accepts ALGORITHM=COPY", func(t *testing.T) {
 		_, err := buildSingleStmt(mock, t,
 			`ALTER TABLE t1 ALGORITHM=COPY, ADD INDEX idx_a(a);`)
-		assert.ErrorContains(t, err, "unsupported alter option in copy mode")
+		require.NoError(t, err)
 	})
 
 	t.Run("COPY with LOCK=NONE", func(t *testing.T) {
@@ -1004,12 +1004,12 @@ func TestAlterTableAlgorithmValidation(t *testing.T) {
 		runTestShouldPass(mock, t, sqls, false, false)
 	})
 
-	t.Run("repeated ALGORITHM hints on INPLACE operation, last hint COPY rejected", func(t *testing.T) {
+	t.Run("repeated ALGORITHM hints on INPLACE operation, last hint COPY accepted", func(t *testing.T) {
 		// ALGORITHM=INPLACE then ALGORITHM=COPY on ADD INDEX: last hint (COPY)
-		// routes through buildAlterTableCopy which does not support ADD INDEX.
+		// routes through buildAlterTableCopy.
 		_, err := buildSingleStmt(mock, t,
 			`ALTER TABLE t1 ALGORITHM=INPLACE, ALGORITHM=COPY, ADD INDEX idx_a(a);`)
-		assert.ErrorContains(t, err, "unsupported alter option in copy mode")
+		require.NoError(t, err)
 	})
 
 	t.Run("repeated ALGORITHM hints on COPY-required operation, non-COPY rejected", func(t *testing.T) {
@@ -1233,18 +1233,20 @@ func TestStoredGeneratedIndexCopy(t *testing.T) {
 	require.Contains(t, alter.CreateTmpTableSql, "by_bill")
 	require.False(t, alter.Options.SkipIndexesCopy["by_bill"])
 	require.Len(t, source.Indexes, 1)
-	for _, suffix := range []string{"OLD_V(bill)", "by_bill(v)", "by_bill((bill+1))"} {
+	for _, suffix := range []string{"OLD_V(bill)", "by_bill((bill+1))"} {
 		_, err = buildSingleStmt(mock, t, prefix+suffix)
 		require.Error(t, err, suffix)
 	}
 	for _, sql := range []string{
 		"alter table a add bill int, add index by_bill(bill)",
-		"alter table a add bill int generated always as (doubled+1) virtual, add index by_bill(bill)",
 		prefix + "by_bill(bill, v)",
+		prefix + "by_bill(v)",
 	} {
 		_, err = buildSingleStmt(mock, t, sql)
-		require.ErrorContains(t, err, "unsupported alter option in copy mode", sql)
+		require.NoError(t, err, sql)
 	}
+	_, err = buildSingleStmt(mock, t, "alter table a add bill int generated always as (doubled+1) virtual, add index by_bill(bill)")
+	require.NoError(t, err)
 	_, err = buildSingleStmt(mock, t, "alter table a drop column v")
 	require.ErrorContains(t, err, "depends on it")
 	require.Equal(t, uint16(3108), err.(interface{ MySQLCode() uint16 }).MySQLCode())
