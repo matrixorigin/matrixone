@@ -91,7 +91,7 @@ func TestIntegerCosineTopK(t *testing.T) {
 
 // Moving one unit between the last two coordinates changes the dot product
 // by exactly one, even at the first dimension that can exceed float32 precision.
-func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe, high T) {
+func checkIntegerIPSearch[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe, high T) {
 	t.Helper()
 	mp := mpool.MustNewZero()
 	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", mp))
@@ -157,23 +157,29 @@ func checkWideIP[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe, 
 	check(rt, 3, 2, 1)
 }
 
-func TestWideIntegerInnerProduct(t *testing.T) {
-	t.Run("first wide uint8", func(t *testing.T) { checkWideIP[uint8](t, types.T_array_uint8, 259, 255, 255, 255) })
-	t.Run("first wide int8", func(t *testing.T) { checkWideIP[int8](t, types.T_array_int8, 1025, -128, -128, 127) })
-	t.Run("negative int8", func(t *testing.T) { checkWideIP[int8](t, types.T_array_int8, 2048, -128, 127, 127) })
-	t.Run("maximum dimension", func(t *testing.T) { checkWideIP[uint8](t, types.T_array_uint8, types.MaxArrayDimension, 255, 255, 255) })
+func TestIntegerInnerProductSearch(t *testing.T) {
+	t.Run("first wide uint8", func(t *testing.T) { checkIntegerIPSearch[uint8](t, types.T_array_uint8, 259, 255, 255, 255) })
+	t.Run("first wide int8", func(t *testing.T) { checkIntegerIPSearch[int8](t, types.T_array_int8, 1025, -128, -128, 127) })
+	t.Run("negative int8", func(t *testing.T) {
+		checkIntegerIPSearch[int8](t, types.T_array_int8, types.MaxArrayDimension, -128, 127, 127)
+	})
+	// At the low end of the U8 dot range, neighboring keys sit just below INT32_MAX.
+	t.Run("small uint8 dots", func(t *testing.T) { checkIntegerIPSearch[uint8](t, types.T_array_uint8, 259, 0, 0, 4) })
+	t.Run("maximum uint8 dots", func(t *testing.T) {
+		checkIntegerIPSearch[uint8](t, types.T_array_uint8, types.MaxArrayDimension, 255, 255, 255)
+	})
 }
 
 func TestIntegerIPDistanceWidth(t *testing.T) {
 	cfg := usearch.DefaultConfig(0)
 	cfg.Metric = usearch.InnerProduct
 	cfg.Quantization = usearch.U8
-	require.False(t, needsWideIP(make([]uint8, 258), cfg))
-	require.True(t, needsWideIP(make([]uint8, 259), cfg))
-	require.False(t, needsWideIP(make([]float32, 2048), cfg))
+	require.False(t, needsWideIPOutput(make([]uint8, 258), cfg))
+	require.True(t, needsWideIPOutput(make([]uint8, 259), cfg))
+	require.False(t, needsWideIPOutput(make([]float32, 2048), cfg))
 	cfg.Quantization = usearch.I8
-	require.False(t, needsWideIP(make([]int8, 1024), cfg))
-	require.True(t, needsWideIP(make([]int8, 1025), cfg))
+	require.False(t, needsWideIPOutput(make([]int8, 1024), cfg))
+	require.True(t, needsWideIPOutput(make([]int8, 1025), cfg))
 	cfg.Metric = usearch.L2sq
-	require.False(t, needsWideIP(make([]int8, 2048), cfg))
+	require.False(t, needsWideIPOutput(make([]int8, 2048), cfg))
 }

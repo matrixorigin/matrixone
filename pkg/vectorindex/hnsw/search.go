@@ -152,8 +152,8 @@ func (s *HnswSearch[T]) Search(sqlproc *sqlexec.SqlProcess, anyquery any, rt vec
 // Both dot and USearch's 1-dot must fit exactly in a float32 integer.
 // The largest positive term is 255*255 or (-128)*(-128). The largest
 // negative magnitude is only 128*127, so 1-dot also fits at the signed
-// cutoff. Keep smaller vectors on the original native call.
-func needsWideIP[T types.ArrayElement](q []T, cfg usearch.IndexConfig) bool {
+// cutoff. Native byte IP ranking is integral regardless of output width.
+func needsWideIPOutput[T types.ArrayElement](q []T, cfg usearch.IndexConfig) bool {
 	if cfg.Metric != usearch.InnerProduct {
 		return false
 	}
@@ -190,7 +190,7 @@ func (s *HnswSearch[T]) searchOnce(
 		hlimit = uint(math.MaxInt)
 	}
 	heap := vectorindex.NewSearchResultSafeHeap(int(hlimit))
-	wideIP := needsWideIP(query, s.Idxcfg.Usearch)
+	wideIP := needsWideIPOutput(query, s.Idxcfg.Usearch)
 
 	nthread := int(vectorindex.GetConcurrency(0))
 	if nthread > len(s.Indexes) {
