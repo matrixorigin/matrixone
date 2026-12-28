@@ -1198,6 +1198,73 @@ func TestRewriteError(t *testing.T) {
 			want1: "42000",
 			want2: "Unknown database yyy",
 		},
+		{
+			name:  "wrapped warning is not a client error code",
+			args:  args{err: fmt.Errorf("login: %w", moerr.NewWarn(context.Background(), "notice"))},
+			want:  moerr.ER_INTERNAL_ERROR,
+			want1: "HY000",
+			want2: "login: warning: notice",
+		},
+		{
+			name: "wrapped stream closed retains 20503",
+			args: args{
+				err:      fmt.Errorf("barrier failed: %w", moerr.NewStreamClosedNoCtx()),
+				username: "abc",
+			},
+			want:  moerr.ErrStreamClosed,
+			want1: "HY000",
+			want2: "barrier failed: rpc stream closed",
+		},
+		{
+			name: "joined stream closed retains 20503",
+			args: args{
+				err:      errors.Join(context.DeadlineExceeded, moerr.NewStreamClosedNoCtx()),
+				username: "abc",
+			},
+			want:  moerr.ErrStreamClosed,
+			want1: "HY000",
+			want2: errors.Join(context.DeadlineExceeded, moerr.NewStreamClosedNoCtx()).Error(),
+		},
+		{
+			name: "wrapped bad db retains 1049",
+			args: args{
+				err:      fmt.Errorf("login db: %w", moerr.NewBadDBNoCtx("missing")),
+				username: "abc",
+			},
+			want:  moerr.ER_BAD_DB_ERROR,
+			want1: "42000",
+			want2: "login db: Unknown database missing",
+		},
+		{
+			name: "pre-auth unavailable stream closed preserves 20503",
+			args: args{
+				err:      markAuthenticationPreAuthUnavailable(context.Background(), moerr.NewStreamClosedNoCtx()),
+				username: "abc",
+			},
+			want:  moerr.ErrStreamClosed,
+			want1: "HY000",
+			want2: "rpc stream closed",
+		},
+		{
+			name: "pre-auth unavailable deadline maps to 20506",
+			args: args{
+				err:      markAuthenticationPreAuthUnavailable(context.Background(), context.DeadlineExceeded),
+				username: "abc",
+			},
+			want:  moerr.ErrServiceUnavailable,
+			want1: "HY000",
+			want2: context.DeadlineExceeded.Error(),
+		},
+		{
+			name: "pre-auth unavailable with suspended substring is not misclassified as 1045",
+			args: args{
+				err:      markAuthenticationPreAuthUnavailable(context.Background(), moerr.NewInternalErrorNoCtx("upstream transport suspended")),
+				username: "abc",
+			},
+			want:  moerr.ErrInternal,
+			want1: "HY000",
+			want2: "internal error: upstream transport suspended",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

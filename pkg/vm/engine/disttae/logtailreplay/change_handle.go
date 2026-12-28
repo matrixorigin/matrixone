@@ -515,6 +515,20 @@ func appendRangeSpillRow(dst **batch.Batch, src *batch.Batch, row int, mp *mpool
 	return nil
 }
 
+// Replay and object reads can carry different logical type metadata
+// (e.g. collation). Preserve each batch's schema. An EOB is signalled
+// before any column is appended, so flush and retry the very same row.
+func appendMergedSpillRow(dst **batch.Batch, src *batch.Batch, row int, mp *mpool.MPool, flush func() error) error {
+	err := appendRangeSpillRow(dst, src, row, mp)
+	if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		return err
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	return appendRangeSpillRow(dst, src, row, mp)
+}
+
 func mergeRangeSpillRuns(
 	ctx context.Context,
 	input *rangeSpillFile,
@@ -605,7 +619,7 @@ func mergeRangeSpillRunPair(
 		if left.exhausted || (right != nil && !right.exhausted && rightTS.LT(&leftTS)) {
 			selected = right
 		}
-		if err := appendRangeSpillRow(&out, selected.bat, selected.row, mp); err != nil {
+		if err := appendMergedSpillRow(&out, selected.bat, selected.row, mp, flush); err != nil {
 			return err
 		}
 		if err := selected.next(); err != nil {
@@ -770,7 +784,7 @@ func mergeRangeSpillRunPairByPrimaryKey(
 			rangeSpillRowLessByPrimaryKey(right, pkIdx, left, pkIdx, rightPacker, leftPacker)) {
 			selected = right
 		}
-		if err := appendRangeSpillRow(&out, selected.bat, selected.row, mp); err != nil {
+		if err := appendMergedSpillRow(&out, selected.bat, selected.row, mp, flush); err != nil {
 			return err
 		}
 		if err := selected.next(); err != nil {
@@ -986,7 +1000,7 @@ func (o *rangeNetEffectOutput) append(
 	if row == nil || row.bat == nil {
 		return nil
 	}
-	if err := appendRangeSpillRow(&o.batch, row.bat, 0, mp); err != nil {
+	if err := appendMergedSpillRow(&o.batch, row.bat, 0, mp, func() error { return o.flush(ctx, config, mp) }); err != nil {
 		return err
 	}
 	o.rows++
@@ -1044,7 +1058,7 @@ func prepareRangeNetEffectSpill(
 	config engine.ChangeRangeSpillConfig,
 	mp *mpool.MPool,
 	chunkRows, chunkBytes int,
-) (dataHandle, tombstoneHandle replayRowHandle, err error) {
+) (replayRowHandle, replayRowHandle, error) {
 	dataFile, dataRun, _, err := spillBaseHandleByPrimaryKey(
 		ctx, dataSource, primaryIdx, false, config, mp, chunkRows, chunkBytes,
 	)
@@ -1097,20 +1111,8 @@ func prepareRangeNetEffectSpill(
 	defer dataPacker.Close()
 	defer tombstonePacker.Close()
 	dataOutput, tombstoneOutput := &rangeNetEffectOutput{}, &rangeNetEffectOutput{}
-	defer func() {
-		if err != nil {
-			dataOutput.close(mp)
-			tombstoneOutput.close(mp)
-			if dataHandle != nil {
-				dataHandle.Close()
-				dataHandle = nil
-			}
-			if tombstoneHandle != nil {
-				tombstoneHandle.Close()
-				tombstoneHandle = nil
-			}
-		}
-	}()
+	defer dataOutput.close(mp)
+	defer tombstoneOutput.close(mp)
 	var first, last *rangeNetEffectRow
 	defer func() {
 		first.clean(mp)
@@ -1211,10 +1213,15 @@ func prepareRangeNetEffectSpill(
 		}
 		return newSpilledBatchHandle(merged, output.rows, chunkRows, chunkBytes, mp)
 	}
-	if dataHandle, err = makeHandle(dataOutput); err != nil {
+	dataHandle, err := makeHandle(dataOutput)
+	if err != nil {
 		return nil, nil, err
 	}
-	if tombstoneHandle, err = makeHandle(tombstoneOutput); err != nil {
+	// makeHandle moved the file out of dataOutput. Keep ownership here
+	// until both handles can be returned to the caller.
+	tombstoneHandle, err := makeHandle(tombstoneOutput)
+	if err != nil {
+		dataHandle.Close()
 		return nil, nil, err
 	}
 	return dataHandle, tombstoneHandle, nil
@@ -1400,6 +1407,9 @@ func (h *CNObjectHandle) prefetch(ctx context.Context) error {
 		return err
 	}
 	for i, window := range windows[:len(jobs)] {
+		if !h.isTombstone {
+			window.restoreColumnTypes(h.base.changesHandle.columnTypes)
+		}
 		h.cache = append(h.cache, window.batch)
 		h.prepared = append(h.prepared, false)
 		if !h.isTombstone && h.base.changesHandle.readSpec != nil {
@@ -2244,6 +2254,9 @@ func (h *AObjectHandle) prefetchWindows(ctx context.Context) error {
 		return err
 	}
 	for i, window := range windows[:len(jobs)] {
+		if !h.isTombstone {
+			window.restoreColumnTypes(h.p.changesHandle.columnTypes)
+		}
 		h.cache = append(h.cache, window.batch)
 		h.specialLayouts = append(h.specialLayouts, window.specialLayout)
 		h.seqnums = append(h.seqnums, window.seqnums)
@@ -3226,6 +3239,7 @@ func (p *ChangeHandler) bindReadSchema(ctx context.Context) {
 }
 
 type ChangeHandler struct {
+	columnTypes map[uint16]types.Type
 	// When true, Case 2.2 (insert->delete) keeps the delete instead of dropping
 	// the pair: CDC restart from checkpoint, or a caller that opts in through
 	// engine.WithCollectChangesKeepTrailingDeletes because its state is seeded
@@ -3431,7 +3445,7 @@ func NewChangesHandlerWithPartitionStateRange(
 	fs fileservice.FileService,
 ) (changeHandle *ChangeHandler, err error) {
 	return NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
-		ctx, state, start, end, skipDeletes, maxRow, primarySeqnum, primarySeqnum, nil, mp, fs, nil,
+		ctx, state, start, end, skipDeletes, maxRow, primarySeqnum, primarySeqnum, nil, nil, mp, fs, nil,
 	)
 }
 
@@ -3445,7 +3459,7 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 	skipDeletes bool,
 	maxRow uint32,
 	primarySeqnum, primaryIdx int,
-	logicalSeqnums []uint16,
+	logicalSeqnums []uint16, logicalTypes []types.Type,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 	readSpec *objectio.ColumnReadSpec,
@@ -3491,6 +3505,9 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 		retainRowID:              engine.RetainRowIDFromContext(ctx),
 		preserveAllVersions:      engine.CollectChangesPreserveAllVersionsFromContext(ctx),
 		disableQuick:             engine.CollectChangesDisableQuickFromContext(ctx),
+	}
+	if rangeLimit.Enabled() {
+		changeHandle.columnTypes = rangeColumnTags(logicalSeqnums, logicalTypes)
 	}
 	owned := changeHandle
 	defer func() {
@@ -4591,6 +4608,54 @@ func fillInDeleteBatch(bat **batch.Batch, entry *RowEntry, retainRowID bool, mp 
 // PXU TODO
 func checkTS(start, end types.TS, ts types.TS) bool {
 	return ts.LE(&end) && ts.GE(&start)
+}
+
+// Only the snapshot can supply the missing tags for persisted columns.
+// Never change a layout, overwrite an explicit tag, or use a positional match.
+func rangeColumnTags(seqnums []uint16, columns []types.Type) map[uint16]types.Type {
+	if len(seqnums) != len(columns) {
+		return nil
+	}
+	var tags map[uint16]types.Type
+	for i, typ := range columns {
+		switch typ.Oid {
+		case types.T_enum:
+			if typ.GetEnumEncoding() != types.EnumEncodingFramed {
+				continue
+			}
+		case types.T_char, types.T_varchar, types.T_text:
+			if typ.Charset != types.CharsetUTF8 && typ.Charset != types.CharsetUTF8MB4Bin &&
+				typ.Charset != types.CharsetUTF8MB4UnicodeCI && typ.Charset != types.CharsetUTF8MB3UnicodeCI {
+				continue
+			}
+		default:
+			continue
+		}
+		if tags == nil {
+			tags = make(map[uint16]types.Type)
+		}
+		tags[seqnums[i]] = typ
+	}
+	return tags
+}
+
+// Alternating physical and replay rows would otherwise spill one record per row.
+func (w *persistedBlockWindow) restoreColumnTypes(columns map[uint16]types.Type) {
+	if len(columns) == 0 || len(w.seqnums) != len(w.batch.Vecs) {
+		return
+	}
+	for i, seqnum := range w.seqnums {
+		typ, ok := columns[seqnum]
+		if !ok || w.batch.Vecs[i] == nil {
+			continue
+		}
+		physical := typ
+		physical.Charset = types.CharsetLegacy
+		physical.CollationVersion = 0
+		if *w.batch.Vecs[i].GetType() == physical {
+			w.batch.Vecs[i].SetType(typ)
+		}
+	}
 }
 
 type persistedBlockWindow struct {

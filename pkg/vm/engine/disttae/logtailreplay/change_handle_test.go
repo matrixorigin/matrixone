@@ -17,6 +17,7 @@ package logtailreplay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -3955,4 +3956,182 @@ func TestChangeHandlerNextReleasesPartialOutputOnError(t *testing.T) {
 	require.Nil(t, data)
 	require.Nil(t, tombstone)
 	require.Zero(t, mp.CurrNB())
+}
+
+func TestRangeSpillMergeOrdersThreeRunsAcrossRecords(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	config, tracker := newTestChangeRangeSpillConfig(t)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name, ordering string
+		keys           [][]int64
+		times          [][]int64
+		wantKeys       []int64
+	}{
+		{"primary key", "pk", [][]int64{{1, 3}, {2, 4}, {1, 5}}, [][]int64{{2, 3}, {4, 6}, {5, 1}}, []int64{1, 1, 2, 3, 4, 5}},
+		{"timestamp", "ts", [][]int64{{1, 3}, {2, 4}, {5, 1}}, [][]int64{{2, 3}, {4, 6}, {1, 5}}, []int64{5, 1, 3, 2, 1, 4}},
+	} {
+		for _, chunkRows := range []int{1, 8} {
+			t.Run(fmt.Sprintf("%s/rows-%d", tc.name, chunkRows), func(t *testing.T) {
+				input, err := newRangeSpillFile(ctx, config)
+				require.NoError(t, err)
+				defer input.Close()
+				for run := range tc.keys {
+					bat := batch.NewWithSize(2)
+					// Replay and persisted runs can differ in logical type metadata.
+					keyType := types.T_int64.ToType()
+					if chunkRows > 1 {
+						keyType.Width = int32(run + 1)
+					}
+					bat.Vecs[0] = vector.NewVec(keyType, mp)
+					bat.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
+					for row, key := range tc.keys[run] {
+						require.NoError(t, vector.AppendFixed(bat.Vecs[0], key, false, mp))
+						require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(tc.times[run][row], 0), false, mp))
+					}
+					bat.SetRowCount(len(tc.keys[run]))
+					appendErr := input.Append(bat)
+					bat.Clean(mp)
+					require.NoError(t, appendErr)
+				}
+				runs := []rangeSpillRun{{0, 1}, {1, 2}, {2, 3}}
+				var merged *rangeSpillFile
+				if tc.ordering == "pk" {
+					merged, _, err = mergeRangeSpillRunsByPrimaryKey(ctx, input, runs, config, 0, mp, chunkRows, 0)
+				} else {
+					merged, _, err = mergeRangeSpillRuns(ctx, input, runs, config, mp, chunkRows, 0)
+				}
+				require.NoError(t, err)
+				defer merged.Close()
+				var gotKeys, gotTimes []int64
+				for record := range merged.records {
+					bat, readErr := merged.Read(record, mp)
+					require.NoError(t, readErr)
+					for row, key := range vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]) {
+						gotKeys = append(gotKeys, key)
+						gotTimes = append(gotTimes, vector.GetFixedAtNoTypeCheck[types.TS](bat.Vecs[1], row).Physical())
+					}
+					bat.Clean(mp)
+				}
+				require.Equal(t, tc.wantKeys, gotKeys)
+				if tc.ordering == "ts" {
+					require.Equal(t, []int64{1, 2, 3, 4, 5, 6}, gotTimes)
+				} else {
+					require.Equal(t, []int64{2, 5, 4, 3, 6, 1}, gotTimes)
+				}
+			})
+		}
+	}
+	require.Zero(t, mp.CurrNB())
+	tracker.requireReleased(t, true)
+}
+
+func TestRangeWindowRestoresOnlyMissingColumnTags(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	text := types.New(types.T_varchar, 24, 0)
+	text.Charset = types.CharsetUTF8
+	tags := rangeColumnTags([]uint16{9}, []types.Type{text})
+	b := batch.NewWithSize(2)
+	defer b.Clean(mp)
+	physical := text
+	physical.Charset = types.CharsetLegacy
+	b.Vecs[0] = vector.NewVec(physical, mp)
+	b.Vecs[1] = vector.NewVec(physical, mp)
+	w := persistedBlockWindow{batch: b, seqnums: []uint16{7, 9}}
+	w.restoreColumnTypes(tags)
+	require.Equal(t, physical, *b.Vecs[0].GetType())
+	require.Equal(t, text, *b.Vecs[1].GetType())
+	for _, other := range []types.Type{
+		types.New(types.T_varchar, 16, 0), types.New(types.T_varchar, 24, 1),
+		types.New(types.T_char, 24, 0), {Oid: types.T_varchar, Size: text.Size, Width: 24, Charset: types.CharsetUTF8MB4Bin},
+	} {
+		b.Vecs[1].SetType(other)
+		w.restoreColumnTypes(tags)
+		require.Equal(t, other, *b.Vecs[1].GetType())
+	}
+}
+func TestRangeInterleavedEnumRowsStayInOneSpillBatch(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	logical := types.T_enum.ToType()
+	require.NoError(t, logical.SetEnumEncoding(types.EnumEncodingFramed))
+
+	tags := rangeColumnTags([]uint16{3}, []types.Type{logical})
+	object, replay := batch.NewWithSize(1), batch.NewWithSize(1)
+	defer object.Clean(mp)
+	defer replay.Clean(mp)
+	object.Vecs[0] = vector.NewVec(types.T_enum.ToType(), mp)
+	replay.Vecs[0] = vector.NewVec(logical, mp)
+	require.NoError(t, vector.AppendFixed(object.Vecs[0], types.Enum(1), false, mp))
+	require.NoError(t, vector.AppendFixed(replay.Vecs[0], types.Enum(2), false, mp))
+	object.SetRowCount(1)
+	replay.SetRowCount(1)
+	w := persistedBlockWindow{batch: object, seqnums: []uint16{3}}
+	w.restoreColumnTypes(tags)
+	var out *batch.Batch
+	defer func() {
+		if out != nil {
+			out.Clean(mp)
+		}
+	}()
+	for i := 0; i < 64; i++ {
+		src := object
+		if i%2 == 1 {
+			src = replay
+		}
+		require.NoError(t, appendMergedSpillRow(&out, src, 0, mp, func() error {
+			t.Fatal("unexpected spill at a physical/logical type boundary")
+			return nil
+		}))
+	}
+	require.Equal(t, 64, out.RowCount())
+	for i, v := range vector.MustFixedColWithTypeCheck[types.Enum](out.Vecs[0]) {
+		require.Equal(t, types.Enum(1+i%2), v)
+	}
+}
+
+func TestRangeNetEffectSpillReleasesPartialOutputs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failFile int
+	}{
+		{"data", 3}, {"tombstone", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			config, tracker := newTestChangeRangeSpillConfig(t)
+			// One run per source, followed by the data and tombstone outputs.
+			// Let both outputs flush, but fail the first read of the chosen one.
+			open := config.FileFactory
+			config.FileFactory = func(ctx context.Context, name string) (*os.File, error) {
+				if len(tracker.fileReservations) == tc.failFile {
+					return os.OpenFile(t.TempDir()+"/write-only", os.O_CREATE|os.O_WRONLY, 0600)
+				}
+				return open(ctx, name)
+			}
+			source := func(pk int64) *baseHandle {
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+				bat.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], pk, false, mp))
+				require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(pk, 0), false, mp))
+				bat.SetRowCount(1)
+				return &baseHandle{
+					changesHandle:  &ChangeHandler{coarseMaxRow: 1},
+					inMemoryHandle: &failingReplayOutput{bat: bat, err: moerr.GetOkExpectedEOF()},
+				}
+			}
+			data, tombstones, err := prepareRangeNetEffectSpill(
+				t.Context(), source(1), source(2), 0, false, false, config, mp, 1, 0)
+			require.ErrorContains(t, err, "write-only")
+			require.Nil(t, data)
+			require.Nil(t, tombstones)
+			require.Zero(t, mp.CurrNB())
+			tracker.requireReleased(t, true)
+		})
+	}
 }
