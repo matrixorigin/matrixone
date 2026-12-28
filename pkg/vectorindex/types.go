@@ -353,7 +353,7 @@ type RuntimeConfig struct {
 	BackgroundQueries []*plan.Query
 
 	// Membership, when non-nil, restricts an HNSW, CAGRA or IVF-PQ search to the
-	// primary keys it holds; MembershipCount is the number of keys. With Iterative (mode=iterative)
+	// primary keys it holds; MembershipCount is the number of keys. With Iterative
 	// an HNSW membership search, or a CAGRA / IVF-PQ search, widens in rounds: ResultLimit is the
 	// number of rows the query returns, MaxLimit caps Limit (0 = the algorithm's
 	// default) and MaxProbe caps Probe (0 = every list).
@@ -362,6 +362,9 @@ type RuntimeConfig struct {
 	// ExactThreshold, when non-zero, is the largest MembershipCount an HNSW search scans
 	// instead of traversing the graph.
 	ExactThreshold uint64
+	// ExactFallbackOnShortPage lets filtered HNSW auto retry an underfilled
+	// final graph round with an exact membership search in the same index.
+	ExactFallbackOnShortPage bool
 	// ExactAllLists, on an IVF-Flat search that reads its entries through a relation
 	// scanner, reads every list of the index version in one round with the pushed-down
 	// filters: an exact search over the entries that pass them.
