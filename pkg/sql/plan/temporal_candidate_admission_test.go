@@ -55,7 +55,7 @@ func TestTemporalCandidatePredicateAdmission(t *testing.T) {
 	precisionAtom = mustBindFunction(t, proc.Ctx, "<", []*Expr{col, withFSP})
 	matched, ok = analyzeIndexComparison(proc.Ctx, precisionAtom)
 	require.True(t, ok)
-	require.Equal(t, int32(3), matched.scale)
+	require.Equal(t, int32(6), matched.scale)
 	withFSP.GetF().Args[0].GetLit().Src = &Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
 	require.False(t, indexPredicateEvaluationSafe(&Expr{Typ: Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.LESS_THAN, 0)}, Args: []*Expr{col, withFSP}}}}))
 	withFSP.GetF().Args = []*Expr{fsp(7)}

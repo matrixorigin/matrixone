@@ -1323,6 +1323,15 @@ func NewPartitionState(
 	return ps
 }
 
+// A GC cutoff is not a coverage boundary. In particular, a quiet table can
+// still have rows that no checkpoint covers. Advance only past the last
+// discarded delete, including the delete itself for inclusive change ranges.
+func (p *PartitionState) recordTruncatedDelete(deleted types.TS) {
+	if deleted.GE(&p.start) {
+		p.start = deleted.Next()
+	}
+}
+
 func (p *PartitionState) truncateTombstoneObjects(
 	dbId uint64,
 	tblId uint64,
@@ -1343,6 +1352,7 @@ func (p *PartitionState) truncateTombstoneObjects(
 
 		p.tombstoneObjectsNameIndex.Delete(entry)
 		p.tombstoneObjectDTSIndex.Delete(entry)
+		p.recordTruncatedDelete(entry.DeleteTime)
 	}
 
 	if gcLog.Len() > 0 {
@@ -1359,7 +1369,6 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) (updated bool) {
 		updated = true
 		return
 	}
-	p.start = ts
 
 	p.truncateTombstoneObjects(ids[0], ids[1], ts)
 
@@ -1383,6 +1392,7 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) (updated bool) {
 		}
 		if entry.IsDelete {
 			objIDsToDelete[entry.ShortObjName] = struct{}{}
+			p.recordTruncatedDelete(entry.Time)
 			if gced {
 				objectsToDeleteBuilder.WriteString(", ")
 			}
@@ -1439,6 +1449,7 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) (updated bool) {
 
 		if !objEntry.DeleteTime.IsEmpty() && objEntry.DeleteTime.LE(&ts) {
 			p.dataObjectsNameIndex.Delete(objEntry)
+			p.recordTruncatedDelete(objEntry.DeleteTime)
 			if objGced {
 				objectsToDeleteBuilder.WriteString(", ")
 			}

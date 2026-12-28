@@ -2157,6 +2157,19 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `json_search`
+	{
+		functionId: JSON_SEARCH,
+		// The default escape can depend on the SQL mode at execution time.
+		runtimeOnly: true,
+		class:       plan.Function_STRICT,
+		layout:      STANDARD_FUNCTION,
+		checkFn:     jsonSearchCheckFn,
+		Overloads: []overload{
+			scalarOverload(0, []types.T{}, returnsJSON, JSONSearch),
+		},
+	},
+
 	// function `least`
 	{
 		functionId: LEAST,

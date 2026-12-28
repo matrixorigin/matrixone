@@ -83,11 +83,12 @@ membership has its own completion; it does not replace a dependency notification
 or add a wait for unrelated/large hash builds. If natural readiness cannot be
 proven, disable the candidate. Do not add a global barrier or polling timer.
 
-Collect source keys in TableScan after its ordinary filters have accepted rows.
-The independent filtered source, rather than a downstream composite hash build,
-owns completion. Require that source to have no incoming runtime-filter wait or
-prerequisite probe; reject cycles between admitted domains. This makes filtered
-dimension keys available before unrelated large build/probe work finishes.
+For a scan-sourced domain, TableScan collects keys after its ordinary filters
+have accepted rows and owns completion. Require that source to have no incoming
+runtime-filter wait or prerequisite probe. This makes filtered dimension keys
+available before unrelated large build/probe work finishes. For a join-sourced
+domain, each HashBuild worker adds keys from its input batches and completes
+its part when its input ends.
 
 Bind completed membership to TableScan before its first batch. PR1 applies it to
 eager scan output before shuffle/routing. Existing static/residual predicates
@@ -96,38 +97,87 @@ integration uses ReaderFilterRequest/ReadWithFilter; it is a separate enabling P
 
 ## One domain, one physical filter
 
-The current private-replica geometry multiplies a globally sized filter by the
-number of producers. Replace it with one query-generation-owned CBloomFilter per
-domain, sized using the admitted global build estimate and the existing 1%
-target. Keep the existing 10% source-cardinality / probe-NDV admission threshold and
-disable controls. A bounded filtered source may be considered even when its
-estimated ratio exceeds 10%: the completed source's actual PK row count makes
-the final profitability decision for each target. Unknown or invalid NDV uses
-PASS. The estimate still sizes the one filter; its budget is never enlarged.
+Each execution generation owns one split-block Bloom filter (`BlockedFilter`)
+per domain. All producers share the same blocks. The filter starts with at
+least 10 bits per expected key, targeting about 1% false positives.
+
+Scan-sourced domains use a 10% threshold for the ratio of source rows to
+probe NDV. A bounded filtered source may qualify even when its estimate
+exceeds 10% because each target can check the completed source's actual PK
+row count. Join-sourced domains use `JoinBuildDomainMaxPass`. Unknown or
+invalid probe NDV uses PASS.
 If the observed source count already fails every target's ratio, stop optional
 construction and publish PASS early, restoring ordinary scan overlap. Partial
 counts never authorize membership rejection or an empty-domain result.
 
-Reserve the sum of all admitted filters, coordinator state and actual bounded
-probe scratch before native allocation, within the execution-resource budget and
-64 MiB combined query cap. No resize, second cache or user knob is introduced.
-Underestimated cardinality can reduce effectiveness but must not introduce false
-negatives. The actual allocated backing, not the nominal bit count, is charged.
+Before allocating the filter, reserve its backing memory, coordinator state
+and bounded build and probe scratch within the execution budget and the 64 MiB
+query cap. Underestimating cardinality can reduce effectiveness but must never
+cause false negatives.
 
-Source scan workers add already evaluated keys to the common filter in bounded vector
-chunks under the coordinator mutex. Native writes are never concurrent. Check
-cancellation between chunks; do not hold this mutex across RPC, channel waits or
-downstream execution. This serialization is a measured cost, not assumed free.
-Only completed membership is read, with reusable scratch; no per-row CGo calls.
+### Concurrent Bloom filter construction
 
-State transitions:
+A single producer writes directly with `BlockedFilter.AddVector`. Multiple
+producers can add keys concurrently under the domain read lock
+([#34380](https://github.com/matrixorigin/matrixone/pull/34380)). They share
+64 stripe locks over contiguous ranges of blocks. Filters with fewer than
+64 blocks use one stripe per block. Even a short batch can touch most
+stripes. Flushing at each batch boundary would repeatedly take the same
+locks for a few keys at a time.
+
+Since [#36327](https://github.com/matrixorigin/matrixone/pull/36327), each
+concurrent producer buffers hashes of non-NULL keys across batches in its
+existing 128 KiB of private scratch. Each stripe has one 64-bit count and
+room for 255 hashes. When a buffer fills, the producer takes just that
+stripe's lock, sets the bits for all 255 hashes and clears the count. The
+scratch retains no input vectors. Each producer checks cancellation before
+adding a vector and releases the domain read lock before downstream work.
+
+`LocalDomainSource.Complete(false)` takes the domain write lock, excluding
+adds and `Close`. While the domain is active, it flushes the producer's
+remaining hashes before counting that producer as finished. Only the last
+producer can shrink the filter in place, check profitability including false
+positives and publish membership. Shrinking keeps the original allocation.
+An incomplete producer calls `Complete(true)` to switch the domain to PASS.
+Producers discard pending hashes on PASS or after close. Repeated completion
+does no work.
+
+### Probing repeated join keys
+
+On the Bloom path, `LocalDomainProbe.Test` calls
+`BlockedFilter.TestFixedVectorInto` for integer join keys. A zero in the
+output mask means the key is absent or NULL. A one means the key may
+match. A constant vector needs at most one probe for all its rows.
+
+Ordered scans often contain long runs of equal keys. Within each chunk,
+the probe keeps one key per run, hashes it as it checks the filter and
+copies the answer to every row in the run. If more than half the rows
+start a run, the probe checks the rest of the vector directly. This
+avoids repeating the extra passes when adjacent keys rarely match.
+
+Since [#36496](https://github.com/matrixorigin/matrixone/pull/36496), the
+probe also checks short inputs directly when there are fewer than eight
+physical keys without SIMD or fewer than 16 with SIMD. For batches that
+use runs, up to 64 keys need only 64 slots for keys, run numbers and
+answers. This reduces the amount of memory cleared on entry. The full
+stack frame is still reserved. Larger batches reuse 1,024 slots across
+chunks, including the final partial chunk.
+
+On ARM64 with SIMD, the probe copies answers back 16 rows at a time.
+Run numbers start at zero and advance by at most one per row. The first
+run number in a group cannot exceed the first row's index in the chunk,
+so a 16-byte read from that position fits in the full answer array.
+Subtracting the first run number modulo 256 gives offsets from 0 to 15
+even across a byte boundary. The scalar loop handles any remaining rows.
+
+### Domain state transitions
 
 | State | Event | Result |
 |---|---|---|
 | candidate | topology/admission fails | disabled; ordinary execution |
 | admitted | first valid preparation | allocate once and register actual workers |
 | building | producer adds keys | bounded writes; not visible to probes |
-| building | all registered workers finish | seal immutable membership or proven empty domain |
+| building | all workers finish and flush | publish complete membership, prove emptiness or use PASS if unprofitable |
 | building | optional refusal/spill/unsupported state | PASS; release after workers stop |
 | any live state | real build error/cancel | propagate primary outcome and unblock consumers |
 | sealed/PASS/failed | scopes stop/reset | close generation, free filter/scratch/reservation once |
@@ -139,6 +189,12 @@ Close/cancel notification must not depend on a blocked producer or consumer.
 
 ## Diagnostics and cost model
 
+HashBuild and TableScan each add the final flush time returned by `Complete`
+to the producer's `RuntimeDomainBuildElapsedNs` exactly once. Domain build
+time sums the producers' add and flush times, including stripe lock waits,
+and the final shrink and profitability check. Concurrent work can make this
+sum exceed wall time.
+
 Retain per-domain admission/rejection reason, estimated/actual build rows, producer
 completion, construction time and bytes, rows tested/rejected, and downstream
 shuffle/probe rows. Render these in the native diagnostics actually collected by
@@ -146,7 +202,7 @@ the harness; storing an unrendered ExtraStat is insufficient. Counters add per
 batch, not atomics per row. Do not log keys or high-cardinality values.
 
 Construction is O(build rows), membership O(probe rows times hashes), with one
-native filter plus bounded scratch. Expected benefit is fewer payload rows copied,
+shared filter plus bounded scratch. Expected benefit is fewer payload rows copied,
 shuffled and probed. Key scanning and block decompression may remain unchanged.
 No scan-byte or speedup claim follows merely from rejecting rows.
 
@@ -174,10 +230,11 @@ settings; Holm query checks with raw intervals published; separate Total check;
 no SF100 spills. Benchmark scripts execute/drain and collect resources, never
 verify datasets or reference results. No current speedup is claimed.
 
-Accepted boundaries: single-CN binding first; same-type integer necessary domains;
-one shared filter with bounded serialized construction; ordinary fallback; no
-logical join rewrite or new cache policy. A material deviation requires review of
-the affected design before implementation/delivery.
+The original design covered single-CN binding, same-type integer domains,
+one shared filter with serialized construction and ordinary fallback. The
+concurrent build described above supersedes that serialization. Logical join
+rewrites and cache policy changes remain out of scope. A material deviation
+requires review of the affected design before implementation/delivery.
 
 ## Admission amendment review
 

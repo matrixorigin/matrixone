@@ -120,21 +120,45 @@ func isIdentifier(s string) bool {
 	return true
 }
 
-func ParseJsonPath(path string) (p Path, err error) {
+func ParseJsonPath(path string) (Path, error) {
+	return parseJsonPath(defaultParseContext, path, false)
+}
+
+// SearchPathCapacity bounds parser storage before the first allocation.
+// Each leg starts with '.', '[' or '**'. Count even delimiters in quoted
+// keys. Include the initial eight entries, slice growth, index/range objects,
+// and scratch for quoting, decoding and reporting malformed input.
+func SearchPathCapacity(path string) uint64 {
+	legs := strings.Count(path, ".") + strings.Count(path, "[") + strings.Count(path, "**")
+	return 512 + 192*uint64(legs) + 8*uint64(len(path))
+}
+
+// ParseSearchPath parses an explicit JSON_SEARCH path. Unquoted member
+// names follow the same identifier rules as JSON_SEARCH result paths.
+func ParseSearchPath(ctx context.Context, path string) (Path, error) {
+	return parseJsonPath(ctx, path, true)
+}
+
+func parseJsonPath(ctx context.Context, path string, search bool) (p Path, err error) {
 	pg := newPathGenerator(path)
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() || pg.next() != '$' {
 		err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 	}
-	pg.trimSpace()
+	pg.trimSpace(search)
 	subPaths := make([]subPath, 0, 8)
 	var ok bool
 	for pg.hasNext() {
+		if ctx != nil && len(subPaths)%queryCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return Path{}, err
+			}
+		}
 		switch pg.front() {
 		case '.':
-			subPaths, ok = pg.generateKey(subPaths)
+			subPaths, ok = pg.generateKey(subPaths, search)
 		case '[':
-			subPaths, ok = pg.generateIndex(subPaths)
+			subPaths, ok = pg.generateIndex(subPaths, search)
 		case '*':
 			subPaths, ok = pg.generateDoubleStar(subPaths)
 		default:
@@ -144,7 +168,7 @@ func ParseJsonPath(path string) (p Path, err error) {
 			err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 			return
 		}
-		pg.trimSpace()
+		pg.trimSpace(search)
 	}
 
 	if len(subPaths) > 0 && subPaths[len(subPaths)-1].tp == subPathDoubleStar {
