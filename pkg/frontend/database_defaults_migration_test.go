@@ -19,7 +19,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +36,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion118)
 	for _, state := range []string{"between_requests", "finished_request", "active_request"} {
 		t.Run(state, func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			defer ses.Close()
 			tenant := *ses.GetTenantInfo()
 			tenant.TenantID = 7
@@ -132,7 +131,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 
 func TestDatabaseDefaultsGetterWithoutRequestContext(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion118)
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{ses: ses}
 	for _, database := range []string{"", "information_schema"} {

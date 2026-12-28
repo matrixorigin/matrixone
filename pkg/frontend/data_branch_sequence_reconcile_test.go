@@ -305,7 +305,7 @@ func newSeqReconcileFixture(t *testing.T, catalog *seqReconcileCatalog) *seqReco
 		catalog.local = map[[2]string]uint64{}
 	}
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	callerOp := newTestTxnOp()

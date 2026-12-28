@@ -120,8 +120,7 @@ func TestCharsetSynonymParsesAndMatchesCanonical(t *testing.T) {
 			require.Equal(t, canonicalFmt, aliasFmt, "alias must produce the same AST as the canonical form")
 
 			// The canonical format must round-trip.
-			replayed, err := ParseOne(t.Context(), aliasFmt, 1)
-			require.NoError(t, err, aliasFmt)
+			replayed := mustParseStatement(t, t.Context(), aliasFmt)
 			defer replayed.Free()
 			require.Equal(t, aliasFmt, tree.String(replayed, dialect.MYSQL))
 		})
@@ -139,22 +138,19 @@ func TestAlterCharsetSynonymSemanticDetails(t *testing.T) {
 	require.False(t, opt.NonCharsetSyntax)
 	require.Empty(t, opt.Collate)
 
-	stmt, err = ParseOne(t.Context(), "alter table x5 convert to character set utf8mb4", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, t.Context(), "alter table x5 convert to character set utf8mb4")
 	defer stmt.Free()
 	require.Equal(t, opt, stmt.(*tree.AlterTable).Options[0].(*tree.TableOptionCharset))
 
 	// CONVERT TO ... COLLATE via CHARSET keeps the collation.
-	stmt, err = ParseOne(t.Context(), "alter table x5 convert to charset utf8mb4 collate utf8mb4_bin", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, t.Context(), "alter table x5 convert to charset utf8mb4 collate utf8mb4_bin")
 	defer stmt.Free()
 	opt = stmt.(*tree.AlterTable).Options[0].(*tree.TableOptionCharset)
 	require.True(t, opt.Convert)
 	require.Equal(t, "utf8mb4", opt.Charset)
 	require.Equal(t, "utf8mb4_bin", opt.Collate)
 
-	stmt, err = ParseOne(t.Context(), "alter table x5 convert to character set utf8mb4 collate utf8mb4_bin", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, t.Context(), "alter table x5 convert to character set utf8mb4 collate utf8mb4_bin")
 	defer stmt.Free()
 	require.Equal(t, opt, stmt.(*tree.AlterTable).Options[0].(*tree.TableOptionCharset))
 
@@ -169,8 +165,7 @@ func TestAlterCharsetSynonymSemanticDetails(t *testing.T) {
 		{"alter database xd default charset utf8mb4", true, "utf8mb4"},
 		{"alter database xd default character set utf8mb4", true, "utf8mb4"},
 	} {
-		stmt, err := ParseOne(t.Context(), tc.sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, t.Context(), tc.sql)
 		require.Equal(t, tc.charset, stmt.(*tree.AlterDatabase).Options[0].(*tree.CreateOptionCharset).Charset, tc.sql)
 		require.Equal(t, tc.isDefault, stmt.(*tree.AlterDatabase).Options[0].(*tree.CreateOptionCharset).IsDefault, tc.sql)
 		stmt.Free()
@@ -210,8 +205,7 @@ func TestCharsetSynonymPreservesExisting(t *testing.T) {
 		// A database actually named "charset" keeps parsing like before.
 		"alter database charset character set utf8mb4",
 	} {
-		stmt, err := ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, t.Context(), sql)
 		defer stmt.Free()
 	}
 
@@ -227,8 +221,7 @@ func TestCharsetSynonymPreservesExisting(t *testing.T) {
 		"create table z(a varchar(5) charset binary)",
 		"select convert('a', char charset binary)",
 	} {
-		stmt, err := ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, t.Context(), sql)
 		defer stmt.Free()
 	}
 
@@ -255,12 +248,10 @@ func TestCharsetSynonymPreservesExisting(t *testing.T) {
 // added or implied.
 func TestCharsetNeighbouringControls(t *testing.T) {
 	roundtrip := func(t *testing.T, sql string) string {
-		stmt, err := ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, t.Context(), sql)
 		defer stmt.Free()
 		formatted := tree.String(stmt, dialect.MYSQL)
-		replayed, err := ParseOne(t.Context(), formatted, 1)
-		require.NoError(t, err, formatted)
+		replayed := mustParseStatement(t, t.Context(), formatted)
 		defer replayed.Free()
 		require.Equal(t, formatted, tree.String(replayed, dialect.MYSQL), formatted)
 		return formatted
@@ -268,8 +259,7 @@ func TestCharsetNeighbouringControls(t *testing.T) {
 
 	// Every accepted SHOW spelling builds the same typed ShowCharset target.
 	for _, sql := range []string{"show character set", "show charset", "show char set"} {
-		stmt, err := ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, t.Context(), sql)
 		st, ok := stmt.(*tree.ShowTarget)
 		require.True(t, ok, sql)
 		require.Equal(t, tree.ShowType(tree.ShowCharset), st.Type, sql)

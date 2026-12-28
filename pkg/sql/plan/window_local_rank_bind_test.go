@@ -79,7 +79,7 @@ func findLocalRankWindowSpec(queryPlan *planpb.Plan, name string) *planpb.Window
 }
 
 func bindLocalRankSQL(t *testing.T, sql string) (*planpb.Plan, error) {
-	return runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+	return runOneStmt(newTestOptimizer(t), t, sql)
 }
 
 // bindTmRankWidthSQL binds `tmrank(o_totalprice, <width>) OVER (ORDER BY
@@ -301,13 +301,12 @@ func TestLocalRankBindTmRankOrderKeyDomain(t *testing.T) {
 // TestLocalRankBindFrameRejection pins D4: an explicit frame on any of the
 // three operators is refused (their frames come from the arguments).
 func TestLocalRankBindFrameRejection(t *testing.T) {
-	cases := []struct {
-		name string
-		sql  string
-	}{
-		{name: "mrank rows frame", sql: "select mrank(n_nationkey, 3) over (order by n_nationkey rows 2 preceding) from nation"},
-		{name: "cumrank range frame", sql: "select cumrank(n_nationkey) over (order by n_nationkey range between unbounded preceding and current row) from nation"},
-		{name: "tmrank rows frame", sql: "select tmrank(o_totalprice, interval 3 day) over (order by o_orderdate rows unbounded preceding) from orders"},
+	cases := []namedSQL{
+		{"mrank rows frame", "select mrank(n_nationkey, 3) over (order by n_nationkey rows 2 preceding) from nation"},
+		{"cumrank range frame",
+			"select cumrank(n_nationkey) over (order by n_nationkey range between unbounded preceding and current row) from nation"},
+		{"tmrank rows frame",
+			"select tmrank(o_totalprice, interval 3 day) over (order by o_orderdate rows unbounded preceding) from orders"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

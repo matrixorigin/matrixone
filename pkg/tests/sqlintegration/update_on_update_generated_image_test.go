@@ -16,8 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -32,16 +30,13 @@ import (
 // intermediate value when deciding whether an automatic timestamp changes.
 func TestRepeatedTargetGeneratedOnUpdateFinalImage(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
 		database := testutils.GetDatabaseName(t)
-		_, err = db.ExecContext(ctx, "CREATE DATABASE "+database)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "CREATE DATABASE "+database)
 		defer cleanupSQLIntegration(t, cn, "DROP DATABASE "+database)
 		for _, tc := range []struct {
 			name, mode, constraint string
@@ -54,8 +49,7 @@ func TestRepeatedTargetGeneratedOnUpdateFinalImage(t *testing.T) {
 				table := database + ".t_" + tc.name
 				exec := func(stmt string) {
 					t.Helper()
-					_, err := db.ExecContext(ctx, stmt)
-					require.NoError(t, err, stmt)
+					testutils.RequireExec(t, ctx, db, stmt)
 				}
 				exec("CREATE TABLE " + table + " (id INT PRIMARY KEY, n INT, g INT GENERATED ALWAYS AS (n + 1) STORED, ts TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6), g_auto DATETIME(6) GENERATED ALWAYS AS (CAST(ts AS DATETIME(6))) STORED" + tc.constraint + ")")
 				exec("INSERT INTO " + table + " (id,n,ts) VALUES (1,0,'2000-01-01 00:00:00')")
@@ -90,20 +84,16 @@ func TestRepeatedTargetGeneratedOnUpdateFinalImage(t *testing.T) {
 // The comparison must use the same normalized row as admission and storage.
 func TestRepeatedTargetGeneratedTimezoneOnUpdate(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, stmt string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, stmt)
-			require.NoError(t, err, stmt)
+			testutils.RequireExec(t, ctx, conn, stmt)
 		}
 		database := testutils.GetDatabaseName(t)
 		exec(t, "CREATE DATABASE "+database)

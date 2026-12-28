@@ -43,7 +43,7 @@ func TestSetMembershipJoinPublicPlan(t *testing.T) {
 		{"volatile_output", "select rand()" + join + " union select rand() from nation", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			p, err := buildOneQuery(t, ctx, tc.sql, false)
 			require.NoError(t, err)
 			query := p.GetQuery()
@@ -76,7 +76,7 @@ func TestSetMembershipJoinReducesFactMultiplicityAfterJoinOrdering(t *testing.T)
 	// The written last join filters the fact table through another relation.
 	// Reducing that join before ordering would keep (supplier JOIN nation) as
 	// the SEMI output and would still emit a nation row for every supplier.
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	cache := NewStatsCache()
 	for name, count := range map[string]float64{"supplier": 100000, "nation": 1000, "region": 100000} {
 		table := mock.tables[name]
@@ -187,10 +187,9 @@ func newSetMembershipTestBuilder(t *testing.T) *QueryBuilder {
 		return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{tag},
 			TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "k", Typ: typ}}}}
 	}
-	eq, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+	eq := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 		GetColExpr(typ, 10, 0), GetColExpr(typ, 11, 0),
 	})
-	require.NoError(t, err)
 	return &QueryBuilder{qry: &planpb.Query{Steps: []int32{6}, Nodes: []*planpb.Node{
 		scan(10), scan(11),
 		{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER, Children: []int32{0, 1}, OnList: []*planpb.Expr{eq}},

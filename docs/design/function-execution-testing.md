@@ -65,6 +65,13 @@ without the race detector, plus actual plan and expression consumers.
 
 ## Compact declarations and expression construction
 
+Declare each function's identifier, flags, layout, checker and ordered slots
+in a static literal. This lets the compiler place the backing arrays in
+static storage during initialization. The registry check
+follows a resolver through a wrapper only when it receives the original
+argument unchanged. A different input expression or resolver body must be
+visible to the check.
+
 `scalarOverload` declares an ordinal, argument types, a result resolver and a
 direct evaluator. Ordinals stay explicit. A constant result
 resolver returns the same SQL type on every binding. Reuse named functions
@@ -156,6 +163,10 @@ NULL state. Reusing a physical OID does not permit dropping width, scale, charse
 nullability or other logical type fields from reuse and comparison checks.
 
 ## Function test fixtures
+
+Use `testutil.NewPlanProcess(t)` for an isolated in-memory file service.
+The process borrows that service and releases its own resources first.
+Tests with special file services or pool limits supply them explicitly.
 
 The fixture implementation lives in
 [`func_testcase_test.go`](../../pkg/sql/plan/function/func_testcase_test.go), not

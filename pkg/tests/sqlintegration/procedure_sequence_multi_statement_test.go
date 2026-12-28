@@ -22,21 +22,19 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestProcedureSequenceMultiStatementRequest(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer func() { _ = db.Close() }()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer func() {
 			if err := conn.Close(); err != nil {
 				t.Errorf("close pinned connection: %v", err)
@@ -49,8 +47,7 @@ func TestProcedureSequenceMultiStatementRequest(t *testing.T) {
 
 		exec := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		exec("create database issue35638_multistmt")
 		exec("use issue35638_multistmt")
@@ -168,7 +165,7 @@ func TestProcedureSequenceMultiStatementRequest(t *testing.T) {
 		sets = queryAll("SELECT NEXTVAL('error_s')")
 		require.Len(t, sets, 1)
 		requireRow(sets, 0, "1")
-		_, err = conn.ExecContext(ctx, "CALL p_error_direct()")
+		_, err := conn.ExecContext(ctx, "CALL p_error_direct()")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "not allowed in the set expression")
 		sets = queryAll("SELECT CURRVAL('error_s'), LASTVAL(), last_seq_num, is_called FROM error_s")

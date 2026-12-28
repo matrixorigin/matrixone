@@ -31,16 +31,13 @@ func TestLegacyIntegerDecimalBindingIsVerificationOnly(t *testing.T) {
 	inputs := []types.Type{types.T_int64.ToType(), types.New(types.T_time, 0, 0)}
 	for _, name := range []string{">", "=", "<=>", "+", "-", "*", "mod"} {
 		t.Run(name, func(t *testing.T) {
-			current, err := GetFunctionByName(ctx, name, inputs)
-			require.NoError(t, err)
-			old, err := GetFunctionByName(legacy, name, inputs)
-			require.NoError(t, err)
+			current := mustResolveFunction(t, ctx, name, inputs)
+			old := mustResolveFunction(t, legacy, name, inputs)
 			oldTargets, cast := old.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
 			require.Equal(t, types.New(types.T_decimal64, 18, 0), oldTargets[0])
 			require.NotEqual(t, current.targetTypes, oldTargets)
-			again, err := GetFunctionByName(ctx, name, inputs)
-			require.NoError(t, err)
+			again := mustResolveFunction(t, ctx, name, inputs)
 			require.Equal(t, current, again, "no shared binding policy can leak to another statement")
 		})
 	}
@@ -51,17 +48,15 @@ func TestLegacyIntegerDecimalBindingIsVerificationOnly(t *testing.T) {
 	proc.Ctx = legacy
 	target := types.New(types.T_decimal64, 18, 0)
 	castArgs := []types.Type{inputs[0], target}
-	current, err := GetFunctionByName(ctx, "cast", castArgs)
-	require.NoError(t, err)
-	old, err := GetFunctionByName(legacy, "cast", castArgs)
-	require.NoError(t, err)
+	current := mustResolveFunction(t, ctx, "cast", castArgs)
+	old := mustResolveFunction(t, legacy, "cast", castArgs)
 	require.Equal(t, current, old, "explicit CAST binding must retain its declared target")
 	fc := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestInput(inputs[0], []int64{1000000000000000000}, nil),
 		NewFunctionTestInput(target, []types.Decimal64{}, nil),
 	}, NewFunctionTestResult(target, true, nil, nil), NewCast)
 	t.Cleanup(fc.Free)
-	_, err = fc.DebugRun()
+	_, err := fc.DebugRun()
 	require.ErrorContains(t, err, "Decimal64(18,0)")
 }
 
@@ -88,18 +83,18 @@ func TestLegacyDecimalRangeIndependentOfCurrentChecker(t *testing.T) {
 
 func TestLegacyDecimalRangeRetainsSignatureValidation(t *testing.T) {
 	ctx := WithLegacyIntegerDecimalCoercions(t.Context())
-	inputs := []types.Type{types.New(types.T_time, 0, 0), types.T_int64.ToType(), types.T_int16.ToType()}
-	for _, invalid := range [][]types.Type{inputs[:2], append(append([]types.Type{}, inputs...), types.T_uint8.ToType()),
-		{inputs[0], inputs[1], types.T_bool.ToType()}} {
+	value := types.New(types.T_time, 0, 0)
+	lower, upper := types.T_int64.ToType(), types.T_int16.ToType()
+	inRange := []types.Type{value, lower, upper, types.T_uint8.ToType()}
+	for _, invalid := range [][]types.Type{{value, lower}, inRange, {value, lower, types.T_bool.ToType()}} {
 		_, err := GetFunctionByName(ctx, "between", invalid)
 		require.Error(t, err)
 	}
 	for _, flag := range []types.T{types.T_int8, types.T_uint16, types.T_bool} {
-		_, err := GetFunctionByName(ctx, "in_range", append(append([]types.Type{}, inputs...), flag.ToType()))
+		_, err := GetFunctionByName(ctx, "in_range", []types.Type{value, lower, upper, flag.ToType()})
 		require.Error(t, err, "the boundary flag is not a numeric operand")
 	}
-	legacy, err := GetFunctionByName(ctx, "in_range", append(inputs, types.T_uint8.ToType()))
-	require.NoError(t, err)
+	legacy := mustResolveFunction(t, ctx, "in_range", inRange)
 	targets, cast := legacy.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
 	require.Equal(t, types.T_uint8.ToType(), targets[3])
@@ -119,13 +114,10 @@ func TestLegacyDecimalArithmeticRetainsHistoricalPrecision(t *testing.T) {
 		{"mixed-sum", "+", []types.Type{types.T_int64.ToType(), types.New(types.T_decimal64, 15, 2)}, types.New(types.T_decimal128, 38, 2)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			current, err := GetFunctionByName(ctx, tc.op, tc.inputs)
-			require.NoError(t, err)
-			old, err := GetFunctionByName(legacy, tc.op, tc.inputs)
-			require.NoError(t, err)
+			current := mustResolveFunction(t, ctx, tc.op, tc.inputs)
+			old := mustResolveFunction(t, legacy, tc.op, tc.inputs)
 			require.Equal(t, tc.want, old.GetReturnType())
-			again, err := GetFunctionByName(ctx, tc.op, tc.inputs)
-			require.NoError(t, err)
+			again := mustResolveFunction(t, ctx, tc.op, tc.inputs)
 			require.Equal(t, current, again, "origin verification cannot change normal inference")
 		})
 	}
@@ -140,10 +132,8 @@ func TestLegacyDecimalPrecisionKeepsStrictIntegerDomains(t *testing.T) {
 	require.True(t, LegacyDecimalIntermediatePrecision(WithLegacyIntegerDecimalCoercions(ctx)))
 	for _, integer := range []types.T{types.T_int64, types.T_uint64, types.T_bit} {
 		inputs := []types.Type{integer.ToType(), types.New(types.T_decimal64, 15, 2)}
-		current, err := GetFunctionByName(ctx, "*", inputs)
-		require.NoError(t, err)
-		old, err := GetFunctionByName(legacy, "*", inputs)
-		require.NoError(t, err)
+		current := mustResolveFunction(t, ctx, "*", inputs)
+		old := mustResolveFunction(t, legacy, "*", inputs)
 		require.Equal(t, types.New(types.T_decimal128, 38, 2), old.GetReturnType())
 		targets, cast := old.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
@@ -153,14 +143,11 @@ func TestLegacyDecimalPrecisionKeepsStrictIntegerDomains(t *testing.T) {
 			minimum = 19
 		}
 		require.GreaterOrEqual(t, targets[0].Width, minimum)
-		again, err := GetFunctionByName(ctx, "*", inputs)
-		require.NoError(t, err)
+		again := mustResolveFunction(t, ctx, "*", inputs)
 		require.Equal(t, current, again, "historical verification cannot alter ordinary inference")
 	}
 	castInputs := []types.Type{types.T_int64.ToType(), types.New(types.T_decimal64, 18, 0)}
-	current, err := GetFunctionByName(ctx, "cast", castInputs)
-	require.NoError(t, err)
-	old, err := GetFunctionByName(legacy, "cast", castInputs)
-	require.NoError(t, err)
+	current := mustResolveFunction(t, ctx, "cast", castInputs)
+	old := mustResolveFunction(t, legacy, "cast", castInputs)
 	require.Equal(t, current, old, "declared assignments keep strict width checks")
 }

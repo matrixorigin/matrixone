@@ -27,7 +27,7 @@ func newLeftJoinTopNTestBuilder(t *testing.T) (*QueryBuilder, *planpb.Node, int3
 	t.Helper()
 	builder := NewQueryBuilder(
 		planpb.Query_SELECT,
-		NewMockCompilerContext(true, newPlanTestProcess(t)),
+		newTestCompiler(t, true),
 		false,
 		true,
 	)
@@ -67,8 +67,7 @@ func bindLeftJoinTopNTestExpr(
 	args ...*planpb.Expr,
 ) *planpb.Expr {
 	t.Helper()
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), name, args)
 	return expr
 }
 

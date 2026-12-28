@@ -25,11 +25,10 @@ import (
 
 func makeRedundantJoinCondEquality(t *testing.T, leftRel, rightRel int32) *planpb.Expr {
 	colType := types.T_int32.ToType().PlanType()
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+	expr := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 		GetColExpr(colType, leftRel, 0),
 		GetColExpr(colType, rightRel, 0),
 	})
-	require.NoError(t, err)
 	return expr
 }
 

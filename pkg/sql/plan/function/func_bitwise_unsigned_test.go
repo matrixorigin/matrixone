@@ -109,8 +109,7 @@ func TestBitwiseNumericArgumentsKeepSignedAndUnsignedPaths(t *testing.T) {
 	} {
 		for _, op := range []string{"&", "|", "^"} {
 			t.Run(tc.name+"/"+op, func(t *testing.T) {
-				get, err := GetFunctionByName(ctx, op, tc.args)
-				require.NoError(t, err)
+				get := mustResolveFunction(t, ctx, op, tc.args)
 				targets, cast := get.ShouldDoImplicitTypeCast()
 				require.Equal(t, tc.shouldCast, cast)
 				require.Equal(t, tc.targetTypes, targets)
@@ -133,16 +132,14 @@ func TestBitwiseNumericArgumentsKeepSignedAndUnsignedPaths(t *testing.T) {
 	} {
 		for _, op := range []string{"<<", ">>"} {
 			t.Run(tc.name+"/"+op, func(t *testing.T) {
-				get, err := GetFunctionByName(ctx, op, tc.args)
-				require.NoError(t, err)
+				get := mustResolveFunction(t, ctx, op, tc.args)
 				require.Equal(t, tc.overloadID, get.overloadId)
 				require.Equal(t, types.T_uint64, get.GetReturnType().Oid)
 			})
 		}
 	}
 
-	get, err := GetFunctionByName(ctx, "unary_tilde", []types.Type{types.T_varchar.ToType()})
-	require.NoError(t, err)
+	get := mustResolveFunction(t, ctx, "unary_tilde", []types.Type{types.T_varchar.ToType()})
 	targets, cast := get.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
 	require.Equal(t, []types.Type{types.T_int64.ToType()}, targets)
@@ -159,16 +156,14 @@ func TestBitwiseBinaryArgumentsKeepBytewiseOverloads(t *testing.T) {
 	require.Equal(t, int32(1), get.overloadId)
 	require.Equal(t, types.T_binary, get.GetReturnType().Oid)
 
-	get, err = GetFunctionByName(ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varbinary.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varbinary.ToType()})
 	targets, cast = get.ShouldDoImplicitTypeCast()
 	require.False(t, cast)
 	require.Nil(t, targets)
 	require.Equal(t, int32(2), get.overloadId)
 	require.Equal(t, types.T_varbinary, get.GetReturnType().Oid)
 
-	get, err = GetFunctionByName(ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varchar.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varchar.ToType()})
 	targets, cast = get.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
 	require.Equal(t, []types.Type{types.T_varbinary.ToType(), types.T_varbinary.ToType()}, targets)
@@ -180,9 +175,8 @@ func TestBitwiseBlobArgumentsSelectBytewiseOverloads(t *testing.T) {
 	ctx := context.Background()
 	for _, operator := range []string{"&", "|", "^"} {
 		t.Run(operator, func(t *testing.T) {
-			get, err := GetFunctionByName(ctx, operator,
+			get := mustResolveFunction(t, ctx, operator,
 				[]types.Type{types.T_blob.ToType(), types.T_blob.ToType()})
-			require.NoError(t, err)
 			targets, cast := get.ShouldDoImplicitTypeCast()
 			require.False(t, cast)
 			require.Nil(t, targets)

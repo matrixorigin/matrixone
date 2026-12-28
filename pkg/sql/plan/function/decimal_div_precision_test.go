@@ -79,8 +79,7 @@ func TestDecimalDivisionTypeUsesPrecisionIncrement(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := WithDivPrecisionIncrement(context.Background(), test.increment)
-			resolved, err := GetFunctionByName(ctx, "/", test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, ctx, "/", test.inputs)
 			require.Equal(t, test.want, resolved.GetReturnType())
 			casts, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			if test.wantCasts != nil {
@@ -90,12 +89,9 @@ func TestDecimalDivisionTypeUsesPrecisionIncrement(t *testing.T) {
 		})
 	}
 
-	resolved, err := GetFunctionByName(
-		WithDivPrecisionIncrement(context.Background(), 30),
+	resolved := mustResolveFunction(t, WithDivPrecisionIncrement(context.Background(), 30),
 		"/",
-		[]types.Type{types.T_float64.ToType(), types.T_float64.ToType()},
-	)
-	require.NoError(t, err)
+		[]types.Type{types.T_float64.ToType(), types.T_float64.ToType()})
 	require.Equal(t, types.T_float64.ToType(), resolved.GetReturnType())
 }
 
@@ -119,10 +115,8 @@ func TestTemporalDivisionUsesPackedPrecision(t *testing.T) {
 	} {
 		for i, increment := range []int32{0, 4, 10, 30} {
 			t.Run(test.name+"/increment="+strconv.Itoa(int(increment)), func(t *testing.T) {
-				resolved, err := GetFunctionByName(
-					WithDivPrecisionIncrement(context.Background(), increment),
+				resolved := mustResolveFunction(t, WithDivPrecisionIncrement(context.Background(), increment),
 					"/", []types.Type{test.left, test.right})
-				require.NoError(t, err)
 				oid := types.T_decimal128
 				if test.widths[i] > 38 {
 					oid = types.T_decimal256
@@ -133,9 +127,8 @@ func TestTemporalDivisionUsesPackedPrecision(t *testing.T) {
 	}
 
 	// TIME(6) and BIGINT can each exceed Decimal64's 18-digit capacity.
-	resolved, err := GetFunctionByName(context.Background(), "/",
+	resolved := mustResolveFunction(t, context.Background(), "/",
 		[]types.Type{types.New(types.T_time, 0, 6), integer})
-	require.NoError(t, err)
 	require.Equal(t, types.New(types.T_decimal128, 24, 10), resolved.GetReturnType())
 	casts, needed := resolved.ShouldDoImplicitTypeCast()
 	require.True(t, needed)

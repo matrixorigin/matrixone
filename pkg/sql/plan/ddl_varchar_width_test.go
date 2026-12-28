@@ -61,7 +61,7 @@ func TestDDLVarcharWidthCreate(t *testing.T) {
 		{name: "varbinary unaffected", sql: "create table t(v varbinary(65535))", wantWidth: 65535, wantOID: types.T_varbinary},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			built, err := buildSingleStmt(newTestOptimizer(t), t, tc.sql)
 			if tc.wantError {
 				require.Error(t, err)
 				var typed *moerr.Error
@@ -96,7 +96,7 @@ func TestDDLVarcharWidthAlter(t *testing.T) {
 		"alter table t1 modify column b varchar(65536), add column v int",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			// Mock schemas predate explicit charset metadata. New columns must
 			// still use the UTF-8 byte budget when inheriting that identity.
 			require.Zero(t, mock.ctxt.tables["t1"].DefaultCharset)
@@ -120,9 +120,8 @@ func TestDDLVarcharWidthPreservesExistingSchema(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			charset := tc.charset
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			built, err := buildSingleStmt(mock, t, "create table source_t(v varchar(10))")
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			built := mustBuildAndCopy(t, mock, "create table source_t(v varchar(10))")
 			source := built.GetDdl().GetCreateTable().TableDef
 			source.DefaultCharset = charset
 			col := FindColumn(source.Cols, "v")
@@ -130,8 +129,7 @@ func TestDDLVarcharWidthPreservesExistingSchema(t *testing.T) {
 			col.Typ.Charset = charset
 			mock.ctxt.tables["source_t"] = source
 
-			clone, err := buildSingleStmt(mock, t, "create table clone_t like source_t")
-			require.NoError(t, err)
+			clone := mustBuildAndCopy(t, mock, "create table clone_t like source_t")
 			require.Equal(t, int32(types.MaxVarcharLen), FindColumn(clone.GetDdl().GetCreateTable().TableDef.Cols, "v").Typ.Width)
 		})
 	}
@@ -140,8 +138,7 @@ func TestDDLVarcharWidthPreservesExistingSchema(t *testing.T) {
 func TestDDLVarcharWidthPreservesInternalDDL(t *testing.T) {
 	for _, definition := range []string{"varchar(65535)", "varchar"} {
 		t.Run(definition, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), "create table t(v "+definition+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t(v "+definition+")")
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 			ctx := context.WithValue(t.Context(), defines.InternalExecutorKey{}, true)
@@ -206,9 +203,8 @@ func TestDDLVarcharWidthAdmissionDoesNotMutateAST(t *testing.T) {
 }
 
 func TestDDLVarcharWidthDoesNotRestrictExpressions(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	built, err := buildSingleStmt(mock, t, "create table t as select cast('a' as varchar(65535)) as v")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	built := mustBuildAndCopy(t, mock, "create table t as select cast('a' as varchar(65535)) as v")
 	col := FindColumn(built.GetDdl().GetCreateTable().TableDef.Cols, "v")
 	require.Equal(t, int32(types.T_varchar), col.Typ.Id)
 	require.Equal(t, int32(types.MaxVarcharLen), col.Typ.Width)
@@ -219,7 +215,7 @@ func TestDDLVarcharWidthDoesNotRestrictExpressions(t *testing.T) {
 		"create table binary_t(v varbinary(65536))",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			_, err := buildSingleStmt(newTestOptimizer(t), t, sql)
 			var typed *moerr.Error
 			require.ErrorAs(t, err, &typed)
 			require.Equal(t, uint16(1690), typed.MySQLCode())

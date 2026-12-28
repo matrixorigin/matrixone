@@ -35,11 +35,9 @@ func TestIssue27091ConcurrentFunctionCreationUnderOptimisticSI(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		const creators = 8
 		db.SetMaxOpenConns(creators + 1)
@@ -53,8 +51,8 @@ func TestIssue27091ConcurrentFunctionCreationUnderOptimisticSI(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "drop database if exists "+database)
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		testutils.WaitDatabaseCreated(t, database, cn)
 		// Exercise the supported optimistic/SI service configuration. The exact
 		// signature is enforced by the catalog unique key, not by a mode-dependent
@@ -131,11 +129,9 @@ func TestIssue27091KeepsWideOverloadIdentities(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const (
@@ -147,16 +143,16 @@ func TestIssue27091KeepsWideOverloadIdentities(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "drop database if exists "+database)
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		testutils.WaitDatabaseCreated(t, database, cn)
 
 		firstArgs := issue27091WideFunctionArguments("decimal")
 		secondArgs := issue27091WideFunctionArguments("bigint")
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"create function %s.%s(%s) returns int language sql as '1'", database, function, firstArgs,
 		))
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"create function %s.%s(%s) returns int language sql as '1'", database, function, secondArgs,
 		))
 
@@ -186,11 +182,9 @@ func TestIssue27091UsesMigrationCompatibleMultiArgumentIdentity(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const (
@@ -202,8 +196,8 @@ func TestIssue27091UsesMigrationCompatibleMultiArgumentIdentity(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "drop database if exists "+database)
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		testutils.WaitDatabaseCreated(t, database, cn)
 
 		create := fmt.Sprintf(
@@ -211,7 +205,7 @@ func TestIssue27091UsesMigrationCompatibleMultiArgumentIdentity(t *testing.T) {
 			database,
 			function,
 		)
-		execSQLRequire(t, ctx, db, create)
+		testutils.RequireExec(t, ctx, db, create)
 
 		var runtimeIdentity, migrationIdentity string
 		require.NoError(t, db.QueryRowContext(ctx,
@@ -223,9 +217,9 @@ func TestIssue27091UsesMigrationCompatibleMultiArgumentIdentity(t *testing.T) {
 		require.Equal(t, `["int", "int"]`, runtimeIdentity)
 		require.Equal(t, migrationIdentity, runtimeIdentity)
 
-		_, err = db.ExecContext(ctx, create)
+		_, err := db.ExecContext(ctx, create)
 		require.Error(t, err)
-		execSQLRequire(t, ctx, db, "create or replace function "+database+"."+function+
+		testutils.RequireExec(t, ctx, db, "create or replace function "+database+"."+function+
 			"(left_arg int, right_arg int) returns int language sql as '$1 + $2 + 1'")
 
 		var count, value int
@@ -235,7 +229,7 @@ func TestIssue27091UsesMigrationCompatibleMultiArgumentIdentity(t *testing.T) {
 			function,
 		).Scan(&count))
 		require.Equal(t, 1, count)
-		execSQLRequire(t, ctx, db, "use "+database)
+		testutils.RequireExec(t, ctx, db, "use "+database)
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select "+function+"(2, 3)",
 		).Scan(&value))

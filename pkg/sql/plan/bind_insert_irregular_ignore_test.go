@@ -34,7 +34,7 @@ func TestInsertIgnoreIrregularMaintenanceReadsAcceptedRows(t *testing.T) {
 		{"no_irregular_index", "insert ignore into docs_ft(id,body,payload) values (1,'alpha',1),(1,'beta',2)", false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := mock.ctxt.tables["docs_ft"]
 			if !tc.irregular {
 				table.Indexes = nil
@@ -48,8 +48,7 @@ func TestInsertIgnoreIrregularMaintenanceReadsAcceptedRows(t *testing.T) {
 				idxTable := mock.ctxt.tables[unique.IndexTableName]
 				idxTable.Cols[idxTable.Name2ColIndex[catalog.IndexTablePrimaryColName]].Typ = table.Cols[0].Typ
 			}
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			q := p.GetQuery()
 			assertEverySinkStepHasConsumer(t, q)
 			var reachesArbitration func(int32) bool
@@ -104,7 +103,7 @@ func TestInsertIgnoreIrregularMaintenanceReadsAcceptedRows(t *testing.T) {
 }
 
 func TestInsertImageSinkScanRetainsAuxiliaryColumns(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
 	ctx := NewBindContext(builder, nil)
 	baseType := planpb.Type{Id: int32(types.T_int64)}
@@ -127,7 +126,7 @@ func TestInsertImageSinkScanRetainsAuxiliaryColumns(t *testing.T) {
 }
 
 func TestLoadIgnoreCheckPrecedesIrregularMaintenance(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tables["docs_ft"]
 	addPositiveCheck(t, mock, table.Name, "payload")
 	unique := *mock.ctxt.tables["dept"].Indexes[0]
@@ -136,8 +135,7 @@ func TestLoadIgnoreCheckPrecedesIrregularMaintenance(t *testing.T) {
 	table.Indexes = append(table.Indexes, &unique)
 	idxTable := mock.ctxt.tables[unique.IndexTableName]
 	idxTable.Cols[idxTable.Name2ColIndex[catalog.IndexTablePrimaryColName]].Typ = table.Cols[0].Typ
-	p, err := runOneStmt(mock, t, "load data inline format='csv', data='1,alpha,-1' ignore into table docs_ft fields terminated by ',' (id,body,payload)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "load data inline format='csv', data='1,alpha,-1' ignore into table docs_ft fields terminated by ',' (id,body,payload)")
 	q := p.GetQuery()
 	assertEverySinkStepHasConsumer(t, q)
 	var reachesCheck func(int32) bool

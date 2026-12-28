@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,8 +50,7 @@ func issue28319Rows(t *testing.T, ctx context.Context, db *sql.DB, table string)
 
 func TestIssue28319MainRowOracleRejectsDuplicate(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -64,8 +64,8 @@ func TestIssue28319MainRowOracleRejectsDuplicate(t *testing.T) {
 				t.Errorf("database cleanup: %v", err)
 			}
 		}()
-		execSQLRequire(t, ctx, db, "create table "+name+".t(id int,v int)")
-		execSQLRequire(t, ctx, db, "insert into "+name+".t values (1,11),(1,11)")
+		testutils.RequireExec(t, ctx, db, "create table "+name+".t(id int,v int)")
+		testutils.RequireExec(t, ctx, db, "insert into "+name+".t values (1,11),(1,11)")
 		// Both former count checks accept this wrong result.
 		require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+name+".t"))
 		require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+name+".t where (id=1 and v=11) or (id=2 and v=20)"))
@@ -88,8 +88,7 @@ func TestIssue28319MainDropPKIndependentPublication(t *testing.T) {
 func issue28319MainIndependentPublication(t *testing.T, add bool) {
 	t.Helper()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -115,8 +114,8 @@ func issue28319MainIndependentPublication(t *testing.T, add bool) {
 			action = "add primary key(id)"
 		}
 		for _, table := range []string{"a", "b"} {
-			execSQLRequire(t, ctx, db, fmt.Sprintf("create table %s.%s(id int%s, v int)", name, table, key))
-			execSQLRequire(t, ctx, db, fmt.Sprintf("insert into %s.%s values (1,10),(2,20)", name, table))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("create table %s.%s(id int%s, v int)", name, table, key))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into %s.%s values (1,10),(2,20)", name, table))
 		}
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var once sync.Once
@@ -175,7 +174,7 @@ func issue28319MainIndependentPublication(t *testing.T, add bool) {
 			var tableName, ddl string
 			require.NoError(t, db.QueryRowContext(ctx, fmt.Sprintf("show create table %s.%s", name, table)).Scan(&tableName, &ddl))
 			require.Equal(t, add, strings.Contains(strings.ToUpper(ddl), "PRIMARY KEY"))
-			execSQLRequire(t, ctx, db, fmt.Sprintf("insert into %s.%s values (3,30)", name, table))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into %s.%s values (3,30)", name, table))
 		}
 	})
 }
@@ -216,8 +215,7 @@ func TestIssue28319MainDropPKKillAfterCopy(t *testing.T) {
 func issue28319MainKillAfterCopy(t *testing.T, add bool) {
 	t.Helper()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -236,10 +234,9 @@ func issue28319MainKillAfterCopy(t *testing.T, add bool) {
 		}()
 		var workers sync.WaitGroup
 		defer func() { cancel(); workers.Wait() }()
-		execSQLRequire(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s,v int)", name, key))
-		execSQLRequire(t, ctx, db, "insert into "+name+".t values(1,10),(2,20)")
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s,v int)", name, key))
+		testutils.RequireExec(t, ctx, db, "insert into "+name+".t values(1,10),(2,20)")
+		conn := testutils.RequireConn(t, ctx, db)
 		defer func() { cancel(); _ = conn.Close() }()
 		var connectionID uint32
 		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connectionID))
@@ -272,7 +269,7 @@ func issue28319MainKillAfterCopy(t *testing.T, add bool) {
 		case <-ctx.Done():
 			t.Fatal("copy barrier not reached")
 		}
-		execSQLRequire(t, ctx, db, fmt.Sprintf("kill query %d", connectionID))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("kill query %d", connectionID))
 		select {
 		case err := <-done:
 			require.Error(t, err)
@@ -284,15 +281,14 @@ func issue28319MainKillAfterCopy(t *testing.T, add bool) {
 		require.NoError(t, db.QueryRowContext(ctx, "show create table "+name+".t").Scan(&table, &ddl))
 		require.Equal(t, !add, strings.Contains(strings.ToUpper(ddl), "PRIMARY KEY"))
 		require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname like 't_copy_%'", name))
-		execSQLRequire(t, ctx, db, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
 	})
 }
 
 func issue28319MainConcurrentWrite(t *testing.T, add bool, write string) {
 	t.Helper()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -315,8 +311,8 @@ func issue28319MainConcurrentWrite(t *testing.T, add bool, write string) {
 		if add {
 			key, action = "", "add primary key(id)"
 		}
-		execSQLRequire(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s, v int)", name, key))
-		execSQLRequire(t, ctx, db, fmt.Sprintf("insert into %s.t values (1,10),(2,20)", name))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s, v int)", name, key))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into %s.t values (1,10),(2,20)", name))
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		release := func() { once.Do(func() { close(resume) }) }
@@ -350,11 +346,11 @@ func issue28319MainConcurrentWrite(t *testing.T, add bool, write string) {
 		}
 		switch write {
 		case "insert":
-			execSQLRequire(t, ctx, db, fmt.Sprintf("insert into %s.t values (3,30)", name))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into %s.t values (3,30)", name))
 		case "update":
-			execSQLRequire(t, ctx, db, fmt.Sprintf("update %s.t set v=11 where id=1", name))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("update %s.t set v=11 where id=1", name))
 		case "delete":
-			execSQLRequire(t, ctx, db, fmt.Sprintf("delete from %s.t where id=1", name))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("delete from %s.t where id=1", name))
 		default:
 			t.Fatalf("unknown write: %s", write)
 		}
@@ -385,8 +381,7 @@ func TestIssue28319MainDropPKPublicationFailure(t *testing.T) { issue28319Public
 func issue28319PublicationFailure(t *testing.T, add bool) {
 	t.Helper()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -406,15 +401,15 @@ func issue28319PublicationFailure(t *testing.T, add bool) {
 				t.Errorf("database cleanup: %v", e)
 			}
 		}()
-		execSQLRequire(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s,v int)", name, key))
-		execSQLRequire(t, ctx, db, fmt.Sprintf("insert into %s.t values (1,10),(2,20)", name))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s,v int)", name, key))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into %s.t values (1,10),(2,20)", name))
 		observer := issue31401Observe(t, cn.ServiceID())
 		var injected atomic.Bool
 		observer.beforeSourceDrop = func() error {
 			injected.Store(true)
 			return errors.New("issue28319 injected source drop failure")
 		}
-		_, err = db.ExecContext(ctx, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
+		_, err := db.ExecContext(ctx, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
 		require.Error(t, err)
 		require.True(t, injected.Load())
 		observer.beforeSourceDrop = nil
@@ -424,7 +419,7 @@ func issue28319PublicationFailure(t *testing.T, add bool) {
 		require.NoError(t, db.QueryRowContext(ctx, fmt.Sprintf("show create table %s.t", name)).Scan(&tableName, &ddl))
 		require.Equal(t, !add, strings.Contains(strings.ToUpper(ddl), "PRIMARY KEY"))
 		require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname like 't_copy_%'", name))
-		execSQLRequire(t, ctx, db, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
 	})
 }
 
@@ -433,8 +428,7 @@ func TestIssue28319MainDropPKHeldGate(t *testing.T) { issue28319MainHeldGate(t, 
 func issue28319MainHeldGate(t *testing.T, add bool) {
 	t.Helper()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -457,8 +451,8 @@ func issue28319MainHeldGate(t *testing.T, add bool) {
 		var workers sync.WaitGroup
 		defer func() { cancel(); workers.Wait() }()
 		for _, tbl := range []string{"a", "b"} {
-			execSQLRequire(t, ctx, db, fmt.Sprintf("create table %s.%s(id int%s,v int)", name, tbl, key))
-			execSQLRequire(t, ctx, db, fmt.Sprintf("insert into %s.%s values (1,10),(2,20)", name, tbl))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("create table %s.%s(id int%s,v int)", name, tbl, key))
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into %s.%s values (1,10),(2,20)", name, tbl))
 		}
 		var registry uint64
 		require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_feature_registry'").Scan(&registry))
@@ -541,8 +535,7 @@ func issue28319MainHeldGate(t *testing.T, add bool) {
 
 func TestIssue28319MainSameTableRejectsStaleCopy(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -558,8 +551,8 @@ func TestIssue28319MainSameTableRejectsStaleCopy(t *testing.T) {
 		}()
 		var workers sync.WaitGroup
 		defer func() { cancel(); workers.Wait() }()
-		execSQLRequire(t, ctx, db, "create table "+name+".t(id int,v int)")
-		execSQLRequire(t, ctx, db, "insert into "+name+".t values(1,10),(2,20)")
+		testutils.RequireExec(t, ctx, db, "create table "+name+".t(id int,v int)")
+		testutils.RequireExec(t, ctx, db, "insert into "+name+".t values(1,10),(2,20)")
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		release := func() { once.Do(func() { close(resume) }) }
@@ -591,7 +584,7 @@ func TestIssue28319MainSameTableRejectsStaleCopy(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("A did not prepare")
 		}
-		execSQLRequire(t, ctx, db, "alter table "+name+".t algorithm=copy, add primary key(id)")
+		testutils.RequireExec(t, ctx, db, "alter table "+name+".t algorithm=copy, add primary key(id)")
 		release()
 		select {
 		case e := <-done:
@@ -613,8 +606,7 @@ func TestIssue28319MainDropPKRefreshCopyFailure(t *testing.T) { issue28319Refres
 func issue28319RefreshCopyFailure(t *testing.T, add bool) {
 	t.Helper()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -636,8 +628,8 @@ func issue28319RefreshCopyFailure(t *testing.T, add bool) {
 		}()
 		var workers sync.WaitGroup
 		defer func() { cancel(); workers.Wait() }()
-		execSQLRequire(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s,v int)", name, key))
-		execSQLRequire(t, ctx, db, "insert into "+name+".t values(1,10),(2,20)")
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("create table %s.t(id int%s,v int)", name, key))
+		testutils.RequireExec(t, ctx, db, "insert into "+name+".t values(1,10),(2,20)")
 		paused, resume := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		release := func() { once.Do(func() { close(resume) }) }
@@ -674,7 +666,7 @@ func issue28319RefreshCopyFailure(t *testing.T, add bool) {
 		case <-ctx.Done():
 			t.Fatal("copy barrier not reached")
 		}
-		execSQLRequire(t, ctx, db, "insert into "+name+".t values(3,30)")
+		testutils.RequireExec(t, ctx, db, "insert into "+name+".t values(3,30)")
 		release()
 		select {
 		case e := <-done:
@@ -689,6 +681,6 @@ func issue28319RefreshCopyFailure(t *testing.T, add bool) {
 		require.NoError(t, db.QueryRowContext(ctx, "show create table "+name+".t").Scan(&tbl, &ddl))
 		require.Equal(t, !add, strings.Contains(strings.ToUpper(ddl), "PRIMARY KEY"))
 		require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname like 't_copy_%'", name))
-		execSQLRequire(t, ctx, db, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("alter table %s.t algorithm=copy, %s", name, action))
 	})
 }

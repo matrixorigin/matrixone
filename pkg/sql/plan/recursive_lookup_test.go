@@ -32,8 +32,7 @@ func TestFindRecursiveLookup(t *testing.T) {
 		return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel, ColPos: pos}}}
 	}
 	cmp := func(op string, left, right *planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), op, []*planpb.Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), op, []*planpb.Expr{left, right})
 		return expr
 	}
 	for _, tc := range []struct {

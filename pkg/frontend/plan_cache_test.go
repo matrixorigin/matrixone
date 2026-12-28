@@ -20,7 +20,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -1021,7 +1020,7 @@ func TestPlanCacheRejectsExecutionDependentReplacement(t *testing.T) {
 }
 
 func TestCachedLookupCancellationPreservesGeneration(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetCmd(COM_QUERY)
 	input := &UserInput{sql: "select 1"}

@@ -139,7 +139,7 @@ func TestInsertRowAliasBinderUsesVisibleTargetForCorrelation(t *testing.T) {
 }
 
 func TestInsertRowAliasCorrelatedSubqueryIsRejectedBeforeBuild(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY') as n(id, name, location) "+
 			"on duplicate key update loc = (select cast(e.ename as json) from constraint_test.emp as e "+
 			"where e.deptno = constraint_test.dept.deptno)")
@@ -147,7 +147,7 @@ func TestInsertRowAliasCorrelatedSubqueryIsRejectedBeforeBuild(t *testing.T) {
 }
 
 func TestInsertRowAliasTargetCorrelatedSubqueryIsRejectedBeforeBuild(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') as n(id, name, location) "+
 			"on duplicate key update loc = (select e.ename from constraint_test.emp as e "+
 			"where e.deptno = coalesce(constraint_test.dept.deptno, 0))")
@@ -155,7 +155,7 @@ func TestInsertRowAliasTargetCorrelatedSubqueryIsRejectedBeforeBuild(t *testing.
 }
 
 func TestInsertRowAliasCandidateCorrelatedSubqueryIsRejectedBeforeBuild(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') as n(id, name, location) "+
 			"on duplicate key update loc = (select e.ename from constraint_test.emp as e "+
 			"where e.deptno = n.id)")
@@ -163,7 +163,7 @@ func TestInsertRowAliasCandidateCorrelatedSubqueryIsRejectedBeforeBuild(t *testi
 }
 
 func TestInsertRowAliasCandidateCorrelatedRejectsMultiRowInput(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY'), (1, 'Marketing', 'LA') as n(id, name, location) "+
 			"on duplicate key update loc = (select max(e.ename) from constraint_test.emp as e "+
 			"where e.deptno = n.id)")
@@ -171,7 +171,7 @@ func TestInsertRowAliasCandidateCorrelatedRejectsMultiRowInput(t *testing.T) {
 }
 
 func TestInsertRowAliasNestedCandidateCorrelationIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') as n(id, name, location) "+
 			"on duplicate key update loc = (select (select q.ename from constraint_test.emp as q) "+
 			"from constraint_test.emp as e where e.deptno = n.id)")
@@ -179,16 +179,14 @@ func TestInsertRowAliasNestedCandidateCorrelationIsRejected(t *testing.T) {
 }
 
 func TestLegacyOndupIgnoresLocalAliasMatchingTarget(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
-			"on duplicate key update loc = (select dept.ename from constraint_test.emp as dept "+
-			"where dept.deptno = (select 1))")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
+		"on duplicate key update loc = (select dept.ename from constraint_test.emp as dept "+
+		"where dept.deptno = (select 1))")
 	require.NotNil(t, logicPlan)
 }
 
 func TestInsertRowAliasCorrelatedRejectsOrderedAssignmentComposition(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY') as n(id, name, location) "+
 			"on duplicate key update dname = 'changed', loc = (select max(e.ename) from constraint_test.emp as e "+
 			"where e.deptno = constraint_test.dept.deptno)")
@@ -196,7 +194,7 @@ func TestInsertRowAliasCorrelatedRejectsOrderedAssignmentComposition(t *testing.
 }
 
 func TestInsertRowAliasCorrelatedRejectsMultiRowInput(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY'), (1, 'Marketing', 'LA') as n(id, name, location) "+
 			"on duplicate key update loc = (select max(e.ename) from constraint_test.emp as e "+
 			"where e.deptno = constraint_test.dept.deptno)")
@@ -204,7 +202,7 @@ func TestInsertRowAliasCorrelatedRejectsMultiRowInput(t *testing.T) {
 }
 
 func TestInsertRowAliasTargetCorrelatedSubqueryWithUniqueConflictIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') as n(id, name, location) "+
 			"on duplicate key update loc = (select e.ename from constraint_test.emp as e "+
 			"where e.deptno = constraint_test.dept.deptno)")
@@ -212,7 +210,7 @@ func TestInsertRowAliasTargetCorrelatedSubqueryWithUniqueConflictIsRejected(t *t
 }
 
 func TestInsertRowAliasTargetCorrelatedSubqueryWithFakePrimaryIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.fake_pk_t(a, b) values (1, 'x') as n(k, v) "+
 			"on duplicate key update b = (select e.ename from constraint_test.emp as e "+
 			"where e.deptno = constraint_test.fake_pk_t.a)")
@@ -220,7 +218,7 @@ func TestInsertRowAliasTargetCorrelatedSubqueryWithFakePrimaryIsRejected(t *test
 }
 
 func TestInsertRowAliasNestedCorrelationIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY') as n(id, name, location) "+
 			"on duplicate key update loc = (select max(e.ename) from constraint_test.emp as e "+
 			"where e.deptno = (select max(e2.deptno) from constraint_test.emp as e2 "+
@@ -229,7 +227,7 @@ func TestInsertRowAliasNestedCorrelationIsRejected(t *testing.T) {
 }
 
 func TestInsertRowAliasNestedBareCandidateCorrelationIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY'), (1, 'Marketing', 'LA') as n(k, incoming_a, incoming_b) "+
 			"on duplicate key update loc = (select (select q.ename from constraint_test.emp as q) "+
 			"from constraint_test.emp as s where s.deptno = k)")
@@ -237,7 +235,7 @@ func TestInsertRowAliasNestedBareCandidateCorrelationIsRejected(t *testing.T) {
 }
 
 func TestInsertRowAliasNestedBareCandidateCorrelationSingleRowIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') as n(k, incoming_a, incoming_b) "+
 			"on duplicate key update loc = (select (select q.ename from constraint_test.emp as q) "+
 			"from constraint_test.emp as s where s.deptno = k)")
@@ -245,16 +243,14 @@ func TestInsertRowAliasNestedBareCandidateCorrelationSingleRowIsRejected(t *test
 }
 
 func TestLegacyOndupNestedBareLocalColumnDoesNotCountAsCandidate(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY'), (1000, 'Marketing', 'LA') "+
-			"on duplicate key update loc = (select (select q.ename from constraint_test.emp as q) "+
-			"from constraint_test.emp as s where s.deptno = empno)")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY'), (1000, 'Marketing', 'LA') "+
+		"on duplicate key update loc = (select (select q.ename from constraint_test.emp as q) "+
+		"from constraint_test.emp as s where s.deptno = empno)")
 	require.NotNil(t, logicPlan)
 }
 
 func TestInsertRowAliasNestedBareTargetCorrelationIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.single_idx_t(id, val) values (1, 10) as n(k, v) "+
 			"on duplicate key update val = (select (select q.empno from constraint_test.emp as q) "+
 			"from constraint_test.emp as s where s.empno = id)")
@@ -262,27 +258,21 @@ func TestInsertRowAliasNestedBareTargetCorrelationIsRejected(t *testing.T) {
 }
 
 func TestLegacyOndupNestedBareLocalColumnDoesNotCountAsTarget(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.single_idx_t(id, val) values (1, 10) "+
-			"on duplicate key update val = (select (select q.empno from constraint_test.emp as q) "+
-			"from constraint_test.self_ref as s where s.parent_id = id)")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.single_idx_t(id, val) values (1, 10) "+
+		"on duplicate key update val = (select (select q.empno from constraint_test.emp as q) "+
+		"from constraint_test.self_ref as s where s.parent_id = id)")
 	require.NotNil(t, logicPlan)
 }
 
 func TestInsertRowAliasGeneratedDefaultNoKeyFallbackBuilds(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.fake_pk_no_unique_gen(a, g) values (1, default) as n(x, y) "+
-			"on duplicate key update a = n.x")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen(a, g) values (1, default) as n(x, y) "+
+		"on duplicate key update a = n.x")
 	require.NotNil(t, logicPlan)
 }
 
 func TestInsertRowAliasImplicitGeneratedDefaultNoKeyFallbackBuilds(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n "+
-			"on duplicate key update a = n.a")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n "+
+		"on duplicate key update a = n.a")
 	require.NotNil(t, logicPlan)
 }
 
@@ -291,17 +281,14 @@ func TestInsertRowAliasImplicitGeneratedColumnsRemainInAlias(t *testing.T) {
 		"insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n(x, y) on duplicate key update a = n.x",
 		"insert into constraint_test.fake_pk_no_unique_gen values (1, default) as n on duplicate key update a = n.g",
 	} {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err, sql)
+		logicPlan := mustPlanSQL(t, sql)
 		require.NotNil(t, logicPlan, sql)
 	}
 }
 
 func TestLegacyOndupUncorrelatedScalarSubqueryDoesNotAddTargetLookup(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
-			"on duplicate key update loc = (select max(e.deptno) from constraint_test.emp as e)")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "insert into constraint_test.dept(deptno, dname, loc) values (999, 'Sales', 'NY') "+
+		"on duplicate key update loc = (select max(e.deptno) from constraint_test.emp as e)")
 
 	targetScans := 0
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -314,7 +301,7 @@ func TestLegacyOndupUncorrelatedScalarSubqueryDoesNotAddTargetLookup(t *testing.
 }
 
 func TestInsertRowAliasTargetCorrelationThenUncorrelatedSubqueryKeepsBindings(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.emp(empno, ename, job, sal, comm) values (999, 'Sales', 'X', 1, 2) as n(id, name, role, salary, commission) "+
 			"on duplicate key update sal = (select max(e.sal) from constraint_test.emp as e "+
 			"where e.empno = constraint_test.emp.empno), comm = (select max(e.sal) from constraint_test.emp as e)")
@@ -405,7 +392,7 @@ func TestInsertRowAliasValidationEdges(t *testing.T) {
 }
 
 func TestInsertRowAliasSourceColumnResolutionEdges(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, false)
 	tableDef := testInsertAliasTable()
 
 	columns, err := builder.getInsertColsForRowAlias(nil, tableDef)
@@ -510,7 +497,7 @@ func TestInsertRowAliasRejectsEveryRHSSubqueryBeforeFallback(t *testing.T) {
 				if rhs == "(select ?)" {
 					sql = "prepare rejected_alias from " + sql
 				}
-				_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				_, err := runOneStmt(newTestOptimizer(t), t, sql)
 				require.Error(t, err)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML), "%v", err)
 				require.EqualError(t, err, "unsupported DML: row-alias subqueries in on duplicate key update cannot be evaluated before duplicate-key action")
@@ -525,8 +512,7 @@ func TestInsertRowAliasDirectRHSAndLegacyNoKeySubqueryRemainSupported(t *testing
 		"prepare direct_alias from insert into constraint_test.insert_fk_no_key_c(id, pid) values (?, ?) as n on duplicate key update pid = coalesce(n.pid + ?, 0)",
 		"insert into constraint_test.insert_fk_no_key_c(id, pid) values (1, 2) on duplicate key update pid = (select 1)",
 	} {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlanSQL(t, sql)
 		require.NotNil(t, p, sql)
 	}
 }
@@ -545,15 +531,14 @@ func TestInsertRowAliasAssignmentTypesBeforeNoKeyFallback(t *testing.T) {
 					continue
 				}
 				sql := prefix + target.insert + " on duplicate key update " + target.column + "=" + rhs
-				_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				_, err := runOneStmt(newTestOptimizer(t), t, sql)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), sql)
 				require.Contains(t, err.Error(), "TUPLE", sql)
 			}
 		}
 		for _, rhs := range []string{"n." + target.column, "null", "default", "?"} {
 			sql := "prepare valid_assignment from " + target.insert + " on duplicate key update " + target.column + "=" + rhs
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err, sql)
+			mustPlanSQL(t, sql)
 		}
 	}
 }
@@ -570,7 +555,7 @@ func TestInsertIgnoreRowAliasRejectsInvalidNoKeyUpdate(t *testing.T) {
 		{"(select n.x)", moerr.ErrUnsupportedDML, odkuRowAliasSubqueryCause},
 	} {
 		t.Run(tc.rhs, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, insert+tc.rhs)
+			_, err := runOneStmt(newTestOptimizer(t), t, insert+tc.rhs)
 			require.ErrorContains(t, err, tc.msg)
 			require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
 		})
@@ -578,9 +563,7 @@ func TestInsertIgnoreRowAliasRejectsInvalidNoKeyUpdate(t *testing.T) {
 }
 
 func TestInsertIgnoreRowAliasPlansNoKeyInsert(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert ignore into constraint_test.fake_pk_no_unique_gen(a) values(1) as n(X) on duplicate key update a=n.x+1")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "insert ignore into constraint_test.fake_pk_no_unique_gen(a) values(1) as n(X) on duplicate key update a=n.x+1")
 	query := p.GetQuery()
 	require.NotNil(t, query)
 	sawMultiUpdate := false
@@ -595,7 +578,7 @@ func TestInsertRowAliasExcludesHiddenTargetIdentities(t *testing.T) {
 	tableDef := testInsertAliasTable()
 	tableDef.Cols = append(tableDef.Cols, &planpb.ColDef{Name: catalog.FakePrimaryKeyColName, Hidden: true})
 	tableDef.Name2ColIndex[catalog.FakePrimaryKeyColName] = 3
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, false)
 	columns, err := builder.getInsertColsForRowAlias(nil, tableDef)
 	require.NoError(t, err)
 	require.Equal(t, []string{"id", "a", "b"}, columns)
@@ -615,9 +598,7 @@ func TestInsertRowAliasExcludesHiddenTargetIdentities(t *testing.T) {
 }
 
 func TestInsertRowAliasAllDefaultExcludesGeneratedSourceSlots(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.fake_pk_no_unique_gen values () as n(x,y) on duplicate key update a=n.y")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen values () as n(x,y) on duplicate key update a=n.y")
 	sawSource := false
 	for _, node := range p.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_VALUE_SCAN && node.RowsetData != nil {
@@ -630,12 +611,12 @@ func TestInsertRowAliasAllDefaultExcludesGeneratedSourceSlots(t *testing.T) {
 
 func TestLegacyOndupUniqueKeyCorrelatedAdmission(t *testing.T) {
 	for _, rhs := range []string{"(select fake_pk_t.b)", "(select b)", "(select (select fake_pk_t.b))"} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"insert into constraint_test.fake_pk_t(a,b) values(1,'x') on duplicate key update b="+rhs)
 		require.NoError(t, err, rhs)
 	}
 	for _, rhs := range []string{"(select 'safe')", "(select fake_pk_t.b from constraint_test.fake_pk_t as fake_pk_t limit 1)"} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"insert into constraint_test.fake_pk_t(a,b) values(1,'x') on duplicate key update b="+rhs)
 		require.NoError(t, err, rhs)
 	}
@@ -654,7 +635,7 @@ func TestLegacyOndupMainCorrelatedCompatibility(t *testing.T) {
 		{"no_key_prepared_invalid_sibling", "prepare odku_scope_stmt from insert into constraint_test.fake_pk_no_unique_gen(a) values(1) on duplicate key update a=(select concat(missing_column,fake_pk_no_unique_gen.a,?))", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			if tc.badColumn {
 				require.ErrorContains(t, err, "'missing_column'")
 			} else {
@@ -665,7 +646,7 @@ func TestLegacyOndupMainCorrelatedCompatibility(t *testing.T) {
 }
 
 func TestInsertRowAliasTupleWidthBeforeGeneratedUpdate(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.fake_pk_no_unique_gen(a,g) values(1) as n(x,y) on duplicate key update g=1")
 	require.ErrorContains(t, err, "Column count doesn't match value count")
 }
@@ -676,9 +657,7 @@ func TestInsertRowAliasValuesExcludesHiddenIdentity(t *testing.T) {
 	tableDef.Name2ColIndex[catalog.FakePrimaryKeyColName] = 3
 	rowAlias, err := validateInsertRowAlias(context.Background(), &tree.AliasClause{Alias: "n"}, []string{"id", "a", "b"}, tableDef, "db", "t", 1)
 	require.NoError(t, err)
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"insert into t values(1,2,3) as n on duplicate key update a=values(__mo_fake_pk_col)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "insert into t values(1,2,3) as n on duplicate key update a=values(__mo_fake_pk_col)")
 	expr := stmt.(*tree.Insert).OnDuplicateUpdate[0].Expr
 	aliasBinder := NewOndupUpdateBinder(context.Background(), nil, nil, 11, 7, tableDef, "db", "t", 1, rowAlias)
 	_, err = aliasBinder.BindExpr(expr, 0, true)
@@ -697,7 +676,7 @@ func TestLegacyOndupCorrelationSurvivesInvalidSibling(t *testing.T) {
 			insert = "(a) values(1)"
 		}
 		for _, args := range []string{table + "." + column + ",missing_column", "missing_column," + table + "." + column, column + ",missing_column", "missing_column," + column} {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				"insert into constraint_test."+table+insert+" on duplicate key update "+column+"=(select concat("+args+"))")
 			if table == "dept" {
 				require.ErrorContains(t, err, "missing_column", table, args)
@@ -710,27 +689,21 @@ func TestLegacyOndupCorrelationSurvivesInvalidSibling(t *testing.T) {
 
 func TestLegacyOndupDatabaseQualifiedLocalScope(t *testing.T) {
 	for _, reference := range []string{"dept.loc", "constraint_test.dept.loc"} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-			"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat("+reference+",(select 'x')) from constraint_test.dept limit 1)")
-		require.NoError(t, err)
+		mustPlanSQL(t, "insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat("+reference+",(select 'x')) from constraint_test.dept limit 1)")
 	}
 	for _, from := range []string{"", " from constraint_test.emp as dept limit 1"} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-			"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat(constraint_test.dept.loc,(select 'x'))"+from+")")
-		require.NoError(t, err)
+		mustPlanSQL(t, "insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select concat(constraint_test.dept.loc,(select 'x'))"+from+")")
 	}
 }
 
 func TestLegacyOndupInvalidQualifiedTargetColumnStillDiscards(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"insert into constraint_test.fake_pk_no_unique_gen(a) values(1) on duplicate key update a=(select fake_pk_no_unique_gen.missing_column)")
-	require.NoError(t, err)
+	mustPlanSQL(t, "insert into constraint_test.fake_pk_no_unique_gen(a) values(1) on duplicate key update a=(select fake_pk_no_unique_gen.missing_column)")
 }
 
 func TestLegacyOndupCanonicalAdmissionScope(t *testing.T) {
 	for _, clause := range []string{"order by", "having", "group by"} {
 		for _, alias := range []string{"loc", "local_loc"} {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(select 'local' as "+alias+" "+clause+" "+alias+")")
 			require.NoError(t, err, clause, alias)
 		}
@@ -746,7 +719,7 @@ func TestLegacyOndupCanonicalAdmissionScope(t *testing.T) {
 		{"(select 'local' as loc where loc='NY' order by loc)", ""},
 		{"(select (select dept.loc) from constraint_test.emp limit 1)", ""},
 	} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc="+tc.rhs)
 		if tc.errorContains == "" {
 			require.NoError(t, err, tc.rhs)
@@ -761,18 +734,18 @@ func TestLegacyOndupAdmissionCTEOwnership(t *testing.T) {
 		"(with q as (select 'local' as loc) select loc from q)",
 		"(select loc from (select 'local' as loc) q)",
 	} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc="+rhs)
 		require.NoError(t, err, rhs)
 	}
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(with q as (select dept.loc as x) select x from q)")
 	require.NoError(t, err)
-	_, err = runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err = runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(with q as (select concat(missing_column,dept.loc) as x) select x from q)")
 	require.ErrorContains(t, err, "missing_column")
 	// Recovery in the discarded admission plan must not make the real CTE valid.
-	_, err = runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err = runOneStmt(newTestOptimizer(t), t,
 		"insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc=(with q as (select missing_column as x) select x from q)")
 	require.ErrorContains(t, err, "missing_column")
 }
@@ -792,7 +765,7 @@ func TestLegacyOndupWholeRHSAdmission(t *testing.T) {
 			{"concat(missing_column," + outer + ",(select 'local'))", "missing_column"},
 		} {
 			for _, prefix := range []string{"", "prepare whole_rhs from "} {
-				_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+				_, err := runOneStmt(newTestOptimizer(t), t,
 					prefix+"insert into constraint_test."+table+insert+" on duplicate key update "+column+"="+tc.rhs)
 				if table == "dept" {
 					require.ErrorContains(t, err, tc.keyedError, tc.rhs)
@@ -803,7 +776,7 @@ func TestLegacyOndupWholeRHSAdmission(t *testing.T) {
 		}
 	}
 	for _, rhs := range []string{"concat(missing_column,(select 1))", "concat(missing_column,(select deptno from constraint_test.dept limit 1))", "row_number() over(order by (select 1))"} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"insert into constraint_test.fake_pk_no_unique_gen(a) values(1) on duplicate key update a="+rhs)
 		require.NoError(t, err, rhs)
 	}
@@ -823,7 +796,7 @@ func TestLegacyOndupAdmissionRecoveryDoesNotRebindVisitedChildren(t *testing.T) 
 	for _, wrappers := range []int{1, 2, 4, 8} {
 		for _, keyed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("wrappers%d/keyed%t", wrappers, keyed), func(t *testing.T) {
-				ctx := &odkuAdmissionCountingContext{CompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+				ctx := &odkuAdmissionCountingContext{CompilerContext: newTestCompiler(t, true)}
 				insert := "insert into constraint_test.fake_pk_no_unique_gen(a) values(1) on duplicate key update a="
 				if keyed {
 					insert = "insert into constraint_test.dept(deptno,dname,loc) values(1,'Sales','NY') on duplicate key update loc="
@@ -853,7 +826,7 @@ func TestInsertRowAliasRejectsExpandedUDFSubqueries(t *testing.T) {
 		for _, name := range []string{"f_values_lookup", "f_values_nested_lookup", "f_values_wrapped_lookup", "f_values_nested_upper_lookup", "f_values_constant"} {
 			for _, alias := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/alias%t", table, name, alias), func(t *testing.T) {
-					ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+					ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 					query := "insert into constraint_test." + table + "(a) values(1)"
 					column := "a"
 					if table == "dept" {

@@ -24,6 +24,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,8 +32,7 @@ func TestShowTablesPrivilegeProtocolCompatibility(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn,
 			"drop user if exists metadata_compat_user",
 			"drop role if exists metadata_compat_outer, metadata_compat_middle, metadata_compat_inner",
@@ -44,8 +44,7 @@ func TestShowTablesPrivilegeProtocolCompatibility(t *testing.T) {
 		defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, original)
 
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		admin := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer admin.Close()
 		for _, statement := range []string{
 			"create database metadata_compat_db",
@@ -57,17 +56,14 @@ func TestShowTablesPrivilegeProtocolCompatibility(t *testing.T) {
 			"create user metadata_compat_user identified by '111' default role metadata_compat_outer",
 			"grant connect on account * to metadata_compat_outer",
 		} {
-			execSQLRequire(t, ctx, admin, statement)
+			testutils.RequireExec(t, ctx, admin, statement)
 		}
-		user, err := sql.Open("mysql", fmt.Sprintf(
+		user := testutils.OpenMySQL(t, fmt.Sprintf(
 			"sys#metadata_compat_user#metadata_compat_outer:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
 		defer user.Close()
-		conn, err := user.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, user)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "set session enable_privilege_cache = off")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set session enable_privilege_cache = off")
 
 		const (
 			listing      = "show tables from metadata_compat_db"
@@ -84,20 +80,17 @@ func TestShowTablesPrivilegeProtocolCompatibility(t *testing.T) {
 		for _, version := range []int64{defines.MORPCVersion40, defines.MORPCVersion41} {
 			t.Run(fmt.Sprint(version), func(t *testing.T) {
 				rt.SetGlobalVariables(moruntime.MOProtocolVersion, version)
-				execSQLRequire(t, ctx, admin, grantDB)
-				execSQLRequire(t, ctx, admin, grantObject)
+				testutils.RequireExec(t, ctx, admin, grantDB)
+				testutils.RequireExec(t, ctx, admin, grantObject)
 				require.Equal(t, []string{"allowed", "hidden"}, query(t, listing))
 				require.Equal(t, []string{"allowed"}, query(t, listing+" like 'allowed'"))
-				_, err := conn.ExecContext(ctx, "prepare metadata_compat_show from '"+listing+"'")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "prepare metadata_compat_show from '"+listing+"'")
 				defer func() {
-					_, err := conn.ExecContext(ctx, "deallocate prepare metadata_compat_show")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "deallocate prepare metadata_compat_show")
 				}()
-				prepared, err := conn.PrepareContext(ctx, listing)
-				require.NoError(t, err)
+				prepared := testutils.RequirePrepare(t, ctx, conn, listing)
 				defer prepared.Close()
-				execSQLRequire(t, ctx, admin, revokeDB)
+				testutils.RequireExec(t, ctx, admin, revokeDB)
 				for _, q := range []func() (*sql.Rows, error){
 					func() (*sql.Rows, error) { return conn.QueryContext(ctx, listing) },
 					func() (*sql.Rows, error) { return conn.QueryContext(ctx, "execute metadata_compat_show") },
@@ -110,12 +103,12 @@ func TestShowTablesPrivilegeProtocolCompatibility(t *testing.T) {
 						require.Equal(t, []string{"allowed"}, readMetadataTableNames(t, rows, err))
 					}
 				}
-				execSQLRequire(t, ctx, admin, grantDB)
+				testutils.RequireExec(t, ctx, admin, grantDB)
 				require.Equal(t, []string{"allowed", "hidden"}, query(t, "execute metadata_compat_show"))
 				rows, err := prepared.QueryContext(ctx)
 				require.Equal(t, []string{"allowed", "hidden"}, readMetadataTableNames(t, rows, err))
-				execSQLRequire(t, ctx, admin, revokeDB)
-				execSQLRequire(t, ctx, admin, revokeObject)
+				testutils.RequireExec(t, ctx, admin, revokeDB)
+				testutils.RequireExec(t, ctx, admin, revokeObject)
 				rows, err = conn.QueryContext(ctx, listing)
 				requireMetadataPrivilegeDenied(t, rows, err)
 			})
@@ -124,19 +117,18 @@ func TestShowTablesPrivilegeProtocolCompatibility(t *testing.T) {
 		// A handle prepared as an unfiltered compatibility listing must rebuild
 		// before it can execute with object-only authorization after an upgrade.
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion40)
-		execSQLRequire(t, ctx, admin, grantDB)
-		execSQLRequire(t, ctx, admin, grantObject)
-		prepared, err := conn.PrepareContext(ctx, listing)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, admin, grantDB)
+		testutils.RequireExec(t, ctx, admin, grantObject)
+		prepared := testutils.RequirePrepare(t, ctx, conn, listing)
 		defer prepared.Close()
-		execSQLRequire(t, ctx, admin, revokeDB)
+		testutils.RequireExec(t, ctx, admin, revokeDB)
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion41)
 		rows, err := prepared.QueryContext(ctx)
 		require.Equal(t, []string{"allowed"}, readMetadataTableNames(t, rows, err))
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion40)
 		rows, err = prepared.QueryContext(ctx)
 		requireMetadataPrivilegeDenied(t, rows, err)
-		execSQLRequire(t, ctx, admin, grantDB)
+		testutils.RequireExec(t, ctx, admin, grantDB)
 		rows, err = prepared.QueryContext(ctx)
 		require.Equal(t, []string{"allowed", "hidden"}, readMetadataTableNames(t, rows, err))
 	})

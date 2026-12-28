@@ -39,28 +39,25 @@ func TestIssue33196GeometryPredicateColumnMetadata(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
-		mustExec(t, ctx, conn, "create table t_geo_pred_meta (id bigint primary key, g geometry not null srid 4326)")
-		mustExec(t, ctx, conn, "insert into t_geo_pred_meta values (1, st_geomfromtext('point(0 0)', 4326)), (2, st_geomfromtext('point empty', 4326)), (3, st_geomfromtext('point(2 2)', 4326))")
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, "create table t_geo_pred_meta (id bigint primary key, g geometry not null srid 4326)")
+		testutils.RequireExec(t, ctx, conn, "insert into t_geo_pred_meta values (1, st_geomfromtext('point(0 0)', 4326)), (2, st_geomfromtext('point empty', 4326)), (3, st_geomfromtext('point(2 2)', 4326))")
 
 		rows, err := conn.QueryContext(ctx, "select st_intersects(g, st_geomfromtext('point(0 0)', 4326)) as r_intersects, st_disjoint(g, st_geomfromtext('point(0 0)', 4326)) as r_disjoint, g from t_geo_pred_meta order by id")
 		require.NoError(t, err)

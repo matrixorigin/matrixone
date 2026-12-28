@@ -62,8 +62,7 @@ func TestDateExtractFunctionsAcceptVarchar(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fn, err := GetFunctionByName(proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
 			require.Equal(t, tc.returnType, fn.GetReturnType().Oid)
 
 			out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
@@ -153,8 +152,7 @@ func TestDateExtractFunctionsIncompleteDateVarchar(t *testing.T) {
 		{name: "dayname", returnType: types.T_varchar, wantNull: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fn, err := GetFunctionByName(proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
 			require.Equal(t, tc.returnType, fn.GetReturnType().Oid)
 
 			out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
@@ -184,8 +182,7 @@ func TestQuarterTimestampRegisteredOverload(t *testing.T) {
 	input := newVectorByType(proc.Mp(), types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil)
 	defer input.Free(proc.Mp())
 
-	fn, err := GetFunctionByName(proc.Ctx, "quarter", []types.Type{types.T_timestamp.ToType()})
-	require.NoError(t, err)
+	fn := mustResolveFunction(t, proc.Ctx, "quarter", []types.Type{types.T_timestamp.ToType()})
 	require.Equal(t, types.T_uint8, fn.GetReturnType().Oid)
 
 	out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)

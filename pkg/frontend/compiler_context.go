@@ -2146,7 +2146,7 @@ func systemVariableDeclaredType(name string) plan2.Type {
 	switch svType := def.Type.(type) {
 	case SystemVariableIntType:
 		engineType = types.T_uint64
-		if svType.minimum < 0 || svType.maybeMinusOne {
+		if svType.minimum < 0 {
 			engineType = types.T_int64
 		}
 	case SystemVariableUintType:

@@ -49,8 +49,7 @@ func TestExistentialDisjunctionPlanning(t *testing.T) {
 				if strings.HasSuffix(consumer, "filter") {
 					sql = "select n.n_name from tpch.nation n where " + expr
 				}
-				p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-				require.NoError(t, err)
+				p := mustPlanSQL(t, sql)
 				var joins int
 				for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 					if node.NodeType != planpb.Node_JOIN {
@@ -86,9 +85,7 @@ func TestExistentialDisjunctionKeepsFallback(t *testing.T) {
 		{"correlated residual", "r.r_name=n.n_name and (r.r_regionkey=n.n_regionkey-1 or r.r_regionkey=n.n_regionkey+1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-				"select exists(select 1 from tpch.region r where "+tc.predicate+") from tpch.nation n")
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select exists(select 1 from tpch.region r where "+tc.predicate+") from tpch.nation n")
 			var joins int
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 				if node.NodeType == planpb.Node_JOIN {
@@ -109,10 +106,8 @@ func TestExistentialDisjunctionRelationBoundaries(t *testing.T) {
 		{"aggregate", "", "(select r_regionkey from tpch.region group by r_regionkey) r"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-				tc.prefix+"select exists(select 1 from "+tc.relation+
-					" where r.r_regionkey=n.n_regionkey-1 or r.r_regionkey=n.n_regionkey+1) from tpch.nation n")
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.prefix+"select exists(select 1 from "+tc.relation+
+				" where r.r_regionkey=n.n_regionkey-1 or r.r_regionkey=n.n_regionkey+1) from tpch.nation n")
 			var joins int
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 				if node.NodeType == planpb.Node_JOIN {
@@ -131,10 +126,9 @@ func existentialDisjunctionFixture(t *testing.T) (*QueryBuilder, *planpb.Node, [
 		`select exists(select 1 from tpch.region r where r.r_regionkey=n.n_regionkey-1) from tpch.nation n`)
 	require.Len(t, mark.OnList, 1)
 	require.True(t, IsEqualFunc(mark.OnList[0].GetF().Func.Obj))
-	predicate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*planpb.Expr{
+	predicate := mustBindFunction(t, builder.GetContext(), "or", []*planpb.Expr{
 		DeepCopyExpr(mark.OnList[0]), DeepCopyExpr(mark.OnList[0]),
 	})
-	require.NoError(t, err)
 	return builder, mark, []*planpb.Expr{predicate}
 }
 
@@ -269,15 +263,13 @@ func TestExistentialDisjunctionPreservesIndexHints(t *testing.T) {
 		{"ignore for join leaves scan access", "ignore index for join(idx_a)", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			// Keep a single candidate: ignored indexes must not be replaced by
 			// another index, and the no-hint control must exercise index access.
 			mock.ctxt.tables["index_hint_t"].Indexes = mock.ctxt.tables["index_hint_t"].Indexes[:1]
-			p, err := runOneStmt(mock, t,
-				"select exists(select 1 from index_hint_t i "+tc.hint+
-					" where i.a=1 and (i.id=n.n_regionkey-1 or i.id=n.n_regionkey+1)) from tpch.nation n")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select exists(select 1 from index_hint_t i "+tc.hint+
+				" where i.a=1 and (i.id=n.n_regionkey-1 or i.id=n.n_regionkey+1)) from tpch.nation n")
 			var indexScans, marks int
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 				if node.NodeType == planpb.Node_JOIN && node.JoinType == planpb.Node_MARK {

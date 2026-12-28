@@ -33,19 +33,17 @@ func TestIssue26879PreparedCommonValueFollowup(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
 		defer conn.Close()
-		mustExec(t, ctx, conn, "create database issue_26879_followup")
-		defer mustExec(t, ctx, conn, "drop database issue_26879_followup")
-		mustExec(t, ctx, conn, "use issue_26879_followup")
-		mustExec(t, ctx, conn, "create table t(id int primary key,d decimal(38,10))")
-		mustExec(t, ctx, conn, "insert into t values (1,9007199254740992.0000000001),(2,9007199254740992.0000000002),(3,9007199254740992.0000000003)")
+		testutils.RequireExec(t, ctx, conn, "create database issue_26879_followup")
+		defer testutils.RequireExec(t, ctx, conn, "drop database issue_26879_followup")
+		testutils.RequireExec(t, ctx, conn, "use issue_26879_followup")
+		testutils.RequireExec(t, ctx, conn, "create table t(id int primary key,d decimal(38,10))")
+		testutils.RequireExec(t, ctx, conn, "insert into t values (1,9007199254740992.0000000001),(2,9007199254740992.0000000002),(3,9007199254740992.0000000003)")
 		for _, tc := range []struct {
 			name, expression             string
 			want, changed, null, invalid []int
@@ -63,8 +61,8 @@ func TestIssue26879PreparedCommonValueFollowup(t *testing.T) {
 					count := strings.Count(tc.expression, "?")
 					var stmt *sql.Stmt
 					if protocol == "sql" {
-						mustExec(t, ctx, conn, "prepare followup from '"+query+"'")
-						defer mustExec(t, ctx, conn, "deallocate prepare followup")
+						testutils.RequireExec(t, ctx, conn, "prepare followup from '"+query+"'")
+						defer testutils.RequireExec(t, ctx, conn, "deallocate prepare followup")
 					} else {
 						stmt, err = conn.PrepareContext(ctx, query)
 						require.NoError(t, err)
@@ -79,7 +77,7 @@ func TestIssue26879PreparedCommonValueFollowup(t *testing.T) {
 								if value != nil {
 									literal = "'" + value.(string) + "'"
 								}
-								mustExec(t, ctx, conn, "set @followup="+literal)
+								testutils.RequireExec(t, ctx, conn, "set @followup="+literal)
 								rows, queryErr = conn.QueryContext(ctx, "execute followup using "+strings.TrimSuffix(strings.Repeat("@followup,", count), ","))
 							} else {
 								args := make([]any, count)
@@ -119,10 +117,8 @@ func TestIssue26879PreparedCommonValuePeerOverflow(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -138,8 +134,8 @@ func TestIssue26879PreparedCommonValuePeerOverflow(t *testing.T) {
 					query := "select " + expression
 					var stmt *sql.Stmt
 					if protocol == "sql" {
-						mustExec(t, ctx, conn, "prepare peer_scales from '"+query+"'")
-						defer mustExec(t, ctx, conn, "deallocate prepare peer_scales")
+						testutils.RequireExec(t, ctx, conn, "prepare peer_scales from '"+query+"'")
+						defer testutils.RequireExec(t, ctx, conn, "deallocate prepare peer_scales")
 					} else {
 						stmt, err = conn.PrepareContext(ctx, query)
 						require.NoError(t, err)
@@ -149,7 +145,7 @@ func TestIssue26879PreparedCommonValuePeerOverflow(t *testing.T) {
 						var got string
 						var queryErr error
 						if protocol == "sql" {
-							mustExec(t, ctx, conn, "set @peer_scales='"+value+"'")
+							testutils.RequireExec(t, ctx, conn, "set @peer_scales='"+value+"'")
 							queryErr = conn.QueryRowContext(ctx, "execute peer_scales using @peer_scales,@peer_scales").Scan(&got)
 						} else {
 							queryErr = stmt.QueryRowContext(ctx, value, value).Scan(&got)
@@ -173,10 +169,8 @@ func TestIssue26879PreparedJointMarkerDomains(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -196,8 +190,8 @@ func TestIssue26879PreparedJointMarkerDomains(t *testing.T) {
 						query := "select " + tc.expression
 						var stmt *sql.Stmt
 						if protocol == "sql" {
-							mustExec(t, ctx, conn, "prepare joint_markers from '"+query+"'")
-							defer mustExec(t, ctx, conn, "deallocate prepare joint_markers")
+							testutils.RequireExec(t, ctx, conn, "prepare joint_markers from '"+query+"'")
+							defer testutils.RequireExec(t, ctx, conn, "deallocate prepare joint_markers")
 						} else {
 							stmt, err = conn.PrepareContext(ctx, query)
 							require.NoError(t, err)
@@ -221,7 +215,7 @@ func TestIssue26879PreparedJointMarkerDomains(t *testing.T) {
 								values[i] = value
 								variables[i] = fmt.Sprintf("@joint_%d", i)
 								if protocol == "sql" {
-									mustExec(t, ctx, conn, "set "+variables[i]+"='"+value+"'")
+									testutils.RequireExec(t, ctx, conn, "set "+variables[i]+"='"+value+"'")
 								}
 							}
 							var got string
@@ -258,10 +252,8 @@ func TestIssue26879PreparedRootStringBoundary(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -273,8 +265,8 @@ func TestIssue26879PreparedRootStringBoundary(t *testing.T) {
 						query := "select " + name + "(cast(1 as decimal(38,0)),?," + child + ")"
 						var stmt *sql.Stmt
 						if protocol == "sql" {
-							mustExec(t, ctx, conn, "prepare root_boundary from '"+query+"'")
-							defer mustExec(t, ctx, conn, "deallocate prepare root_boundary")
+							testutils.RequireExec(t, ctx, conn, "prepare root_boundary from '"+query+"'")
+							defer testutils.RequireExec(t, ctx, conn, "deallocate prepare root_boundary")
 						} else {
 							stmt, err = conn.PrepareContext(ctx, query)
 							require.NoError(t, err)
@@ -293,7 +285,7 @@ func TestIssue26879PreparedRootStringBoundary(t *testing.T) {
 									values[i] = value
 									variables[i] = fmt.Sprintf("@root_boundary_%d", i)
 									if protocol == "sql" {
-										mustExec(t, ctx, conn, "set "+variables[i]+"='"+value+"'")
+										testutils.RequireExec(t, ctx, conn, "set "+variables[i]+"='"+value+"'")
 									}
 								}
 								var got string
@@ -336,23 +328,20 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
 		defer db.Close()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		t.Run("issue 28484 prepared Boolean math", func(t *testing.T) {
 			const query = "SELECT CAST(? AS DOUBLE), SIN(?), ACOS(?)"
-			mustExec(t, ctx, conn, "PREPARE bool_math FROM '"+query+"'")
-			defer mustExec(t, ctx, conn, "DEALLOCATE PREPARE bool_math")
+			testutils.RequireExec(t, ctx, conn, "PREPARE bool_math FROM '"+query+"'")
+			defer testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE bool_math")
 			for _, value := range []string{"TRUE", "FALSE", "NULL", "TRUE", "'true'", "TRUE"} {
-				mustExec(t, ctx, conn, "SET @bool_math = "+value)
+				testutils.RequireExec(t, ctx, conn, "SET @bool_math = "+value)
 				var got, expected [3]sql.NullFloat64
 				require.NoError(t, conn.QueryRowContext(ctx, "EXECUTE bool_math USING @bool_math, @bool_math, @bool_math").Scan(&got[0], &got[1], &got[2]))
 				reference := strings.ReplaceAll(query, "?", value)
@@ -360,10 +349,10 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				require.Equal(t, expected, got, value)
 			}
 			const integerQuery = "SELECT ABS(?), ROUND(?), SIGN(?), POWER(?,?), SQRT(?)"
-			mustExec(t, ctx, conn, "PREPARE bool_numeric FROM '"+integerQuery+"'")
-			defer mustExec(t, ctx, conn, "DEALLOCATE PREPARE bool_numeric")
+			testutils.RequireExec(t, ctx, conn, "PREPARE bool_numeric FROM '"+integerQuery+"'")
+			defer testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE bool_numeric")
 			for _, value := range []string{"TRUE", "FALSE", "NULL", "TRUE"} {
-				mustExec(t, ctx, conn, "SET @bool_math = "+value)
+				testutils.RequireExec(t, ctx, conn, "SET @bool_math = "+value)
 				var got, expected [5]sql.NullFloat64
 				require.NoError(t, conn.QueryRowContext(ctx, "EXECUTE bool_numeric USING @bool_math, @bool_math, @bool_math, @bool_math, @bool_math, @bool_math").Scan(&got[0], &got[1], &got[2], &got[3], &got[4]))
 				require.NoError(t, conn.QueryRowContext(ctx, strings.ReplaceAll(integerQuery, "?", value)).Scan(&expected[0], &expected[1], &expected[2], &expected[3], &expected[4]))
@@ -374,9 +363,9 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				"SELECT ROUND(?, 2), TRUNCATE(?, 2)",
 			} {
 				name := fmt.Sprintf("bool_precision_%d", index)
-				mustExec(t, ctx, conn, "PREPARE "+name+" FROM '"+query+"'")
+				testutils.RequireExec(t, ctx, conn, "PREPARE "+name+" FROM '"+query+"'")
 				for _, value := range []string{"TRUE", "FALSE", "NULL", "1", "0"} {
-					mustExec(t, ctx, conn, "SET @bool_precision = "+value)
+					testutils.RequireExec(t, ctx, conn, "SET @bool_precision = "+value)
 					var got, expected [2]sql.NullFloat64
 					require.NoError(t, conn.QueryRowContext(ctx,
 						"EXECUTE "+name+" USING @bool_precision, @bool_precision").Scan(&got[0], &got[1]))
@@ -384,17 +373,17 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 						strings.ReplaceAll(query, "?", value)).Scan(&expected[0], &expected[1]))
 					require.Equal(t, expected, got, name+" "+value)
 				}
-				mustExec(t, ctx, conn, "DEALLOCATE PREPARE "+name)
+				testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE "+name)
 			}
-			mustExec(t, ctx, conn, `PREPARE bool_json FROM 'SELECT ?, JSON_TYPE(JSON_EXTRACT(JSON_ARRAY(?), "$[0]"))'`)
-			defer mustExec(t, ctx, conn, "DEALLOCATE PREPARE bool_json")
+			testutils.RequireExec(t, ctx, conn, `PREPARE bool_json FROM 'SELECT ?, JSON_TYPE(JSON_EXTRACT(JSON_ARRAY(?), "$[0]"))'`)
+			defer testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE bool_json")
 			var direct, jsonKind string
 			require.NoError(t, conn.QueryRowContext(ctx, "EXECUTE bool_json USING @bool_math, @bool_math").Scan(&direct, &jsonKind))
 			require.Equal(t, "true", direct)
 			require.Equal(t, "BOOLEAN", jsonKind)
 			const mixedQuery = "SELECT ?, ROUND(?)"
-			mustExec(t, ctx, conn, "PREPARE bool_mixed FROM '"+mixedQuery+"'")
-			defer mustExec(t, ctx, conn, "DEALLOCATE PREPARE bool_mixed")
+			testutils.RequireExec(t, ctx, conn, "PREPARE bool_mixed FROM '"+mixedQuery+"'")
+			defer testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE bool_mixed")
 			for _, test := range []struct {
 				value       string
 				wantDirect  string
@@ -407,7 +396,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				{value: "NULL", wantDirectN: true, wantRoundN: true},
 				{value: "TRUE", wantDirect: "true", wantRound: 1},
 			} {
-				mustExec(t, ctx, conn, "SET @bool_mixed = "+test.value)
+				testutils.RequireExec(t, ctx, conn, "SET @bool_mixed = "+test.value)
 				func() {
 					rows, err := conn.QueryContext(ctx,
 						"EXECUTE bool_mixed USING @bool_mixed, @bool_mixed")
@@ -435,10 +424,10 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				}()
 			}
 			const mixedAroundQuery = "SELECT ? AS before_value, ROUND(?) AS numeric_value, ? AS after_value"
-			mustExec(t, ctx, conn, "PREPARE bool_mixed_around FROM '"+mixedAroundQuery+"'")
-			defer mustExec(t, ctx, conn, "DEALLOCATE PREPARE bool_mixed_around")
+			testutils.RequireExec(t, ctx, conn, "PREPARE bool_mixed_around FROM '"+mixedAroundQuery+"'")
+			defer testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE bool_mixed_around")
 			for _, value := range []string{"TRUE", "FALSE", "NULL", "TRUE"} {
-				mustExec(t, ctx, conn, "SET @bool_mixed = "+value)
+				testutils.RequireExec(t, ctx, conn, "SET @bool_mixed = "+value)
 				func() {
 					rows, err := conn.QueryContext(ctx,
 						"EXECUTE bool_mixed_around USING @bool_mixed, @bool_mixed, @bool_mixed")
@@ -471,8 +460,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 					}
 				}()
 			}
-			stmt, err := conn.PrepareContext(ctx, query)
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, query)
 			defer stmt.Close()
 			for _, value := range []any{true, false, nil, true} {
 				var got [3]sql.NullFloat64
@@ -498,21 +486,21 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
 
-		mustExec(t, ctx, conn, `create table common_type (
+		testutils.RequireExec(t, ctx, conn, `create table common_type (
 			id int primary key,
 			d decimal(38,10),
 			low_bound decimal(38,10),
 			high_bound decimal(38,10)
 		)`)
-		mustExec(t, ctx, conn, `insert into common_type values
+		testutils.RequireExec(t, ctx, conn, `insert into common_type values
 			(1, 9007199254740992.0000000000, 9007199254740992.0000000000, 9007199254740992.0000000000),
 			(2, 9007199254740992.0000000002, 9007199254740992.0000000000, 9007199254740992.0000000002),
 			(3, 9007199254740992.0000000003, 9007199254740992.0000000003, 9007199254740992.0000000004),
@@ -532,12 +520,12 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			require.Equal(t, want, got)
 		}
 
-		mustExec(t, ctx, conn, `create table prepared_exact_integer_cmp (
+		testutils.RequireExec(t, ctx, conn, `create table prepared_exact_integer_cmp (
 			id int primary key,
 			u bigint unsigned,
 			b bit(64)
 		)`)
-		mustExec(t, ctx, conn, `insert into prepared_exact_integer_cmp values
+		testutils.RequireExec(t, ctx, conn, `insert into prepared_exact_integer_cmp values
 			(1, 9007199254740992, 9007199254740992),
 			(2, 9007199254740993, 9007199254740993),
 			(3, 9007199254740994, 9007199254740994),
@@ -546,9 +534,8 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		t.Run("issue 27492 COM_STMT exact integer comparison", func(t *testing.T) {
 			for _, column := range []string{"u", "b"} {
 				t.Run(column, func(t *testing.T) {
-					stmt, prepareErr := conn.PrepareContext(ctx, fmt.Sprintf(
+					stmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf(
 						"select id from prepared_exact_integer_cmp where %s = ? order by id", column))
-					require.NoError(t, prepareErr)
 					defer stmt.Close()
 
 					queryAndAssert := func(value any, want ...int) {
@@ -583,7 +570,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		t.Run("issue 27492 SQL PREPARE exact integer comparison", func(t *testing.T) {
 			for _, column := range []string{"u", "b"} {
 				statementName := "issue27492_sql_" + column
-				mustExec(t, ctx, conn, fmt.Sprintf(
+				testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 					"prepare %s from 'select id from prepared_exact_integer_cmp where %s = ? order by id'",
 					statementName, column))
 				defer func() {
@@ -598,15 +585,15 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 					require.NoError(t, rows.Err())
 				}
 
-				mustExec(t, ctx, conn, "set @issue27492_value = '9007199254740993'")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = '9007199254740993'")
 				querySQLAndAssert(2)
-				mustExec(t, ctx, conn, "set @issue27492_value = '9007199254740993.0'")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = '9007199254740993.0'")
 				querySQLAndAssert(2)
-				mustExec(t, ctx, conn, "set @issue27492_value = '100.0'")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = '100.0'")
 				querySQLAndAssert(4)
-				mustExec(t, ctx, conn, "set @issue27492_value = '1e2'")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = '1e2'")
 				querySQLAndAssert(4)
-				mustExec(t, ctx, conn, "set @issue27492_value = '100.5'")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = '100.5'")
 				if column == "b" {
 					rows, queryErr := conn.QueryContext(ctx, "execute "+statementName+" using @issue27492_value")
 					if rows != nil {
@@ -617,28 +604,24 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				} else {
 					querySQLAndAssert()
 				}
-				mustExec(t, ctx, conn, "set @issue27492_value = '1e2'")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = '1e2'")
 				querySQLAndAssert(4)
-				mustExec(t, ctx, conn, "set @issue27492_value = null")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = null")
 				querySQLAndAssert()
-				mustExec(t, ctx, conn, "set @issue27492_value = '9007199254740993'")
+				testutils.RequireExec(t, ctx, conn, "set @issue27492_value = '9007199254740993'")
 				querySQLAndAssert(2)
 			}
 		})
 
 		t.Run("COM_STMT exact comparison and list", func(t *testing.T) {
-			equality, prepareErr := conn.PrepareContext(ctx,
-				"select id from common_type where d = ? order by id")
-			require.NoError(t, prepareErr)
+			equality := testutils.RequirePrepare(t, ctx, conn, "select id from common_type where d = ? order by id")
 			defer equality.Close()
 			rows, queryErr := equality.QueryContext(ctx, "9007199254740992.0000000002tail")
 			defer rows.Close()
 			assertIDs(t, rows, queryErr, 2)
 			require.NoError(t, rows.Err())
 
-			inList, prepareErr := conn.PrepareContext(ctx,
-				"select id from common_type where d in (?, ?) order by id")
-			require.NoError(t, prepareErr)
+			inList := testutils.RequirePrepare(t, ctx, conn, "select id from common_type where d in (?, ?) order by id")
 			defer inList.Close()
 			rows, queryErr = inList.QueryContext(ctx,
 				"9007199254740992.0000000000first", "9007199254740992.0000000003second")
@@ -648,13 +631,11 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("COM_STMT compensated exponent remains exact", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table exponent_exact(id int primary key, d decimal(65,0))")
-			mustExec(t, ctx, conn, `insert into exponent_exact values
+			testutils.RequireExec(t, ctx, conn, "create table exponent_exact(id int primary key, d decimal(65,0))")
+			testutils.RequireExec(t, ctx, conn, `insert into exponent_exact values
 				(1, 10000000000000000000000000000000000000000000000000000000000000000),
 				(2, 10000000000000000000000000000000000000000000000000000000000000001)`)
-			stmt, prepareErr := conn.PrepareContext(ctx,
-				"select id from exponent_exact where d = ? order by id")
-			require.NoError(t, prepareErr)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select id from exponent_exact where d = ? order by id")
 			defer stmt.Close()
 			rows, queryErr := stmt.QueryContext(ctx, "0.000000000000000000000000000000000001e100")
 			defer rows.Close()
@@ -663,9 +644,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("COM_STMT row dependent between", func(t *testing.T) {
-			stmt, prepareErr := conn.PrepareContext(ctx,
-				"select id from common_type where ? between low_bound and high_bound order by id")
-			require.NoError(t, prepareErr)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select id from common_type where ? between low_bound and high_bound order by id")
 			defer stmt.Close()
 			rows, queryErr := stmt.QueryContext(ctx, "9007199254740992.0000000001tail")
 			defer rows.Close()
@@ -674,18 +653,15 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("common value functions preserve context", func(t *testing.T) {
-			common, prepareErr := conn.PrepareContext(ctx,
-				"select coalesce(?, d) from common_type where id = 1")
-			require.NoError(t, prepareErr)
+			common := testutils.RequirePrepare(t, ctx, conn, "select coalesce(?, d) from common_type where id = 1")
 			defer common.Close()
 			var decimalValue string
 			require.NoError(t, common.QueryRowContext(ctx, "12.5tail").Scan(&decimalValue))
 			require.Equal(t, "12.5000000000", decimalValue)
 
-			nested, prepareErr := conn.PrepareContext(ctx, `select id from common_type
+			nested := testutils.RequirePrepare(t, ctx, conn, `select id from common_type
 				where coalesce(?, d) = cast('9007199254740992.0000000002' as decimal(38,10))
 				order by id`)
-			require.NoError(t, prepareErr)
 			defer nested.Close()
 			rows, queryErr := nested.QueryContext(ctx, "9007199254740992.0000000001tail")
 			defer rows.Close()
@@ -696,8 +672,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			assertIDs(t, rows, queryErr, 2)
 			require.NoError(t, rows.Err())
 
-			stringsOnly, prepareErr := conn.PrepareContext(ctx, "select greatest(?, ?)")
-			require.NoError(t, prepareErr)
+			stringsOnly := testutils.RequirePrepare(t, ctx, conn, "select greatest(?, ?)")
 			defer stringsOnly.Close()
 			var stringValue string
 			require.NoError(t, stringsOnly.QueryRowContext(ctx, "10", "2").Scan(&stringValue))
@@ -705,9 +680,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("COM_STMT prepared-left mixed decimal float IN uses float domain", func(t *testing.T) {
-			stmt, prepareErr := conn.PrepareContext(ctx,
-				"select ? in (cast('9007199254740992' as decimal(20,0)), cast(0 as double))")
-			require.NoError(t, prepareErr)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select ? in (cast('9007199254740992' as decimal(20,0)), cast(0 as double))")
 			defer stmt.Close()
 			for range 2 {
 				var matched bool
@@ -732,22 +705,22 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		}
 
 		t.Run("SQL PREPARE separates numeric comparison from common-value source", func(t *testing.T) {
-			mustExec(t, ctx, conn,
+			testutils.RequireExec(t, ctx, conn,
 				"prepare issue27088_sql from 'select id from common_type where d = ? order by id'")
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_sql") }()
-			mustExec(t, ctx, conn, "set @issue27088_value = '9007199254740992.0000000002tail'")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_value = '9007199254740992.0000000002tail'")
 			rows, queryErr := conn.QueryContext(ctx, "execute issue27088_sql using @issue27088_value")
 			defer rows.Close()
 			assertIDs(t, rows, queryErr, 2)
 			require.NoError(t, rows.Err())
 
-			mustExec(t, ctx, conn, `prepare issue27088_nested_sql from 'select id from common_type
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_nested_sql from 'select id from common_type
 				where coalesce(?, d) = cast(''9007199254740992.0000000002'' as decimal(38,10))
 				order by id'`)
 			defer func() {
 				_, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_nested_sql")
 			}()
-			mustExec(t, ctx, conn,
+			testutils.RequireExec(t, ctx, conn,
 				"set @issue27088_nested = cast('9007199254740992.0000000001' as decimal(38,10))")
 			rows, queryErr = conn.QueryContext(ctx, "execute issue27088_nested_sql using @issue27088_nested")
 			defer rows.Close()
@@ -756,7 +729,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			// The direct variable remains TEXT. In SQL PREPARE, the marker
 			// inherits the fixed DECIMAL peer, including when this execution
 			// supplies NULL; MySQL makes the same distinction.
-			mustExec(t, ctx, conn, "set @issue27088_nested = null")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_nested = null")
 			rows, queryErr = conn.QueryContext(ctx, `select id from common_type
 				where coalesce(@issue27088_nested, d) = cast('9007199254740992.0000000002' as decimal(38,10)) order by id`)
 			require.NoError(t, queryErr)
@@ -771,11 +744,11 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("SQL EXECUTE specializes CTAS query", func(t *testing.T) {
-			mustExec(t, ctx, conn, `prepare issue27088_ctas from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_ctas from
 				'create table ctas_result as select id from common_type where d = ?'`)
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_ctas") }()
-			mustExec(t, ctx, conn, "set @issue27088_ctas = '9007199254740992.0000000002tail'")
-			mustExec(t, ctx, conn, "execute issue27088_ctas using @issue27088_ctas")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_ctas = '9007199254740992.0000000002tail'")
+			testutils.RequireExec(t, ctx, conn, "execute issue27088_ctas using @issue27088_ctas")
 			rows, queryErr := conn.QueryContext(ctx, "select id from ctas_result order by id")
 			defer rows.Close()
 			assertIDs(t, rows, queryErr, 2)
@@ -783,15 +756,15 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("SQL EXECUTE specializes CTAS window expression", func(t *testing.T) {
-			mustExec(t, ctx, conn, `prepare issue27088_ctas_window from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_ctas_window from
 				'create table ctas_window_result as
 				 select id, count(*) over (partition by d = ?) as grp
 				 from common_type where id <= 3'`)
 			defer func() {
 				_, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_ctas_window")
 			}()
-			mustExec(t, ctx, conn, "set @issue27088_ctas_window = '9007199254740992.0000000002tail'")
-			mustExec(t, ctx, conn, "execute issue27088_ctas_window using @issue27088_ctas_window")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_ctas_window = '9007199254740992.0000000002tail'")
+			testutils.RequireExec(t, ctx, conn, "execute issue27088_ctas_window using @issue27088_ctas_window")
 			rows, queryErr := conn.QueryContext(ctx, "select id, grp from ctas_window_result order by id")
 			require.NoError(t, queryErr)
 			defer rows.Close()
@@ -806,11 +779,11 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("SQL EXECUTE specializes SET expression", func(t *testing.T) {
-			mustExec(t, ctx, conn, `prepare issue27088_set from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_set from
 				'set @issue27088_out = coalesce(?, cast(1 as decimal(38,10)))'`)
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_set") }()
-			mustExec(t, ctx, conn, "set @issue27088_set_value = '12.5tail'")
-			mustExec(t, ctx, conn, "execute issue27088_set using @issue27088_set_value")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_set_value = '12.5tail'")
+			testutils.RequireExec(t, ctx, conn, "execute issue27088_set using @issue27088_set_value")
 			direct, directType := readResult(t, "select coalesce(@issue27088_set_value, cast(1 as decimal(38,10)))")
 			value, valueType := readResult(t, "select @issue27088_out")
 			require.Equal(t, "12.5tail", direct)
@@ -821,11 +794,9 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("COM_STMT SET scalar subquery preserves runtime type", func(t *testing.T) {
-			directJSON, prepareErr := conn.PrepareContext(ctx, "set @issue27088_direct_json = json_object('v', ?)")
-			require.NoError(t, prepareErr)
+			directJSON := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_direct_json = json_object('v', ?)")
 			defer directJSON.Close()
-			subqueryJSON, prepareErr := conn.PrepareContext(ctx, "set @issue27088_subquery_json = (select json_object('v', ?))")
-			require.NoError(t, prepareErr)
+			subqueryJSON := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_subquery_json = (select json_object('v', ?))")
 			defer subqueryJSON.Close()
 			_, execErr := directJSON.ExecContext(ctx, int64(42))
 			require.NoError(t, execErr)
@@ -849,13 +820,9 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				}()
 			}
 
-			directNested, prepareErr := conn.PrepareContext(
-				ctx, "set @issue27088_direct_nested = json_object('outer', json_object('v', ?))")
-			require.NoError(t, prepareErr)
+			directNested := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_direct_nested = json_object('outer', json_object('v', ?))")
 			defer directNested.Close()
-			subqueryNested, prepareErr := conn.PrepareContext(
-				ctx, "set @issue27088_subquery_nested = json_object('outer', (select json_object('v', ?)))")
-			require.NoError(t, prepareErr)
+			subqueryNested := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_subquery_nested = json_object('outer', (select json_object('v', ?)))")
 			defer subqueryNested.Close()
 			_, execErr = directNested.ExecContext(ctx, int64(42))
 			require.NoError(t, execErr)
@@ -866,11 +833,9 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			require.JSONEq(t, `{"outer": {"v": 42}}`, direct)
 			require.JSONEq(t, direct, subquery)
 
-			directValue, prepareErr := conn.PrepareContext(ctx, "set @issue27088_direct_value = ?")
-			require.NoError(t, prepareErr)
+			directValue := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_direct_value = ?")
 			defer directValue.Close()
-			subqueryValue, prepareErr := conn.PrepareContext(ctx, "set @issue27088_subquery_value = (select ?)")
-			require.NoError(t, prepareErr)
+			subqueryValue := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_subquery_value = (select ?)")
 			defer subqueryValue.Close()
 			_, execErr = directValue.ExecContext(ctx, int64(42))
 			require.NoError(t, execErr)
@@ -897,13 +862,9 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("prepared SET scalar subquery preserves DATE consumer", func(t *testing.T) {
-			directDate, prepareErr := conn.PrepareContext(ctx,
-				"set @issue27088_direct_date = date_add(cast('2024-01-02' as date), interval 1 day)")
-			require.NoError(t, prepareErr)
+			directDate := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_direct_date = date_add(cast('2024-01-02' as date), interval 1 day)")
 			defer directDate.Close()
-			subqueryDate, prepareErr := conn.PrepareContext(ctx,
-				"set @issue27088_subquery_date = date_add((select cast('2024-01-02' as date)), interval 1 day)")
-			require.NoError(t, prepareErr)
+			subqueryDate := testutils.RequirePrepare(t, ctx, conn, "set @issue27088_subquery_date = date_add((select cast('2024-01-02' as date)), interval 1 day)")
 			defer subqueryDate.Close()
 			_, execErr := directDate.ExecContext(ctx)
 			require.NoError(t, execErr)
@@ -950,9 +911,9 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			} {
 				statement := fmt.Sprintf("issue27088_numeric_result_%d", i)
 				directExpression := strings.Replace(test.expression, "?", "@issue27088_numeric_result", 1)
-				mustExec(t, ctx, conn, fmt.Sprintf("prepare %s from 'select %s'", statement, test.expression))
+				testutils.RequireExec(t, ctx, conn, fmt.Sprintf("prepare %s from 'select %s'", statement, test.expression))
 				for _, value := range []string{"9007199254740993.5", "9007199254740994.5"} {
-					mustExec(t, ctx, conn, fmt.Sprintf(
+					testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 						"set @issue27088_numeric_result = cast(%s as decimal(17,1))", value))
 					directValue, directType := readResult(t, "select "+directExpression)
 					preparedValue, preparedType := readResult(t, "execute "+statement+" using @issue27088_numeric_result")
@@ -960,12 +921,12 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 					require.Equal(t, directType, preparedType, test.expression)
 					require.Equal(t, test.expectedType, preparedType, test.expression)
 				}
-				mustExec(t, ctx, conn, "deallocate prepare "+statement)
+				testutils.RequireExec(t, ctx, conn, "deallocate prepare "+statement)
 			}
 
-			mustExec(t, ctx, conn, `prepare issue27088_nullif_string_result from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_nullif_string_result from
 				'select nullif(?, cast(1 as decimal(38,10)))'`)
-			mustExec(t, ctx, conn, "set @issue27088_numeric_result = '12.5tail'")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_numeric_result = '12.5tail'")
 			directValue, directType := readResult(t,
 				"select nullif(@issue27088_numeric_result, cast(1 as decimal(38,10)))")
 			preparedValue, preparedType := readResult(t,
@@ -974,11 +935,11 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			require.Equal(t, directValue, preparedValue)
 			require.Equal(t, "VARCHAR", directType)
 			require.Equal(t, directType, preparedType)
-			mustExec(t, ctx, conn, "deallocate prepare issue27088_nullif_string_result")
+			testutils.RequireExec(t, ctx, conn, "deallocate prepare issue27088_nullif_string_result")
 
-			mustExec(t, ctx, conn, `prepare issue27088_nullif_binary_result from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_nullif_binary_result from
 				'select nullif(?, cast(1 as decimal(38,10)))'`)
-			mustExec(t, ctx, conn, "set @issue27088_numeric_result = x'31322e357461696c'")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_numeric_result = x'31322e357461696c'")
 			directValue, directType = readResult(t,
 				"select nullif(@issue27088_numeric_result, cast(1 as decimal(38,10)))")
 			preparedValue, preparedType = readResult(t,
@@ -987,22 +948,22 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			require.Equal(t, directValue, preparedValue)
 			require.Equal(t, "VARBINARY", directType)
 			require.Equal(t, directType, preparedType)
-			mustExec(t, ctx, conn, "deallocate prepare issue27088_nullif_binary_result")
+			testutils.RequireExec(t, ctx, conn, "deallocate prepare issue27088_nullif_binary_result")
 		})
 
 		t.Run("SQL EXECUTE SET specializes consumer inside subquery", func(t *testing.T) {
-			mustExec(t, ctx, conn, `prepare issue27088_set_inner from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_set_inner from
 				'set @issue27088_inner_out = (select id from common_type where d = ?)'`)
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_set_inner") }()
-			mustExec(t, ctx, conn, "set @issue27088_inner_value = '9007199254740992.0000000002tail'")
-			mustExec(t, ctx, conn, "execute issue27088_set_inner using @issue27088_inner_value")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_inner_value = '9007199254740992.0000000002tail'")
+			testutils.RequireExec(t, ctx, conn, "execute issue27088_set_inner using @issue27088_inner_value")
 			var value int
 			require.NoError(t, conn.QueryRowContext(ctx, "select @issue27088_inner_out").Scan(&value))
 			require.Equal(t, 2, value)
 		})
 
 		t.Run("SQL EXECUTE SET specializes consumer outside subquery", func(t *testing.T) {
-			mustExec(t, ctx, conn, `prepare issue27088_set_outer from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_set_outer from
 				'set @issue27088_outer_out = coalesce(?, (select cast(1 as decimal(38,10))))'`)
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_set_outer") }()
 			for _, tc := range []struct{ source, directWant, preparedWant, preparedType string }{
@@ -1010,11 +971,11 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 				{"'tail'", "tail", "tail", "VARCHAR"},
 				{"null", "1.0000000000", "1.0000000000", "DECIMAL"},
 			} {
-				mustExec(t, ctx, conn, "set @issue27088_outer_value = "+tc.source)
+				testutils.RequireExec(t, ctx, conn, "set @issue27088_outer_value = "+tc.source)
 				direct, _ := readResult(t,
 					"select coalesce(@issue27088_outer_value, (select cast(1 as decimal(38,10))))")
 				require.Equal(t, tc.directWant, direct)
-				mustExec(t, ctx, conn, "execute issue27088_set_outer using @issue27088_outer_value")
+				testutils.RequireExec(t, ctx, conn, "execute issue27088_set_outer using @issue27088_outer_value")
 				prepared, preparedType := readResult(t, "select @issue27088_outer_out")
 				require.Equal(t, tc.preparedWant, prepared)
 				require.Equal(t, tc.preparedType, preparedType)
@@ -1022,37 +983,37 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("SQL EXECUTE SET preserves multiple scalar subquery order and typed NULL", func(t *testing.T) {
-			mustExec(t, ctx, conn, `prepare issue27088_set_multi_sub from
+			testutils.RequireExec(t, ctx, conn, `prepare issue27088_set_multi_sub from
 				'set @issue27088_multi_sub_out = coalesce((select ?), (select cast(2 as decimal(38,10))))'`)
 			defer func() {
 				_, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_set_multi_sub")
 			}()
-			mustExec(t, ctx, conn, "set @issue27088_multi_sub_value = null")
-			mustExec(t, ctx, conn, "execute issue27088_set_multi_sub using @issue27088_multi_sub_value")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_multi_sub_value = null")
+			testutils.RequireExec(t, ctx, conn, "execute issue27088_set_multi_sub using @issue27088_multi_sub_value")
 			var value string
 			require.NoError(t, conn.QueryRowContext(ctx, "select @issue27088_multi_sub_out").Scan(&value))
 			require.Equal(t, "2.0000000000", value)
 		})
 
 		t.Run("SQL EXECUTE SET preserves scalar subquery execution", func(t *testing.T) {
-			mustExec(t, ctx, conn, "prepare issue27088_set_subquery from 'set @issue27088_subquery_out = (select ?)' ")
+			testutils.RequireExec(t, ctx, conn, "prepare issue27088_set_subquery from 'set @issue27088_subquery_out = (select ?)' ")
 			defer func() {
 				_, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_set_subquery")
 			}()
-			mustExec(t, ctx, conn, "set @issue27088_subquery_value = 42")
-			mustExec(t, ctx, conn, "execute issue27088_set_subquery using @issue27088_subquery_value")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_subquery_value = 42")
+			testutils.RequireExec(t, ctx, conn, "execute issue27088_set_subquery using @issue27088_subquery_value")
 			var value int
 			require.NoError(t, conn.QueryRowContext(ctx, "select @issue27088_subquery_out").Scan(&value))
 			require.Equal(t, 42, value)
 		})
 
 		t.Run("SQL EXECUTE specializes integer comparison for decimal variable", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table execute_integer(id int primary key, vi int, vh int, key idx_i(vi))")
-			mustExec(t, ctx, conn, "insert into execute_integer values (1, 9, 9), (2, 10, 10), (3, null, null)")
-			mustExec(t, ctx, conn,
+			testutils.RequireExec(t, ctx, conn, "create table execute_integer(id int primary key, vi int, vh int, key idx_i(vi))")
+			testutils.RequireExec(t, ctx, conn, "insert into execute_integer values (1, 9, 9), (2, 10, 10), (3, null, null)")
+			testutils.RequireExec(t, ctx, conn,
 				"prepare issue27088_integer from 'select id from execute_integer where vi = ? order by id'")
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_integer") }()
-			mustExec(t, ctx, conn, "set @issue27088_integer = 9.0")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_integer = 9.0")
 			rows, queryErr := conn.QueryContext(ctx, "execute issue27088_integer using @issue27088_integer")
 			defer rows.Close()
 			assertIDs(t, rows, queryErr, 1)
@@ -1060,9 +1021,7 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 
 			for _, column := range []string{"vh", "vi"} {
 				func() {
-					binaryStmt, prepareErr := conn.PrepareContext(ctx,
-						"select id from execute_integer where "+column+" = ? order by id")
-					require.NoError(t, prepareErr)
+					binaryStmt := testutils.RequirePrepare(t, ctx, conn, "select id from execute_integer where "+column+" = ? order by id")
 					defer binaryStmt.Close()
 					for range 2 {
 						func() {
@@ -1078,35 +1037,35 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 		})
 
 		t.Run("SQL EXECUTE preserves legacy float and null domains", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table execute_control(id int primary key, f float)")
-			mustExec(t, ctx, conn, "insert into execute_control values (1, 1.2345678)")
+			testutils.RequireExec(t, ctx, conn, "create table execute_control(id int primary key, f float)")
+			testutils.RequireExec(t, ctx, conn, "insert into execute_control values (1, 1.2345678)")
 
-			mustExec(t, ctx, conn,
+			testutils.RequireExec(t, ctx, conn,
 				"prepare issue27088_float from 'select id from execute_control where f = ? order by id'")
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_float") }()
-			mustExec(t, ctx, conn, "set @issue27088_float = 1.2345678")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_float = 1.2345678")
 			rows, queryErr := conn.QueryContext(ctx, "execute issue27088_float using @issue27088_float")
 			defer rows.Close()
 			assertIDs(t, rows, queryErr, 1)
 			require.NoError(t, rows.Err())
 
-			mustExec(t, ctx, conn,
+			testutils.RequireExec(t, ctx, conn,
 				"prepare issue27088_count from 'select count(?) from execute_control'")
 			defer func() { _, _ = conn.ExecContext(context.Background(), "deallocate prepare issue27088_count") }()
-			mustExec(t, ctx, conn, "set @issue27088_count = 'x'")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_count = 'x'")
 			var count int
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"execute issue27088_count using @issue27088_count").Scan(&count))
 			require.Equal(t, 1, count)
-			mustExec(t, ctx, conn, "set @issue27088_count = null")
+			testutils.RequireExec(t, ctx, conn, "set @issue27088_count = null")
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"execute issue27088_count using @issue27088_count").Scan(&count))
 			require.Equal(t, 0, count)
 		})
 
 		t.Run("same type UUID constant casts remain bindable", func(t *testing.T) {
-			mustExec(t, ctx, conn, "create table uuid_control(u uuid primary key)")
-			mustExec(t, ctx, conn, `insert into uuid_control values
+			testutils.RequireExec(t, ctx, conn, "create table uuid_control(u uuid primary key)")
+			testutils.RequireExec(t, ctx, conn, `insert into uuid_control values
 				('00000000-0000-0000-0000-000000000001'),
 				('00000000-0000-0000-0000-000000000002'),
 				('00000000-0000-0000-0000-000000000003'),

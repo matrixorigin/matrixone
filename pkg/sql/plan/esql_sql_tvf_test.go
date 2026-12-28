@@ -24,14 +24,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
 func TestBuildForeignTVF(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		// schema mode, long format
 		`select * from sql_tvf('select 1', '{"cols":[{"name":"a","type":"int64"},{"name":"b","type":"string"}]}') x`,
@@ -212,7 +211,7 @@ func TestIsForeignTableDef(t *testing.T) {
 // TestBuildParseJsonlSpecs covers the refactored parse_jsonl schema dispatch
 // (shared helper + jsonl-only format validation) through the binder.
 func TestBuildParseJsonlSpecs(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		`select * from parse_jsonl_data('[1]', 'I') x`,
 		`select * from parse_jsonl_data('{"a":1}', '{"format":"object","cols":[{"name":"a","type":"int64"}]}') x`,
@@ -231,7 +230,7 @@ func TestBuildParseJsonlSpecs(t *testing.T) {
 // FUNCTION_SCAN table definition; binding alone is enough and must never
 // open the data path of a file, plugin or foreign query.
 func TestPageTableFunctionHeadingContract(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, source := range []string{
 		"parse_jsonl_data('1') x",
 		"parse_jsonl_data('[1,2]', 'II') x",
@@ -253,8 +252,7 @@ func TestPageTableFunctionHeadingContract(t *testing.T) {
 	} {
 		t.Run(source, func(t *testing.T) {
 			sql := "select * from " + source
-			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			defer stmt.Free()
 			sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
 			require.Len(t, sc.From.Tables, 1)
@@ -267,8 +265,7 @@ func TestPageTableFunctionHeadingContract(t *testing.T) {
 				expected = (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, aliased.As.Cols)
 				return len(expected) > 0
 			}))
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, sql)
 			for _, node := range resolveQueryPlan(p).GetQuery().Nodes {
 				if node.NodeType != plan.Node_FUNCTION_SCAN {
 					continue
@@ -290,8 +287,7 @@ func TestPageTableFunctionHeadingContract(t *testing.T) {
 		"parse_jsonl_data('[1]', @schema) x",
 		"sql_tvf('select 1', @schema) x",
 	} {
-		stmt, err := mysql.ParseOne(context.Background(), "select * from "+source, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(), "select * from "+source)
 		sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
 		require.False(t, walkUnmergedStarSources(sc.From.Tables[0], func(leaf tree.TableExpr) bool {
 			tf := pageTableFunctionSource(leaf.(*tree.AliasedTableExpr).Expr)
@@ -305,7 +301,7 @@ func TestPageTableFunctionHeadingContract(t *testing.T) {
 // ESQL|SQL DDL branch: option validation, inline-config JSON validation, the
 // envelope + feature-flag stamping, and the error cases.
 func TestBuildCreateForeignTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		`create external table t1 (a int, b varchar(10)) engine = sql with ('config'='{"driver":"mysql","dsn":"u@h/db"}', 'query'='select 1')`,
 		`create external table t2 (a int) engine = esql with ('config'='{"addresses":["http://es:9200"]}')`,
@@ -334,7 +330,7 @@ func TestBuildCreateForeignTable(t *testing.T) {
 // mock catalog and drives the SELECT-side recognition (FOREIGN_TB dispatch +
 // hidden __mo_query column) and the ALTER guard.
 func TestSelectAndAlterForeignTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mcc := mock.CurrentContext().(*MockCompilerContext)
 	env := foreignext.BuildCreateSQLEnvelope(foreignext.Config{Kind: "sql", ConfigJSON: `{"driver":"mysql","dsn":"x"}`})
 	mcc.tables["foreign_t"] = &TableDef{
@@ -360,8 +356,7 @@ func TestSelectAndAlterForeignTable(t *testing.T) {
 	runTestShouldPass(mock, t, sqls, false, false)
 
 	// the built plan really is a FOREIGN_TB extern scan
-	p, err := runOneStmt(mock, t, `select a from foreign_t where __mo_query = 'q'`)
-	require.NoError(t, err)
+	p := mustPlan(t, mock, `select a from foreign_t where __mo_query = 'q'`)
 	var found bool
 	for _, node := range p.GetQuery().Nodes {
 		if node.NodeType == plan.Node_EXTERNAL_SCAN {
@@ -392,7 +387,7 @@ func TestSelectAndAlterForeignTable(t *testing.T) {
 // ColId) stays hidden. New schemas cannot create the name (reservation), so
 // this covers upgrade compatibility only.
 func TestPreexistingMoQueryColumnStaysVisible(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mcc := mock.CurrentContext().(*MockCompilerContext)
 	mcc.tables["legacy_t"] = &TableDef{
 		TableType: catalog.SystemOrdinaryRel,
@@ -413,8 +408,7 @@ func TestPreexistingMoQueryColumnStaysVisible(t *testing.T) {
 	require.Len(t, root.ProjectList, 2, "SELECT * must keep the real __mo_query column")
 
 	// and it is directly addressable
-	_, err = runOneStmt(mock, t, `select __mo_query from legacy_t where __mo_query = 'x'`)
-	require.NoError(t, err)
+	mustPlan(t, mock, `select __mo_query from legacy_t where __mo_query = 'x'`)
 
 	// contrast: the foreign table's SYNTHETIC column stays hidden from *
 	env := foreignext.BuildCreateSQLEnvelope(foreignext.Config{Kind: "sql", ConfigJSON: `{"driver":"mysql","dsn":"x"}`})
@@ -429,8 +423,7 @@ func TestPreexistingMoQueryColumnStaysVisible(t *testing.T) {
 		},
 	}
 	mcc.objects["foreign_t2"] = &ObjectRef{SchemaName: "tpch", ObjName: "foreign_t2", Obj: 990003}
-	p, err = runOneStmt(mock, t, `select * from foreign_t2 where __mo_query = 'q'`)
-	require.NoError(t, err)
+	p = mustPlan(t, mock, `select * from foreign_t2 where __mo_query = 'q'`)
 	q = p.GetQuery()
 	root = q.Nodes[q.Steps[len(q.Steps)-1]]
 	require.Len(t, root.ProjectList, 1, "synthetic __mo_query must stay hidden from *")

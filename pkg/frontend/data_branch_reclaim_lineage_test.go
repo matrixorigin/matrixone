@@ -53,7 +53,7 @@ func reclaimedLineageRelation(ctrl *gomock.Controller, endpoint dataBranchLineag
 func newReclaimedLineageDecisionFixture(t *testing.T, tar, base dataBranchLineageEndpoint) (*Session, tableStuff) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	txnOp.EXPECT().SnapshotTS().Return(types.BuildTS(100, 0).ToTimestamp()).AnyTimes()

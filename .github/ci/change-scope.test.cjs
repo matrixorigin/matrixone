@@ -325,6 +325,12 @@ function workflowJobs(filename) {
 
 const entrypointJobs = () => workflowJobs('entrypoint.yaml');
 
+test('PR size labels use the job token so they do not trigger another CI run', () => {
+  const job = entrypointJobs()['matrixone-utils-ci'];
+  assert.match(job, /^    permissions:\n      pull-requests: write$/m);
+  assert.match(job, /^    secrets:\n      TOKEN_ACTION: \$\{\{ secrets\.GITHUB_TOKEN \}\}$/m);
+});
+
 test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs', () => {
   const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
   const condition = dispatcher.match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
@@ -652,11 +658,14 @@ test('entrypoint routes each scope through one required check', () => {
     ['4.2-dev', 'labeled', true, '', false],
     ['3.0-dev', 'labeled', true, '', false],
   ]) {
-    const options = { always: () => true, needs: { preflight: { outputs: { admission } } },
+    const options = { always: () => true, needs: { preflight: { result: 'success', outputs: { admission } } },
       github: { event: { action }, base_ref: base, repository_id: '8' },
       vars: { FORK_CI_REPOSITORY: enabled ? '8' : '' } };
-    assert.equal(runInNewContext(name, options), required ? 'CI Required' : 'CI admission');
+    assert.equal(runInNewContext(name, options), required && action !== 'labeled' ? 'CI Required' : 'CI verification');
     assert.equal(runInNewContext(publish, options), required);
+    options.needs.preflight.result = 'skipped';
+    assert.equal(runInNewContext(name, options), 'CI verification');
+    assert.equal(runInNewContext(publish, options), false);
   }
   assert.doesNotMatch(gates, /^    strategy:/m);
   const gateNeeds = gates.match(/^    needs: \[(.*)\]$/m)[1].split(', ');
@@ -791,6 +800,7 @@ test('SDK impact is retained across mixed changes, control files and both rename
     [[modified('.github/workflows/python-sdk.yml')], { scope: 'sdk', sdk_required: true }],
     [[modified('.github/ci/change-scope.cjs')], { scope: 'full', sdk_required: true }],
     [[modified('.github/workflows/entrypoint.yaml')], { scope: 'full', sdk_required: true }],
+    [[modified('.github/workflows/approved-pr-ci.yml')], { scope: 'full', sdk_required: true }],
     [[{ filename: 'clients/python/a.py', previous_filename: 'pkg/a.go', status: 'renamed' }], { scope: 'full', sdk_required: true }],
     [[{ filename: 'pkg/a.go', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'full', sdk_required: true }],
     [[{ filename: 'clients/python/b.py', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'sdk', sdk_required: true }],

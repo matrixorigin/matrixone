@@ -65,8 +65,7 @@ func TestTimeColumnStringLiteralComparisonUsesColumnScale(t *testing.T) {
 	timeCol := makeTemporalCompareColumn(types.T_time, 3, 0)
 	stringLit := makePlan2StringConstExprWithType("12:34:56.789456")
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{timeCol, stringLit})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{timeCol, stringLit})
 	requireTemporalCompareArgTypes(t, expr, types.T_time, 3)
 }
 
@@ -76,8 +75,7 @@ func TestTimeColumnStringLiteralBetweenUsesColumnScale(t *testing.T) {
 	lower := makePlan2StringConstExprWithType("12:34:56.789455")
 	upper := makePlan2StringConstExprWithType("12:34:56.789457")
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{timeCol, lower, upper})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{timeCol, lower, upper})
 	requireTemporalCompareArgTypes(t, expr, types.T_time, 3)
 }
 
@@ -108,8 +106,7 @@ func TestTimeColumnDirectParamComparisonUsesColumnScale(t *testing.T) {
 				paramPos = 0
 			}
 
-			expr, err := BindFuncExprImplByPlanExpr(ctx, tc.operator, args)
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, tc.operator, args)
 			requireTemporalCompareArgTypes(t, expr, types.T_time, 2)
 			requireTimeParamCast(t, expr, paramPos, 2)
 		})
@@ -125,8 +122,7 @@ func TestDateLikeColumnDirectParamComparisonUsesColumnType(t *testing.T) {
 				column := makeTemporalCompareColumn(temporalType, 3, 0)
 				param := makeTemporalCompareParam(0)
 
-				expr, err := BindFuncExprImplByPlanExpr(ctx, operator, []*planpb.Expr{column, param})
-				require.NoError(t, err)
+				expr := mustBindFunction(t, ctx, operator, []*planpb.Expr{column, param})
 				requireTemporalCompareArgTypes(t, expr, temporalType, 3)
 
 				cast := expr.GetF().Args[1].GetF()
@@ -180,8 +176,7 @@ func TestTimeColumnDirectParamBetweenUsesColumnScale(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			timeCol := makeTemporalCompareColumn(types.T_time, 2, 0)
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{timeCol, tc.lower, tc.upper})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{timeCol, tc.lower, tc.upper})
 			requireTemporalCompareArgTypes(t, expr, types.T_time, 2)
 			for _, paramPos := range tc.paramPos {
 				requireTimeParamCast(t, expr, paramPos, 2)
@@ -199,8 +194,7 @@ func TestTimeColumnStringLiteralInUsesColumnScale(t *testing.T) {
 		}}},
 	}
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "in", []*planpb.Expr{timeCol, rightList})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "in", []*planpb.Expr{timeCol, rightList})
 	requireTemporalCompareArgTypes(t, expr, types.T_time, 3)
 }
 
@@ -210,8 +204,7 @@ func TestScalarTimeStringComparisonKeepsStringSemantics(t *testing.T) {
 	timeLit.Typ.Scale = 6
 	stringLit := makePlan2StringConstExprWithType("030405.123456")
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{timeLit, stringLit})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{timeLit, stringLit})
 	requireTemporalCompareArgTypes(t, expr, types.T_varchar, 0)
 }
 
@@ -220,8 +213,7 @@ func TestTimeColumnDynamicStringComparisonKeepsStringSemantics(t *testing.T) {
 	timeCol := makeTemporalCompareColumn(types.T_time, 6, 0)
 	stringCol := makeTemporalCompareColumn(types.T_varchar, 0, 1)
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{timeCol, stringCol})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{timeCol, stringCol})
 	requireTemporalCompareArgTypes(t, expr, types.T_varchar, 0)
 }
 
@@ -231,8 +223,7 @@ func TestScalarTimeDirectParamComparisonKeepsStringSemantics(t *testing.T) {
 	timeLit.Typ.Scale = 6
 	param := makeTemporalCompareParam(0)
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{timeLit, param})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{timeLit, param})
 	requireTemporalCompareArgTypes(t, expr, types.T_varchar, 0)
 }
 
@@ -277,8 +268,7 @@ func TestDatetimeFractionalStringLiteralComparisonPreservesFraction(t *testing.T
 								args = []*planpb.Expr{literal, column}
 								datetimePos = 1
 							}
-							expr, err := BindFuncExprImplByPlanExpr(ctx, operator, args)
-							require.NoError(t, err)
+							expr := mustBindFunction(t, ctx, operator, args)
 							requireDatetimeFractionalStringDomain(t, expr, datetimePos)
 						})
 					}
@@ -317,8 +307,7 @@ func TestDatetimeLosslessStringLiteralComparisonKeepsColumnDomain(t *testing.T) 
 						args = []*planpb.Expr{literal, column}
 						datetimePos = 1
 					}
-					expr, err := BindFuncExprImplByPlanExpr(ctx, "<", args)
-					require.NoError(t, err)
+					expr := mustBindFunction(t, ctx, "<", args)
 					requireTemporalCompareArgTypes(t, expr, types.T_datetime, tc.scale)
 					require.NotNil(t, expr.GetF().Args[datetimePos].GetCol(),
 						"a lossless comparison must keep the column directly sargable")
@@ -370,8 +359,7 @@ func TestDatetimeFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) 
 					if upper {
 						lower, upperBound = upperBound, lower
 					}
-					expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{column, lower, upperBound})
-					require.NoError(t, err)
+					expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{column, lower, upperBound})
 					requireDatetimeFractionalRangeDomain(t, expr, tc.scale)
 				})
 			}
@@ -382,8 +370,7 @@ func TestDatetimeFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) 
 		column := makeTemporalCompareColumn(types.T_datetime, 0, 0)
 		lower := makeBinaryIntroducerConstExpr("2024-01-01 00:00:00.4")
 		upper := makeBinaryIntroducerConstExpr("2024-01-01 00:00:01")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{column, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{column, lower, upper})
 		requireDatetimeFractionalRangeDomain(t, expr, 0)
 	})
 }
@@ -395,8 +382,7 @@ func TestDatetimeFractionalStringLiteralBetweenMixedBoundsExpands(t *testing.T) 
 		column := makeTemporalCompareColumn(types.T_datetime, 0, 0)
 		lower := makePlan2StringConstExprWithType("not-a-date")
 		upper := makePlan2StringConstExprWithType("2024-01-01 00:00:00.4")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{column, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{column, lower, upper})
 		lowerCmp, upperCmp := requireBetweenExpansion(t, expr)
 		requireTemporalCompareArgTypes(t, lowerCmp, types.T_datetime, 0)
 		requireDatetimeFractionalStringDomain(t, upperCmp, 0)
@@ -406,8 +392,7 @@ func TestDatetimeFractionalStringLiteralBetweenMixedBoundsExpands(t *testing.T) 
 		column := makeTemporalCompareColumn(types.T_datetime, 0, 0)
 		lower := makeTemporalCompareParam(0)
 		upper := makePlan2StringConstExprWithType("2024-01-01 00:00:00.4")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{column, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{column, lower, upper})
 		_, upperCmp := requireBetweenExpansion(t, expr)
 		requireDatetimeFractionalStringDomain(t, upperCmp, 0)
 	})
@@ -429,8 +414,7 @@ func TestDatetimeLosslessStringLiteralBetweenKeepsColumnDomain(t *testing.T) {
 			column := makeTemporalCompareColumn(types.T_datetime, tc.scale, 0)
 			lower := makePlan2StringConstExprWithType(tc.lower)
 			upper := makePlan2StringConstExprWithType(tc.upper)
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{column, lower, upper})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{column, lower, upper})
 			fn := expr.GetF()
 			require.NotNil(t, fn)
 			require.Equal(t, "between", fn.Func.GetObjName())
@@ -462,22 +446,19 @@ func TestDateFractionalStringLiteralComparisonUsesDatetimeDomain(t *testing.T) {
 
 	for _, operator := range []string{"=", "<=>", "!=", "<", "<=", ">", ">="} {
 		t.Run(operator, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(ctx, operator, []*planpb.Expr{dateLit, stringLit})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, operator, []*planpb.Expr{dateLit, stringLit})
 			requireDateStringDatetimeDomain(t, expr, 0)
 		})
 	}
 
 	t.Run("string on the left", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "<", []*planpb.Expr{stringLit, dateLit})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "<", []*planpb.Expr{stringLit, dateLit})
 		requireDateStringDatetimeDomain(t, expr, 1)
 	})
 
 	t.Run("date column", func(t *testing.T) {
 		dateCol := makeTemporalCompareColumn(types.T_date, 0, 0)
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "<", []*planpb.Expr{dateCol, stringLit})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "<", []*planpb.Expr{dateCol, stringLit})
 		requireDateStringDatetimeDomain(t, expr, 0)
 	})
 }
@@ -500,8 +481,7 @@ func TestDateZeroTimeAndInvalidStringLiteralComparisonKeepsDateDomain(t *testing
 	} {
 		t.Run(name, func(t *testing.T) {
 			stringLit := makePlan2StringConstExprWithType(text)
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{dateCol, stringLit})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{dateCol, stringLit})
 			requireTemporalCompareArgTypes(t, expr, types.T_date, 0)
 		})
 	}
@@ -521,23 +501,20 @@ func TestDateCompactDatetimeStringLiteralComparisonUsesDatetimeDomain(t *testing
 	} {
 		t.Run(name, func(t *testing.T) {
 			stringLit := makePlan2StringConstExprWithType(text)
-			expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{dateCol, stringLit})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{dateCol, stringLit})
 			requireDateStringDatetimeDomain(t, expr, 0)
 		})
 	}
 
 	t.Run("compact midnight ordering", func(t *testing.T) {
 		stringLit := makePlan2StringConstExprWithType("20260101000001")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "<", []*planpb.Expr{dateCol, stringLit})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "<", []*planpb.Expr{dateCol, stringLit})
 		requireDateStringDatetimeDomain(t, expr, 0)
 	})
 
 	t.Run("compact midnight reversed", func(t *testing.T) {
 		stringLit := makePlan2StringConstExprWithType("20260101000000")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{stringLit, dateCol})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{stringLit, dateCol})
 		requireDateStringDatetimeDomain(t, expr, 1)
 	})
 }
@@ -558,38 +535,32 @@ func TestDateBinaryIntroducerStringLiteralComparisonUsesDatetimeDomain(t *testin
 	dateCol := makeTemporalCompareColumn(types.T_date, 0, 0)
 
 	t.Run("fractional promotes", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "<", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("2026-01-01 00:00:00.001")})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "<", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("2026-01-01 00:00:00.001")})
 		requireDateStringDatetimeDomain(t, expr, 0)
 	})
 
 	t.Run("noon equality promotes", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("2026-01-01 12:00:00")})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("2026-01-01 12:00:00")})
 		requireDateStringDatetimeDomain(t, expr, 0)
 	})
 
 	t.Run("reversed", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, ">", []*planpb.Expr{makeBinaryIntroducerConstExpr("2026-01-01 00:00:00.001"), dateCol})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, ">", []*planpb.Expr{makeBinaryIntroducerConstExpr("2026-01-01 00:00:00.001"), dateCol})
 		requireDateStringDatetimeDomain(t, expr, 1)
 	})
 
 	t.Run("compact datetime promotes", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("20260101000000")})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("20260101000000")})
 		requireDateStringDatetimeDomain(t, expr, 0)
 	})
 
 	t.Run("zero time keeps date domain", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("2026-01-01 00:00:00")})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("2026-01-01 00:00:00")})
 		requireTemporalCompareArgTypes(t, expr, types.T_date, 0)
 	})
 
 	t.Run("invalid keeps date domain", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("not-a-date")})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{dateCol, makeBinaryIntroducerConstExpr("not-a-date")})
 		requireTemporalCompareArgTypes(t, expr, types.T_date, 0)
 	})
 }
@@ -601,8 +572,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 	t.Run("fractional lower bound", func(t *testing.T) {
 		lower := makePlan2StringConstExprWithType("2026-01-01 00:00:00.5")
 		upper := makePlan2StringConstExprWithType("2026-01-02")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		fn := expr.GetF()
 		require.NotNil(t, fn)
 		require.Len(t, fn.Args, 3)
@@ -616,8 +586,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 	t.Run("fractional upper bound", func(t *testing.T) {
 		lower := makePlan2StringConstExprWithType("2026-01-01")
 		upper := makePlan2StringConstExprWithType("2026-01-02 23:59:59")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		fn := expr.GetF()
 		require.NotNil(t, fn)
 		require.Equal(t, int32(types.T_datetime), fn.Args[0].Typ.Id)
@@ -628,8 +597,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 	t.Run("zero time bounds keep date domain", func(t *testing.T) {
 		lower := makePlan2StringConstExprWithType("2026-01-01")
 		upper := makePlan2StringConstExprWithType("2026-01-02 00:00:00")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		fn := expr.GetF()
 		require.NotNil(t, fn)
 		for _, arg := range fn.Args {
@@ -643,8 +611,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 		// parseable, so the range promotes.
 		lower := makePlan2StringConstExprWithType("20260101000000")
 		upper := makePlan2StringConstExprWithType("20260103000000")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		fn := expr.GetF()
 		require.NotNil(t, fn)
 		require.Len(t, fn.Args, 3)
@@ -665,8 +632,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 		// BETWEEN and excludes the midnight row, matching MySQL.
 		lower := makePlan2StringConstExprWithType("2026-01-01 12:00:00")
 		upper := makePlan2StringConstExprWithType("2026-01-03 00/00/00")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		lowerCmp, upperCmp := requireBetweenExpansion(t, expr)
 		requireDateStringDatetimeDomain(t, lowerCmp, 0)
 		requireTemporalCompareArgTypes(t, upperCmp, types.T_date, 0)
@@ -678,8 +644,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 		// BETWEEN preserves it. Expand instead.
 		lower := makePlan2StringConstExprWithType("2026-01-01 12:00:00")
 		upper := makePlan2DateConstExprWithType(0)
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		lowerCmp, upperCmp := requireBetweenExpansion(t, expr)
 		requireDateStringDatetimeDomain(t, lowerCmp, 0)
 		requireTemporalCompareArgTypes(t, upperCmp, types.T_date, 0)
@@ -688,8 +653,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 	t.Run("promoting upper bound with typed date peer expands", func(t *testing.T) {
 		lower := makePlan2DateConstExprWithType(0)
 		upper := makePlan2StringConstExprWithType("2026-01-03 12:00:00")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		lowerCmp, upperCmp := requireBetweenExpansion(t, expr)
 		requireTemporalCompareArgTypes(t, lowerCmp, types.T_date, 0)
 		requireDateStringDatetimeDomain(t, upperCmp, 0)
@@ -701,8 +665,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 		// the promoting string bound keeps its time portion.
 		lower := makeTemporalCompareParam(0)
 		upper := makePlan2StringConstExprWithType("2026-01-03 12:00:00")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		_, upperCmp := requireBetweenExpansion(t, expr)
 		requireDateStringDatetimeDomain(t, upperCmp, 0)
 	})
@@ -710,8 +673,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 	t.Run("binary introducer bounds promote like character strings", func(t *testing.T) {
 		lower := makeBinaryIntroducerConstExpr("2026-01-01 12:00:00")
 		upper := makeBinaryIntroducerConstExpr("2026-01-03")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		fn := expr.GetF()
 		require.NotNil(t, fn)
 		require.Len(t, fn.Args, 3)
@@ -727,8 +689,7 @@ func TestDateFractionalStringLiteralBetweenUsesDatetimeDomain(t *testing.T) {
 		// so the two forms stay exact negations.
 		lower := makeBinaryIntroducerConstExpr("2026-01-01 12:00:00")
 		upper := makeBinaryIntroducerConstExpr("2026-01-03 00/00/00")
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{dateCol, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{dateCol, lower, upper})
 		lowerCmp, upperCmp := requireBetweenExpansion(t, expr)
 		requireDateStringDatetimeDomain(t, lowerCmp, 0)
 		requireTemporalCompareArgTypes(t, upperCmp, types.T_date, 0)
@@ -758,8 +719,7 @@ func TestScalarTimeShortStringComparisonKeepsStringSemantics(t *testing.T) {
 	timeLit := makePlan2TimeConstExprWithType(0)
 	stringLit := makePlan2StringConstExprWithType("05:00")
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{timeLit, stringLit})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "=", []*planpb.Expr{timeLit, stringLit})
 	requireTemporalCompareArgTypes(t, expr, types.T_varchar, 0)
 }
 
@@ -769,9 +729,7 @@ func TestScalarTimeShortStringComparisonKeepsStringSemantics(t *testing.T) {
 // not duplicate it.
 func bindVolatileDateExpr(t *testing.T) *planpb.Expr {
 	t.Helper()
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select cast(date_add(date '2026-01-01', interval nextval('date_string_between_seq') day) as date)")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select cast(date_add(date '2026-01-01', interval nextval('date_string_between_seq') day) as date)")
 	for _, node := range logicPlan.GetQuery().Nodes {
 		for _, expr := range node.ProjectList {
 			if expr.Typ.Id == int32(types.T_date) && containsVolatileFunction(expr) {
@@ -803,10 +761,8 @@ func requireSingleNegativeAuxID(t *testing.T, expr *planpb.Expr) int32 {
 // expansion runs, and both independent comparisons consume the same
 // memoized value (issue #31539 review).
 func TestDateStringVolatileBetweenExpandsWithSharedEvaluationMemo(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select cast(date_add(date '2026-01-01', interval nextval('date_string_between_seq') day) as date) "+
-			"between '2026-01-01 12:00:00' and date '2026-01-02'")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select cast(date_add(date '2026-01-01', interval nextval('date_string_between_seq') day) as date) "+
+		"between '2026-01-01 12:00:00' and date '2026-01-02'")
 
 	var rangeExpr *planpb.Expr
 	var visit func(*planpb.Expr)
@@ -845,8 +801,7 @@ func TestDateStringVolatileBetweenKeepsFusedRangeWithoutEvaluationMemo(t *testin
 	lower := makePlan2StringConstExprWithType("2026-01-01 12:00:00")
 	upper := makePlan2DateConstExprWithType(0)
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{left, lower, upper})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{left, lower, upper})
 	fn := expr.GetF()
 	require.NotNil(t, fn)
 	require.Equal(t, "between", fn.Func.GetObjName(),
@@ -863,8 +818,7 @@ func TestDateStringVolatileBetweenExpansionSharesMemoizedEvaluation(t *testing.T
 	lower := makePlan2StringConstExprWithType("2026-01-01 12:00:00")
 	upper := makePlan2DateConstExprWithType(0)
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{left, lower, upper})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{left, lower, upper})
 	lowerCmp, upperCmp := requireBetweenExpansion(t, expr)
 	require.Equal(t, int32(-7), requireSingleNegativeAuxID(t, lowerCmp.GetF().Args[0]))
 	require.Equal(t, int32(-7), requireSingleNegativeAuxID(t, upperCmp.GetF().Args[0]))
@@ -872,9 +826,7 @@ func TestDateStringVolatileBetweenExpansionSharesMemoizedEvaluation(t *testing.T
 
 func bindVolatileDatetimeExpr(t *testing.T) *planpb.Expr {
 	t.Helper()
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0))")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0))")
 	for _, node := range logicPlan.GetQuery().Nodes {
 		for _, expr := range node.ProjectList {
 			if expr.Typ.Id == int32(types.T_datetime) && containsVolatileFunction(expr) {
@@ -888,10 +840,8 @@ func bindVolatileDatetimeExpr(t *testing.T) *planpb.Expr {
 }
 
 func TestDatetimeStringVolatileBetweenExpandsWithSharedEvaluationMemo(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0)) "+
-			"between '2026-01-01 00:00:00.4' and 'not-a-date'")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0)) "+
+		"between '2026-01-01 00:00:00.4' and 'not-a-date'")
 
 	var rangeExpr *planpb.Expr
 	var visit func(*planpb.Expr)
@@ -928,8 +878,7 @@ func TestDatetimeStringVolatileBetweenMemoization(t *testing.T) {
 
 	t.Run("unmemoized keeps fused single evaluation", func(t *testing.T) {
 		left := bindVolatileDatetimeExpr(t)
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{left, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{left, lower, upper})
 		fn := expr.GetF()
 		require.NotNil(t, fn)
 		require.Equal(t, "between", fn.Func.GetObjName(),
@@ -939,8 +888,7 @@ func TestDatetimeStringVolatileBetweenMemoization(t *testing.T) {
 	t.Run("memoized expansion shares evaluation", func(t *testing.T) {
 		left := bindVolatileDatetimeExpr(t)
 		left.AuxId = -7
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "between", []*planpb.Expr{left, lower, upper})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{left, lower, upper})
 		lowerCmp, upperCmp := requireBetweenExpansion(t, expr)
 		require.Equal(t, int32(-7), requireSingleNegativeAuxID(t, lowerCmp.GetF().Args[0]))
 		require.Equal(t, int32(-7), requireSingleNegativeAuxID(t, upperCmp.GetF().Args[0]))
@@ -965,9 +913,7 @@ func TestDatetimeStringVolatileBetweenLateExpansionSharesEvaluationMemo(t *testi
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-				"select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0)) between "+tc.bounds)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, "select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0)) between "+tc.bounds)
 
 			var rangeExpr *planpb.Expr
 			var visit func(*planpb.Expr)

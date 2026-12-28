@@ -67,7 +67,7 @@ func findWindowSpecByName(query *planpb.Query, name string) *planpb.WindowSpec {
 }
 
 func TestBuildOrderedSetAggregates(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name      string
 		function  string
@@ -84,10 +84,8 @@ func TestBuildOrderedSetAggregates(t *testing.T) {
 		{name: "listagg null delimiter", function: NameGroupConcat, sql: "select listagg(a, NULL) within group (order by b desc) from select_test.bind_select", wantOrder: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 
 			fn := findAggregateByName(queryPlan.GetQuery(), tc.function)
 			require.NotNil(t, fn)
@@ -105,7 +103,7 @@ func TestBuildOrderedSetAggregates(t *testing.T) {
 }
 
 func TestBuildArrayAggCompatibility(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name       string
 		sql        string
@@ -116,11 +114,9 @@ func TestBuildArrayAggCompatibility(t *testing.T) {
 		{name: "window", sql: "select array_agg(a) over (partition by b order by a) from select_test.bind_select", wantWindow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 
 			var fn *planpb.Function
 			if tc.wantWindow {
@@ -134,7 +130,7 @@ func TestBuildArrayAggCompatibility(t *testing.T) {
 }
 
 func TestBuildApproxPercentileWithinGroupPreservesOrdinaryForm(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name          string
 		sql           string
@@ -156,11 +152,9 @@ func TestBuildApproxPercentileWithinGroupPreservesOrdinaryForm(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 			fn := findAggregateByName(queryPlan.GetQuery(), NameApproxPercentile)
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, 1)
@@ -173,7 +167,7 @@ func TestBuildApproxPercentileWithinGroupPreservesOrdinaryForm(t *testing.T) {
 }
 
 func TestBuildMedianWithinGroup(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, sql := range []string{
 		"select median() within group (order by a) from select_test.bind_select",
 		"select median() within group (order by a desc) from select_test.bind_select",
@@ -181,12 +175,10 @@ func TestBuildMedianWithinGroup(t *testing.T) {
 		"select median() within group (order by (select 1)) from select_test.bind_select",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			t.Cleanup(stmt.Free)
 
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 			fn := findAggregateByName(queryPlan.GetQuery(), "median")
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, 1)
@@ -199,17 +191,15 @@ func TestBuildPreparedMedianWithinGroup(t *testing.T) {
 		"select median() within group (order by cast(? as signed)) from select_test.bind_select", 1)
 	require.NoError(t, err)
 	t.Cleanup(stmt.Free)
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
 }
 
 func TestMedianWithinGroupDoesNotDuplicateScalarSubqueryPlan(t *testing.T) {
 	build := func(sql string) *planpb.Query {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
-		queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-		require.NoError(t, err)
+		queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 		return queryPlan.GetQuery()
 	}
 
@@ -226,7 +216,7 @@ func TestMedianWithinGroupDoesNotDuplicateScalarSubqueryPlan(t *testing.T) {
 }
 
 func TestBuildMedianWithinGroupRejectsInvalidShape(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name       string
 		sql        string
@@ -274,17 +264,15 @@ func TestBuildMedianWithinGroupRejectsInvalidShape(t *testing.T) {
 }
 
 func BenchmarkBuildMedianForms(b *testing.B) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "ordinary", sql: "select median(a) from select_test.bind_select"},
-		{name: "within_group", sql: "select median() within group (order by a) from select_test.bind_select"},
-		{name: "ordinary_scalar_subquery", sql: "select median((select 1)) from select_test.bind_select"},
-		{name: "within_group_scalar_subquery", sql: "select median() within group (order by (select 1)) from select_test.bind_select"},
+	for _, tc := range []namedSQL{
+		{"ordinary", "select median(a) from select_test.bind_select"},
+		{"within_group", "select median() within group (order by a) from select_test.bind_select"},
+		{"ordinary_scalar_subquery", "select median((select 1)) from select_test.bind_select"},
+		{"within_group_scalar_subquery",
+			"select median() within group (order by (select 1)) from select_test.bind_select"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(b))
+			ctx := newTestCompiler(b, true)
 			b.ReportAllocs()
 			for b.Loop() {
 				stmt, err := parsers.ParseOne(b.Context(), dialect.MYSQL, tc.sql, 1)
@@ -305,12 +293,12 @@ func TestBuildOrderedSetPercentileRejectsNonConstant(t *testing.T) {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select percentile_cont(b) within group (order by a) from select_test.bind_select", 1)
 	require.NoError(t, err)
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 	require.ErrorContains(t, err, "percentile argument of percentile_cont must be a non-null constant")
 }
 
 func TestBuildApproxPercentileWithinGroupRejectsInvalidShape(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -343,7 +331,7 @@ func TestBuildApproxPercentileWithinGroupRejectsInvalidShape(t *testing.T) {
 }
 
 func TestBuildOrderedSetPercentileRejectsInvalidWithinGroupShape(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -389,7 +377,7 @@ func TestBuildOrderedSetPercentileRejectsInvalidWithinGroupShape(t *testing.T) {
 }
 
 func TestBuildOrderedSetWindowFunctions(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name      string
 		function  string
@@ -432,11 +420,9 @@ func TestBuildOrderedSetWindowFunctions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			t.Cleanup(stmt.Free)
-			queryPlan, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, ctx, stmt)
 
 			fn := findWindowFunctionByName(queryPlan.GetQuery(), tc.function)
 			require.NotNil(t, fn)
@@ -448,7 +434,7 @@ func TestBuildOrderedSetWindowFunctions(t *testing.T) {
 }
 
 func TestBuildOrderedSetWindowRejectsInvalidShape(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -486,12 +472,10 @@ func TestBuildOrderedSetWindowRejectsInvalidShape(t *testing.T) {
 }
 
 func TestBuildPreparedOrderedSetWindow(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select percentile_disc(?) within group (order by a desc) over (partition by b) from select_test.bind_select", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select percentile_disc(?) within group (order by a desc) over (partition by b) from select_test.bind_select")
 	t.Cleanup(stmt.Free)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
+	queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
 	fn := findWindowFunctionByName(queryPlan.GetQuery(), NamePercentileDisc)
 	require.NotNil(t, fn)
@@ -501,14 +485,12 @@ func TestBuildPreparedOrderedSetWindow(t *testing.T) {
 }
 
 func TestPreparedOrderedSetWindowPlanRoundTrip(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select percentile_disc(?) within group (order by a desc) "+
-			"over (partition by b order by a rows between unbounded preceding and current row) "+
-			"from select_test.bind_select", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select percentile_disc(?) within group (order by a desc) "+
+		"over (partition by b order by a rows between unbounded preceding and current row) "+
+		"from select_test.bind_select")
 	t.Cleanup(stmt.Free)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
+	queryPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
 	original := queryPlan.GetQuery()
 	wire, err := original.Marshal()

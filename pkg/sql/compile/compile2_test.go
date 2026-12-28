@@ -511,7 +511,7 @@ func TestSelectMetaLockRequirementPlannerPaths(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := plan2.NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			ctx := optimizer.CurrentContext()
 			ctx.GetProcess().SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
 				return "BM25", nil

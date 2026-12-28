@@ -38,14 +38,11 @@ func TestIssue29133RenameAdmissionSerializesRoleRuleWrite(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		writerCN, err := c.GetCNService(0)
-		require.NoError(t, err)
-		ddlCN, err := c.GetCNService(1)
-		require.NoError(t, err)
+		writerCN := testutils.RequireCN(t, c, 0)
+		ddlCN := testutils.RequireCN(t, c, 1)
 
 		openDB := func(port int64) *sql.DB {
-			db, openErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-			require.NoError(t, openErr)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 			db.SetMaxOpenConns(4)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
@@ -65,9 +62,9 @@ func TestIssue29133RenameAdmissionSerializesRoleRuleWrite(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, writerDB, "drop role if exists `"+role+"`")
 			execSQLMaybe(t, cleanupCtx, writerDB, "drop database if exists `"+database+"`")
 		})
-		execSQLRequire(t, ctx, writerDB, "create role `"+role+"`")
-		execSQLRequire(t, ctx, writerDB, "create database `"+database+"`")
-		execSQLRequire(t, ctx, writerDB, "create table `"+database+"`.`t` (id int primary key)")
+		testutils.RequireExec(t, ctx, writerDB, "create role `"+role+"`")
+		testutils.RequireExec(t, ctx, writerDB, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, writerDB, "create table `"+database+"`.`t` (id int primary key)")
 
 		var roleID int64
 		require.NoError(t, writerDB.QueryRowContext(ctx,
@@ -320,7 +317,7 @@ func TestIssue29133RenameAdmissionSerializesRoleRuleWrite(t *testing.T) {
 				"select count(*) from mo_catalog.mo_role_rule where role_id = ? and rule_name = ?",
 				roleID, ruleName).Scan(&ruleCount))
 			require.Zero(t, ruleCount, "failed ADD RULE must not publish a stale rule")
-			execSQLRequire(t, ctx, writerDB, "create table `"+database+"`.`t` (id int primary key)")
+			testutils.RequireExec(t, ctx, writerDB, "create table `"+database+"`.`t` (id int primary key)")
 			require.NoError(t, writerDB.QueryRowContext(ctx,
 				"select count(*) from mo_catalog.mo_role_rule where role_id = ? and rule_name = ?",
 				roleID, ruleName).Scan(&ruleCount))
@@ -347,8 +344,7 @@ func TestIssue29133RenameAdmissionSerializesRoleRuleWrite(t *testing.T) {
 			})
 
 			staleDB := openDB(ddlCN.GetServiceConfig().CN.Frontend.Port)
-			staleConn, err := staleDB.Conn(ctx)
-			require.NoError(t, err)
+			staleConn := testutils.RequireConn(t, ctx, staleDB)
 			t.Cleanup(func() {
 				require.NoError(t, staleConn.Close())
 				require.NoError(t, staleDB.Close())

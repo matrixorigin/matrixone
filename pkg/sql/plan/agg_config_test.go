@@ -51,8 +51,7 @@ func percentileDirection(fn *planpb.Function) []byte {
 // findFunctionByName finds the aggregate or window function name in a plan.
 func findFunctionByName(t *testing.T, sql, name string) *planpb.Function {
 	t.Helper()
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-	require.NoError(t, err, sql)
+	logicPlan := mustPlanSQL(t, sql)
 	if fn := findAggregateByName(logicPlan.GetQuery(), name); fn != nil {
 		return fn
 	}
@@ -147,15 +146,13 @@ func TestSplitAggregateConfigKeysOnID(t *testing.T) {
 	value := makePlan2Int64ConstExprWithType(1)
 	fraction := makePlan2Float64ConstExprWithType(0.5)
 
-	sum, err := BindFuncExprImplByPlanExpr(ctx, "sum", []*planpb.Expr{value})
-	require.NoError(t, err)
+	sum := mustBindFunction(t, ctx, "sum", []*planpb.Expr{value})
 	sum.GetF().Func.ObjName = NameApproxPercentile
 	require.NoError(t, SplitAggregateConfig(ctx, sum.GetF()))
 	require.Nil(t, sum.GetF().AggConfig)
 	require.Len(t, sum.GetF().Args, 1)
 
-	approx, err := BindFuncExprImplByPlanExpr(ctx, NameApproxPercentile, []*planpb.Expr{value, fraction})
-	require.NoError(t, err)
+	approx := mustBindFunction(t, ctx, NameApproxPercentile, []*planpb.Expr{value, fraction})
 	approx.GetF().Func.ObjName = "sum"
 	require.NoError(t, SplitAggregateConfig(ctx, approx.GetF()))
 	require.Len(t, approx.GetF().Args, 1)
@@ -228,10 +225,8 @@ func TestDataArgumentsRebindToTheSameOverload(t *testing.T) {
 			full := AggregateCallArgs(fn)
 			require.Greater(t, len(full), len(fn.Args))
 
-			byFull, err := BindFuncExprImplByPlanExpr(ctx, fn.Func.ObjName, DeepCopyExprList(full))
-			require.NoError(t, err)
-			byData, err := BindFuncExprImplByPlanExpr(ctx, fn.Func.ObjName, DeepCopyExprList(fn.Args))
-			require.NoError(t, err)
+			byFull := mustBindFunction(t, ctx, fn.Func.ObjName, DeepCopyExprList(full))
+			byData := mustBindFunction(t, ctx, fn.Func.ObjName, DeepCopyExprList(fn.Args))
 			require.Equal(t, byFull.GetF().Func.Obj, byData.GetF().Func.Obj)
 			require.Equal(t, fn.Func.Obj, byData.GetF().Func.Obj)
 			require.Equal(t, byFull.Typ.Id, byData.Typ.Id)

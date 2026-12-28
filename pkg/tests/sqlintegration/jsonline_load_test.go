@@ -31,25 +31,22 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestLoadPreparedJSONLineAfterFileShrinks(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists jsonline_prepared_load")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx := t.Context()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		checkRows := func(table string, wantCount, wantSum int) {
 			t.Helper()
@@ -142,14 +139,11 @@ func TestLoadPreparedJSONLineAfterFileShrinks(t *testing.T) {
 
 func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists jsonline_parallel_load")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(t.Context())
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, t.Context(), db)
 		defer conn.Close()
 		exec := func(t *testing.T, query string) {
 			t.Helper()
@@ -285,8 +279,7 @@ func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 				defer cancel()
-				_, err := conn.ExecContext(ctx, load)
-				require.NoError(t, err, load)
+				testutils.RequireExec(t, ctx, conn, load)
 				checkRows(t, tc.table, want)
 
 				observed.Lock()
@@ -392,10 +385,8 @@ func checkJSONLineConvertWork(t *testing.T, wantRows []int, events []moruntime.L
 func testJSONLineLoadRollback(t *testing.T, conn *sql.Conn, testingContext *moruntime.TestingContext) {
 	t.Helper()
 	ctx := t.Context()
-	_, err := conn.ExecContext(ctx, "set sql_mode='STRICT_TRANS_TABLES'")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, "set max_dop=2")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "set sql_mode='STRICT_TRANS_TABLES'")
+	testutils.RequireExec(t, ctx, conn, "set max_dop=2")
 	for _, tc := range []struct {
 		name, tail string
 		success    bool
@@ -422,13 +413,11 @@ func testJSONLineLoadRollback(t *testing.T, conn *sql.Conn, testingContext *moru
 			defer testingContext.SetLoadDataTestConfig(previous)
 			var serial *mysql.MySQLError
 			for _, parallel := range []bool{false, true} {
-				_, err := conn.ExecContext(ctx, "truncate table narrow")
-				require.NoError(t, err)
-				_, err = conn.ExecContext(ctx, "insert into narrow values(-1)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "truncate table narrow")
+				testutils.RequireExec(t, ctx, conn, "insert into narrow values(-1)")
 				load := fmt.Sprintf("load data infile {'filepath'='%s','format'='jsonline','jsondata'='object'} into table narrow parallel '%t'",
 					strings.ReplaceAll(path, "'", "''"), parallel)
-				_, err = conn.ExecContext(ctx, load)
+				_, err := conn.ExecContext(ctx, load)
 				if tc.success {
 					require.NoError(t, err)
 				} else {

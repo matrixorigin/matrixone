@@ -491,7 +491,7 @@ var supportedOperators = []FuncNew{
 			{
 				// Appended identity keeps older executors from interpreting mixed vectors.
 				overloadId: 1,
-				retType:    func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
+				retType:    returnsBool,
 				eval:       equalFn,
 			},
 		},
@@ -514,7 +514,7 @@ var supportedOperators = []FuncNew{
 			{
 				// Appended identity keeps older executors from interpreting mixed vectors.
 				overloadId: 1,
-				retType:    func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
+				retType:    returnsBool,
 				eval:       nullSafeEqualFn,
 			},
 		},
@@ -557,7 +557,7 @@ var supportedOperators = []FuncNew{
 			{
 				// Appended identity keeps older executors from interpreting mixed vectors.
 				overloadId: 1,
-				retType:    func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
+				retType:    returnsBool,
 				eval:       greatThanFn,
 			},
 		},
@@ -600,7 +600,7 @@ var supportedOperators = []FuncNew{
 			{
 				// Appended identity keeps older executors from interpreting mixed vectors.
 				overloadId: 1,
-				retType:    func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
+				retType:    returnsBool,
 				eval:       greatEqualFn,
 			},
 		},
@@ -643,7 +643,7 @@ var supportedOperators = []FuncNew{
 			{
 				// Appended identity keeps older executors from interpreting mixed vectors.
 				overloadId: 1,
-				retType:    func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
+				retType:    returnsBool,
 				eval:       lessThanFn,
 			},
 		},
@@ -686,7 +686,7 @@ var supportedOperators = []FuncNew{
 			{
 				// Appended identity keeps older executors from interpreting mixed vectors.
 				overloadId: 1,
-				retType:    func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
+				retType:    returnsBool,
 				eval:       lessEqualFn,
 			},
 		},
@@ -786,7 +786,7 @@ var supportedOperators = []FuncNew{
 			{
 				// Appended identity keeps older executors from interpreting mixed vectors.
 				overloadId: 1,
-				retType:    func(parameters []types.Type) types.Type { return types.T_bool.ToType() },
+				retType:    returnsBool,
 				eval:       notEqualFn,
 			},
 		},
@@ -2790,33 +2790,12 @@ var supportedOperators = []FuncNew{
 
 		Overloads: []overload{
 			scalarOverload(0, []types.T{types.T_int64, types.T_int64}, returnsUint64, operatorOpBitAndInt64Fn),
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_binary, types.T_binary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitAndStrFn,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_varbinary, types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitAndStrFn,
-			},
+			scalarOverload(1, []types.T{types.T_binary, types.T_binary}, bitwiseBinaryReturnType, operatorOpBitAndStrFn),
+			scalarOverload(2, []types.T{types.T_varbinary, types.T_varbinary}, bitwiseBinaryReturnType, operatorOpBitAndStrFn),
 			scalarOverload(3, []types.T{types.T_uint64, types.T_uint64}, returnsUint64, operatorOpBitAndUint64Fn),
 			scalarOverload(4, []types.T{types.T_uint64, types.T_int64}, returnsUint64, operatorOpBitAndUint64Int64Fn),
 			scalarOverload(5, []types.T{types.T_int64, types.T_uint64}, returnsUint64, operatorOpBitAndInt64Uint64Fn),
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_blob, types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitAndStrFn,
-			},
+			scalarOverload(6, []types.T{types.T_blob, types.T_blob}, bitwiseBinaryReturnType, operatorOpBitAndStrFn),
 		},
 	},
 
@@ -2830,33 +2809,12 @@ var supportedOperators = []FuncNew{
 
 		Overloads: []overload{
 			scalarOverload(0, []types.T{types.T_int64, types.T_int64}, returnsUint64, operatorOpBitOrInt64Fn),
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_binary, types.T_binary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitOrStrFn,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_varbinary, types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitOrStrFn,
-			},
+			scalarOverload(1, []types.T{types.T_binary, types.T_binary}, bitwiseBinaryReturnType, operatorOpBitOrStrFn),
+			scalarOverload(2, []types.T{types.T_varbinary, types.T_varbinary}, bitwiseBinaryReturnType, operatorOpBitOrStrFn),
 			scalarOverload(3, []types.T{types.T_uint64, types.T_uint64}, returnsUint64, operatorOpBitOrUint64Fn),
 			scalarOverload(4, []types.T{types.T_uint64, types.T_int64}, returnsUint64, operatorOpBitOrUint64Int64Fn),
 			scalarOverload(5, []types.T{types.T_int64, types.T_uint64}, returnsUint64, operatorOpBitOrInt64Uint64Fn),
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_blob, types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitOrStrFn,
-			},
+			scalarOverload(6, []types.T{types.T_blob, types.T_blob}, bitwiseBinaryReturnType, operatorOpBitOrStrFn),
 		},
 	},
 
@@ -2870,33 +2828,12 @@ var supportedOperators = []FuncNew{
 
 		Overloads: []overload{
 			scalarOverload(0, []types.T{types.T_int64, types.T_int64}, returnsUint64, operatorOpBitXorInt64Fn),
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_binary, types.T_binary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitXorStrFn,
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_varbinary, types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitXorStrFn,
-			},
+			scalarOverload(1, []types.T{types.T_binary, types.T_binary}, bitwiseBinaryReturnType, operatorOpBitXorStrFn),
+			scalarOverload(2, []types.T{types.T_varbinary, types.T_varbinary}, bitwiseBinaryReturnType, operatorOpBitXorStrFn),
 			scalarOverload(3, []types.T{types.T_uint64, types.T_uint64}, returnsUint64, operatorOpBitXorUint64Fn),
 			scalarOverload(4, []types.T{types.T_uint64, types.T_int64}, returnsUint64, operatorOpBitXorUint64Int64Fn),
 			scalarOverload(5, []types.T{types.T_int64, types.T_uint64}, returnsUint64, operatorOpBitXorInt64Uint64Fn),
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_blob, types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryReturnType(parameters)
-				},
-				eval: operatorOpBitXorStrFn,
-			},
+			scalarOverload(6, []types.T{types.T_blob, types.T_blob}, bitwiseBinaryReturnType, operatorOpBitXorStrFn),
 		},
 	},
 

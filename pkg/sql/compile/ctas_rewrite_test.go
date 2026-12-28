@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
@@ -92,7 +93,7 @@ func TestCTASPopulateCarriesEffectiveRewriteOption(t *testing.T) {
 		tree.WithSingleQuoteString(),
 	), "__mo_query")
 
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.Ctx = ctx
 	c := NewCompile("test", "dst_db", outerSQL, "", "", nil, proc, createTable, false, nil, time.Now())
 	defer c.Release()

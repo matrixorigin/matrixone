@@ -103,7 +103,7 @@ func TestRemoveImpliedSemiJoin(t *testing.T) {
 }
 
 func TestImpliedSemiJoinPlanRewrite(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		with multi_part_suppliers as (
 			select l1.l_suppkey
 			from lineitem l1, lineitem l2
@@ -120,12 +120,11 @@ func TestImpliedSemiJoinPlanRewrite(t *testing.T) {
 			from partsupp ps, multi_part_suppliers m
 			where ps.ps_suppkey = m.l_suppkey
 		)`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.Equal(t, 2, countReachableTableScans(query, "lineitem"))
 	require.Equal(t, 1, countReachableSemiJoins(query))
 
-	control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	control := mustPlanSQL(t, `
 		with multi_part_suppliers as (
 			select l1.l_suppkey
 			from lineitem l1, lineitem l2
@@ -140,7 +139,6 @@ func TestImpliedSemiJoinPlanRewrite(t *testing.T) {
 		and s.s_suppkey in (
 			select ps.ps_suppkey from partsupp ps
 		)`)
-	require.NoError(t, err)
 	require.Equal(t, 2, countReachableSemiJoins(control.GetQuery()))
 }
 
@@ -284,11 +282,10 @@ func semiContainmentTestComparison(
 	leftTag, leftPos, rightTag, rightPos int32,
 ) *planpb.Expr {
 	t.Helper()
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{
+	expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{
 		semiContainmentTestColumn(leftTag, leftPos),
 		semiContainmentTestColumn(rightTag, rightPos),
 	})
-	require.NoError(t, err)
 	return expr
 }
 

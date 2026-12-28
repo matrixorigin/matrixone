@@ -20,9 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -51,11 +48,7 @@ func requireTrimOverload(t *testing.T, want int32, expr *planpb.Expr) {
 
 func buildTrimPlan(t *testing.T, compiler CompilerContext, sql string) *planpb.Plan {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), compiler, sql)
 	return built
 }
 
@@ -77,8 +70,7 @@ func evalTrimCall(t *testing.T, compiler *MockCompilerContext, expr *planpb.Expr
 	defer input.Clean(proc.Mp())
 	require.NoError(t, vector.AppendBytes(input.Vecs[0], []byte(value), false, proc.Mp()))
 	input.SetRowCount(1)
-	exec, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	exec := mustNewExecutor(t, proc, expr)
 	defer exec.Free()
 	result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -91,7 +83,7 @@ func evalTrimCall(t *testing.T, compiler *MockCompilerContext, expr *planpb.Expr
 func TestStoredTrimKeepsCatalogBinding(t *testing.T) {
 	for _, columnType := range []string{"varchar(20)", "char(20)", "text", "varbinary(20)"} {
 		t.Run(columnType, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 			def := buildTableDumpLabelEraTableDef(t, compiler, `create table t(
 				v `+columnType+`,
@@ -101,8 +93,7 @@ func TestStoredTrimKeepsCatalogBinding(t *testing.T) {
 			requireTrimOverload(t, 0, generated)
 			require.Len(t, def.Checks, 1)
 			requireTrimOverload(t, 0, def.Checks[0].Check)
-			_, err := AnalyzeTableDumpBindings(compiler, def, def)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, def, def)
 
 			compiler.tables["t"] = def
 			compiler.objects["t"] = &ObjectRef{SchemaName: "tpch", ObjName: "t"}
@@ -117,7 +108,7 @@ func TestStoredTrimKeepsCatalogBinding(t *testing.T) {
 }
 
 func TestResolvingTrimAgainKeepsOverload(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler,
 		"create table t(v varchar(20), g varchar(20) generated always as (trim(both '202' from v)) stored)")
@@ -145,7 +136,7 @@ func TestResolvingTrimAgainKeepsOverload(t *testing.T) {
 // ALTER TABLE ... CONVERT resolves a stored call again when the character set
 // of its column changes, without binding the SQL text of the expression.
 func TestCharsetConversionKeepsStoredTrim(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler, `create table t(
 		v varchar(20),

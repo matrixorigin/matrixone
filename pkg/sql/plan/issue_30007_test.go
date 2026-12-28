@@ -22,7 +22,7 @@ import (
 )
 
 func TestUnionAllFilteredConstantBranchKeepsRightColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, test := range []struct {
 		name       string
 		sql        string
@@ -37,8 +37,7 @@ func TestUnionAllFilteredConstantBranchKeepsRightColumn(t *testing.T) {
 		{name: "null", sql: "SELECT v FROM (SELECT 1 AS k, 10 AS v UNION ALL SELECT 2, NULL) u WHERE k > 0", wantNull: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, test.sql)
 
 			nodes := logicPlan.GetQuery().Nodes
 			for _, node := range nodes {

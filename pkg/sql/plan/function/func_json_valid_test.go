@@ -85,6 +85,12 @@ func TestJsonLength(t *testing.T) {
 		checkFunction(t, proc, JsonLength, tc.expect, tc.inputs...)
 	})
 
+	// The SQL evaluator validates a non-NULL document before reading the path.
+	checkNamedFunction(t, proc, JsonLength, "invalid document with a NULL path",
+		wantFunctionError(types.T_int64.ToType()),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"{"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+	)
 }
 
 func TestJsonKeys(t *testing.T) {
@@ -697,8 +703,7 @@ func TestJsonSchemaMixedOverloads(t *testing.T) {
 			{types.T_varchar.ToType(), types.T_json.ToType()},
 			{types.T_json.ToType(), types.T_varchar.ToType()},
 		} {
-			res, err := GetFunctionByName(ctx, fn, args)
-			require.NoError(t, err)
+			res := mustResolveFunction(t, ctx, fn, args)
 			_, shouldCast := res.ShouldDoImplicitTypeCast()
 			require.False(t, shouldCast)
 		}
@@ -752,8 +757,7 @@ func TestJsonSchemaValidationReportReturnTypeAndContract(t *testing.T) {
 		{types.T_varchar.ToType(), types.T_json.ToType()},
 		{types.T_json.ToType(), types.T_varchar.ToType()},
 	} {
-		res, err := GetFunctionByName(ctx, "json_schema_validation_report", args)
-		require.NoError(t, err)
+		res := mustResolveFunction(t, ctx, "json_schema_validation_report", args)
 		require.Equal(t, types.T_json, res.GetReturnType().Oid)
 	}
 
@@ -779,8 +783,7 @@ func TestJsonKeysReturnType(t *testing.T) {
 		{types.T_json.ToType(), types.T_varchar.ToType()},
 		{types.T_varchar.ToType(), types.T_varchar.ToType()},
 	} {
-		res, err := GetFunctionByName(ctx, "json_keys", args)
-		require.NoError(t, err)
+		res := mustResolveFunction(t, ctx, "json_keys", args)
 		require.Equal(t, types.T_json, res.GetReturnType().Oid)
 	}
 }
@@ -1687,11 +1690,9 @@ func TestJsonConstructorTypeChecking(t *testing.T) {
 	_, err = GetFunctionByName(ctx, "json_object", []types.Type{types.T_varchar.ToType(), types.T_datalink.ToType()})
 	require.Error(t, err)
 
-	_, err = GetFunctionByName(ctx, "json_array", []types.Type{types.T_timestamp.ToType()})
-	require.NoError(t, err)
+	mustResolveFunction(t, ctx, "json_array", []types.Type{types.T_timestamp.ToType()})
 
-	_, err = GetFunctionByName(ctx, "json_object", []types.Type{types.T_varchar.ToType(), types.T_timestamp.ToType()})
-	require.NoError(t, err)
+	mustResolveFunction(t, ctx, "json_object", []types.Type{types.T_varchar.ToType(), types.T_timestamp.ToType()})
 }
 
 func TestJsonConstructorsTimestampUseSessionTimeZone(t *testing.T) {
@@ -2560,17 +2561,15 @@ func TestJsonRemoveCheckFn(t *testing.T) {
 	})
 	require.Error(t, err)
 
-	_, err = GetFunctionByName(ctx, "json_remove", []types.Type{
+	mustResolveFunction(t, ctx, "json_remove", []types.Type{
 		types.T_any.ToType(),
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 
-	_, err = GetFunctionByName(ctx, "json_remove", []types.Type{
+	mustResolveFunction(t, ctx, "json_remove", []types.Type{
 		types.T_varchar.ToType(),
 		types.T_any.ToType(),
 	})
-	require.NoError(t, err)
 }
 
 func TestJsonMergeCheckFn(t *testing.T) {
@@ -2591,23 +2590,20 @@ func TestJsonMergeCheckFn(t *testing.T) {
 		})
 		require.Error(t, err, fn)
 
-		_, err = GetFunctionByName(ctx, fn, []types.Type{
+		mustResolveFunction(t, ctx, fn, []types.Type{
 			types.T_any.ToType(),
 			types.T_varchar.ToType(),
 		})
-		require.NoError(t, err, fn)
 	}
 
-	alias, err := GetFunctionByName(ctx, "json_merge", []types.Type{
+	alias := mustResolveFunction(t, ctx, "json_merge", []types.Type{
 		types.T_json.ToType(),
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
-	preserve, err := GetFunctionByName(ctx, "json_merge_preserve", []types.Type{
+	preserve := mustResolveFunction(t, ctx, "json_merge_preserve", []types.Type{
 		types.T_json.ToType(),
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 	require.Equal(t, preserve.GetEncodedOverloadID(), alias.GetEncodedOverloadID())
 }
 
@@ -2849,12 +2845,11 @@ func TestJsonArrayAppendCheckFn(t *testing.T) {
 	require.Equal(t, int32(JSON_ARRAY_APPEND), resolved.fid)
 	require.Equal(t, types.T_json, resolved.retType.Oid)
 
-	_, err = GetFunctionByName(ctx, "json_array_append", []types.Type{
+	mustResolveFunction(t, ctx, "json_array_append", []types.Type{
 		types.T_varchar.ToType(),
 		types.T_varchar.ToType(),
 		types.T_any.ToType(),
 	})
-	require.NoError(t, err)
 
 	_, err = GetFunctionByName(ctx, "json_array_append", []types.Type{
 		types.T_json.ToType(),
@@ -3108,12 +3103,11 @@ func TestJsonContainsCheckFn(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = GetFunctionByName(ctx, "json_contains", []types.Type{
+	mustResolveFunction(t, ctx, "json_contains", []types.Type{
 		types.T_varchar.ToType(),
 		types.T_varchar.ToType(),
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 
 	_, err = GetFunctionByName(ctx, "json_contains", []types.Type{
 		types.T_json.ToType(),
@@ -3138,13 +3132,12 @@ func TestJsonContainsPathCheckFn(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = GetFunctionByName(ctx, "json_contains_path", []types.Type{
+	mustResolveFunction(t, ctx, "json_contains_path", []types.Type{
 		types.T_varchar.ToType(),
 		types.T_varchar.ToType(),
 		types.T_varchar.ToType(),
 		types.T_varchar.ToType(),
 	})
-	require.NoError(t, err)
 
 	_, err = GetFunctionByName(ctx, "json_contains_path", []types.Type{
 		types.T_json.ToType(),

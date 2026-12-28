@@ -59,8 +59,7 @@ func TestGraphTableViewRecordsGraphAndBaseTables(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sql := "create view v as " + tc.query
 			root := &rootSQLCompilerContext{MockCompilerContext: compiler, rootSQL: sql}
-			p, err := BuildPlan(root, parseGraphStatement(t, compiler, sql), false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, root, parseGraphStatement(t, compiler, sql))
 			var data ViewData
 			require.NoError(t, json.Unmarshal([]byte(p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &data))
 			got := make([]relation, 0, len(data.Dependencies))

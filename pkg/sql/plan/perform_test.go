@@ -25,28 +25,23 @@ import (
 )
 
 func TestBuildPerformUsesSelectPlan(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "perform select 1", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "perform select 1")
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 	require.Equal(t, planpb.Query_SELECT, queryPlan.GetQuery().GetStmtType())
 }
 
 func TestBuildPerformRejectsSelectIntoOutfile(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{name: "outer select", sql: "perform select 1 into outfile 'result.csv'"},
-		{name: "left union branch", sql: "perform (select 1 into outfile 'result.csv') union select 2"},
-		{name: "right union branch", sql: "perform select 1 union (select 2 into outfile 'result.csv')"},
+	tests := []namedSQL{
+		{"outer select", "perform select 1 into outfile 'result.csv'"},
+		{"left union branch", "perform (select 1 into outfile 'result.csv') union select 2"},
+		{"right union branch", "perform select 1 union (select 2 into outfile 'result.csv')"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(context.Background(), test.sql, 1)
 			require.NoError(t, err)
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 			require.EqualError(t, err, "not supported: PERFORM SELECT INTO OUTFILE")
 		})
 	}

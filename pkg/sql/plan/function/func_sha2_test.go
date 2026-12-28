@@ -59,11 +59,10 @@ func TestSHA2PreservesWideStringInputs(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "sha2", []types.Type{
+			resolved := mustResolveFunction(t, context.Background(), "sha2", []types.Type{
 				test.inputType,
 				types.T_int64.ToType(),
 			})
-			require.NoError(t, err)
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, shouldCast)
 			require.Empty(t, targets)
@@ -78,11 +77,10 @@ func TestSHA2PreservesWideStringInputs(t *testing.T) {
 }
 
 func TestSHA2StillFormatsScalarInput(t *testing.T) {
-	resolved, err := GetFunctionByName(context.Background(), "sha2", []types.Type{
+	resolved := mustResolveFunction(t, context.Background(), "sha2", []types.Type{
 		types.T_int64.ToType(),
 		types.T_int64.ToType(),
 	})
-	require.NoError(t, err)
 	targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 	require.True(t, shouldCast)
 	require.Len(t, targets, 2)
@@ -92,11 +90,10 @@ func TestSHA2StillFormatsScalarInput(t *testing.T) {
 }
 
 func TestSHA2BindsUnknownHashLengthToIntegerOverload(t *testing.T) {
-	resolved, err := GetFunctionByName(context.Background(), "sha2", []types.Type{
+	resolved := mustResolveFunction(t, context.Background(), "sha2", []types.Type{
 		types.T_varchar.ToType(),
 		types.T_any.ToType(),
 	})
-	require.NoError(t, err)
 	_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 	require.Equal(t, int32(0), overload)
 	targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
@@ -116,11 +113,10 @@ func TestSHA2PreservesEveryMySQLStringDomain(t *testing.T) {
 		types.T_text,
 	} {
 		t.Run(oid.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "sha2", []types.Type{
+			resolved := mustResolveFunction(t, context.Background(), "sha2", []types.Type{
 				oid.ToType(),
 				types.T_int64.ToType(),
 			})
-			require.NoError(t, err)
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, shouldCast)
 			require.Empty(t, targets)
@@ -151,11 +147,10 @@ func TestSHA2StringLengthUsesMySQLIntegerConversion(t *testing.T) {
 
 func TestSHA2StringLengthPreservesBinaryOperands(t *testing.T) {
 	binaryType := types.NewWithCharset(types.T_varbinary, 32, 0, types.CharsetBinary)
-	resolved, err := GetFunctionByName(context.Background(), "sha2", []types.Type{
+	resolved := mustResolveFunction(t, context.Background(), "sha2", []types.Type{
 		binaryType,
 		binaryType,
 	})
-	require.NoError(t, err)
 	targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 	require.True(t, shouldCast)
 	require.Equal(t, types.T_int64, targets[1].Oid)
@@ -183,11 +178,10 @@ func TestSHA2StringLengthAcceptsEveryMySQLStringDomain(t *testing.T) {
 	} {
 		t.Run(oid.String(), func(t *testing.T) {
 			lengthType := oid.ToType()
-			resolved, err := GetFunctionByName(context.Background(), "sha2", []types.Type{
+			resolved := mustResolveFunction(t, context.Background(), "sha2", []types.Type{
 				types.T_varchar.ToType(),
 				lengthType,
 			})
-			require.NoError(t, err)
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, types.T_int64, targets[1].Oid)

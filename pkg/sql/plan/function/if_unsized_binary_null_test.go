@@ -112,8 +112,7 @@ func TestIfBinaryUntypedNullKeepsExplicitWidth(t *testing.T) {
 			{"native legacy", nativeCtx},
 		} {
 			t.Run(tc.name+"/"+ladder.name, func(t *testing.T) {
-				res, err := GetFunctionByName(ladder.ctx, "if", tc.args)
-				require.NoError(t, err)
+				res := mustResolveFunction(t, ladder.ctx, "if", tc.args)
 				targets, needCast := res.ShouldDoImplicitTypeCast()
 				require.True(t, needCast)
 				require.Len(t, targets, 3)
@@ -133,9 +132,8 @@ func TestIfTwoUnsizedBinaryValueBranchesUnchanged(t *testing.T) {
 	condition := types.T_bool.ToType()
 	branchA := types.New(types.T_binary, -1, -1)
 	branchB := types.New(types.T_binary, -1, -1)
-	res, err := GetFunctionByName(context.Background(), "if",
+	res := mustResolveFunction(t, context.Background(), "if",
 		[]types.Type{condition, branchA, branchB})
-	require.NoError(t, err)
 	targets, needCast := res.ShouldDoImplicitTypeCast()
 	require.True(t, needCast)
 	require.Len(t, targets, 3)

@@ -80,7 +80,7 @@ func TestTableDumpPersistedDecimalBindings(t *testing.T) {
 					var source pb.TableDef
 					require.NoError(t, source.Unmarshal(wire))
 					before := proto.Clone(&source)
-					compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+					compiler := newTestCompiler(t, false)
 					_, err := AnalyzeTableDumpBindings(compiler, &source, &source)
 					require.NoError(t, err, "DUMP must verify the original historical tree")
 					target := DeepCopyTableDef(&source, true)
@@ -115,7 +115,7 @@ func TestTableDumpPersistedDecimalBindings(t *testing.T) {
 }
 
 func TestTableDumpDecimalPrecisionWitnessExcludesIntegerDefaults(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	def := tableDumpDDLCreate(t, compiler, "create table integer_default(a bigint default 7)")
 	require.False(t, tableDumpHasLegacyDecimalPrecision(def.Cols[0].Default.Expr))
 	// A single literal visits the current and existing temporal-nullability

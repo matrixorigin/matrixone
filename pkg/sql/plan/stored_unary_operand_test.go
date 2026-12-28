@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -42,7 +40,7 @@ func unarySignOperands(t *testing.T, expr *planpb.Expr) []types.T {
 // their SQL text binds to the same tree again. So they keep the 8-bit operand
 // that catalogs already contain, while a query reads the whole value.
 func TestStoredUnarySignKeepsCatalogBinding(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler, `create table t(
 		e enum('a','b'), x text, b varbinary(20),
@@ -62,17 +60,14 @@ func TestStoredUnarySignKeepsCatalogBinding(t *testing.T) {
 	require.Contains(t, stored, "check "+types.T_uint8.String())
 	require.Len(t, stored, 4)
 
-	_, err := AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 }
 
 func TestPartitionUnarySignKeepsCatalogBinding(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `create table t(e enum('a','b'))
-		partition by list (-e) (partition p0 values in (-1), partition p1 values in (-2))`, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), `create table t(e enum('a','b'))
+		partition by list (-e) (partition p0 values in (-1), partition p1 values in (-2))`)
 	defer stmt.Free()
-	built, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	partition := built.GetDdl().GetCreateTable().GetTableDef().GetPartition()
 	require.Len(t, partition.GetPartitionDefs(), 2)
 	for _, def := range partition.GetPartitionDefs() {

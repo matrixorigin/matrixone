@@ -25,7 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,13 +34,11 @@ func TestDecimalRevenuePrecisionRetainsIntegerDomain(t *testing.T) {
 	decimalType := types.New(types.T_decimal64, 15, 2)
 	literal := makePlan2Int64ConstExprWithType(1)
 	before := proto.Clone(literal)
-	discount, err := BindFuncExprImplByPlanExpr(ctx, "-", []*planpb.Expr{literal, decimalArithmeticTestColumn(decimalType, 0)})
-	require.NoError(t, err)
+	discount := mustBindFunction(t, ctx, "-", []*planpb.Expr{literal, decimalArithmeticTestColumn(decimalType, 0)})
 	require.Equal(t, int32(types.T_decimal128), discount.Typ.Id)
 	require.Equal(t, int32(22), discount.Typ.Width)
 	require.True(t, proto.Equal(before, literal), "lookup refinement mutated a shared literal")
-	revenue, err := BindFuncExprImplByPlanExpr(ctx, "*", []*planpb.Expr{decimalArithmeticTestColumn(decimalType, 1), discount})
-	require.NoError(t, err)
+	revenue := mustBindFunction(t, ctx, "*", []*planpb.Expr{decimalArithmeticTestColumn(decimalType, 1), discount})
 	require.Equal(t, int32(types.T_decimal128), revenue.Typ.Id)
 	require.Equal(t, int32(37), revenue.Typ.Width)
 	require.Equal(t, int32(4), revenue.Typ.Scale)
@@ -55,8 +53,7 @@ func TestCTASDecimalArithmeticPublishesDerivedPrecision(t *testing.T) {
 		{"direct product", "l_extendedprice * l_discount", 30, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "create table derived_precision as select "+tc.expr+" as amount from lineitem")
-			require.NoError(t, err)
+			built := mustBuildAndCopy(t, newTestOptimizer(t), "create table derived_precision as select "+tc.expr+" as amount from lineitem")
 			col := built.GetDdl().GetCreateTable().GetTableDef().Cols[0]
 			require.Equal(t, int32(types.T_decimal128), col.Typ.Id)
 			require.Equal(t, tc.width, col.Typ.Width)
@@ -71,12 +68,11 @@ func TestDecimalPrecisionRetainsFullIntegerValues(t *testing.T) {
 		{"unsigned bigint", "select cast(18446744073709551615 as unsigned) * cast('1.00' as decimal(15,2))", "18446744073709551615.00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			built, err := runOneExprStmt(NewMockOptimizer(false, proc), t, tc.sql)
+			proc := testutil.NewPlanProcess(t)
+			built, err := runOneExprStmt(NewMockOptimizer(proc), t, tc.sql)
 			require.NoError(t, err)
 			expr := built.GetQuery().Nodes[1].ProjectList[0]
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -97,9 +93,7 @@ func TestCTASDecimalAggregatePrecisionUsesColumnDomains(t *testing.T) {
 		{"average", "avg", types.T_decimal128, 34, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"create table derived_aggregate as select "+tc.aggregate+"(l_extendedprice * l_discount) as amount from lineitem")
-			require.NoError(t, err)
+			built := mustBuildAndCopy(t, newTestOptimizer(t), "create table derived_aggregate as select "+tc.aggregate+"(l_extendedprice * l_discount) as amount from lineitem")
 			col := built.GetDdl().GetCreateTable().GetTableDef().Cols[0]
 			require.Equal(t, int32(tc.id), col.Typ.Id)
 			require.Equal(t, tc.width, col.Typ.Width)
@@ -125,9 +119,7 @@ func TestPreparedDecimalArithmeticRetainsDeclaredRuntimeDomains(t *testing.T) {
 				"abs(cast(n_nationkey as decimal(15,2)) " + op + " ?)",
 			} {
 				t.Run(tc.name+expression, func(t *testing.T) {
-					prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-						"prepare arithmetic_domain from 'select "+expression+" as amount from nation'")
-					require.NoError(t, err)
+					prepared := mustPlanSQL(t, "prepare arithmetic_domain from 'select "+expression+" as amount from nation'")
 					cached := prepared.GetDcl().GetPrepare().Plan
 					before := proto.Clone(cached)
 					for _, value := range tc.values {
@@ -154,10 +146,9 @@ func TestPreparedDecimalArithmeticRecursiveRebindRetainsDomain(t *testing.T) {
 	for _, op := range []string{"+", "-", "*"} {
 		t.Run(op, func(t *testing.T) {
 			marker := &Expr{Typ: makePlan2Type(&runtime), Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-			source, err := BindFuncExprImplByPlanExpr(ctx, op, []*Expr{
+			source := mustBindFunction(t, ctx, op, []*Expr{
 				decimalArithmeticTestColumn(types.New(types.T_decimal64, 15, 2), 0), marker,
 			})
-			require.NoError(t, err)
 			before := proto.Clone(source)
 			value, err := preparedRuntimeParamExpr(ctx, "1.25", false, runtime)
 			require.NoError(t, err)
@@ -173,14 +164,12 @@ func TestPreparedDecimalArithmeticRecursiveRebindRetainsDomain(t *testing.T) {
 }
 
 func TestDecimalCheckedCarrierProductRetainsFollowingDomain(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	leftType, rightType, tailType := types.New(types.T_decimal128, 20, 0), types.New(types.T_decimal64, 18, 0), types.New(types.T_decimal64, 17, 0)
-	first, err := BindFuncExprImplByPlanExpr(t.Context(), "*", []*planpb.Expr{decimalArithmeticTestColumn(leftType, 0), decimalArithmeticTestColumn(rightType, 1)})
-	require.NoError(t, err)
+	first := mustBindFunction(t, t.Context(), "*", []*planpb.Expr{decimalArithmeticTestColumn(leftType, 0), decimalArithmeticTestColumn(rightType, 1)})
 	require.Equal(t, int32(types.T_decimal128), first.Typ.Id)
 	require.Equal(t, int32(38), first.Typ.Width)
-	expr, err := BindFuncExprImplByPlanExpr(t.Context(), "*", []*planpb.Expr{first, decimalArithmeticTestColumn(tailType, 2)})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, t.Context(), "*", []*planpb.Expr{first, decimalArithmeticTestColumn(tailType, 2)})
 	require.Equal(t, int32(types.T_decimal256), expr.Typ.Id)
 	require.Equal(t, int32(56), expr.Typ.Width)
 	input := batch.NewWithSize(3)
@@ -199,8 +188,7 @@ func TestDecimalCheckedCarrierProductRetainsFollowingDomain(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(input.Vecs[2], types.Decimal64(99999999999999999), false, proc.Mp()))
 	}
 	input.SetRowCount(3)
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	t.Cleanup(executor.Free)
 	result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)

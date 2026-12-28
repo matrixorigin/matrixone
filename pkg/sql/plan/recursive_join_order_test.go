@@ -21,7 +21,6 @@ import (
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -116,9 +115,8 @@ func TestRecursiveStepJoinOrderFromWholeTables(t *testing.T) {
 func recursiveStepShape(t *testing.T, first, step string) string {
 	t.Helper()
 	sql := "with recursive r(k) as (" + first + " union " + step + ") select count(*) from r"
-	ctx := &recursiveStepContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), cache: NewStatsCache()}
-	p, err := BuildPlan(ctx, parseRecursiveStep(t, sql), false, nil)
-	require.NoError(t, err)
+	ctx := &recursiveStepContext{MockCompilerContext: newTestCompiler(t, true), cache: NewStatsCache()}
+	p := mustBuildPlan(t, ctx, parseRecursiveStep(t, sql))
 	query := p.GetQuery()
 	var shape func(id int32) string
 	shape = func(id int32) string {
@@ -148,8 +146,7 @@ func recursiveStepShape(t *testing.T, first, step string) string {
 
 func parseRecursiveStep(t *testing.T, sql string) tree.Statement {
 	t.Helper()
-	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	t.Cleanup(stmt.Free)
 	return stmt
 }

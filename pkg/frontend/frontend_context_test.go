@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -34,7 +33,7 @@ import (
 )
 
 func TestFrontendExpressionContextScope(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	expr, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "like", []*plan2.Expr{plan2.MakePlan2StringConstExprWithType("MatrixOne"), plan2.MakePlan2StringConstExprWithType("Matrix%")})
 	require.NoError(t, err)
@@ -143,7 +142,7 @@ func TestFrontendExpressionContextScope(t *testing.T) {
 // binary-literal flag comes from that expression: a bare binary literal,
 // binary prepared parameter or binary user variable, never a function result.
 func TestPreparedSetExprValueIsBin(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ec := &ExecCtx{reqCtx: context.Background(), ses: ses, proc: ses.proc}
 	ses.txnCompileCtx.execCtx = ec
@@ -178,7 +177,7 @@ func TestPreparedSetExprValueIsBin(t *testing.T) {
 }
 
 func TestFrontendPlanningUsesCurrentRequestContext(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	proc := ses.proc
 	previous, cancelPrevious := context.WithCancel(t.Context())
@@ -244,7 +243,7 @@ func TestFrontendPlanningUsesCurrentRequestContext(t *testing.T) {
 }
 
 func TestCloneSnapshotBindingUsesCurrentRequestContext(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	proc := ses.proc
 	previous, cancelPrevious := context.WithCancel(t.Context())
@@ -276,7 +275,7 @@ func TestCloneSnapshotBindingUsesCurrentRequestContext(t *testing.T) {
 
 // Nested metadata planning must retire its counters before the caller continues.
 func TestBuildPlanWithStatsRestoresNestedPlanningScope(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	callerCounters := new(perfcounter.CounterSet)
 	original := perfcounter.AttachBuildPlanMarkKey(defines.AttachAccountId(t.Context(), 2), callerCounters)

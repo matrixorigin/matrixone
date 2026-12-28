@@ -159,10 +159,8 @@ func newIndexCostFixture(t *testing.T) (*QueryBuilder, *indexCostRelationFixture
 	base := &pb.TableDef{TblId: 42, Name: "base", Cols: []*pb.ColDef{{Name: "d", Seqnum: 1, Typ: typ}, {Name: "id", Seqnum: 2, Typ: integer, Primary: true}}, Name2ColIndex: map[string]int32{"d": 0, "id": 1}, Pkey: &pb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}}}
 	column := GetColExpr(typ, tag, 0)
 	column.GetCol().Name = "d"
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
-	filter, err := BindFuncExprImplByPlanExpr(proc.Ctx, ">", []*pb.Expr{column, now})
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
+	filter := mustBindFunction(t, proc.Ctx, ">", []*pb.Expr{column, now})
 	ref := &pb.ObjectRef{Obj: 42, SchemaName: "test", ObjName: "base"}
 	scan := &pb.Node{NodeType: pb.Node_TABLE_SCAN, TableDef: base, ObjRef: ref, BindingTags: []int32{tag}, FilterList: []*pb.Expr{filter}, Stats: &pb.Stats{TableCnt: 512 * objectio.BlockMaxRows, Outcnt: 100, Cost: 512 * objectio.BlockMaxRows}}
 	builder.qry.Nodes = []*pb.Node{scan}
@@ -521,8 +519,7 @@ func TestIntegerIndexCostObservation(t *testing.T) {
 			scan.TableDef.Cols[0].Typ = pb.Type{Id: int32(types.T_int64), NotNullable: true}
 			column := GetColExpr(scan.TableDef.Cols[0].Typ, scan.BindingTags[0], 0)
 			bound := MakePlan2Int64ConstExprWithType(int64(scan.Stats.TableCnt) - 100)
-			filter, err := BindFuncExprImplByPlanExpr(proc.Ctx, ">=", []*pb.Expr{column, bound})
-			require.NoError(t, err)
+			filter := mustBindFunction(t, proc.Ctx, ">=", []*pb.Expr{column, bound})
 			filter.Selectivity = 100 / scan.Stats.TableCnt
 			scan.FilterList = []*pb.Expr{filter}
 			scan.BlockFilterList = []*pb.Expr{DeepCopyExpr(filter)}

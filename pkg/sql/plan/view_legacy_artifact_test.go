@@ -42,7 +42,7 @@ func TestRealLegacySystemTemplateFailsClosedAfterMigration(t *testing.T) {
 		if migrated {
 			current = sysview.InformationSchemaColumnsDDL
 		}
-		mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+		mock := newTestCompiler(t, true)
 		ctx := &historicalColumnsContext{MockCompilerContext: mock}
 		ctx.resolve = func(database, name string, snapshot *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
 			require.Nil(t, snapshot)

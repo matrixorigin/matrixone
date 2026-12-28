@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,10 +31,8 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists cte_evaluation_identity")
@@ -41,7 +40,7 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 			"create table t(k int)", "insert into t values(1),(2),(2),(null)",
 			"create table dst(x varchar(100))",
 			"create table special(e enum('b','a'),s set('b','a'))", "insert into special values('b','b'),('a','a')"} {
-			execSQLRequire(t, ctx, db, q)
+			testutils.RequireExec(t, ctx, db, q)
 		}
 		t.Run("single reference UNION demand", func(t *testing.T) {
 			for _, tc := range []struct{ name, query string }{
@@ -141,15 +140,13 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 					checkRows(t, func() (*sql.Rows, error) { return db.QueryContext(ctx, tc.query, 1) }, 1, false)
 				})
 			}
-			stmt, err := db.PrepareContext(ctx, query)
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, query)
 			defer stmt.Close()
 			for _, limit := range []int{0, 1, 2, 1} {
 				checkRows(t, func() (*sql.Rows, error) { return stmt.QueryContext(ctx, limit) }, min(limit, 1), limit == 2)
 			}
-			execSQLRequire(t, ctx, db, "delete from dst")
-			_, err = db.ExecContext(ctx, "insert into dst "+query, 1)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "delete from dst")
+			testutils.RequireExec(t, ctx, db, "insert into dst "+query, 1)
 			checkRows(t, func() (*sql.Rows, error) { return db.QueryContext(ctx, "select x from dst") }, 1, false)
 		})
 		t.Run("DML UNION demand", func(t *testing.T) {
@@ -174,7 +171,7 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 				{"shared identity", `insert into dst with r as(select uuid()x) select a.x from r a join r b on a.x=b.x`, 1},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					execSQLRequire(t, ctx, db, "delete from dst")
+					testutils.RequireExec(t, ctx, db, "delete from dst")
 					res, err := db.ExecContext(ctx, tc.query)
 					require.NoError(t, err)
 					changed, err := res.RowsAffected()
@@ -184,18 +181,17 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 				})
 			}
 			for _, suffix := range []string{"", " limit 2", " order by x limit 1"} {
-				execSQLRequire(t, ctx, db, "delete from dst")
+				testutils.RequireExec(t, ctx, db, "delete from dst")
 				_, err := db.ExecContext(ctx, "insert into dst "+source+suffix)
 				var sqlErr *mysql.MySQLError
 				require.ErrorAs(t, err, &sqlErr)
 				require.EqualValues(t, 20105, sqlErr.Number)
 				assertCount(t, 0)
 			}
-			stmt, err := db.PrepareContext(ctx, "insert into dst "+source+" limit ?")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "insert into dst "+source+" limit ?")
 			defer stmt.Close()
 			for _, limit := range []int{1, 2, 1} {
-				execSQLRequire(t, ctx, db, "delete from dst")
+				testutils.RequireExec(t, ctx, db, "delete from dst")
 				_, err := stmt.ExecContext(ctx, limit)
 				if limit == 1 {
 					require.NoError(t, err)
@@ -208,14 +204,14 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 				}
 			}
 			t.Run("returning", func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "delete from dst")
+				testutils.RequireExec(t, ctx, db, "delete from dst")
 				var value string
 				require.NoError(t, db.QueryRowContext(ctx, "insert into dst "+source+" limit 1 returning x").Scan(&value))
 				require.Len(t, value, 36)
 				assertCount(t, 1)
 			})
 			t.Run("CTAS", func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "create table ctas_dst as "+source+" limit 1")
+				testutils.RequireExec(t, ctx, db, "create table ctas_dst as "+source+" limit 1")
 				var count, width int
 				require.NoError(t, db.QueryRowContext(ctx, "select count(*),min(length(x)) from ctas_dst").Scan(&count, &width))
 				require.Equal(t, 1, count)
@@ -298,8 +294,8 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 		t.Run("stable scalar captures", func(t *testing.T) {
 			var zone, mode string
 			require.NoError(t, db.QueryRowContext(ctx, "select @@time_zone,@@block_encryption_mode").Scan(&zone, &mode))
-			defer execSQLRequire(t, ctx, db, "set time_zone='"+zone+"',block_encryption_mode='"+mode+"'")
-			execSQLRequire(t, ctx, db, "set time_zone='+00:00',block_encryption_mode='aes-128-ecb'")
+			defer testutils.RequireExec(t, ctx, db, "set time_zone='"+zone+"',block_encryption_mode='"+mode+"'")
+			testutils.RequireExec(t, ctx, db, "set time_zone='+00:00',block_encryption_mode='aes-128-ecb'")
 			for _, tc := range []struct{ name, expr, want string }{
 				{"datediff", "datediff('2026-01-03','2026-01-01')", "2"},
 				{"convert using", "convert('abc' using utf8mb4)", "abc"},
@@ -355,8 +351,7 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 			}
 		})
 		t.Run("prepared JSON_TABLE input", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, "with r as(select x from json_table(?,'$[*]' columns(x int path '$'))j) select t.k,(select max(x) from r group by t.k) from t order by t.k")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "with r as(select x from json_table(?,'$[*]' columns(x int path '$'))j) select t.k,(select max(x) from r group by t.k) from t order by t.k")
 			defer stmt.Close()
 			for _, tc := range []struct{ input, want string }{{"[1,2,3]", "3"}, {"invalid", ""}, {"[]", "NULL"}, {"[4]", "4"}} {
 				rows, err := stmt.QueryContext(ctx, tc.input)
@@ -369,9 +364,8 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 			}
 		})
 		t.Run("prepared session readers", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table session_identity(id bigint auto_increment primary key)")
-			stmt, err := db.PrepareContext(ctx, "with r as(select found_rows()f,row_count()a,last_insert_id()i) select t.k,(select max(f) from r group by t.k),(select max(a) from r group by t.k),(select max(i) from r group by t.k) from t order by t.k")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "create table session_identity(id bigint auto_increment primary key)")
+			stmt := testutils.RequirePrepare(t, ctx, db, "with r as(select found_rows()f,row_count()a,last_insert_id()i) select t.k,(select max(f) from r group by t.k),(select max(a) from r group by t.k),(select max(i) from r group by t.k) from t order by t.k")
 			defer stmt.Close()
 			// Seed after preparation. SELECT and INSERT exercise the real session
 			// publication paths instead of setting mock process fields.
@@ -387,7 +381,7 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 					_, err := db.ExecContext(ctx, tc.seed)
 					require.Error(t, err)
 				} else {
-					execSQLRequire(t, ctx, db, tc.seed)
+					testutils.RequireExec(t, ctx, db, tc.seed)
 				}
 				rows, err := stmt.QueryContext(ctx)
 				require.NoError(t, err)
@@ -442,15 +436,14 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 			require.Len(t, got, 4, "private transport columns must not enter star output")
 		})
 		t.Run("hint cannot disable identity", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "set optimizer_hints='sharedComputation=1'")
-			defer execSQLRequire(t, ctx, db, "set optimizer_hints=''")
+			testutils.RequireExec(t, ctx, db, "set optimizer_hints='sharedComputation=1'")
+			defer testutils.RequireExec(t, ctx, db, "set optimizer_hints=''")
 			var n int
 			require.NoError(t, db.QueryRowContext(ctx, "with r as(select uuid()x) select count(*) from r a join r b on a.x=b.x").Scan(&n))
 			require.Equal(t, 1, n)
 		})
 		t.Run("prepared generation", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, "with r as(select uuid()x) select a.x,b.x from r a join r b on a.x=b.x where ?")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "with r as(select uuid()x) select a.x,b.x from r a join r b on a.x=b.x where ?")
 			defer stmt.Close()
 			var first string
 			for _, enabled := range []bool{true, false, true} {
@@ -472,8 +465,7 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 			}
 		})
 		t.Run("prepared stable series", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, "select t.k,(with r as(select result k from generate_series(?,?,1)g) select (select min(k) from r where k>=t.k)+(select max(k) from r)) v from t order by t.k")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "select t.k,(with r as(select result k from generate_series(?,?,1)g) select (select min(k) from r where k>=t.k)+(select max(k) from r)) v from t order by t.k")
 			defer stmt.Close()
 			for _, tc := range []struct {
 				start, end int
@@ -491,26 +483,24 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 		t.Run("prepared recursive SQL mode", func(t *testing.T) {
 			var mode string
 			require.NoError(t, db.QueryRowContext(ctx, "select @@sql_mode").Scan(&mode))
-			defer execSQLRequire(t, ctx, db, "set sql_mode='"+mode+"'")
-			execSQLRequire(t, ctx, db, "set sql_mode='STRICT_TRANS_TABLES'")
-			stmt, err := db.PrepareContext(ctx, "select (with recursive r(n,s)as(select (select t.k),cast('a' as char(2)) union all select n+1,concat(s,?) from r where n<3) select (select sum(n) from r)+(select max(length(s)) from r)) from t where k=1")
-			require.NoError(t, err)
+			defer testutils.RequireExec(t, ctx, db, "set sql_mode='"+mode+"'")
+			testutils.RequireExec(t, ctx, db, "set sql_mode='STRICT_TRANS_TABLES'")
+			stmt := testutils.RequirePrepare(t, ctx, db, "select (with recursive r(n,s)as(select (select t.k),cast('a' as char(2)) union all select n+1,concat(s,?) from r where n<3) select (select sum(n) from r)+(select max(length(s)) from r)) from t where k=1")
 			defer stmt.Close()
 			var got int
-			err = stmt.QueryRowContext(ctx, "x").Scan(&got)
+			err := stmt.QueryRowContext(ctx, "x").Scan(&got)
 			var sqlErr *mysql.MySQLError
 			require.ErrorAs(t, err, &sqlErr)
 			require.EqualValues(t, 1406, sqlErr.Number)
-			execSQLRequire(t, ctx, db, "set sql_mode=''")
+			testutils.RequireExec(t, ctx, db, "set sql_mode=''")
 			require.NoError(t, stmt.QueryRowContext(ctx, "x").Scan(&got))
 			require.Equal(t, 8, got)
 		})
 		t.Run("prepared scalar execution context", func(t *testing.T) {
 			var zone, mode string
 			require.NoError(t, db.QueryRowContext(ctx, "select @@time_zone,@@block_encryption_mode").Scan(&zone, &mode))
-			defer execSQLRequire(t, ctx, db, "set time_zone='"+zone+"',block_encryption_mode='"+mode+"',timestamp=0")
-			stmt, err := db.PrepareContext(ctx, "with r as(select cast(unix_timestamp(?) as bigint)x,hex(aes_encrypt('a','k','0123456789abcdef'))y,unix_timestamp()z) select t.k,(select max(x) from r group by t.k),(select max(y) from r group by t.k),(select max(z) from r group by t.k) from t order by t.k")
-			require.NoError(t, err)
+			defer testutils.RequireExec(t, ctx, db, "set time_zone='"+zone+"',block_encryption_mode='"+mode+"',timestamp=0")
+			stmt := testutils.RequirePrepare(t, ctx, db, "with r as(select cast(unix_timestamp(?) as bigint)x,hex(aes_encrypt('a','k','0123456789abcdef'))y,unix_timestamp()z) select t.k,(select max(x) from r group by t.k),(select max(y) from r group by t.k),(select max(z) from r group by t.k) from t order by t.k")
 			defer stmt.Close()
 			for _, tc := range []struct {
 				zone, mode      string
@@ -520,7 +510,7 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 				{"+08:00", "aes-256-cbc", 5678, 57600},
 				{"+00:00", "aes-128-cbc", 1234, 86400},
 			} {
-				execSQLRequire(t, ctx, db, fmt.Sprintf("set time_zone='%s',block_encryption_mode='%s',timestamp=%d", tc.zone, tc.mode, tc.timestamp))
+				testutils.RequireExec(t, ctx, db, fmt.Sprintf("set time_zone='%s',block_encryption_mode='%s',timestamp=%d", tc.zone, tc.mode, tc.timestamp))
 				var encrypted string
 				require.NoError(t, db.QueryRowContext(ctx, "select hex(aes_encrypt('a','k','0123456789abcdef'))").Scan(&encrypted))
 				rows, err := stmt.QueryContext(ctx, "1970-01-02 00:00:00")
@@ -530,8 +520,7 @@ func TestCTEEvaluationIdentity(t *testing.T) {
 			}
 		})
 		t.Run("prepared XML error recovery", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, "with r as(select extractvalue(?,?)x) select t.k,(select max(x) from r group by t.k) from t order by t.k")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "with r as(select extractvalue(?,?)x) select t.k,(select max(x) from r group by t.k) from t order by t.k")
 			defer stmt.Close()
 			for _, tc := range []struct{ path, want string }{{"/a", "2"}, {"[", ""}, {"/a", "3"}} {
 				if tc.want == "" {

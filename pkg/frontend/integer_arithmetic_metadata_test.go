@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,10 +40,10 @@ func TestIntegerArithmeticPresentationPackets(t *testing.T) {
 		t.Run(tc.expr, func(t *testing.T) {
 			conn := &prepareResponseCaptureConn{}
 			query := "select " + tc.expr + " as result"
-			compiler := plan2.CompilerContext(plan2.NewEmptyCompilerContext(newPlanTestProcess(t)))
+			compiler := plan2.CompilerContext(plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t)))
 			if strings.Contains(tc.expr, "attr_seqnum") || strings.Contains(tc.expr, "attnum") || strings.Contains(tc.expr, "account_id") {
 				query += " from mo_catalog.mo_columns"
-				compiler = plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+				compiler = plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			}
 			protocol, proc, stmt := newBinaryPrepareProtocolTestCaseWithConnAndContext(t, query, conn, compiler)
 			defer func() { proc.SetPrepareParams(nil); stmt.clearBinaryParamState(proc) }()
