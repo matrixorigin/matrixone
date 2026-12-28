@@ -7831,6 +7831,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		return left, nil
 	}
 	projectList := node.ProjectList[:rowSize]
+	var rewrittenProjects []*Expr
 
 	// A dynamically typed operand may be numeric at execution even when the
 	// prepared plan currently exposes it as text. Do not bind that comparison
@@ -7845,11 +7846,26 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			if item == nil || project == nil {
 				continue
 			}
+			// A SET payload looks numeric, even when the other operand is
+			// text. Resolve that slot before either side chooses a numeric
+			// domain. Numeric peers still consume the original bitmap.
+			if node.NodeType == plan.Node_PROJECT && isSetPlanType(&project.Typ) && types.T(item.Typ.Id).IsMySQLString() {
+				if display := subCtx.visibleMemberResult(project, int32(i)); display != nil {
+					if rewrittenProjects == nil {
+						rewrittenProjects = slices.Clone(node.ProjectList)
+					}
+					rewrittenProjects[i] = display
+				}
+			}
 			if (!makeTypeByPlan2Expr(project).IsNumeric() && containsDynamicParam(project) && correlatedMySQLSpecialDisplay(b.ctx, item)) ||
 				(!makeTypeByPlan2Expr(item).IsNumeric() && containsDynamicParam(item) && correlatedMySQLSpecialDisplay(subCtx, project)) {
 				return nil, moerr.NewNYI(b.GetContext(), "dynamic quantified comparison with correlated ENUM/SET display")
 			}
 		}
+	}
+
+	if rewrittenProjects != nil {
+		projectList = rewrittenProjects[:rowSize]
 	}
 
 	// Decide each side from the original bound pair. Do not let rewriting one
@@ -7899,7 +7915,6 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		}
 	}
 
-	var rewrittenProjects []*Expr
 	for i, project := range projectList {
 		if project == nil || i >= len(leftItems) {
 			continue
@@ -7947,11 +7962,12 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 	// Flattening reads ctx.results as well as the root node's ProjectList, so
 	// keep those output slots in sync even when the slices do not alias.
 	if rewrittenProjects != nil {
+		original := node.ProjectList
 		node.ProjectList = rewrittenProjects
 		if subCtx != nil {
 			var rewrittenResults []*Expr
 			for i := range projectList {
-				if i >= len(subCtx.results) || rewrittenProjects[i] == projectList[i] {
+				if i >= len(subCtx.results) || rewrittenProjects[i] == original[i] {
 					continue
 				}
 				if rewrittenResults == nil {
