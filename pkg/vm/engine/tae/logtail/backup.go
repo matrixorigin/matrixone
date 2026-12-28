@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -659,6 +660,61 @@ func formatData(data *batch.Batch) *batch.Batch {
 		data = containers.ToCNBatch(tmp)
 	}
 	return data
+}
+
+// VisitGCBackupFiles reports the physical checkpoint files needed by merge.
+// For catalog replay, read only the mo_tables ranges in the same index.
+func VisitGCBackupFiles(
+	ctx context.Context, fs fileservice.FileService, loc objectio.Location,
+	version uint32, replayCatalog bool, visit func(objectio.Location),
+) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	mp := common.CheckpointAllocator
+	visit(loc)
+	if version <= CheckpointVersion12 {
+		// Legacy indexes do not contain the current table ranges.
+		reader := NewCKPReader(version, loc, mp, fs)
+		if err := reader.ReadMeta(ctx); err != nil {
+			return err
+		}
+		reader.visitFiles(visit)
+		if !replayCatalog {
+			return nil
+		}
+		return reader.ForEachRow(ctx, func(
+			_ uint32, _, tid uint64, _ int8, stats objectio.ObjectStats, _, _ types.TS, _ types.Rowid,
+		) error {
+			if IsMoTable(tid) && stats.GetAppendable() {
+				visit(stats.ObjectLocation())
+			}
+			return nil
+		})
+	}
+
+	meta, release, err := readMetaBatch(ctx, loc, mp, fs)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for _, stats := range ckputil.ScanObjectStats(meta) {
+		if stats.BlkCnt() > 0 {
+			visit(stats.ObjectLocation())
+		}
+	}
+	if !replayCatalog {
+		return nil
+	}
+	data := ckputil.ExportToTableRangesByFilter(meta, catalog.MO_TABLES_ID, ckputil.ObjectType_Data)
+	tombstones := ckputil.ExportToTableRangesByFilter(meta, catalog.MO_TABLES_ID, ckputil.ObjectType_Tombstone)
+	visitAppendable := func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, _ bool) error {
+		if obj.GetAppendable() {
+			visit(obj.ObjectLocation())
+		}
+		return nil
+	}
+	return consumeCheckpointWithTableID(ctx, visitAppendable, data, tombstones, catalog.MO_TABLES_ID, mp, fs)
 }
 
 func LoadCheckpointEntriesFromKey(

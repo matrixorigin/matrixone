@@ -1033,29 +1033,13 @@ func (c backupCatalog) addReplayFiles(
 		if loc.IsEmpty() {
 			return moerr.NewInternalError(ctx, "missing incremental checkpoint location for GC replay")
 		}
-		if end.LE(&through) && files[loc.Name().String()] != nil {
+		replayCatalog := end.GT(&through)
+		if !replayCatalog && files[loc.Name().String()] != nil {
 			continue
 		}
-		reader, err := logtail.GetCheckpointReader(ctx, sid, src, loc, entry.GetVersion())
-		if err != nil {
-			return err
-		}
-		add(loc)
-		for _, data := range reader.GetLocations() {
-			add(data)
-		}
-		// Merge needs every retained incremental. Only the unscanned
-		// suffix also needs the catalog rows stored outside the checkpoint.
-		if end.LE(&through) {
-			continue
-		}
-		err = reader.ForEachRow(ctx, func(_ uint32, _, tid uint64, _ int8, stats objectio.ObjectStats, _, _ types.TS, _ types.Rowid) error {
-			if logtail.IsMoTable(tid) && stats.GetAppendable() {
-				add(stats.ObjectLocation())
-			}
-			return nil
-		})
-		if err != nil {
+		// Merge needs all retained checkpoint files. Only the unscanned
+		// suffix also needs appendable catalog objects.
+		if err := logtail.VisitGCBackupFiles(ctx, src, loc, entry.GetVersion(), replayCatalog, add); err != nil {
 			return err
 		}
 	}

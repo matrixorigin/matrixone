@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -149,7 +150,7 @@ func TestConsumeCheckpointWithTableID(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	dataRanges, tombstoneRanges := makeCheckpointObjectRanges(t, proc.Mp(), fs)
+	dataRanges, tombstoneRanges := makeCheckpointObjectRanges(t, proc.Mp(), fs, 1)
 	var dataEntries, tombstoneEntries int
 	err = consumeCheckpointWithTableID(
 		context.Background(),
@@ -436,6 +437,7 @@ func makeCheckpointObjectRanges(
 	t *testing.T,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
+	tableID uint64,
 ) ([]ckputil.TableRange, []ckputil.TableRange) {
 	t.Helper()
 
@@ -467,6 +469,7 @@ func makeCheckpointObjectRanges(
 				ckputil.ObjectType_Tombstone,
 			} {
 				var stats objectio.ObjectStats
+				objectio.SetObjectStatsAppendable(&stats, true)
 				name := objectio.MockObjectName()
 				require.NoError(t, objectio.SetObjectStatsObjectName(&stats, name))
 				require.NoError(t, objectio.SetObjectStatsSize(&stats, 1))
@@ -474,7 +477,7 @@ func makeCheckpointObjectRanges(
 				packer.Reset()
 				ckputil.EncodeCluser(
 					packer,
-					1,
+					tableID,
 					objectType,
 					name.ObjectId(),
 					false,
@@ -482,7 +485,7 @@ func makeCheckpointObjectRanges(
 
 				require.NoError(t, vector.AppendFixed(objectTypeVec, objectType, false, mp))
 				require.NoError(t, vector.AppendFixed(vec, uint64(1), false, mp))
-				require.NoError(t, vector.AppendFixed(tableVec, uint64(1), false, mp))
+				require.NoError(t, vector.AppendFixed(tableVec, tableID, false, mp))
 				require.NoError(t, vector.AppendBytes(idVec, stats[:], false, mp))
 				require.NoError(t, vector.AppendBytes(clusterVec, packer.Bytes(), false, mp))
 			}
@@ -510,12 +513,12 @@ func makeCheckpointObjectRanges(
 
 	return ckputil.ExportToTableRangesByFilter(
 			ranges,
-			1,
+			tableID,
 			ckputil.ObjectType_Data,
 		),
 		ckputil.ExportToTableRangesByFilter(
 			ranges,
-			1,
+			tableID,
 			ckputil.ObjectType_Tombstone,
 		)
 }
@@ -568,6 +571,37 @@ func checkpointMetaRange(tableID uint64, objectType int8, ordinal int) ckputil.T
 		Start: types.BuildTestRowid(int64(ordinal+1), 0),
 		End:   types.BuildTestRowid(int64(ordinal+1), 1), ObjectStats: *stats,
 	}
+}
+
+func TestVisitGCBackupFiles(t *testing.T) {
+	ctx := context.Background()
+	// Only the index exists for this unrelated, multi-block file. It must
+	// be listed once, but discovery must never read its contents.
+	other := checkpointMetaRange(99, ckputil.ObjectType_Data, 0)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(&other.ObjectStats, 5))
+	fs, loc, mp := makeCheckpointMetaFixture(t, []ckputil.TableRange{other})
+	var names []string
+	visit := func(loc objectio.Location) { names = append(names, loc.Name().String()) }
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, true, visit))
+	require.ElementsMatch(t, []string{loc.Name().String(), other.ObjectStats.ObjectName().String()}, names)
+
+	data, tombstones := makeCheckpointObjectRanges(t, mp, fs, catalog.MO_TABLES_ID)
+	ranges := append(append(data, tombstones...), other)
+	loc = writeCheckpointMeta(t, fs, mp, ranges)
+	names = nil
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, false, visit))
+	mergeFiles := names
+	names = nil
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, true, visit))
+	require.Subset(t, names, mergeFiles)
+	require.Len(t, names, len(mergeFiles)+2, "appendable mo_tables data and tombstone")
+
+	// An unavailable catalog range must abort replay discovery, but it
+	// must not be opened for an already scanned checkpoint.
+	other.TableID = catalog.MO_TABLES_ID
+	loc = writeCheckpointMeta(t, fs, mp, []ckputil.TableRange{other})
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, false, visit))
+	require.ErrorContains(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, true, visit), other.ObjectStats.ObjectName().String())
 }
 
 func TestReadMetaWithTableIDSelectedRanges(t *testing.T) {
