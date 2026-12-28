@@ -767,6 +767,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 	txn := op.GetWorkspace().(*Transaction)
 	dbName, tableName, deleted := txn.tableOps.queryNameByTid(tableId)
 	latestCatalogFallback := false
+	var found *cache.TableItem // the table in the catalog at the snapshot
 	if tableName == "" && deleted {
 		return "", "", nil, moerr.NewNoSuchTablef(ctx, "can not find table by id %d: accountId: %d. Deleted in txn", tableId, accountId)
 	}
@@ -774,7 +775,11 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 	// not found in tableOps, try cache
 	if tableName == "" {
 		cache := e.GetLatestCatalogCache()
-		cacheItem := cache.GetTableByIdAndTime(accountId, 0 /*db is not specified */, tableId, txn.op.SnapshotTS())
+		var err error
+		if found, err = cache.GetTableByIDWithSchema(ctx, accountId, tableId, txn.op.SnapshotTS()); err != nil {
+			return "", "", nil, err
+		}
+		cacheItem := found
 		if cacheItem == nil {
 			latest := cache.GetTableById(accountId, 0, tableId)
 			if latest != nil && isSessionTemporaryCatalogItem(
@@ -846,7 +851,10 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 		return "", "", nil, err
 	}
 
-	txnTable, err := txnDb.Relation(ctx, tableName, nil)
+	txnTable, err := txnDb.(*txnDatabase).openRelation(ctx, tableName, nil, found)
+	if err == nil && txnTable == nil {
+		err = moerr.NewNoSuchTable(ctx, dbName, tableName)
+	}
 	if err != nil {
 		logutil.Error(
 			"engine.relation.resolve.by-id.table-error",

@@ -325,3 +325,26 @@ func BenchmarkGetTableByID(b *testing.B) {
 		}
 	}
 }
+
+func TestGetTableByIDWithSchema(t *testing.T) {
+	cc, _, _ := newSchemaTestCatalog(t)
+	for _, evicted := range []bool{false, true} {
+		if evicted {
+			forceCold(t, cc)
+		}
+		item, err := cc.GetTableByIDWithSchema(t.Context(), 7, 9, schemaLookup(105).Ts)
+		require.NoError(t, err)
+		query := schemaLookup(105)
+		found, err := cc.GetTableWithSchema(t.Context(), &query)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, query, *item)
+	}
+
+	cc.setTableItem(&TableItem{AccountId: 7, DatabaseId: 8, Id: 9, Name: "t", Ts: timestamp.Timestamp{PhysicalTime: 110}, deleted: true}, false)
+	for ts, exists := range map[int64]bool{1: false, 109: true, 110: false} {
+		item, err := cc.GetTableByIDWithSchema(t.Context(), 7, 9, schemaLookup(ts).Ts)
+		require.NoError(t, err)
+		require.Equal(t, exists, item != nil)
+	}
+}

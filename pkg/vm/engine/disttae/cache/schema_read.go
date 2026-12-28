@@ -16,9 +16,11 @@ package cache
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 )
 
 var errUnresolvedSchema = moerr.NewInternalErrorNoCtx("catalog schema requires GetTableWithSchema")
@@ -104,6 +106,31 @@ func (cc *CatalogCache) GetTableWithSchema(ctx context.Context, item *TableItem)
 		item.schema, item.ref = s, nil
 	}
 	return true, nil
+}
+
+// GetTableByIDWithSchema returns a copy of the version of a table that is
+// visible at ts, with its definition, or nil.
+func (cc *CatalogCache) GetTableByIDWithSchema(ctx context.Context, accountID uint32, tableID uint64, ts timestamp.Timestamp) (*TableItem, error) {
+	found := cc.GetTableByIdAndTime(accountID, 0, tableID, ts)
+	if found != nil && cc.residency != nil && atomic.LoadUint32(&found.columnPending) != 0 {
+		// Wait until the columns are published, as GetTable does.
+		cc.tableChange.RLock()
+		found = cc.GetTableByIdAndTime(accountID, 0, tableID, ts)
+		cc.tableChange.RUnlock()
+	}
+	if found == nil {
+		return nil, nil
+	}
+	item := &TableItem{AccountId: accountID, DatabaseId: found.DatabaseId, Name: found.Name, Ts: ts}
+	copyTableItem(item, found)
+	if item.ref != nil {
+		s, err := cc.residency.resolve(ctx, item.ref)
+		if err != nil {
+			return nil, err
+		}
+		item.schema, item.ref = s, nil
+	}
+	return item, nil
 }
 
 // Select the version under the publication guard, not across the decode.

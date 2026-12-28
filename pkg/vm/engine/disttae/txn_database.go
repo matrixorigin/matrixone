@@ -89,6 +89,12 @@ func (db *txnDatabase) Relations(ctx context.Context) ([]string, error) {
 }
 
 func (db *txnDatabase) relation(ctx context.Context, name string, proc any) (engine.Relation, error) {
+	return db.openRelation(ctx, name, proc, nil)
+}
+
+// openRelation opens a table. If the caller has already found it in the catalog
+// at the snapshot of the transaction, it passes the item.
+func (db *txnDatabase) openRelation(ctx context.Context, name string, proc any, item *cache.TableItem) (engine.Relation, error) {
 	txn := db.getTxn()
 	if _, err := txnIsValid(txn.op); err != nil {
 		return nil, err
@@ -130,14 +136,10 @@ func (db *txnDatabase) relation(ctx context.Context, name string, proc any) (eng
 		return rel, nil
 	}
 
-	item, err := db.getTableItem(
-		ctx,
-		accountId,
-		name,
-		txn.engine,
-	)
-	if err != nil {
-		return nil, err
+	if item == nil || item.DatabaseId != db.databaseId {
+		if item, err = db.getTableItem(ctx, accountId, name, txn.engine); err != nil {
+			return nil, err
+		}
 	}
 	if item == nil {
 		return nil, nil
