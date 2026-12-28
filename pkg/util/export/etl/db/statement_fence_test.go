@@ -207,3 +207,26 @@ func TestStatementFenceLockUnavailable(t *testing.T) {
 	require.ErrorIs(t, WriteStatementBatch(t.Context(), db, statementTestRow("first"), "LOAD DATA INLINE"), failure)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestStatementReplayWithArchivedFirstRow(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+	archived, first := statementTestRow("archived"), statementTestRow("importable")
+	tbl := &table.Table{Database: "system", Table: "statement_info"}
+	for _, committed := range []bool{false, true} {
+		expectStatementLock(mock, archived, true)
+		mock.ExpectQuery("SELECT EXISTS").WithArgs(first[0], first[16], first[13], uint32(42)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(committed))
+		if committed {
+			mock.ExpectRollback()
+		} else {
+			mock.ExpectExec("LOAD DATA INLINE").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectCommit()
+		}
+		require.NoError(t, writeMergeFile(t.Context(), conn, tbl, first, func() ([]string, error) { return nil, nil }, 4096, 4096, time.Second, archived[0]))
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
