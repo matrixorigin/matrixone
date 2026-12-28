@@ -99,7 +99,7 @@ func newIssue26796TxnWithTable(
 		deletedBlocks:   &deletedBlocks{},
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
-	op := newTxnOperatorForTestWithWorkspace(t, txn)
+	op := newWriteTxnOperatorForTest(t, txn)
 	txn.op = op
 
 	db := &txnDatabase{

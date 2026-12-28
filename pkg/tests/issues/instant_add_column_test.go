@@ -293,6 +293,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			t.Helper()
 			rows, qErr := cn1.QueryContext(ctx, stmt)
 			require.NoError(t, qErr)
+			defer func() { require.NoError(t, rows.Close()) }()
 			var out []branchDiffRow
 			for rows.Next() {
 				var r branchDiffRow
@@ -300,7 +301,6 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 				out = append(out, r)
 			}
 			require.NoError(t, rows.Err())
-			require.NoError(t, rows.Close())
 			return out
 		}
 		wantDiff := []branchDiffRow{
@@ -390,16 +390,18 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			s     sql.NullString
 			extra sql.NullInt64
 		}
-		pkDiffRows, err := cn1.QueryContext(ctx, "data branch diff instant_add_pr2.widen_pk_a against instant_add_pr2.widen_pk_b")
-		require.NoError(t, err)
 		var gotPKDiff []strPKDiffRow
-		for pkDiffRows.Next() {
-			var r strPKDiffRow
-			require.NoError(t, pkDiffRows.Scan(&r.tbl, &r.flag, &r.id, &r.s, &r.extra))
-			gotPKDiff = append(gotPKDiff, r)
-		}
-		require.NoError(t, pkDiffRows.Err())
-		require.NoError(t, pkDiffRows.Close())
+		func() {
+			pkDiffRows, err := cn1.QueryContext(ctx, "data branch diff instant_add_pr2.widen_pk_a against instant_add_pr2.widen_pk_b")
+			require.NoError(t, err)
+			defer func() { require.NoError(t, pkDiffRows.Close()) }()
+			for pkDiffRows.Next() {
+				var r strPKDiffRow
+				require.NoError(t, pkDiffRows.Scan(&r.tbl, &r.flag, &r.id, &r.s, &r.extra))
+				gotPKDiff = append(gotPKDiff, r)
+			}
+			require.NoError(t, pkDiffRows.Err())
+		}()
 		wantPKDiff := []strPKDiffRow{
 			{tbl: "widen_pk_a", flag: "DELETE", id: "k1", s: sql.NullString{String: "v1", Valid: true}, extra: sql.NullInt64{Int64: 10, Valid: true}},
 			{tbl: "widen_pk_a", flag: "DELETE", id: "k2", s: sql.NullString{String: "v2", Valid: true}, extra: sql.NullInt64{Int64: 20, Valid: true}},

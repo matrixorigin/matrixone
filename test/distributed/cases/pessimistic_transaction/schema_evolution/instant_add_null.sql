@@ -25,6 +25,17 @@ alter table child_t add column child_only int, algorithm=instant;
 insert into child_t values (4, 'child_wide_value', 30, 40);
 select count(*) as total, count(v) as non_null, count(child_only) as child_values from child_t;
 
+create table medium_t (id int primary key);
+insert into medium_t values (1);
+alter table medium_t add column m mediumint default null, algorithm=instant;
+alter table medium_t add column u mediumint unsigned default null, algorithm=instant;
+alter table medium_t add column n mediumint, algorithm=instant;
+alter table medium_t add column bad mediumint default 1, algorithm=instant;
+insert into medium_t (id) values (2);
+insert into medium_t values (3, -8388608, 16777215, 1);
+select id from medium_t where m is null and u is null and n is null order by id;
+select id from medium_t where m = -8388608 and u = 16777215 and n = 1;
+
 alter table source_t alter column v set default 99;
 insert into source_t (id, s) values (4, 'd');
 alter table source_t alter column v drop default;

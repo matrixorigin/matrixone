@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -225,7 +226,7 @@ func newCatalogCreateTxnForTest(t *testing.T) *Transaction {
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
-	txn.op = newTxnOperatorForTestWithWorkspace(t, txn)
+	txn.op = newWriteTxnOperatorForTest(t, txn)
 	txn.haveDDL.Store(true)
 	t.Cleanup(func() {
 		cleanTxnWritesForTest(txn)
@@ -1364,7 +1365,16 @@ func TestWriteFileLockedMarksPKCheckReady(t *testing.T) {
 }
 
 func newTxnOperatorForTest(t *testing.T) *mock_frontend.MockTxnOperator {
-	return newTxnOperatorForTestWithWorkspace(t, nil)
+	return newWriteTxnOperatorForTest(t, nil)
+}
+
+// Workspace inserts sample the transaction snapshot. Keep the default on
+// write fixtures only so it cannot shadow a reader's explicit expectation.
+func newWriteTxnOperatorForTest(t testing.TB, workspace client.Workspace) *mock_frontend.MockTxnOperator {
+	t.Helper()
+	op := newTxnOperatorForTestWithWorkspace(t, workspace)
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	return op
 }
 
 func newTxnOperatorForTestWithWorkspace(
@@ -1386,6 +1396,11 @@ func newTransactionWithActivePKTableForTest(
 	pkName string,
 ) *Transaction {
 	t.Helper()
+	return newTransactionWithActivePKTableAt(t, pkName, timestamp.Timestamp{})
+}
+
+func newTransactionWithActivePKTableAt(t testing.TB, pkName string, snapshot timestamp.Timestamp) *Transaction {
+	t.Helper()
 	proc := testutil.NewProc(t)
 	txn := &Transaction{
 		proc:        proc,
@@ -1394,6 +1409,7 @@ func newTransactionWithActivePKTableForTest(
 		databaseOps: newDbOps(),
 	}
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
+	op.EXPECT().SnapshotTS().Return(snapshot).AnyTimes()
 	txn.op = op
 
 	db := &txnDatabase{

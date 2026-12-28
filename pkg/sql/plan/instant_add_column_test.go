@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -162,6 +163,51 @@ func TestInstantAddCandidateSyntaxParity(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, tc.implicit, IsImplicitInstantAddCandidate(alter), tc.sql)
 			require.Equal(t, tc.explicit, IsExplicitInstantAddCandidate(alter), tc.sql)
+		})
+	}
+}
+
+func TestInstantAddNullDefault(t *testing.T) {
+	mock := newTestCompiler(t, true)
+	source := &plan.TableDef{
+		Name: "t",
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: types.T_int32.ToType().PlanType(), Default: &plan.Default{}},
+			{Name: catalog.Row_ID, Seqnum: uint32(objectio.SEQNUM_ROWID), Typ: types.T_Rowid.ToType().PlanType(), Hidden: true},
+		},
+		Name2ColIndex: map[string]int32{"id": 0, catalog.Row_ID: 1},
+		Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+	}
+	for _, tc := range []struct {
+		definition string
+		oid        types.T
+		width      int32
+		omitted    bool
+	}{
+		{"MEDIUMINT DEFAULT NULL", types.T_int32, 24, false},
+		{"MEDIUMINT UNSIGNED DEFAULT NULL", types.T_uint32, 24, false},
+		{"INT DEFAULT NULL", types.T_int32, 32, false},
+		{"MEDIUMINT", types.T_int32, 24, true},
+	} {
+		t.Run(tc.definition, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), "ALTER TABLE t ADD COLUMN c "+tc.definition+", ALGORITHM=INSTANT", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			pn, err := buildInstantAddColumn(stmt.(*tree.AlterTable), mock, "db", source)
+			require.NoError(t, err)
+			col := FindColumn(pn.GetDdl().GetAlterTable().CopyTableDef.Cols, "c")
+			require.NotNil(t, col)
+			require.Equal(t, int32(tc.oid), col.Typ.Id)
+			require.Equal(t, tc.width, col.Typ.Width)
+			require.True(t, col.Default.GetNullAbility())
+			if tc.omitted {
+				require.Nil(t, col.Default.Expr)
+				require.Empty(t, col.Default.OriginString)
+				return
+			}
+			require.True(t, col.Default.Expr.GetLit().GetIsnull())
+			require.Equal(t, col.Typ, col.Default.Expr.Typ)
+			require.Equal(t, "null", strings.ToLower(col.Default.OriginString))
 		})
 	}
 }

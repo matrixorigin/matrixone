@@ -318,6 +318,12 @@ func buildInstantAddColumn(
 	if err != nil {
 		return nil, err
 	}
+	// The ordinary builder can retain an assignment cast for MEDIUMINT.
+	// The instant catalog requires a literal, so use the validated DEFAULT
+	// NULL syntax as proof and preserve the complete declared type.
+	if hasExplicitDefaultAttribute(add.Column) && instantAddColumnAttrsValid(add.Column.Attributes) {
+		col.Default.Expr = typedNullExpr(col.Typ)
+	}
 	col.Seqnum = next
 	pos := len(target.Cols)
 	if pos > 0 && objectio.IsPhysicalAddr(target.Cols[pos-1].Name) {

@@ -1277,7 +1277,6 @@ func TestReplaceDefPublishesAndRollsBackChecks(t *testing.T) {
 			workspace := newTransactionWithActivePKTableForTest(t, "pk")
 			op := workspace.op.(*mock_frontend.MockTxnOperator)
 			op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 			workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 			table := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 			workspace.tableOps.addCreatedInTxn(table.tableId, 0)
@@ -1447,7 +1446,6 @@ func TestBorrowedSchemaReaderAcrossAlterRollback(t *testing.T) {
 	workspace := newTransactionWithActivePKTableForTest(t, "pk")
 	op := workspace.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 	base := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	workspace.tableOps.addCreatedInTxn(base.tableId, 0)
@@ -1483,7 +1481,6 @@ func TestInstantAddRollbackRestoresWorkspaceSchema(t *testing.T) {
 	workspace := newTransactionWithActivePKTableForTest(t, "pk")
 	op := workspace.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 	table := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	workspace.tableOps.addCreatedInTxn(table.tableId, 0)
