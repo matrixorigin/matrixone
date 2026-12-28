@@ -625,14 +625,32 @@ insert into temporal_domains values ('2024-01-01 00:00:00.100000', '你a', null)
 ('2024-01-01 00:00:01.100000', null, null), ('2024-01-01 00:00:01.200000', null, null);
 select count(*) as matched from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0));
 ➤ matched[-5,64,0]  𝄀
-2
+0
 select char_length((select coalesce(txt, bin) from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0)) group by coalesce(txt, bin))) as grouped_len;
 ➤ grouped_len[-5,64,0]  𝄀
-4
+null
 select count(*) as matched from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k;
 ➤ matched[-5,64,0]  𝄀
-2
+0
 select char_length((select coalesce(txt, bin) from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k group by coalesce(txt, bin))) as null_len;
+➤ null_len[-5,64,0]  𝄀
+null
+select count(*) as matched from temporal_domains
+where k >= cast('2024-01-01 00:00:00' as timestamp(0)) and k < cast('2024-01-01 00:00:01' as timestamp(0));
+➤ matched[-5,64,0]  𝄀
+2
+select char_length((select coalesce(txt, bin) from temporal_domains
+where k >= cast('2024-01-01 00:00:00' as timestamp(0)) and k < cast('2024-01-01 00:00:01' as timestamp(0))
+group by coalesce(txt, bin))) as grouped_len;
+➤ grouped_len[-5,64,0]  𝄀
+4
+select count(*) as matched from temporal_domains
+where cast('2024-01-01 00:00:01' as timestamp(0)) <= k and k < cast('2024-01-01 00:00:02' as timestamp(0));
+➤ matched[-5,64,0]  𝄀
+2
+select char_length((select coalesce(txt, bin) from temporal_domains
+where cast('2024-01-01 00:00:01' as timestamp(0)) <= k and k < cast('2024-01-01 00:00:02' as timestamp(0))
+group by coalesce(txt, bin))) as null_len;
 ➤ null_len[-5,64,0]  𝄀
 null
 drop table temporal_domains;

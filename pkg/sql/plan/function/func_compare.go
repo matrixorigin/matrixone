@@ -350,24 +350,22 @@ func compareDatetimeAndTimestamp(
 	zone := proc.GetSessionInfo().TimeZone
 	offsetMicros, fixed := mixedComparisonFixedZoneOffset(parameters, zone, length)
 	if parameters[0].GetType().Oid == types.T_datetime {
-		timestampScale := parameters[1].GetType().Scale
 		compare := func(left types.Datetime, right types.Timestamp) bool {
-			return cmp(left.ToTimestamp(zone).TruncateToScale(timestampScale), right)
+			return cmp(left.ToTimestamp(zone), right)
 		}
 		if fixed {
 			compare = func(left types.Datetime, right types.Timestamp) bool {
-				return cmp(fixedZoneComparisonTimestamp(left, zone, offsetMicros).TruncateToScale(timestampScale), right)
+				return cmp(fixedZoneComparisonTimestamp(left, zone, offsetMicros), right)
 			}
 		}
 		return opBinaryFixedFixedToFixed[types.Datetime, types.Timestamp, bool](parameters, result, proc, length, compare)
 	}
-	timestampScale := parameters[0].GetType().Scale
 	compare := func(left types.Timestamp, right types.Datetime) bool {
-		return cmp(left, right.ToTimestamp(zone).TruncateToScale(timestampScale))
+		return cmp(left, right.ToTimestamp(zone))
 	}
 	if fixed {
 		compare = func(left types.Timestamp, right types.Datetime) bool {
-			return cmp(left, fixedZoneComparisonTimestamp(right, zone, offsetMicros).TruncateToScale(timestampScale))
+			return cmp(left, fixedZoneComparisonTimestamp(right, zone, offsetMicros))
 		}
 	}
 	return opBinaryFixedFixedToFixed[types.Timestamp, types.Datetime, bool](parameters, result, proc, length, compare)
