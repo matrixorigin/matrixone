@@ -205,8 +205,10 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 - `auto` (and a query without `BY RANK` while `enable_vector_auto_mode_by_default` is on):
   with a filter or a membership join, `iterative`: the PRE plan, which searches the membership
   keys exactly when at most `vector_membership_ratio` (default 0.01) of the table's rows pass
-  (2026-12-11) and otherwise widens
-  the filtered graph search. Without a filter, or with a filter the PRE scans cannot both
+  (2026-12-11) and otherwise widens the filtered graph search. If the final round still
+  returns fewer than `min(LIMIT, |S|)` keys, `auto` replaces it with one exact membership
+  search in the same index, even when table statistics are unavailable. Explicit
+  `iterative` stops at its cap. Without a filter, or with a filter the PRE scans cannot both
   evaluate, one index search. It never runs `force`: the index is maintained asynchronously, and only an explicit
   `mode=force` reads the table (#29889) (2026-12-09 decision: no `ADAPTIVE_TOP`).
   `enable_vector_prefilter_by_default` applies to ivfflat only.

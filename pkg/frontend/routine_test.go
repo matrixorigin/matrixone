@@ -2593,6 +2593,10 @@ func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 	require.ErrorContains(t, err, "check password failed")
 	require.False(t, badResp.Success)
 	require.True(t, badResp.AuthenticationFailed)
+	require.False(t, badResp.RequestRejected)
+	reply := &query.Response{RefreshSessionAuthResponse: badResp}
+	reply.WrapError(err)
+	require.True(t, moerr.IsMoErrCode(reply.UnwrapError(), moerr.ErrInternal))
 	require.Same(t, refreshed, routine.getSession())
 	require.Equal(t, user, protocol.GetUserName())
 	require.Equal(t, newSalt, protocol.GetSalt())
@@ -3147,6 +3151,106 @@ func TestLegacyRadixPrepareMigrationSyntax(t *testing.T) {
 	}
 }
 
+func TestRoutineRefreshSessionAuthPreAuthTransientNotAuthFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		barrierErr error
+		wantCode   uint16
+	}{
+		{
+			name:       "stream closed",
+			barrierErr: moerr.NewStreamClosedNoCtx(),
+			wantCode:   moerr.ErrStreamClosed,
+		},
+		{
+			name:       "pre-auth error mentioning suspended",
+			barrierErr: moerr.NewInternalErrorNoCtx("logtail stream suspended during reconnect"),
+			wantCode:   moerr.ErrInternal,
+		},
+		{
+			name:       "pre-auth deadline exceeded",
+			barrierErr: context.DeadlineExceeded,
+			wantCode:   moerr.ErrServiceUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			oldSession := newTestSession(t)
+			setProtocolVersionForTest(t, oldSession.GetService(), defines.MORPCLatestVersion)
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			pu := getPu("")
+			oldTxnClient, oldStorageEngine := pu.TxnClient, pu.StorageEngine
+			t.Cleanup(func() {
+				pu.TxnClient = oldTxnClient
+				pu.StorageEngine = oldStorageEngine
+			})
+			eng := mock_frontend.NewMockEngine(ctrl)
+			pu.TxnClient = txnClient
+			pu.StorageEngine = &authenticationBarrierEngine{
+				Engine: eng,
+				acquire: func(context.Context) (timestamp.Timestamp, error) {
+					return timestamp.Timestamp{}, tc.barrierErr
+				},
+			}
+			rm, err := NewRoutineManager(context.Background(), "")
+			require.NoError(t, err)
+			t.Cleanup(rm.cancelCtx)
+			rm.sessionManager = queryservice.NewSessionManager()
+
+			protocol := oldSession.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+			protocol.SetCapability(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH)
+			protocol.SetUserName(rootName)
+			protocol.SetSalt([]byte("01234567890123456789"))
+			parameters := &config.FrontendParameters{}
+			parameters.SetDefaultValues()
+			routine := NewRoutine(context.Background(), protocol, parameters)
+			oldSession.setRoutineManager(rm)
+			oldSession.setRoutine(routine)
+			routine.setSession(oldSession)
+			rm.sessionManager.AddSession(oldSession)
+			connectionID := routine.getConnectionID()
+			rm.setRoutine(&Conn{id: uint64(connectionID)}, connectionID, routine)
+
+			const user = "refresh_preauth_test_user"
+			password := []byte("secret")
+			SetSpecialUser(user, password)
+			t.Cleanup(func() {
+				specialUsers.Lock()
+				delete(specialUsers.users, user)
+				specialUsers.Unlock()
+				if current := routine.getSession(); current != nil {
+					rm.sessionManager.RemoveSession(current)
+					current.Close()
+				}
+				routine.cancelRoutineFunc()
+			})
+
+			newSalt := []byte("abcdefghijabcdefghij")
+			resp := &query.RefreshSessionAuthResponse{}
+			err = rm.RefreshSessionAuthWithContext(
+				t.Context(),
+				&query.RefreshSessionAuthRequest{
+					ConnID:        connectionID,
+					UserInput:     user,
+					AuthResponse:  mysqlNativePasswordResponse(password, newSalt),
+					Salt:          newSalt,
+					ClientAddress: "127.0.0.1:3306",
+				},
+				resp,
+			)
+			require.Error(t, err)
+			require.False(t, resp.Success)
+			require.False(t, resp.AuthenticationFailed,
+				"pre-auth transient error must not set AuthenticationFailed=true")
+			require.False(t, resp.RequestRejected)
+			reply := &query.Response{RefreshSessionAuthResponse: resp}
+			reply.WrapError(err)
+			got := reply.UnwrapError()
+			require.Error(t, got)
+			require.Equal(t, tc.wantCode, got.(*moerr.Error).ErrorCode())
+		})
+	}
+}
 func TestUseAccountPreventsMigration(t *testing.T) {
 	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
