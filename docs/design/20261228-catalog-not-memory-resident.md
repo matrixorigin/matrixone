@@ -14,32 +14,37 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 2.1 | In-memory ID index instead of a scan of the account | #36606 | in review |
 | 2.2 | `GetRelationById` opens the table without resolving its name again | | planned |
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
-| **3** | **CN: definitions on demand** | | |
+| **3** | **CN: nothing resident per table** | | |
 | 3.1 | Load a definition by version from the catalog tables; compare with the resident copy in tests | | planned |
-| 3.2 | Compact directory replaces resident headers and text | | planned |
-| 3.3 | Startup builds only the directory; no `mo_columns` replay | | planned |
+| 3.2 | Account indexes, built on first use and evictable; change filter | | planned |
+| 3.3 | Startup without replaying `mo_tables` or `mo_columns` | | planned |
 | 3.4 | One 640 MiB budget with metrics | | planned |
 | **4** | **TN: schemas on demand** | | |
 | 4.1 | Load a committed schema by version, with pins | | planned |
 | 4.2 | Load before the ordered part of commit | | planned |
-| 4.3 | Restart without replaying all of `mo_columns` | | planned |
-| **5** | **TN: evict idle tables** (own design first) | | planned |
-| **6** | **1M tables end to end** | | planned |
+| **5** | **TN: nothing resident per table** (own design first) | | planned |
+| **6** | **Acceptance** | | |
+| 6.1 | Test tool, and a baseline of `main` at reduced scale | | in progress |
+| 6.2 | Reduced-scale run after each phase | | planned |
+| 6.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
 ## Goal
 
-Run **1,000,000 tables** of 10 columns each (int, float, string, json). 80% have a primary key: int, string, or composite such as (int, string) and (string, string). Memory for table definitions must follow the tables **in use**, not the tables that exist.
+Catalog metadata must **not be memory resident**. Memory follows the tables **in use**, and does not grow with the tables that exist.
+
+The working target is **1,000,000 tables** of 10 columns each (int, float, string, json). 80% have a primary key: int, string, or composite such as (int, string) and (string, string). The [acceptance test](#acceptance-test) goes further: 10,000,000 tables with two secondary indexes each, so 30,000,000 relations, on one 64 GB machine.
 
 `mo_database`, `mo_tables` and `mo_columns` are tables. They are already stored as objects, subscribed through logtail, and read through the file-service cache. The rest of the system should read them that way instead of keeping a second, complete, decoded copy on each node.
 
 Requirements:
 
 - **No change to the on-disk format.** Indexes exist only in memory.
-- **CN:** at most 640 MiB for all catalog metadata at 1M tables.
+- **No per-table state is permanent**, on the CN or the TN. Everything kept per table can be evicted and read again.
+- **CN:** at most 640 MiB for all catalog metadata, at 1M tables and at 30M relations.
 - **Lookup by table ID is the normal path** and must be fast. A name is resolved to an ID once.
-- **Cold:** with 1M tables, the first connection to a CN and its first query finish within 0.5 s. A slower first open of a table is acceptable.
+- **Cold:** the first connection to a CN and its first query finish within 0.5 s. A slower first open of a table is acceptable.
 - **Warm:** a query spends almost no time on catalog access, because most metadata in use is cached.
 
 ## Why the reported instance uses so much memory
@@ -82,46 +87,50 @@ Per empty table, the TN allocates:
 
 On the CN with #34882, the definition is an encoded image, but a full `TableItem` header, the `CREATE TABLE` text, key, constraint and image remain for every table.
 
-`docs/design/20261215-catalog-cache-residency.md` chose to keep the full directory resident because writing the encoded images to local files saved only another 166 MiB. That comparison covered only the images. It left headers and text resident, and did not consider the TN. This design keeps a full directory, but a much smaller one, and reads everything else from the catalog tables. No new files are needed.
+`docs/design/20261215-catalog-cache-residency.md` chose to keep the full directory resident because writing the encoded images to local files saved only another 166 MiB. That comparison covered only the images. It left headers and text resident, and did not consider the TN. This design keeps neither, and reads the catalog tables on demand. No new files are needed.
 
 ## Design
 
-### CN: a complete directory and a cache of definitions
+### CN: a cache over the catalog tables
 
-The CN separates two things that `CatalogCache` stores together today.
+The catalog tables are the authority. The CN keeps two kinds of cached data, and both can be evicted.
 
-| | Directory | Definitions |
+| | Account index | Definition |
 | --- | --- | --- |
-| Holds | account, database, name, ID, version, owner, kind, flags, commit timestamp | columns, defaults, keys, constraints, text |
-| Coverage | every table | tables in use |
-| Lookup | by ID, and by (account, database, name) | by table version |
-| Evictable | no | yes |
+| Holds | for each table of **one account**: database, name, ID, version, kind, commit timestamp | columns, defaults, keys, constraints, text of **one table version** |
+| Lookup | by ID, and by (database, name) | by table ID and version |
+| Built from | that account's rows in `mo_tables` | the table's rows in `mo_tables` and `mo_columns` |
+| Size | about 80 to 120 bytes per table | about 270 bytes encoded, 5 KB decoded |
 
-**The directory** is the in-memory index. It is complete, so "not in the directory" means "does not exist". A prototype that holds IDs, databases and names for 1M tables with 23-byte names takes 77 MiB, builds in 0.06 to 0.16 s from data already in memory, and answers a lookup in under 0.4 µs. With the remaining fields we expect at most 120 MiB.
+A design that keeps even a compact entry for every table does not meet the goal: 30M relations need about 3.4 GB.
 
-**Definitions** have three states: decoded (hot), encoded (warm, about 270 bytes for the target shape, as in #34882), and not in memory (cold). A cold definition is read from `mo_tables` and `mo_columns` through the block cache. Both are keyed by (account, database, table), so this is a primary-key read plus a key-prefix read. `CREATE TABLE` text is not kept warm; only statements such as `SHOW CREATE TABLE` need it.
+**Why the account is the unit.** `mo_tables` is sorted by (account, database, name), so one account is a contiguous key range. An account with 3,000 relations occupies one or two blocks. Every existing lookup by ID already passes the account, so no global ID index is needed. In a prototype, an index over 1M tables builds in 0.06 to 0.16 s from data already in memory, and answers a lookup in under 0.4 µs.
+
+**A lookup that misses** does not wait for a large account to be indexed. By name, it is a primary-key read of `mo_tables`. By ID, it reads the ID column over the account's key range. The account index is then built in the background if the account stays in use.
 
 #### Visibility and invalidation
 
-- **Coverage.** The directory serves snapshots from its start timestamp to the applied logtail timestamp, exactly as `CanServe` defines today. Within that range both presence and absence are authoritative. Outside it, lookups read the catalog tables at the requested snapshot, as they do now.
-- **Versions.** The directory keeps live and deleted versions until catalog GC, with today's visibility rules. Lookup at a snapshot, `HasNewerVersion` and `WithTableVersion` need only directory fields. Their results do not depend on which definitions are in memory, and none of them does I/O.
-- **Definitions cannot become stale.** A definition belongs to one version, identified by table ID and commit timestamp, and never changes. DDL adds a version to the directory; it does not modify a cached definition. A load that races with DDL still produces the correct definition for the version it was asked for.
-- **Loading.** A load reads at a snapshot where its version is visible: the transaction's snapshot, or the applied timestamp for background work. It checks the ID and version of the row it reads. A mismatch or a missing row is an error, never "table does not exist". Concurrent loads of one version are shared, and no catalog lock is held during I/O.
-- **Publication.** Logtail applies table and column rows under the existing catalog write guard and readiness rules. Statistics are published under `WithTableVersion`, as today.
-- **Reconnect** builds a new directory. A load started for the old one may finish for its caller but is not cached in the new one.
+- **Coverage.** An account index is complete for its account from the snapshot it was built at to the applied logtail timestamp. Within that range, presence and absence are authoritative. Outside it, or without an index, a lookup reads the catalog tables at the requested snapshot. Absence is never inferred from a cache miss.
+- **Building** registers the account first, then reads at an applied snapshot. Logtail changes that arrive in between are queued for the account and applied before the index is published.
+- **Logtail** updates the indexes of cached accounts and drops nothing silently: a change to any account, cached or not, also advances the change filter.
+- **The change filter** is a fixed 4 MiB array of commit timestamps, indexed by a hash of (account, database, table). `HasNewerVersion` runs for every cached plan and relation, so it must not do I/O. It uses the account index if there is one, and the filter otherwise. A hash collision can only report a change that did not happen, which costs one reload.
+- **Definitions cannot become stale.** A definition belongs to one version, identified by table ID and commit timestamp, and never changes. DDL creates a new version. A load that races with DDL still produces the definition of the version it was asked for.
+- **Loading** checks the ID and version of the row it reads. A mismatch or a missing row is an error, never "table does not exist". Concurrent loads of one version are shared, and no catalog lock is held during I/O.
+- **Publication.** Logtail applies changes under the existing catalog write guard and readiness rules. Statistics are published only if the table version is still current, as `WithTableVersion` ensures today.
+- **Reconnect** drops all account indexes and resets the filter to the new start timestamp, so everything older is checked again.
 - **Definitions of the catalog tables** are built in and always resident, so a load never needs itself.
 
 #### Startup
 
-Startup reads only the directory columns of `mo_database` and `mo_tables`, never `mo_columns`. The build runs in the background. Until it covers a snapshot, a lookup by name is a primary-key read of `mo_tables`, and a lookup by ID filters its 8 MB ID column. A connection therefore does not wait for the build.
+Startup reads no catalog rows. It subscribes to the catalog tables, which brings their object lists and recent changes, and then serves lookups from storage. A first connection does not wait for anything that grows with the number of tables.
 
 #### Names and IDs
 
 Lookup by ID currently walks every table of the account while holding the catalog tree's read lock. With 1M tables this takes 34 ms (p50). Phase 2 fixes this first, on the current structure. Then binding resolves a name to an ID and version once, and later steps (compile, locks, operators, statistics, foreign keys, index tables) open by ID. DDL that must address a name, such as `CREATE` and `RENAME`, keeps doing so.
 
-### TN: small entries, schemas on demand
+### TN: from smaller entries to none
 
-The TN catalog holds more than the catalog tables do: uncommitted DDL, conflict state, and each table's object list. It is reduced in three phases.
+The TN catalog holds more than the catalog tables do: uncommitted DDL, conflict state, and each table's object list. It is reduced in three phases. Phases 1 and 4 shrink an entry; only phase 5 removes it.
 
 **Phase 1: do not allocate what is empty or shared.** Empty object lists share one immutable set of empty trees and create maps on first insert. Tombstone schemas are shared by (key type, block rows, object blocks).
 
@@ -134,14 +143,16 @@ The TN catalog holds more than the catalog tables do: uncommitted DDL, conflict 
 - **Failed loads** return an error to a transaction before it prepares, and make background work retry. They never look like a missing table.
 - **Commit.** Schemas are loaded while the request is handled, before the transaction enters the ordered commit queue. Code after that point uses only pinned schemas and does no schema I/O.
 
-**Phase 5: evict idle tables.** A table with no active transaction, no unflushed rows and no pending merge could drop its object list and derived state, and rebuild them from checkpoint data. This changes the code that walks all tables (checkpoint, GC, merge, storage usage), and needs its own design. That design must define which checkpoint a rebuild may use and how it interacts with checkpoint GC.
+**Phase 5: nothing resident for idle tables.** Even 1 KB per entry is 30 GB at 30M relations, so this phase is required. A table with no active transaction, no unflushed rows and no pending merge is dropped entirely, and rebuilt from checkpoint data when it is used. Restart does not replay idle tables.
+
+This changes the code that walks all tables: checkpoint, GC, merge scheduling, storage usage and `SnapshotMeta` (about 0.9 KB per relation today). Each has to work from checkpoint data or from a set of active tables. The phase needs its own design, which must define which checkpoint a rebuild may use, how it interacts with checkpoint GC, and the TN memory budget.
 
 ### Memory contract
 
-- **CN: 640 MiB in total.** The directory is counted first and is not evictable. Definitions get the rest: at least 520 MiB at 1M tables, or about 540 bytes per table. That is enough to keep the encoded definitions of the target shape for all tables, or fewer when many are decoded. The directory grows linearly, and we accept that; it is reported separately from definitions.
-- **What counts.** Decoded and encoded definitions, pinned ones, and loads in progress. Shared objects count once. This is wider than the current setting, which counts only eligible decoded definitions. The option keeps its name, and phase 3.4 documents the change. As today, it is an accounting target, not an RSS limit.
+- **CN: 640 MiB in total**, for account indexes, definitions and the change filter. Nothing except the filter and the built-in definitions is permanent. The budget holds, for example, the indexes of 1,000 accounts with 3,000 relations each (about 340 MiB) and the encoded definitions of 1M tables (about 260 MiB).
+- **What counts.** Account indexes, decoded and encoded definitions, pinned ones, and loads in progress. Shared objects count once. This is wider than the current setting, which counts only eligible decoded definitions. The option keeps its name, and phase 3.4 documents the change. As today, it is an accounting target, not an RSS limit.
 - **When the budget is full of pinned definitions,** a load still succeeds for its caller but is not cached. The number of concurrent loads stays bounded. A definition above the size limit (1/32 of the budget, at most 16 MiB) is handled the same way.
-- **TN** has a linear floor for its entries until phase 5: about 5 KB per table after phase 1, and at most 1 KB after phase 4.
+- **TN** still grows with the number of tables until phase 5: about 5 KB per table after phase 1, and at most 1 KB after phase 4. After phase 5 it has a fixed budget.
 
 ### Not part of this work
 
@@ -149,18 +160,45 @@ The two preallocated buffers (187 MiB and 92 MiB) do not scale with tables and d
 
 ## Exit criteria
 
-All at 1M tables of the target shape. Every PR reports before/after numbers from the same benchmark.
+Component numbers are at 1M tables of the target shape. Every PR reports before/after numbers from the same benchmark.
 
 | Phase | Criterion |
 | --- | --- |
 | 1 | TN about 5 KB per empty table. Measured: 5,150 B, from 9,254 B. |
-| 2 | Lookup by ID within 10 µs p99, independent of table count. Statement execution opens tables by ID. |
-| 3 | CN catalog heap within 640 MiB. First connection and first query within 0.5 s. Cold open at most 10 ms p50 and 50 ms p99 from local disk cache; object storage reported separately. Hot open no more than 5% slower than `main`. |
+| 2 | Lookup by ID within 10 µs p99 when cached, independent of table count. Statement execution opens tables by ID. |
+| 3 | CN catalog memory within 640 MiB, and unchanged when idle tables are added. First connection and first query within 0.5 s. Cold open at most 10 ms p50 and 50 ms p99 from local disk cache; object storage reported separately. Hot open no more than 5% slower than `main`. |
 | 4 | TN at most 1 KB per empty table. No schema I/O in the ordered part of commit. |
-| 5 | Set by its own design. |
-| 6 | See below. |
+| 5 | TN memory unchanged when idle tables are added. |
+| 6 | The acceptance test passes at full scale. |
 
-Phase 6 creates 1M tables with rows through SQL and reports, for CN and TN: RSS, live heap, restart time, DDL rate, first-open and warm-open latency, and TPC-C and sysbench against `main`. While some sessions open cold tables, it also measures the latency of sessions that use only hot ones.
+## Acceptance test
+
+**Data.** 10,000 accounts, each with 10 databases of 100 tables: 10M tables. Every table has 10 columns, a primary key (int, string, (int, string) or (string, string)), two secondary indexes, and 10 rows. Each index is a table, so the catalog holds 30M relations, plus the system tables of each account.
+
+**Load.** 1,000 concurrent sessions, half on each CN. Each session repeats:
+
+1. Pick a random account, open a new connection, and log in.
+2. Pick 5 random tables. On each, run one point select, then 10 rounds of insert, select by key, update, select by secondary index, and delete. Every result is checked.
+3. Disconnect.
+
+Servers are restarted before the run, so that every table starts cold.
+
+**Measured**
+
+- Connect time, and connect plus first query on an account not used before.
+- Cold open: the first select on a table, compared with the same select when warm **under the same load**. The first insert is reported separately, because it also opens the index tables.
+- Warm latency of each statement type, throughput, and errors.
+- Live heap and peak RSS of the TN and each CN, before and after.
+- Creation rate and restart time.
+
+**Pass**
+
+- No errors and no wrong results.
+- Connect plus first query within 0.5 s p99, and the cold-open limits of phase 3.
+- CN catalog memory within 640 MiB, and the whole cluster runs on one 64 GB machine.
+- Warm latency and memory at full scale match a run with 1% of the accounts and the same sessions.
+
+The tool takes every size as a flag. Until phase 5 the full scale does not fit, so each phase is measured at a reduced scale and compared with `main`. TPC-C and sysbench are also compared with `main`, to catch regressions with few tables.
 
 ## Risks
 
@@ -169,9 +207,11 @@ Phase 6 creates 1M tables with rows through SQL and reports, for CN and TN: RSS,
 - **Recursion.** Loading a definition runs a query that opens catalog tables. A test must cover a cold start with no cached definitions.
 - **Dropping a large database** loads the schema of each table on the TN. Phase 4 must measure this.
 - **Tables with data.** Object entries add to TN memory and are only addressed by phase 5. With one data object per table, the TN needs 6,785 B per table after phase 1, from 10,369 B.
+- **Structures outside the catalog** may also grow with the number of tables, such as statistics, merge scheduling and account caches. The acceptance test is meant to find them.
 
 ## Decisions
 
-1. The CN budget is 640 MiB for 1M tables, including the directory.
-2. Lookup by ID is the normal path. Its index is in memory only; there is no new index table and no catalog upgrade.
-3. A slower first open is acceptable within the limits above. No accounts are preloaded.
+1. Catalog metadata is not memory resident. No index or directory of all tables is kept in memory.
+2. The CN budget is 640 MiB.
+3. Lookup by ID is the normal path. Its index is in memory only, per account and evictable; there is no new index table and no catalog upgrade.
+4. A slower first open is acceptable within the limits above. No accounts are preloaded.
