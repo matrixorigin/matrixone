@@ -15,9 +15,10 @@
 package gc
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -117,10 +118,13 @@ type checkpointCleaner struct {
 			name      string
 			startTime time.Time
 		}
-		scanned                  *GCWindow
-		metaFiles                map[string]ioutil.TSRangeFile
-		snapshotMeta             *logtail.SnapshotMeta
-		replayDone               bool
+		scanned      *GCWindow
+		metaFiles    map[string]ioutil.TSRangeFile
+		snapshotMeta *logtail.SnapshotMeta
+		replayDone   bool
+		// Reconstructed from all surviving windows, including legacy ones,
+		// on every restart. A partial rescan cannot lower this bound.
+		replayThrough            types.TS
 		backupProtectionSnapshot backupSnapshot
 	}
 
@@ -340,6 +344,8 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			c.mutation.metaFiles = make(map[string]ioutil.TSRangeFile)
 			c.mutation.snapshotMeta = logtail.NewSnapshotMeta()
 			c.mutation.scanned = nil
+			c.mutation.replayThrough = types.TS{}
+			c.watermarks.scanWaterMark.Store(nil)
 		}
 		logutil.Info(
 			"GC-REPLAY-TRACE",
@@ -358,55 +364,16 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		return
 	}
 
-	var (
-		maxConsumedStart types.TS
-		maxConsumedEnd   types.TS
-		maxSnapEnd       types.TS
-		maxAcctEnd       types.TS
-	)
-
-	// Get effective minMerged
-	var snapFile, acctFile string
+	var catalogs []gcScanRange
+	c.mutation.replayThrough = types.TS{}
+	c.watermarks.scanWaterMark.Store(nil)
+	logger := logutil.Info
 	for _, meta := range tsFiles {
-		if meta.IsSnapshotExt() && maxSnapEnd.LT(meta.GetEnd()) {
-			maxSnapEnd = *meta.GetEnd()
-			snapFile = meta.GetName()
-		}
-		if meta.IsAcctExt() && maxAcctEnd.LT(meta.GetEnd()) {
-			maxAcctEnd = *meta.GetEnd()
-			acctFile = meta.GetName()
-		}
-		c.mutation.metaFiles[meta.GetName()] = meta
-	}
-
-	gcFiles := make([]string, 0)
-	for _, meta := range tsFiles {
+		name := meta.GetName()
+		c.mutation.metaFiles[name] = meta
 		if meta.IsSnapshotExt() || meta.IsAcctExt() {
 			continue
 		}
-		if maxConsumedStart.IsEmpty() || maxConsumedStart.LT(meta.GetEnd()) {
-			maxConsumedStart = *meta.GetStart()
-			maxConsumedEnd = *meta.GetEnd()
-			gcFiles = append(gcFiles, meta.GetName())
-		}
-	}
-
-	// In the normal process, gcFiles is empty, and it is impossible to have snapFile and acctFile,
-	// but when upgrading from 1.2 to 1.3, there may be such a situation, so you need to replay table info first
-	if acctFile != "" {
-		if err = c.mutation.snapshotMeta.ReadTableInfo(
-			c.ctx,
-			ioutil.MakeGCFullName(acctFile),
-			c.fs,
-		); err != nil {
-			return
-		}
-	}
-	if len(gcFiles) == 0 {
-		return
-	}
-	logger := logutil.Info
-	for _, name := range gcFiles {
 		start := time.Now()
 		window := NewGCWindow(c.mp, c.fs)
 		if err = window.ReadTable(
@@ -425,21 +392,32 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		if err != nil {
 			return
 		}
+		_, proofEnd := window.ScannedRange()
+		// Backup can widen the filename. Only use it as a conservative
+		// recovery bound for windows with no embedded scan range.
+		required := proofEnd
+		if proofEnd.IsEmpty() {
+			required = *meta.GetEnd()
+		} else if !window.catalogRange.end.IsEmpty() {
+			catalogs = append(catalogs, window.catalogRange)
+		}
+		if c.mutation.replayThrough.LT(&required) {
+			c.mutation.replayThrough = required
+		}
 		c.mutAddScannedLocked(window)
 	}
-	if snapFile != "" {
-		if err = c.mutation.snapshotMeta.ReadMeta(
-			ctx,
-			ioutil.MakeGCFullName(snapFile),
-			c.fs,
-		); err != nil {
-			return
-		}
+	if c.mutation.scanned == nil {
+		return nil
 	}
-	ckp := checkpoint.NewCheckpointEntry(
-		c.sid, maxConsumedStart, maxConsumedEnd, checkpoint.ET_Incremental,
-	)
-	c.updateScanWaterMark(ckp)
+
+	_, err = c.restoreScanLocked(ctx, catalogs)
+	if err != nil {
+		return err
+	}
+	if !c.catalogCaughtUpLocked() {
+		logutil.Warn("GC-REPLAY-SCAN-STATE-REBUILD",
+			zap.String("required", c.mutation.replayThrough.ToString()))
+	}
 	compacted := c.checkpointCli.GetCompacted()
 	if compacted != nil {
 		start := time.Now()
@@ -511,6 +489,70 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	return
 }
 
+// A catalog is cumulative. Resume at the newest complete, committed pair,
+// without lowering the horizon that must be rebuilt before GC can run.
+func (c *checkpointCleaner) restoreScanLocked(ctx context.Context, catalogs []gcScanRange) (bool, error) {
+	slices.SortFunc(catalogs, func(a, b gcScanRange) int {
+		if cmp := b.end.Compare(&a.end); cmp != 0 {
+			return cmp
+		}
+		return b.start.Compare(&a.start)
+	})
+	for _, r := range slices.Compact(catalogs) {
+		snap, acct, ok := c.catalogFilesLocked(r)
+		if !ok {
+			continue
+		}
+		if !c.canResumeCatalogLocked(r.end) {
+			break // Older catalogs have the same gap.
+		}
+		meta, err := logtail.LoadScanMeta(ctx, snap.GetGCFullName(), acct.GetGCFullName(), c.fs)
+		if err != nil {
+			return false, err
+		}
+		if meta == nil {
+			continue // Legacy snapshot without recoverable catalog state.
+		}
+		c.mutation.snapshotMeta = meta
+		c.mutation.scanned.catalogRange = r
+		c.updateScanWaterMark(checkpoint.NewCheckpointEntry(c.sid, r.start, r.end, checkpoint.ET_Incremental))
+		return true, nil
+	}
+	c.mutation.scanned.catalogRange = gcScanRange{}
+	return false, nil
+}
+
+// A partial catalog cannot bridge history removed by compaction. Leave
+// the watermark empty so tryScanLocked starts with the compacted checkpoint.
+func (c *checkpointCleaner) canResumeCatalogLocked(end types.TS) bool {
+	if end.GE(&c.mutation.replayThrough) {
+		return true
+	}
+	first := c.checkpointCli.MinIncrementalCheckpoint()
+	if first == nil {
+		return true
+	}
+	return !hasCheckpointGap(end, first.GetStart())
+}
+
+func (c *checkpointCleaner) catalogFilesLocked(r gcScanRange) (snap, acct ioutil.TSRangeFile, ok bool) {
+	snap, hasSnap := c.mutation.metaFiles[ioutil.EncodeSnapshotMetadataName(r.start, r.end)]
+	acct, hasAcct := c.mutation.metaFiles[ioutil.EncodeAcctMetadataName(r.start, r.end)]
+	return snap, acct, hasSnap && hasAcct
+}
+
+func (c *checkpointCleaner) catalogCaughtUpLocked() bool {
+	if c.mutation.replayThrough.IsEmpty() {
+		return true
+	}
+	mark := c.GetScanWaterMark()
+	if mark == nil {
+		return false
+	}
+	end := mark.GetEnd()
+	return end.GE(&c.mutation.replayThrough)
+}
+
 func (c *checkpointCleaner) GetCheckpointMetaFiles() map[string]struct{} {
 	return c.checkpointCli.GetCheckpointMetaFiles()
 }
@@ -571,123 +613,32 @@ func (c *checkpointCleaner) CloneMetaFilesLocked() map[string]ioutil.TSRangeFile
 }
 
 func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
-	var (
-		maxSnapEnd  types.TS
-		maxSnapFile string
-
-		maxAcctEnd  types.TS
-		maxAcctFile string
-
-		err error
-	)
-
-	metaFiles := c.CloneMetaFilesLocked()
-
-	prevNum := len(metaFiles)
-
-	doDeleteFileFn := func(
-		thisFile string, thisTS *types.TS,
-		maxFile string, maxTS *types.TS,
-	) (
-		newMaxFile string,
-		newMaxTS types.TS,
-		err error,
-	) {
-		if maxFile == "" {
-			newMaxFile = thisFile
-			newMaxTS = *thisTS
-			logutil.Info(
-				"GC-TRACE-DELETE-SNAPSHOT-FILE",
-				zap.String("task", c.TaskNameLocked()),
-				zap.String("max-file", newMaxFile),
-				zap.String("max-ts", newMaxTS.ToString()),
-			)
-			return
+	// Preserve both dependencies of the adopted window, even if a retry
+	// left another snapshot with the same end or a newer orphan on disk.
+	if c.mutation.scanned == nil || !c.catalogCaughtUpLocked() {
+		return nil
+	}
+	keep := c.mutation.scanned.catalogRange
+	if _, _, ok := c.catalogFilesLocked(keep); !ok {
+		return nil
+	}
+	for name, file := range c.mutation.metaFiles {
+		if !file.IsSnapshotExt() && !file.IsAcctExt() {
+			continue
 		}
-		if maxTS.LT(thisTS) {
-			newMaxFile = thisFile
-			newMaxTS = *thisTS
-			if err = c.fs.Delete(c.ctx, ioutil.MakeGCFullName(maxFile)); err != nil {
-				logutil.Error(
-					"GC-DELETE-SNAPSHOT-FILE-ERROR",
-					zap.String("task", c.TaskNameLocked()),
-					zap.String("file", maxFile),
-					zap.Error(err),
-					zap.String("new-max-file", newMaxFile),
-					zap.String("new-max-ts", newMaxTS.ToString()),
-				)
-				v2.GCErrorIOErrorCounter.Inc()
-				return
-			}
-			// Record snapshot file deletion
-			v2.GCSnapshotFileDeletionCounter.Inc()
-			logutil.Info(
-				"GC-TRACE-DELETE-SNAPSHOT-FILE",
-				zap.String("task", c.TaskNameLocked()),
-				zap.String("max-file", newMaxFile),
-				zap.String("max-ts", newMaxTS.ToString()),
-			)
-			// TODO: seem to be a bug
-			delete(metaFiles, maxFile)
-			return
+		if file.RangeEqual(&keep.start, &keep.end) || file.GetEnd().GT(&keep.end) {
+			continue
 		}
-
-		// thisTS <= maxTS: this file is expired and should be deleted
-		if err = c.fs.Delete(c.ctx, ioutil.MakeGCFullName(thisFile)); err != nil {
-			logutil.Error(
-				"GC-DELETE-SNAPSHOT-FILE-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.String("file", ioutil.MakeGCFullName(thisFile)),
-				zap.Error(err),
-				zap.String("max-file", maxFile),
-				zap.String("max-ts", maxTS.ToString()),
-			)
+		if err := c.fs.Delete(c.ctx, file.GetGCFullName()); err != nil {
+			logutil.Error("GC-DELETE-SNAPSHOT-FILE-ERROR",
+				zap.String("task", c.TaskNameLocked()), zap.String("file", name), zap.Error(err))
 			v2.GCErrorIOErrorCounter.Inc()
-		} else {
-			// Record snapshot file deletion
-			v2.GCSnapshotFileDeletionCounter.Inc()
+			return err
 		}
-		logutil.Info(
-			"GC-TRACE-DELETE-SNAPSHOT-FILE",
-			zap.String("task", c.TaskNameLocked()),
-			zap.String("max-file", thisFile),
-			zap.String("max-ts", thisTS.ToString()),
-		)
-		delete(metaFiles, thisFile)
-
-		return
+		delete(c.mutation.metaFiles, name)
+		v2.GCSnapshotFileDeletionCounter.Inc()
 	}
-
-	for _, metaFile := range metaFiles {
-		switch metaFile.GetExt() {
-		case ioutil.SnapshotExt:
-			if maxSnapFile, maxSnapEnd, err = doDeleteFileFn(
-				metaFile.GetName(), metaFile.GetEnd(), maxSnapFile, &maxSnapEnd,
-			); err != nil {
-				return err
-			}
-		case ioutil.AcctExt:
-			if maxAcctFile, maxAcctEnd, err = doDeleteFileFn(
-				metaFile.GetName(), metaFile.GetEnd(), maxAcctFile, &maxAcctEnd,
-			); err != nil {
-				return err
-			}
-		}
-	}
-	if len(metaFiles) != prevNum {
-		var w bytes.Buffer
-		for _, v := range metaFiles {
-			w.WriteString(fmt.Sprintf("%s,", v.AsString("GCFile")))
-		}
-		logutil.Info(
-			"GC-TRACE-DELETE-SNAPSHOT-FILES",
-			zap.String("task", c.TaskNameLocked()),
-			zap.Int("left-len", len(metaFiles)),
-			zap.String("left-files", w.String()),
-		)
-	}
-
-	return c.mutSetNewMetaFilesLocked(metaFiles)
+	return nil
 }
 
 // when call this function: at least one incremental checkpoint has been scanned
@@ -1724,6 +1675,15 @@ func (c *checkpointCleaner) Process(
 	return
 }
 
+// Checkpoints may share a boundary or start at the next logical timestamp.
+func hasCheckpointGap(end, start types.TS) bool {
+	if end.IsEmpty() {
+		return !start.IsEmpty()
+	}
+	next := end.Next()
+	return start.GT(&next)
+}
+
 // tryScanLocked scans the incremental checkpoints and tries to create a new GC window
 // it will update `mutation.scanned` and `mutation.metaFiles`
 // it will update the scan watermark
@@ -1738,64 +1698,54 @@ func (c *checkpointCleaner) tryScanLocked(
 		v2.TaskGCScanDurationHistogram.Observe(time.Since(scanStart).Seconds())
 	}()
 
-	tryGC = true
-	// get the max scanned timestamp
-	var maxScannedTS types.TS
-	if scanWaterMark := c.GetScanWaterMark(); scanWaterMark != nil {
-		maxScannedTS = scanWaterMark.GetEnd()
+	tryGC = c.catalogCaughtUpLocked()
+	var scanned types.TS
+	if mark := c.GetScanWaterMark(); mark != nil {
+		scanned = mark.GetEnd()
 	}
-	candidates := make([]*checkpoint.CheckpointEntry, 0)
-	if maxScannedTS.IsEmpty() {
-		maxGCkp := c.checkpointCli.MaxGlobalCheckpoint()
-		minCkp := c.checkpointCli.MinIncrementalCheckpoint()
-		var start types.TS
-		if minCkp != nil {
-			start = minCkp.GetStart()
+	limit := c.config.maxScanCheckpointCount
+	ckps := c.checkpointCli.ICKPSeekLT(scanned, limit)
+	// Checkpoint GC may remove a prefix between recovery batches. Resume
+	// from its compacted end, never from a global checkpoint that can omit
+	// dropped tables still present in the retained incrementals.
+	var prefix *checkpoint.CheckpointEntry
+	gap := len(ckps) > 0 && hasCheckpointGap(scanned, ckps[0].GetStart())
+	if gap || (len(ckps) == 0 && (scanned.IsEmpty() || !tryGC)) {
+		compacted := c.checkpointCli.GetCompacted()
+		var end types.TS
+		if compacted != nil {
+			end = compacted.GetEnd()
 		}
-		if !start.IsEmpty() && maxGCkp != nil {
-			maxScannedTS = maxGCkp.GetEnd()
-			cpt := c.checkpointCli.GetCompacted()
-			if cpt == nil {
-				logutil.Info("GC-PANIC-REBUILD-TABLE",
-					zap.String("max gCkp", maxGCkp.String()),
-					zap.String("start", start.ToString()))
-			} else {
-				candidates = append(candidates, cpt)
+		if end.GT(&scanned) {
+			prefix = compacted
+			ckps = c.checkpointCli.ICKPSeekLT(end, limit)
+			if len(ckps) > 0 && hasCheckpointGap(end, ckps[0].GetStart()) {
+				return nil, false
 			}
-			candidates = append(candidates, maxGCkp)
-			gcWaterMark := c.GetGCWaterMark()
-			if gcWaterMark != nil {
-				logutil.Warn("GC-PANIC-REBUILD-GC-WATER-MARK",
-					zap.String("max gCkp", maxGCkp.String()),
-					zap.String("gcWaterMark", gcWaterMark.String()))
-			}
-			c.updateGCWaterMark(maxGCkp)
 			tryGC = false
+		} else if gap && (!scanned.IsEmpty() || c.checkpointCli.MaxGlobalCheckpoint() != nil) {
+			// Before the first global, the initial incremental may start above zero.
+			return nil, false
 		}
 	}
 
-	// get up to maxScanCheckpointCount incremental checkpoints starting from the max scanned timestamp
-	ckps := c.checkpointCli.ICKPSeekLT(maxScannedTS, c.config.maxScanCheckpointCount)
-
-	// quick return if there is no incremental checkpoint
-	if len(ckps) == 0 && len(candidates) == 0 {
-		return
-	}
-
-	// filter out the incremental checkpoints that do not meet the requirements
-	for _, ckp := range ckps {
-		if checker != nil {
-			if !checker(ckp) {
-				continue
-			}
-		} else {
-			if !c.checkExtras(ckp) {
-				continue
-			}
+	// The watermark certifies the entire prefix, including across retries.
+	// Never skip a missing or ineligible checkpoint to consume a later one.
+	candidates := ckps
+	for i, ckp := range ckps {
+		if i > 0 && hasCheckpointGap(ckps[i-1].GetEnd(), ckp.GetStart()) {
+			tryGC = false
+			candidates = ckps[:i]
+			break
 		}
-		candidates = append(candidates, ckp)
+		if (checker != nil && !checker(ckp)) || (checker == nil && !c.checkExtras(ckp)) {
+			candidates = ckps[:i]
+			break
+		}
 	}
-
+	if prefix != nil {
+		candidates = append([]*checkpoint.CheckpointEntry{prefix}, candidates...)
+	}
 	if len(candidates) == 0 {
 		return
 	}
@@ -2011,76 +1961,68 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 			zap.String("snapshot-detail", c.mutation.snapshotMeta.String()))
 	}()
 
+	start, end := ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd()
 	var snapshotFile, accountFile ioutil.TSRangeFile
-	newFiles = make([]string, 0, 3)
-	saveSnapshot := func() (err2 error) {
-		select {
-		case <-ctx.Done():
-			err2 = context.Cause(ctx)
-			return
-		default:
-		}
-		name := ioutil.EncodeSnapshotMetadataName(
-			ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd(),
-		)
-		if snapSize, err2 = c.mutation.snapshotMeta.SaveMeta(
-			ioutil.MakeGCFullName(name),
-			c.fs,
-		); err2 != nil {
-			logutil.Error(
-				"GC-SAVE-SNAPSHOT-META-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err2),
-			)
-			return
-		}
-		newFiles = append(newFiles, ioutil.MakeGCFullName(name))
-		snapshotFile = ioutil.NewTSRangeFile(
-			name,
-			ioutil.SnapshotExt,
-			ckps[0].GetStart(),
-			ckps[len(ckps)-1].GetEnd(),
-		)
-		name = ioutil.EncodeAcctMetadataName(
-			ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd(),
-		)
-		if tableSize, err2 = c.mutation.snapshotMeta.SaveTableInfo(
-			ioutil.MakeGCFullName(name),
-			c.fs,
-		); err2 != nil {
-			logutil.Error(
-				"GC-SAVE-TABLE-META-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err2),
-			)
-		}
-		newFiles = append(newFiles, ioutil.MakeGCFullName(name))
-		accountFile = ioutil.NewTSRangeFile(
-			name,
-			ioutil.AcctExt,
-			ckps[0].GetStart(),
-			ckps[len(ckps)-1].GetEnd(),
-		)
-		return
-	}
-
-	gcWindow = NewGCWindow(c.mp, c.fs)
 	var gcMetaFile string
-	if gcMetaFile, err = gcWindow.ScanCheckpoints(
-		ctx,
-		ckps,
-		c.getCkpReader,
-		c.mutUpdateSnapshotMetaLocked,
-		saveSnapshot,
-		memoryBuffer,
-	); err != nil {
+	newFiles = make([]string, 0, 3)
+	gcWindow = NewGCWindow(c.mp, c.fs)
+	err = c.mutation.snapshotMeta.ApplyScan(!ckps[0].IsIncremental(), func(next *logtail.SnapshotMeta) error {
+		update := func(ckp *checkpoint.CheckpointEntry, data *logtail.CKPReader) error {
+			if ckp.IsCompact() {
+				return next.UpdateCompacted(ctx, c.fs, data, ckp.GetStart(), ckp.GetEnd(), c.TaskNameLocked())
+			}
+			return next.Update(ctx, c.fs, data, ckp.GetStart(), ckp.GetEnd(), c.TaskNameLocked())
+		}
+		save := func() error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			var saveErr error
+			name := ioutil.EncodeSnapshotMetadataName(start, end)
+			if snapSize, saveErr = next.SaveMeta(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
+				logutil.Error("GC-SAVE-SNAPSHOT-META-ERROR",
+					zap.String("task", c.TaskNameLocked()), zap.Error(saveErr))
+				return saveErr
+			}
+			if snapSize > 0 {
+				newFiles = append(newFiles, ioutil.MakeGCFullName(name))
+				snapshotFile = ioutil.NewTSRangeFile(name, ioutil.SnapshotExt, start, end)
+			}
+			name = ioutil.EncodeAcctMetadataName(start, end)
+			if tableSize, saveErr = next.SaveTableInfo(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
+				logutil.Error("GC-SAVE-TABLE-META-ERROR",
+					zap.String("task", c.TaskNameLocked()), zap.Error(saveErr))
+				return saveErr
+			}
+			if tableSize > 0 {
+				newFiles = append(newFiles, ioutil.MakeGCFullName(name))
+				accountFile = ioutil.NewTSRangeFile(name, ioutil.AcctExt, start, end)
+			}
+			return nil
+		}
+		var scanErr error
+		gcMetaFile, scanErr = gcWindow.ScanCheckpoints(ctx, ckps, c.getCkpReader, update, save, memoryBuffer)
+		return scanErr
+	})
+	if err != nil {
 		gcWindow.Close()
-		gcWindow = nil
-		return
+		// WriteEnd can publish the GC window and then return an error (for
+		// example, after a directory sync failure). If it returned a name, keep
+		// the snapshot and table index because Replay may observe that window.
+		// Before WriteEnd there is no durable window, so those dependencies can
+		// be removed safely.
+		if gcMetaFile == "" && len(newFiles) > 0 {
+			err = errors.Join(err, c.fs.Delete(context.WithoutCancel(ctx), newFiles...))
+		}
+		return nil, nil, err
 	}
 	newFiles = append(newFiles, ioutil.MakeFullName(gcWindow.dir, gcMetaFile))
-	c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
-	c.mutAddMetaFileLocked(accountFile.GetName(), accountFile)
+	if snapSize > 0 {
+		c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
+	}
+	if tableSize > 0 {
+		c.mutAddMetaFileLocked(accountFile.GetName(), accountFile)
+	}
 	c.mutAddMetaFileLocked(
 		gcMetaFile,
 		ioutil.NewTSRangeFile(
@@ -2091,20 +2033,6 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 		),
 	)
 	return
-}
-
-func (c *checkpointCleaner) mutUpdateSnapshotMetaLocked(
-	ckp *checkpoint.CheckpointEntry,
-	data *logtail.CKPReader,
-) error {
-	return c.mutation.snapshotMeta.Update(
-		c.ctx,
-		c.fs,
-		data,
-		ckp.GetStart(),
-		ckp.GetEnd(),
-		c.TaskNameLocked(),
-	)
 }
 
 // checkGCDelitionAlert checks if GC has not deleted any files in 4 hours

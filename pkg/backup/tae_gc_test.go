@@ -16,6 +16,12 @@ package backup
 
 import (
 	"context"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"path"
 	"strconv"
 	"testing"
 
@@ -168,4 +174,87 @@ func csvFieldForPath(t *testing.T, rows [][]string, path string, field int) stri
 	}
 	t.Fatalf("CSV row for %q not found", path)
 	return ""
+}
+
+func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
+	ctx := t.Context()
+	fs := newBackupMemoryFS(t, "compacted")
+	defer fs.Close(context.Background())
+	end := types.BuildTS(30, 0)
+	name := path.Clean(ioutil.EncodeCompactCKPMetadataFullName(types.TS{}, end))
+	mp := common.CheckpointAllocator
+	b := ckputil.NewObjectListBatch()
+	defer b.Clean(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	segment := objectio.NewSegmentid()
+	add := func(kind int8, appendable, retired bool) string {
+		t.Helper()
+		id := *objectio.BuildObjectName(segment, uint16(b.Vecs[0].Length())).ObjectId()
+		stats := objectio.NewObjectStatsWithObjectID(&id, appendable, false, false)
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+		packer.Reset()
+		ckputil.EncodeCluser(packer, catalog.MO_TABLES_ID, kind, &id, false)
+		var drop types.TS
+		if retired {
+			drop = types.BuildTS(28, 0)
+		}
+		for i, value := range []any{uint32(0), uint64(catalog.MO_CATALOG_ID), uint64(catalog.MO_TABLES_ID),
+			kind, stats[:], types.BuildTS(1, 0), drop, packer.Bytes()} {
+			require.NoError(t, vector.AppendAny(b.Vecs[i], value, false, mp))
+		}
+		return stats.ObjectName().String()
+	}
+	appendable := add(ckputil.ObjectType_Data, true, true)
+	retired := add(ckputil.ObjectType_Data, false, true)
+	liveMask := add(ckputil.ObjectType_Tombstone, false, false)
+	retiredMask := add(ckputil.ObjectType_Tombstone, false, true)
+	b.SetRowCount(4)
+	sinker := ckputil.NewDataSinker(mp, fs)
+	defer sinker.Close()
+	require.NoError(t, sinker.Write(ctx, b))
+	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
+	index, _, err := data.Sync(ctx, fs)
+	require.NoError(t, err)
+	writeMeta := func(name string, start, end types.TS, kind checkpoint.EntryType) {
+		t.Helper()
+		meta := containers.NewBatch()
+		defer meta.Close()
+		values := []any{
+			start, end, []byte(index), kind == checkpoint.ET_Incremental, uint32(logtail.CheckpointCurrentVersion),
+			[]byte(index), uint64(0), uint64(0), int8(kind), []byte(nil),
+		}
+		for col, v := range values {
+			vec := containers.MakeVector(checkpoint.CheckpointSchema.Types()[col], mp)
+			meta.AddVector(checkpoint.CheckpointSchema.Attrs()[col], vec)
+			vec.Append(v, false)
+		}
+		writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, name, fs)
+		require.NoError(t, err)
+		_, err = writer.Write(containers.ToCNBatch(meta))
+		require.NoError(t, err)
+		_, err = writer.WriteEnd(ctx)
+		require.NoError(t, err)
+	}
+	writeMeta(name, types.TS{}, end, checkpoint.ET_Compacted)
+	files := make(map[string]*objectio.BackupObject)
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, []*taeFile{{path: name}}, nil, files))
+	for _, key := range []string{index.Name().String(), appendable, retired, liveMask} {
+		require.Contains(t, files, key)
+		require.True(t, files[key].NeedCopy)
+	}
+	require.NotContains(t, files, retiredMask)
+
+	// Without a compacted root, a newer incremental can carry DDL
+	// that is absent from the last global. It needs only appendable rows.
+	globalEnd := types.BuildTS(10, 0)
+	global := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, globalEnd))
+	inc := path.Clean(ioutil.EncodeCKPMetadataFullName(globalEnd, end))
+	writeMeta(global, types.TS{}, globalEnd, checkpoint.ET_Global)
+	writeMeta(inc, globalEnd, end, checkpoint.ET_Incremental)
+	files = make(map[string]*objectio.BackupObject)
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, []*taeFile{{path: inc}, {path: global}}, nil, files))
+	require.Contains(t, files, appendable)
+	require.NotContains(t, files, retired)
+	require.NotContains(t, files, liveMask)
 }

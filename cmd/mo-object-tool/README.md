@@ -336,3 +336,35 @@ Object commands:
 
 Local mode treats paths as local filesystem paths. Remote mode treats object
 names as paths relative to the selected fileservice root.
+
+## Export a GC account index for 4.2.9
+
+Use `ckp export-acct-429` on an offline copy of a GC `.acct` file. The
+4.2.9 reader expects all table rows in block zero and rejects extra table
+pages. The command combines those pages and preserves the special indexes.
+A normal GC scan continues to use paged writes.
+
+**Do not start a 4.2.9 TN directly on a paged catalog.** This export only
+addresses the account file layout. Old binaries cannot replay pending
+catalog references in the newer `.snap` files. The command cannot make a
+downgrade PITR-safe or recover objects already deleted by GC.
+
+1. Stop writers and take a consistent backup of the entire shared data
+   directory. Work in a separate offline copy. Keep the original backup.
+2. Use the tool built from the newer revision. Export each retained
+   `gc/*.acct` file into a separate directory, preserving its basename.
+   For DISK-V2 files or raw objects downloaded from S3, run
+
+   ```bash
+   mkdir -p exported
+   for file in offline/gc/*.acct; do
+     ./mo-tool ckp export-acct-429 --local2 "$file" "exported/$(basename "$file")" || exit 1
+   done
+   ```
+
+   Use `--local` for CRC-framed DISK files. The destination must support
+   hard links. Existing outputs are never replaced. Allow memory for the
+   entire uncompressed table index during conversion.
+3. Use the exported files only in an isolated restore copy under the same
+   GC paths. Verify startup, GC and reads at the required recovery points
+   with the intended binary before deciding whether to proceed.

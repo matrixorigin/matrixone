@@ -16,7 +16,6 @@ package logtail
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,8 +34,9 @@ import (
 
 // moTablesRow is a create or a drop of the table with this ID at this time.
 type moTablesRow struct {
-	tid uint64
-	ts  int64
+	tid  uint64
+	ts   int64
+	name string
 }
 
 // moTablesObject is an appendable object of mo_tables.
@@ -47,10 +47,11 @@ type moTablesObject struct {
 }
 
 type moTablesTest struct {
-	t  *testing.T
-	fs fileservice.FileService
-	mp *mpool.MPool
-	sm *SnapshotMeta
+	t    *testing.T
+	fs   fileservice.FileService
+	mp   *mpool.MPool
+	sm   *SnapshotMeta
+	rows map[uint64]types.Rowid
 }
 
 func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow) moTablesObject {
@@ -73,16 +74,20 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 		packer.Reset()
 		packer.EncodeUint32(1)
 		packer.EncodeStringType([]byte("db"))
-		packer.EncodeStringType([]byte(fmt.Sprintf("t%d", row.tid)))
+		packer.EncodeStringType([]byte(row.name))
 		for i := range typs {
 			var value any
 			switch {
 			case kind == ckputil.ObjectType_Tombstone && i == 0:
-				value = types.Rowid{}
+				value = m.rows[row.tid]
 			case kind == ckputil.ObjectType_Tombstone, i == catalog.MO_TABLES_CPKEY_IDX:
 				value = packer.Bytes()
 			case i == catalog.MO_TABLES_REL_ID_IDX:
 				value = row.tid
+			case i == catalog.MO_TABLES_REL_NAME_IDX:
+				value = []byte(row.name)
+			case i == catalog.MO_TABLES_RELDATABASE_IDX:
+				value = []byte("db")
 			case i == catalog.MO_TABLES_RELDATABASE_ID_IDX:
 				value = uint64(100)
 			case i == catalog.MO_TABLES_ACCOUNT_ID_IDX:
@@ -100,7 +105,14 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 	require.NoError(m.t, err)
 	_, _, err = writer.Sync(m.t.Context())
 	require.NoError(m.t, err)
-	return moTablesObject{kind: kind, stats: writer.GetObjectStats(objectio.WithAppendable()), create: create, drop: drop}
+	stats := writer.GetObjectStats(objectio.WithAppendable())
+	if kind == ckputil.ObjectType_Data {
+		block := stats.ConstructBlockId(0)
+		for i, row := range rows {
+			m.rows[row.tid] = types.NewRowid(&block, uint32(i))
+		}
+	}
+	return moTablesObject{kind: kind, stats: stats, create: create, drop: drop}
 }
 
 // scan consumes a checkpoint. Like a real one, it has an object only if it was
@@ -135,7 +147,7 @@ func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
 	require.NoError(m.t, err)
 	reader := NewCKPReader(CheckpointCurrentVersion, location, m.mp, m.fs)
 	require.NoError(m.t, reader.ReadMeta(ctx))
-	require.NoError(m.t, m.sm.updateTableInfo(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0)))
+	require.NoError(m.t, m.sm.updateTableInfo(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), false))
 }
 
 // protected tells if GC keeps the files of the table for a snapshot of its account.
@@ -151,7 +163,7 @@ func newMoTablesTest(t *testing.T) *moTablesTest {
 	fs, err := fileservice.NewMemoryFS("mo-tables", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(context.Background()) })
-	return &moTablesTest{t: t, fs: fs, mp: common.DebugAllocator, sm: NewSnapshotMeta()}
+	return &moTablesTest{t: t, fs: fs, mp: common.DebugAllocator, sm: NewSnapshotMeta(), rows: make(map[uint64]types.Rowid)}
 }
 
 // The objects of mo_tables are flushed late: they are open for the whole second
@@ -161,8 +173,10 @@ func newMoTablesTest(t *testing.T) *moTablesTest {
 func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 	m := newMoTablesTest(t)
 	objects := []moTablesObject{
-		m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{1001, 5}, moTablesRow{1002, 13}, moTablesRow{1003, 14}, moTablesRow{1004, 24}),
-		m.object(ckputil.ObjectType_Tombstone, 8, 25, moTablesRow{1009, 8}, moTablesRow{1002, 17}, moTablesRow{1001, 18}, moTablesRow{1004, 25}),
+		m.object(ckputil.ObjectType_Data, 5, 25,
+			moTablesRow{1001, 5, "t1001"}, moTablesRow{1002, 13, "t1002"}, moTablesRow{1003, 14, "t1003"}, moTablesRow{1004, 24, "t1004"}),
+		m.object(ckputil.ObjectType_Tombstone, 8, 25,
+			moTablesRow{1009, 8, "t1009"}, moTablesRow{1002, 17, "t1002"}, moTablesRow{1001, 18, "t1001"}, moTablesRow{1004, 25, "t1004"}),
 	}
 	dropAt := func(tid uint64) types.TS {
 		require.Contains(t, m.sm.tableIDIndex, tid)
@@ -192,28 +206,53 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 	require.Equal(t, types.TS{}, dropAt(1003))
 	// A tombstone at the time an object is dropped was only moved by the flush.
 	require.Equal(t, types.TS{}, dropAt(1004))
-	require.Empty(t, m.sm.openObjects)
-	require.Empty(t, m.sm.laterDrops)
+	require.Empty(t, m.sm.pendingCatalog.objects)
+	require.Empty(t, m.sm.pendingCatalog.tombstones)
 }
 
-// If GC restarts while the objects are open, it may keep the files of a dropped
-// table, but it must not take a live table as dropped.
+func (m *moTablesTest) restart() {
+	m.t.Helper()
+	_, err := m.sm.SaveTableInfo("gc/window.acct", m.fs)
+	require.NoError(m.t, err)
+	_, err = m.sm.SaveMeta("gc/window.snap", m.fs)
+	require.NoError(m.t, err)
+	m.sm = NewSnapshotMeta()
+	require.NoError(m.t, m.sm.ReadTableInfo(m.t.Context(), "gc/window.acct", m.fs))
+	require.NoError(m.t, m.sm.ReadMeta(m.t.Context(), "gc/window.snap", m.fs))
+}
+
 func TestTablesOfOpenObjectAfterRestart(t *testing.T) {
 	m := newMoTablesTest(t)
 	objects := []moTablesObject{
-		m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{1001, 5}, moTablesRow{1002, 13}, moTablesRow{1003, 24}),
-		m.object(ckputil.ObjectType_Tombstone, 8, 25, moTablesRow{1009, 8}, moTablesRow{1002, 17}),
+		m.object(ckputil.ObjectType_Data, 5, 25,
+			moTablesRow{1001, 5, "t1001"}, moTablesRow{1002, 13, "t1002"}, moTablesRow{1003, 24, "t1003"}),
+		m.object(ckputil.ObjectType_Tombstone, 8, 25,
+			moTablesRow{1009, 8, "t1009"}, moTablesRow{1002, 17, "t1002"}),
 	}
 	m.scan(1, 10, objects...)
-	const file = "gc/tables"
-	_, err := m.sm.SaveTableInfo(file, m.fs)
-	require.NoError(t, err)
-	m.sm = NewSnapshotMeta()
-	require.NoError(t, m.sm.ReadTableInfo(t.Context(), file, m.fs))
+	m.restart()
 	m.scan(11, 20, objects...)
 	require.True(t, m.protected(1002, 15))
 	m.scan(21, 30, objects...)
-	for _, tid := range []uint64{1001, 1002, 1003} {
-		require.True(t, m.protected(tid, 26), tid)
-	}
+	require.True(t, m.protected(1001, 26))
+	require.False(t, m.protected(1002, 26))
+	require.True(t, m.protected(1003, 26))
+}
+
+func TestOpenObjectReusedNameAfterRestart(t *testing.T) {
+	m := newMoTablesTest(t)
+	// The second CREATE is in the same physical object, but the DROP
+	// of the first owner will only appear in the next checkpoint.
+	data := m.object(ckputil.ObjectType_Data, 5, 25,
+		moTablesRow{1001, 5, "t"}, moTablesRow{1002, 13, "t"})
+	drop := m.object(ckputil.ObjectType_Tombstone, 12, 27, moTablesRow{1001, 12, "t"})
+	m.scan(1, 10, data, drop)
+	require.True(t, m.protected(1001, 9))
+	require.NotContains(t, m.sm.tableIDIndex, uint64(1002))
+	m.restart()
+	require.NotContains(t, m.sm.tableIDIndex, uint64(1002))
+	m.scan(11, 20, data, drop)
+	require.True(t, m.protected(1001, 9))
+	require.True(t, m.protected(1002, 15))
+	require.False(t, m.protected(1001, 15))
 }
