@@ -218,36 +218,67 @@ func (r *witnessReader) classify(ctx context.Context, b *batch.Batch, marked boo
 	if !marked || k.IsConst() || k.IsDict() || k.HasNull() {
 		return r.save(ctx, b, n, n)
 	}
-	bounds := r.key.bounds(r.bounds[:0], k, n)
+	bounds, ordered := r.key.bounds(r.bounds[:0], k, n)
 	r.bounds = bounds
-	if len(bounds) == 0 {
+	if !ordered {
 		return r.save(ctx, b, n, n)
 	}
-	if err := r.save(ctx, b, bounds[0], bounds[len(bounds)-1]); err != nil {
-		return err
+	firstEnd, lastStart := n, n
+	if len(bounds) != 0 {
+		firstEnd, lastStart = bounds[0], bounds[len(bounds)-1]
 	}
 	for _, a := range []*vector.Vector{v, x, y} {
 		if a.IsConst() || a.IsDict() || a.HasNull() {
 			for i := 1; i < len(bounds); i++ {
 				r.nullableGroup(v, x, y, bounds[i-1], bounds[i])
 			}
-			return nil
+			return r.save(ctx, b, firstEnd, lastStart)
 		}
 	}
 	r.value.classify(r, bounds, v, x, y)
-	return nil
+	// Each certified edge is a single run. Read the key only once,
+	// even if one group covers the entire block.
+	var edges [2]witnessRow
+	edges[0] = r.value.edge(v, x, y, 0, firstEnd)
+	edges[0].key = r.key.read(k, 0)
+	r.deferred += int64(firstEnd + n - lastStart)
+	if lastStart == n {
+		return r.set.add(ctx, edges[:1])
+	}
+	edges[1] = r.value.edge(v, x, y, lastStart, n)
+	edges[1].key = r.key.read(k, lastStart)
+	return r.set.add(ctx, edges[:])
 }
 
-func keyBounds[T cmp.Ordered](bounds []int, keys []T) []int {
+func summarizeEdge[T witnessInteger](v, x, y *vector.Vector, lo, hi int) witnessRow {
+	values := vector.MustFixedColNoTypeCheck[T](v)
+	left, right := vector.MustFixedColNoTypeCheck[int32](x), vector.MustFixedColNoTypeCheck[int32](y)
+	a := witnessRow{value: int64(values[lo])}
+	for i := lo; i < hi; i++ {
+		val := int64(values[i])
+		a.different = a.different || val != a.value
+		if left[i] > right[i] {
+			if a.copies != 0 && val != a.value {
+				a.conflict = true
+				break
+			}
+			a.value = val
+			a.copies++
+		}
+	}
+	return a
+}
+
+func keyBounds[T cmp.Ordered](bounds []int, keys []T) ([]int, bool) {
 	for i := 1; i < len(keys); i++ {
 		if keys[i] != keys[i-1] {
 			if keys[i] < keys[i-1] {
-				return bounds[:0]
+				return bounds[:0], false
 			}
 			bounds = append(bounds, i)
 		}
 	}
-	return bounds
+	return bounds, true
 }
 
 func classifyValues[T witnessInteger](r *witnessReader, bounds []int, v, x, y *vector.Vector) {
@@ -286,7 +317,8 @@ type witnessInteger interface {
 type witnessOps struct {
 	read     func(*vector.Vector, int) int64
 	append   func(*vector.Vector, int64, *mpool.MPool) error
-	bounds   func([]int, *vector.Vector, int) []int
+	bounds   func([]int, *vector.Vector, int) ([]int, bool)
+	edge     func(*vector.Vector, *vector.Vector, *vector.Vector, int, int) witnessRow
 	classify func(*witnessReader, []int, *vector.Vector, *vector.Vector, *vector.Vector)
 }
 
@@ -296,7 +328,8 @@ func integerOps[T witnessInteger]() witnessOps {
 	return witnessOps{
 		read:   func(v *vector.Vector, i int) int64 { return int64(vector.GetFixedAtNoTypeCheck[T](v, i)) },
 		append: func(v *vector.Vector, a int64, mp *mpool.MPool) error { return vector.AppendFixed(v, T(a), false, mp) },
-		bounds: func(b []int, v *vector.Vector, n int) []int {
+		edge:   summarizeEdge[T],
+		bounds: func(b []int, v *vector.Vector, n int) ([]int, bool) {
 			return keyBounds(b, vector.MustFixedColNoTypeCheck[T](v)[:n])
 		},
 		classify: classifyValues[T],

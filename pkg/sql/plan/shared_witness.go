@@ -231,9 +231,10 @@ func witnessPair(p *localDomainProof, n *pb.Node) (witnessMatch, bool) {
 		}
 		if eq {
 			// A wide integer span can hide very few keys. With large
-			// average groups the ordinary joins often probe only a tiny
-			// candidate set. Decline unknown or low distinct counts.
-			if !(e.Ndv >= probe.Stats.GetTableCnt()/32) || math.IsInf(e.Ndv, 0) {
+			// average groups the ordinary joins can probe just a few
+			// candidates. Cost the shared pass only in the measured
+			// regime of small groups (at most eight rows on average).
+			if !(e.Ndv >= probe.Stats.GetTableCnt()/8) || math.IsInf(e.Ndv, 0) {
 				return m, false
 			}
 			m.k = col

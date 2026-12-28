@@ -55,7 +55,7 @@ func TestWitnessPlans(t *testing.T) {
 		"null aware":     func(q *pb.Query) { q.Nodes[spec.Anti].NullAwareList = true },
 		"sparse keys": func(q *pb.Query) {
 			for _, pred := range q.Nodes[spec.Semi].OnList {
-				pred.Ndv = 96
+				pred.Ndv = q.Nodes[spec.Scan].Stats.TableCnt / 16
 			}
 		},
 		"missing distinct count": func(q *pb.Query) {
