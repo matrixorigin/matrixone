@@ -571,13 +571,34 @@ func (op *opBuiltInJsonContainsPath) getPath(pathVec *vector.Vector, wrapper vec
 	return &path, false, nil
 }
 
+// Only scan rejected text. Never copy the document or raw parser error
+// into a client diagnostic.
+func jsonDocumentError(ctx context.Context, data []byte, arg int, name string) error {
+	var raw json.RawMessage
+	if e, ok := json.Unmarshal(data, &raw).(*json.SyntaxError); ok {
+		offset := e.Offset - 1
+		reason := "Invalid value."
+		switch {
+		case len(bytes.TrimSpace(data)) == 0:
+			reason = "The document is empty."
+			offset = int64(len(data))
+		case strings.Contains(e.Error(), "object key string"):
+			reason = "Missing a name for object member."
+		case strings.Contains(e.Error(), "unexpected end"):
+			offset = int64(len(data))
+		}
+		return moerr.NewInvalidJSONTextAt(ctx, arg, name, reason, offset)
+	}
+	return moerr.NewInvalidJSONTextInParam(ctx, arg, name)
+}
+
 func parseJSONDocumentArgument(ctx context.Context, data []byte, isJSON bool, argument int, function string) (bytejson.ByteJson, error) {
 	if isJSON {
 		return types.DecodeJson(data), nil
 	}
 	document, err := types.ParseSliceToByteJson(data)
 	if err != nil {
-		return bytejson.Null, moerr.NewInvalidJSONTextInParam(ctx, argument, function)
+		return bytejson.Null, jsonDocumentError(ctx, data, argument, function)
 	}
 	return document, nil
 }
@@ -1022,9 +1043,9 @@ func (op *opBuiltInJsonExtract) buildOnePath(paramWrappers []vector.FunctionPara
 		}
 
 		strs[j] = string(pathBytes)
-		p, err := types.ParseStringToPath(strs[j])
+		p, offset, err := bytejson.ParseJsonPathWithOffset(strs[j])
 		if err != nil {
-			return err
+			return moerr.NewInvalidJSONPathAt(context.Background(), offset)
 		}
 		paths[j] = &p
 	}
@@ -1058,7 +1079,7 @@ func (op *opBuiltInJsonExtract) jsonExtract(parameters []*vector.Vector, result 
 
 	// build all paths
 	if err = op.buildPath(parameters, length, selectList); err != nil {
-		return moerr.NewInvalidJSONPath(proc.Ctx)
+		return err
 	}
 
 	if op.simple {
@@ -1099,7 +1120,7 @@ func (op *opBuiltInJsonExtract) jsonExtract(parameters []*vector.Vector, result 
 		} else {
 			out, exists, err := fn(jsonBytes, paths)
 			if err != nil {
-				return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_extract")
+				return jsonDocumentError(proc.Ctx, jsonBytes, 1, "json_extract")
 			}
 			if !exists {
 				if err = rs.AppendBytes(nil, true); err != nil {
@@ -2502,7 +2523,7 @@ func jsonKeysRoot(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 			bj = types.DecodeJson(v)
 		}
 		if err != nil {
-			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_keys")
+			return jsonDocumentError(proc.Ctx, v, 1, "json_keys")
 		}
 		keysArray, err := buildJsonKeysArray(bj)
 		if err != nil || keysArray.IsNull() {
@@ -2550,7 +2571,7 @@ func jsonKeysWithPath(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 			bj, err = types.ParseSliceToByteJson(jsonBytes)
 		}
 		if err != nil {
-			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_keys")
+			return jsonDocumentError(proc.Ctx, jsonBytes, 1, "json_keys")
 		}
 		path, err := types.ParseStringToPath(string(pathBytes))
 		if err != nil {

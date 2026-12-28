@@ -791,6 +791,11 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 				}
 				if !otherNull {
 					expr := functionUtil.QuickBytesToStr(v1)
+					// MySQL checks constant return options at bind time. For a
+					// row expression, any nonzero value requests the end position.
+					if resOp != 0 && !parameters[4].IsConst() {
+						resOp = 1
+					}
 					index, err := op.regMap.regularInstrWithMatchType(pat, expr, pos, ocur, resOp, pureMatchType)
 					if err != nil {
 						return err
@@ -1931,18 +1936,11 @@ func (rs *regexpSet) validateRegexpBeforeNullableResult(pat, pureMatchType, func
 	return nil
 }
 
-func regexpRangeError(pos int64, err error) error {
-	if pos < 1 {
-		return moerr.WithMySQLDiagnostic(err, moerr.ER_WRONG_PARAMETERS_TO_NATIVE_FCT, "42000")
-	}
-	return moerr.WithMySQLDiagnostic(err, moerr.ER_REGEXP_INDEX_OUTOFBOUNDS_ERROR, "HY000")
-}
-
 func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64) (match bool, substr string, err error) {
 	// Preserve legacy 4.2-dev range-before-compile precedence for 2/3/4-arg arities.
 	start := regexpStartOffset(str, pos)
 	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
-		return false, "", regexpRangeError(pos, moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str)))
+		return false, "", moerr.NewRegexpPositionError(context.Background(), "regexp_substr", pos)
 	}
 	reg, ext, err := rs.compileRegexpForSubject(pat, "", str, regexp2MaxPatternBytes)
 	if err != nil {
@@ -1956,7 +1954,7 @@ func regularSubstrWithCompiled(reg *regexp.Regexp, ext *regexp2.Regexp, str stri
 	// A position immediately after the last character is searchable;
 	// offsets beyond it map to the same byte offset but remain invalid.
 	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
-		return false, "", regexpRangeError(pos, moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str)))
+		return false, "", moerr.NewRegexpPositionError(context.Background(), "regexp_substr", pos)
 	}
 	return regexpSubstrFrom(reg, ext, str, start, occurrence)
 }
@@ -1991,7 +1989,7 @@ func (rs *regexpSet) regularReplaceWithMatchType(pat string, str string, repl st
 	}
 	start := regexpStartOffset(str, pos)
 	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
-		return "", regexpRangeError(pos, moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str)))
+		return "", moerr.NewRegexpPositionError(context.Background(), "regexp_replace", pos)
 	}
 	// check occurrence
 	if occurrence < 0 {
@@ -2062,7 +2060,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 	}
 	// check position
 	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
-		return 0, moerr.WithMySQLDiagnostic(moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str)), moerr.ER_REGEXP_INDEX_OUTOFBOUNDS_ERROR, "HY000")
+		return 0, moerr.NewRegexpPositionError(context.Background(), "regexp_instr", pos)
 	}
 	// check occurrence
 	if occurrence < 1 {
@@ -2070,7 +2068,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 	}
 	// check retOption
 	if retOption < 0 || retOption > 1 {
-		return 0, moerr.WithMySQLDiagnostic(moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return option %d", retOption), moerr.ER_WRONG_ARGUMENTS, "HY000")
+		return 0, moerr.NewRegexpReturnOptionError(context.Background())
 	}
 
 	// The start position defines the input to the matcher, including its

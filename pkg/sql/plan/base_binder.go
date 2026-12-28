@@ -4271,7 +4271,7 @@ func (b *baseBinder) bindFuncWithArgs(
 	// Reuse the integer conversion for signed, decimal and quoted constants.
 	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
 		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
-			return nil, moerr.NewWrongArguments(b.GetContext(), name)
+			return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
 		}
 	}
 	b.bindEnumVariableTypes(args)
