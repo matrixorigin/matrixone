@@ -3707,10 +3707,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 					}
 					applyExpr = anded
 				}
-				applied, ifErr := BindFuncExprImplByPlanExpr(
-					builder.GetContext(), "if", []*plan.Expr{
-						applyExpr, valueExpr, candidateProject[newPos],
-					})
+				applied, ifErr := builder.selectUpdateValue(applyExpr, valueExpr, candidateProject[newPos])
 				if ifErr != nil {
 					return ifErr
 				}
@@ -3861,8 +3858,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 						if updatedColApplyExplicit == nil {
 							continue
 						}
-						condExpr, ifErr := BindFuncExprImplByPlanExpr(
-							builder.GetContext(), "if", []*plan.Expr{updatedColApplyExplicit, newExprD, oldExprD})
+						condExpr, ifErr := builder.selectUpdateValue(updatedColApplyExplicit, newExprD, oldExprD)
 						if ifErr != nil {
 							return 0, nil, ifErr
 						}
@@ -3904,11 +3900,9 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 			}
 			oldPosThis := candidateOldColName2Idx[ownerAlias+"."+contribution.colName]
 			oldExprThis := GetColExpr(currentNode.ProjectList[oldPosThis].Typ, 0, oldPosThis)
-			resolvedExpr, resolveErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
-				anyChanged,
+			resolvedExpr, resolveErr := builder.selectUpdateValue(anyChanged,
 				onUpdateDefExpr,
-				oldExprThis,
-			})
+				oldExprThis)
 			if resolveErr != nil {
 				return 0, nil, resolveErr
 			}
@@ -4086,10 +4080,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 				selectedProject[pos] = fallbackExpr
 				continue
 			}
-			selectedProject[pos], buildErr = BindFuncExprImplByPlanExpr(
-				builder.GetContext(), "if", []*plan.Expr{
-					DeepCopyExpr(candidateExists), candidateExpr, fallbackExpr,
-				})
+			selectedProject[pos], buildErr = builder.selectUpdateValue(DeepCopyExpr(candidateExists), candidateExpr, fallbackExpr)
 			if buildErr != nil {
 				return 0, nil, buildErr
 			}
@@ -4165,16 +4156,14 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 			}
 			valueExpr := GetColExpr(currentNode.ProjectList[contribution.outputValuePos].Typ, finalTag, contribution.outputValuePos)
 			if mixed && !explicitContribution(contribution) {
-				finalExpr, buildErr = BindFuncExprImplByPlanExpr(
-					builder.GetContext(), "if", []*plan.Expr{applyContribution, valueExpr, finalExpr})
+				finalExpr, buildErr = builder.selectUpdateValue(applyContribution, valueExpr, finalExpr)
 				if buildErr != nil {
 					return 0, nil, buildErr
 				}
 				continue
 			}
 			if mixed {
-				explicitFinal, buildErr = BindFuncExprImplByPlanExpr(
-					builder.GetContext(), "if", []*plan.Expr{applyContribution, valueExpr, explicitFinal})
+				explicitFinal, buildErr = builder.selectUpdateValue(applyContribution, valueExpr, explicitFinal)
 				if buildErr != nil {
 					return 0, nil, buildErr
 				}
@@ -4190,18 +4179,13 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 				}
 				continue
 			}
-			finalExpr, buildErr = BindFuncExprImplByPlanExpr(
-				builder.GetContext(), "if", []*plan.Expr{applyContribution, valueExpr, finalExpr})
+			finalExpr, buildErr = builder.selectUpdateValue(applyContribution, valueExpr, finalExpr)
 			if buildErr != nil {
 				return 0, nil, buildErr
 			}
 		}
 		if mixed {
-			combined, comErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"if",
-				[]*plan.Expr{explicitPresent, explicitFinal, finalExpr},
-			)
+			combined, comErr := builder.selectUpdateValue(explicitPresent, explicitFinal, finalExpr)
 			if comErr != nil {
 				return 0, nil, comErr
 			}
@@ -4317,11 +4301,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 						continue
 					}
 					var ifErr error
-					newExpr, ifErr = BindFuncExprImplByPlanExpr(
-						builder.GetContext(),
-						"if",
-						[]*plan.Expr{updatedColApplyExplicit, newExpr, oldExpr},
-					)
+					newExpr, ifErr = builder.selectUpdateValue(updatedColApplyExplicit, newExpr, oldExpr)
 					if ifErr != nil {
 						return 0, nil, ifErr
 					}
@@ -4352,22 +4332,18 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 		if bindErr != nil {
 			return 0, nil, bindErr
 		}
-		derived, deriveErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
-			anyChanged,
+		derived, deriveErr := builder.selectUpdateValue(anyChanged,
 			newDefExpr,
-			oldFinalColExpr(colName),
-		})
+			oldFinalColExpr(colName))
 		if deriveErr != nil {
 			return 0, nil, deriveErr
 		}
 		if hasExplicit {
 			// Rows that applied an admitted explicit contribution keep it;
 			// the remaining rows resolve the column from the final image.
-			composed, comErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
-				explicitPresent,
+			composed, comErr := builder.selectUpdateValue(explicitPresent,
 				finalByCol[colName],
-				derived,
-			})
+				derived)
 			if comErr != nil {
 				return 0, nil, comErr
 			}
@@ -5142,36 +5118,22 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 				continue
 			}
 			var err error
-			contributionValue, buildErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"if",
-				[]*plan.Expr{
-					canonicalResultExpr(contribution.nullPos),
-					nullUpdateProjectionExpr(canonicalTypes[contribution.valuePos]),
-					canonicalResultExpr(contribution.valuePos),
-				},
-			)
+			contributionValue, buildErr := builder.selectUpdateValue(canonicalResultExpr(contribution.nullPos),
+				nullUpdateProjectionExpr(canonicalTypes[contribution.valuePos]),
+				canonicalResultExpr(contribution.valuePos))
 			if buildErr != nil {
 				return 0, nil, buildErr
 			}
 			marker := canonicalResultExpr(contribution.markerPos)
 			if mixed && !explicitContribution(contribution) {
-				finalExpr, err = BindFuncExprImplByPlanExpr(
-					builder.GetContext(),
-					"if",
-					[]*plan.Expr{marker, contributionValue, finalExpr},
-				)
+				finalExpr, err = builder.selectUpdateValue(marker, contributionValue, finalExpr)
 				if err != nil {
 					return 0, nil, err
 				}
 				continue
 			}
 			if mixed {
-				explicitFinal, err = BindFuncExprImplByPlanExpr(
-					builder.GetContext(),
-					"if",
-					[]*plan.Expr{marker, contributionValue, explicitFinal},
-				)
+				explicitFinal, err = builder.selectUpdateValue(marker, contributionValue, explicitFinal)
 				if err != nil {
 					return 0, nil, err
 				}
@@ -5186,21 +5148,13 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 				}
 				continue
 			}
-			finalExpr, err = BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"if",
-				[]*plan.Expr{marker, contributionValue, finalExpr},
-			)
+			finalExpr, err = builder.selectUpdateValue(marker, contributionValue, finalExpr)
 			if err != nil {
 				return 0, nil, err
 			}
 		}
 		if mixed {
-			combined, err := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"if",
-				[]*plan.Expr{explicitPresent, explicitFinal, finalExpr},
-			)
+			combined, err := builder.selectUpdateValue(explicitPresent, explicitFinal, finalExpr)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -5293,11 +5247,7 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 						continue
 					}
 					var ifErr error
-					newExpr, ifErr = BindFuncExprImplByPlanExpr(
-						builder.GetContext(),
-						"if",
-						[]*plan.Expr{updatedColExplicitPresent, newExpr, oldExpr},
-					)
+					newExpr, ifErr = builder.selectUpdateValue(updatedColExplicitPresent, newExpr, oldExpr)
 					if ifErr != nil {
 						return 0, nil, ifErr
 					}
@@ -5335,22 +5285,18 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 		if bindErr != nil {
 			return 0, nil, bindErr
 		}
-		derived, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
-			anyChanged,
+		derived, err := builder.selectUpdateValue(anyChanged,
 			newDefExpr,
-			canonicalResultExpr(int32(tableDef.Name2ColIndex[colName])),
-		})
+			canonicalResultExpr(int32(tableDef.Name2ColIndex[colName])))
 		if err != nil {
 			return 0, nil, err
 		}
 		if hasExplicit {
 			// Rows that applied an explicit contribution keep it; the
 			// remaining rows resolve the column from the final image.
-			composed, comErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
-				explicitPresent,
+			composed, comErr := builder.selectUpdateValue(explicitPresent,
 				finalUpdatedExprs[colName],
-				derived,
-			})
+				derived)
 			if comErr != nil {
 				return 0, nil, comErr
 			}
@@ -5388,15 +5334,9 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 		candidateSource.contributions = make([]physicalTargetContribution, len(contributions))
 		for i := range contributions {
 			contributions[i].outputValuePos = int32(len(finalProject))
-			outputValue, buildErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"if",
-				[]*plan.Expr{
-					canonicalResultExpr(contributions[i].nullPos),
-					nullUpdateProjectionExpr(canonicalTypes[contributions[i].valuePos]),
-					canonicalResultExpr(contributions[i].valuePos),
-				},
-			)
+			outputValue, buildErr := builder.selectUpdateValue(canonicalResultExpr(contributions[i].nullPos),
+				nullUpdateProjectionExpr(canonicalTypes[contributions[i].valuePos]),
+				canonicalResultExpr(contributions[i].valuePos))
 			if buildErr != nil {
 				return 0, nil, buildErr
 			}
@@ -5574,16 +5514,22 @@ func (builder *QueryBuilder) guardTargetLocalExpr(
 	newExpr *plan.Expr,
 	oldExpr *plan.Expr,
 ) (*plan.Expr, error) {
-	args := []*plan.Expr{DeepCopyExpr(targetSelected), newExpr, DeepCopyExpr(oldExpr)}
+	return builder.selectUpdateValue(DeepCopyExpr(targetSelected), newExpr, DeepCopyExpr(oldExpr))
+}
+
+// selectUpdateValue builds IF(cond, newExpr, oldExpr) for a stored column
+// value. When both arms already carry the destination storage type, it selects
+// the exact value without ordinary SQL IF coercion, which would promote packed
+// short strings to text and lose enum, set, year and geometry storage.
+func (builder *QueryBuilder) selectUpdateValue(cond, newExpr, oldExpr *plan.Expr) (*plan.Expr, error) {
+	args := []*plan.Expr{cond, newExpr, oldExpr}
 	newType, oldType := newExpr.Typ, oldExpr.Typ
 	sameLabels := isEnumOrSetPlanType(&newType) && isEnumOrSetPlanType(&oldType) &&
 		newType.Id == oldType.Id && newType.Enumvalues == oldType.Enumvalues
-	sameGeometry := isGeometryPlanType(&newType) && isGeometryPlanType(&oldType) &&
+	sameStorage := (isGeometryPlanType(&newType) || types.T(newType.Id).IsRune()) &&
 		makeTypeByPlan2Type(newType).Eq(makeTypeByPlan2Type(oldType))
 	sameYear := newType.Id == int32(types.T_year) && oldType.Id == newType.Id
-	if sameLabels || sameGeometry || sameYear {
-		// Both arms are already normalized to the destination storage
-		// type. Select the exact value without ordinary SQL IF coercion.
+	if sameLabels || sameStorage || sameYear {
 		newType.NotNullable = newType.NotNullable && oldType.NotNullable
 		return plan.NewFunctionExpr(newType, &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IFF, 0), ObjName: "if"}, args), nil
 	}

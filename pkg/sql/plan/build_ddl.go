@@ -2109,6 +2109,9 @@ func buildCTASDefaultFromOrigin(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), defaultExpr); err != nil {
 		return nil, err
 	}
+	if err = rejectJSONSearchInPersistedExpr(ctx.GetContext(), defaultExpr); err != nil {
+		return nil, err
+	}
 	if exprHasLocalColumnRef(defaultExpr) {
 		if err := requireExpressionDefaultProtocol(ctx.GetProcess()); err != nil {
 			return nil, err
@@ -2151,6 +2154,9 @@ func finalizeCTASDefaults(ctx CompilerContext, cols []*ColDef) error {
 				return err
 			}
 			if err := RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), col.Default.Expr); err != nil {
+				return err
+			}
+			if err := rejectJSONSearchInPersistedExpr(ctx.GetContext(), col.Default.Expr); err != nil {
 				return err
 			}
 			if err := requireExpressionDefaultProtocol(ctx.GetProcess()); err != nil {
@@ -5749,6 +5755,9 @@ func bindCheckDef(
 		return err
 	}
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), checkExpr); err != nil {
+		return err
+	}
+	if err = rejectJSONSearchInPersistedExpr(binding, checkExpr); err != nil {
 		return err
 	}
 	if err = validateCheckExpr(binding, tableDef, checkExpr, columnPos); err != nil {
@@ -10538,14 +10547,7 @@ func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
 		return nil
 	}
 	for _, part := range parts {
-		var values tree.Exprs
-		switch v := part.Values.(type) {
-		case *tree.ValuesLessThan:
-			values = v.ValueList
-		case *tree.ValuesIn:
-			values = v.ValueList
-		}
-		if err := check(values); err != nil {
+		if err := check(partitionBoundValues(part)); err != nil {
 			return err
 		}
 	}

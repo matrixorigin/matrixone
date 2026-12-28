@@ -865,3 +865,85 @@ func TestV407ReadySourceDoesNotCreateAnotherRoute(t *testing.T) {
 		require.True(t, s.upgrade.finalVersionCompleted.Load())
 	})
 }
+
+func TestAutomaticUpgradeRejectsNewerReadyCatalog(t *testing.T) {
+	for _, recheck := range []bool{false, true} {
+		for _, tc := range []struct {
+			name       string
+			version    string
+			offset     uint32
+			compatible bool
+		}{
+			{"current", "4.0.10", 3, true},
+			{"newer offset", "4.0.10", 4, false},
+			{"newer version", "4.0.11", 1, false},
+		} {
+			t.Run(fmt.Sprintf("%s/recheck=%t", tc.name, recheck), func(t *testing.T) {
+				runtime.RunTest("", func(runtime.Runtime) {
+					ready := versions.Version{Version: tc.version, VersionOffset: tc.offset, State: versions.StateReady}
+					exec := executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
+						switch {
+						case strings.HasPrefix(sql, "SELECT reldatabase, relname, account_id FROM mo_catalog.mo_tables"):
+							return newBootstrapStringResult("mo_catalog"), nil
+						case sql == versions.LatestVersionSQL:
+							return recoveryVersionResult(t, ready), nil
+						case strings.Contains(sql, "from mo_upgrade"):
+							return executor.Result{}, nil
+						case strings.HasPrefix(sql, "select state from mo_version"):
+							// The binary's own ready row still exists after an upgrade.
+							return crossingStateResult(t, versions.StateReady), nil
+						default:
+							return executor.Result{}, fmt.Errorf("unexpected SQL during readiness check: %s", sql)
+						}
+					}, &testTxnOperator{})
+					s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) {
+						s.handles = []VersionHandle{newTestVersionHandler("4.0.10", "4.0.9", versions.No, versions.Yes, 3)}
+					})
+					t.Cleanup(s.stopper.Stop)
+					err := s.checkUpgrade(t.Context(), recheck)
+					require.Equal(t, tc.compatible, s.upgrade.finalVersionCompleted.Load())
+					if tc.compatible {
+						require.NoError(t, err)
+					} else {
+						var terminal *terminalUpgradeError
+						require.ErrorAs(t, err, &terminal)
+						// A failed publication recheck can also send the worker back
+						// through an ordinary pass with the same historical ready row.
+						done, passErr := s.newUpgradePass(t.Context())()
+						require.False(t, done)
+						require.ErrorAs(t, passErr, &terminal)
+						require.True(t, s.recordTerminalUpgradeFailure(t.Context(), err))
+					}
+					complete, statusErr := s.UpgradeStatus()
+					require.Equal(t, tc.compatible, complete)
+					require.ErrorIs(t, statusErr, err)
+				})
+			})
+		}
+	}
+}
+
+func TestUpgradeRecoveryCompetingCNBeforeRetainedLock(t *testing.T) {
+	runtime.RunTest("", func(runtime.Runtime) {
+		s, db := newRecoveryTestService(t, versions.StateReady)
+		db.state.oldState = versions.StateReady
+		s.exec = executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
+			result, err := db.exec(sql)
+			if sql == versions.LatestVersionSQL && db.state.routes == 0 {
+				// Another CN commits our still-pending route after we chose the
+				// retained version but before we lock its ready row.
+				db.state.routes, db.state.steps = 1, 1
+			}
+			return result, err
+		}, &testTxnOperator{})
+		pass := s.newUpgradePass(t.Context())
+		completed, err := pass()
+		require.NoError(t, err)
+		require.False(t, completed)
+		require.False(t, s.upgrade.finalVersionCompleted.Load())
+		require.Equal(t, 1, db.state.routes)
+		completed, err = pass()
+		require.NoError(t, err)
+		require.True(t, completed)
+	})
+}

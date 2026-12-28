@@ -81,37 +81,38 @@ static size_t exact_search_by_keys(
     void const* query_vector, usearch_scalar_kind_t scalar_kind,
     usearch_metric_kind_t metric_kind, size_t count,
     void *filter, int filter_kind,
-    usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error);
+    usearch_key_t* keys, usearch_distance_t* distances, double *wide, usearch_error_t* error);
 
-XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, const void *query,
-                                           usearch_key_t *keys, usearch_distance_t *distances) {
+static int32_t filtered_search(XCUsearchSearch *s, uint64_t size, const void *query,
+                               usearch_key_t *keys, usearch_distance_t *distances, double *wide) {
     if (size != sizeof(XCUsearchSearch)) {
         return XC_ERR_BAD_VEC;
     }
-    mo_membership_t m;
-    m.filter = s->filter;
-    m.kind = (int)s->filter_kind;
-
+    mo_membership_t m = {.filter = s->filter, .kind = (int)s->filter_kind};
+    usearch_scalar_kind_t kind = (usearch_scalar_kind_t)s->query_kind;
     usearch_error_t error = NULL;
     if (s->exact == XC_USEARCH_EXACT_BY_KEYS) {
-        s->found = exact_search_by_keys(s->index, query, (usearch_scalar_kind_t)s->query_kind,
-                (usearch_metric_kind_t)s->metric_kind, (size_t)s->count, (void *)s->filter,
-                (int)s->filter_kind, keys, distances, &error);
-        s->error = error;
-        return XC_OK;
+        s->found = exact_search_by_keys(s->index, query, kind, (usearch_metric_kind_t)s->metric_kind,
+                (size_t)s->count, (void *)s->filter, m.kind, keys, distances, wide, &error);
+    } else if (wide) {
+        s->found = usearch_filtered_search_f64(s->index, query, kind, (size_t)s->count,
+                filtered_search_membership_cb, &m, s->exact != 0, keys, wide, &error);
+    } else {
+        s->found = usearch_filtered_search(s->index, query, kind, (size_t)s->count,
+                filtered_search_membership_cb, &m, s->exact != 0, keys, distances, &error);
     }
-    s->found = usearch_filtered_search(s->index,
-            query,
-            (usearch_scalar_kind_t)s->query_kind,
-            (size_t)s->count,
-            filtered_search_membership_cb,
-            &m,
-            s->exact != 0,
-            keys,
-            distances,
-            &error);
     s->error = error;
     return XC_OK;
+}
+
+XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, const void *query,
+                                         usearch_key_t *keys, usearch_distance_t *distances) {
+    return filtered_search(s, size, query, keys, distances, NULL);
+}
+
+XC_EXPORT int32_t XCUsearch_FilteredSearch64(XCUsearchSearch *s, uint64_t size, const void *query,
+                                           usearch_key_t *keys, double *distances) {
+    return filtered_search(s, size, query, keys, NULL, distances);
 }
 
 // Bytes of one vector of `dims` scalars of `kind`; 0 for an unsupported kind.
@@ -135,15 +136,15 @@ static size_t exact_keys_vector_bytes(usearch_scalar_kind_t kind, size_t dims) {
 }
 
 // The bit pattern test is used because -ffast-math folds d != d to false.
-static inline int exact_keys_is_nan(usearch_distance_t d) {
-    uint32_t bits;
+static inline int exact_keys_is_nan(double d) {
+    uint64_t bits;
     memcpy(&bits, &d, sizeof(bits));
-    return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0;
+    return (bits & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (bits & 0x000fffffffffffffull) != 0;
 }
 
 // Total order on (distance, key): NaN distances after all others, then by key.
-static inline int exact_keys_less(usearch_distance_t da, usearch_key_t ka,
-                                  usearch_distance_t db, usearch_key_t kb) {
+static inline int exact_keys_less(double da, usearch_key_t ka,
+                                  double db, usearch_key_t kb) {
     int na = exact_keys_is_nan(da);
     int nb = exact_keys_is_nan(db);
     if (na || nb) {
@@ -169,16 +170,31 @@ typedef struct exact_keys_state_t {
     size_t size;
     usearch_key_t *keys;
     usearch_distance_t *distances;
+    double *wide;
     usearch_error_t *error;
 } exact_keys_state_t;
 
+// The caller's output buffer is the bounded heap. Preserve wide scores
+// during insertion and comparisons, without a second allocation.
+static inline double exact_keys_distance(const exact_keys_state_t *s, size_t i) {
+    return s->wide ? s->wide[i] : s->distances[i];
+}
+
+static inline void exact_keys_set(exact_keys_state_t *s, size_t i, double d) {
+    if (s->wide) {
+        s->wide[i] = d;
+    } else {
+        s->distances[i] = (usearch_distance_t)d;
+    }
+}
+
 static void exact_keys_swap(exact_keys_state_t *s, size_t a, size_t b) {
     usearch_key_t k = s->keys[a];
-    usearch_distance_t d = s->distances[a];
+    double d = exact_keys_distance(s, a);
     s->keys[a] = s->keys[b];
-    s->distances[a] = s->distances[b];
+    exact_keys_set(s, a, exact_keys_distance(s, b));
     s->keys[b] = k;
-    s->distances[b] = d;
+    exact_keys_set(s, b, d);
 }
 
 // Restores the max-heap order of the first n entries below position i.
@@ -187,12 +203,12 @@ static void exact_keys_sift_down(exact_keys_state_t *s, size_t i, size_t n) {
         size_t largest = i;
         size_t l = 2 * i + 1;
         size_t r = l + 1;
-        if (l < n && exact_keys_less(s->distances[largest], s->keys[largest],
-                                     s->distances[l], s->keys[l])) {
+        if (l < n && exact_keys_less(exact_keys_distance(s, largest), s->keys[largest],
+                                     exact_keys_distance(s, l), s->keys[l])) {
             largest = l;
         }
-        if (r < n && exact_keys_less(s->distances[largest], s->keys[largest],
-                                     s->distances[r], s->keys[r])) {
+        if (r < n && exact_keys_less(exact_keys_distance(s, largest), s->keys[largest],
+                                     exact_keys_distance(s, r), s->keys[r])) {
             largest = r;
         }
         if (largest == i) {
@@ -203,14 +219,14 @@ static void exact_keys_sift_down(exact_keys_state_t *s, size_t i, size_t n) {
     }
 }
 
-static void exact_keys_push(exact_keys_state_t *s, usearch_key_t key, usearch_distance_t d) {
+static void exact_keys_push(exact_keys_state_t *s, usearch_key_t key, double d) {
     if (s->size < s->limit) {
         size_t i = s->size++;
         s->keys[i] = key;
-        s->distances[i] = d;
+        exact_keys_set(s, i, d);
         while (i > 0) {
             size_t parent = (i - 1) / 2;
-            if (!exact_keys_less(s->distances[parent], s->keys[parent], d, key)) {
+            if (!exact_keys_less(exact_keys_distance(s, parent), s->keys[parent], d, key)) {
                 break;
             }
             exact_keys_swap(s, i, parent);
@@ -218,11 +234,11 @@ static void exact_keys_push(exact_keys_state_t *s, usearch_key_t key, usearch_di
         }
         return;
     }
-    if (!exact_keys_less(d, key, s->distances[0], s->keys[0])) {
+    if (!exact_keys_less(d, key, exact_keys_distance(s, 0), s->keys[0])) {
         return;
     }
     s->keys[0] = key;
-    s->distances[0] = d;
+    exact_keys_set(s, 0, d);
     exact_keys_sift_down(s, 0, s->size);
 }
 
@@ -240,7 +256,9 @@ static bool exact_keys_visit(uint64_t key, void *data) {
     if (found == 0) {
         return true;
     }
-    usearch_distance_t d = usearch_distance(s->query, s->vector, s->kind, s->dims, s->metric, s->error);
+    double d = s->wide
+        ? usearch_distance_f64(s->query, s->vector, s->kind, s->dims, s->metric, s->error)
+        : usearch_distance(s->query, s->vector, s->kind, s->dims, s->metric, s->error);
     if (*s->error) {
         return false;
     }
@@ -253,7 +271,7 @@ static size_t exact_search_by_keys(
     void const* query_vector, usearch_scalar_kind_t scalar_kind,
     usearch_metric_kind_t metric_kind, size_t count,
     void *filter, int filter_kind,
-    usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error) {
+    usearch_key_t* keys, usearch_distance_t* distances, double *wide, usearch_error_t* error) {
 
     if (!filter || !mo_membership_is_exact_kind(filter_kind)) {
         *error = "exact search by keys needs an exact membership";
@@ -288,6 +306,7 @@ static size_t exact_search_by_keys(
     s.size = 0;
     s.keys = keys;
     s.distances = distances;
+    s.wide = wide;
     s.error = error;
 
     mo_membership_t m;

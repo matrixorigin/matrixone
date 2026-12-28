@@ -428,6 +428,99 @@ func TestCorrelatedLimitIsPartitionedByCorrelationKey(t *testing.T) {
 	assertReachablePlanHasNoCorrelatedExpr(t, query)
 }
 
+func TestCorrelatedPaginationGuardsComputedScalar(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		projection string
+		wantType   types.T
+		guarded    bool
+	}{
+		{name: "computed", projection: "coalesce(n2.N_NATIONKEY, 0)", guarded: true},
+		{name: "strict computed", projection: "cosh(n2.N_NATIONKEY)", wantType: types.T_float64, guarded: true},
+		{name: "geometry", projection: "st_point(coalesce(n2.N_NATIONKEY, 0), 0)", wantType: types.T_geometry, guarded: true},
+		{name: "base column", projection: "n2.N_NATIONKEY"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logicPlan := mustPlanSQL(t, `
+				SELECT (SELECT `+tt.projection+`
+				          FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY LIMIT 1)
+				  FROM NATION n1`)
+			var window *plan.Node
+			for _, node := range reachableFlattenSubqueryNodes(logicPlan.GetQuery()) {
+				if node.NodeType == plan.Node_WINDOW {
+					window = node
+				}
+			}
+			require.NotNil(t, window)
+			require.Len(t, logicPlan.GetQuery().Steps, 1)
+			root := logicPlan.GetQuery().Nodes[logicPlan.GetQuery().Steps[0]]
+			require.Len(t, root.ProjectList, 1)
+			result := root.ProjectList[0]
+			require.False(t, result.Typ.NotNullable)
+			if !tt.guarded {
+				require.NotNil(t, result.GetCol())
+				return
+			}
+			if tt.wantType != types.T_any {
+				require.Equal(t, int32(tt.wantType), result.Typ.Id)
+			}
+			guard := result.GetF()
+			require.Equal(t, "if", guard.GetFunc().GetObjName())
+			require.Len(t, guard.Args, 3)
+			noMatch := guard.Args[0].GetF()
+			require.Equal(t, "isnull", noMatch.GetFunc().GetObjName())
+			require.Len(t, noMatch.Args, 1)
+			require.NotNil(t, noMatch.Args[0].GetCol())
+			require.True(t, guard.Args[1].GetLit().GetIsnull())
+			require.True(t, isSameColumnType(result.Typ, guard.Args[1].Typ))
+			require.NotNil(t, guard.Args[2].GetF(), "the scalar should remain in the selected IF arm")
+		})
+	}
+}
+
+func TestCorrelatedPaginationGuardsGroupedAndTupleResults(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		projection string
+		groupBy    string
+		offset     string
+		comparison string
+		wantGuards int
+	}{
+		{name: "explicit group with aggregate", projection: "coalesce(max(n2.N_REGIONKEY), 0)", groupBy: "group by n2.N_NATIONKEY", wantGuards: 1},
+		{name: "explicit group key", projection: "coalesce(n2.N_REGIONKEY, 0)", groupBy: "group by n2.N_REGIONKEY", wantGuards: 1},
+		{name: "implicit aggregate", projection: "coalesce(max(n2.N_REGIONKEY), 0)"},
+		{name: "implicit aggregate removed by offset", projection: "coalesce(max(n2.N_REGIONKEY), 0)", offset: "offset 1", wantGuards: 1},
+		{name: "two computed fields", projection: "coalesce(n2.N_REGIONKEY, 0), coalesce(n2.N_REGIONKEY, 1)", comparison: "(0, 1) =", wantGuards: 2},
+		{name: "computed field and base column", projection: "coalesce(n2.N_REGIONKEY, 0), n2.N_NATIONKEY", comparison: "(9, 1) =", wantGuards: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logicPlan := mustPlanSQL(t, `
+				SELECT `+tt.comparison+` (SELECT `+tt.projection+`
+				                          FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY
+				                          `+tt.groupBy+` LIMIT 1 `+tt.offset+`)
+				  FROM NATION n1`)
+			query := logicPlan.GetQuery()
+			require.Len(t, query.Steps, 1)
+			root := query.Nodes[query.Steps[0]]
+			require.Len(t, root.ProjectList, 1)
+			var guards int
+			require.NoError(t, plan.VisitExprTree(root.ProjectList[0], func(expr *plan.Expr) error {
+				f := expr.GetF()
+				if f.GetFunc().GetObjName() == "if" && len(f.GetArgs()) == 3 &&
+					f.Args[0].GetF().GetFunc().GetObjName() == "isnull" &&
+					f.Args[1].GetLit().GetIsnull() {
+					require.True(t, isSameColumnType(expr.Typ, f.Args[1].Typ))
+					require.NotNil(t, f.Args[0].GetF().Args[0].GetCol())
+					guards++
+				}
+				return nil
+			}))
+			require.Equal(t, tt.wantGuards, guards)
+		})
+	}
+}
+
 func TestCorrelatedLimitKeepsNonPartitionableRelation(t *testing.T) {
 	p := mustPlanSQL(t, `
 		SELECT n1.N_NATIONKEY,

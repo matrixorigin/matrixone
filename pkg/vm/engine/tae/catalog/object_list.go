@@ -73,6 +73,7 @@ type ObjectList struct {
 		sync.Mutex
 		retired bool
 	}
+	// The maps are nil until their first entry. Write them with setMapEntry.
 	objectID_index    map[objectio.ObjectId]objectListIndex
 	trees             atomic.Pointer[objectListTrees]
 	appendMaxes       map[objectio.ObjectId]objectListAppendMax
@@ -128,6 +129,13 @@ type mutableObjectListTrees struct {
 	copied [ObjectListGroupNonAppendableDrop + 1]bool
 }
 
+func setMapEntry[K comparable, V any](m *map[K]V, key K, value V) {
+	if *m == nil {
+		*m = make(map[K]V)
+	}
+	(*m)[key] = value
+}
+
 func newObjectEntryTreeWithLess(less func(a, b *ObjectEntry) bool) *btree.BTreeG[*ObjectEntry] {
 	opts := btree.Options{
 		Degree: 64,
@@ -158,27 +166,49 @@ func visibleObjectEntryLess(a, b *ObjectEntry) bool {
 	return bytes.Compare(a.ObjectShortName()[:], b.ObjectShortName()[:]) < 0
 }
 
+// Most tables in a large catalog have no objects, or none of some groups. All
+// empty indexes therefore start as these shared trees. They must stay empty and
+// must never be copied: BTreeG.Copy writes to its source, and a shared lock
+// would let an iterator over one table block a writer of another. They are
+// created without locks, and copyObjectEntryTree replaces them on first write.
+var emptyObjectListTrees = func() *objectListTrees {
+	newEmpty := func(less func(a, b *ObjectEntry) bool) *btree.BTreeG[*ObjectEntry] {
+		return btree.NewBTreeGOptions(less, btree.Options{Degree: 64, NoLocks: true})
+	}
+	trees := &objectListTrees{
+		all:     newEmpty((*ObjectEntry).Less),
+		visible: newEmpty(visibleObjectEntryLess),
+	}
+	group := newEmpty(objectEntryGroupLess)
+	for i := range trees.groups {
+		trees.groups[i] = group
+	}
+	return trees
+}()
+
+// copyObjectEntryTree returns a private mutable version of tree.
+func copyObjectEntryTree(tree *btree.BTreeG[*ObjectEntry]) *btree.BTreeG[*ObjectEntry] {
+	switch tree {
+	case emptyObjectListTrees.all:
+		return newObjectEntryTree()
+	case emptyObjectListTrees.visible:
+		return newObjectEntryTreeWithLess(visibleObjectEntryLess)
+	case emptyObjectListTrees.groups[0]:
+		return newObjectEntryGroupTree()
+	}
+	return tree.Copy()
+}
+
 func NewObjectList(isTombstone bool) *ObjectList {
 	return NewObjectListWithTableID(0, isTombstone)
 }
 
 func NewObjectListWithTableID(tableID uint64, isTombstone bool) *ObjectList {
 	list := &ObjectList{
-		objectID_index:  make(map[types.Objectid]objectListIndex),
-		appendMaxes:     make(map[objectio.ObjectId]objectListAppendMax),
-		appendMaxStates: make(map[objectio.ObjectId]objectListAppendMaxState),
-		tableID:         tableID,
-		restartSealed:   make(map[objectio.ObjectId]types.TS),
-		isTombstone:     isTombstone,
+		tableID:     tableID,
+		isTombstone: isTombstone,
 	}
-	trees := &objectListTrees{
-		all:     newObjectEntryTree(),
-		visible: newObjectEntryTreeWithLess(visibleObjectEntryLess),
-	}
-	for group := ObjectListGroupAppendableCreate; group <= ObjectListGroupNonAppendableDrop; group++ {
-		trees.groups[group] = newObjectEntryGroupTree()
-	}
-	list.trees.Store(trees)
+	list.trees.Store(emptyObjectListTrees)
 	return list
 }
 
@@ -229,7 +259,7 @@ func (l *ObjectList) setAppendMaxStateLocked(id *objectio.ObjectId, state object
 	if exists {
 		l.appendMaxCounts[old]--
 	}
-	l.appendMaxStates[*id] = state
+	setMapEntry(&l.appendMaxStates, *id, state)
 	l.appendMaxCounts[state]++
 }
 
@@ -259,9 +289,9 @@ func (trees *objectListTrees) group(group ObjectListGroup) *btree.BTreeG[*Object
 
 func newMutableObjectListTrees(old *objectListTrees) *mutableObjectListTrees {
 	next := &objectListTrees{
-		all:       old.all.Copy(),
+		all:       copyObjectEntryTree(old.all),
 		groups:    old.groups,
-		visible:   old.visible.Copy(),
+		visible:   copyObjectEntryTree(old.visible),
 		bookmarks: old.bookmarks,
 	}
 	return &mutableObjectListTrees{old: old, next: next}
@@ -269,7 +299,7 @@ func newMutableObjectListTrees(old *objectListTrees) *mutableObjectListTrees {
 
 func (trees *mutableObjectListTrees) group(group ObjectListGroup) *btree.BTreeG[*ObjectEntry] {
 	if !trees.copied[group] {
-		trees.next.groups[group] = trees.old.groups[group].Copy()
+		trees.next.groups[group] = copyObjectEntryTree(trees.old.groups[group])
 		trees.copied[group] = true
 	}
 	return trees.next.groups[group]
@@ -296,7 +326,7 @@ func (l *ObjectList) ensureAppendMaxStateLocked(entry *ObjectEntry) {
 	if _, ok := l.appendMaxes[*entry.ID()]; ok {
 		return
 	}
-	l.appendMaxes[*entry.ID()] = appendMaxStateForEntry(entry)
+	setMapEntry(&l.appendMaxes, *entry.ID(), appendMaxStateForEntry(entry))
 }
 
 func clearObjectListBookmarks(trees *objectListTrees) {
@@ -467,7 +497,7 @@ func (l *ObjectList) rebuildCommitBookmarks() {
 func (l *ObjectList) MarkAppendMaxPending(id *objectio.ObjectId) {
 	l.Lock()
 	delete(l.restartSealed, *id)
-	l.appendMaxes[*id] = objectListAppendMax{finalized: false}
+	setMapEntry(&l.appendMaxes, *id, objectListAppendMax{finalized: false})
 	l.setAppendMaxStateLocked(id, appendMaxStatePending)
 	l.bookmarkVersion++
 	logutil.Debugf(
@@ -497,7 +527,7 @@ func (l *ObjectList) MarkAppendMaxSealedWaiting(id *objectio.ObjectId) {
 func (l *ObjectList) UpdateAppendMaxCommit(id *objectio.ObjectId, max types.TS) {
 	l.Lock()
 	delete(l.restartSealed, *id)
-	l.appendMaxes[*id] = objectListAppendMax{max: max, finalized: true}
+	setMapEntry(&l.appendMaxes, *id, objectListAppendMax{max: max, finalized: true})
 	l.setAppendMaxStateLocked(id, appendMaxStateFinalized)
 	l.bookmarkVersion++
 	logutil.Debugf(
@@ -534,7 +564,7 @@ func (l *ObjectList) MarkRestartSealedPrefix(restartTS types.TS) {
 			if !ok || !frozen.IsAppendFrozen() {
 				break
 			}
-			l.restartSealed[*entry.ID()] = restartTS
+			setMapEntry(&l.restartSealed, *entry.ID(), restartTS)
 			l.setAppendMaxStateLocked(entry.ID(), appendMaxStateFinalized)
 			marked++
 		}
@@ -704,10 +734,10 @@ func (l *ObjectList) UpdateReplayTs(entry *ObjectEntry, ts types.TS) *ObjectEntr
 	if updated.objData != nil {
 		updated.objData.UpdateMeta(updated)
 	}
-	l.objectID_index[*entry.ID()] = objectListIndex{
+	setMapEntry(&l.objectID_index, *entry.ID(), objectListIndex{
 		ts:    updated.ObjectListCommitTS(),
 		group: updated.ObjectListGroup(),
-	}
+	})
 	if !l.trees.CompareAndSwap(oldTrees, mutableTrees.next) {
 		panic("concurrent mutation")
 	}
@@ -725,10 +755,10 @@ func (l *ObjectList) modify(del, ins, updated *ObjectEntry) (deleted, replaced1,
 		l.requestBookmarkRebuild()
 	}()
 	oldIndex, existed := l.objectID_index[*ins.ID()]
-	l.objectID_index[*ins.ID()] = objectListIndex{
+	setMapEntry(&l.objectID_index, *ins.ID(), objectListIndex{
 		ts:    ins.ObjectListCommitTS(),
 		group: ins.ObjectListGroup(),
-	}
+	})
 
 	oldTrees := l.loadTrees()
 	mutableTrees := newMutableObjectListTrees(oldTrees)
@@ -945,10 +975,10 @@ func (l *ObjectList) UpdateCreateTS(id *objectio.ObjectId, ts types.TS) (*Object
 		newVisibleTree.Delete(oldNode)
 		newVisibleTree.Set(newNode)
 	}
-	l.objectID_index[*id] = objectListIndex{
+	setMapEntry(&l.objectID_index, *id, objectListIndex{
 		ts:    newNode.ObjectListCommitTS(),
 		group: newNode.ObjectListGroup(),
-	}
+	})
 	if !l.trees.CompareAndSwap(oldTrees, mutableTrees.next) {
 		panic("concurrent mutation")
 	}

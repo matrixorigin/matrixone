@@ -379,7 +379,7 @@ func newProbeBenchmarkCatalog(history int, database, changed bool) (*CatalogCach
 	}
 
 	for i := 1; i <= history; i++ {
-		cc.tables.data.Set(&TableItem{
+		cc.tables.set(&TableItem{
 			AccountId:  1,
 			DatabaseId: 2,
 			Name:       "t",

@@ -616,3 +616,107 @@ func TestCNHealthChecker_SweepsStaleEntries(t *testing.T) {
 	require.False(t, hasGone2, "stale expired entry should be swept")
 	require.True(t, hasActive, "recently-failing entry must be retained")
 }
+
+func TestCNHealthChecker_ReleaseProbe(t *testing.T) {
+	t.Run("nil receiver and nil server are safe", func(t *testing.T) {
+		var nilChecker *cnHealthChecker
+		nilChecker.releaseProbe(&CNServer{uuid: "cn1"})
+		clock := newFakeClock()
+		h := newTestBreaker(clock)
+		h.releaseProbe(nil)
+		h.releaseProbe(&CNServer{uuid: "never-seen"})
+		require.Empty(t, h.breakers)
+	})
+
+	t.Run("half-open probe release preserves failure state and unblocks immediate next probe", func(t *testing.T) {
+		clock := newFakeClock()
+		h := newCNHealthChecker(
+			withCNHealthClock(clock.Now),
+			withCNHealthFailThreshold(1),
+			withCNHealthCooldown(5*time.Second, 30*time.Second),
+			withCNHealthProbeWindow(30*time.Second),
+		)
+
+		// Trip cn1 via transient failure.
+		admitted, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
+		require.False(t, allBusy)
+		h.reportFailure(admitted[0])
+		require.Equal(t, 1, h.unhealthyCount())
+		origOpenUntil := h.breakers["cn1"].openUntil
+		origFailures := h.breakers["cn1"].consecutiveFailures
+		origGen := h.breakers["cn1"].generation
+
+		// Advance past cooldown: first half-open probe is admitted.
+		clock.advance(5 * time.Second)
+		probe1, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
+		require.False(t, allBusy)
+		require.Len(t, probe1, 1)
+		require.True(t, h.breakers["cn1"].probeInFlight)
+
+		// While probe1 is in flight, another pick sees allBusy.
+		_, allBusy = h.pick([]*CNServer{{uuid: "cn1"}})
+		require.True(t, allBusy)
+
+		// Health-neutral outcome (e.g. 1045 auth rejection) releases the probe slot
+		// without changing consecutiveFailures, openUntil, or generation.
+		h.releaseProbe(probe1[0])
+		b := h.breakers["cn1"]
+		require.False(t, b.probeInFlight)
+		require.True(t, b.probeDeadline.IsZero())
+		require.Zero(t, b.probeAttemptID)
+		require.Equal(t, origFailures, b.consecutiveFailures)
+		require.Equal(t, origOpenUntil, b.openUntil)
+		require.Equal(t, origGen, b.generation)
+
+		// Immediately (without waiting for probeWindow), a second probe is allowed.
+		probe2, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
+		require.False(t, allBusy)
+		require.Len(t, probe2, 1)
+		require.True(t, h.breakers["cn1"].probeInFlight)
+
+		// A stale release from probe1 must NOT clear probe2's slot.
+		h.releaseProbe(probe1[0])
+		require.True(t, h.breakers["cn1"].probeInFlight)
+		require.Equal(t, probe2[0].healthAttemptID, h.breakers["cn1"].probeAttemptID)
+
+		// probe2 failing re-trips with doubled cooldown (10s).
+		h.reportFailure(probe2[0])
+		require.False(t, h.breakers["cn1"].probeInFlight)
+		require.Equal(t, origFailures+1, h.breakers["cn1"].consecutiveFailures)
+		require.Equal(t, clock.Now().Add(10*time.Second), h.breakers["cn1"].openUntil)
+
+		// Advance past doubled cooldown: release again, then probe succeeds and closes breaker.
+		clock.advance(10 * time.Second)
+		probe3, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
+		require.False(t, allBusy)
+		h.releaseProbe(probe3[0])
+		probe4, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
+		require.False(t, allBusy)
+		h.reportSuccess(probe4[0])
+		require.Equal(t, 0, h.unhealthyCount())
+	})
+
+	t.Run("closed breaker releaseProbe does not clear sub-threshold failures", func(t *testing.T) {
+		clock := newFakeClock()
+		h := newCNHealthChecker(
+			withCNHealthClock(clock.Now),
+			withCNHealthFailThreshold(2),
+			withCNHealthCooldown(5*time.Second, 30*time.Second),
+		)
+
+		attempt1, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+		h.reportFailure(attempt1[0])
+		require.Equal(t, 1, h.breakers["cn1"].consecutiveFailures)
+		require.Equal(t, 0, h.unhealthyCount())
+
+		// Bad password login (1045) calls releaseProbe on closed breaker: must NOT reset count.
+		attempt2, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+		h.releaseProbe(attempt2[0])
+		require.Equal(t, 1, h.breakers["cn1"].consecutiveFailures)
+
+		// Second real failure still reaches threshold=2 and trips breaker.
+		attempt3, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+		h.reportFailure(attempt3[0])
+		require.Equal(t, 1, h.unhealthyCount())
+	})
+}

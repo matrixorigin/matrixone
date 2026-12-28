@@ -14343,3 +14343,18 @@ func TestShowWhereConditionIsPredicate(t *testing.T) {
 	require.Equal(t, uint64(1), rows("show variables where variable_name = 'interactive_timeout'"))
 	require.Equal(t, uint64(1), rows("show collation where collation = 'utf8mb4_bin'"))
 }
+
+func TestNativeTruncateCommitBoundary(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	oldPu := getPuIfPresent("")
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	defer setPu("", oldPu)
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	defer ses.Close()
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))
+	require.True(t, ses.requiresClientDDLCommit(&tree.TruncateTable{}))
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES,MATRIXONE_NATIVE"))
+	require.False(t, ses.requiresClientDDLCommit(&tree.TruncateTable{}))
+	require.True(t, ses.requiresClientDDLCommit(&tree.RenameTable{}))
+	require.False(t, ses.requiresClientDDLCommit(&tree.AlterTable{}))
+}

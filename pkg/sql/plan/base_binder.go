@@ -7625,6 +7625,9 @@ func bindFuncExprAndConstFoldWithNumericInOperand(
 	observer func(*plan.Expr) error,
 	numericInLeft *Expr,
 ) (*plan.Expr, error) {
+	if err := validateJSONSearchEscape(ctx, proc, name, args); err != nil {
+		return nil, err
+	}
 	// The two comparison folders run ConstantFold on non-literal constant
 	// operands before the resolver, and a constant expression of a stored
 	// definition can wrap a side-effect builtin (CAST(enable_fault_injection()
@@ -8912,9 +8915,10 @@ func (builder *QueryBuilder) scalarGroupHasSingleInputRow(scope *BindContext) bo
 	return false
 }
 
-// A statement-stable operand alone does not prove a unique lookup. The
-// comparison must preserve the stored key's identity, including fractional
-// precision: two DATETIME(6) keys can match the same TIMESTAMP(0) value.
+// A statement-stable operand alone does not prove a unique lookup. Require
+// one key identity domain and equal precision. For example, DATETIME and
+// TIMESTAMP comparisons can map distinct local times in a DST gap to the
+// same instant.
 func filterListFixesKeyColumn(filters []*Expr, tag, pos int32, stored Type) bool {
 	for _, filter := range filters {
 		fn := filter.GetF()
@@ -9563,6 +9567,9 @@ func bindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 	numericInLeft *Expr,
 ) (*plan.Expr, error) {
+	if err := validateJSONSearchEscape(ctx, nil, name, args); err != nil {
+		return nil, err
+	}
 	var err error
 	if name == "prefix_in" {
 		rowArgs, err := preparePrefixInArgs(ctx, args)
@@ -11259,9 +11266,11 @@ func bindFuncExprImplByPlanExpr(
 					// 重建公共字符串类型不能重置原有排序身份；字符集与版本必须一起传递。
 					commonType = types.MergeStringCollationMetadata(commonType, []types.Type{argsType[0], argsType[2]})
 					adjustControlFlowVarcharMetadata(args, argsType, []int{0, 2}, &commonType)
-					// An unknown result bound (for example JSON -> TEXT) cannot
-					// be bounded by only the other argument's declared capacity.
-					unbounded := commonType.Width == 0
+					// An ordinary TEXT result has width zero even for bounded
+					// character inputs. Derive their capacity from the inputs
+					// below. Other conversions (e.g. JSON) may be unbounded.
+					bothText := isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[2].Typ.Id)
+					unbounded := commonType.Width == 0 && !bothText
 					for _, idx := range []int{0, 2} {
 						if argsType[idx].Oid == types.T_blob {
 							// 提升家族时也要保留 BLOB 的二进制类型身份。
@@ -11489,6 +11498,111 @@ func isXMLXPathConstant(expr *Expr) bool {
 		}
 	}
 	return true
+}
+
+func isJSONSearchName(name string) bool {
+	return len(name) == len("json_search") && (name == "json_search" || strings.ToLower(name) == "json_search")
+}
+
+// validateJSONSearchEscape enforces the binder-owned constant escape contract.
+// The folded value also supplies the mode-dependent empty-escape diagnostic
+// before runtime document NULL can suppress it.
+func validateJSONSearchEscape(
+	ctx context.Context,
+	proc *process.Process,
+	name string,
+	args []*Expr,
+) error {
+	if len(args) < 4 || args[3] == nil || !isJSONSearchName(name) {
+		return nil
+	}
+	escape := args[3]
+	if !function.IsConstantArgument(escape) {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	escapeType, err := types.TypeFromPlan(escape.Typ)
+	if err != nil {
+		return err
+	}
+	if function.JSONSearchNumericStringArgument(escapeType) {
+		// LIKE validates the escape after converting its scalar value to text.
+		target := types.T_varchar.ToType()
+		cast, err := appendCastBeforeExpr(ctx, escape, target.PlanType())
+		if err != nil {
+			return err
+		}
+		escape = cast
+		escapeType = target
+		args[3] = cast
+	}
+	if defines.IsNoEvaluationViewBinding(ctx) {
+		return nil
+	}
+	binaryEscape := types.StaticStringDomain(escapeType) == types.StringDomainBinary
+	if proc == nil || escape.GetLit() != nil {
+		return validateJSONSearchEscapeValue(ctx, proc, escape.GetLit(), binaryEscape)
+	}
+
+	// Evaluate the entire expression so CASE and other lazy functions retain
+	// their branch semantics. A metadata-only bind never reaches this path.
+	vec, free, warned, err := rule.EvaluateConstantExpression(
+		processForBoundExpr(ctx, escape, proc), escape, batch.EmptyForConstFoldBatch)
+	if err != nil {
+		return err
+	}
+	defer free()
+	if vec == nil || vec.Length() != 1 {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	literal := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(escape, proc))
+	if literal == nil {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	if err := validateJSONSearchEscapeValue(ctx, proc, literal, binaryEscape); err != nil {
+		return err
+	}
+	if warned {
+		// Preserve execution diagnostics without skipping escape validation.
+		return nil
+	}
+	rule.PreserveFoldedLiteralStringDomain(escape, literal)
+	folded := *escape
+	folded.Expr = &plan.Expr_Lit{Lit: literal}
+	args[3] = &folded
+	return nil
+}
+
+func validateJSONSearchEscapeValue(
+	ctx context.Context,
+	proc *process.Process,
+	literal *plan.Literal,
+	binaryEscape bool,
+) error {
+	if literal == nil || literal.Isnull {
+		return nil
+	}
+	value, ok := literal.Value.(*plan.Literal_Sval)
+	if !ok || !function.ValidJSONSearchEscape([]byte(value.Sval), binaryEscape || literal.IsBin) {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	if value.Sval != "" || proc == nil {
+		return nil
+	}
+	mode := proc.GetSessionInfo().SqlMode
+	if resolver := proc.GetResolveVariableFunc(); resolver != nil {
+		if resolved, err := resolver("sql_mode", true, false); err == nil {
+			if sessionMode, ok := resolved.(string); ok {
+				mode = sessionMode
+			}
+		}
+	}
+	if mode == process.EmptySqlModeSentinel {
+		mode = ""
+	}
+	if mysqlparser.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES") {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	return nil
 }
 
 // reconcileLagLeadDefaultType refines COALESCE's common domain for LAG/LEAD.
@@ -12367,6 +12481,8 @@ func normalizeNonConstantTemporalComparisonArgs(
 		datetimeIndex, timestampIndex = 1, 0
 	}
 	targetType := argsType[timestampIndex]
+	// The key conversion changes the time basis without rounding the DATETIME.
+	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
 		return err
@@ -12589,6 +12705,29 @@ func adjustControlFlowMetadata(name string, args []*Expr, argTypes []types.Type,
 	conservativeReturnType := *returnType
 	changed := false
 	switch {
+	case returnType.Oid == types.T_text:
+		// TEXT width bounds storage. Keep the wider result for CTAS without
+		// copying a branch whose only change is a larger byte capacity.
+		if len(argsCastType) != len(args) || len(argTypes) != len(args) {
+			return
+		}
+		for _, idx := range valueIndexes {
+			src, dst := argTypes[idx], argsCastType[idx]
+			// Zero denotes ordinary TEXT on a destination. A zero-width
+			// source expression has no proven byte bound.
+			if dst.Width == 0 {
+				dst.Width = types.MaxStringSize
+			}
+			widens := dst.Width == types.MaxLongTextLen || src.Width > 0 && src.Width < dst.Width
+			if src.Oid != types.T_text || !widens {
+				continue
+			}
+			dst.Width = src.Width
+			if src.Eq(dst) {
+				argsCastType[idx] = src
+			}
+		}
+		return
 	case returnType.Oid == types.T_varchar:
 		changed = adjustControlFlowVarcharMetadata(args, argTypes, valueIndexes, returnType)
 	case returnType.Oid == types.T_varbinary:

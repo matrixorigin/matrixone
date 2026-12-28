@@ -23,23 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// absorbingComparisonTypeDomain is the conservative error-free comparison
-// domain for skipped work. It is deliberately narrower than
-// numericComparisonTypeDomain: DECIMAL256 comparisons can return Scale errors,
-// and other non-integer families are not needed by the absorbing fast paths.
-func absorbingComparisonTypeDomain(parameters []types.Type) bool {
-	if len(parameters) != 2 || parameters[0].Oid != parameters[1].Oid {
-		return false
-	}
-	switch parameters[0].Oid {
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		return true
-	default:
-		return false
-	}
-}
-
 // absorbingExpressionHasNoVisibleEffects is deliberately narrower than
 // RepeatableExpression: repeatability alone does not make an error, warning,
 // volatile value, or runtime call safe to skip. The admitted calls are the
@@ -96,7 +79,11 @@ func absorbingExpressionHasNoVisibleEffects(executor ExpressionExecutor) bool {
 			}
 		case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL,
 			function.LESS_THAN, function.LESS_EQUAL:
-			if len(source.parameterTypes) != 2 || !absorbingComparisonTypeDomain(source.parameterTypes) {
+			// Comparing same-type integers or decimals is exact even at
+			// different scales. A cast in either operand can still fail and
+			// must pass the recursive checks below.
+			args := source.parameterTypes
+			if len(args) != 2 || args[0].Oid != args[1].Oid || !(args[0].Oid.IsInteger() || args[0].Oid.IsDecimal()) {
 				return false
 			}
 		default:

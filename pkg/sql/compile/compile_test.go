@@ -4351,10 +4351,6 @@ func (c *distinctPreAggregationCompilerContext) GetStatsCache() *plan2.StatsCach
 func newDistinctPreAggregationCompilerContext(t *testing.T) *distinctPreAggregationCompilerContext {
 	base := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	base.SetContext(context.Background())
-	_, tableDef, err := base.Resolve("tpch", "lineitem", nil, nil)
-	require.NoError(t, err)
-	require.NotNil(t, tableDef)
-
 	stats := plan2.NewStatsInfo()
 	stats.TableCnt = 6_000_000
 	stats.BlockNumber = 1_000
@@ -4362,7 +4358,12 @@ func newDistinctPreAggregationCompilerContext(t *testing.T) *distinctPreAggregat
 	stats.NdvMap["l_orderkey"] = 1_500_000
 	stats.NdvMap["l_suppkey"] = 10_000
 	cache := plan2.NewStatsCache()
-	cache.Set(tableDef.TblId, stats)
+	for _, name := range []string{"lineitem", "returning_bool"} {
+		_, tableDef, err := base.Resolve("tpch", name, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, tableDef)
+		cache.Set(tableDef.TblId, stats)
+	}
 	return &distinctPreAggregationCompilerContext{
 		MockCompilerContext: base,
 		stats:               stats,
@@ -4511,12 +4512,14 @@ func TestLocalPreAggregationCompileShapeIsReachableFromSQL(t *testing.T) {
 	}{
 		{name: "grouped fallback", sql: "select l_returnflag, count(distinct l_orderkey) from lineitem group by l_returnflag", ndv: 1_500_000},
 		{name: "large global key", sql: "select count(distinct l_orderkey) from lineitem", ndv: 5_000_000, wantOmit: true},
+		{name: "filtered nullable key", sql: "select count(distinct n) from returning_bool where n is not null", ndv: 5_000_000, wantOmit: true},
 		{name: "grouped tuple", sql: "select l_returnflag, count(distinct l_suppkey,l_orderkey) from lineitem group by l_returnflag", ndv: 1_500_000},
 		{name: "global tuple spelling", sql: "select count(distinct (l_orderkey,l_suppkey)) from lineitem", ndv: 1_500_000},
 		{name: "nested distinct preserves complete owner", sql: "select distinct l_orderkey from (select distinct l_orderkey from lineitem) q", ndv: 5_000_000, reuse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stats.NdvMap["l_orderkey"] = tc.ndv
+			stats.NdvMap["n"] = tc.ndv
 			statements, err := mysql.Parse(context.Background(), tc.sql, 1)
 			require.NoError(t, err)
 			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(statements[0], false, nil)

@@ -931,10 +931,6 @@ func (b *HavingBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (*plan.
 	return b.baseBindSubquery(astExpr, isRoot)
 }
 
-func (b *HavingBinder) makeFrameConstValue(expr tree.Expr, typ *plan.Type) (*plan.Expr, error) {
-	return makeWindowFrameConstValue(b.baseBindExpr, b.builder.compCtx.GetProcess(), b.GetContext(), expr, typ)
-}
-
 func (b *HavingBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	if astExpr.Type == tree.FUNC_TYPE_DISTINCT {
 		return nil, moerr.NewNotSupported(b.GetContext(), "DISTINCT in time window")

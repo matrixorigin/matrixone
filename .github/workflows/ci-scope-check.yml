@@ -8,6 +8,7 @@ on:
       - 'Makefile'
       - 'go.mod'
       - '.github/workflows/entrypoint.yaml'
+      - '.github/workflows/approved-pr-ci.yml'
       - '.github/workflows/coverage-standby-worker.yaml'
       - '.github/workflows/coverage-identity-contract.yml'
       - '.github/workflows/python-sdk.yml'

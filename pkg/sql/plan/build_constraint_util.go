@@ -1931,6 +1931,24 @@ func (builder *QueryBuilder) proveTransparentMySQLSpecialValue(expr *Expr, visit
 	if owner != nil && owner.isDistinct {
 		return false
 	}
+	// A presentation projection can forward a retained key through SORT/LIMIT.
+	// Prove the exact visible slot before materializing any hidden payload.
+	if owner != nil && owner.sampleFunc.direction != tree.DefaultDirection && col.RelPos == owner.resultTag {
+		source := node.ProjectList[col.ColPos]
+		if c := source.GetCol(); c != nil && c.RelPos == owner.projectTag && c.ColPos == col.ColPos {
+			visiting[key] = true
+			defer delete(visiting, key)
+			return builder.proveTransparentMySQLSpecialValue(source, visiting)
+		}
+		return false
+	}
+	// A ranked selector projects the winning row's storage key alongside
+	// its display slot. It does not merge SET values like an aggregate.
+	if owner != nil && owner.sampleFunc.direction != tree.DefaultDirection && col.RelPos == owner.projectTag {
+		if pos, ok := owner.mysqlSpecialRawProjectPositions[col.ColPos]; ok && pos >= 0 && int(pos) < len(node.ProjectList) {
+			return true
+		}
+	}
 	if owner != nil && len(owner.groups) != 0 {
 		if !builder.mysqlSpecialGroupInput(nodeID, owner.groupTag, make(map[int32]bool)) {
 			return false
@@ -1946,7 +1964,11 @@ func (builder *QueryBuilder) proveTransparentMySQLSpecialValue(expr *Expr, visit
 		if owner != nil && len(owner.aggregates) != 0 {
 			return false
 		}
-		if !builder.mysqlSpecialRowPreservingInput(nodeID, make(map[int32]bool)) {
+		sourceTag := int32(-1)
+		if source := node.ProjectList[col.ColPos].GetCol(); source != nil {
+			sourceTag = source.RelPos
+		}
+		if !builder.mysqlSpecialRowPreservingInput(nodeID, sourceTag, make(map[int32]bool)) {
 			return false
 		}
 	}
@@ -1973,11 +1995,18 @@ func (builder *QueryBuilder) mysqlSpecialGroupInput(nodeID, groupTag int32, visi
 	return builder.mysqlSpecialGroupInput(node.Children[0], groupTag, visiting)
 }
 
-func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID int32, visiting map[int32]bool) bool {
+func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID, sourceTag int32, visiting map[int32]bool) bool {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) || visiting[nodeID] {
 		return false
 	}
 	node := builder.qry.Nodes[nodeID]
+	// Check one projection hop at a time. The caller proves the referenced
+	// slot recursively, including DISTINCT, grouping and retained keys.
+	if sourceTag > 0 && node.NodeType == plan.Node_PROJECT {
+		if sourceID, ok := builder.tag2NodeID[sourceTag]; ok && sourceID == nodeID {
+			return true
+		}
+	}
 	switch node.NodeType {
 	case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_VALUE_SCAN:
 		return true
@@ -1987,7 +2016,7 @@ func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID int32, visiti
 		}
 		visiting[nodeID] = true
 		defer delete(visiting, nodeID)
-		return builder.mysqlSpecialRowPreservingInput(node.Children[0], visiting)
+		return builder.mysqlSpecialRowPreservingInput(node.Children[0], sourceTag, visiting)
 	default:
 		return false
 	}
@@ -2009,6 +2038,9 @@ func (builder *QueryBuilder) materializeTransparentMySQLSpecialValueImpl(expr *E
 	var raw *Expr
 	if int(nodeID) < len(builder.ctxByNode) {
 		if owner := builder.ctxByNode[nodeID]; owner != nil {
+			if pos, ok := owner.mysqlSpecialRawProjectPositions[col.ColPos]; ok && owner.sampleFunc.direction != tree.DefaultDirection && col.RelPos == owner.projectTag {
+				return GetColExpr(node.ProjectList[pos].Typ, col.RelPos, pos)
+			}
 			raw = owner.mysqlSpecialGroupStorageSlotFor(node.ProjectList[col.ColPos])
 		}
 	}

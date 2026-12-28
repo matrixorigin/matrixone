@@ -8701,10 +8701,18 @@ func scanDecimalFloatPrefix(s string) (prefix string, negative bool, ok bool) {
 // token to scale discards a nonzero digit. Trailing zeros are exact, including
 // when an exponent moves the decimal point.
 func DecimalAssignmentLosesScale(s string, scale int32) bool {
+	inexact, _ := DecimalScaleRounding(s, scale)
+	return inexact
+}
+
+// DecimalScaleRounding reports whether a decimal cast discards nonzero
+// digits and whether it rounds the magnitude up. The first discarded digit
+// controls rounding even when the first nonzero digit is much farther out.
+func DecimalScaleRounding(s string, scale int32) (inexact, up bool) {
 	var facts decimalPrefixFacts
 	prefix, _, ok := scanDecimalPrefix(s, &facts)
 	if !ok || prefix != trimASCIISpace(s) {
-		return false
+		return false, false
 	}
 	limit := int64(len(s)) + 152
 	cut := saturatingDecimalPosition(facts.integral, facts.exponent, limit)
@@ -8715,11 +8723,11 @@ func DecimalAssignmentLosesScale(s string, scale int32) bool {
 			continue
 		}
 		if digit >= cut && facts.mantissa[i] != '0' {
-			return true
+			return true, digit == cut && facts.mantissa[i] >= '5'
 		}
 		digit++
 	}
-	return false
+	return false, false
 }
 
 // decimalPrefixFacts are borrowed lexical facts, not a second numeric parser.
@@ -12044,6 +12052,7 @@ func yearToDecimal128(
 func yearToStr(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.MoYear],
 	rs *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
+	var buf [4]byte
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetValue(uint64(i))
 		if isnull {
@@ -12051,7 +12060,7 @@ func yearToStr(ctx context.Context,
 				return err
 			}
 		} else {
-			result := []byte(v.String())
+			result := v.AppendTo(buf[:0])
 			result = truncateCastBytesResult(result, toType, strictStringWidth...)
 			if castResultExceedsByteWidth(result, toType) {
 				return formatDataTruncationError(ctx, source.GetSourceVector(), toType, fmt.Sprintf(

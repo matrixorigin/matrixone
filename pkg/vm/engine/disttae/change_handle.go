@@ -581,6 +581,7 @@ func (h *PartitionChangesHandle) installSnapshotStateRangeHandle(
 	rangeFrom, rangeTo := h.currentPSFrom, h.currentPSTo
 	skipDeletes, primarySeqnum, primaryIdx := h.skipDeletes, snapshotTbl.primarySeqnum, snapshotTbl.primaryIdx
 	logicalSeqnums := append([]uint16(nil), snapshotTbl.seqnums...)
+	logicalTypes := append([]types.Type(nil), snapshotTbl.typs...)
 	readSpec := objectio.NewColumnReadSpecFromTableDef(snapshotTbl.tableDef)
 	rangeMP, rangeFS := h.mp, h.fs
 	h.currentChangeHandle = &deferredChangesHandle{
@@ -608,7 +609,7 @@ func (h *PartitionChangesHandle) installSnapshotStateRangeHandle(
 				objectio.BlockMaxRows,
 				primarySeqnum,
 				primaryIdx,
-				logicalSeqnums,
+				logicalSeqnums, logicalTypes,
 				rangeMP,
 				rangeFS,
 				readSpec,
