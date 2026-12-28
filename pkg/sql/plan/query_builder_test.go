@@ -5480,7 +5480,7 @@ func TestSetOperationTextAndDatetimeKeepsFullTemporalWidth(t *testing.T) {
 			require.NotNil(t, setNode)
 			require.Len(t, setNode.ProjectList, 1)
 			require.Equal(t, int32(types.T_varchar), setNode.ProjectList[0].Typ.Id)
-			require.GreaterOrEqual(t, setNode.ProjectList[0].Typ.Width, int32(26))
+			require.Equal(t, int32(26), setNode.ProjectList[0].Typ.Width)
 			for _, childID := range setNode.Children {
 				child := query.Nodes[childID]
 				require.Len(t, child.ProjectList, 1)
