@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -161,5 +162,59 @@ func TestAlterCopyAddConstraintsR2(t *testing.T) {
 		registerCreateTableWithIndexesForTest(t, mock, "create table child(id int primary key,s text)", 8200)
 		_, err := buildSingleStmt(mock, t, "alter table child algorithm=copy, drop primary key, add fulltext index ft(s)")
 		require.ErrorContains(t, err, "primary key")
+	})
+}
+
+func TestAlterCopyAddConstraintsR3(t *testing.T) {
+	for _, tc := range []struct {
+		name, ddl, clauses    string
+		other, unique, column string
+		parts                 []string
+		otherUnique           bool
+	}{
+		{"add", "y int", "add index(x,y), add column x int unique", "x", "x_2", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"reverse", "y int", "add column x int unique key, add index(x,y)", "x_2", "x", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"change", "z int,y int", "add index(x,y), change column z x int unique", "x", "x_2", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"modify", "x int,y int", "add index(x,y), modify column x int unique", "x", "x_2", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"reverse change", "z int,y int", "change column z x int unique key, add index(x,y)", "x_2", "x", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"reverse modify", "x int,y int", "modify column x int unique key, add index(x,y)", "x_2", "x", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"explicit", "x int", "add index ix(x), add column ix int unique", "ix", "ix_2", "ix", []string{"x", catalog.CreateAlias("id")}, false},
+		{"case folded", "x int", "add index ix(x), rename index ix to IX, add column ix int unique", "IX", "ix_2", "ix", []string{"x", catalog.CreateAlias("id")}, false},
+		{"rename inline", "y int", "add column x int unique, rename index x to x_renamed, add index(x,y)", "x", "x_renamed", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"rename pending", "y int", "add index(x,y), rename index x to moved, add column x int unique", "moved", "x", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"rename suffix", "y int", "add index(x,y), add column x int unique, rename index x_2 to moved", "x", "moved", "x", []string{"x", "y", catalog.CreateAlias("id")}, false},
+		{"pending unique", "y int", "add unique(x,y), add column x int unique", "x", "x_2", "x", []string{"x", "y"}, true},
+		{"pending fulltext", "body text", "add fulltext index x(body), add column x int unique", "x", "x_2", "x", []string{"body"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			registerCreateTableWithIndexesForTest(t, mock, "create table child(id int primary key,"+tc.ddl+")", 8200)
+			p, err := buildSingleStmt(mock, t, "alter table child algorithm=copy, "+tc.clauses)
+			require.NoError(t, err)
+			indexes := p.GetDdl().GetAlterTable().CopyTableDef.Indexes
+			require.Len(t, indexes, 2)
+			byName := make(map[string]*plan.IndexDef)
+			for _, index := range indexes {
+				byName[index.IndexName] = index
+			}
+			require.Contains(t, byName, tc.other)
+			require.Contains(t, byName, tc.unique)
+			require.Equal(t, tc.otherUnique, byName[tc.other].Unique)
+			require.Equal(t, tc.parts, byName[tc.other].Parts)
+			require.True(t, byName[tc.unique].Unique)
+			require.Equal(t, []string{tc.column}, byName[tc.unique].Parts)
+		})
+	}
+	t.Run("explicit duplicate", func(t *testing.T) {
+		mock := NewMockOptimizer(false)
+		registerCreateTableWithIndexesForTest(t, mock, "create table child(id int primary key,x int,y int)", 8200)
+		for _, clauses := range []string{
+			"add index ix(x), add index IX(y)",
+			"add column z int unique, add index z(y)",
+			"add index x(x,y), modify column x int unique, rename index x_2 to x",
+		} {
+			_, err := buildSingleStmt(mock, t, "alter table child algorithm=copy, "+clauses)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrDuplicateKey), "%s: %v", clauses, err)
+		}
 	})
 }

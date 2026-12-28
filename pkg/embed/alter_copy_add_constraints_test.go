@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/stretchr/testify/require"
 )
@@ -222,6 +223,58 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			requireMySQLCode(t, err, 1061, "duplicate index before LOWER drop")
 			require.Equal(t, before, queryAllRowsStrings(t, ctx, conn, "show create table ix_lower"))
 			s.exec(t, "alter table ix_lower drop index low_s, drop column s, add index low_s(id)")
+		})
+
+		t.Run("R3 inline unique names", func(t *testing.T) {
+			for i, tc := range []struct {
+				name, ddl, clauses       string
+				ordinary, unique, column string
+				parts                    []string
+			}{
+				{"add", "y int", "add index(x,y), add column x int unique", "x", "x_2", "x", []string{"x", "y"}},
+				{"reverse", "y int", "add column x int unique key, add index(x,y)", "x_2", "x", "x", []string{"x", "y"}},
+				{"change", "z int,y int", "add index(x,y), change column z x int unique", "x", "x_2", "x", []string{"x", "y"}},
+				{"modify", "x int,y int", "add index(x,y), modify column x int unique", "x", "x_2", "x", []string{"x", "y"}},
+				{"explicit", "x int", "add index ix(x), add column ix int unique", "ix", "ix_2", "ix", []string{"x"}},
+				{"rename inline", "y int", "add column x int unique, rename index x to x_renamed, add index(x,y)", "x", "x_renamed", "x", []string{"x", "y"}},
+				{"rename pending", "y int", "add index(x,y), rename index x to moved, add column x int unique", "moved", "x", "x", []string{"x", "y"}},
+				{"rename suffix", "y int", "add index(x,y), add column x int unique, rename index x_2 to moved", "x", "moved", "x", []string{"x", "y"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					table := fmt.Sprintf("inline_names_%d", i)
+					s.exec(t, "create table "+table+"(id int primary key,"+tc.ddl+")")
+					s.exec(t, "alter table "+table+" algorithm=copy, "+tc.clauses)
+					indexes := s.indexes(t, table)
+					require.Len(t, indexes, 2)
+					byName := make(map[string]bool)
+					for _, idx := range indexes {
+						byName[idx.IndexName] = idx.Unique
+						if idx.Unique {
+							require.Equal(t, []string{tc.column}, idx.Parts)
+						} else {
+							require.Equal(t, append(tc.parts, catalog.CreateAlias("id")), idx.Parts)
+						}
+					}
+					require.Equal(t, map[string]bool{tc.ordinary: false, tc.unique: true}, byName)
+					s.exec(t, "insert into "+table+"(id,"+tc.column+") values(1,10)")
+					_, err := conn.ExecContext(ctx, "insert into "+table+"(id,"+tc.column+") values(2,10)")
+					requireMySQLCode(t, err, 1062, "inline unique")
+					s.exec(t, "alter table "+table+" rename index "+tc.unique+" to renamed_unique")
+					s.exec(t, "insert into "+table+"(id,"+tc.column+") values(2,20)")
+					require.Equal(t, []int{2}, queryIntList(t, ctx, conn, "select id from "+table+" force index(renamed_unique) where "+tc.column+"=20"))
+					if tc.parts[0] != tc.column {
+						s.exec(t, "update "+table+" set "+tc.parts[0]+"=20 where id=2")
+					}
+					require.Equal(t, []int{2}, queryIntList(t, ctx, conn, "select id from "+table+" force index("+tc.ordinary+") where "+tc.parts[0]+"=20"))
+				})
+			}
+			t.Run("explicit duplicate", func(t *testing.T) {
+				s.exec(t, "create table inline_dup(id int primary key,x int,y int)")
+				before := queryAllRowsStrings(t, ctx, conn, "show create table inline_dup")
+				_, err := conn.ExecContext(ctx, "alter table inline_dup algorithm=copy, add index ix(x), add index ix(y)")
+				requireMySQLCode(t, err, 1061, "duplicate explicit names")
+				require.Equal(t, before, queryAllRowsStrings(t, ctx, conn, "show create table inline_dup"))
+			})
 		})
 		t.Run("R2 cross database foreign keys", func(t *testing.T) {
 			s.exec(t, "create database copy_add_constraints_target")

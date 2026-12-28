@@ -409,6 +409,19 @@ func setAlterCopyTableProperty(tableDef *TableDef, key, value string) {
 	})
 }
 
+// alterIndexNames is the current logical index namespace, including pending
+// claims whose key parts cannot yet be bound to the COPY table.
+func alterIndexNames(indexes, pendingIndexes []*plan.IndexDef) map[string]bool {
+	names := make(map[string]bool, len(indexes)+len(pendingIndexes))
+	for _, idx := range indexes {
+		names[sqlcompat.ToLower(idx.IndexName)] = true
+	}
+	for _, idx := range pendingIndexes {
+		names[sqlcompat.ToLower(idx.IndexName)] = true
+	}
+	return names
+}
+
 func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *ObjectRef, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	tableDef, err := tableDefForSchemaReplay(cctx, tableDef)
@@ -456,13 +469,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			case *tree.PrimaryKeyIndex:
 				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
 			case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
-				names := make(map[string]bool, len(copyTableDef.Indexes)+len(pendingIndexNames))
-				for _, idx := range copyTableDef.Indexes {
-					names[sqlcompat.ToLower(idx.IndexName)] = true
-				}
-				for _, idx := range pendingIndexNames {
-					names[sqlcompat.ToLower(idx.IndexName)] = true
-				}
+				names := alterIndexNames(copyTableDef.Indexes, pendingIndexNames)
 				name, err := reserveAlterCopyIndexName(ctx, names, optionAdd)
 				if err != nil {
 					return nil, err
@@ -527,19 +534,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		case *tree.TableOptionAutoIncrement:
 			autoIncrement = option
 		case *tree.AlterAddCol:
-			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
+			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx, pendingIndexNames...)
 			columnCollations[option.Column.Name.ColName()] = columnCollationAttribute(option.Column.Attributes)
 			if err == nil {
 				alterTableCtx.recordGeneratedRedefinition(copyTableDef, option.Column)
 			}
 		case *tree.AlterTableModifyColumnClause:
-			err = ModifyColumn(cctx, alterTablePlan, option)
+			err = ModifyColumn(cctx, alterTablePlan, option, pendingIndexNames...)
 			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 			if err == nil {
 				alterTableCtx.recordGeneratedRedefinition(copyTableDef, option.NewColumn)
 			}
 		case *tree.AlterTableChangeColumnClause:
-			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx, pendingIndexNames...)
 			delete(columnCollations, option.OldColumnName.ColName())
 			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 			if err == nil {
@@ -617,10 +624,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 	// Bind new indexes and foreign keys only after the final column definitions
 	// have been resolved. Self-references can use a UNIQUE key added in either
 	// clause order.
-	indexNames := make(map[string]bool, len(copyTableDef.Indexes)+len(pendingIndexes))
-	for _, idx := range copyTableDef.Indexes {
-		indexNames[sqlcompat.ToLower(idx.IndexName)] = true
-	}
+	indexNames := alterIndexNames(copyTableDef.Indexes, nil)
 	for i, definition := range pendingIndexes {
 		name := pendingIndexNames[i].IndexName
 		if err := checkDuplicateConstraint(indexNames, name, false, ctx); err != nil {
