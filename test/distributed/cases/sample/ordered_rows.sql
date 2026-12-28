@@ -46,6 +46,8 @@ create table native_keys (k set('','z','a'), p int);
 insert into native_keys values ('z',10),('a',20);
 select p from (select top_n(k,p,2 rows) from native_keys order by 1 limit 1) x;
 select p from (select top_n(k,p,2 rows) from native_keys order by cast(k as char) limit 1) x;
+select p from (select top_n(k,p,1 rows) from (select k,p from native_keys) d) x;
+select p from (select top_n(cast(k as char),p,1 rows) from (select k,p from native_keys) d) x;
 insert into native_keys values ('a',30);
 select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d order by k,p limit 1;
 select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d order by cast(k as char),p limit 1;

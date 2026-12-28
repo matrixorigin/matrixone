@@ -163,6 +163,7 @@ func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, ha
 		flag = plan.OrderBySpec_INTERNAL | plan.OrderBySpec_DESC
 	}
 	order := make([]*plan.OrderBySpec, len(ctx.sampleFunc.columns))
+	native := make([]bool, len(order))
 	for i, key := range ctx.sampleFunc.columns {
 		key = DeepCopyExpr(key)
 		// An expression can contain a group key already resolved by the binder.
@@ -179,6 +180,11 @@ func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, ha
 		}
 		ref := project([2]int32{ctx.sampleTag, int32(i)}, key)
 		if typ := ctx.mysqlSpecialOrderTypeForExpr(key); typ != nil {
+			// A transparent derived column may still carry its original bitmap.
+			// Canonicalized values must keep the existing ambiguity checks.
+			if ctx.mysqlSpecialCanonicalTypeForExpr(key) == nil {
+				native[i] = builder.proveTransparentMySQLSpecialValue(key, make(map[[2]int32]bool))
+			}
 			raw, err := builder.mysqlSpecialOrderKey(ctx, DeepCopyExpr(key), typ)
 			if err != nil {
 				return 0, err
@@ -197,7 +203,7 @@ func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, ha
 			if col == nil || col.RelPos != ctx.sampleTag || col.ColPos < 0 || int(col.ColPos) >= len(order) {
 				continue
 			}
-			if _, ok := storedMySQLSpecialTypeExpr(ctx.sampleFunc.columns[col.ColPos]); !ok {
+			if !native[col.ColPos] {
 				continue
 			}
 			pos, err := appendOrderByProjectExpr(ctx, DeepCopyExpr(order[col.ColPos].Expr))

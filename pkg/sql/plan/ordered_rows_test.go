@@ -95,3 +95,12 @@ func TestOrderedRowsGroupedSet(t *testing.T) {
 		mustPlan(t, mock, "select p from (select top_n(k,p,1 rows) from native_keys group by id) d order by "+key+",p limit 1")
 	}
 }
+
+func TestOrderedRowsDerivedMetadata(t *testing.T) {
+	mock := newTestOptimizer(t)
+	registerDefaultFuncTestTable(t, mock, "create table native_keys (id int primary key, k set('z','a'), p int)")
+	for _, source := range []string{"native_keys", "(select k,p from native_keys) d"} {
+		p := mustPlan(t, mock, "select top_n(k,p,1 rows) from "+source)
+		require.Len(t, GetResultColumnsFromPlan(p), 2)
+	}
+}
