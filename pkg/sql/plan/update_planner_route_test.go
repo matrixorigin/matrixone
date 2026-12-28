@@ -72,6 +72,60 @@ func TestGuardTargetLocalExprPreservesYear(t *testing.T) {
 	require.Equal(t, 1, result.GetNulls().Count())
 }
 
+func TestGuardTargetLocalExprPreservesShortStringStorage(t *testing.T) {
+	proc := testutil.NewPlanProcess(t)
+	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true, proc), false, false)
+	selected := GetColExpr(planpb.Type{Id: int32(types.T_bool)}, 0, 0)
+	for width := int32(1); width <= types.MaxRuneLen; width++ {
+		for _, varchar := range []bool{false, true} {
+			storage, ok := types.NewRuneType(width, varchar, types.CharsetUTF8MB4Bin)
+			require.True(t, ok)
+			t.Run(storage.DescString(), func(t *testing.T) {
+				typ := makePlan2Type(&storage)
+				guard, err := builder.guardTargetLocalExpr(selected, GetColExpr(typ, 0, 1), GetColExpr(typ, 0, 2))
+				require.NoError(t, err)
+				require.Equal(t, storage, makeTypeByPlan2Type(guard.Typ))
+
+				input := batch.NewWithSize(3)
+				defer input.Clean(proc.Mp())
+				input.Vecs[0] = vector.NewVec(types.T_bool.ToType(), proc.Mp())
+				require.NoError(t, vector.AppendFixedList(input.Vecs[0], []bool{true, false}, nil, proc.Mp()))
+				appendText, err := vector.TextAppender(storage, types.TextParseOptions{})
+				require.NoError(t, err)
+				for i, value := range []string{"甲", "乙"} {
+					vec := vector.NewVec(storage, proc.Mp())
+					input.Vecs[i+1] = vec
+					for range 2 {
+						require.NoError(t, appendText(vec, value, proc.Mp()))
+					}
+				}
+				input.SetRowCount(2)
+				executor := mustNewExecutor(t, proc, guard)
+				defer executor.Free()
+				result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				require.Equal(t, storage, *result.GetType())
+				require.Equal(t, input.Vecs[1].GetRawBytesAt(0), result.GetRawBytesAt(0))
+				require.Equal(t, input.Vecs[2].GetRawBytesAt(1), result.GetRawBytesAt(1))
+
+				// Repeated-alias merges restore a selected NULL with a typed
+				// NULL arm before choosing the merged assignment.
+				restored, err := builder.selectUpdateValue(DeepCopyExpr(selected), nullUpdateProjectionExpr(typ), GetColExpr(typ, 0, 2))
+				require.NoError(t, err)
+				require.Equal(t, storage, makeTypeByPlan2Type(restored.Typ))
+				nullExecutor := mustNewExecutor(t, proc, restored)
+				defer nullExecutor.Free()
+				nullResult, err := nullExecutor.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				require.Equal(t, storage, *nullResult.GetType())
+				require.True(t, nullResult.IsNull(0))
+				require.False(t, nullResult.IsNull(1))
+				require.Equal(t, input.Vecs[2].GetRawBytesAt(1), nullResult.GetRawBytesAt(1))
+			})
+		}
+	}
+}
+
 func TestBuildIrregularUpdateTargetProjectionUsesTargetLocalLayout(t *testing.T) {
 	tableDef := &planpb.TableDef{
 		Cols: []*planpb.ColDef{
