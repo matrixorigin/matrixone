@@ -94,17 +94,24 @@ func TestDecimalAssignmentReportsScaleLoss(t *testing.T) {
 
 func TestDecimalAssignmentScaleLossWithExponentAndTrailingZeros(t *testing.T) {
 	for _, tc := range []struct {
-		value string
-		scale int32
-		loss  bool
+		value    string
+		scale    int32
+		loss, up bool
 	}{
-		{"123.456", 1, true},
-		{"12.30000", 1, false},
-		{"1.23e2", 1, false},
-		{"1.2345e2", 1, true},
-		{"1e-20", 1, true},
-		{"0.000000", 1, false},
+		{"123.456", 1, true, true},
+		{"12.30000", 1, false, false},
+		{"1.23e2", 1, false, false},
+		{"1.2345e2", 1, true, true},
+		{"1e-20", 1, true, false},
+		{"0.000000", 1, false, false},
+		{"1.009", 1, true, false},
+		{"9e-77", 2, true, false},
+		{"-0.005", 2, true, true},
+		{"0.005x", 2, false, false},
 	} {
+		loss, up := DecimalScaleRounding(tc.value, tc.scale)
+		require.Equal(t, tc.loss, loss, tc.value)
+		require.Equal(t, tc.up, up, tc.value)
 		require.Equal(t, tc.loss, DecimalAssignmentLosesScale(tc.value, tc.scale), tc.value)
 	}
 }

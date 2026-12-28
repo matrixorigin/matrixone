@@ -8008,3 +8008,32 @@ func TestPreparedCompileRetryRetainsRadixBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedWindowRangeCache(t *testing.T) {
+	const sql = "select count(*) over (order by cast(1 as decimal(6,2)) range between ? preceding and ? preceding)"
+	ses, prepared, cw, ec := newPreparedExecuteEnvForSQL(t, 36417, sql)
+	t.Cleanup(func() {
+		cw.releaseRuntimeCacheRetiredCompiles()
+		cw.proc.SetPrepareParams(nil)
+		prepared.Close()
+	})
+	execute := func(start, end string) *plan.Plan {
+		t.Helper()
+		cw.discardRuntimeCacheCandidate()
+		setPreparedCompositePointParams(t, prepared, cw, start, end)
+		_, p, stmt, _, owned, err := initExecuteStmtParam(ec, ses, cw, nil, prepared.Name)
+		if owned && stmt != nil {
+			stmt.Free()
+		}
+		require.NoError(t, err)
+		return p
+	}
+	first := execute("0.01", "0.001")
+	require.Len(t, cw.pendingRuntime.rangeProofs, 2)
+	cached := compile.NewCompile("", "", prepared.Sql, "", "", nil, cw.proc, prepared.PrepareStmt, false, nil, time.Now())
+	require.True(t, cw.completeRuntimeCacheCandidate(cached, nil))
+	require.Same(t, first, execute("1.25", "0.1"))
+	require.NotSame(t, first, execute("1.25", "1e-67"))
+	require.False(t, cw.completeRuntimeCacheCandidate(nil, context.Canceled))
+	require.Same(t, first, execute("0.99", "0.02"))
+}
