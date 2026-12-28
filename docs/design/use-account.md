@@ -33,8 +33,14 @@ USE ACCOUNT sys;
 Send a top-level statement via COM_QUERY. Names follow identifier rules,
 including backticks, with no numeric ID form. Some mysql clients interpret
 USE locally. Use `mysql --binary-mode` for noninteractive scripts with those
-clients. Ordinary USE, role selection and prepared execution retain their
-previous meaning.
+clients. While a non-sys account is selected, use queries, transactional
+DML, transaction control, ordinary database selection, session variables,
+temporary tables, prepared statements and diagnostics. The server checks
+prepared SQL before planning and again on execution. It rejects management
+operations including snapshots, PITR, role changes, permanent DDL and
+`SET GLOBAL` before implicit commit. Return to `sys` for system administration.
+A snapshot bound to the login account in a tenant catalog would otherwise
+let a separate tenant login read system data after the management session ends.
 
 ## Session and transaction ownership
 

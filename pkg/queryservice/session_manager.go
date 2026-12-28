@@ -33,11 +33,17 @@ type Session interface {
 	SetSessionRoutineStatus(status string) error
 }
 
+// Keep the registration key stable across USE ACCOUNT and connection reset.
+type registeredSession struct {
+	Session
+	tenant string
+}
+
 // SessionManager manages all sessions locally.
 type SessionManager struct {
 	mu struct {
 		sync.RWMutex
-		sessionsByID map[string]Session
+		sessionsByID map[string]registeredSession
 		// Tenant name => []*Session
 		sessionsByTenant map[string]map[Session]struct{}
 	}
@@ -46,7 +52,7 @@ type SessionManager struct {
 // NewSessionManager creates a new SessionManager instance.
 func NewSessionManager() *SessionManager {
 	m := &SessionManager{}
-	m.mu.sessionsByID = make(map[string]Session)
+	m.mu.sessionsByID = make(map[string]registeredSession)
 	m.mu.sessionsByTenant = make(map[string]map[Session]struct{})
 	return m
 }
@@ -60,10 +66,10 @@ func (sm *SessionManager) AddSession(s Session) {
 	defer sm.mu.Unlock()
 	id := s.GetUUIDString()
 	tenant := s.GetTenantName()
-	if old, ok := sm.mu.sessionsByID[id]; ok && old != s {
-		delete(sm.mu.sessionsByTenant[old.GetTenantName()], old)
+	if old, ok := sm.mu.sessionsByID[id]; ok {
+		sm.removeTenantSession(old)
 	}
-	sm.mu.sessionsByID[id] = s
+	sm.mu.sessionsByID[id] = registeredSession{Session: s, tenant: tenant}
 	_, ok := sm.mu.sessionsByTenant[tenant]
 	if !ok {
 		sm.mu.sessionsByTenant[tenant] = make(map[Session]struct{})
@@ -79,10 +85,19 @@ func (sm *SessionManager) RemoveSession(s Session) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	id := s.GetUUIDString()
-	if current, ok := sm.mu.sessionsByID[id]; ok && current == s {
+	if current, ok := sm.mu.sessionsByID[id]; ok && current.Session == s {
+		sm.removeTenantSession(current)
 		delete(sm.mu.sessionsByID, id)
 	}
-	delete(sm.mu.sessionsByTenant[s.GetTenantName()], s)
+}
+
+// Caller holds sm.mu.
+func (sm *SessionManager) removeTenantSession(entry registeredSession) {
+	bucket := sm.mu.sessionsByTenant[entry.tenant]
+	delete(bucket, entry.Session)
+	if len(bucket) == 0 {
+		delete(sm.mu.sessionsByTenant, entry.tenant)
+	}
 }
 
 // GetAllSessions returns all sessions in the manager.
@@ -94,7 +109,7 @@ func (sm *SessionManager) GetAllSessions() []Session {
 	defer sm.mu.RUnlock()
 	sessions := make([]Session, 0, len(sm.mu.sessionsByID))
 	for _, session := range sm.mu.sessionsByID {
-		sessions = append(sessions, session)
+		sessions = append(sessions, session.Session)
 	}
 	return sessions
 }

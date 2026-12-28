@@ -2650,6 +2650,12 @@ func createPrepareStmtInSession(
 	stmt tree.Statement,
 	saveStmt tree.Statement,
 	sqlMode string) (*PrepareStmt, error) {
+	// Check the parsed payload of both protocol and SQL PREPARE before planning.
+	if owner != nil && executionSes == owner {
+		if err := owner.checkExecutionAccountStatement(execCtx.reqCtx, saveStmt); err != nil {
+			return nil, err
+		}
+	}
 	if isTableMaintenanceStmt(saveStmt) {
 		return nil, moerr.NewUnsupportedPS(execCtx.reqCtx)
 	}
@@ -6026,6 +6032,13 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if execute, ok := stmt.(*tree.Execute); ok {
 			if prepared, e := ses.GetPrepareStmt(execCtx.reqCtx, string(execute.Name)); e == nil && prepared != nil {
 				effective = prepared.PrepareStmt
+			}
+		}
+		// Leave missing prepared names to the normal unknown-handler error.
+		if _, unresolved := effective.(*tree.Execute); !unresolved && isTopLevelClientStatement(ses, execCtx, currentInput) {
+			if err = ses.checkExecutionAccountStatement(execCtx.reqCtx, effective); err != nil {
+				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+				return err
 			}
 		}
 		if held := ses.tableLocks.Load(); held != nil {

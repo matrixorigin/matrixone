@@ -133,3 +133,39 @@ func (ses *Session) authorizationContext(ctx context.Context) context.Context {
 	}
 	return ctx
 }
+
+// Management statements may combine the login identity with the selected
+// catalog. Admit only operations with defined execution-account semantics.
+func (ses *Session) checkExecutionAccountStatement(ctx context.Context, stmt tree.Statement) error {
+	if ses.executionAccount.Load() == nil {
+		return nil
+	}
+	switch st := stmt.(type) {
+	case *tree.Select, *tree.Insert, *tree.Update, *tree.Delete, *tree.Replace,
+		*tree.BeginTransaction, *tree.CommitTransaction, *tree.RollbackTransaction,
+		*tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint,
+		*tree.ShowWarnings, *tree.ShowErrors,
+		*tree.PrepareStmt, *tree.PrepareString, *tree.PrepareVar, *tree.Deallocate, *tree.Reset:
+		return nil
+	case *tree.Use:
+		if st.Role == nil && !st.SecondaryRole {
+			return nil
+		}
+	case *tree.SetVar:
+		for _, assignment := range st.Assignments {
+			if assignment.Global {
+				return moerr.NewInternalError(ctx, "SET GLOBAL is not allowed after USE ACCOUNT")
+			}
+		}
+		return nil
+	case *tree.CreateTable:
+		if st.Temporary {
+			return nil
+		}
+	case *tree.DropTable:
+		if st.Temporary {
+			return nil
+		}
+	}
+	return moerr.NewInternalError(ctx, "statement is not allowed after USE ACCOUNT")
+}

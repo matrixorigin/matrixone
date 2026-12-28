@@ -26,6 +26,16 @@ select current_account_name();
 ua-two
 select account_id into @ua_id from mo_catalog.mo_account where account_name='ua_one';
 use account ua_one;
+create snapshot ua_blocked for account;
+internal error: statement is not allowed after USE ACCOUNT
+create pitr ua_blocked for account range 1 'd';
+internal error: statement is not allowed after USE ACCOUNT
+set global max_connections = 777;
+internal error: SET GLOBAL is not allowed after USE ACCOUNT
+set @@global.max_connections = 777;
+internal error: SET GLOBAL is not allowed after USE ACCOUNT
+prepare ua_admin from 'set global max_connections = 777';
+internal error: SET GLOBAL is not allowed after USE ACCOUNT
 select current_account_name(), current_account_id() = @ua_id, current_user_name(), current_role_name();
 ➤ current_account_name()[12,-1,0]  ¦  current_account_id() = @ua_id[-7,1,0]  ¦  current_user_name()[12,-1,0]  ¦  current_role_name()[12,-1,0]  𝄀
 ua_one  ¦  1  ¦  dump  ¦  moadmin
@@ -61,6 +71,8 @@ use account ua_one;
 select * from ua_db.t;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  10
+create table ua_db.ua_denied (id int);
+internal error: statement is not allowed after USE ACCOUNT
 rollback;
 select current_account_name(), count(*) from ua_db.t;
 ➤ current_account_name()[12,-1,0]  ¦  count(*)[-5,64,0]  𝄀
