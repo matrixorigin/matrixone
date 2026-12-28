@@ -1219,6 +1219,35 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 	}
 }
 
+func TestExistsConversionRunsOnMatchingPairs(t *testing.T) {
+	for _, cmp := range []string{"<", "<=", ">", ">="} {
+		sql := "select exists (select 1 from tpch.region r where r.r_regionkey" + cmp +
+			"n.n_regionkey and cast(r.r_name as signed)>0) from tpch.nation n"
+		logical, err := runOneStmt(NewMockOptimizer(true), t, sql)
+		require.NoError(t, err)
+		query := logical.GetQuery()
+		guarded := false
+		var bounds []string
+		for id := range reachablePlanNodes(query) {
+			node := query.Nodes[id]
+			if node.NodeType == plan.Node_AGG {
+				for _, agg := range node.AggList {
+					bounds = append(bounds, agg.GetF().GetFunc().GetObjName())
+				}
+			}
+			for _, pred := range node.FilterList {
+				if exprContainsFuncName(pred, "cast") {
+					require.Len(t, node.Children, 1)
+					require.Equal(t, plan.Node_SEMI, query.Nodes[node.Children[0]].JoinType)
+					guarded = true
+				}
+			}
+		}
+		require.True(t, guarded, sql)
+		require.ElementsMatch(t, []string{"min", "max"}, bounds)
+	}
+}
+
 func TestScalarUnionProjectsAfterCorrelation(t *testing.T) {
 	for _, op := range []string{"union all", "union"} {
 		for _, comparison := range []string{"<", "="} {

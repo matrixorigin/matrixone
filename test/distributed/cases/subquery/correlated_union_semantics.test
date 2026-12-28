@@ -306,6 +306,11 @@ select case when o.id=3 then (select sum(v) from fallible where k<o.id) else 42 
 select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=2;
 select (select sum(v) from fallible where k<o.id group by s union all select min(v) from fallible where k<o.id and k<0 group by s) as n from scalar_o o where o.id=3;
 update fallible set s='1' where k=1;
+-- Reject unrelated rows before evaluating the conversion, including UNKNOWN keys.
+select exists(select 1 from fallible where k<o.id and cast(s as signed)>0) as hit from scalar_o o where o.id=2;
+select not exists(select 1 from fallible where cast(s as signed)>0 and k<o.id) as miss from scalar_o o where o.id is null;
+select exists(select 1 from fallible where o.id>k and cast(s as signed)>0) as hit from scalar_o o where o.id between 1 and 2;
+select exists(select 1 from fallible where k<=o.id and cast(s as signed)>0) as hit from scalar_o o where o.id=2;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=2;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=3;
 select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id) as n from scalar_o o where o.id=2;

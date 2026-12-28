@@ -1077,6 +1077,10 @@ func (builder *QueryBuilder) flattenSubquery(
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
+	if len(joinPreds) == 1 && len(filterPreds) == 0 && !rootLimitIsZero &&
+		(subquery.Typ == plan.SubqueryRef_EXISTS || subquery.Typ == plan.SubqueryRef_NOT_EXISTS) {
+		subID = builder.guardRangeExistence(nodeID, subID, ctx, joinPreds[0], selective, demand)
+	}
 	// Even an uncorrelated scalar can raise a cardinality error in an unused arm.
 	conditionalScalar := selective && subquery.Typ == plan.SubqueryRef_SCALAR && (subCtx.isCorrelated || !subCtx.hasSingleRow)
 	if scalarAggregate {

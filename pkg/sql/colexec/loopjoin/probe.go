@@ -19,9 +19,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -191,20 +193,26 @@ func (ctr *container) evalConditionWindow(
 		ctr.joinBat, inBat, int64(probeRow), end-start, ctr.cfs); err != nil {
 		return nil, nil, 0, err
 	}
-	vec, err = ctr.expr.Eval(
-		proc, []*batch.Batch{ctr.joinBat, conditionInput}, nil)
+	vec, err = ctr.evalCondition(proc, ctr.joinBat, conditionInput)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if err, canceled := vm.CancelCheck(proc); canceled {
-		return nil, nil, 0, err
-	}
-	if !vec.IsConst() && vec.Length() != end-start {
-		return nil, nil, 0, moerr.NewInternalErrorNoCtx(
-			"loop join: condition result length mismatch")
-	}
 	ownedWindow = nil
 	return vec, window, end, nil
+}
+
+func (ctr *container) evalCondition(proc *process.Process, left, right *batch.Batch) (*vector.Vector, error) {
+	vec, err := ctr.expr.Eval(proc, []*batch.Batch{left, right}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err, canceled := vm.CancelCheck(proc); canceled {
+		return nil, err
+	}
+	if !vec.IsConst() && vec.Length() != left.RowCount() {
+		return nil, moerr.NewInternalErrorNoCtx("loop join: condition result length mismatch")
+	}
+	return vec, nil
 }
 
 func conditionWindowRowLimit(buildBat *batch.Batch) int {
@@ -381,6 +389,124 @@ func (ctr *container) yieldProbe(
 	result.Batch = ctr.resBat
 }
 
+// A one-row build turns a membership test into a filter. Only batch
+// direct comparisons: a fallible or volatile expression must preserve
+// the original per-row evaluation order.
+func batchComparison(expr *plan.Expr) bool {
+	f := expr.GetF()
+	if id, _ := function.DecodeOverloadID(f.GetFunc().GetObj()); id == function.ISTRUE && len(f.Args) == 1 {
+		f = f.Args[0].GetF()
+	}
+	if f.GetFunc() == nil || len(f.Args) != 2 {
+		return false
+	}
+	id, overload := function.DecodeOverloadID(f.Func.Obj)
+	switch id {
+	case function.EQUAL, function.NOT_EQUAL, function.LESS_THAN, function.LESS_EQUAL,
+		function.GREAT_THAN, function.GREAT_EQUAL:
+	default:
+		return false
+	}
+	if overload != 0 {
+		return false
+	}
+	a, b := f.Args[0], f.Args[1]
+	left, right := a.GetCol(), b.GetCol()
+	if left == nil || right == nil {
+		return false
+	}
+	if left.RelPos == 1 {
+		left, right = right, left
+	}
+	return left.RelPos == 0 && right.RelPos == 1 &&
+		a.Typ.Id == b.Typ.Id && a.Typ.Scale == b.Typ.Scale && types.T(a.Typ.Id).ToType().IsNumericOrTemporal()
+}
+
+// Check the worst case (every probe row survives) before evaluating
+// the predicate. A partial batch must use the resumable path.
+func (ctr *container) canBatchMembership(ap *LoopJoin) bool {
+	n := ctr.inBat.RowCount()
+	if ctr.probeIdx != 0 || n <= 1 || n > colexec.DefaultBatchSize || ctr.expr == nil ||
+		(ap.JoinType != plan.Node_SEMI && ap.JoinType != plan.Node_ANTI && ap.JoinType != plan.Node_MARK) ||
+		!batchComparison(ap.NonEqCond) {
+		return false
+	}
+	// Use the same logical payload as Batch.Size and canAppendRow.
+	// Vector allocations, including bitmaps, are charged separately.
+	remaining := int64(ctr.resultBatchByteLimit)
+	for i, col := range ap.ResultCols {
+		if col.Rel == 0 {
+			src := ctr.inBat.Vecs[col.Pos]
+			size := src.WindowSize(0, n)
+			// A whole copy may include area left by an overwrite.
+			if src.CanCopyWholeVarlenaArea() && int64(src.Size()) > size {
+				return false
+			}
+			remaining -= size
+		} else {
+			remaining -= int64(n) * int64(ctr.resBat.Vecs[i].GetType().TypeSize())
+		}
+		if remaining < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (ctr *container) probeSingleton(ap *LoopJoin, proc *process.Process, build *batch.Batch, result *vm.CallResult) error {
+	// Broadcast only private vector headers. The build may be shared by
+	// multiple probes and must retain its original length and class.
+	right, err := build.WindowWithAllocation(0, 1, proc.Mp(), ap.conditionAllocation)
+	if err != nil {
+		return err
+	}
+	defer right.Clean(proc.Mp())
+	n := ctr.inBat.RowCount()
+	for _, v := range right.Vecs {
+		v.ToConst()
+		v.SetLength(n)
+	}
+	right.SetRowCount(n)
+	cond, err := ctr.evalCondition(proc, ctr.inBat, right)
+	if err != nil {
+		return err
+	}
+
+	rows := n
+	var flags []uint8
+	if ap.JoinType != plan.Node_MARK {
+		var keep [colexec.DefaultBatchSize]uint8
+		values := vector.GenerateFunctionFixedTypeParameter[bool](cond)
+		rows = 0
+		for i := 0; i < n; i++ {
+			match, _ := conditionMatchAt(values, i)
+			if match == (ap.JoinType == plan.Node_SEMI) {
+				keep[i] = 1
+				rows++
+			}
+		}
+		if rows < n {
+			flags = keep[:n]
+		}
+	}
+	for i, rp := range ap.ResultCols {
+		if err, canceled := vm.CancelCheck(proc); canceled {
+			return err
+		}
+		src := cond
+		if rp.Rel == 0 {
+			src = ctr.inBat.Vecs[rp.Pos]
+		}
+		if err := ctr.resBat.Vecs[i].UnionBatch(src, 0, n, flags, proc.Mp()); err != nil {
+			return err
+		}
+	}
+	ctr.resBat.SetRowCount(rows)
+	result.Batch = ctr.resBat
+	ctr.inBat = nil
+	return nil
+}
+
 func (ctr *container) probe(
 	ap *LoopJoin,
 	proc *process.Process,
@@ -394,6 +520,9 @@ func (ctr *container) probe(
 
 	inbat := ctr.inBat
 	mpbat := ctr.mp.GetBatches()
+	if len(mpbat) == 1 && mpbat[0].RowCount() == 1 && ctr.canBatchMembership(ap) {
+		return ctr.probeSingleton(ap, proc, mpbat[0], result)
+	}
 	if ap.SingleDistinctKey > 0 && !ctr.singleProbeMemoChecked && inbat.RowCount() > 1 {
 		ctr.singleProbeMemoChecked = true
 		ctr.singleProbeMemo = newSingleProbeMemo(ap, proc, inbat.RowCount())

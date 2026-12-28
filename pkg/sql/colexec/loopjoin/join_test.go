@@ -1733,3 +1733,103 @@ func resetHashBuildChildrenWithBatch(arg *hashbuild.HashBuild, bat *batch.Batch)
 	arg.Children = nil
 	arg.AppendChild(op)
 }
+
+func singletonMembershipFixture(t *testing.T, kind plan.Node_JoinType, qualified bool) (*LoopJoin, *process.Process) {
+	t.Helper()
+	join, proc, _ := newLoopJoinCancellationFixture(t, kind, [][]int32{{7}})
+	join.NonEqCond = markTerm(t, 0, qualified)
+	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	probe.Vecs[0].Free(proc.Mp())
+	probe.Vecs[0] = testutil.MakeInt32Vector([]int32{7, 2, 5, 7}, nil, proc.Mp())
+	probe.Vecs[0].GetNulls().Add(2)
+	probe.SetRowCount(4)
+	require.NoError(t, join.Prepare(proc))
+	return join, proc
+}
+
+func TestSingletonMembershipProbe(t *testing.T) {
+	for _, tc := range []struct {
+		kind      plan.Node_JoinType
+		qualified bool
+		want      []int32
+	}{
+		{plan.Node_SEMI, false, []int32{7, 7}},
+		{plan.Node_ANTI, false, []int32{2, 5}},
+		{plan.Node_MARK, false, []int32{7, 2, 5, 7}},
+		{plan.Node_MARK, true, []int32{7, 2, 5, 7}},
+	} {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			join, proc := singletonMembershipFixture(t, tc.kind, tc.qualified)
+			build := join.ctr.mp.GetBatches()[0].Vecs[0]
+			counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+			join.ctr.expr = counter
+			res, err := vm.Exec(join, proc)
+			require.NoError(t, err)
+			require.Equal(t, 1, counter.evals)
+			require.False(t, build.IsConst())
+			require.Equal(t, 1, build.Length())
+			require.Equal(t, len(tc.want), res.Batch.RowCount())
+			for i, v := range tc.want {
+				null := v == 5
+				require.Equal(t, null, res.Batch.Vecs[0].IsNull(uint64(i)))
+				if !null {
+					require.Equal(t, v, vector.GetFixedAtNoTypeCheck[int32](res.Batch.Vecs[0], i))
+				}
+				if tc.kind == plan.Node_MARK {
+					marks := res.Batch.Vecs[1]
+					require.Equal(t, null && !tc.qualified, marks.IsNull(uint64(i)))
+					if !marks.IsNull(uint64(i)) {
+						require.Equal(t, v == 7, vector.GetFixedAtNoTypeCheck[bool](marks, i))
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSingletonMembershipBoundaries(t *testing.T) {
+	t.Run("null build", func(t *testing.T) {
+		join, proc := singletonMembershipFixture(t, plan.Node_MARK, false)
+		join.ctr.mp.GetBatches()[0].Vecs[0].GetNulls().Add(0)
+		res, err := vm.Exec(join, proc)
+		require.NoError(t, err)
+		require.Equal(t, 4, res.Batch.RowCount())
+		for i := range res.Batch.RowCount() {
+			require.True(t, res.Batch.Vecs[1].IsNull(uint64(i)))
+		}
+	})
+	t.Run("exact payload including nullable mark", func(t *testing.T) {
+		join, proc := singletonMembershipFixture(t, plan.Node_MARK, false)
+		join.ctr.resultBatchByteLimit = 4 * (4 + 1)
+		counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+		join.ctr.expr = counter
+		res, err := vm.Exec(join, proc)
+		require.NoError(t, err)
+		require.Equal(t, 1, counter.evals)
+		require.Equal(t, join.ctr.resultBatchByteLimit, res.Batch.Size())
+		require.True(t, res.Batch.Vecs[1].IsNull(2))
+	})
+	t.Run("byte limit", func(t *testing.T) {
+		join, proc := singletonMembershipFixture(t, plan.Node_SEMI, false)
+		join.ctr.resultBatchByteLimit = 4
+		for range 2 {
+			res, err := vm.Exec(join, proc)
+			require.NoError(t, err)
+			require.Equal(t, 1, res.Batch.RowCount())
+			require.Equal(t, int32(7), vector.GetFixedAtNoTypeCheck[int32](res.Batch.Vecs[0], 0))
+		}
+		res, err := vm.Exec(join, proc)
+		require.NoError(t, err)
+		require.Nil(t, res.Batch)
+	})
+	t.Run("cancel during evaluation", func(t *testing.T) {
+		join, proc := singletonMembershipFixture(t, plan.Node_SEMI, false)
+		ctx, cancel := context.WithCancel(proc.Ctx)
+		defer cancel()
+		proc.Ctx = ctx
+		join.ctr.expr = &cancelingLoopJoinExpression{ExpressionExecutor: join.ctr.expr, afterFirstEval: cancel}
+		res, err := vm.Exec(join, proc)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, res.Batch)
+	})
+}

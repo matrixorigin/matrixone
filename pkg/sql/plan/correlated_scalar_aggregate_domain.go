@@ -332,6 +332,118 @@ func (builder *QueryBuilder) guardScalarAggregateInput(
 	return true
 }
 
+// For i.k < o.k only rows below MAX(o.k) can contribute. Evaluate
+// fallible predicates on those rows, then compare each outer row with
+// MIN(i.k) of the survivors. Reversing the order swaps the extrema.
+func (builder *QueryBuilder) guardRangeExistence(outerID, subID int32, ctx *BindContext, key *Expr, selective bool, demand *Expr) int32 {
+	fn := key.GetF()
+	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT || !hasNonNilFunctionArgs(fn, 2) {
+		return subID
+	}
+	op := fn.Func.GetObjName()
+	if op != "<" && op != "<=" && op != ">" && op != ">=" {
+		return subID
+	}
+	project := builder.qry.Nodes[subID]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 || len(project.BindingTags) != 1 ||
+		project.Limit != nil || project.Offset != nil || len(project.FilterList) != 0 {
+		return subID
+	}
+	left, right := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+	if left == nil || right == nil {
+		return subID
+	}
+	tag := project.BindingTags[0]
+	innerSide := 0
+	if right.RelPos == tag {
+		innerSide = 1
+	}
+	if (left.RelPos == tag) == (right.RelPos == tag) {
+		return subID
+	}
+	filter := builder.qry.Nodes[project.Children[0]]
+	if filter.NodeType != plan.Node_FILTER || len(filter.Children) != 1 || filter.IsEnd || filter.RollupFilter ||
+		filter.Limit != nil || filter.Offset != nil || !correlatedExistenceScan(builder.qry.Nodes[filter.Children[0]]) {
+		return subID
+	}
+	var delayed, local []*Expr
+	for _, pred := range filter.FilterList {
+		if correlatedSetExpressionSafe(pred) || correlatedScalarDomainPredicateSafe(pred) {
+			local = append(local, pred)
+		} else if exprHasColRef(pred) && scalarProjectionLiftable(pred) {
+			delayed = append(delayed, pred)
+		} else {
+			return subID
+		}
+	}
+	if len(delayed) == 0 {
+		return subID
+	}
+	match := replaceColRefs(DeepCopyExpr(key), project.BindingTags[0], project.ProjectList)
+	if !correlatedSetExpressionSafe(match) {
+		return subID
+	}
+	for _, arg := range match.GetF().Args {
+		if arg.GetCol() == nil || !types.T(arg.Typ.Id).IsInteger() {
+			return subID
+		}
+	}
+	columns, ok := correlatedScalarDomainColumns([]*Expr{match}, ctx)
+	if !ok || len(columns) != 1 {
+		return subID
+	}
+	_, filters, ok := builder.aggregateDomainFilters(outerID, ctx, columns, subID, selective, false, demand)
+	if !ok {
+		return subID
+	}
+	input, tags := builder.copyCorrelatedDomainInput(outerID, ctx, filters, columns)
+	remapCorrelatedSetDomainExpr(match, tags)
+	input = builder.boundCorrelatedRange(input, ctx, match, 1-innerSide)
+	inner := filter.Children[0]
+	if len(local) > 0 {
+		filter.FilterList = local
+		inner = project.Children[0]
+	}
+	qualified := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
+		Children: []int32{inner, input}, OnList: []*Expr{match}, SpillMem: builder.joinSpillMem,
+	}, ctx)
+	project.Children[0] = builder.appendRowBoundFilter(ctx, qualified, delayed, nil)
+	return builder.boundCorrelatedRange(subID, ctx, key, innerSide)
+}
+
+// The smaller operand needs its minimum, the larger its maximum.
+func (builder *QueryBuilder) boundCorrelatedRange(input int32, ctx *BindContext, key *Expr, side int) int32 {
+	fn := key.GetF()
+	op := fn.Func.GetObjName()
+	name := "min"
+	if side == 1 && (op == "<" || op == "<=") || side == 0 && (op == ">" || op == ">=") {
+		name = "max"
+	}
+	arg := fn.Args[side]
+	agg, err := BindFuncExprImplByPlanExpr(builder.GetContext(), name, []*Expr{arg})
+	if err != nil || agg.Typ.Id != arg.Typ.Id {
+		return input
+	}
+	group, result := builder.genNewBindTag(), builder.genNewBindTag()
+	// Even a NOT NULL column produces a NULL bound on an empty input.
+	agg.Typ.NotNullable = false
+	key.Typ.NotNullable = false
+	bound := GetColExpr(agg.Typ, result, 0)
+	nonNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*Expr{DeepCopyExpr(bound)})
+	if err != nil {
+		return input
+	}
+	fn.Args[side] = bound
+	reduced := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_AGG, Children: []int32{input},
+		BindingTags: []int32{group, result}, AggList: []*Expr{agg},
+	}, ctx)
+	// An empty domain cannot match. Preserve emptiness so a SEMI join
+	// can skip its probe instead of comparing every row with NULL.
+	return builder.appendWhereNode(ctx, reduced, []*Expr{nonNull}, false)
+}
+
 func correlatedScalarDomainSubqueries(expr *plan.Expr, nodeID int32) (bool, bool) {
 	current, other := false, false
 	_ = visitPlanExprTree(expr, func(node *plan.Expr) error {
@@ -380,6 +492,18 @@ func scalarPredicateSafe(expr *plan.Expr, allowBoundIntegerCast bool) bool {
 	}
 	id, overload := function.DecodeOverloadID(fn.Func.Obj)
 	switch id {
+	case function.BETWEEN:
+		// Integer interval filters are as safe to copy as their two
+		// comparisons. Conversions still need their own proof.
+		if !hasNonNilFunctionArgs(fn, 3) {
+			return false
+		}
+		for _, arg := range fn.Args {
+			if !types.T(arg.Typ.Id).IsInteger() || !scalarPredicateSafe(arg, allowBoundIntegerCast) {
+				return false
+			}
+		}
+		return true
 	case function.LOWER, function.UPPER, function.LENGTH, function.LENGTH_UTF8, function.REVERSE:
 		// These operations are total on strings. Their operands may still fail.
 		return hasNonNilFunctionArgs(fn, 1) && types.T(fn.Args[0].Typ.Id).IsMySQLString() &&
