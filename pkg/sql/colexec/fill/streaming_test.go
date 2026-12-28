@@ -499,10 +499,6 @@ func TestFillLinearSpillAlternatingColumnsAdvancesWatermark(t *testing.T) {
 	arg := &Fill{ColLen: 2, FillType: plan.Node_LINEAR, PartitionColIdx: []int32{2}, SpillThreshold: 1}
 	arg.AppendChild(child)
 	require.NoError(t, arg.Prepare(proc))
-	midpoint := vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixed(midpoint, int64(99), false, proc.Mp()))
-	stub := &fillStubExpressionExecutor{result: midpoint}
-	arg.ctr.exes = []colexec.ExpressionExecutor{stub, stub}
 
 	first, err := arg.Call(proc)
 	require.NoError(t, err)
@@ -523,11 +519,10 @@ func TestFillLinearSpillAlternatingColumnsAdvancesWatermark(t *testing.T) {
 		col0 = append(col0, readCol(result.Batch, 0)...)
 		col1 = append(col1, readCol(result.Batch, 1)...)
 	}
-	require.Equal(t, []cell{{val: 10}, {val: 99}, {val: 30}, {val: 99}, {val: 50}}, col0)
-	require.Equal(t, []cell{{null: true}, {val: 20}, {val: 99}, {val: 40}, {val: 60}}, col1)
+	require.Equal(t, []cell{{val: 10}, {val: 20}, {val: 30}, {val: 40}, {val: 50}}, col0)
+	require.Equal(t, []cell{{null: true}, {val: 20}, {val: 30}, {val: 40}, {val: 60}}, col1)
 
 	arg.Free(proc, false, nil)
-	midpoint.Free(proc.Mp())
 	for _, bat := range bats {
 		bat.Clean(proc.Mp())
 	}
@@ -554,12 +549,6 @@ func TestFillSpillWatermarkSplitsBatch(t *testing.T) {
 			arg := &Fill{ColLen: 2, FillType: fillType, PartitionColIdx: []int32{2}, SpillThreshold: 2}
 			arg.AppendChild(child)
 			require.NoError(t, arg.Prepare(proc))
-			midpoint := vector.NewVec(types.T_int64.ToType())
-			if fillType == plan.Node_LINEAR {
-				require.NoError(t, vector.AppendFixed(midpoint, int64(99), false, proc.Mp()))
-				stub := &fillStubExpressionExecutor{result: midpoint}
-				arg.ctr.exes = []colexec.ExpressionExecutor{stub, stub}
-			}
 
 			first, err := arg.Call(proc)
 			require.NoError(t, err)
@@ -579,14 +568,11 @@ func TestFillSpillWatermarkSplitsBatch(t *testing.T) {
 				require.Equal(t, []cell{{val: 10}, {val: 30}, {val: 30}}, col0)
 				require.Equal(t, []cell{{val: 20}, {val: 20}, {val: 40}}, col1)
 			} else {
-				require.Equal(t, []cell{{val: 10}, {val: 99}, {val: 30}}, col0)
+				require.Equal(t, []cell{{val: 10}, {val: 20}, {val: 30}}, col0)
 				require.Equal(t, []cell{{null: true}, {val: 20}, {val: 40}}, col1)
 			}
 
 			arg.Free(proc, false, nil)
-			if fillType == plan.Node_LINEAR {
-				midpoint.Free(proc.Mp())
-			}
 			for _, bat := range bats {
 				bat.Clean(proc.Mp())
 			}
@@ -792,10 +778,6 @@ func TestFillLinearConsecutiveSpillsPreserveSegmentEntry(t *testing.T) {
 		arg := &Fill{ColLen: 2, FillType: plan.Node_LINEAR, PartitionColIdx: []int32{2}, SpillThreshold: 1}
 		arg.AppendChild(colexec.NewMockOperator().WithBatchs(bats))
 		require.NoError(t, arg.Prepare(proc))
-		midpoint := vector.NewVec(types.T_int64.ToType())
-		require.NoError(t, vector.AppendFixed(midpoint, int64(99), false, proc.Mp()))
-		stub := &fillStubExpressionExecutor{result: midpoint}
-		arg.ctr.exes = []colexec.ExpressionExecutor{stub, stub}
 
 		var col0, col1 []cell
 		for {
@@ -807,11 +789,10 @@ func TestFillLinearConsecutiveSpillsPreserveSegmentEntry(t *testing.T) {
 			col0 = append(col0, readCol(res.Batch, 0)...)
 			col1 = append(col1, readCol(res.Batch, 1)...)
 		}
-		require.Equal(t, []cell{{val: 10}, {val: 99}, {val: 20}, {null: true}, {val: 40}}, col0)
-		require.Equal(t, []cell{{val: 100}, {val: 99}, {val: 200}, {null: true}, {val: 400}}, col1)
+		require.Equal(t, []cell{{val: 10}, {val: 15}, {val: 20}, {null: true}, {val: 40}}, col0)
+		require.Equal(t, []cell{{val: 100}, {val: 150}, {val: 200}, {null: true}, {val: 400}}, col1)
 
 		arg.Free(proc, false, nil)
-		midpoint.Free(proc.Mp())
 		for _, bat := range bats {
 			bat.Clean(proc.Mp())
 		}
@@ -837,9 +818,6 @@ func TestFillLinearSpillReplaysClosedSegmentBeforeChildEOF(t *testing.T) {
 	}
 	arg.AppendChild(child)
 	require.NoError(t, arg.Prepare(proc))
-	midpoint := vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixed(midpoint, int64(25), false, proc.Mp()))
-	arg.ctr.exes = []colexec.ExpressionExecutor{&fillStubExpressionExecutor{result: midpoint}}
 
 	first, err := arg.Call(proc)
 	require.NoError(t, err)
@@ -850,7 +828,6 @@ func TestFillLinearSpillReplaysClosedSegmentBeforeChildEOF(t *testing.T) {
 	require.Equal(t, []cell{{val: 10}, {val: 25}, {val: 25}, {val: 40}, {val: 50}, {val: 60}}, all)
 
 	arg.Free(proc, false, nil)
-	midpoint.Free(proc.Mp())
 	for _, bat := range bats {
 		bat.Clean(proc.Mp())
 	}

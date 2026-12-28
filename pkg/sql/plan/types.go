@@ -674,8 +674,6 @@ type BindContext struct {
 	numericTableProjectionAmbiguous map[string][]bool
 	numericCteByName                map[string]*tree.CTE
 
-	timeAsts []tree.Expr
-
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
 	outerAliasRefs int // uses of this SELECT's aliases by nested queries

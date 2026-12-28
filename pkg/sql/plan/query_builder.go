@@ -2391,10 +2391,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// TIME_WINDOW projects. That child prunes the aggregates the outer
 		// query does not reference, so drop the matching fill columns here or
 		// the operator walks off the end of the batch.
-		//
-		// The decision has to be made before the FillVal refcounts below,
-		// because fill(linear) builds its FillVal out of references to those
-		// very aggregates and would otherwise keep every one of them alive.
 		var sideEffectRefs [][2]int32
 		// fill(prev/next/linear) must not carry values across a partition
 		// boundary, so the operator needs the partition keys in its input.
@@ -8549,32 +8545,10 @@ func (builder *QueryBuilder) bindTimeWindowFill(
 		fillCols = append(fillCols, t)
 	}
 
-	if astTimeWindow.Fill.Mode == tree.FillLinear {
-		if err = builder.validateLinearFillTypes(fillCols); err != nil {
-			return
-		}
-
-		// BindTimeWindowFunc records one AST for each unique aggregate, in slot order.
-		for i, timeAst := range ctx.timeAsts {
-			b := &tree.BinaryExpr{
-				Op: tree.DIV,
-				Left: &tree.ParenExpr{
-					Expr: &tree.BinaryExpr{
-						Op:    tree.PLUS,
-						Left:  timeAst,
-						Right: timeAst,
-					},
-				},
-				Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
-			}
-			if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
-				return
-			}
-			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
-				return
-			}
-			fillVals = append(fillVals, castedExpr)
-		}
+	if fillType == plan.Node_LINEAR {
+		// LINEAR uses the two observed aggregate values in the fill operator.
+		// Only VALUE has a user expression to bind and evaluate.
+		err = builder.validateLinearFillTypes(fillCols)
 	}
 	return
 }
@@ -8590,7 +8564,7 @@ func isTimeWindowFillBoundary(expr *Expr) bool {
 func (builder *QueryBuilder) validateLinearFillTypes(fillCols []*Expr) error {
 	for _, fillCol := range fillCols {
 		fillColType := makeTypeByPlan2Type(fillCol.Typ)
-		if !fillColType.IsNumeric() {
+		if !fillColType.IsNumeric() || fillColType.Oid == types.T_decimal256 || fillColType.Oid == types.T_bit {
 			return moerr.NewNotSupportedf(
 				builder.GetContext(),
 				"FILL(LINEAR) does not support aggregate result type %s",
